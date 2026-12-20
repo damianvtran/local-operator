@@ -72,6 +72,51 @@ def available(context: ToolContext | None) -> bool:
     )
 
 
+def owner_request_plausible(context: ToolContext | None, args: dict[str, Any]) -> bool:
+    """Could this call be the operator's own send request? Local facts only.
+
+    For remedy copy, never for authority. With no device here, ``send`` stops at
+    ``available`` before any owner-turn check, so a "sign in, then ask again"
+    remedy would otherwise reach a peer/bridge-driven turn, a job or a child
+    session and tell it the operator asked. This applies the exact gates the
+    real send would apply first, minus the device: ``available``'s session
+    shape (top level, no job, a host witness, the runtime bound to this
+    session), no Team Bridge content presented this turn (``guard``), and
+    phase 1's witness verdict for the canonical command (``decide_transfer``:
+    every provenance/taint refusal, a later trigger, or a latest typed row
+    that cannot be a request for this name and person fails it). No new
+    heuristic: a call failing here would also fail ``send`` before any network.
+    """
+    if not isinstance(context, ToolContext):
+        return False
+    runtime = context.bridge_runtime
+    owner_turn = context.owner_turn_witness
+    if (
+        runtime is None
+        or context.ancestor_session_ids
+        or context.job_id is not None
+        or not callable(owner_turn)
+        or not context.session_id
+        or getattr(runtime, "session_id", None) != context.session_id
+        or getattr(runtime, "bridge_input_presented", True)
+    ):
+        return False
+    name, recipient = args.get("name"), args.get("recipient")
+    if type(name) is not str or type(recipient) is not str:
+        return False
+    command = f"send {name} to {recipient}'s agent"
+    if transfer_command(command) != ("transfer", name, recipient) or is_reserved_secret_name(name):
+        return False
+    try:
+        verdict = owner_turn(command)
+    except Exception:  # noqa: BLE001 -- an unreadable witness is "not asked"
+        logger.debug("transfer remedy: owner-turn witness unreadable", exc_info=True)
+        return False
+    return isinstance(verdict, OwnerTurnWitness) and (
+        verdict.ok or verdict.reason == REASON_PLAIN_UNVERIFIED
+    )
+
+
 def _recipient(members: list[dict[str, Any]], actor: Party, recipient: str) -> tuple[str, str]:
     # Uniqueness includes disabled or invited names: silently selecting the one
     # reachable homonym would redirect a credential. Never use prefix/fuzzy match.

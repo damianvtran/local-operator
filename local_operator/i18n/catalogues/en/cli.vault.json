@@ -56,7 +56,7 @@
   "cli.vault.sync_receiver_failed": "Access wasn’t sent to Local Operator. Run {command} to try again.",
   "cli.vault.transfer_sent_title": "Credential sent",
   "cli.vault.transfer_sent_body": "Sent `{name}` to {recipient}’s agent.",
-  "cli.vault.transfer_setup_title": "Sign in once to send credentials to your team",
+  "cli.vault.transfer_setup_title": "Sign in once more to send credentials",
   "cli.vault.transfer_setup_body": "To send and receive credentials with your team on this computer, sign in once more: `{command}`. Your agent can start it for you; you only finish the sign-in in your browser.",
-  "cli.vault.status_transfers_signin": "Credential transfers: sign in once to turn them on: {command}"
+  "cli.vault.status_transfers_signin": "Credential transfers need one sign-in: {command}"
 }

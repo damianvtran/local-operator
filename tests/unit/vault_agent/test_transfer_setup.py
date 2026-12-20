@@ -135,11 +135,30 @@ def test_setup_notice_is_raised_once_and_retired_when_ready(config_dir):
     (item,) = _setup_items(config_dir)
     assert item["session_id"] == "s1"
     assert "lop login radient" in item["body_md"] and "Guard" not in item["body_md"]
-    assert item["title"] == "Sign in once to send credentials to your team"
+    assert item["title"] == "Sign in once more to send credentials"
     # Dismissed by the operator: never nagged again.
     NotificationStore(config_dir).apply("dismiss", ids=[(item["id"], item["revision"])])
     assert tr.sync_setup_notice(config_dir, "s3", "signin_required") == "nonstanding"
     assert len(_setup_items(config_dir)) == 1
+
+
+def test_setup_notice_title_fits_the_eighty_column_inbox_row():
+    """#5541 design D2: the title says "once more" like its body and the desktop
+    banner, and must still fit the TUI list row whole. 74 is the width the real
+    ``OperatorApp`` hands ``row_line`` at 80x24 (measured), leaving 47 cells."""
+    from rich.cells import cell_len
+
+    from local_operator.i18n.catalogues import context
+    from local_operator.i18n.keys import cli_vault as _k
+    from local_operator.i18n.text import tr as text_tr
+    from local_operator.tui import notifications_render as render
+
+    title = text_tr("cli.vault")(_k.transfer_setup_title())
+    assert title == "Sign in once more to send credentials"
+    assert cell_len(title) <= context("en", "cli.vault")[_k.transfer_setup_title().code]["maxCells"]
+    row = {"id": "n_x", "source": "notify", "priority": "normal", "title": title, "read": False}
+    line = render.row_line(row, 74, cursor=True, selected=False).plain
+    assert title in line and "…" not in line
 
 
 def test_ready_retires_a_standing_setup_notice(config_dir):
@@ -220,7 +239,7 @@ def test_status_json_reports_transfer_readiness(config_dir, pinned, status_cli):
 def test_status_text_names_the_signin_only_when_required(config_dir, pinned, status_cli):
     rc, out, _ = status_cli.run()
     assert rc == 0
-    line = "Credential transfers: sign in once to turn them on: lop login radient"
+    line = "Credential transfers need one sign-in: lop login radient"
     assert out.splitlines()[0] == line
     pinned["file"], pinned["device"] = True, object()
     _, out, _ = status_cli.run()
@@ -311,6 +330,70 @@ async def test_no_device_here_points_at_signin_or_the_readiness_check(relay, set
     text = _text(result)
     assert result.details["code"] == "transfer_unavailable" and needle in text
     assert "Don't use vault_share" in text and "repeat the send request" in text
+    # Conditional on the operator's own message, never stated as fact.
+    assert "if your operator asked you in their own message to send this" in text.lower()
+    assert "Since your operator asked" not in text
+    assert not relay.paths  # nothing touched the network
+
+
+def _later_trigger_witness(relay):
+    """The host witness after a wake/monitor/injection followed the typed row."""
+    from local_operator.harness import owner_turn
+
+    def witness(text, snapshot=None):
+        return owner_turn.decide_transfer(
+            owner_host=True,
+            is_subagent=False,
+            operator_opened=True,
+            owner_rows=[(relay.entry, relay.text)],
+            untrusted_input=False,
+            last_trigger_typed=False,
+            required_text=text,
+            snapshot=snapshot,
+        )
+
+    return witness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup", ["signin_required", None])
+@pytest.mark.parametrize(
+    "cell",
+    ["bridge_presented", "peer_run", "job", "child", "no_witness", "later_trigger", "other_row"],
+)
+async def test_no_device_advice_only_for_the_operators_own_request(relay, setup, cell):
+    """MAJOR-1 (#5541 round 1): with no device, ``send`` fails at ``available``
+    before any owner-turn check, so the remedy itself must apply the same
+    provenance gates. A peer/bridge-driven turn, a job, a child session or a
+    turn whose latest typed row is not this send gets the plain closed copy:
+    no "run `lop login radient` yourself" and no "repeat the send request"."""
+    relay.runtime.transfer_device = None
+    relay.runtime.transfer_setup = setup
+    update: dict[str, Any] = {}
+    if cell == "bridge_presented":
+        # Peer/Team Bridge content was presented to the model this turn.
+        relay.runtime.bridge_input_presented = True
+    elif cell == "peer_run":
+        # The run consumed untrusted (peer/bridge/remote) input.
+        relay.untrusted = True
+    elif cell == "job":
+        update["job_id"] = "job-synthetic"
+    elif cell == "child":
+        update["ancestor_session_ids"] = ("parent-synthetic",)
+    elif cell == "no_witness":
+        update["owner_turn_witness"] = None
+    elif cell == "later_trigger":
+        update["owner_turn_witness"] = _later_trigger_witness(relay)
+    else:
+        # Provenance is clean, but the operator's latest typed row is unrelated.
+        relay.text = "what's on my calendar today?"
+    if update:
+        relay.context = relay.context.model_copy(update=update)
+    result = await relay.run()
+    assert result.details == {"op": "transfer", "code": "transfer_unavailable"}
+    assert _text(result) == (
+        "transfer_unavailable. Transfer not confirmed. Do not resend or fall back."
+    )
     assert not relay.paths  # nothing touched the network
 
 

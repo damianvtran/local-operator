@@ -287,7 +287,8 @@
   "cli.vault.transfer_setup_title": {
     "role": "Notification inbox title (desktop, TUI, mobile)",
     "tone": "plain, friendly, one short line; no alarm",
-    "note": "Shown once when Team Bridge is on but this computer cannot yet send or receive credentials with teammates. 'Sign in' means the Radient account sign-in. Credentials are passwords/API keys; keep the glossary term."
+    "note": "Shown once when Team Bridge is on but this computer cannot yet send or receive credentials with teammates. 'Sign in' means the Radient account sign-in; 'once more' matches the body and the desktop Team Bridge banner (the person signed in before, this is one more time). Credentials are passwords/API keys; keep the glossary term. Must fit the 80-column TUI inbox list row, which leaves the title 47 cells (measured in the real app); a longer title is cut with an ellipsis.",
+    "maxCells": 47
   },
   "cli.vault.transfer_setup_body": {
     "role": "Notification inbox body (markdown)",
@@ -297,6 +298,6 @@
   "cli.vault.status_transfers_signin": {
     "role": "CLI status line (lop vault status), one line",
     "tone": "plain, terse, instructional",
-    "note": "Printed only when credential transfers with teammates need one more Radient sign-in on this computer. {command} is the literal terminal command (lop login radient); keep it verbatim at the end of the line so it can be copied."
+    "note": "Printed only when credential transfers with teammates need one more Radient sign-in on this computer. One clause, then a single colon before {command}; do not add a second label or colon. {command} is the literal terminal command (lop login radient); keep it verbatim at the end of the line so it can be copied."
   }
 }

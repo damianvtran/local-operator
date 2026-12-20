@@ -305,25 +305,29 @@ def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
 
 _TRANSFER_NOT_CONFIRMED = " Transfer not confirmed. Do not resend or fall back."
 #: This machine has no transfer device and the hub advertises transfers: only a
-#: fresh browser sign-in makes one. The agent runs it (the operator asked for
-#: the send); the human only completes the browser step. The verb appears on
-#: the next turn, so a fresh owner request is what actually sends.
+#: fresh browser sign-in makes one. The agent runs it when its operator asked
+#: for the send; the human only completes the browser step. The verb appears on
+#: the next turn, so a fresh owner request is what actually sends. Offered only
+#: past ``owner_request_plausible``, and still worded as a condition: the host
+#: checked provenance, not intent, so the copy never asserts the operator asked.
 _TRANSFER_SIGNIN_REMEDY = (
     " Not sent: credential transfers aren't set up on this computer yet; one fresh"
-    " Radient sign-in turns them on. Since your operator asked you to send, run"
-    " `lop login radient` yourself; they only complete the sign-in page in their"
-    " browser. Then ask them to repeat the send request. Don't use vault_share or"
-    " any other route instead."
+    " Radient sign-in turns them on. If your operator asked you in their own message"
+    " to send this, run `lop login radient` yourself; they only complete the sign-in"
+    " page in their browser. Then ask them to repeat the send request. Don't use"
+    " vault_share or any other route instead."
 )
 #: No device and readiness not learned yet in this session: the status command
-#: is the source of truth, and each state has exactly one next step.
+#: is the source of truth, and each state has exactly one next step. Same
+#: ``owner_request_plausible`` gate and conditional wording as above.
 _TRANSFER_READINESS_REMEDY = (
     " Not sent: credential transfers aren't ready in this session. Check"
-    " `lop vault status --json` (`transfers.state`). `signin_required`: run"
-    " `lop login radient` yourself (your operator only completes the browser"
-    " sign-in), then ask them to repeat the send request. `ready`: ask them to"
-    " repeat it. `unavailable`: report that transfers aren't available here."
-    " Don't use vault_share or any other route instead."
+    " `lop vault status --json` (`transfers.state`). `signin_required`: if your"
+    " operator asked you in their own message to send this, run `lop login radient`"
+    " yourself (they only complete the browser sign-in), then ask them to repeat"
+    " the send request. `ready`: ask them to repeat it. `unavailable`: report that"
+    " transfers aren't available here. Don't use vault_share or any other route"
+    " instead."
 )
 #: This machine is ready, and the Authority refused at prepare, the recipient
 #: check, before anything posted. The usual cause is a teammate who has not
@@ -339,19 +343,33 @@ _TRANSFER_RECIPIENT_REMEDY = (
 )
 
 
-def _transfer_unavailable_guidance(context: ToolContext | None, refused_at: object) -> str:
+def _transfer_unavailable_guidance(
+    context: ToolContext | None, refused_at: object, args: dict[str, Any]
+) -> str:
     """Closed remedy copy for ``transfer_unavailable``; no upstream text, ever.
 
     Distinguishes only what this machine knows locally: no device here (the
     sign-in remedy, or the readiness check when not yet learned), a refusal at
     prepare while ready here (likely the recipient), or an unknown outcome.
+
+    With no device, ``send`` fails at ``available`` before any owner-turn
+    check (and the loop does not enforce the ``op`` enum), so the no-device
+    remedies re-apply the send's own owner-turn gates here: a peer/bridge-
+    driven turn, a job or a child session gets the plain closed copy, never
+    "run `lop login radient` yourself". The recipient remedy needs no extra
+    gate: ``prepare`` is reached only after the witnessed owner request.
     """
-    from local_operator.vault_agent.transfer import PREPARE_REFUSED
+    from local_operator.vault_agent.transfer import (
+        PREPARE_REFUSED,
+        owner_request_plausible,
+    )
 
     runtime = getattr(context, "bridge_runtime", None)
     if runtime is None:
         return _TRANSFER_NOT_CONFIRMED
     if getattr(runtime, "transfer_device", None) is None:
+        if not owner_request_plausible(context, args):
+            return _TRANSFER_NOT_CONFIRMED
         if getattr(runtime, "transfer_setup", None) == "signin_required":
             return _TRANSFER_SIGNIN_REMEDY
         return _TRANSFER_READINESS_REMEDY
@@ -447,7 +465,7 @@ async def execute_secret(
             " that new message. Never fall back to another route."
             if code == "owner_request_required"
             else (
-                _transfer_unavailable_guidance(context, refused_at)
+                _transfer_unavailable_guidance(context, refused_at, args)
                 if code == "transfer_unavailable"
                 else _TRANSFER_NOT_CONFIRMED
             )
