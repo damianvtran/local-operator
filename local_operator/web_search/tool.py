@@ -73,7 +73,7 @@ class WebSearchParams(BaseModel):
     max_results: int = Field(default=5, ge=1, le=20, description="Results to return.")
     provider: SearchProviderId | None = Field(
         default=None,
-        description="Use one enabled provider instead of load balancing.",
+        description="Use only this enabled provider.",
     )
 
 
@@ -555,9 +555,8 @@ def build_web_search_tool(context: ToolContext | None = None) -> AgentTool | Non
         name="web_search",
         label="Web Search",
         description=(
-            # "load balancing" lives only in the ``provider`` parameter's
-            # description, which names it as the default that parameter
-            # overrides; repeating it here cost ~10 billed tokens per turn.
+            # The tool explains the default; the provider field explains the
+            # override. Both descriptions are billed on every turn.
             "Search the public web with automatic provider fallback. "
             # "with `query`" carries the web_fetch passage steer to the moment
             # a search result is about to be opened; kept to three words
@@ -565,12 +564,6 @@ def build_web_search_tool(context: ToolContext | None = None) -> AgentTool | Non
             "Results include bounded snippets and source URLs; use `web_fetch` with "
             "`query` (or `read <url>`) for a result's full page. Run independent "
             "searches in one turn, in parallel."
-            # No provider sentence here: the ``provider`` parameter's own
-            # description already says it forces one enabled source instead of
-            # load balancing. Dropping the duplicate (-77 chars) pays for the
-            # nine native vendor ids PR #4569 adds to that enum, so the start
-            # context stays under scripts/bench_context_budget.py's ceiling;
-            # the second trim (-41 chars) restores headroom after main grew.
         ),
         parameters=WebSearchParams.model_json_schema(),
         approval_tier="read",

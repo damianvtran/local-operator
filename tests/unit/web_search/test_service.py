@@ -242,6 +242,29 @@ async def test_keenable_without_key_never_dispatches_even_when_named(tmp_path, m
         await listed.search("query")
 
 
+@pytest.mark.asyncio
+async def test_keenable_failure_is_safe_in_a_successful_fallback(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("KEENABLE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("BRAVE_API_KEY", "fallback-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.keenable.ai":
+            content = [{"type": "text", "text": "rejected " + request.headers["x-api-key"]}]
+            return httpx.Response(200, json={"result": {"isError": True, "content": content}})
+        assert request.url.host == "api.search.brave.com"
+        assert "x-api-key" not in request.headers
+        return httpx.Response(200, json={"web": {"results": [{"url": "https://example.org"}]}})
+
+    service = WebSearchService(
+        _chain("keenable", "brave"), _credentials(tmp_path), transport=httpx.MockTransport(handler)
+    )
+    response = await service.search("query")
+    assert response.provider == "brave"
+    assert len(response.failures) == 1
+    assert response.failures[0].endswith("Keenable MCP tool error")
+    assert "synthetic-key" not in response.model_dump_json()
+
+
 def test_keenable_joins_only_the_metered_band_and_respects_priority_and_exclusion(
     tmp_path, monkeypatch
 ) -> None:

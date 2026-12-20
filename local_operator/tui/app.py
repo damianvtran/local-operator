@@ -54257,7 +54257,7 @@ class OperatorApp(App[None]):
                         "deepseek`; it joins the chain automatically in the paid "
                         "band, after every free provider"
                     )
-                elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity"):
+                elif provider in ("brave", "exa", "serpapi", "parallel", "perplexity", "keenable"):
                     if provider in ("exa", "parallel"):
                         # Their keyless MCP tier is the default, so `--api-key` is an
                         # upgrade rather than a requirement -- saying otherwise would
