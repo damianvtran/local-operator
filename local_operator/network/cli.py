@@ -8502,6 +8502,18 @@ def _resolve_act_target(
     row, candidates = peer_rows_mod.select_peer_session(target, rows)
     if row is not None or candidates:
         return row, candidates
+    # ONLY A GENUINE CAPPED MISS ASKS (round 2). An owner the read above just
+    # reported SILENT has said nothing about this id, and asking it again
+    # costs a full link probe (``LISTING_PROBE_BUDGET_S``) before the same
+    # unreachable/queue answer; the unresolved path classifies that silence
+    # from its own read. A cache PEEK, never a second listing read: the reads
+    # above have just published it. ``_pilot_fresh_row`` and
+    # ``remote_row_and_silence`` apply the same rule.
+    snapshot = peer_rows_mod.cached_listing_snapshot(config_dir)
+    if snapshot is not None and any(
+        peer_row.device_id == owner_device for peer_row in snapshot.unanswered
+    ):
+        return None, ()
     # THE LISTING IS CAPPED; THE OWNER IS NOT (2026-12-20). Every read above is
     # the federated listing, which carries only a peer's newest
     # ``CATALOG_SCAN_LIMIT`` stored sessions, so an idle session older than that

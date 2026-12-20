@@ -383,6 +383,44 @@ def test_no_relay_means_no_question(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert peer_rows_mod.owner_session_row(TARGET, OWNER, tmp_path) is None
 
 
+def test_the_resolver_asks_only_an_owner_the_listing_did_not_report_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_resolve_act_target``: a silent owner is not asked again (round 2)."""
+    from types import SimpleNamespace
+
+    from local_operator.network import peers
+    from local_operator.session import remote_open
+
+    monkeypatch.setattr(
+        peers, "resolve_peer", lambda _peer, _root: [SimpleNamespace(device_id=OWNER)]
+    )
+    monkeypatch.setattr(remote_open, "remote_row_for", lambda _target, _root: None)
+    monkeypatch.setattr(peer_rows_mod, "peer_session_holders", lambda *_a, **_k: [])
+    monkeypatch.setattr(peer_rows_mod, "peer_session_rows", lambda _root=None: ())
+    asked: list[tuple[str, str]] = []
+    exact = object()
+
+    def owner_row(session_id: str, owner: str, _root: Any) -> Any:
+        asked.append((session_id, owner))
+        return exact
+
+    monkeypatch.setattr(peer_rows_mod, "owner_session_row", owner_row)
+    silent = peer_rows_mod.UnansweredPeer(OWNER, "the-mac", "no answer")
+    snapshot = peer_rows_mod.ListingSnapshot(0.0, (), (silent,), 0, has_catalogue=True)
+    monkeypatch.setattr(peer_rows_mod, "cached_listing_snapshot", lambda *_a, **_k: snapshot)
+    resolve = net_cli._resolve_act_target  # noqa: SLF001
+    assert resolve(TARGET, OWNER, tmp_path) == (None, ())
+    assert asked == [], "an owner the same read reported silent was asked again"
+    # The owner ANSWERED that read (or there is no read to consult): it is asked.
+    answered = peer_rows_mod.ListingSnapshot(0.0, (), (), 0, has_catalogue=True)
+    monkeypatch.setattr(peer_rows_mod, "cached_listing_snapshot", lambda *_a, **_k: answered)
+    assert resolve(TARGET, OWNER, tmp_path) == (exact, ())
+    monkeypatch.setattr(peer_rows_mod, "cached_listing_snapshot", lambda *_a, **_k: None)
+    assert resolve(TARGET, OWNER, tmp_path) == (exact, ())
+    assert asked == [(TARGET, OWNER), (TARGET, OWNER)]
+
+
 def test_the_fresh_reread_asks_the_owner_after_a_capped_miss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
