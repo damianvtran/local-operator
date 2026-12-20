@@ -6,8 +6,12 @@ candidate or live venv without importing the full agent stack into the caller.
 
 Every verification runs inside ONE bounded subprocess launched with the target
 venv's own interpreter (``-B -P``, isolated ``HOME`` / config / XDG dirs,
-``__PYVENV_LAUNCHER__`` stripped, exact process-group teardown). Running inside
-the target interpreter ensures:
+``__PYVENV_LAUNCHER__`` stripped, exact process-group teardown). The bound is
+progress-aware rather than a fixed wall-clock deadline: the probe marks
+stage transitions and app import progress. The parent kills it after a
+stall window with no progress (``DEFAULT_VERIFY_TIMEOUT_S``) or an
+absolute ceiling (``DEFAULT_VERIFY_CEILING_S``). Running inside the target
+interpreter ensures:
 
 1. PEP 508 environment markers (e.g. ``python_version < '3.14'``) evaluate
    against the TARGET interpreter, not the caller's Python version.
@@ -28,9 +32,11 @@ import re
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from packaging.markers import default_environment
 from packaging.requirements import InvalidRequirement, Requirement
@@ -41,8 +47,18 @@ from packaging.version import InvalidVersion, Version
 #: imports never breaks JSON parsing in the parent.
 _RESULT_SENTINEL = "__LOP_INSTALL_HEALTH_JSON__:"
 
-#: Default wall-clock ceiling for one candidate verification subprocess.
+#: Keep the former 30 s bound for a stalled probe, not the whole verification:
+#: on a loaded Mac the app import alone took 23.4 s of a 30.4 s healthy run.
 DEFAULT_VERIFY_TIMEOUT_S = 30.0
+
+#: Loaded 0.129.8 probes on 2026-12-20 (n=4) took 19, 28.8, 30.4, 40.67 s
+#: (median 29.6 s). Allow over twice the slowest even if imports keep coming,
+#: but leave 120 s of the bootstrap/controller's shared 300 s budget for work
+#: outside two probes. This is a per-probe bound, not a transaction deadline.
+DEFAULT_VERIFY_CEILING_S = 90.0
+
+#: How often the parent polls the probe while waiting for exit or a timeout.
+_PROBE_POLL_INTERVAL_S = 0.05
 
 #: Patterns that indicate an installer failure or runtime crash is caused by
 #: dependency resolution, missing packages, or an API/ABI mismatch between
@@ -84,6 +100,22 @@ import sysconfig
 from pathlib import Path
 
 SENTINEL = "__LOP_INSTALL_HEALTH_JSON__:"
+
+
+class _ImportProgress:
+    # Observe the long app import without resolving any modules ourselves.
+    # Only a growing module graph renews the clock, not a loop retrying a
+    # missing import, a sleeping interpreter, or a background heartbeat.
+    def __init__(self, progress):
+        self.progress = progress
+        self.high_water = len(sys.modules)
+
+    def find_spec(self, fullname, path=None, target=None):
+        count = len(sys.modules)
+        if count > self.high_water:
+            self.high_water = count
+            self.progress.write(b".")
+        return None
 
 
 def _includes_system_site_packages() -> bool:
@@ -300,14 +332,16 @@ async def _probe_health_asgi(app: object) -> tuple[int | None, str]:
     return status, body[:400]
 
 
-def main() -> int:
+def main(progress) -> int:
     check_server = os.environ.get("LOP_HEALTH_CHECK_SERVER", "1") != "0"
     checks: list[str] = []
     version = ""
     runtime_error = ""
 
+    progress.write(b".")
     site_dirs = _target_site_dirs()
     dep_issues = _check_dependencies(site_dirs)
+    progress.write(b".")
     if dep_issues:
         checks.append(f"dependencies: {len(dep_issues)} issue(s)")
     else:
@@ -323,12 +357,20 @@ def main() -> int:
     except BaseException as exc:
         runtime_error = f"import local_operator failed: {type(exc).__name__}: {exc}"
         checks.append("import local_operator: failed")
+    progress.write(b".")
 
     if check_server and imported_ok:
         try:
-            from local_operator.server.app import app
+            observer = _ImportProgress(progress)
+            sys.meta_path.insert(0, observer)
+            try:
+                from local_operator.server.app import app
+            finally:
+                sys.meta_path.remove(observer)
 
+            progress.write(b".")
             status, body = asyncio.run(_probe_health_asgi(app))
+            progress.write(b".")
             if status == 200:
                 checks.append("server /health: ok (HTTP 200)")
             else:
@@ -355,7 +397,18 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The payload write above already flushed stdout; skip interpreter teardown
+    # via os._exit. Measured on 2026-12-20 at host load 36-68: shutting down the
+    # full app import graph took 6.6-13.8 s AFTER the verdict was printed,
+    # during which no further progress can be made.
+    with open(os.environ["LOP_HEALTH_PROGRESS"], "ab", buffering=0) as progress:
+        _exit_code = main(progress)
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.flush()
+        except Exception:
+            pass
+    os._exit(_exit_code)
 """
 
 
@@ -548,7 +601,7 @@ def _isolated_probe_env(tmp_home: Path, *, check_server: bool) -> dict[str, str]
     return env
 
 
-def _reap_process_group(process: subprocess.Popen[str]) -> None:
+def _reap_process_group(process: subprocess.Popen[bytes]) -> None:
     """Terminate and reap the exact process group spawned for a probe."""
     if os.name == "nt":
         try:
@@ -590,11 +643,21 @@ def _parse_probe_payload(stdout: str) -> dict[str, object] | None:
     return None
 
 
+def _output_snapshot(stream: BinaryIO) -> str:
+    # A descendant can inherit stdout/stderr and outlive the probe's process
+    # group. Read only the bytes present at exit; never wait for pipe EOF or
+    # chase a writer that is still appending.
+    size = os.fstat(stream.fileno()).st_size
+    stream.seek(0)
+    return stream.read(size).decode("utf-8", "replace")
+
+
 def verify_install_root(
     install_root: Path,
     *,
     timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
     check_server: bool = True,
+    ceiling_s: float = DEFAULT_VERIFY_CEILING_S,
 ) -> InstallHealthReport:
     """Verify dependency consistency and runtime health of ``install_root``.
 
@@ -607,6 +670,10 @@ def verify_install_root(
     2. ``import local_operator`` and ``importlib.metadata.version("local-operator")``.
     3. When ``check_server=True``, ``from local_operator.server.app import app``
        and an in-process ASGI ``GET /health`` request returning HTTP 200.
+
+    The bound is progress-aware: ``timeout_s`` is the no-progress stall window
+    (time since the last stage transition or app import progress) and
+    ``ceiling_s`` is the absolute ceiling even while progress keeps arriving.
     """
     root = Path(install_root)
     python = _locate_venv_python(root)
@@ -622,37 +689,51 @@ def verify_install_root(
         )
 
     argv = [str(python), "-B", "-P", "-c", _PROBE_SCRIPT]
-    with tempfile.TemporaryDirectory(prefix="lop-install-health-") as tmp_dir:
+    with (
+        tempfile.TemporaryDirectory(prefix="lop-install-health-") as tmp_dir,
+        tempfile.TemporaryFile() as stdout_file,
+        tempfile.TemporaryFile() as stderr_file,
+        open(Path(tmp_dir) / "progress", "wb") as progress,
+    ):
         env = _isolated_probe_env(Path(tmp_dir), check_server=check_server)
-        process: subprocess.Popen[str] | None = None
-        returncode: int | None = None
+        env["LOP_HEALTH_PROGRESS"] = progress.name
+        process: subprocess.Popen[bytes] | None = None
+        timed_out_reason: str | None = None
         try:
             popen_kwargs: dict[str, object] = {
                 "env": env,
                 "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
+                "stdout": stdout_file,
+                "stderr": stderr_file,
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 popen_kwargs["start_new_session"] = True
             process = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[call-overload]
-            stdout, stderr = process.communicate(timeout=timeout_s)
-            returncode = process.returncode
-        except subprocess.TimeoutExpired:
-            return InstallHealthReport(
-                ok=False,
-                install_root=root,
-                python=python,
-                version="",
-                dependency_issues=(),
-                runtime_error=f"health verification timed out after {timeout_s:g}s",
-                checks=(f"probe: timed out ({timeout_s:g}s)",),
-            )
+            spawn_time = time.monotonic()
+            last_progress = spawn_time
+            marks = 0
+            while True:
+                returncode = process.poll()
+                if returncode is not None:
+                    break
+                now = time.monotonic()
+                # Ceiling is checked first so a probe that reports progress
+                # forever is bounded deterministically even if ceiling_s < timeout_s.
+                if now - spawn_time >= ceiling_s:
+                    timed_out_reason = "ceiling"
+                    break
+                # Ordinary stdout/stderr (including repeated errors) cannot
+                # keep an otherwise stuck probe alive.
+                count = os.fstat(progress.fileno()).st_size
+                if count > marks:
+                    marks = count
+                    last_progress = now
+                if now - last_progress >= timeout_s:
+                    timed_out_reason = "stall"
+                    break
+                time.sleep(_PROBE_POLL_INTERVAL_S)
         except OSError as exc:
             return InstallHealthReport(
                 ok=False,
@@ -666,15 +747,33 @@ def verify_install_root(
         finally:
             if process is not None:
                 _reap_process_group(process)
-                # Close pipe streams explicitly after reaping so TimeoutExpired
-                # (where communicate() returns early without closing pipes)
-                # never leaks file descriptors or emits ResourceWarning.
-                for stream in (process.stdout, process.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+
+        if timed_out_reason == "stall":
+            return InstallHealthReport(
+                ok=False,
+                install_root=root,
+                python=python,
+                version="",
+                dependency_issues=(),
+                runtime_error=(
+                    f"health verification timed out after {timeout_s:g}s without progress"
+                ),
+                checks=(f"probe: timed out ({timeout_s:g}s without progress)",),
+            )
+        if timed_out_reason == "ceiling":
+            return InstallHealthReport(
+                ok=False,
+                install_root=root,
+                python=python,
+                version="",
+                dependency_issues=(),
+                runtime_error=(
+                    f"health verification timed out after {ceiling_s:g}s (absolute ceiling)"
+                ),
+                checks=(f"probe: timed out ({ceiling_s:g}s ceiling)",),
+            )
+        stdout = _output_snapshot(stdout_file)
+        stderr = _output_snapshot(stderr_file)
 
     payload = _parse_probe_payload(stdout)
     if payload is None:
@@ -717,6 +816,7 @@ def looks_like_dependency_failure(output: str) -> bool:
 
 
 __all__ = [
+    "DEFAULT_VERIFY_CEILING_S",
     "DEFAULT_VERIFY_TIMEOUT_S",
     "InstallHealthReport",
     "inspect_site_packages_dependencies",
