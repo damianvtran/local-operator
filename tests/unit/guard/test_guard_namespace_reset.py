@@ -29,7 +29,12 @@ from local_operator.guard import install_key
 from local_operator.guard import posture as pst
 from local_operator.guard import producers as P
 from local_operator.network import approvals as A
-from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
+
+if __name__ != "__main__":
+    # Only pytest needs the fixture. Standalone crash children may not have the tests package.
+    from tests.unit.guard._prompt_login import (  # noqa: F401 - autouse
+        synthetic_guard_login,
+    )
 
 _DAY = dt.date(2026, 11, 27)
 
