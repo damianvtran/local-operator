@@ -4749,6 +4749,13 @@ class StoreView(NetworkState):
         except FileNotFoundError:
             return None
 
+    def raw_network(self, network_id: str) -> dict[str, Any] | None:
+        """The record as stored, undecoded (:func:`store.load_raw`); ``None`` if unreadable."""
+        try:
+            return store.load_raw(network_id, self._root)
+        except OSError:
+            return None
+
     def local_session_ids(self) -> set[str]:
         return self._sessions()
 
@@ -5513,6 +5520,11 @@ _STOP_OUTCOME_WORD: dict[str, str] = {
 _STOP_OUTCOME_DEFAULT = "unknown"
 
 
+#: Existing egress settlement budget, shared across the old transports of one withdrawal.
+#: A terminal transport that misses it stays tracked; the receipt must not say verified.
+EGRESS_QUIESCE_S = 2.0
+
+
 @dataclass
 class _Stream:
     """One forwarded viewer connection, from either end of the mesh (§3.2).
@@ -5776,6 +5788,16 @@ class PeerLink:
         #: Stream pushes/closes that arrived for a stream this relay had already
         #: ended (see ``_handle``). Counted, never audited or answered.
         self.late_stream_frames = 0
+        # Owner stream ids stay reserved through their FIFO tail, not through a
+        # View withdrawal. Withdrawal stops the transport independently of streams.
+        self._egress_live: set[str] = set()
+        self._terminal_lock = threading.Lock()
+        self._handoff: threading.Thread | None = None
+        self._shutdown_done = False
+        self._settled = threading.Event()
+        # Canonical member at the cutoff, guarded by the relay's links lock. A
+        # duplicate revoke joins only marked transports, never their replacements.
+        self._view_retirement = ""
         #: When :meth:`RelayServer.note_link_activity` last PERSISTED this link's
         #: liveness onto the member row (throttled; zero = never).
         self.seen_persisted_at = 0.0
@@ -5923,29 +5945,55 @@ class PeerLink:
         of a first move after a pairing, measured 2026-09-28, went out at +2.708 s
         and its refusal came at +97.7 s while a fresh dial answered in 70 ms.
         """
-        if self._closed.is_set():
-            return
-        self._flushing.set()
+        with self._terminal_lock:
+            if self._closed.is_set():
+                return
+            self._flushing.set()
         self._wake.set()
-        self._flushed.wait(flush_s)
-        self._closed.set()
-        self._flushing.clear()
+        if threading.current_thread() is not self._writer:
+            self._flushed.wait(flush_s)
+        if self._claim_close():
+            self._shutdown_transport()
+            self.server.link_closed(self, reason)
+
+    def _claim_close(self) -> bool:
+        """Claim shutdown and cleanup together; forbid the next writer admission."""
+        with self._terminal_lock:
+            if self._closed.is_set():
+                return False
+            self._closed.set()
+            self._flushing.clear()
+            self._flushed.set()  # wake a normal close superseded during its flush
+            self._wake.set()
+            return True
+
+    def _shutdown_transport(self) -> None:
+        """Called only by the terminal owner, without a registry lock or a flush."""
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        # The reader owns the descriptor until it leaves recv. On macOS, closing
-        # immediately after shutdown can strand an already-waiting timed recv until
-        # its original deadline (CPython #154224; measured here with a closed fd and
-        # a surviving mesh reader at the 120s idle timeout). Shutdown wakes the read;
-        # its finally block releases the descriptor. A link never started, or whose
-        # reader already exited, has no owner left to perform that release.
+        # Shutdown wakes the reader; it owns descriptor close while alive. On macOS
+        # closing it here can strand a timed recv until its original deadline.
         if self._reader is None or not self._reader.is_alive():
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-        self.server.link_closed(self, reason)
+            _close_quietly(self.sock)
+        with self._terminal_lock:
+            self._shutdown_done = True
+            settled = self._mark_settled()
+        if settled:
+            self.server._forget_settled_transport(self)  # noqa: SLF001
+
+    def _mark_settled(self) -> bool:
+        """Inside the terminal lock: signal exactly once, after shutdown AND last write."""
+        if self._shutdown_done and self._handoff is None and not self._settled.is_set():
+            self._settled.set()
+            return True
+        return False
+
+    def wait_settled(self, deadline: float) -> bool:
+        if threading.current_thread() is self._handoff:
+            return False  # the writer must never join its own handoff
+        return self._settled.wait(max(0.0, deadline - time.monotonic()))
 
     # -- threads ------------------------------------------------------------
 
@@ -6161,7 +6209,7 @@ class PeerLink:
 
     def _drain(self) -> bool:
         wrote = False
-        while True:
+        while not self._closed.is_set():
             try:
                 frame = self._reliable.get_nowait()
             except queue.Empty:
@@ -6172,19 +6220,59 @@ class PeerLink:
             pending = list(self._droppable.values())
             self._droppable.clear()
         for frame in pending:
+            if self._closed.is_set():
+                break
             self._write(frame)
             wrote = True
         return wrote
 
+    def register_egress(self, stream_id: str) -> bool:
+        with self._terminal_lock:
+            if self._closed.is_set() or stream_id in self._egress_live:
+                return False
+            self._egress_live.add(stream_id)
+            return True
+
+    def retire_egress(self, stream_id: str) -> None:
+        with self._terminal_lock:
+            self._egress_live.discard(stream_id)
+
     def _write(self, frame: dict[str, Any]) -> None:
-        if self._closed.is_set():
-            return
-        if isinstance(frame, _StagedTeamRestoreAck):
-            self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])
-        payload = self.codec.seal(frame)
-        self.sock.sendall(payload)
-        self.bytes_out += len(payload)
-        self.frames_out += 1
+        # Every established record (including bye, responses and keepalives) owns
+        # the same handoff slot from admission through sendall. Shutdown must be
+        # able to unstick it without waiting for the slot or holding a registry lock.
+        stream_action = frame.get("action") if frame.get("op") == "net_stream" else None
+        stream_id = str(frame.get("stream") or "") if stream_action else ""
+        with self._terminal_lock:
+            if self._closed.is_set():
+                return
+            if stream_action == "push" and stream_id not in self._egress_live:
+                return
+            assert self._handoff is None  # only the link writer may call _write
+            self._handoff = threading.current_thread()
+        try:
+            # Raw policy is a fail-closed read, not serialization with other store
+            # writers. Only the supported local withdrawal waits out this handoff.
+            if stream_action == "push" and not self.server._egress_admitted(self):  # noqa: SLF001
+                return
+            if self._closed.is_set():
+                return
+            if isinstance(frame, _StagedTeamRestoreAck):
+                # Last check at emission (#4939): a grant or custody change since the
+                # reply was staged strips the restore slot, never the whole ack.
+                self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])  # noqa: SLF001
+            payload = self.codec.seal(frame)
+            self.sock.sendall(payload)
+            self.bytes_out += len(payload)
+            self.frames_out += 1
+            if stream_action == "closed":
+                self.retire_egress(stream_id)  # reliable FIFO tail precedes its notice
+        finally:
+            with self._terminal_lock:
+                self._handoff = None
+                settled = self._mark_settled()
+            if settled:
+                self.server._forget_settled_transport(self)  # noqa: SLF001
 
     def request(
         self, frame: dict[str, Any], *, timeout: float | None = None
@@ -6842,6 +6930,9 @@ class RelayServer:
         self._suspect_endpoints: dict[str, set[str]] = {}
         self.links: dict[str, PeerLink] = {}
         self._links_lock = threading.RLock()
+        # Object identity, not the routable link id: closing or displaced transports
+        # can still own a handoff after their route is gone. Only settlement prunes it.
+        self._transports: dict[int, PeerLink] = {}
         #: How many inviter ceremonies are PARKED on this relay right now (from the
         #: listener's entry to its exit) — the count :data:`PAIR_PARKED_CEREMONY_CAP`
         #: bounds. A plain int under its own lock: the listener runs one thread per
@@ -9297,6 +9388,8 @@ class RelayServer:
             _close_quietly(link.sock)
             return "unverified_link"
         displaced: PeerLink | None = None
+        start_error: BaseException | None = None
+        owns_close = False
         with self._links_lock:
             refusal = self._refusal_reason(link.network_id)
             if not refusal and outbound:
@@ -9337,6 +9430,10 @@ class RelayServer:
                 )
             if not refusal:
                 self.links[link.link_id] = link
+                # Reduced servers used for admission/close checks have no writer.
+                transports = getattr(self, "_transports", None)
+                if transports is not None:
+                    transports[id(link)] = link
                 # Publish the connected transition BEFORE starting the reader and
                 # while holding the same lock link_closed uses for its loss. A
                 # reader may close immediately; admission must not erase that newer
@@ -9344,11 +9441,17 @@ class RelayServer:
                 self.redial.connected(link.device_id)
                 try:
                     link.start()
-                except BaseException:
-                    # A LINK IN THE TABLE IS A LINK THAT IS RUNNING, and the caller is
-                    # about to unwind: leave neither half of that behind.
+                except BaseException as exc:
+                    # A partially started transport is still tracked, but must not
+                    # become routable. The terminal owner shuts it down outside this lock.
                     del self.links[link.link_id]
-                    raise
+                    owns_close = link._claim_close()  # noqa: SLF001
+                    start_error = exc
+        if start_error is not None:
+            if owns_close:
+                link._shutdown_transport()  # noqa: SLF001
+                self.link_closed(link, "error")
+            raise start_error
         if refusal:
             _close_quietly(link.sock)
         else:
@@ -9598,9 +9701,14 @@ class RelayServer:
         except Exception:  # noqa: BLE001 — see the docstring
             return
 
+    def _forget_settled_transport(self, link: PeerLink) -> None:
+        with self._links_lock:
+            self._transports.pop(id(link), None)
+
     def link_closed(self, link: PeerLink, reason: str) -> None:
         with self._links_lock:
-            self.links.pop(link.link_id, None)
+            if self.links.get(link.link_id) is link:
+                del self.links[link.link_id]
             # Last-live-link selection and the transition are ONE ownership
             # decision: admission of a replacement cannot interleave and then be
             # overwritten by a delayed loss for the old link.
@@ -9618,9 +9726,11 @@ class RelayServer:
         # Closing the viewer socket is what hands the viewer its reconnect; the
         # owner side ends its dial to the runtime (never the runtime itself).
         with self._streams_lock:
-            riding = [sid for sid, stream in self._streams.items() if stream.link is link]
-        for stream_id in riding:
-            self._close_stream(stream_id, notify_peer=False, cause="no-peer-link")
+            riding = [stream for stream in self._streams.values() if stream.link is link]
+        for stream in riding:
+            self._close_stream(
+                stream.stream_id, notify_peer=False, cause="no-peer-link", expected=stream
+            )
         # ONLY A DEVICE WITH NO OTHER LIVE LINK IS "LOST": a duplicate or replaced
         # link closing beside a healthy one must not start a reconnect story, and
         # a relay that is stopping redials nothing.
@@ -14589,6 +14699,17 @@ class RelayServer:
             )
         except session_dial.OwnerUnreachable as exc:
             raise MeshRefusal("session_unreachable", str(exc)) from exc
+        # THE GRANT AT THE MOMENT THE STREAM WOULD START, from the same validated read the
+        # writer uses for every frame. The authoriser decided this open an instant ago;
+        # this closes the gap to the first byte, and a refusal here costs no stream entry
+        # and no audit row (nothing opened).
+        if not self._egress_admitted(link):
+            dial.close()
+            raise MeshRefusal(
+                "not_authorised",
+                f"{self._peer_label(link.device_id)} may not do that here (it does not hold "
+                "the 'view' capability)",
+            )
         stream = _Stream(
             stream_id=stream_id,
             session_id=session_id,
@@ -14597,13 +14718,29 @@ class RelayServer:
             dial=dial,
         )
         with self._streams_lock:
+            if stream_id in self._streams or not link.register_egress(stream_id):
+                dial.close()
+                raise MeshRefusal("session_unreachable", "the stream could not be opened")
+            # Publish only after the open row. Link cleanup takes this same lock,
+            # so it can never report a close before this accepted open.
+            self.audit.record(
+                AuditEvent(
+                    event="session_stream_opened",
+                    actor=link.device_id,
+                    subject=session_id,
+                    outcome="ok",
+                    network_id=link.network_id,
+                    epoch=link.epoch,
+                    detail={"stream": stream_id, "peer": link.device_id, "role": "owner"},
+                )
+            )
             self._streams[stream_id] = stream
-        # The welcome goes back as the stream's first frame. It is queued BEFORE
-        # this handler's ack, and that is safe rather than an ordering bug: the
-        # opening relay buffers every push until it has written its own ack to
-        # its viewer (see _Stream.pending), so the viewer still reads the
-        # response to stream_open first.
-        link.send({"op": "net_stream", "action": "push", "stream": stream_id, "frame": welcome})
+        # The opening relay holds pushes until it writes its own ack. The owner
+        # writer applies the same current View check to this welcome as to the tail.
+        if not self._stream_send(stream, welcome or {}):
+            self._close_stream(stream_id, notify_peer=False, cause="no-peer-link", expected=stream)
+            link.retire_egress(stream_id)  # nothing for this open entered the FIFO
+            raise MeshRefusal("session_unreachable", "the stream could not be opened")
         stream.pump = threading.Thread(
             target=self._stream_pump,
             args=(stream,),
@@ -14611,17 +14748,6 @@ class RelayServer:
             daemon=True,
         )
         stream.pump.start()
-        self.audit.record(
-            AuditEvent(
-                event="session_stream_opened",
-                actor=link.device_id,
-                subject=session_id,
-                outcome="ok",
-                network_id=link.network_id,
-                epoch=link.epoch,
-                detail={"stream": stream_id, "peer": link.device_id, "role": "owner"},
-            )
-        )
         return {"stream": stream_id, "session_id": session_id, "opened": True}
 
     def _accept_stream_frame(
@@ -14679,6 +14805,74 @@ class RelayServer:
             ) from exc
         return {"stream": stream_id, "delivered": True}
 
+    def _egress_admitted(self, link: PeerLink) -> bool:
+        """Only one explicit current View grant on the authenticated link's network.
+
+        Decoding repairs missing and malformed fields. Read the raw record instead
+        so undecidable authority drops the push, without resetting any transport.
+        """
+        try:
+            if not link.alive or not link.peer_verified or link.phase != "member":
+                return False
+            network_id, device_id = link.network_id, link.device_id
+            if not (isinstance(network_id, str) and network_id):
+                return False
+            if not (isinstance(device_id, str) and device_id):
+                return False
+            data = self.store_view.raw_network(network_id)
+            if not isinstance(data, dict) or data.get("network_id") != network_id:
+                return False
+            epoch = data.get("epoch")
+            if type(epoch) is not int or type(link.epoch) is not int or epoch != link.epoch:
+                return False
+            members = data.get("members")
+            if not isinstance(members, list):
+                return False
+            burned = data.get("removed_ids", [])
+            if not isinstance(burned, list) or not all(isinstance(i, str) for i in burned):
+                return False
+            rows: list[dict[str, Any]] = []
+            for row in members:
+                if not isinstance(row, dict) or not isinstance(row.get("device_id"), str):
+                    return False
+                aliases = row.get("previous_ids", [])
+                if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+                    return False
+                if row["device_id"] == device_id or device_id in aliases:
+                    rows.append(row)
+            if device_id in burned or len(rows) != 1:
+                return False
+            member = rows[0]
+            caps = member.get("capabilities")
+            if not isinstance(caps, list) or not all(type(c) is str for c in caps):
+                return False
+            lifecycle = member.get("lifecycle")
+            if lifecycle not in ("active", "provisioning", "draining", "expired"):
+                return False
+            if "removed_at" not in member:
+                return False
+            removed_at = member["removed_at"]
+            if removed_at is not None and (
+                isinstance(removed_at, bool) or not isinstance(removed_at, (int, float))
+            ):
+                return False
+            if removed_at is not None or lifecycle == "expired":
+                return False
+            return "view" in caps
+        except Exception:  # noqa: BLE001 — undecidable is never "allow"
+            return False
+
+    def _stream_send(self, stream: _Stream, frame: dict[str, Any]) -> bool:
+        """Queue only; the link writer admits each owner push before socket handoff."""
+        link = stream.link
+        return bool(
+            not stream.closed
+            and link is not None
+            and link.send(
+                {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
+            )
+        )
+
     def _stream_pump(self, stream: _Stream) -> None:
         """Push the owner's frames to the opening relay until either end goes."""
         from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES
@@ -14702,9 +14896,9 @@ class RelayServer:
                 and data.get("code") in TEAM_RESTORE_NOTICE_CODES
             ):
                 # The attach grant was captured at open. Use the current grant
-                # and owner scope, just as a fresh transcript read does. This
-                # isn't atomic with the send/transport queue and doesn't fence
-                # other stream frames (including the generic prompt reply).
+                # and owner scope, just as a fresh transcript read does. The link
+                # writer re-checks View for every push (``_egress_admitted``);
+                # this check adds the owner scope that the writer does not read.
                 try:
                     self.authorizer.check(
                         link.context,
@@ -14712,9 +14906,7 @@ class RelayServer:
                     )
                 except Refusal:
                     continue
-            if not link.send(
-                {"op": "net_stream", "action": "push", "stream": stream.stream_id, "frame": frame}
-            ):
+            if not self._stream_send(stream, frame):
                 break
         stream.closed = True
         # Tell the opening relay the owner is gone so its viewer stops waiting.
@@ -14727,7 +14919,7 @@ class RelayServer:
                     "reason": "owner-gone",
                 }
             )
-        self._drop_stream(stream.stream_id, cause="owner-gone")
+        self._close_stream(stream.stream_id, notify_peer=False, cause="owner-gone", expected=stream)
 
     # -- the opening relay's half of a stream --------------------------------
 
@@ -15178,20 +15370,6 @@ class RelayServer:
         self._close_stream(stream_id, notify_peer=False, cause="peer-closed")
         return True
 
-    def _drop_stream(self, stream_id: str, *, cause: str) -> None:
-        """Forget a stream without touching either socket, and REPORT the close.
-
-        ``cause`` is required rather than defaulted: this path ends a pipe that
-        existed, so it always has a reason to name, and the default it used to carry
-        is what let a call site report a close for a stream that never opened
-        (agent review round 2, MAJOR 1). A caller with no pipe to report wants
-        :meth:`_discard_unopened_stream`.
-        """
-        with self._streams_lock:
-            stream = self._streams.pop(stream_id, None)
-        if stream is not None:
-            self._report_stream_closed(stream, cause)
-
     def _discard_unopened_stream(self, stream_id: str) -> None:
         """Forget a stream that was never OPENED: no row, because no pipe existed.
 
@@ -15208,7 +15386,7 @@ class RelayServer:
     def _report_stream_closed(self, stream: "_Stream", cause: str) -> None:
         """The close half of ``session_stream_opened``, once per stream.
 
-        THE POP IS THE GATE: ``_close_stream`` and ``_drop_stream`` both remove the
+        THE POP IS THE GATE: ``_close_stream`` removes the
         stream from the table, and only the call that actually removed it reports,
         so a stream's open and close counts balance without a "reported" flag to
         keep in step.
@@ -15252,7 +15430,14 @@ class RelayServer:
             )
         )
 
-    def _close_stream(self, stream_id: str, *, notify_peer: bool = True, cause: str = "") -> None:
+    def _close_stream(
+        self,
+        stream_id: str,
+        *,
+        notify_peer: bool = True,
+        cause: str = "",
+        expected: _Stream | None = None,
+    ) -> None:
         """End one stream: close what this device opened, and only that.
 
         QUIT SAFETY LIVES HERE. Closing the viewer's stream closes the peer
@@ -15276,9 +15461,10 @@ class RelayServer:
         (``_op_stream``'s close branch and ``route_stream_closed``).
         """
         with self._streams_lock:
-            stream = self._streams.pop(stream_id, None)
-        if stream is None:
-            return
+            stream = self._streams.get(stream_id)
+            if stream is None or (expected is not None and stream is not expected):
+                return
+            del self._streams[stream_id]
         stream.closed = True
         if stream.dial is not None:
             stream.dial.close()
@@ -17404,17 +17590,57 @@ class RelayServer:
         and no rotation — the change is this device's decision about this device
         (see :func:`set_member_capabilities`).
         """
-        resolved = self._require_network(str(frame.get("network") or ""))
-        with store.mutate(resolved.network_id, self.root) as record:
+        network = str(frame.get("network") or "")
+        resolved = self._require_network(network)
+        device_id = str(frame.get("device_id") or "")
+        revoke = [str(item) for item in frame.get("revoke") or []]
+        targets: list[PeerLink] = []
+        owned: list[PeerLink] = []
+        # Same lock order as panic: links -> record. Admission takes the links
+        # lock too, so a transport is either in this cutoff or admitted after the save.
+        # No shutdown, writer wait, or cleanup callback runs under either lock.
+        with self._links_lock, store.mutate(resolved.network_id, self.root) as record:
+            if record.network_id != resolved.network_id:
+                raise MeshRefusal(
+                    "unknown_network", f"this device is not in a network called {network!r}"
+                )
+            member = record.member(device_id) if "view" in revoke else None
             change = set_member_capabilities(
                 record,
-                device_id=str(frame.get("device_id") or ""),
+                device_id=device_id,
                 grant=[str(item) for item in frame.get("grant") or []],
-                revoke=[str(item) for item in frame.get("revoke") or []],
+                revoke=revoke,
             )
             if change.changed:
                 store.save(record, self.root)
-                self.audit.record(capability_change_event(record, change))
+            if member is not None:
+                ids = {member.device_id, *member.previous_ids}
+                withdrawn = "view" in change.removed
+                for link in self._transports.values():
+                    if link.network_id != record.network_id:
+                        continue
+                    if (
+                        withdrawn
+                        and link.device_id in ids
+                        and record.member(link.device_id) is member
+                    ):
+                        link._view_retirement = member.device_id  # noqa: SLF001
+                        if link._claim_close():  # noqa: SLF001
+                            owned.append(link)
+                    if link._view_retirement in ids:  # noqa: SLF001
+                        targets.append(link)
+
+        # Shut every owned socket down before waiting on any of them. A terminal
+        # link owned by a concurrent close remains in targets until it settles.
+        deadline = time.monotonic() + EGRESS_QUIESCE_S
+        for link in owned:
+            link._shutdown_transport()  # noqa: SLF001
+        incomplete = sum(not link.wait_settled(deadline) for link in targets)
+        if change.changed:
+            self.audit.record(capability_change_event(record, change))
+        for link in owned:
+            self.link_closed(link, "view-revoked")
+
         return {
             "network_id": record.network_id,
             "network": record.name,
@@ -17423,6 +17649,7 @@ class RelayServer:
             "removed": list(change.removed),
             "capabilities": list(change.capabilities),
             "changed": change.changed,
+            "view_retirement_verified": not incomplete,
         }
 
     def _ctl_identity_name(self, frame: dict[str, Any]) -> dict[str, Any]:
