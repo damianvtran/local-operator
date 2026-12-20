@@ -52268,7 +52268,7 @@ class OperatorApp(App[None]):
             status=_status_line(
                 _reauth_status(
                     statuses,
-                    auth_store=self._providers.auth_store if self._providers is not None else None,
+                    auth_store=getattr(self._providers, "auth_store", None),
                 ),
                 note,
                 _catalogue_status(statuses),
