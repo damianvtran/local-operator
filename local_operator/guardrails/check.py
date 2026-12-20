@@ -1277,7 +1277,7 @@ def _operator_only_ledger_fact(path: str, ctx: CallContext, verdict: Verdict) ->
         and verdict.targets[0].registered_open_worktree == path
     ):
         try:
-            exact = prov.exact_record(path, ctx.session_id)
+            exact = prov.exact_record(path, ctx.session_id, worktree_generation=True)
         except Exception:  # noqa: BLE001 — optional attribution must never prevent review
             logger.debug("guardrail: worktree creation unreadable", exc_info=True)
             exact = None

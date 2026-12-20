@@ -241,13 +241,52 @@ async def test_open_pr_refusal_stays_critical_and_distinct_from_ignored_hold(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["worktree", "legacy", "container", "unrelated-companion"])
 async def test_open_pr_reports_creation_without_counting_it(
-    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, row: str
 ) -> None:
     from local_operator.guardrails.review import System1ReviewRequest
 
-    wt = _branch_tree(home, repo, "review", creator=ME)
-    assert prov.exact_record(str(wt), ME) is not None
+    def add(path: Path, branch: str, creator: str) -> list[str]:
+        args = ["worktree", "add", "-q", "-b", branch, str(path), "origin/main"]
+        pending = prov.plan_creations(shlex.join(["git", *args]), cwd=str(repo), env=_env(home))
+        _git(*args, cwd=repo)
+        if pending is None:
+            return []
+        return prov.commit_creations(pending, session_id=creator, env=_env(home), scratchpad=None)
+
+    wt = repo / ".worktrees" / "review"
+    wt.parent.mkdir()
+    if row == "legacy":
+        _branch_tree(home, repo, "review", creator=ME)  # Directory row only.
+    elif row == "worktree":
+        assert str(wt / ".git") in add(wt, "fix/review", ME)
+    else:
+        # The topmost new parent gets kind=worktree too. Moving the nested
+        # checkout leaves the same directory available for somebody else's add.
+        nested = wt / "nested"
+        assert str(wt) in add(nested, "fix/nested", ME)
+        directory = wt.stat()
+        stamp = prov.creation_stamp(directory)
+        _git("worktree", "move", str(nested), str(repo / "moved"), cwd=repo)
+        assert not add(wt, "fix/review", DONE)
+        assert directory.st_ino == wt.stat().st_ino
+        # Exercise the stable birth-time case on Linux's ctime-only stat, too.
+        original = prov.creation_stamp
+        monkeypatch.setattr(
+            prov,
+            "creation_stamp",
+            lambda st: stamp if os.path.samestat(st, directory) else original(st),
+        )
+        if row == "unrelated-companion":
+            prov.write_records(
+                [(str(wt / ".git"), prov.WORKTREE_GITFILE_KIND)],
+                owners=[ME],
+                creator=ME,
+                command="a later creation",
+            )
+    exact = prov.exact_record(str(wt), ME)
+    assert exact is not None and exact.path == str(wt)
     branches: list[str] = []
 
     def open_pr(repo: str, branch: str) -> list[prov.ForgeChange]:
@@ -276,9 +315,13 @@ async def test_open_pr_reports_creation_without_counting_it(
     for brief in ("\n".join(requests[0].facts), judge.prompts[0]):
         assert "open PR #4832" in brief, brief
         assert "history: not checked" in brief, brief
-        assert "ledger: this session created this worktree (not authorization)" in brief
+        if row in ("worktree", "legacy"):
+            assert "ledger: this session created this worktree (not authorization)" in brief
+        else:
+            assert "ledger: not checked for ownership" in brief
+            assert "this session created this worktree" not in brief
         assert "no row for this session" not in brief and "no history evidence" not in brief
-        assert f"mkdir {wt}" not in brief
+        assert exact.command not in brief
 
 
 @pytest.mark.asyncio
