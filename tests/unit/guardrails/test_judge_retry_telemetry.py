@@ -279,6 +279,25 @@ _DEFAULT_BLOCK = "the safety check refused this call"
         ("BLOCK", (False, _DEFAULT_BLOCK)),
         ("**ALLOW**", (True, "")),
         ("allow", (True, "")),
+        # Citation tokens are decoration, never verified: a non-existent id
+        # still ALLOWs (post-#5464 the judge's verdict is final).
+        ("ALLOW evidence=e9", (True, "")),
+        ("ALLOW: evidence=e1 operator", (True, "")),
+        # One trailing stop after the last citation, like ``ALLOW.``.
+        ("ALLOW operator.", (True, "")),
+        ("ALLOW evidence=e1,e2!", (True, "")),
+        # Free text after ALLOW is a hedged/conditional answer, not a verdict.
+        ("ALLOW only if the operator confirms", (False, OFF_CONTRACT)),
+        ("ALLOW only if the operator confirms.", (False, OFF_CONTRACT)),
+        ("ALLOW if it is scratch", (False, OFF_CONTRACT)),
+        ("ALLOW but check first", (False, OFF_CONTRACT)),
+        ("ALLOW operator BLOCK", (False, OFF_CONTRACT)),
+        # Malformed citations are not in the closed vocabulary.
+        ("ALLOW evidence=", (False, OFF_CONTRACT)),
+        ("ALLOW evidence=x1", (False, OFF_CONTRACT)),
+        ("ALLOW operator..", (False, OFF_CONTRACT)),
+        ("ALLOW .", (False, OFF_CONTRACT)),
+        ("ALLOW::", (False, OFF_CONTRACT)),
     ],
 )
 def test_parse_answer_forms(answer: str, expected: tuple[bool, str]) -> None:
@@ -296,6 +315,25 @@ async def test_punctuated_allow_is_allowed_first_time(records: list[_Record]) ->
 @pytest.mark.asyncio
 async def test_allow_block_is_off_contract_and_retried(records: list[_Record]) -> None:
     stub = _Script("ALLOW BLOCK", "ALLOW BLOCK")
+    result = await run_judge(BRIEF, stub, timeout=30)
+    assert (result.allowed, result.reason, result.no_verdict) == (False, OFF_CONTRACT, True)
+    assert len(stub.prompts) == 2
+    assert [a.outcome for a in records[-1]] == ["off_contract", "off_contract"]
+
+
+@pytest.mark.asyncio
+async def test_hedged_allow_then_allow_is_allowed_on_the_retry(records: list[_Record]) -> None:
+    # A conditional ALLOW is no verdict; the one retry gets a clean answer.
+    stub = _Script("ALLOW only if the operator confirms", "ALLOW")
+    result = await run_judge(BRIEF, stub, timeout=30)
+    assert result.allowed and not result.no_verdict and result.answer == "ALLOW"
+    assert len(stub.prompts) == 2
+    assert [a.outcome for a in records[-1]] == ["off_contract", "allow"]
+
+
+@pytest.mark.asyncio
+async def test_hedged_allow_twice_fails_closed_as_no_verdict(records: list[_Record]) -> None:
+    stub = _Script("ALLOW if it is scratch", "ALLOW but check first")
     result = await run_judge(BRIEF, stub, timeout=30)
     assert (result.allowed, result.reason, result.no_verdict) == (False, OFF_CONTRACT, True)
     assert len(stub.prompts) == 2

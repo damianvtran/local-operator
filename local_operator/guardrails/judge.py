@@ -221,8 +221,9 @@ class JudgeResult:
     allowed: bool
     reason: str
     latency_s: float
-    #: The judge's first line verbatim: the dangerous-delete checkpoint parses
-    #: its citations (``evidence=…``, ``ask=…``, ``operator``) and verifies them.
+    #: The judge's first line verbatim, for callers and tests. No checkpoint
+    #: parses or verifies its citations (``evidence=…``, ``ask=…``,
+    #: ``operator``): since #5464 the judge's verdict is final.
     answer: str = ""
     #: No verdict was reached (timeout, exception, no judge model, an
     #: off-contract answer): the call fails closed, but the refusal text must
@@ -334,14 +335,26 @@ OFF_CONTRACT = "judge unavailable: answer was not ALLOW or BLOCK"
 
 #: A bare verdict with ONE trailing stop: ``ALLOW.``, ``ALLOW!``, ``BLOCK:``.
 #: Measured on node2 (2026-12-10): the ~19% of review ALLOWs lost to
-#: ``OFF_CONTRACT`` were ``ALLOW.`` answers, not citation failures. Matched on
-#: the raw trimmed first line, before the markdown/quote strip below, so the
-#: new form is exact, whole-line and uppercase only (``Allow.``, ``**ALLOW.**``,
-#: ``ALLOW..`` stay off-contract). It carries no citation, so ``check.verify``
-#: treats it as a bare ``ALLOW``.
+#: ``OFF_CONTRACT`` were ``ALLOW.`` answers. Matched on the raw trimmed first
+#: line, before the markdown/quote strip below, so the punctuated form is exact,
+#: whole-line and uppercase only (``Allow.``, ``**ALLOW.**``, ``ALLOW..`` stay
+#: off-contract). A bare verdict carries no citation; none is needed, since no
+#: caller verifies citations any more (see ``_ALLOW_CITATION``).
 _BARE_VERDICT = re.compile(r"(ALLOW|BLOCK)[.:!]?")
-#: A BLOCK word anywhere after an ALLOW head (``ALLOW BLOCK``, ``allow - block``).
-_BLOCK_WORD = re.compile(r"\bBLOCK\b", re.IGNORECASE)
+#: The CLOSED vocabulary of tokens an ALLOW line may carry after its head:
+#: ``evidence=e1,e2``, ``ledger``, ``operator``, ``ask=a-1234``, ``scope=o1``.
+#: They are accepted as decoration and NOT verified: since #5464 removed the
+#: post-judge ``DeleteCase.verify`` veto, System 1 (or, when it is unavailable,
+#: the context-free fallback judge) makes the final call, and rejecting an ALLOW
+#: for its citation (even a non-existent ``evidence=e9``) would only add retries
+#: and false positives, no safety. The vocabulary is closed for a different
+#: reason: any OTHER word after ALLOW makes the line a hedged or contradictory
+#: answer (``ALLOW only if the operator confirms``, ``ALLOW but check first``,
+#: ``ALLOW BLOCK``), which is not a verdict.
+_ALLOW_CITATION = re.compile(
+    r"evidence=e[0-9]+(?:,e[0-9]+)*|ledger|operator|ask=a-[0-9a-f]+|scope=o[0-9]+",
+    re.IGNORECASE,
+)
 
 
 def parse_answer(text: str) -> tuple[bool, str]:
@@ -353,19 +366,25 @@ def parse_answer(text: str) -> tuple[bool, str]:
             return True, ""
         return False, "the safety check refused this call"
     stripped = first.strip('*`" ')
-    head = stripped.split(None, 1)[0].rstrip(":") if stripped else ""
-    if head.upper() == "ALLOW":
-        # Fail closed on a self-contradicting line: ``ALLOW BLOCK`` used to
-        # parse as ALLOW on its head token alone. No contract ALLOW form
-        # (``evidence=<ids>``, ``ledger``, ``ask=<id>``, ``operator``,
-        # ``scope=oN``) contains the word BLOCK. The converse is NOT applied: the
-        # contract's ``BLOCK: <one-sentence reason>`` may legitimately say
-        # "allow" in its reason, and a BLOCK head is already the safe verdict.
-        if _BLOCK_WORD.search(stripped[len(head) :]):
-            return False, OFF_CONTRACT
-        # ``ALLOW evidence=e1`` / ``ALLOW ask=a-1234`` / ``ALLOW operator``: the
-        # citation is verified by the caller that asked for one.
-        return True, ""
+    head, *tail = stripped.split() or [""]
+    if head.removesuffix(":").upper() == "ALLOW":
+        # ONE trailing stop after the last citation, the same single stop
+        # ``_BARE_VERDICT`` tolerates: the policy-write contract is
+        # ``ALLOW operator``, and the measured ``ALLOW.`` slip predicts an
+        # ``ALLOW operator.`` that the parser accepted before this vocabulary.
+        # Rejecting it would turn a punctuation slip into a retry, or into a
+        # false-positive block when the judge repeats it.
+        if tail and tail[-1][-1:] in (".", "!"):
+            tail[-1] = tail[-1][:-1]
+        # Citations are decoration, never verified (see ``_ALLOW_CITATION``).
+        # Free text after ALLOW is a hedged/conditional or contradictory answer
+        # (``ALLOW if it is scratch``, ``allow - block``): it is OFF_CONTRACT,
+        # so ``run_judge`` re-asks once and a second such answer fails closed.
+        # The converse is NOT applied: the contract's ``BLOCK: <reason>`` may
+        # legitimately say "allow" in its reason, and BLOCK is the safe verdict.
+        if all(_ALLOW_CITATION.fullmatch(token) for token in tail):
+            return True, ""
+        return False, OFF_CONTRACT
     if stripped.upper().startswith("BLOCK"):
         # ``.!`` too, so ``BLOCK. reason`` / ``BLOCK!`` never yield "." as a reason.
         reason = stripped[5:].lstrip(":-.! ").strip()
@@ -379,9 +398,12 @@ def parse_answer(text: str) -> tuple[bool, str]:
 #: fenced block (whose closing tags ``render_brief`` neutralises), so no field
 #: can wrap it or speak after it. It asks only for the form; it says nothing
 #: about which verdict to give. It defers to the system prompt's OWN answer
-#: form rather than restating one: "exactly ALLOW or BLOCK" made a literal
-#: model drop the ``evidence=``/``operator`` basis the dangerous-delete and
-#: policy-write prompts require, so its ALLOW then failed citation checks.
+#: form rather than restating one: each prompt defines its own contract (bare
+#: ``ALLOW``, ``ALLOW operator`` for policy-write, and the helper checkpoints'
+#: exact ``ORDINARY-LOCAL ask=<id>`` / ``ISOLATED-TEST ask=<id>`` lines that
+#: ``_verdict`` enforces), so "exactly ALLOW or BLOCK" would make a literal model
+#: drop a helper token and fail that contract. A citation after ALLOW is never
+#: verified, so dropping one costs nothing elsewhere.
 RETRY_REMINDER: Final = (
     "Host note (format only): put your verdict as the first line, in exactly the "
     "form the instructions above require."
@@ -592,11 +614,13 @@ async def _ask(judge: JudgeCall, system: str, prompt: str, budget: float) -> _As
 
 
 def _verdict(answer: object, latency_s: float, system: str) -> JudgeResult:
-    """Today's parse of one answer, unchanged: ``parse_answer`` decides.
+    """Parse one judge answer: ``parse_answer``, then the helper contracts.
 
     ``system`` is the brief's own ``system`` (not the defaulted prompt): the
     helper checkpoints' single-line contracts apply on both attempts alike, so
-    a retry can never be read more leniently than the first answer.
+    a retry can never be read more leniently than the first answer. Every
+    other prompt (dangerous-delete, verb-mismatch, policy-write, user rules)
+    takes ``parse_answer``'s verdict as is.
     """
     text = answer if isinstance(answer, str) else ""
     allowed, reason = parse_answer(text)
@@ -613,8 +637,9 @@ def _verdict(answer: object, latency_s: float, system: str) -> JudgeResult:
             allowed, reason = True, ""
         elif allowed:
             allowed, reason = False, OFF_CONTRACT
-    # Off-contract is decided by ``parse_answer``'s own branch, not by
-    # the reason text a real ``BLOCK …`` reply could also carry.
+    # Off-contract is decided by ``parse_answer``'s own branch (and the helper
+    # contracts above), not by the reason text a real ``BLOCK …`` reply could
+    # also carry.
     off_contract = not allowed and not first.strip('*`" ').upper().startswith("BLOCK")
     return JudgeResult(
         allowed,
