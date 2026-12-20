@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "web_search",
-  "history_sha256": "899237375cb5d7b838457edc29e06c924997212f853dc2809a762cff31258eb1",
+  "history_sha256": "8fd67b246ba4a976ca6ba2447d39753c0646bbc065cc7d468a55a352982d91c7",
   "entries": [
     {
       "locale": "hi",
@@ -178,6 +178,102 @@
       },
       "status": "pending-independent-audit",
       "note": "PR #4832 review round 2: keys moved from the English-only web_search.keenable namespace into web_search. Changing the en source hash stales prior passed rows. This receipt is an honest pending entry, not a manufactured pass."
+    },
+    {
+      "locale": "hi",
+      "namespace": "web_search",
+      "source_sha256": "dd7c005e06a95c7ae76dd7a6fded000f7dc76c9d013b602f4026f47ed1fd85f7",
+      "context_sha256": "e538b43d69385b8731c6611cc0b77a06eb2b9878ae707c81371d86eb752ea42a",
+      "target_sha256": "f633ee5be51278ab921b307b21c1cb23018fb191fef3143a359e6d0b6bf4a0b7",
+      "round": "maintainer safety copy audit",
+      "base_commit": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d",
+      "head_commit": "6d2ca8d8661a54638e0fd11f7b0ef50ed999f02c",
+      "keys_audited": 12,
+      "audited_keys": [
+        "web_search.keenable.selection_notice",
+        "web_search.keenable.not_listed",
+        "web_search.keenable.detail",
+        "web_search.keenable.setup",
+        "web_search.keenable.state_opt_in",
+        "web_search.keenable.meaning_opt_in",
+        "web_search.keenable.refusal_unlisted",
+        "web_search.keenable.stored_api_key",
+        "web_search.keenable.confirm_title",
+        "web_search.keenable.confirm_button",
+        "web_search.keenable.cancel_button",
+        "web_search.keenable.change_cancelled"
+      ],
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "555c9f6054bb",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "date_source": "translation commit, local date (2026-12-19T23:05:41-05:00)",
+        "model_kind": "translator identity and model supplied by delegating manager; session report identifies this head",
+        "fallback": "not reported to auditor"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "7748a1112853",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "Independent primary audit of all 12 web_search.keenable.* additions against en, English context sidecar, glossary and locale guide. Static JSON and Rich width checks only; no fork code run.",
+        "finding_detail": "No translation findings. Key parity, simple URL arguments, commands, literals, punctuation and bidi control checks passed. No plural/select forms.",
+        "style": "आप; polite imperatives; ।; Latin API name and commands",
+        "widths_cells": {
+          "web_search.keenable.state_opt_in": 6,
+          "web_search.keenable.confirm_title": 22,
+          "web_search.keenable.confirm_button": 14,
+          "web_search.keenable.cancel_button": 6
+        }
+      },
+      "status": "passed",
+      "note": "#4832 maintainer safety audit: 12 Keenable additions at 6d2ca8d8661; 32 unchanged from d21f4fbc4ab. Logging, first keyless leg despite ZDR, overage billing, warnings, activation and disable steps pass. Static copy and fit only; not rendered QA or second sign-off."
+    },
+    {
+      "locale": "hi",
+      "namespace": "web_search",
+      "source_sha256": "dd7c005e06a95c7ae76dd7a6fded000f7dc76c9d013b602f4026f47ed1fd85f7",
+      "context_sha256": "e538b43d69385b8731c6611cc0b77a06eb2b9878ae707c81371d86eb752ea42a",
+      "target_sha256": "f633ee5be51278ab921b307b21c1cb23018fb191fef3143a359e6d0b6bf4a0b7",
+      "round": "maintainer safety copy audit 2",
+      "keys_audited": 12,
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "555c9f6054bb",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-20",
+        "role": "Maintainer translation pass per manager brief; external PR #4832 supplied the original catalogue text.",
+        "fallback": "not reported to auditor"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "0f9daab2b543",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "fallback": "none observed",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d..6d2ca8d8661a54638e0fd11f7b0ef50ed999f02c: web_search.keenable.*; disclosure, keyless first leg even with ZDR eligibility, default query/results logs, secrets/personal data, keyed overage, listing, refusal, disabling and cancellation. Read en/context, glossary, style, committed target and relevant consumers; static JSON, tokens, punctuation, URL substitution, bidi and Rich cell checks only.",
+        "nonblocking": [
+          {
+            "severity": "MINOR",
+            "key": "web_search.keenable.detail",
+            "current_excerpt": "मुफ़्त मासिक कोटे से ज़्यादा, कुंजी से की गई सर्च पर शुल्क लगता है।",
+            "suggested_excerpt": "मुफ़्त मासिक कोटा पार करने के बाद कुंजी से की गई सर्च पर शुल्क लगता है।",
+            "reason": "Avoid separating the threshold from the charged searches with a comma."
+          }
+        ]
+      },
+      "status": "passed",
+      "note": "Second independent safety-copy audit, #4832 @ 6d2ca8d8661: 12 Keenable keys. Source/JSON checks only, not live QA. polite imperatives; Latin commands and identifiers; danda. MINOR detail: optional wording, no meaning change."
     }
   ]
 }
