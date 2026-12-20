@@ -825,7 +825,11 @@ def owned_record(
 
 
 def exact_record(
-    path: str, session_id: str, *, state_root: str | os.PathLike[str] | None = None
+    path: str,
+    session_id: str,
+    *,
+    state_root: str | os.PathLike[str] | None = None,
+    worktree_generation: bool = False,
 ) -> CreationRecord | None:
     """A family row recording EXACTLY ``path``, or its worktree ``.git`` file.
 
@@ -837,6 +841,10 @@ def exact_record(
     told the judge a peer's tree was this session's. Same family rule as
     ``owned_record`` (no kin), same generation proof: the directory's dev,
     ino and stamp (or its ``.git`` companion), or the ``.git`` file's own.
+
+    ``worktree_generation`` asks about the checkout itself. A directory can
+    keep its birth stamp while changing from the parent of a nested checkout
+    to a peer's checkout. Require its current Git file even on a stamp match.
     """
     if not session_id or not path:
         return None
@@ -866,6 +874,19 @@ def exact_record(
         if relation is None:
             continue
         rec = CreationRecord(*row[:8], relation=relation)
+        companions = gitfiles.get(row[8], {})
+        if worktree_generation:
+            if rec.path != real or rec.kind != "worktree":
+                continue
+            # write_records stamps one creation batch together. A later row
+            # under the same owner cannot corroborate an earlier directory.
+            companion = companions.get(gitfile)
+            if companion is not None and (
+                companion.creator != rec.creator
+                or companion.created_at != rec.created_at
+                or companion.command != rec.command
+            ):
+                continue
         try:
             if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
                 st = os.lstat(gitfile)
@@ -878,10 +899,12 @@ def exact_record(
                         return rec
             elif rec.path == real and rec.kind not in ("symlink", WORKTREE_GITFILE_KIND):
                 st = os.stat(real)
-                if (st.st_dev, st.st_ino) == (rec.dev, rec.ino) and (
-                    (rec.stamp is not None and creation_stamp(st) == rec.stamp)
-                    or _gitfile_generation_holds(rec, gitfiles.get(row[8], {}))
-                ):
+                if (st.st_dev, st.st_ino) != (rec.dev, rec.ino):
+                    continue
+                if not worktree_generation and rec.stamp is not None:
+                    if creation_stamp(st) == rec.stamp:
+                        return rec
+                if _gitfile_generation_holds(rec, companions):
                     return rec
         except OSError:
             continue

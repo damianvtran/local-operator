@@ -240,6 +240,125 @@ async def test_open_pr_refusal_stays_critical_and_distinct_from_ignored_hold(
     assert "ignored files" not in result.text and PRESERVATION_TAIL not in result.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["worktree", "legacy", "container", "unrelated-companion"])
+async def test_open_pr_reports_creation_without_counting_it(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, row: str
+) -> None:
+    from local_operator.guardrails.review import System1ReviewRequest
+
+    def add(path: Path, branch: str, creator: str) -> list[str]:
+        args = ["worktree", "add", "-q", "-b", branch, str(path), "origin/main"]
+        pending = prov.plan_creations(shlex.join(["git", *args]), cwd=str(repo), env=_env(home))
+        _git(*args, cwd=repo)
+        if pending is None:
+            return []
+        return prov.commit_creations(pending, session_id=creator, env=_env(home), scratchpad=None)
+
+    wt = repo / ".worktrees" / "review"
+    wt.parent.mkdir()
+    if row == "legacy":
+        _branch_tree(home, repo, "review", creator=ME)  # Directory row only.
+    elif row == "worktree":
+        assert str(wt / ".git") in add(wt, "fix/review", ME)
+    else:
+        # The topmost new parent gets kind=worktree too. Moving the nested
+        # checkout leaves the same directory available for somebody else's add.
+        nested = wt / "nested"
+        assert str(wt) in add(nested, "fix/nested", ME)
+        directory = wt.stat()
+        stamp = prov.creation_stamp(directory)
+        _git("worktree", "move", str(nested), str(repo / "moved"), cwd=repo)
+        assert not add(wt, "fix/review", DONE)
+        assert directory.st_ino == wt.stat().st_ino
+        # Exercise the stable birth-time case on Linux's ctime-only stat, too.
+        original = prov.creation_stamp
+        monkeypatch.setattr(
+            prov,
+            "creation_stamp",
+            lambda st: stamp if os.path.samestat(st, directory) else original(st),
+        )
+        if row == "unrelated-companion":
+            prov.write_records(
+                [(str(wt / ".git"), prov.WORKTREE_GITFILE_KIND)],
+                owners=[ME],
+                creator=ME,
+                command="a later creation",
+            )
+    exact = prov.exact_record(str(wt), ME)
+    assert exact is not None and exact.path == str(wt)
+    branches: list[str] = []
+
+    def open_pr(repo: str, branch: str) -> list[prov.ForgeChange]:
+        branches.append(branch)
+        return [prov.ForgeChange(4832, "open", "")]
+
+    monkeypatch.setattr(prov, "_gh_prs", open_pr)
+    requests: list[System1ReviewRequest] = []
+
+    class Unavailable:
+        async def review(self, request: System1ReviewRequest, *, timeout_s: float) -> None:
+            requests.append(request)
+
+    judge = _Judge()
+    result = await check_tool_call(
+        "bash",
+        {"command": f"git -C {repo} worktree remove -- {wt}"},
+        CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME),
+        settings=GuardSettings(),
+        system1=Unavailable(),
+        judge=judge,
+    )
+    assert result is not None and result.blocked and result.risk == "critical", result
+    assert branches == ["fix/review"]
+    assert len(requests) == len(judge.prompts) == 1
+    for brief in ("\n".join(requests[0].facts), judge.prompts[0]):
+        assert "open PR #4832" in brief, brief
+        assert "history: not checked" in brief, brief
+        if row in ("worktree", "legacy"):
+            assert "ledger: this session created this worktree (not authorization)" in brief
+        else:
+            assert "ledger: not checked for ownership" in brief
+            assert "this session created this worktree" not in brief
+        assert "no row for this session" not in brief and "no history evidence" not in brief
+        assert exact.command not in brief
+
+
+@pytest.mark.asyncio
+async def test_open_pr_does_not_credit_a_reused_path_or_its_container(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = repo / ".worktrees" / "reused"
+    wt.mkdir(parents=True)
+    _record(home, wt, creator=ME)
+    wt.rename(wt.with_name("previous"))
+    _branch_tree(home, repo, "reused", creator=DONE)
+    _record(home, wt.parent, creator=ME)
+    assert prov.exact_record(str(wt), ME) is None
+    monkeypatch.setattr(prov, "_gh_prs", lambda *_: [prov.ForgeChange(4832, "open", "")])
+    judge = _Judge()
+    result = await _check(home, f"git -C {repo} worktree remove -- {wt}", judge)
+    assert result.blocked and result.risk == "critical", result
+    assert "creation history: not checked; ledger: not checked" in judge.prompts[0]
+    assert "this session created this worktree" not in judge.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_mixed_review_distinguishes_unchecked_and_absent_creation(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _branch_tree(home, repo, "mixed", creator=ME)
+    other = home / "other"
+    other.mkdir()
+    monkeypatch.setattr(prov, "_gh_prs", lambda *_: [prov.ForgeChange(4832, "open", "")])
+    judge = _Judge()
+    result = await _check(home, f"git -C {repo} worktree remove -- {wt}; rm -rf {other}", judge)
+    assert result.blocked and result.risk == "critical", result
+    assert f"{wt}: creation history: not checked; ledger: not checked" in judge.prompts[0]
+    assert "this session created this worktree" not in judge.prompts[0]
+    assert "no history evidence; ledger: no row for this session" in judge.prompts[0]
+
+
 def test_unconditioned_cleanup_hold_keeps_general_guidance() -> None:
     """Holds with no recorded condition (dirty, protected, tracked deletions) keep their text."""
     from local_operator.guardrails.check import cleanup_hold_text

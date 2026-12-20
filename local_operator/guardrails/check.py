@@ -1265,13 +1265,37 @@ def ledger_record(
     return record
 
 
+def _operator_only_ledger_fact(path: str, ctx: CallContext, verdict: Verdict) -> str:
+    """Don't turn a skipped ownership check into evidence against the caller."""
+    from local_operator.guardrails import provenance as prov
+
+    # Only the exact plain route proves registration. Report creation, never
+    # a covering container, a relative's row, the command or a grant of authority.
+    if (
+        not ctx.eval_delete_paths
+        and len(verdict.targets) == 1
+        and verdict.targets[0].registered_open_worktree == path
+    ):
+        try:
+            exact = prov.exact_record(path, ctx.session_id, worktree_generation=True)
+        except Exception:  # noqa: BLE001 — optional attribution must never prevent review
+            logger.debug("guardrail: worktree creation unreadable", exc_info=True)
+            exact = None
+        if (
+            exact is not None
+            and exact.path == path
+            and exact.kind == "worktree"
+            and exact.creator == ctx.session_id
+        ):
+            return "ledger: this session created this worktree (not authorization)"
+    return "ledger: not checked for ownership"
+
+
 def _no_ledger_fact(
     path: str,
     session_id: str,
     stop: tuple[str, ...],
     state_roots: tuple[str, ...],
-    *,
-    checked: bool,
 ) -> str:
     """The judge's ledger fact when ``ledger_record`` found no counted row.
 
@@ -1280,7 +1304,6 @@ def _no_ledger_fact(
     there and only the content check voided it, so the judge read its own
     tree as someone else's. Every other gate is re-run unchanged; only the
     content check is skipped, and the wording says the row is not counted.
-    ``checked=False`` (an operator-only path) never had a row looked up.
 
     Only a row recording EXACTLY this path (or its worktree ``.git`` file) is
     named (review MAJOR-1, PR #5396): the covering row ``ledger_record``
@@ -1289,7 +1312,7 @@ def _no_ledger_fact(
     """
     from local_operator.guardrails import provenance as prov
 
-    if checked and ledger_record(path, session_id, stop, state_roots, contents=False) is not None:
+    if ledger_record(path, session_id, stop, state_roots, contents=False) is not None:
         exact = prov.exact_record(path, session_id)
         if exact is not None:
             return exact.voided_fact()
@@ -2498,7 +2521,7 @@ def _touch_traverses_symlink(path: str, resolved: str, roots: Sequence[str]) -> 
 
 
 def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
-    """Extract operator words, evidence and per-target facts for a HIGH delete."""
+    """Extract operator words, evidence and per-target facts for a flagged delete."""
     import glob as _glob
 
     from local_operator.guardrails import evidence as ev_mod
@@ -2526,9 +2549,8 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     for ranked in verdict.flagged_targets:
         t = ranked.target
         if ranked.risk is Risk.CRITICAL and t.path is not None and not t.opaque and not t.pattern:
-            # Reached only under an operator-authorised ``critical_override``.
-            # History can never vouch for a protected root: only the operator's
-            # own words naming it can (``operator`` / ``ask=`` citations).
+            # History and ledger citations cannot vouch for CRITICAL targets.
+            # Keep any display-only creation fact out of the authority checks.
             real = _safe_realpath(t.path)
             if real is not None:
                 operator_only.append(real)
@@ -2762,23 +2784,21 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                             "; own-created detached worktree: removal loses only this "
                             "session's uncommitted scratch"
                         )
-        ledger = (
-            record.ledger_fact()
-            if record
-            else _no_ledger_fact(
-                path,
-                ctx.session_id,
-                stop,
-                tuple(prot.state_roots),
-                checked=path not in operator_only,
+        if path in operator_only:
+            history = "creation history: not checked"
+            ledger = _operator_only_ledger_fact(path, ctx, verdict)
+        else:
+            history = "created by this session, its parents or its subagents: " + (
+                ", ".join(ids) if ids else "no history evidence"
             )
-        )
+            # Compaction can drop the creating calls while the ledger retains the row.
+            ledger = (
+                record.ledger_fact()
+                if record
+                else _no_ledger_fact(path, ctx.session_id, stop, tuple(prot.state_roots))
+            )
         facts.append(
-            f"{path}: created by this session, its parents or its subagents: "
-            + (", ".join(ids) if ids else "no history evidence")
-            # Live case 2026-11-11: compaction had dropped the creating calls,
-            # the ledger still had the row, and the judge was never told.
-            + f"; {ledger}"
+            f"{path}: {history}; {ledger}"
             + tree
             + f"; operator named it: {'yes (' + named + ')' if named else 'no'}"
             + (f"; {not_consent}" if not_consent else "")
