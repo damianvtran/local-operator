@@ -6,8 +6,10 @@ import copy
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -219,6 +221,102 @@ def test_relogin_during_optional_answer_never_sends_or_adopts_a_reply(rig, monke
     assert choices.answer(shown, yes=True, capability=True).status == "refused"
     assert calls == (["review"] if during == "review" else ["review", "sign"])
     assert choices.settings(TENANT).prompt is None and not srv.held
+
+
+@pytest.mark.parametrize("change", ["relogin", "rejoin"])
+def test_skip_is_durable_before_the_followup_read(rig, monkeypatch, change):
+    choices, srv = rig
+    read = srv.guard_status
+    observed = []
+
+    def interrupted(*args, **kwargs):
+        status = read(*args, **kwargs)
+        observed.append(json.loads(choices._read(TENANT)["skipped"]))
+        if change == "rejoin":
+            _refresh(choices.root, work.ACCOUNT, active=False)
+            _refresh(choices.root, work.ACCOUNT)
+        else:
+            _login(choices.root, work.ACCOUNT)
+        return status
+
+    for item in (opt.SAFETY, opt.AI):
+        shown = choices.settings(TENANT).prompt
+        assert shown.item == item
+        with monkeypatch.context() as patch:
+            patch.setattr(srv, "guard_status", interrupted)
+            assert choices.answer(shown, yes=False, capability=True).status == "skipped"
+        assert choices.settings(TENANT).prompt is None  # stale response was discarded
+        assert choices._read(TENANT)["state"] == c.PROMPT_SUPERSEDED
+        c.check_point(choices.root, boundary="tick", typed_choices=True)
+    assert observed == [[opt.SAFETY], sorted([opt.SAFETY, opt.AI])]
+    assert not choices.settings(TENANT).prompt and not choices.host.sticky(TENANT)
+    assert len(srv.grants) == 1 and not srv.held
+
+
+@pytest.mark.parametrize(
+    "winner,account",
+    [
+        ("refusal", work.ACCOUNT),
+        ("retirement", work.ACCOUNT),
+        ("unreadable", work.ACCOUNT),
+        ("unrelated", work.ACCOUNT),
+        ("refusal", "other-member"),
+    ],
+)
+def test_optional_relogin_retires_exact_mirror_before_unlink(rig, monkeypatch, winner, account):
+    choices, srv = rig
+    shown = choices.settings(TENANT).prompt
+    requested = approvals.load_record(shown.approval_id, root=choices.root)
+    assert requested["state"] == approvals.STATE_REQUESTED
+    locked = []
+    record_lock = approvals._record_lock
+
+    @contextmanager
+    def observe(approval_id, root):
+        with record_lock(approval_id, root):
+            locked.append((approval_id, choices._read(TENANT)))
+            yield
+
+    def snapshot(*args, **kwargs):
+        # Inert snapshots on either side of the record lock, not desktop actions.
+        if locked:
+            if winner == "unreadable":
+                raise OSError("unreadable mirror")
+            if winner == "unrelated":
+                return dict(requested, request_id="another-request")
+            if winner == "refusal":
+                return dict(requested, state=approvals.STATE_DENIED)
+        return copy.deepcopy(requested)
+
+    written = Mock()
+    monkeypatch.setattr(approvals, "_record_lock", observe)
+    monkeypatch.setattr(approvals, "_load_raw", snapshot)
+    monkeypatch.setattr(approvals, "_write_record", written)
+    monkeypatch.setattr(approvals, "_audit", Mock())
+    monkeypatch.setattr(consent_op, "file_mirror", lambda *a, **kw: "ap_next-card")
+    choices.refresh(TENANT, shown.org_display_name)
+    assert not locked and choices.settings(TENANT).prompt == shown
+    old = choices._read(TENANT)
+    _login(choices.root, account)
+    choices.refresh(TENANT, shown.org_display_name)
+    assert locked == [(shown.approval_id, old)]
+    if winner in ("unreadable", "unrelated"):
+        assert choices._read(TENANT) == old and not choices.settings(TENANT).prompt
+        written.assert_not_called()
+        return
+    current = choices.settings(TENANT).prompt
+    assert current.approval_id == "ap_next-card" and current.digest != shown.digest
+    if winner == "refusal":
+        written.assert_not_called()
+        same_owner = account == work.ACCOUNT
+        assert current.item == (opt.AI if same_owner else opt.SAFETY)
+        expected = [opt.SAFETY] if same_owner else []
+        assert json.loads(choices._read(TENANT)["skipped"]) == expected
+    else:
+        written.assert_called_once()
+        assert written.call_args.args[0]["state"] == approvals.STATE_WITHDRAWN
+        assert current.item == opt.SAFETY
+    assert len(srv.grants) == 1 and not srv.held and not choices.host.sticky(TENANT)
 
 
 def test_optional_declines_are_independent_and_missing_offer_is_not_a_grant(rig):

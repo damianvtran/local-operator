@@ -134,8 +134,14 @@ def retire_mirror(root: Path, row: PromptRow, *, reset_pending: bool = False) ->
     Unlike background settlement, any uncertainty must leave the queue link
     intact for retry. Nonterminal conflicts can still receive a desktop deny.
     """
+    from .optional_consent import Choice
+
     return _retire_link(
-        root, row.approval_id, lambda record: _matches_mirror(record, row), reset_pending
+        root,
+        row.approval_id,
+        lambda record: _matches_mirror(record, row),
+        reset_pending,
+        optional=isinstance(row, Choice),
     )
 
 
@@ -158,6 +164,8 @@ def _retire_link(
     approval_id: str,
     matches: Callable[[Mapping[str, Any]], bool],
     reset_pending: bool,
+    *,
+    optional: bool = False,
 ) -> bool:
     from local_operator.network import approvals as A
 
@@ -175,9 +183,11 @@ def _retire_link(
         A.withdraw(approval_id, requested_by=dict(_REQUESTED_BY), root=root, _check_record=check)
     except MeshRefusal as exc:
         if exc.code == "approval_withdraw_conflict":
-            # Only a durably pending reset already fences further decisions
-            # in prompt(). Otherwise leave a nonterminal conflict linked.
-            if not reset_pending and not A.is_terminal(state):
+            # A pending reset fences all decisions. Typed approvals also
+            # fence deny at approval time (require_deny_safe), so the signed
+            # grant's own refresh can advance to its sibling before returning.
+            deny_fenced = optional and state in (A.STATE_APPROVED, A.STATE_CONNECTING)
+            if not reset_pending and not deny_fenced and not A.is_terminal(state):
                 raise
             return state == A.STATE_DENIED
         if exc.code == "approval_expired":

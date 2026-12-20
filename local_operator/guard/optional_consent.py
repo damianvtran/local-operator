@@ -324,9 +324,12 @@ class OptionalConsent:
             return self._version(conn, tenant, binding)
 
     @staticmethod
-    def _view(saved: sqlite3.Row, base: dict[str, Any]) -> Settings:
+    def _view(saved: sqlite3.Row, base: dict[str, Any], *, linked: bool = False) -> Settings:
         data = json.loads(saved["snapshot"])
-        skipped = json.loads(saved["skipped"])
+        # Claims rotate the lease stamp and settlement can advance past the
+        # mirrored item. Only retirement needs the original filing identity.
+        source = data.get("mirror", saved) if linked else saved
+        skipped = json.loads(source["skipped"])
         epoch = base["namespace_epoch"]
 
         def row(card: dict[str, Any], stop: bool = False) -> Choice:
@@ -343,7 +346,7 @@ class OptionalConsent:
                 created_at=0,
                 state=saved["state"],
                 approval_id="" if stop else saved["approval_id"],
-                mirror_seq=int(saved["stamp"], 16),
+                mirror_seq=int(source["stamp"], 16),
                 namespace_epoch=epoch,
                 account_binding=data.get("account_binding"),
                 item=card["item"],
@@ -453,7 +456,6 @@ class OptionalConsent:
         status: Mapping[str, Any],
         *,
         review: bool = False,
-        skipped: str = "",
         version: RefreshVersion | None = None,
     ) -> None:
         version = version or self.pin_refresh(tenant)
@@ -476,29 +478,22 @@ class OptionalConsent:
         card_id = old["approval_id"] if old else ""
         state = consent_op.mirror_state(self.root, card_id)
         skip = set(json.loads(prev["skipped"])) if prev and not review else set()
-        if prev and not review and state == "denied":
-            prompt = self._view(prev, base).prompt
-            if prompt:
-                skip.add(prompt.item)
-        if skipped:
-            skip.add(skipped)
-        snapshot = json.dumps(data, sort_keys=True)
-        skips = json.dumps(sorted(skip))
+        prior = json.loads(prev["snapshot"]) if prev else {}
+        prior.pop("mirror", None)  # filing metadata is not part of the status response
         unchanged = (
             prev
             and prev["state"] == c.PROMPT_PENDING
-            and prev["snapshot"] == snapshot
-            and prev["skipped"] == skips
+            and prior == data
+            and prev["skipped"] == json.dumps(sorted(skip))
             and (
                 state in {"requested", "approved", "connecting"}
-                or not self.host._mirror_enabled
-                or not data["offers"]
+                if card_id
+                else not self.host._mirror_enabled or not data["offers"]
             )
         )
         stamp = secrets.token_hex(16)
         with closing(self.host.store.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(_TABLE)
             # Row equality includes snapshot (narrowing) and changed (renewal),
             # both of which can move without changing the member's stamp.
             if (
@@ -513,7 +508,19 @@ class OptionalConsent:
                 )
                 conn.commit()
                 return
+            if old and card_id:
+                # Like base consent, reserve the writer but do not write before
+                # taking the record lock: a desktop deny can still read this
+                # link. A mismatch or unreadable record leaves it for retry.
+                outgoing = self._view(old, base, linked=True).prompt
+                if not outgoing:
+                    return
+                if consent_op.retire_mirror(self.root, outgoing) and prev and not review:
+                    skip.add(outgoing.item)
+                if c._prompt_account(self.root, tenant) != binding.login:
+                    return
             if old is None:
+                conn.execute(_TABLE)
                 # Hand over once. Do not cancel a legacy offline stop or silently
                 # turn a declined safety card into a fresh prompt on upgrade.
                 if version.decision:
@@ -521,7 +528,6 @@ class OptionalConsent:
                         return
                     if not review:
                         skip.add(SAFETY)
-                        skips = json.dumps(sorted(skip))
                 conn.execute(
                     "DELETE FROM guard_optional_cards WHERE tenant=? AND card_key=?",
                     (tenant, KEYS[SAFETY]),
@@ -535,8 +541,8 @@ class OptionalConsent:
                 (
                     tenant,
                     identity,
-                    snapshot,
-                    skips,
+                    json.dumps(data, sort_keys=True),
+                    json.dumps(sorted(skip)),
                     c.PROMPT_PENDING,
                     "",
                     stamp,
@@ -544,8 +550,6 @@ class OptionalConsent:
                 ),
             )
             conn.commit()
-        if card_id and state == "requested":
-            self.host._withdraw_card(card_id)
         prompt = self.settings(tenant).prompt
         if self.host._mirror_enabled and prompt and prompt.mirror_seq == int(stamp, 16):
             try:
@@ -568,7 +572,6 @@ class OptionalConsent:
         org: str,
         *,
         review: bool = False,
-        skipped: str = "",
         stamp: str | None = None,
         account_binding: str | None = None,
     ) -> None:
@@ -592,7 +595,7 @@ class OptionalConsent:
                 status = c._call_guard_status(
                     transport, tenant, install_id=install, offers=c.TYPED_OPTIONAL_OFFERS
                 )
-                self.observe(tenant, org, status, review=review, skipped=skipped, version=version)
+                self.observe(tenant, org, status, review=review, version=version)
         except (
             Exception
         ):  # noqa: BLE001 -- a failed refresh must never retry an already submitted grant
@@ -602,9 +605,7 @@ class OptionalConsent:
         """A desktop no skips just this item. Never grant the next by implication."""
         shown = self.settings(tenant).prompt
         if shown and shown.approval_id == approval_id:
-            self.refresh(
-                tenant, shown.org_display_name, skipped=shown.item, stamp=f"{shown.mirror_seq:032x}"
-            )
+            self.refresh(tenant, shown.org_display_name, stamp=f"{shown.mirror_seq:032x}")
 
     def locked(self, tenant: str, approval_id: str) -> bool:
         row = self._read(tenant)
@@ -664,6 +665,11 @@ class OptionalConsent:
         if shown not in (view.stops if shown.removing else (view.prompt,)):
             return changed
         stamp = secrets.token_hex(16)
+        snapshot = json.loads(saved["snapshot"])
+        if saved["approval_id"]:
+            # Keep the exact request across interrupted claims and retries,
+            # including a Stop while a sibling's offer is still outstanding.
+            snapshot.setdefault("mirror", {"stamp": saved["stamp"], "skipped": saved["skipped"]})
         claimed_at = self.host._clock()
         with closing(self.host.store.connect()) as conn:
             # A status renewal can advance changed without moving the stamp or
@@ -672,16 +678,18 @@ class OptionalConsent:
             if not self.host._current(shown):
                 return changed
             if not conn.execute(
-                "UPDATE guard_optional SET state=?, stamp=?, changed=? WHERE tenant=? "
-                "AND stamp=? AND state='pending' AND snapshot=? AND changed=?",
+                "UPDATE guard_optional SET state=?, stamp=?, changed=?, snapshot=? WHERE tenant=? "
+                "AND stamp=? AND state='pending' AND snapshot=? AND changed=? AND approval_id=?",
                 (
                     c.PROMPT_COMMITTING,
                     stamp,
                     claimed_at,
+                    json.dumps(snapshot, sort_keys=True),
                     tenant,
                     saved["stamp"],
                     saved["snapshot"],
                     saved["changed"],
+                    saved["approval_id"],
                 ),
             ).rowcount:
                 return changed
@@ -740,7 +748,6 @@ class OptionalConsent:
                 self.host.observe_device_revoked(namespace_epoch=shown.namespace_epoch)
             return result
         finally:
-            skip = shown.item if result.status in ("skipped", "revoked") else ""
             # Retire the claimed row only for an answer the server confirmed
             # (or a skip, which needs no server). Anything else -- offline, a
             # failed or unreadable reply, a changed card -- restores the
@@ -758,9 +765,14 @@ class OptionalConsent:
             # Claim time bounds a crashed writer, not collection. Restore the
             # last confirmed observation atomically with pending on failure.
             changed_at = saved["changed"] if settled == c.PROMPT_PENDING else claimed_at
+            # A local no is final even if the follow-up GET fails or crosses
+            # a login boundary. The claim stamp keeps it on this owner only.
+            skips = saved["skipped"]
+            if settled == c.PROMPT_SUPERSEDED:
+                skips = json.dumps(sorted(set(json.loads(skips)) | {shown.item}))
             self.host._exec(
-                "UPDATE guard_optional SET state=?, changed=? "
+                "UPDATE guard_optional SET state=?, changed=?, skipped=? "
                 "WHERE tenant=? AND stamp=? AND state='committing'",
-                (settled, changed_at, tenant, stamp),
+                (settled, changed_at, skips, tenant, stamp),
             )
-            self.refresh(tenant, shown.org_display_name, skipped=skip, stamp=stamp)
+            self.refresh(tenant, shown.org_display_name, stamp=stamp)

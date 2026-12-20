@@ -418,6 +418,11 @@ class GuardScreen(ModalScreen[str]):
         from local_operator.guard.consent import GuardConsentRefused
         from local_operator.guard.reports import GuardReportRefused, GuardReports
 
+        # Never carry old controls or terms into an unavailable/empty view.
+        self._actions.clear()
+        self._optional.clear()
+        self._disclosure = None
+        self._expanded = False
         try:
             self._states = surface.org_states(self._config_dir)
             drafts = GuardReports(self._config_dir).drafts() if self._states else []
@@ -428,27 +433,15 @@ class GuardScreen(ModalScreen[str]):
             self._mode = "unavailable"
             return
         self._row = next((s.prompt for s in self._states if s.prompt is not None), None)
-        prev_safety_digest = (
-            getattr(self._safety_offer_state.safety_offer, "rendered_terms_digest", None)
-            if self._safety_offer_state is not None
-            else None
-        )
+        prev_safety_digest = self._safety_digest(self._safety_offer_state)
         self._safety_offer_state = next(
             (s for s in self._states if s.safety_offer is not None), None
         )
-        new_safety_digest = (
-            getattr(self._safety_offer_state.safety_offer, "rendered_terms_digest", None)
-            if self._safety_offer_state is not None
-            else None
-        )
-        if new_safety_digest != prev_safety_digest:
+        if self._safety_digest(self._safety_offer_state) != prev_safety_digest:
             self._safety_details_open = False
             self._safety_stop_open = False
         known = {s.tenant for s in self._states}
         self._draft = next((d for d in drafts if d.tenant in known), None)
-        self._optional = {}
-        self._disclosure = None
-        self._expanded = False
         if not self._row and self._states and not self._revoke:
             for state in self._states:
                 choices = state.typed_choices
@@ -1067,8 +1060,24 @@ class GuardScreen(ModalScreen[str]):
                 found.first(Button).focus()
                 return
 
-    async def _rerender(self) -> None:
+    def _request_owner(self) -> tuple[str, str, str] | None:
+        if self._mode == "prompt":
+            request = self._row
+        elif self._mode == "safety_offer" and self._safety_offer_state:
+            request = self._safety_offer_state.safety_offer
+        else:
+            return None
+        if not getattr(request, "account_binding", None):
+            return None
+        return self._mode, request.tenant, request.account_binding
+
+    async def _rerender(self, *, interrupted_prompt: bool = False) -> None:
+        previous = self._request_owner() if interrupted_prompt else None
         self._load()
+        if previous and self._request_owner() == previous:
+            # Keep changed-request feedback for this login only, using the
+            # newly visible label rather than the one on the discarded card.
+            self._message = _t(_keys.screen_prompt_changed(org=self._org_name(previous[1])))
         await self.recompose()
         self._fit(self.app.size)
         self._arm()
@@ -1116,45 +1125,55 @@ class GuardScreen(ModalScreen[str]):
                         ]
                     )
 
-    async def _recheck(self) -> None:
-        """Close a card answered on another surface with "Answered on <surface>"."""
+    @staticmethod
+    def _safety_digest(state: surface.OrgState | None) -> str | None:
+        # The server terms alone can be identical across login generations.
+        return state.safety_offer.local_digest if state and state.safety_offer else None
 
-        if self._mode == "optional" and not self._busy:
+    def _still_visible(self, state: surface.OrgState) -> bool:
+        if self._mode == "safety_offer":
+            shown = self._safety_offer_state
+            return (
+                shown is not None
+                and state.tenant == shown.tenant
+                and state.org == shown.org
+                and state.typed_choices is None
+                and state.safety_offer is not None
+                and self._safety_digest(state) == self._safety_digest(shown)
+            )
+        if self._mode == "optional":
+            return (
+                surface.is_sharing(state)
+                and state.typed_choices is not None
+                and state.typed_choices.prompt == self._row
+            )
+        # The pending row's digest covers tenant, revision, terms and login.
+        return state.prompt is not None and state.prompt.digest == self._row.digest
+
+    async def _recheck(self, *, answering: bool = False) -> bool:
+        """Return True if the displayed question was retired or replaced."""
+
+        if self._busy or self._mode not in ("prompt", "optional", "safety_offer"):
+            return False
+        if self._mode == "prompt":
+            from local_operator.guard.consent import GuardConsentHost
+
             try:
-                if OptionalConsent(self._host()).settings(self._row.tenant).prompt == self._row:
-                    return
-            except Exception:  # A replaced card is no longer actionable.
+                GuardConsentHost(self._config_dir, transport=None, mirror=False).reconcile_mirrors()
+            except Exception:  # noqa: BLE001 - still check the visible queue
                 pass
-            await self._rerender()
-            return
-        if self._mode != "prompt" or self._busy or self._row is None:
-            return
-        from local_operator.guard.consent import GuardConsentHost
-
         try:
-            host = GuardConsentHost(self._config_dir, transport=None, mirror=False)
-            try:
-                host.reconcile_mirrors()
-            except Exception:  # noqa: BLE001
-                pass
-            current = host.prompt(self._row.tenant, self._row.collection_rev)
-            if current is not None and current.state == "pending":
-                return
-            via = ""
-            for state in surface.org_states(self._config_dir):
-                if state.tenant == self._row.tenant:
-                    via = state.answered_via
+            if any(self._still_visible(s) for s in surface.org_states(self._config_dir)):
+                return False
         except Exception:  # noqa: BLE001 - a damaged store renders on the next load
-            await self._rerender()
-            return
-        # The overview that follows carries "Answered on <surface>" under the
-        # org, so the card closes into it without repeating the line.
-        self._message = (
-            ""
-            if via and via != "tui"
-            else _t(_keys.answered_on(surface=surface_name(via or "desktop")))
-        )
-        await self._rerender()
+            pass
+        # Disappearance is not proof of an answer. The overview shows a
+        # recorded answering surface, if any. Re-arm on a non-sharing choice.
+        self._message = ""
+        self._answered_choices.clear()
+        self._restore_focus_id = self._scroll_to_id = None
+        await self._rerender(interrupted_prompt=answering)
+        return True
 
     # -- answers -------------------------------------------------------------
 
@@ -1162,9 +1181,15 @@ class GuardScreen(ModalScreen[str]):
         event.stop()
         if self._busy or self._clock() < self._armed_at:
             return  # typed-ahead input (§5.2.3), or an answer already in flight
+        # A queued press belongs to the widget that emitted it, never to a
+        # replacement with the same id. Also fence input between timer ticks.
+        if event.button not in self.query(Button):
+            return
         button = event.button.id or ""
         if button in ("guard-close", "guard-later"):
             self.action_later()
+            return
+        if await self._recheck(answering=True):
             return
         if button == "guard-cta" and self._card is not None:
             self.app.open_url(self._card.url)
