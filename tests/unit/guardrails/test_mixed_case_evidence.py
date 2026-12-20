@@ -246,12 +246,14 @@ class _Scripted(_Judge):
 
 @pytest.mark.asyncio
 async def test_retry_rescues_a_citation_form_allow(home: Path) -> None:
-    """(3b) PR #5077: the ONE retry recovers a cited ALLOW through verification.
+    """(3b) PR #5077: the ONE retry recovers a cited ALLOW.
 
     The first answer is off-contract; the host reminder defers to the prompt's
-    own answer form, the retry answers ``ALLOW evidence=e1``, the citation
-    re-verifies and the call runs. A reminder that said "exactly ALLOW or
-    BLOCK" invited the bare ``ALLOW`` below, which this target refuses.
+    own answer form, the retry answers ``ALLOW evidence=e1`` and the call runs.
+    A reminder that said "exactly ALLOW or BLOCK" invited a bare ``ALLOW``,
+    which ``DeleteCase.verify`` refuses for this target. Since #5464 the check
+    path no longer re-verifies a reviewer ALLOW, so (as in (3)/(4) above) the
+    citation contract is asserted on ``DeleteCase.verify`` directly.
     """
     from local_operator.guardrails.judge import RETRY_REMINDER
 
@@ -265,13 +267,14 @@ async def test_retry_rescues_a_citation_form_allow(home: Path) -> None:
     assert judge.prompts[1] == judge.prompts[0] + "\n\n" + RETRY_REMINDER
     assert not outcome.blocked, outcome.text
 
-    # Control: the same retry answered with a bare ALLOW is refused here.
+    # Control: the retry's cited form verifies on this B2 target; a bare ALLOW
+    # (what a form-restating reminder invited) does not.
     ev_mod._TREE_CACHE.clear()
-    bare = _Scripted("These look like the subagent's logs.", "ALLOW")
-    outcome = await _check(home, _incident(packet), PARENT, bare, timeout_s=30.0)
-    assert outcome is not None and outcome.blocked
-    assert len(bare.prompts) == 2
-    assert "could not be verified" in outcome.text
+    case = _case(home, _incident(packet), PARENT)
+    cited_basis, cited_missing = case.verify("ALLOW evidence=e1")
+    assert cited_basis and not cited_missing
+    basis, missing = case.verify("ALLOW")
+    assert not basis and missing
 
 
 @pytest.mark.asyncio
