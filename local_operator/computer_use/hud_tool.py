@@ -8,11 +8,13 @@ leaking raw intermediate tool narration or letting the model forge
 from __future__ import annotations
 
 import json
+import re
 import weakref
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator.harness.intent import apply_intent_schema
 from local_operator.harness.types import (
     AgentTool,
     ComputerHudMode,
@@ -27,6 +29,56 @@ from local_operator.harness.types import (
 #: 400 ``REQUIRED_FIELD_MISSING`` on every later request of the session, which
 #: is how one ``computer_hud`` call left Vertex System 2 turns silently empty.
 COMPUTER_HUD_TOOL_NAME = "computer_hud"
+
+#: Inline markdown the HUD would otherwise paint literally. The HUD card is
+#: plain text, so ``**10** of 12`` arrives as asterisks around the number. Only
+#: INLINE syntax is handled (emphasis, strike, code spans, links, images):
+#: block structure (line breaks, list lines) already reads fine as plain text.
+#: Emphasis follows CommonMark's flanking rule -- the delimiter must touch
+#: non-space text on its inner side -- and ``_``/``*`` emphasis must not sit
+#: inside a word, so ``6 * 7 * 8`` and ``snake_case_name`` are left alone.
+_MD_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1", re.DOTALL)
+_MD_IMAGE_RE = re.compile(r"!\[([^\]\n]*)\]\([^)\s]*(?:\s+\"[^\"\n]*\")?\)")
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\s]*(?:\s+\"[^\"\n]*\")?\)")
+_MD_EMPHASIS_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", re.DOTALL),
+    re.compile(r"(?<![\w_])__(?=\S)(.+?)(?<=\S)__(?![\w_])", re.DOTALL),
+    re.compile(r"~~(?=\S)(.+?)(?<=\S)~~", re.DOTALL),
+    re.compile(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", re.DOTALL),
+    re.compile(r"(?<![\w_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![\w_])", re.DOTALL),
+)
+#: Private-use sentinels holding a code span's content while the emphasis and
+#: link passes run, so ``**`` INSIDE backticks stays literal text.
+_MD_SPAN_OPEN, _MD_SPAN_CLOSE = "\ue000", "\ue001"
+_MD_SPAN_TOKEN_RE = re.compile(f"{_MD_SPAN_OPEN}(\\d+){_MD_SPAN_CLOSE}")
+
+
+def plain_hud_text(text: str) -> str:
+    """Return ``text`` with inline markdown reduced to the words it decorates.
+
+    Pure, and applied only to what the HUD paints: the stored transcript keeps
+    the model's markdown (the chat view renders it). ``**10** of the 12`` ->
+    ``10 of the 12``; ``[Docs](https://x)`` -> ``Docs``; `` `ls` `` -> ``ls``.
+    """
+    if not text:
+        return text
+    spans: list[str] = []
+
+    def _hold_span(match: re.Match[str]) -> str:
+        spans.append(match.group(2))
+        return f"{_MD_SPAN_OPEN}{len(spans) - 1}{_MD_SPAN_CLOSE}"
+
+    out = _MD_CODE_SPAN_RE.sub(_hold_span, text)
+    out = _MD_IMAGE_RE.sub(r"\1", out)
+    out = _MD_LINK_RE.sub(r"\1", out)
+    for pattern in _MD_EMPHASIS_RES:
+        # Repeat until stable so nested emphasis (``***x***``) unwraps fully.
+        previous = None
+        while previous != out:
+            previous = out
+            out = pattern.sub(r"\1", out)
+    return _MD_SPAN_TOKEN_RE.sub(lambda m: spans[int(m.group(1))], out)
+
 
 #: Maximum character length accepted for HUD card body text.
 HUD_TEXT_MAX_CHARS: int = 2000
@@ -70,7 +122,13 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
     ``session._tools`` never creates a strong reference cycle (arch spec Fix #7).
     """
 
-    schema = ComputerHudParams.model_json_schema()
+    # ``ComputerSession`` attaches this tool directly, bypassing ``create_tools``
+    # (the one place builtin tools get the optional ``i`` intent declared). The
+    # model sends ``i`` on every call because every other tool advertises it,
+    # and under ``extra="forbid"`` an undeclared ``i`` failed validation -- the
+    # card never painted. Declaring it the shared way lets the loop lift it off
+    # before validation (``intent_is_injected``), exactly as for ``computer``.
+    schema = apply_intent_schema(ComputerHudParams.model_json_schema())
     session_ref = weakref.ref(session)
 
     async def _execute(
@@ -152,6 +210,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
 
 __all__ = [
     "COMPUTER_HUD_TOOL_NAME",
+    "plain_hud_text",
     "ComputerHudParams",
     "HUD_STEP_MAX_CHARS",
     "HUD_TEXT_MAX_CHARS",

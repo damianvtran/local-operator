@@ -31,8 +31,9 @@ from typing import Any, cast
 
 import pytest
 
-from local_operator.computer_use.hud_tool import COMPUTER_HUD_TOOL_NAME
+from local_operator.computer_use.hud_tool import COMPUTER_HUD_TOOL_NAME, plain_hud_text
 from local_operator.computer_use.session import ComputerSession
+from local_operator.harness.intent import INTENT_FIELD, intent_is_injected
 from local_operator.harness.types import (
     AgentEndEvent,
     ChatRequest,
@@ -307,6 +308,102 @@ async def test_wordless_clean_turn_shows_a_failure_card(isolated_env: Path) -> N
         await cs.dispose()
     terminal = [h for h in huds if h.state in ("done", "delegated", "error")]
     assert [h.state for h in terminal] == ["error"]
+
+
+# -- tidy HUD text: intent argument and markdown ---------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_computer_hud_accepts_the_intent_argument(isolated_env: Path) -> None:
+    """A ``computer_hud`` call carrying ``i`` paints its card.
+
+    Every other tool advertises the optional ``i`` intent, so models send it to
+    ``computer_hud`` too. Undeclared, it failed ``extra="forbid"`` validation
+    and the card never painted (seen live: Vertex turn with ``i`` -> no HUD).
+    """
+    sdir = isolated_env / "sessions" / "hudintent01"
+    sdir.mkdir(parents=True)
+    script = [
+        _tool_call(
+            "call_hud_i",
+            "computer_hud",
+            {"i": "Updating HUD with open apps", "state": "done", "text": "12 apps open."},
+        ),
+        _text("12 apps are open."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    tool = cs._computer_hud_tool
+    assert tool is not None
+    huds, ends = _record(cs)
+    try:
+        await cs.prompt("List the open apps on the HUD.")
+    finally:
+        await cs.dispose()
+    assert ends and ends[-1].error is None
+    tool_rows = [m for m in cs._context.messages if isinstance(m, Message) and m.role == "tool"]
+    assert [(m.tool_name, m.is_error) for m in tool_rows] == [("computer_hud", False)]
+    terminal = [h for h in huds if h.state in ("done", "delegated", "error")]
+    assert [(h.source, h.state, h.text) for h in terminal] == [("system2", "done", "12 apps open.")]
+    # Declared the shared way, so the loop lifts ``i`` off before validation.
+    assert next(iter(tool.parameters["properties"])) == INTENT_FIELD
+    assert intent_is_injected(tool.parameters)
+
+
+@pytest.mark.parametrize(
+    ("raw", "plain"),
+    [
+        ("**10** of the 12 apps (**9** unique)", "10 of the 12 apps (9 unique)"),
+        ("*italic*, _em_, __strong__, ~~gone~~", "italic, em, strong, gone"),
+        ("***both***", "both"),
+        ("Run `ls -la` now", "Run ls -la now"),
+        ("``a ` b``", "a ` b"),
+        ("`**raw**` stays literal", "**raw** stays literal"),
+        ('[Docs](https://x.y/z "t") and ![alt](u.png)', "Docs and alt"),
+        ("[**bold link**](http://a)", "bold link"),
+        ("line1\n- **item**\nline3", "line1\n- item\nline3"),
+        # Left alone: not emphasis under CommonMark's flanking rules.
+        ("snake_case_name and file__name__x", "snake_case_name and file__name__x"),
+        ("6 * 7 * 8 = 336", "6 * 7 * 8 = 336"),
+        ("* list item", "* list item"),
+        ("plain text", "plain text"),
+        ("", ""),
+    ],
+)
+def test_plain_hud_text_strips_inline_markdown(raw: str, plain: str) -> None:
+    assert plain_hud_text(raw) == plain
+
+
+@pytest.mark.asyncio()
+async def test_hud_paints_plain_text_but_transcript_keeps_markdown(isolated_env: Path) -> None:
+    """Both System 2 HUD paths show plain text; the stored answer is untouched."""
+    sdir = isolated_env / "sessions" / "hudmarkdown1"
+    sdir.mkdir(parents=True)
+    answer = "**10** of the 12 apps have `windows` ([details](https://example.test))."
+    script = [
+        # Turn 1: markdown passed straight to computer_hud.
+        _tool_call("call_hud_md", "computer_hud", {"state": "done", "text": "**12** apps open"}),
+        _text("Shown on the HUD."),
+        # Turn 2: a plain-text markdown answer mirrored by the turn-end guarantee.
+        _text(answer),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    huds, _ends = _record(cs)
+    try:
+        await cs.prompt("Count the open apps.")
+        await cs.prompt("How many have windows?")
+    finally:
+        await cs.dispose()
+    done = [(h.generation, h.text) for h in huds if h.state == "done"]
+    assert done == [
+        (1, "12 apps open"),
+        (2, "10 of the 12 apps have windows (details)."),
+    ]
+    stored = [
+        getattr(m, "text", "")
+        for m in cs._context.messages
+        if getattr(m, "role", None) == "assistant"
+    ]
+    assert stored[-1] == answer
 
 
 # -- helpers ---------------------------------------------------------------------

@@ -52,6 +52,7 @@ from local_operator.computer_use.hud_tool import (
     HUD_STEP_MAX_CHARS,
     HUD_TEXT_MAX_CHARS,
     build_computer_hud_tool,
+    plain_hud_text,
 )
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.harness.types import (
@@ -610,6 +611,13 @@ class ComputerSession(Session):
         """
         if source == "system2":
             self._turn_visible_output_started = True
+        if source == "system2":
+            # System 2 writes markdown (its chat answers are rendered), but the
+            # HUD card is plain text: both the ``computer_hud`` tool and the
+            # turn-end mirror of a plain-text answer arrive here. Reduce it
+            # BEFORE the scrub so redaction and clamping see the painted text.
+            text = plain_hud_text(text)
+            step = plain_hud_text(step) if step is not None else None
         clean_text = self._scrub_hud_value(text, max_chars=HUD_TEXT_MAX_CHARS)
         clean_step = (
             self._scrub_hud_value(step, max_chars=HUD_STEP_MAX_CHARS) if step is not None else None
