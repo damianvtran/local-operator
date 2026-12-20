@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "स्वीकृत Vault एक्सेस सिंक करें",
   "cli.vault.sync_receiving": "Local Operator को स्वीकृत एक्सेस भेजे जाने का इंतज़ार है…",
   "cli.vault.sync_received": "एक्सेस Local Operator को भेज दिया गया है। नतीजा जाँचने के लिए टर्मिनल पर लौटें।",
-  "cli.vault.sync_receiver_failed": "एक्सेस Local Operator को नहीं भेजा जा सका। फिर से कोशिश करने के लिए {command} चलाएँ।"
+  "cli.vault.sync_receiver_failed": "एक्सेस Local Operator को नहीं भेजा जा सका। फिर से कोशिश करने के लिए {command} चलाएँ।",
+  "cli.vault.transfer_sent_title": "क्रेडेंशियल भेजा गया",
+  "cli.vault.transfer_sent_body": "`{name}` को {recipient} के एजेंट के पास भेज दिया गया।"
 }

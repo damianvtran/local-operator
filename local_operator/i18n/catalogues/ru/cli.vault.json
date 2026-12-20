@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "Синхронизация одобренного доступа к Vault",
   "cli.vault.sync_receiving": "Ожидание отправки одобренного доступа в Local Operator…",
   "cli.vault.sync_received": "Данные доступа отправлены в Local Operator. Вернитесь в терминал, чтобы проверить результат.",
-  "cli.vault.sync_receiver_failed": "Не удалось отправить данные доступа в Local Operator. Выполните {command}, чтобы повторить попытку."
+  "cli.vault.sync_receiver_failed": "Не удалось отправить данные доступа в Local Operator. Выполните {command}, чтобы повторить попытку.",
+  "cli.vault.transfer_sent_title": "Учётные данные отправлены",
+  "cli.vault.transfer_sent_body": "Учётные данные `{name}` отправлены агенту коллеги {recipient}."
 }

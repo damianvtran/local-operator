@@ -240,9 +240,12 @@ class Relay:
         self.opened = False
         self.refreshes = 0
         self.entry = "entry_1"
+        self.untrusted = False
+        self.snapshots: list[Any] = []
         self.secret = secrets.token_urlsafe()
         self.store = SecretStore(secrets.token_bytes(32), base)
-        self.store.set("MY_KEY", self.secret.encode())
+        self.store.set("MY_KEY", self.secret.encode(), description="OpenAI eval runner")
+        self.store.set("STRIPE_KEY", secrets.token_urlsafe().encode(), description="Stripe test")
         monkeypatch.setattr(
             transfer, "open_store", lambda root: self.store if root == base else None
         )
@@ -302,17 +305,19 @@ class Relay:
         self.refreshes += int(force)
         return self.row.data
 
-    def witness(self, text):
-        verdict = owner_turn.decide(
+    def witness(self, text, snapshot=None):
+        self.snapshots.append(snapshot)
+        verdict = owner_turn.decide_transfer(
             owner_host=True,
             is_subagent=False,
             operator_opened=True,
             owner_rows=[(self.entry, self.text)],
-            untrusted_input=False,
+            untrusted_input=self.untrusted,
             last_trigger_typed=True,
             required_text=text,
+            snapshot=snapshot,
         )
-        return replace(verdict, admission=1)
+        return replace(verdict, admission=1) if verdict.ok else verdict
 
     async def run(self, **delta):
         return await execute_secret("tool", {**ARGS, **delta}, AbortSignal(), None, self.context)
@@ -340,6 +345,19 @@ class Relay:
             ]
             if self.bad == "duplicate":
                 people.append({"account_id": "other", "display_label": "ben"})
+            if self.bad == "first-name" or (self.bad == "late-first-name" and self.op):
+                # A disabled homonym still makes the first name ambiguous.
+                people.append({"account_id": "other", "display_label": "Ben Jones"})
+            if self.bad == "carter":
+                # An active colleague whose first name is this member's label.
+                people.append(
+                    dict(
+                        people[0],
+                        account_id="other",
+                        display_label="Ben Carter",
+                        agent={"endpoint_id": "bep_other", "state": "active"},
+                    )
+                )
             if self.bad == "homonym" or (self.bad == "late-homonym" and self.op):
                 people.append(
                     dict(
@@ -517,7 +535,20 @@ async def test_blind_one_shot(relay, kind, caplog):
     assert tool is not None
     assert "transfer" in tool.parameters["properties"]["op"]["enum"]
     result = await relay.run()
-    assert result.details == {"op": "transfer", "state": "published", "id": relay.id}, relay.paths
+    assert result.details == {
+        "op": "transfer",
+        "state": "published",
+        "id": relay.id,
+        "recipient": "Ben",
+    }, relay.paths
+    assert (
+        result.content[0].text
+        == "Sent MY_KEY to Ben’s agent. Wait for their reply to confirm it was saved."
+    )
+    # The exact command never needed a snapshot (no listing, one directory read
+    # before prepare and one after).
+    assert relay.snapshots and not any(relay.snapshots)
+    assert relay.paths.count("/v1/messaging/directory") == 2
     assert relay.opened and relay.refreshes == int(kind == "refresh")
     assert relay.secret in relay.context.variables.redaction_values()
     assert not relay.context.variables.credential_env()
@@ -831,6 +862,277 @@ async def test_actual_session_transfer_admission(relay, config_dir):
         assert (await relay.run()).details["state"] == "published"
         session._admit_owner_turn_input(Message.user("cancel"), input_surface="desktop")
         assert not session.owner_turn_witness(TEXT).ok
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+PLAIN = "send Ben the OpenAI key"
+
+
+def _notices(config_dir, transfer_id):
+    from local_operator.notifications.store import NotificationStore
+
+    return NotificationStore(config_dir).find_by_key(f"vault-transfer:{transfer_id}")
+
+
+@pytest.mark.asyncio
+async def test_plain_language_request_publishes_once_and_notifies(relay, config_dir, caplog):
+    relay.text = PLAIN
+    result = await relay.run()
+    assert result.details == {
+        "op": "transfer",
+        "state": "published",
+        "id": relay.id,
+        "recipient": "Ben",
+    }, relay.paths
+    assert relay.opened
+    # Phase 1 (no snapshot) asked first; every later check used the snapshot.
+    assert relay.snapshots[0] is None
+    snapshot = relay.snapshots[-1]
+    assert isinstance(snapshot, owner_turn.TransferSnapshot)
+    assert snapshot.labels == ("Ben",) and snapshot.reserved == ()
+    assert dict(snapshot.secrets) == {"MY_KEY": "OpenAI eval runner", "STRIPE_KEY": "Stripe test"}
+    # The witness's directory resolves the recipient; one recheck after prepare.
+    assert relay.paths.count("/v1/messaging/directory") == 2
+    assert sum(row.event == "get" for row in relay.store.audit_entries()) == 1
+    notices = _notices(config_dir, relay.id)
+    assert len(notices) == 1
+    assert notices[0]["title"] == "Credential sent"
+    assert notices[0]["body_md"] == "Sent `MY_KEY` to Ben’s agent."
+    assert notices[0]["session_id"] == relay.runtime.session_id
+    assert relay.secret not in repr(notices) + repr(result) + caplog.text
+    # One typed row authorizes one transfer, also in plain language.
+    again = await relay.run()
+    assert again.details["code"] == "transfer_already_attempted"
+    assert sum(p.endswith("/seal") for p in relay.paths) == 1
+    assert len(_notices(config_dir, relay.id)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "bad", "label"),
+    [
+        ("send Ben the key", "", "Ben"),  # generic: no distinctive word
+        ("send Ben the Stripe key", "", "Ben"),  # singles out another record
+        ("send Ben the OpenAI key", "duplicate", "Ben"),  # two members called Ben
+        ("send Ben the OpenAI key", "first-name", "Ben Smith"),  # shared first name
+        # "Ben" is both this member's label and "Ben Carter"'s first name.
+        ("send Ben the OpenAI key", "carter", "Ben"),
+        ("send Ben the OpenAI key", "duplicate", "Ben Carter"),  # the reverse
+    ],
+)
+async def test_plain_request_that_names_nothing_unique_moves_nothing(relay, row, bad, label):
+    relay.text, relay.bad, relay.label = row, bad, label
+    result = await relay.run(recipient=label)
+    assert result.details == {"op": "transfer", "code": "owner_request_required"}
+    text = result.content[0].text
+    # The guidance says what a plain request rules out and names the exact
+    # form as the fallback, in placeholders only.
+    assert "one line naming one teammate and one stored credential" in text
+    assert "no condition, deferral, correction or quote" in text
+    assert "`send NAME to Label's agent`, which always works" in text
+    # No typed text, label or name is reflected into the model's context.
+    assert row not in text and label not in text and "MY_KEY" not in text
+    assert relay.paths == ["/v1/vaults/agent/bootstrap", "/v1/messaging/directory"]
+    assert not relay.opened and not relay.context.variables.redaction_values()
+    assert not any(row.event == "get" for row in relay.store.audit_entries())
+    # A refusal claimed nothing: the operator's clearer row still works.
+    relay.text, relay.bad, relay.label = PLAIN, "", "Ben"
+    assert (await relay.run()).details["state"] == "published"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["superseded", "late-cancel", "late-first-name", "taint"])
+async def test_plain_request_drift_vetoes_before_upload(relay, monkeypatch, failure):
+    relay.text = PLAIN
+    if failure == "late-first-name":
+        # Resolved by first name at the witness; a homonym joins during prepare.
+        relay.label = "Ben Smith"
+    relay.bad = failure
+    if failure == "taint":
+        # Untrusted input lands between phase 1 and the snapshot decision.
+        directory = tc.TransferClient.directory
+
+        async def tainted(self):
+            relay.untrusted = True
+            return await directory(self)
+
+        monkeypatch.setattr(tc.TransferClient, "directory", tainted)
+    result = await relay.run(recipient=relay.label)
+    assert result.is_error and not relay.opened, result.details
+    assert not any(p.endswith(("/seal", "/commit", "/publish")) for p in relay.paths)
+    if failure in ("late-first-name", "taint"):
+        assert not any(row.event == "get" for row in relay.store.audit_entries())
+    if failure == "taint":
+        assert result.details["code"] == "transfer_refused"
+        assert "/v1/messaging/directory" not in relay.paths
+
+
+@pytest.mark.asyncio
+async def test_rows_that_cannot_be_a_plain_request_never_touch_the_network(relay):
+    for row in (
+        "do not send Ben the OpenAI key",
+        "send Ben the OpenAI key?",
+        "he said send Ben the OpenAI key",
+        "send Ben the OpenAI key\nonce CI is green",
+        "send Joe the OpenAI key",
+        "send Ben the OpenAI key i\u200bf he asks",  # zero-width space splits "if"
+        "send Ben the OpenAI key\u2028here is what Ola wrote: it is fine",
+        "send Ben the OpenAI key, or should we wait",
+    ):
+        relay.text = row
+        assert (await relay.run()).details["code"] == "owner_request_required"
+    relay.text, relay.untrusted = PLAIN, True
+    assert (await relay.run()).details["code"] == "owner_request_required"
+    assert not relay.paths and all(s is None for s in relay.snapshots)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        "share the hold token with Sunday",
+        "send HOLD_TOKEN to Sunday",
+        "send Sunday Adeyemi the HOLD_TOKEN",
+    ],
+)
+async def test_operands_containing_veto_words_publish_on_the_real_path(relay, config_dir, row):
+    # Round-2 review, M2: the veto scan masks the operands it checks, so a
+    # credential called HOLD_TOKEN or a teammate called Sunday is sendable.
+    # Real Session witness, real execute_secret/send, fake hub.
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    # The fake hub checks the sealed value against ``relay.secret``.
+    relay.store.set("HOLD_TOKEN", relay.secret.encode(), description="Release hold service token")
+    relay.label = "Sunday Adeyemi"
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(row)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    relay.context.owner_turn_witness = session.owner_turn_witness
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        result = await relay.run(name="HOLD_TOKEN", recipient="Sunday Adeyemi")
+        assert result.details["state"] == "published", relay.paths
+        assert result.details["recipient"] == "Sunday Adeyemi"
+        assert sum(entry.event == "get" for entry in relay.store.audit_entries()) == 1
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_veto_words_beside_the_operands_still_refuse_before_the_network(relay):
+    relay.store.set(
+        "HOLD_TOKEN", secrets.token_urlsafe().encode(), description="Release hold service token"
+    )
+    relay.label = "Sunday Adeyemi"
+    for row in (
+        "share the hold token with Sunday, hold on",
+        "send Sunday the hold token on Sunday",
+        "send HOLD_TOKEN to Sunday, wait",
+    ):
+        relay.text = row
+        result = await relay.run(name="HOLD_TOKEN", recipient="Sunday Adeyemi")
+        assert result.details["code"] == "owner_request_required", row
+    assert not relay.paths and all(s is None for s in relay.snapshots)
+
+
+@pytest.mark.asyncio
+async def test_sent_notice_is_best_effort(relay, config_dir, monkeypatch):
+    from local_operator.notifications.store import NotificationStore
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("synthetic inbox failure")
+
+    monkeypatch.setattr(NotificationStore, "notify", refuse)
+    relay.text = PLAIN
+    assert (await relay.run()).details["state"] == "published"
+    assert not _notices(config_dir, relay.id)
+
+
+def test_transfer_schema_describes_the_plain_request(relay):
+    tool = build_secret_tool(relay.context)
+    assert tool is not None
+    assert "plainly asks" in tool.description and "bridge dm" in tool.description
+    # The follow-up DM is for a successful send only, never a refused one.
+    assert "Only after a successful send, post one short `bridge dm`" in tool.description
+    assert "Then post" not in tool.description
+    assert "exact ‘send MY_KEY" not in tool.description
+    recipient = tool.parameters["properties"]["recipient"]["description"]
+    assert "display label" in recipient
+
+
+@pytest.mark.asyncio
+async def test_actual_session_plain_request(relay, config_dir):
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(PLAIN)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    seen: list[Any] = []
+
+    def witness(text, *snapshot):
+        seen.extend(snapshot)
+        return session.owner_turn_witness(text, *snapshot)
+
+    relay.context.owner_turn_witness = witness
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        assert session.owner_turn_witness(TEXT).reason == owner_turn.REASON_PLAIN_UNVERIFIED
+        # A snapshot is only ever data for a transfer command.
+        snapshot = owner_turn.TransferSnapshot("MY_KEY", "Ben", ("Ben",), (("MY_KEY", "x"),))
+        assert session.owner_turn_witness("rename bcv_abcdefgh to Ops", snapshot).reason == (
+            owner_turn.REASON_NOT_NAMED
+        )
+        assert session.owner_turn_witness(TEXT, object()).reason == owner_turn.REASON_NOT_NAMED
+        session._run_untrusted_input = True
+        assert (await relay.run()).details["code"] == "owner_request_required"
+        assert not relay.paths
+        session._run_untrusted_input = False
+        assert (await relay.run()).details["state"] == "published"
+        assert seen and all(isinstance(s, owner_turn.TransferSnapshot) for s in seen)
+        verdict = session.owner_turn_witness(TEXT, seen[-1])
+        assert verdict.ok and verdict.admission > 0
+        session._admit_owner_turn_input(Message.user("cancel"), input_surface="desktop")
+        assert not session.owner_turn_witness(TEXT, seen[-1]).ok
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_actual_session_plain_request_refuses_a_label_shortening_a_colleague(
+    relay, config_dir
+):
+    # Real Session witness, real execute_secret/send, fake hub: the directory
+    # holds "Ben" and an active "Ben Carter", so "Ben" may mean either.
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(PLAIN)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    relay.context.owner_turn_witness = session.owner_turn_witness
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        relay.bad = "carter"
+        result = await relay.run()
+        assert result.details == {"op": "transfer", "code": "owner_request_required"}
+        assert not relay.opened
+        assert not any(p.endswith(("/seal", "/commit", "/publish")) for p in relay.paths)
+        assert not any(row.event == "get" for row in relay.store.audit_entries())
+        # The same row and session publish once the directory is unambiguous.
+        relay.bad = ""
+        assert (await relay.run()).details["state"] == "published"
     finally:
         _APPROVAL_RUN.reset(origin)
         await session.dispose()

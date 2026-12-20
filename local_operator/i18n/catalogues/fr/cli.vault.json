@@ -53,5 +53,7 @@
   "cli.vault.sync_title": "Synchroniser l’accès approuvé à Vault",
   "cli.vault.sync_receiving": "En attente de l’envoi de l’accès approuvé à Local Operator…",
   "cli.vault.sync_received": "L’accès a été envoyé à Local Operator. Revenez au terminal pour vérifier le résultat.",
-  "cli.vault.sync_receiver_failed": "L’accès n’a pas été envoyé à Local Operator. Exécutez {command} pour réessayer."
+  "cli.vault.sync_receiver_failed": "L’accès n’a pas été envoyé à Local Operator. Exécutez {command} pour réessayer.",
+  "cli.vault.transfer_sent_title": "Identifiant envoyé",
+  "cli.vault.transfer_sent_body": "Identifiant `{name}` envoyé à l’agent de {recipient}."
 }

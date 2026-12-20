@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.vault",
-  "history_sha256": "61be063fda96608f27166ed1de34779ffc80874ba6fcb445ba256e0de959d3ad",
+  "history_sha256": "a7d167c6914a0a854bec9d52fe73e8661f184a551e019f131579e854cf236c4f",
   "entries": [
     {
       "locale": "es",
@@ -197,6 +197,61 @@
         "target_sha256": "331fca18efcf23e5ecff0fdaf7d3d90576b179bae147502040f44e9be94e3d04"
       },
       "locale": "es"
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "6c7ddf56fc7c3f7418c46fa420c3e1f57b49d435c4b2f3cbe5cce88c9fc2c129",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5531 (feat/transfer-plain-language-request) at English head 9b9f5cd449a. New keys translated: transfer_sent_title, transfer_sent_body (owner notification after a credential transfer). The other 55 cli.vault keys are byte-identical to this locale's last passed row (git diff of the locale file adds only these two keys). Placeholders {name}/{recipient} and the backticks around {name} preserved byte-for-byte (argument parity checked with local_operator.i18n.runtime.message_arguments; rendered with runtime.render_message using OPENAI_API_KEY / 'Anna Lee'). Per the en context: copy says only that it was sent to the teammate's agent — never that the teammate received or saved it — and shows no credential value. Title 'Credencial enviada'; body 'Se envió `{name}` al agente de {recipient}.' — impersonal se-passive avoids gender agreement with the code span; 'credencial' per glossary and cli.credential_help; 'agente de …' per wire.bridge_taint. Neutral Spanish, no region-marked words. Independent audit NOT completed: this locale must not be treated as carrying an audited cli.vault until an independent i18n-auditor appends a passed receipt against this source hash. Glossary i18n/glossary.md and the locale style guide. Hashes are of this checkout's file bytes (worktree .worktrees/transfer-plain-language). No rendered-frame, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.vault",
+      "source_sha256": "cd3d309309e7e495c773a1970a435a19cbe76d85f3933099ea85023f96d9025b",
+      "context_sha256": "6e9ac25b9415c4a3714e02da6871e1629df992d2c3ec5ba0cc0f3177ab3f754a",
+      "target_sha256": "6c7ddf56fc7c3f7418c46fa420c3e1f57b49d435c4b2f3cbe5cce88c9fc2c129",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5531 translator-only pass; independent of the English author)",
+        "session": "470ff8cc41c6",
+        "job": "1422eed481be",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, PR #5531 consolidated 7-locale delta audit)",
+        "session": "63c54c0f0573",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit PR #5531 @3df0983d82a: 2 new keys (transfer_sent_title/body), 55 carried. 0 blocker/major/minor/nit. Says sent to {recipient}'s agent, never received/saved; placeholders+backticks intact; render ok. se-passive; neutral es."
     }
   ]
 }

@@ -217,6 +217,14 @@ def title_bare() -> Msg:
     return Msg("cli.vault.title_bare", {})
 
 
+def transfer_sent_body(*, name: str, recipient: str) -> Msg:
+    return Msg("cli.vault.transfer_sent_body", {"name": name, "recipient": recipient})
+
+
+def transfer_sent_title() -> Msg:
+    return Msg("cli.vault.transfer_sent_title", {})
+
+
 def unavailable() -> Msg:
     return Msg("cli.vault.unavailable", {})
 

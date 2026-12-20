@@ -283,11 +283,22 @@ def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
     parameters = deepcopy(tool.parameters)
     properties = parameters["properties"]
     properties["op"]["enum"].append("transfer")
-    properties["recipient"] = {"type": "string", "description": "transfer: exact teammate name"}
+    properties["recipient"] = {
+        "type": "string",
+        "description": "transfer: teammate's exact directory display label",
+    }
+    # The owner asks in their own words; the host checks that request itself
+    # (harness/owner_turn.decide_transfer), so the model is told to pass the
+    # canonical selectors, not to make the owner type a command.
     description = tool.description + (
-        " transfer: only for the local owner’s exact ‘send MY_KEY to Ben’s agent’ request."
-        " Pass name and recipient only (no value). Sends an independent copy via DM;"
-        " not a revocable share. Never retry an unknown outcome via another route."
+        " transfer: when the local owner plainly asks to send/share/give a stored"
+        " credential to a teammate’s agent (e.g. ‘send Ben the OpenAI key’). Pass the"
+        " stored name and the teammate’s exact directory display label only (no value);"
+        " the host verifies the owner’s request, no card. Only after a successful send,"
+        " post one short `bridge dm` to them saying what was sent and why, never the"
+        " value (no DM when refused or unknown). Sends an"
+        " independent copy, not a revocable share. If refused, ask the owner to name"
+        " the person and credential plainly. Never retry an unknown outcome another way."
     )
     return tool.model_copy(update={"parameters": parameters, "description": description})
 
@@ -334,7 +345,7 @@ async def execute_secret(
 
             if context is not None:
                 try:
-                    locator = await send(context, args, signal)
+                    locator, recipient = await send(context, args, signal)
                 except TransferError as exc:
                     if exc.args and exc.args[0] in (
                         "transfer_refused",
@@ -345,19 +356,43 @@ async def execute_secret(
                     ):
                         code = exc.args[0]
                 else:
+                    # Name and label are the verified selectors, never a value.
                     return _text(
                         tool_call_id,
                         "secret",
-                        "Transfer published; local save not confirmed.",
-                        details={"op": "transfer", "state": "published", "id": locator},
+                        # Published is not saved: only their agent's reply
+                        # confirms that, so the text must not read as done.
+                        f"Sent {args['name']} to {recipient}’s agent. Wait for "
+                        "their reply to confirm it was saved.",
+                        details={
+                            "op": "transfer",
+                            "state": "published",
+                            "id": locator,
+                            "recipient": recipient,
+                        },
                     )
         except Exception:
             # The result may be unknown, not a license to repeat an upload.
             pass
+        # Closed codes only: no typed row, label or upstream text is reflected.
+        guidance = (
+            # Refused before anything moved: the remedy is a clearer owner
+            # request, never a different route. Say what "plain" rules out, so
+            # a refusal caused by a hedge or deferral word does not dead-end,
+            # and name the exact form as the fallback that always binds.
+            # Placeholders only: nothing typed, no label and no name is echoed.
+            " Not sent: a plain request is one line naming one teammate and one"
+            " stored credential, with no condition, deferral, correction or quote."
+            " Ask the owner to restate it that way, or to type the exact form"
+            " `send NAME to Label's agent`, which always works; retry only after"
+            " that new message. Never fall back to another route."
+            if code == "owner_request_required"
+            else " Transfer not confirmed. Do not resend or fall back."
+        )
         return _error(
             tool_call_id,
             "secret",
-            f"{code}. Transfer not confirmed. Do not resend or fall back.",
+            f"{code}.{guidance}",
             details={"op": "transfer", "code": code},
         )
     if args.get("op") == "vault_resolve":
