@@ -29,6 +29,7 @@ import logging
 import os
 import posixpath
 import re
+import struct
 import sys
 import time
 import unicodedata
@@ -173,7 +174,7 @@ from local_operator.incidents import (
     REASONING_ECHO_MARKERS,
 )
 from local_operator.model.effort import real_rungs
-from local_operator.redaction_shapes import redaction_scope
+from local_operator.redaction_shapes import credential_forms, redaction_scope
 from local_operator.tools import diff_archive
 from local_operator.tools.diff_archive import DIFF_FULL_KEY
 from local_operator.tools.diff_limits import DIFF_WITHHELD_TEXT
@@ -427,8 +428,27 @@ def _is_content_string(value: str) -> bool:
 #: excludes ``ImageContent`` from secret-shape regexes, while keeping short
 #: strings and spoofed payloads under full secret scanning.
 _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS = 4096
-#: Valid base64 body bytes (excluding trailing ``=`` padding, validated separately).
-_BASE64_VALID_BODY_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\r\n"
+#: Strict single-line base64 body bytes (NO whitespace, NO ``\r``/``\n``, NO ``=``).
+_BASE64_STRICT_BODY_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+#: Exact 12-byte PNG ``IEND`` trailer chunk (length 0 + ``IEND`` + CRC32).
+_PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+#: Valid BMP DIB header sizes (BITMAPCOREHEADER..BITMAPV5HEADER).
+_BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 108, 124})
+#: Fast C-level prefilter prefixes for every shape in ``redaction_shapes.CREDENTIAL_SHAPES``
+#: that can match inside pure single-line base64 (``[A-Za-z0-9+/]+={0,2}``).
+_BASE64_SHAPE_PREFIXES = ("AKIA", "ASIA", "AIza", "whsec", "shpat", "shpss", "githubpat")
+#: Boundary-anchored check for base64-alphabet credential shapes (AWS access key IDs,
+#: Google API keys, underscore-free vendor tokens, separator-free GitHub PATs).
+_BASE64_SHAPE_RE = re.compile(
+    r"\b(?:A(?:KIA|SIA)[0-9A-Z]+\b"
+    r"|AIza[0-9A-Za-z]{20,}\b"
+    r"|(?:whsec|shpat|shpss)[A-Za-z0-9+/=]{8,}(?![A-Za-z0-9.])"
+    r"|githubpat[A-Za-z0-9]{19,}\b)"
+)
+#: Pure base64 character set (including trailing ``=``) used to pre-filter
+#: exact-value ``credential_forms`` that could possibly appear inside a verified
+#: single-line base64 image string.
+_BASE64_CHAR_BYTES = _BASE64_STRICT_BODY_BYTES + b"="
 
 
 def _is_image_block_dict(value: Mapping[str, Any]) -> bool:
@@ -440,42 +460,101 @@ def _is_image_block_dict(value: Mapping[str, Any]) -> bool:
 
 
 def _is_magic_verified_base64_image(data: str) -> bool:
-    """Return True iff ``data`` is >=4 KiB valid base64 with an image magic header.
+    """Return True iff ``data`` is >=4 KiB strict single-line base64 with verified image framing.
 
-    Decodes only the prefix to verify PNG/JPEG/GIF/WEBP/BMP container magic,
-    then verifies strict base64 padding and ASCII base64 charset across the full
-    body in C (``bytes.translate``, ~2-3 ms for 1.5 MB) so a spoofed dict with
-    an image prefix followed by plaintext credentials (``sk-...``, ``ghp_...``,
-    ``KEY=value``, PEM blocks) is still rejected and redacted.
+    Enforces ``len(data) % 4 == 0`` and strict single-line ASCII base64 (no embedded
+    ``\\r``/``\\n``/whitespace/mid-body ``=``) matching ``tool_bridge._block_image()``,
+    verifies BOTH header magic AND container trailer/declared byte length in O(1)
+    (PNG ``IEND`` chunk, JPEG ``EOI``, GIF trailer, WEBP RIFF size, BMP ``bfSize`` +
+    DIB header size), and fails closed if any base64-alphabet credential shape
+    (``AKIA``/``ASIA``/``AIza``/``whsec``/``shpat``/``shpss``/``githubpat``) appears
+    at a word boundary inside ``data``.
     """
-    if len(data) < _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS:
+    if len(data) < _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS or len(data) % 4 != 0:
         return False
-    # Fast prefix magic check first so non-images reject in microseconds.
-    prefix_raw = "".join(data[:64].split())
-    prefix_len = (len(prefix_raw) // 4) * 4
-    if prefix_len < 16:
-        return False
+    if data.endswith("=="):
+        pad_len = 2
+    elif data.endswith("="):
+        pad_len = 1
+    else:
+        pad_len = 0
+    # Fast O(1) prefix + tail decode so spoofed or truncated payloads reject in microseconds.
     try:
-        header = base64.b64decode(prefix_raw[:prefix_len], validate=True)
+        header = base64.b64decode(data[:64], validate=True)
+        tail = base64.b64decode(data[-64:], validate=True)
     except (ValueError, TypeError):
         return False
-    is_known_magic = (
-        header.startswith(b"\x89PNG\r\n\x1a\n")
-        or header.startswith(b"\xff\xd8\xff")
-        or header.startswith((b"GIF87a", b"GIF89a"))
-        or (len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP")
-        or header.startswith(b"BM")
-    )
-    if not is_known_magic:
+    decoded_len = (len(data) // 4) * 3 - pad_len
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        if not tail.endswith(_PNG_IEND_CHUNK):
+            return False
+    elif header.startswith(b"\xff\xd8\xff"):
+        if not tail.endswith(b"\xff\xd9"):
+            return False
+    elif header.startswith((b"GIF87a", b"GIF89a")):
+        if not tail.endswith(b"\x3b"):
+            return False
+    elif len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        if struct.unpack("<I", header[4:8])[0] + 8 != decoded_len:
+            return False
+    elif len(header) >= 18 and header[:2] == b"BM":
+        if (
+            struct.unpack("<I", header[2:6])[0] != decoded_len
+            or struct.unpack("<I", header[14:18])[0] not in _BMP_DIB_HEADER_SIZES
+        ):
+            return False
+    else:
         return False
-    trimmed = data.rstrip("\r\n")
-    body = trimmed.rstrip("=")
-    pad_len = len(trimmed) - len(body)
-    if pad_len > 2 or not body or not body.isascii():
+    body = data[:-pad_len] if pad_len else data
+    if not body or not body.isascii():
         return False
-    # Pure-C single-pass charset check (~2.8 ms on 1.5 MB) ensures no
-    # non-base64 delimiter (`=`, `-`, `_`, `:`, whitespace) can hide mid-body.
-    return not body.encode("ascii").translate(None, _BASE64_VALID_BODY_BYTES)
+    # Pure-C single-pass strict charset check (~2.5 ms on 1.5 MB): forbids embedded
+    # newlines, spaces, '=', '-', '_', ':' anywhere in the payload.
+    if body.encode("ascii").translate(None, _BASE64_STRICT_BODY_BYTES):
+        return False
+    # Fail closed if any base64-alphabet credential shape appears inside the payload
+    # so the full shape redactor still scrubs it.
+    if any(pfx in data for pfx in _BASE64_SHAPE_PREFIXES) and _BASE64_SHAPE_RE.search(data):
+        return False
+    return True
+
+
+def _extract_registered_redaction_values(
+    redact: Callable[[str], str],
+) -> tuple[str, ...] | None:
+    """Extract registered exact-value secrets when ``redact`` is store-backed, else ``None``.
+
+    Supports ``VariableStore.redact`` directly and ``Session._redact_tool_result_text``
+    (via ``owner._variables``). Returns ``None`` for opaque callables so callers fail
+    closed into ``redaction_scope("values")`` rather than skipping unknown secret sets.
+    """
+    owner = getattr(redact, "__self__", None)
+    if owner is None:
+        return None
+    getter = getattr(owner, "redaction_values", None)
+    if not callable(getter):
+        store = getattr(owner, "_variables", None)
+        getter = getattr(store, "redaction_values", None) if store is not None else None
+    if not callable(getter):
+        return None
+    raw_values = getter()
+    if not isinstance(raw_values, Iterable):
+        return None
+    return tuple(val for val in raw_values if isinstance(val, str) and val)
+
+
+def _base64_compatible_secret_forms(values: Sequence[str]) -> tuple[str, ...]:
+    """Return ``credential_forms`` entries that can occur inside pure ``[A-Za-z0-9+/=]``."""
+    forms: list[str] = []
+    seen: set[str] = set()
+    for secret in values:
+        for form in credential_forms(secret):
+            if form in seen or not form.isascii():
+                continue
+            if not form.encode("ascii").translate(None, _BASE64_CHAR_BYTES):
+                seen.add(form)
+                forms.append(form)
+    return tuple(forms)
 
 
 def _redact_nested_strings(
@@ -498,35 +577,58 @@ def _redact_nested_strings(
     command output, URLs and ``KEY=value`` lines (where a credential actually
     travels in details: ``rows``, ``text``, ``prompt``) get the full pass.
     """
-    if isinstance(value, str):
-        if not value:
-            return value
-        if content_only and not _is_content_string(value):
+    registered_values = _extract_registered_redaction_values(redact)
+    b64_secret_forms: tuple[str, ...] | None = (
+        _base64_compatible_secret_forms(registered_values)
+        if registered_values is not None
+        else None
+    )
+
+    def _redact_verified_image_data(item: str) -> str:
+        # Store-backed redactor: check every base64-compatible form of every
+        # registered secret in C (~0-10 ms on 1.5 MB) and skip ``redact()``
+        # ONLY when none is present. If any form appears, fall through to
+        # ``redact()`` so the exact-value mask runs. For opaque custom
+        # redactors (``b64_secret_forms is None``), fail closed via
+        # ``redaction_scope("values")`` so registered secrets never bypass.
+        if b64_secret_forms is not None:
+            if not any(form in item for form in b64_secret_forms):
+                return item
             with redaction_scope("values"):
-                return redact(value)
-        return redact(value)
-    if isinstance(value, dict):
-        skip_image_data = _is_image_block_dict(value)
-        return {
-            key: (
-                item
-                if (
-                    skip_image_data
-                    and key == "data"
-                    and isinstance(item, str)
-                    and _is_magic_verified_base64_image(item)
+                return redact(item)
+        with redaction_scope("values"):
+            return redact(item)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            if not node:
+                return node
+            if content_only and not _is_content_string(node):
+                with redaction_scope("values"):
+                    return redact(node)
+            return redact(node)
+        if isinstance(node, dict):
+            skip_image_data = _is_image_block_dict(node)
+            return {
+                key: (
+                    _redact_verified_image_data(item)
+                    if (
+                        skip_image_data
+                        and key == "data"
+                        and isinstance(item, str)
+                        and _is_magic_verified_base64_image(item)
+                    )
+                    else _walk(item)
                 )
-                else _redact_nested_strings(item, redact, content_only=content_only)
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, tuple):
-        return tuple(
-            _redact_nested_strings(item, redact, content_only=content_only) for item in value
-        )
-    if isinstance(value, list):
-        return [_redact_nested_strings(item, redact, content_only=content_only) for item in value]
-    return value
+                for key, item in node.items()
+            }
+        if isinstance(node, tuple):
+            return tuple(_walk(item) for item in node)
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        return node
+
+    return _walk(value)
 
 
 #: Shortest string that can carry anything the redactor masks (a registered
@@ -1153,8 +1255,9 @@ VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT = (
 GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT = (
     "Efficiency note: you ran 12+ consecutive single-action GUI steps. "
     "Batch predictable UI sequences (scroll+click, drag, typing, multi-key "
-    "or pan steps) into one `actions` call per visual check to cut turns "
-    "and latency."
+    "or pan steps) into a single multi-action call where your GUI tool "
+    "supports it (e.g. one `actions` call or parallel tool calls), or run "
+    "batch logic via shell/eval where applicable, to cut turns and latency."
 )
 VISUAL_OSCILLATION_PIVOT_PROMPT = (
     f"Screen state is oscillating between the same 2 views across the last "

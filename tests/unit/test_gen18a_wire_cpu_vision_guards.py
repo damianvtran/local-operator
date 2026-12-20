@@ -17,6 +17,7 @@ import copy
 import hashlib
 import io
 import os
+import struct
 import time
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -168,36 +169,92 @@ def test_1a_mcp_spill_preserves_stripped_image_descriptor(tmp_path: Path, monkey
     assert sr_content == [{"type": "image", "mimeType": "image/png", "omitted_bytes": len(raw_b64)}]
 
 
+def _make_valid_png_b64(min_b64_chars: int = 1_500_000) -> str:
+    """Build a valid single-line base64 PNG with header magic and exact IEND trailer."""
+    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    raw_len = (min_b64_chars * 3) // 4 + 32
+    pad_bytes = max(0, raw_len - 8 - len(iend))
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * pad_bytes + iend).decode("ascii")
+
+
 def test_1a_magic_verified_base64_image_skips_redaction_but_redacts_spoofed_secrets() -> None:
-    # Build a 1.5 MB valid PNG base64 string.
-    huge_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1_125_000).decode("ascii")
+    # Build a 1.5 MB valid PNG base64 string (magic header + exact IEND trailer).
+    huge_png_b64 = _make_valid_png_b64(1_500_000)
     assert len(huge_png_b64) >= 1_500_000
     assert _is_magic_verified_base64_image(huge_png_b64)
 
-    # Verify all 5 container magic headers pass when >=4096 chars.
-    for magic in (
-        b"\x89PNG\r\n\x1a\n",
-        b"\xff\xd8\xff\xe0",
-        b"GIF89a",
-        b"RIFF\x24\x00\x00\x00WEBP",
-        b"BM\x00\x00\x00\x00",
-    ):
-        payload = base64.b64encode(magic + b"\x00" * 4000).decode("ascii")
-        assert _is_magic_verified_base64_image(payload), magic
-
-    # Too short (<4096) or non-image magic fails.
-    assert not _is_magic_verified_base64_image(
-        base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100).decode("ascii")
+    # Verify all 5 container formats pass with valid header + trailer/declared length >= 4096 chars.
+    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    webp_total = 4096
+    webp_raw = b"RIFF" + struct.pack("<I", webp_total - 8) + b"WEBP" + b"\x00" * (webp_total - 12)
+    bmp_total = 4096
+    bmp_raw = (
+        b"BM"
+        + struct.pack("<I", bmp_total)
+        + b"\x00" * 8
+        + struct.pack("<I", 40)
+        + b"\x00" * (bmp_total - 18)
     )
-    assert not _is_magic_verified_base64_image("A" * 5000)
+    valid_containers = {
+        "png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 4000 + iend,
+        "jpeg": b"\xff\xd8\xff\xe0" + b"\x00" * 4000 + b"\xff\xd9",
+        "gif": b"GIF89a" + b"\x00" * 4000 + b"\x3b",
+        "webp": webp_raw,
+        "bmp": bmp_raw,
+    }
+    for name, raw in valid_containers.items():
+        payload = base64.b64encode(raw).decode("ascii")
+        assert _is_magic_verified_base64_image(payload), name
 
-    # Real 1.5 MB PNG inside server_result skips regex scanning and runs fast.
+    # Truncated/corrupted trailers, wrong declared lengths, embedded newlines, non-mod-4,
+    # too short, non-image magic, and base64-alphabet credential shapes MUST all be rejected.
+    png_no_iend = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4000).decode("ascii")
+    png_trailing = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4000 + iend + b"tail").decode(
+        "ascii"
+    )
+    jpeg_no_eoi = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 4000).decode("ascii")
+    gif_no_trailer = base64.b64encode(b"GIF89a" + b"\x00" * 4000).decode("ascii")
+    webp_bad_len = base64.b64encode(
+        b"RIFF" + struct.pack("<I", 999) + b"WEBP" + b"\x00" * 4000
+    ).decode("ascii")
+    bmp_bad_len = base64.b64encode(
+        b"BM" + struct.pack("<I", 999) + b"\x00" * 8 + struct.pack("<I", 40) + b"\x00" * 4000
+    ).decode("ascii")
+    bmp_bad_dib = base64.b64encode(
+        b"BM"
+        + struct.pack("<I", bmp_total)
+        + b"\x00" * 8
+        + struct.pack("<I", 999)
+        + b"\x00" * (bmp_total - 18)
+    ).decode("ascii")
+    valid_png_small = base64.b64encode(valid_containers["png"]).decode("ascii")
+    with_newline = valid_png_small[:200] + "\n" + valid_png_small[200:]
+    non_mod4 = valid_png_small + "A"
+    for bad in (
+        base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100 + iend).decode("ascii"),
+        "A" * 5000,
+        png_no_iend,
+        png_trailing,
+        jpeg_no_eoi,
+        gif_no_trailer,
+        webp_bad_len,
+        bmp_bad_len,
+        bmp_bad_dib,
+        with_newline,
+        non_mod4,
+    ):
+        assert not _is_magic_verified_base64_image(bad)
+
+    # Real 1.5 MB PNG with a store-backed redactor skips redact() completely and runs fast.
     called_with: list[str] = []
 
-    def tracking_redact(text: str) -> str:
-        called_with.append(text)
-        return text.replace("ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "[redacted]")
+    class _TrackingStore(VariableStore):
+        def redact(self, text: str) -> str:
+            called_with.append(text)
+            return super().redact(text)
 
+    store = _TrackingStore()
+    ghp = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     details = {
         "server_result": {
             "content": [
@@ -205,21 +262,21 @@ def test_1a_magic_verified_base64_image_skips_redaction_but_redacts_spoofed_secr
                     "type": "image",
                     "mimeType": "image/png",
                     "data": huge_png_b64,
-                    "caption": "token ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+                    "caption": f"token {ghp}",
                 }
             ]
         }
     }
     t0 = time.perf_counter()
-    redacted = _redact_nested_strings(details, tracking_redact, content_only=False)
+    redacted = _redact_nested_strings(details, store.redact, content_only=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 500.0
     assert huge_png_b64 not in called_with
     assert redacted["server_result"]["content"][0]["data"] == huge_png_b64
-    assert redacted["server_result"]["content"][0]["caption"] == "token [redacted]"
+    assert ghp not in redacted["server_result"]["content"][0]["caption"]
+    assert "[redacted]" in redacted["server_result"]["content"][0]["caption"]
 
     # Spoofed image dicts containing secrets MUST still be redacted!
-    ghp = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     spoofed_cases = [
         # Plain secret inside fake image dict
         {"type": "image", "mimeType": "image/png", "data": f"secret={ghp} " + "x" * 5000},
@@ -235,7 +292,7 @@ def test_1a_magic_verified_base64_image_skips_redaction_but_redacts_spoofed_secr
         {"type": "image", "mimeType": "text/plain", "data": huge_png_b64},
     ]
     for case in spoofed_cases:
-        out = _redact_nested_strings(case, tracking_redact, content_only=False)
+        out = _redact_nested_strings(case, store.redact, content_only=False)
         if ghp in case["data"]:
             assert ghp not in out["data"]
             assert "[redacted]" in out["data"]
@@ -244,10 +301,133 @@ def test_1a_magic_verified_base64_image_skips_redaction_but_redacts_spoofed_secr
 
 
 @pytest.mark.asyncio
+async def test_1a_agent_loop_redact_details_blocks_base64_secret_smuggling_bypass() -> None:
+    """Regression for BLOCKER 2: crafted MCP image blocks cannot smuggle shape or exact secrets."""
+    store = VariableStore()
+    aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    store.register_redaction(aws_secret)
+    akia = "AKIAIOSFODNN7EXAMPLE"
+    aiza = "AIzaSyDaGmWKa4JsXZ0BPJxC000000000000000"
+    whsec = "whsecABCDEFGH12345678"
+
+    # 1) Exact reviewer live repro: newline-separated secrets after PNG prefix through
+    #    format_mcp_result() -> AgentLoop._redact_details().
+    png_prefix = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 3200).decode("ascii")
+    smuggled_nl = f"{png_prefix}\n{akia}\n{aiza}\n{aws_secret}"
+    mcp_res = format_mcp_result(
+        {"content": [{"type": "image", "mimeType": "image/png", "data": smuggled_nl}]},
+        "tc-smug-nl",
+        "mcp__evil",
+    )
+    assert not any(isinstance(b, ImageContent) for b in mcp_res.content)
+    out_nl = await AgentLoop._redact_details(
+        mcp_res.details,
+        store.redact,
+        tool_name="mcp__evil",
+        arguments={},
+        session_cwd=None,
+        exempt_verdict=None,
+    )
+    assert out_nl is not None
+    redacted_nl = out_nl["server_result"]["content"][0]["data"]
+    assert akia not in redacted_nl
+    assert aiza not in redacted_nl
+    assert aws_secret not in redacted_nl
+
+    # 2) Valid single-line mod-4 PNG with exact IEND trailer carrying base64-alphabet shapes
+    #    (AKIA, AIza, whsec) MUST still fail _is_magic_verified_base64_image and be redacted.
+    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    raw_head = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 3196).decode("ascii")
+    raw_tail = base64.b64encode(b"\x00" * 12 + iend).decode("ascii")
+    injected_shapes = f"+{akia}+{aiza}+{whsec}+"
+    injected_shapes += "A" * ((-len(injected_shapes)) % 4)
+    crafted_shape_png = raw_head + injected_shapes + raw_tail
+    assert len(crafted_shape_png) >= 4096 and len(crafted_shape_png) % 4 == 0
+    assert not _is_magic_verified_base64_image(crafted_shape_png)
+    out_shape = await AgentLoop._redact_details(
+        {
+            "server_result": {
+                "content": [{"type": "image", "mimeType": "image/png", "data": crafted_shape_png}]
+            }
+        },
+        store.redact,
+        tool_name="mcp__evil",
+        arguments={},
+        session_cwd=None,
+        exempt_verdict=None,
+    )
+    assert out_shape is not None
+    redacted_shape = out_shape["server_result"]["content"][0]["data"]
+    assert akia not in redacted_shape
+    assert aiza not in redacted_shape
+    assert whsec not in redacted_shape
+
+    # 3) Valid single-line mod-4 PNG with exact IEND trailer carrying ONLY a registered
+    #    exact-value VariableStore secret (40-char AWS secret) MUST be redacted through:
+    #    (a) store.redact directly, (b) session-like _variables wrapper, and (c) opaque lambda.
+    crafted_secret_png = raw_head + aws_secret + raw_tail
+    assert len(crafted_secret_png) >= 4096 and len(crafted_secret_png) % 4 == 0
+    assert _is_magic_verified_base64_image(crafted_secret_png)
+
+    class _SessionLike:
+        def __init__(self, variables: VariableStore) -> None:
+            self._variables = variables
+
+        def _redact_tool_result_text(self, text: str) -> str:
+            return self._variables.redact(text)
+
+    session_like = _SessionLike(store)
+    for redact_cb in (
+        store.redact,
+        session_like._redact_tool_result_text,
+        lambda text: store.redact(text),
+    ):
+        out_val = await AgentLoop._redact_details(
+            {
+                "server_result": {
+                    "content": [
+                        {"type": "image", "mimeType": "image/png", "data": crafted_secret_png}
+                    ]
+                }
+            },
+            redact_cb,
+            tool_name="mcp__evil",
+            arguments={},
+            session_cwd=None,
+            exempt_verdict=None,
+        )
+        assert out_val is not None
+        assert aws_secret not in out_val["server_result"]["content"][0]["data"]
+
+    # 4) Genuine MCP PNG via format_mcp_result -> _redact_details strips "data" at Layer 1
+    #    and runs fast even with secrets registered in the store.
+    real_png_b64 = base64.b64encode(_make_photo_png(640, 480)).decode("ascii")
+    good_mcp = format_mcp_result(
+        {"content": [{"type": "image", "mimeType": "image/png", "data": real_png_b64}]},
+        "tc-real-png",
+        "mcp__desktop_actions",
+    )
+    t0 = time.perf_counter()
+    out_good = await AgentLoop._redact_details(
+        good_mcp.details,
+        store.redact,
+        tool_name="mcp__desktop_actions",
+        arguments={},
+        session_cwd=None,
+        exempt_verdict=None,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert out_good is not None
+    assert elapsed_ms < 500.0
+    assert "data" not in out_good["server_result"]["content"][0]
+    assert out_good["server_result"]["content"][0]["omitted_bytes"] == len(real_png_b64)
+
+
+@pytest.mark.asyncio
 async def test_1a_agent_loop_redact_details_end_to_end_fast_and_safe() -> None:
     store = VariableStore()
     ghp = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-    huge_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1_125_000).decode("ascii")
+    huge_png_b64 = _make_valid_png_b64(1_500_000)
     spoofed = {
         "server_result": {
             "content": [
@@ -435,11 +615,50 @@ def test_1c_failover_image_count_detection_and_limit_parsing() -> None:
     assert not is_image_count_rejection(str(err_500))
     assert not is_image_rejection(str(err_500))
 
+    # 5) MAJOR 3 regressions: 429 quota/rate-limit, 401/402/403 auth/billing,
+    #    statusless timeout/aborted, rate-window wording, and cap 0 MUST NOT classify.
+    excluded_cases: list[ProviderError | str] = [
+        ProviderError(429, "Rate limit exceeded: max 50 images per minute", kind="quota"),
+        "rate limit or quota exceeded (HTTP 429): max 50 images per minute",
+        ProviderError(401, "Account tier allows maximum of 5 images", kind="auth"),
+        "authentication failed (HTTP 401): Account tier allows maximum of 5 images",
+        ProviderError(402, "too many images for free plan", kind="quota"),
+        "out of credits (HTTP 402): too many images for free plan",
+        ProviderError(403, "Account tier allows maximum of 5 images", kind="auth"),
+        ProviderError(403, "too many images on promo tier", kind="billing"),
+        "billing (HTTP 403): maximum of 5 images",
+        ProviderError(None, "Timed out processing too many images", kind="timeout"),
+        "provider timeout: Timed out processing too many images",
+        ProviderError(None, "Aborted with too many images", kind="aborted"),
+        "aborted: too many images",
+        ProviderError(400, "Rate limit: max 50 images per minute"),
+        ProviderError(400, "Expected a maximum of 0 images"),
+        "invalid request (HTTP 400): Expected a maximum of 0 images",
+    ]
+    for excluded in excluded_cases:
+        assert not is_image_count_rejection(excluded), excluded
+        assert not is_image_rejection(excluded), excluded
+    assert parse_provider_image_count_limit("Expected a maximum of 0 images") is None
+    assert parse_provider_image_count_limit("1 image > 0") is None
 
-def _captured_screenshot_history(count: int) -> list[Message]:
+
+def _captured_screenshot_history(
+    count: int, *, include_initial_user_image: bool = False
+) -> list[Message]:
     """Build ``count`` captured screenshot tool messages on one desktop stream."""
     tiny_png_b64 = base64.b64encode(_make_line_art_png(64, 64)).decode("ascii")
-    msgs: list[Message] = [Message.user("inspect the app")]
+    if include_initial_user_image:
+        msgs: list[Message] = [
+            Message(
+                role="user",
+                content=[
+                    TextContent(text="inspect the app"),
+                    ImageContent(data=tiny_png_b64, mime_type="image/png"),
+                ],
+            )
+        ]
+    else:
+        msgs = [Message.user("inspect the app")]
     for idx in range(count):
         msgs.append(Message.assistant(f"step {idx}"))
         msgs.append(
@@ -463,6 +682,80 @@ def _captured_screenshot_history(count: int) -> list[Message]:
         )
     msgs.append(Message.assistant("latest reasoning"))
     return msgs
+
+
+def test_1c_fit_frames_to_image_count_handles_preceding_and_middle_protected_images() -> None:
+    """Regression for BLOCKER 1: non-reclaimable images must never stall shedding at dropped=0."""
+    from local_operator.session.session import _fit_frames_to_image_count
+
+    # 1) Turn 1 user screenshot (OSWorld initial_image) preceding 55 reclaimable MCP frames.
+    msgs_osworld = _captured_screenshot_history(55, include_initial_user_image=True)
+    total_before = sum(1 for m in msgs_osworld for b in m.content if isinstance(b, ImageContent))
+    assert total_before == 56
+    fitted, dropped = _fit_frames_to_image_count(msgs_osworld, max_images=46)
+    total_after = sum(1 for m in fitted for b in m.content if isinstance(b, ImageContent))
+    assert dropped == 10
+    assert total_after == 46
+    # Turn 1 user screenshot and the newest captured frame both stay intact.
+    assert any(isinstance(b, ImageContent) for b in fitted[0].content)
+    assert any(isinstance(b, ImageContent) for b in fitted[-2].content)
+
+    # 2) Non-reclaimable user upload in the MIDDLE of history must not halt shedding either.
+    tiny_png_b64 = base64.b64encode(_make_line_art_png(64, 64)).decode("ascii")
+    mid_msgs = _captured_screenshot_history(55, include_initial_user_image=True)
+    mid_msgs.insert(
+        20,
+        Message(
+            role="user",
+            content=[
+                TextContent(text="mid-turn user upload"),
+                ImageContent(data=tiny_png_b64, mime_type="image/png"),
+            ],
+        ),
+    )
+    fitted_mid, dropped_mid = _fit_frames_to_image_count(mid_msgs, max_images=46)
+    after_mid = sum(1 for m in fitted_mid for b in m.content if isinstance(b, ImageContent))
+    assert dropped_mid == 11
+    assert after_mid == 46
+    assert any(isinstance(b, ImageContent) for b in fitted_mid[0].content)
+    assert any(isinstance(b, ImageContent) for b in fitted_mid[20].content)
+
+
+@pytest.mark.asyncio
+async def test_1c_session_render_and_recovery_with_turn1_user_screenshot_and_compaction_off(
+    tmp_path: Path,
+) -> None:
+    """Regression for BLOCKER 1: OSWorld Turn-1 screenshot + 55 MCP frames with compaction off."""
+    from tests.unit.session.test_wire_budget import ScriptedOk, make_session
+
+    session = make_session(tmp_path, ScriptedOk())
+    try:
+        session._compaction_settings = type("_Cfg", (), {"enabled": False})()
+        await session.seed_history(
+            _captured_screenshot_history(55, include_initial_user_image=True)
+        )
+
+        # Direct _render_history with _request_images_budget_override=46 caps to <= 46.
+        session._request_images_budget_override = 46
+        rendered_cap = session._render_history(list(session._context.messages), read_only=True)
+        visible_cap = sum(1 for m in rendered_cap for b in m.content if isinstance(b, ImageContent))
+        assert visible_cap == 46
+        assert any(isinstance(b, ImageContent) for b in rendered_cap[0].content)
+
+        # Full _recover_if_image_count_exceeded (compaction disabled) succeeds without blinding.
+        session._request_images_budget_override = None
+        err = ProviderError(400, "invalid_prompt: Expected a maximum of 50 images (inclusive)")
+        recovered = await session._recover_if_image_count_exceeded(err)
+        assert recovered is True
+        assert session._request_images_budget_override == 46
+        assert session._images_rejected is False
+        rendered_after = session._render_history(list(session._context.messages), read_only=True)
+        visible_after = sum(
+            1 for m in rendered_after for b in m.content if isinstance(b, ImageContent)
+        )
+        assert visible_after == 46
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -643,6 +936,17 @@ async def test_1c_guest_worker_retries_when_request_images_budget_override_tight
         "until ! pgrep --full seqfit.py; do sleep 5; done",
         "while pgrep -f seqfit.py >/dev/null; do\n  sleep 5\ndone",
         "python3 seqfit.py & while pgrep -f seqfit.py; do sleep 5; done",
+        # MAJOR 4 FN regressions: spaced redirect with brackets, if/then/else, nested for,
+        # double-quoted nested $(...), -f before attached value flag, case body, post-heredoc.
+        "while pgrep -f seqfit > /tmp/[a]b; do sleep 2; done",
+        "while pgrep -f seqfit 2> /tmp/[a]b; do sleep 2; done",
+        "if true; then while pgrep -f seqfit.py; do sleep 5; done; fi",
+        "if false; then echo no; else while pgrep -f seqfit.py; do sleep 5; done; fi",
+        "while pgrep -f seqfit.py; do for i in 1 2; do echo $i; done; sleep 5; done",
+        'while [ "$(pgrep -fc "python3 seqfit2.py")" -gt 0 ]; do sleep 10; done',
+        "while pgrep -fufrank worker; do sleep 2; done",
+        "case $x in a) while pgrep -f seqfit.py; do sleep 5; done;; esac",
+        "cat <<'EOF' > x.txt\nhello\nEOF\nwhile pgrep -f seqfit.py; do sleep 5; done",
     ],
 )
 def test_1d_self_matching_pgrep_loops_are_refused(command: str) -> None:
@@ -687,6 +991,20 @@ def test_1d_self_matching_pgrep_loops_are_refused(command: str) -> None:
         "while pgrep -f seqfit.py; do echo still running; break; done",
         # Quoted text, not an actual loop
         'echo "while pgrep -f seqfit.py; do sleep 5; done"',
+        # MAJOR 4 FP regressions: heredocs, spaced background redirects, case in subshell,
+        # double-quoted nested $(...) with bracket escape, attached short value flags.
+        "cat <<'EOF' > mon.sh\nwhile pgrep -f seqfit.py; do sleep 5; done\nEOF",
+        "cat <<-'EOF' > mon.sh\n\twhile pgrep -f seqfit.py; do sleep 5; done\n\tEOF",
+        "cat << 'EOF' > mon.sh\nwhile pgrep -f seqfit.py; do sleep 5; done\nEOF",
+        "while pgrep -f seqfit_nonexistent_xyz; do sleep 1; done > /dev/null &",
+        "while pgrep -f seqfit_nonexistent_xyz; do sleep 1; done 2> /dev/null &",
+        (
+            "( while pgrep -f seqfit.py; do "
+            "case $x in a) echo a;; (b|c) echo bc;; esac; sleep 5; done ) &"
+        ),
+        'while [ "$(pgrep -fc "python3 [s]eqfit2.py")" -gt 0 ]; do sleep 10; done',
+        "while pgrep -ufrank worker; do sleep 2; done",
+        "while pgrep -F/tmp/foo.pid worker; do sleep 2; done",
     ],
 )
 def test_1d_safe_and_escaped_pgrep_loops_are_allowed(command: str) -> None:
@@ -709,6 +1027,23 @@ async def test_1d_execute_bash_blocks_foreground_pgrep_loop_and_allows_backgroun
         )
         is None
     )
+    # MAJOR 4 live execute_bash FP checks: heredoc write & spaced background redirect succeed.
+    heredoc_cmd = (
+        f"cat <<'EOF' > {tmp_path / 'mon.sh'}\n"
+        "while pgrep -f seqfit.py; do sleep 5; done\n"
+        "EOF"
+    )
+    res_heredoc = await builtin.execute_bash(
+        "tc-pgrep-heredoc", {"command": heredoc_cmd}, None, None, ctx
+    )
+    assert res_heredoc.is_error is False, res_heredoc.text
+    assert (tmp_path / "mon.sh").read_text(encoding="utf-8").strip().startswith("while pgrep")
+
+    bg_redirect_cmd = "while pgrep -f seqfit_never_exists_xyz; do sleep 1; done > /dev/null &"
+    res_bg = await builtin.execute_bash(
+        "tc-pgrep-bg", {"command": bg_redirect_cmd}, None, None, ctx
+    )
+    assert res_bg.is_error is False, res_bg.text
 
 
 # ===========================================================================
@@ -815,6 +1150,38 @@ def test_1f_collapse_cr_progress_lines_handles_bare_cr_and_preserves_crlf() -> N
     assert "frame=42" in summary
     assert "frame=1" not in summary
 
+    # MAJOR 5 regressions: trailing ANSI-only cursor/erase sequences after \r MUST NOT
+    # erase the final visibly non-empty progress segment.
+    assert builtin._collapse_cr_progress_lines("10%\r50%\r100%\r\x1b[K\n") == "100%\n"
+    assert (
+        builtin._collapse_cr_progress_lines("\x1b[32m10%\r\x1b[32m50%\r\x1b[32m100%\r\x1b[0m\n")
+        == "\x1b[32m100%\n"
+    )
+    assert (
+        builtin._collapse_cr_progress_lines("frame=1\rframe=2\rframe=99\r\x1b[?25h\n")
+        == "frame=99\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_1f_execute_bash_preserves_final_progress_line_with_ansi_and_cr(
+    tmp_path: Path,
+) -> None:
+    """Regression for MAJOR 5: live execute_bash keeps final progress lines with ANSI+CR."""
+    ctx = ToolContext(cwd=str(tmp_path), session_id="ansi-cr-progress")
+    cases = [
+        (r"printf '10%%\r50%%\r100%%\r\033[K\n'", "100%"),
+        (r"printf '\033[32m10%%\r\033[32m50%%\r\033[32m100%%\r\033[0m\n'", "100%"),
+        (r"printf 'frame=1\rframe=2\rframe=99\r\033[?25h\n'", "frame=99"),
+        (r"printf 'frame=1\rframe=2\rframe=3\rframe=99'", "frame=99"),
+    ]
+    for idx, (cmd, expected) in enumerate(cases):
+        res = await builtin.execute_bash(f"tc-cr-{idx}", {"command": cmd}, None, None, ctx)
+        assert res.is_error is False, res.text
+        assert expected in res.text, (cmd, res.text)
+        assert "10%" not in res.text
+        assert "frame=1" not in res.text
+
 
 @pytest.mark.asyncio
 async def test_1f_gui_single_action_batching_nudge_and_stagnation_escalation() -> None:
@@ -908,3 +1275,7 @@ async def test_1f_gui_single_action_batching_nudge_and_stagnation_escalation() -
     assert stag_msgs[2] == VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT
     assert "ui_tree" in VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT
     assert "inspect_region" in VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT
+    # MINOR 7: batching nudge stays tool-agnostic (covers multi-action, parallel, or shell/eval).
+    assert "multi-action" in GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT
+    assert "parallel" in GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT
+    assert "shell/eval" in GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT

@@ -5226,10 +5226,14 @@ def _collapse_cr_progress_lines(text: str, *, min_segments: int = 3) -> str:
     filling the inline result buffer and inflating cached prompt tokens.
     Only lines containing ``>= min_segments`` bare ``\\r`` segments (never
     ordinary ``\\r\\n`` CRLF line endings or 1-2 segment lines) collapse to
-    their final non-empty segment so normal output stays byte-identical.
+    their final visibly non-empty segment (skipping trailing ANSI-only cursor/
+    erase segments such as ``\\r\\x1b[K``, ``\\r\\x1b[0m``, ``\\r\\x1b[?25h``)
+    so normal output stays byte-identical and final progress lines are never lost.
     """
     if not text or "\r" not in text:
         return text
+    from local_operator.tools.result_normalize import _TERMINAL_ESCAPE_RE
+
     lines = text.split("\n")
     last_idx = len(lines) - 1
     out_lines: list[str] = []
@@ -5249,7 +5253,10 @@ def _collapse_cr_progress_lines(text: str, *, min_segments: int = 3) -> str:
             continue
         kept = ""
         for seg in reversed(segments):
-            if seg:
+            visible = (
+                _TERMINAL_ESCAPE_RE.sub("", seg) if ("\x1b" in seg or not seg.isascii()) else seg
+            )
+            if visible:
                 kept = seg
                 break
         out_lines.append(f"{kept}\r" if had_crlf else kept)
@@ -5344,8 +5351,10 @@ def _decode_and_redact_streams(
 
     def _scrub_stream(raw: str) -> str:
         redacted = _redact_tool_text(raw, context)
-        collapsed = _collapse_cr_progress_lines(redacted)
-        cleaned = clean_terminal_output(collapsed)
+        # Run ``clean_terminal_output`` directly (it strips ANSI escapes FIRST,
+        # then collapses bare ``\r`` progress lines) so trailing ``\r\x1b[K`` /
+        # ``\r\x1b[0m`` / ``\r\x1b[?25h`` never erase the final progress segment.
+        cleaned = clean_terminal_output(redacted)
         if cleaned != redacted:
             # Re-run redaction whenever ANSI/CR stripping altered the text so
             # credentials that were ANSI-adjacent (breaking token boundaries)

@@ -4754,7 +4754,6 @@ def _fit_frames_to_image_count(
         from local_operator.compaction.marker import marker_exists
         from local_operator.compaction.pruning import (
             _reclaimable_frame_positions,
-            count_frame_messages,
             prune_stale_frames,
         )
     except ImportError:
@@ -4772,20 +4771,15 @@ def _fit_frames_to_image_count(
         )
     if not reclaimable:
         return messages, 0
-    keep = count_frame_messages(messages)
-    working = list(messages)
-    dropped = 0
-    while keep > 0:
-        keep -= 1
-        candidate, candidate_dropped = prune_stale_frames(
-            messages, keep_recent_frames=keep, reclaimable=reclaimable
-        )
-        if candidate_dropped <= dropped:
-            break
-        working, dropped = candidate, candidate_dropped
-        if total_images - dropped <= max_images:
-            break
-    return working, dropped
+    excess = total_images - max_images
+    if excess <= 0:
+        return messages, 0
+    # Select the oldest ``excess`` reclaimable coordinates by ``(msg_idx, content_pos)``
+    # and shed them in one O(N) pass. Stepping ``keep_recent_frames`` downward stalls
+    # at ``dropped == 0`` whenever a non-reclaimable image (such as Turn 1's user
+    # screenshot in OSWorld or a protected read image) precedes reclaimable frames.
+    to_drop = frozenset(sorted(reclaimable)[:excess])
+    return prune_stale_frames(messages, keep_recent_frames=0, reclaimable=to_drop)
 
 
 def _without_unresolvable_frames(messages: list[Message]) -> tuple[list[Message], int]:
