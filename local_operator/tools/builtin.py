@@ -158,6 +158,7 @@ from local_operator.harness.wake_types import WakeOrigin
 from local_operator.i18n.keys import cli_failures as _cli_failures
 from local_operator.i18n.keys import wire_runtime_memory as _rmw
 from local_operator.i18n.keys import wire_sessions as _ws
+from local_operator.i18n.keys import wire_sessions_files as _wsf
 from local_operator.i18n.keys import wire_sessions_remote_stop as _wrs
 from local_operator.i18n.text import tr
 from local_operator.imaging import (
@@ -20765,11 +20766,10 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         ),
     ),
     "pull": _SessionsOpDoc(
-        summary="copy ONE file a session on another device saved to THIS device, sha256-checked"
-        " before it is kept: its `scratchpad://` file or an `attachment:<id>` its conversation"
-        " references. It lands in THIS session's pad as `scratchpad://pulled/<peer>/<name>`"
-        " and in the attachment store; an image also renders as an attachment. Bytes never"
-        " pass through you. Uses your `view` grant there.",
+        summary="copy ONE `scratchpad://` file or referenced `attachment:<id>` from that"
+        " session to this device's store (sha256 checked; images returned as attachments)."
+        " Also saves `scratchpad://pulled/<peer>/<name>` if allowed: same bytes reuse it;"
+        " conflicts leave it untouched. Uses your `view` grant there.",
         example=(
             "sessions(op='pull', peer='laptop', session='a1b2c3d4e5f6',"
             " path='scratchpad://a.png')"
@@ -20788,7 +20788,7 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         " scratchpad://received/<name>')`. Uses your `prompt` grant there.",
         example="sessions(op='push', peer='laptop', session='a1b2c3d4e5f6', path='./design.png')",
         refusals=(
-            "credential-looking files, hard links, folders and paths outside a confined session"
+            "credential-looking files, symlinks, hard links, folders and paths outside confinement"
             " are refused here before anything is sent; the owner's sentence comes back"
             " verbatim.",
         ),
@@ -21338,22 +21338,23 @@ def _describe_sessions_approval(args: dict[str, Any], cwd: str) -> str:
                 else f"open as {disposition}{qualifier}"
             )
         return f"{head}: {prompt}" if prompt else head
-    address = _sessions_address_label(args)
     if op in _SESSIONS_FILE_OPS:
-        # The consequence, in the direction the bytes travel: a pull lands HERE, a push
-        # leaves HERE. Both name the file, the session and the device, because the file is
-        # what the person is being asked to release or accept.
-        target = _truncate_approval_body(" ".join(str(args.get("path") or "").split()))
-        where = f"on {peer}" if peer else "on the named device"
-        if op == "pull":
-            return (
-                f"pull {target} from {address} {where}: copies the file into this "
-                "device's attachment store and this session's scratchpad"
-            )
-        return (
-            f"push {target} to {address} {where}: sends a copy of this local file to "
-            "that session's scratchpad there"
-        )
+        from local_operator.harness.rows import sessions_file_subject
+
+        device, name, session = sessions_file_subject(args)
+        # Three identifiers share the approval body. A long basename needs BOTH ends
+        # (including its extension) before a one-line card clips the rest on the right.
+        # An attachment handle has no extension; retain its prefix and leading ID.
+        width = APPROVAL_BODY_CELLS // 3
+        if op == "pull" and name.startswith("attachment:"):
+            name = _truncate_approval_body(name, width)
+        elif cell_len(name) > width:
+            head = _truncate_approval_body(name, width // 2)
+            tail = _truncate_approval_body(name[::-1], width - cell_len(head) + 1)
+            name = head + tail[:-1][::-1]
+        message = _wsf.approval_pull if op == "pull" else _wsf.approval_push
+        return _sessions_files_copy(message(peer=device, file=name, session=session))
+    address = _sessions_address_label(args)
     if op == "move":
         # A MOVE IS DECIDED BY ITS TWO DIRECTORIES, so both are named. ``cwd``
         # arrives relative to the SESSION's directory (that is what the op
@@ -23417,6 +23418,8 @@ async def _sessions_stop_peer_idle(
 #: shape of an independently-owned namespace, so adding these receipts could not
 #: move any already-audited locale's bytes (agent review round 1 R2).
 _sessions_copy = tr("wire.sessions")
+# Approval UI follows the active locale. The persisted file receipt is model-facing.
+_sessions_files_copy = tr("wire.sessions_files")
 #: The idle-only REMOTE stop's receipts and approval prompt: its own namespace so
 #: adding them could not move the audited ``wire.sessions`` bytes (the
 #: ``wire.runtime_memory`` precedent below).
@@ -24126,12 +24129,12 @@ def _sessions_push_source(
 
     Absolute because the child's working directory is not this session's in every host
     (a relative operand would be judged against whichever directory the child started in),
-    and UNRESOLVED so the file keeps the name the caller gave it (a link called
-    ``latest.png`` is pushed as that). The read guardrail is the one ``read`` answers to: a
-    confined session may push only what it may read. The sender's own credential check
-    (``~/.ssh``, ``.env``, this device's config folder, a hard link) runs in the child,
-    before any dial, and its sentence comes back verbatim.
+    and canonical so a link retargeted while the CLI starts cannot redirect its operand.
+    Reject a leaf link rather than sending a different basename than the approval showed.
+    The child still checks the actual file for credentials and hard links before any dial.
     """
+    from local_operator.supplements.denylist import is_sensitive
+
     try:
         expanded = os.path.expanduser(raw)
     except RuntimeError:  # ``~nobody``: treated as the relative name it spells
@@ -24145,12 +24148,21 @@ def _sessions_push_source(
                 f"{raw} is relative and this session has no working directory to resolve it "
                 "against; give an absolute path.",
             )
-        expanded = os.path.join(cwd, expanded)
-    resolved, _inside, resolvable = _resolve_workspace_path(expanded, cwd or "/")
+        expanded = os.path.join(os.path.abspath(cwd), expanded)
+    try:
+        resolved, _inside, resolvable = _resolve_workspace_path(expanded, cwd or "/")
+    except (OSError, RuntimeError):  # Includes a link loop on Python 3.12.
+        return _error(tool_call_id, "sessions", "The local file path could not be resolved.")
     denial = _confinement_denial(resolved, context, resolvable=resolvable)
     if denial is not None:
         return _error(tool_call_id, "sessions", denial)
-    return expanded
+    if not resolvable or os.path.islink(expanded) or Path(expanded).name != resolved.name:
+        return _error(tool_call_id, "sessions", "push needs a plain file, not a symbolic link.")
+    # Resolving a parent alias can erase a sensitive spelling (e.g. a .ssh directory).
+    # Check that spelling too; the child sees only the canonical path we just confined.
+    if expanded != str(resolved) and is_sensitive(expanded, cwd=cwd):
+        return _error(tool_call_id, "sessions", "A credential-looking path cannot be pushed.")
+    return str(resolved)
 
 
 _SESSIONS_SHA_RE = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
@@ -24182,33 +24194,35 @@ class _PadRefused(Exception):
     """The caller's pad will not keep a pulled file; the message is the finding alone."""
 
 
+class _StoreChanged(Exception):
+    """The CLI's receipt no longer describes a readable local store blob."""
+
+
 def _sessions_pull_into_pad(
-    store_file: Path,
+    source: BinaryIO,
     sha256: str,
     size: int,
     name: str,
     peer: str,
     pad_root: Path | None,
     context: ToolContext | None,
-) -> tuple[str, bool, str]:
-    """Copy the verified store file to ``scratchpad://pulled/<peer>/<name>``.
+) -> tuple[str, str]:
+    """Return the pad URL and advisory, never replacing an existing entry.
 
-    Returns ``(url, replaced, note)``; raises :class:`_PadRefused` for anything the pad
-    will not keep. The TARGET goes through the pad's own address parser (containment,
-    dotfiles, symlink escapes), the session's confinement and its write policy
-    (``check_scratchpad_write``: refused suffixes, the per-write ceiling, the budget) — the
-    same gates a ``write`` call meets, so a pull is no way around them. The name came
-    from another device and is only ever a basename here.
-
-    The copy is hashed AS IT IS WRITTEN and renamed into place, so the pad never holds a
-    half-written file and never holds bytes other than the ones the owner announced. A
-    re-pull of the same bytes changes nothing; a changed file under the same name replaces
-    the earlier pull (``replaced``), which is the point of pulling a log again.
+    The pad parser and write policy decide what is allowed. As on a push, the
+    actual publication is a no-replace link under a no-follow directory handle:
+    even a file created after those decisions belongs to whoever created it.
     """
+    from local_operator.network import sync
     from local_operator.scratchpad import SCRATCHPAD_ELSEWHERE
+    from local_operator.session.retention import SESSIONS_DIRNAME
 
     if pad_root is None:
         raise _PadRefused("this session has no scratchpad")
+    if _PLATFORM == "win32" or os.open not in os.supports_dir_fd:
+        # S1 supports a Windows store read. Never downgrade the extra pad write
+        # to a path-based open on a platform without directory handles.
+        raise _PadRefused("a safe scratchpad copy is not supported on this device")
     if (
         not name
         or name.startswith(".")
@@ -24217,110 +24231,162 @@ def _sessions_pull_into_pad(
         or len(name.encode("utf-8")) > 255
     ):
         raise _PadRefused("its name is not a plain file name the pad can keep")
+    if peer.strip() in ("", ".", "..") or not peer.isprintable() or re.search(r"[/\\]", peer):
+        raise _PadRefused("the device name is not a safe folder name")
     segment = re.sub(r"[^A-Za-z0-9._-]+", "-", peer).strip(".-")[:64] or "peer"
-    url = f"scratchpad://pulled/{quote(segment, safe='')}/{quote(name, safe='')}"
+    url = f"scratchpad://pulled/{segment}/{quote(name, safe='')}"
+    # Never treat a resolved session or pad symlink as the trusted anchor. A host
+    # may also supply a standalone scratchpad rather than a session-store pad.
+    anchor = pad_root.parent
+    if anchor.parent.name == SESSIONS_DIRNAME:
+        anchor = anchor.parent.parent
     try:
-        target = parse_scratchpad_url(url, pad_root)
-    except ScratchpadPathError as exc:
-        raise _PadRefused(str(exc)) from None
-    denial = _confinement_denial(target.path, context)
-    if denial is not None:
-        raise _PadRefused(denial)
-    try:
-        advisory = check_scratchpad_write(target.path, pad_root, url, size)
-    except ScratchpadContentError as exc:
-        # The finding stays; the pad's advice to its own agent (a git worktree, `mktemp`)
-        # is not addressed to whoever reads this receipt.
-        raise _PadRefused(str(exc).replace(SCRATCHPAD_ELSEWHERE, "").strip()) from None
-    note = _sessions_pad_fact(advisory) if advisory else ""
-    expected = sha256.removeprefix("sha256:")
-    destination = target.path
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        replaced = destination.is_file()
-        if replaced and _sessions_file_sha256(destination) == expected:
-            return url, False, note
-        handle, temp_name = tempfile.mkstemp(
-            dir=destination.parent, prefix=".pull-", suffix=".part"
-        )
-        temp = Path(temp_name)
-        try:
-            digest = hashlib.sha256()
-            with os.fdopen(handle, "wb") as out, store_file.open("rb") as source:
-                while True:
-                    block = source.read(1 << 20)
-                    if not block:
-                        break
-                    digest.update(block)
-                    out.write(block)
-                out.flush()
-                os.fsync(out.fileno())
-            if digest.hexdigest() != expected:
-                raise _PadRefused(
-                    "the copy in this device's store no longer hashes to the announced "
-                    "digest, so it was not copied"
+        scope = sync.write_scope(anchor, pad_root)
+        destination = scope.allowed_root / "pulled" / segment / name
+        if parse_scratchpad_url(url, pad_root).path != destination:
+            raise _PadRefused(f"{url} points to another location")
+        if _confinement_denial(destination, context) is not None:
+            raise _PadRefused("this session is confined and cannot write to that scratchpad")
+        with _file_transaction(destination):
+            advisory = check_scratchpad_write(destination, pad_root, url, size)
+            # A fixed-length random stage keeps a 255-byte basename legal and
+            # avoids opening a leaf chosen by the peer, even for a collision.
+            handle, stage = sync.open_stage(
+                destination.with_name(os.urandom(8).hex()),
+                scope,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                suffix="pull",
+            )
+            try:
+                digest = hashlib.sha256()
+                with os.fdopen(handle, "wb") as out:
+                    while block := source.read(1 << 20):
+                        digest.update(block)
+                        out.write(block)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    written = os.fstat(out.fileno())
+                if written.st_size != size or digest.hexdigest() != sha256:
+                    raise _StoreChanged
+                parent = sync.open_directory(
+                    scope, scope.relative_in(stage.parent), name, create=False
                 )
-            with _file_transaction(destination):
-                os.replace(temp, destination)
-        finally:
-            temp.unlink(missing_ok=True)
-    except OSError as exc:
-        raise _PadRefused(f"it could not be written ({exc.strerror or exc})") from None
-    return url, replaced, note
-
-
-def _sessions_file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+                try:
+                    staged = os.stat(stage.name, dir_fd=parent, follow_symlinks=False)
+                    if not os.path.samestat(written, staged):
+                        raise _PadRefused("the scratchpad changed during the copy")
+                    os.link(
+                        stage.name,
+                        name,
+                        src_dir_fd=parent,
+                        dst_dir_fd=parent,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError:
+                    # The winner might be an edited file, a normalized device-name
+                    # collision, or another pull. Only identical bytes are idempotent.
+                    fd = sync.open_for_read(destination, scope, nonblock=True)
+                    with os.fdopen(fd, "rb") as existing:
+                        info = os.fstat(existing.fileno())
+                        if info.st_nlink == 1 and info.st_size == size:
+                            if hashlib.file_digest(existing, "sha256").hexdigest() == sha256:
+                                return url, ""
+                    raise _PadRefused(
+                        f"{url} already exists; the existing file was left alone"
+                    ) from None
+                else:
+                    # A concurrent directory swap cannot steer link(2) away from its
+                    # pinned parent. Do not report a URL now pointing somewhere else.
+                    fd = sync.open_for_read(destination, scope, nonblock=True)
+                    with os.fdopen(fd, "rb") as published:
+                        if not os.path.samestat(written, os.fstat(published.fileno())):
+                            raise _PadRefused("the scratchpad changed during the copy")
+                finally:
+                    os.close(parent)
+            finally:
+                sync.unlink_at(stage.parent, stage.name, scope)
+    except ScratchpadContentError as exc:
+        # Drop the pad's advice to its own agent, keeping only the finding.
+        raise _PadRefused(str(exc).replace(SCRATCHPAD_ELSEWHERE, "").strip()) from None
+    except (OSError, ScratchpadPathError, sync.SyncRefused, NotImplementedError):
+        # OS and sync errors can include an absolute path inside this device's store.
+        raise _PadRefused(f"{url} could not be written safely") from None
+    return url, _sessions_pad_fact(advisory) if advisory else ""
 
 
 def _sessions_pull_landing(
-    payload: Mapping[str, Any], pad_root: Path | None, context: ToolContext | None
-) -> dict[str, Any]:
-    """Land one pulled file (worker thread): the pad copy, and what the surfaces need.
+    payload: Mapping[str, Any],
+    pad_root: Path | None,
+    context: ToolContext | None,
+    *,
+    requested: str = "",
+) -> dict[str, Any] | None:
+    """Recheck the local store even when the pad refuses or already holds the file.
 
-    ``store`` is the verified copy the CLI filed (looked up by digest, never taken from the
-    child's printed path); ``image`` is what its first bytes say it is. An image block is
-    built only from the BYTES' own identity: the owner's mime is a label, and ``kind`` picks
-    the surface that renders the block, so a file that merely claims ``image/png`` is not
-    shown as one.
+    The CLI receipt describes an earlier instant. Sniff and copy from the same
+    no-follow handle we hash, not the path the child printed or the peer's MIME.
+    A missing or changed store blob cannot back a receipt or an attachment row.
     """
-    from local_operator.media import sniff_image_file
+    from local_operator.media import sniff_image
+    from local_operator.network import sync
     from local_operator.session.attachments import AttachmentStore
 
     digest = str(payload["attachment"])
-    store_file = AttachmentStore().path_for(digest)
-    landing: dict[str, Any] = {
-        "store": store_file,
-        "url": None,
-        "replaced": False,
-        "reason": "",
-        "note": "",
-        "image": None,
-    }
-    if not store_file.is_file():
-        landing["store"] = None
-        landing["reason"] = "the verified copy is not in this device's attachment store"
-        return landing
-    landing["image"] = sniff_image_file(str(store_file))
+    expected = str(payload["sha256"]).removeprefix("sha256:")
+    size = int(payload["bytes"])
+    requested_id = requested.strip().removeprefix("attachment:")
+    if _SESSIONS_DIGEST_RE.fullmatch(requested_id) and requested_id != digest:
+        return None
+    store = AttachmentStore()
     try:
-        url, replaced, note = _sessions_pull_into_pad(
-            store_file,
-            str(payload["sha256"]),
-            int(payload["bytes"]),
-            str(payload["name"]),
-            str(payload.get("peer") or ""),
-            pad_root,
-            context,
-        )
-    except _PadRefused as refused:
-        landing["reason"] = str(refused)
-        return landing
-    landing.update(url=url, replaced=replaced, note=note)
-    return landing
+        path = store.path_for(digest)
+        if digest != expected[:32]:
+            # S1 retains the original attachment's logical ID when serving a lossy
+            # rendition. Only the requested ID AND the store's validated sidecar
+            # justify that alias; the bytes still have to match the full wire SHA.
+            if requested_id != digest:
+                return None
+            descriptor = store.describe_blob(digest)
+            if (
+                descriptor is None
+                or descriptor.path != path
+                or descriptor.tier != "lossy"
+                or descriptor.encoding != "raw"
+                or not descriptor.matches_disk_sha256(expected)
+            ):
+                return None
+        scope = sync.write_scope(store.root.parent, store.root)
+        fd = sync.open_for_read(path, scope, nonblock=True)
+        with os.fdopen(fd, "rb") as source:
+            before = os.fstat(source.fileno())
+            if before.st_size != size:
+                return None
+            header = source.read(1 << 20)
+            checksum = hashlib.sha256(header)
+            while block := source.read(1 << 20):
+                checksum.update(block)
+            if checksum.hexdigest() != expected:
+                return None
+            source.seek(0)
+            reason = ""
+            try:
+                url, note = _sessions_pull_into_pad(
+                    source,
+                    expected,
+                    size,
+                    str(payload["name"]),
+                    str(payload.get("peer") or ""),
+                    pad_root,
+                    context,
+                )
+            except _PadRefused as refused:
+                url, note, reason = None, "", str(refused)
+            after = path.stat(follow_symlinks=False)
+            if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+                return None
+    except (OSError, sync.SyncRefused, _StoreChanged):
+        return None
+    return {"url": url, "note": note, "reason": reason, "image": sniff_image(header)}
 
 
 async def _sessions_pull_result(
@@ -24339,10 +24405,22 @@ async def _sessions_pull_result(
     size = int(payload["bytes"])
     sha256 = str(payload["sha256"])
     digest = str(payload["attachment"])
-    payload_for_landing = {**payload, "peer": peer, "name": str(payload["name"])}
+    payload_for_landing = {**payload, "peer": payload.get("peer") or params.peer}
     landing = await asyncio.to_thread(
-        _sessions_pull_landing, payload_for_landing, _scratchpad_root(context), context
+        _sessions_pull_landing,
+        payload_for_landing,
+        _scratchpad_root(context),
+        context,
+        requested=str(params.path or ""),
     )
+    if landing is None:
+        return _error(
+            tool_call_id,
+            "sessions",
+            f"The local attachment for {name} from {peer} is missing, unreadable or changed. "
+            "The pull could not be confirmed.",
+            details={"op": "pull", "ok": False, "verified": False, "peer": peer},
+        )
     blocks: list[AttachmentContent] = []
     image = landing["image"]
     if image is not None and str(image.mime_type).startswith("image/"):
@@ -24362,14 +24440,12 @@ async def _sessions_pull_result(
         f"({size} bytes), {sha256}, verified"
     ]
     if landing["url"]:
-        again = " (replaced the earlier pull)" if landing["replaced"] else ""
-        lines.append(f"saved in this session's scratchpad as {landing['url']}{again}")
+        lines.append(f"saved in this session's scratchpad as {landing['url']}")
         lines.append(f"also in this device's attachment store as attachment:{digest}")
     else:
-        where = f" ({landing['store']})" if landing["store"] else ""
         lines.append(
             f"not copied into this session's scratchpad ({landing['reason']}); it is in this "
-            f"device's attachment store as attachment:{digest}{where}"
+            f"device's attachment store as attachment:{digest}"
         )
     if landing["note"]:
         lines.append(f"this session's pad: {landing['note']}")
@@ -24411,7 +24487,7 @@ async def _sessions_pull_result(
 def _sessions_push_result(
     tool_call_id: str, params: SessionsParams, payload: dict[str, Any]
 ) -> ToolResult:
-    """The push's receipt as a result, ending with how to tell the session about the file."""
+    """The push receipt states what changed, not a tool call for telling the session."""
     from local_operator.network import file_put
 
     peer = _sessions_oneline(str(payload.get("peer") or params.peer or ""))
@@ -24438,12 +24514,7 @@ def _sessions_push_result(
         lines.append(f"resumed: {file_put.size_text(resumed)} was already there")
     if payload.get("warning"):
         lines.append(f"{peer} reports: {_sessions_pad_fact(str(payload['warning']))}")
-    # A push writes into the session's pad and nothing else: no transcript row, no mailbox
-    # write. The session only knows when it is told, so say how, in this harness's verb.
-    lines.append(
-        f"next: the session is not told; send it a message, e.g. send(peer={peer!r}, "
-        f"session={session_id!r}, message='read {reference}')"
-    )
+    lines.append("The receiving session was not notified.")
     details: dict[str, Any] = {
         "op": "push",
         "ok": True,
@@ -24502,7 +24573,9 @@ async def _sessions_file(
             "sessions",
             f"`lop network files {op}` answered without a complete receipt (`{problem}` is "
             f"missing or invalid), so the {op} is not confirmed.",
-            details={"mesh": payload},
+            # A partial CLI receipt may contain a local store path and a stale
+            # verified flag. Neither belongs in an unconfirmed tool result.
+            details={"op": op, "ok": False, "missing": problem},
         )
     if op == "pull":
         return await _sessions_pull_result(tool_call_id, params, payload, context)
@@ -24953,6 +25026,13 @@ async def _mesh_cli_call(
     )
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout)
+    except asyncio.CancelledError:
+        # A transfer can wait half an hour. Reap its CLI on direct cancellation
+        # without changing the disposition of other (e.g. remote spawn) calls.
+        if argv[:2] == ["network", "files"]:
+            _sessions_kill_group(process)
+            await process.wait()
+        raise
     except (asyncio.TimeoutError, TimeoutError):
         _sessions_kill_group(process)
         await process.wait()
@@ -25026,7 +25106,11 @@ async def _mesh_op(
                 tool_call_id,
                 tool,
                 f"the mesh call did not finish within {int(timeout)}s and was killed; "
-                "nothing on this device was changed.",
+                + (
+                    "the transfer could not be confirmed."
+                    if argv[:2] == ["network", "files"]
+                    else "nothing on this device was changed."
+                ),
             ),
             {},
         )

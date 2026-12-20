@@ -1541,6 +1541,8 @@ export type MessageParams = {
   "wire.sessions.stop_refused_wake": { "name": string };
   "wire.sessions.stop_remote_refused": undefined;
   "wire.sessions.stop_self_refused": undefined;
+  "wire.sessions_files.approval_pull": { "peer": string; "file": string; "session": string };
+  "wire.sessions_files.approval_push": { "peer": string; "file": string; "session": string };
   "wire.sessions_remote_stop.approval_stop_peer_force": { "address": string; "peer": string };
   "wire.sessions_remote_stop.approval_stop_peer_idle": { "address": string; "peer": string };
   "wire.sessions_remote_stop.dormant_hint": { "peer": string; "address": string };

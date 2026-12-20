@@ -2923,6 +2923,34 @@ def test_send_summary_stands_in_for_a_missing_target() -> None:
     assert "wake · ?" in row
 
 
+@pytest.mark.asyncio
+async def test_a_colon_in_a_transfer_identifier_never_sheds_the_device() -> None:
+    from local_operator.tools.builtin import _describe_sessions_approval
+    from local_operator.tui.widgets.approval import ApprovalBlock
+
+    for peer, path in (("mac", "Sprint 1: QA.txt"), ("mac: 2", "report.txt")):
+        args = {"op": "push", "peer": peer, "path": path, "session": "abcdef123456"}
+        description = _describe_sessions_approval(args, ".")
+        assert peer in description and path in description
+        receipt = ApprovalBlock.receipt("sessions", description, "y")
+        row = receipt._compose_question(26, verb=False, glyph_hazard=False).text.plain
+        assert "push to mac" in row, row
+    resume = ApprovalBlock.receipt("sessions", "resume xyz on mac: drives a turn", "y")
+    assert resume._split_target(resume.description) == ("resume xyz on mac: ", "drives a turn")
+
+
+def test_sessions_file_rows_name_the_direction_device_file_and_session() -> None:
+    for op, path, shown in (
+        ("pull", "scratchpad://shots/final%20shot.png", "final shot.png"),
+        ("pull", "attachment:" + "a" * 32, "attachment:" + "a" * 32),
+        ("push", "/private/work/design.png", "design.png"),
+    ):
+        args = {"op": op, "peer": "laptop", "path": path, "session": "abcdef123456"}
+        row = ToolCard("t", "sessions", args)._build_row(120).plain
+        assert f"{op} · laptop · {shown} · abcdef123456" in row
+        assert "/private/" not in row and "shots/" not in row
+
+
 def test_sessions_summary_leads_with_the_op_and_the_visibility() -> None:
     """PR C: the op is the discriminator, and it must be the first word.
 

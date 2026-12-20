@@ -2304,6 +2304,27 @@ def _sessions_peek_window(args: Mapping[str, object]) -> str:
     return f"around {around}" if around else ""
 
 
+def sessions_file_subject(args: Mapping[str, object]) -> tuple[str, str, str]:
+    """Device, basename (or attachment handle), exact session, before validation.
+
+    Both hosts and the approval lead with the same identifiers. Decode only a
+    scratchpad URL, never a local path containing a literal percent escape.
+    A decoded control must not create another line or reorder the row.
+    """
+    from urllib.parse import unquote
+
+    def field(value: str) -> str:
+        return " ".join("".join(c if c.isprintable() else " " for c in value).split()) or "?"
+
+    path = _sessions_scalar(args.get("path"))
+    if args.get("op") == "pull" and path.startswith("scratchpad://"):
+        path = unquote(path)
+    leaf = path.replace("\\", "/").rsplit("/", 1)[-1]
+    device = field(_sessions_scalar(args.get("peer")))
+    session = field(_sessions_scalar(args.get("session")))
+    return device, field(leaf), session
+
+
 def sessions_row_summary(args: Mapping[str, object]) -> str:
     """One ``sessions`` tool row's summary, for every host to call.
 
@@ -2333,6 +2354,8 @@ def sessions_row_summary(args: Mapping[str, object]) -> str:
     and the caller substitutes the tool name.
     """
     op = _sessions_scalar(args.get("op"))
+    if op in ("pull", "push"):
+        return " · ".join((op, *sessions_file_subject(args)))
     if op == "spawn":
         visibility = _sessions_scalar(args.get("visibility")) or "workstream"
         name = _sessions_scalar(args.get("name")) or _sessions_scalar(args.get("prompt"))

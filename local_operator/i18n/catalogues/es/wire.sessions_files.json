@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "recibir de {peer} · {file} · sesión {session} · guardar aquí como adjunto; si hay conflicto, omitir solo la copia en el scratchpad",
+  "wire.sessions_files.approval_push": "enviar a {peer} · {file} · sesión {session} · copiar en su scratchpad; si el nombre ya existe, renombrar la nueva copia"
+}

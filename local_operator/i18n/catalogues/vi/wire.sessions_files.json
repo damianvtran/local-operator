@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "nhận từ {peer} · {file} · phiên {session} · lưu tại đây dưới dạng tệp đính kèm; nếu có xung đột, chỉ bỏ qua bước chép vào scratchpad",
+  "wire.sessions_files.approval_push": "gửi đến {peer} · {file} · phiên {session} · chép vào scratchpad của phiên đó; nếu trùng tên, đổi tên bản sao mới"
+}

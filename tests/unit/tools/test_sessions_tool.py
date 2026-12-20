@@ -2196,11 +2196,10 @@ def test_the_reference_is_deterministic_bounded_and_never_raises(
     assert first == render_sessions_reference(controls=True)
     # RAISED 8 -> 9 KiB for ``pull``/``push`` (mesh file transfer S3), with the arithmetic:
     # the reference measured 7,671 bytes on main (controls held; 6,926 without) against the
-    # 8,192 cap, which left 521 bytes for two ops. The two entries (summary, example, the
-    # refusals a caller hits, trimmed from 1,000 bytes each) cost 1,442 together, so the
-    # reference is 9,113 (8,368 without controls). It is the ON-DEMAND ``op='help'`` text,
-    # not the always-loaded schema (that one's pin is the schema-budget test above), and the
-    # cap stays a cap: 9 KiB, 103 bytes of headroom.
+    # 8,192 cap, which left 521 bytes for two ops. The initial 1,442-byte addition
+    # shrank by 79 bytes when help clarified conflict handling and link refusals:
+    # 9,034 bytes (8,289 without controls), 182 bytes below the 9 KiB cap. This is
+    # ON-DEMAND ``op='help'`` text, not the always-loaded schema (pinned above).
     assert len(first.encode()) <= 9 * 1024, "the shared reference must stay under its 9 KiB cap"
     for op in _SESSIONS_OP_FIELDS:
         assert f"`{op}` —" in first

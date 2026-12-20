@@ -207,7 +207,39 @@ async def test_a_pulled_png_is_a_receipt_with_no_base64_and_an_attachment_row(
 
 
 @pytest.mark.asyncio
-async def test_a_pulled_log_is_text_only_and_a_repull_replaces_in_place(
+async def test_lossy_attachment_keeps_the_requested_logical_id_and_verifies_webp_bytes(
+    mesh: Devices, argvs: list[list[str]], tmp_path: Path
+) -> None:
+    """Like S1's Tier-1 roundtrip: a WebP rendition stands in for its original PNG."""
+    from local_operator.session.attachments import AttachmentStore
+
+    server_a, server_b, _host, _port = mesh
+    original = hashlib.sha256(PNG).hexdigest()[:32]
+    webp = b"RIFF\x16\0\0\0WEBPVP8 " + b"\0" * 7 + b"\x9d\x01\x2a\x01\0\x01\0"
+    sha = hashlib.sha256(webp).hexdigest()
+    assert sha[:32] != original
+    staged = tmp_path / "rendition.webp"
+    staged.write_bytes(webp)
+    owner = AttachmentStore(Path(server_a.root) / "attachments")
+    ref = owner.adopt_file(
+        staged, "image/webp", expected_sha256=sha, logical_digest=original, tier="lossy"
+    )
+    assert ref is not None and ref.digest == original
+    transcript = Path(server_a.root) / "sessions" / SESSION / "transcript.jsonl"
+    with transcript.open("a", encoding="utf-8") as handle:
+        row = {"id": "e_webp", "type": "user", "content": [{"attachment": original}]}
+        handle.write(json.dumps(row) + "\n")
+    result = await _call(server_b, tmp_path, _pull_args(f"attachment:{original}"))
+    assert not result.is_error, result.text
+    assert result.details["attachment"] == original and result.details["sha256"] == f"sha256:{sha}"
+    assert AttachmentStore().get_bytes(original) == (webp, "image/webp")
+    images = [item for item in result.content if isinstance(item, AttachmentContent)]
+    assert len(images) == 1 and images[0].attachment == original
+    assert images[0].content_type == "image/webp"
+
+
+@pytest.mark.asyncio
+async def test_a_pulled_log_is_idempotent_and_a_changed_repull_keeps_both_versions(
     mesh: Devices, argvs: list[list[str]], tmp_path: Path
 ) -> None:
     server_a, server_b, _host, _port = mesh
@@ -217,11 +249,21 @@ async def test_a_pulled_log_is_text_only_and_a_repull_replaces_in_place(
     assert not [b for b in first.content if isinstance(b, AttachmentContent)]
     pulled = _caller_pad(server_b) / "pulled" / "device-a" / "run.log"
     assert pulled.read_text() == LOG
-    (_pad_of(server_a) / "run.log").write_text(LOG + "one more line\n")
+    original = pulled.stat()
+    same = await _call(server_b, tmp_path, _pull_args("scratchpad://run.log"))
+    assert same.details["landed"] == first.details["landed"]
+    assert pulled.stat().st_ino == original.st_ino
+    changed = LOG + "one more line\n"
+    (_pad_of(server_a) / "run.log").write_text(changed)
     second = await _call(server_b, tmp_path, _pull_args("scratchpad://run.log"))
     assert not second.is_error, second.text
-    assert pulled.read_text().endswith("one more line\n")
-    assert "replaced" in second.text, second.text
+    assert pulled.read_text() == LOG
+    assert "already exists" in second.text and "replaced" not in second.text, second.text
+    assert second.details["landed"]["scratchpad"] is None
+    digest = hashlib.sha256(changed.encode()).hexdigest()[:32]
+    assert second.details["landed"]["store"] == f"attachment:{digest}"
+    assert (Path(server_b.root) / "attachments" / f"{digest}.bin").read_text() == changed
+    assert str(server_b.root) not in second.text
     assert sorted(p.name for p in pulled.parent.iterdir()) == ["run.log"], "no temp left behind"
 
 
@@ -323,8 +365,8 @@ async def test_a_push_is_a_receipt_with_no_base64_and_a_relative_path_uses_the_s
     assert not [
         b for b in result.content if isinstance(b, AttachmentContent)
     ], "a push shows no row: the bytes went AWAY from this session"
-    # The session only learns of the file when told: the next step is the agent's own tool.
-    assert "send(" in result.text and "received/design.png" in result.text, result.text
+    # State the consequence, not an example tool call addressed to the agent.
+    assert "not notified" in result.text and "send(" not in result.text, result.text
     assert "lop network" not in result.text, "no CLI advice addressed to a person"
     assert argvs[-1][:5] == ["network", "files", "push", "--json", "--"], argvs[-1]
     # A second push of the same name never overwrites: the owner numbers it.

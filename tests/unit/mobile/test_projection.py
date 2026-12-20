@@ -3005,6 +3005,19 @@ def test_summarize_args_ask_extracts_first_question_and_avoids_raw_dump() -> Non
     assert _summarize_args("ask", {}) == "ask"
 
 
+def test_sessions_file_rows_name_the_direction_device_file_and_session() -> None:
+    for op, path, shown in (
+        ("pull", "scratchpad://shots/final%20shot.png", "final shot.png"),
+        ("pull", "attachment:" + "a" * 32, "attachment:" + "a" * 32),
+        ("push", "/private/work/design.png", "design.png"),
+        ("push", r"C:\work\design.png", "design.png"),
+    ):
+        args = {"op": op, "peer": "laptop", "path": path, "session": "abcdef123456"}
+        assert _summarize_args("sessions", args) == f"{op} · laptop · {shown} · abcdef123456"
+    malformed = {"op": "pull", "peer": "mac\nbook", "path": "scratchpad://a%1Bb%0Ac.txt"}
+    assert _summarize_args("sessions", malformed) == "pull · mac book · a b c.txt · ?"
+
+
 def test_summarize_args_sessions_rows_are_the_shared_decision() -> None:
     """PR C: the phone's sessions summary comes from ``harness/rows.py``.
 
