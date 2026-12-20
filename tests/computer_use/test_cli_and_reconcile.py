@@ -183,6 +183,85 @@ def test_lop_permissions_status_includes_companion_section_read_only(
     assert "staged companion not found" in capsys.readouterr().err
 
 
+def test_launch_permissions_wizard_uses_macos_open_for_unredirected_default_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """launch_permissions_wizard uses /usr/bin/open -n -a for unredirected default root only."""
+    fake_home = (tmp_path / "real-home").resolve()
+    fake_default = (fake_home / ".local-operator").resolve()
+    redirected_cfg = (tmp_path / "iso-cfg").resolve()
+    app_bundle = tmp_path / "Local Operator Computer.app"
+    macos_dir = app_bundle / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    exe = macos_dir / "LocalOperatorComputer"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    monkeypatch.setattr(computer_backend.sys, "platform", "darwin")
+    monkeypatch.setattr(computer_backend, "_unredirected_user_config_dir", lambda: fake_default)
+    monkeypatch.setattr(
+        computer_backend,
+        "verify_staged_companion",
+        lambda path: computer_backend.CompanionProbeResult(
+            ok=True,
+            path=path,
+            proto=1,
+            platform="darwin",
+            arch="arm64",
+            bundle_id="com.local-operator.computer",
+            version="0.79.31",
+        ),
+    )
+
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        computer_cli.subprocess,
+        "Popen",
+        lambda cmd, **kw: spawned.append(list(cmd)) or object(),
+    )
+
+    # 1) Live `lop` session: LOCAL_OPERATOR_CONFIG_DIR explicitly equals real default root
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(fake_default))
+    ok, _ = computer_cli.launch_permissions_wizard(app_bundle)
+    assert ok is True
+    assert spawned[-1] == [
+        "/usr/bin/open",
+        "-n",
+        "-a",
+        str(app_bundle),
+        "--args",
+        "--permissions-wizard",
+    ]
+
+    # 2) Normal CLI: LOCAL_OPERATOR_CONFIG_DIR unset and HOME == real home
+    monkeypatch.delenv("LOCAL_OPERATOR_CONFIG_DIR", raising=False)
+    ok, _ = computer_cli.launch_permissions_wizard(app_bundle)
+    assert ok is True
+    assert spawned[-1] == [
+        "/usr/bin/open",
+        "-n",
+        "-a",
+        str(app_bundle),
+        "--args",
+        "--permissions-wizard",
+    ]
+
+    # 3) Redirected LOCAL_OPERATOR_CONFIG_DIR -> direct binary execution (never /usr/bin/open)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(redirected_cfg))
+    ok, _ = computer_cli.launch_permissions_wizard(app_bundle)
+    assert ok is True
+    assert spawned[-1] == [str(exe), "--permissions-wizard"]
+
+    # 4) Redirected HOME -> direct binary execution even if LOCAL_OPERATOR_CONFIG_DIR == default
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(fake_default))
+    monkeypatch.setenv("HOME", str(tmp_path / "iso-home"))
+    ok, _ = computer_cli.launch_permissions_wizard(app_bundle)
+    assert ok is True
+    assert spawned[-1] == [str(exe), "--permissions-wizard"]
+
+
 def test_lop_computer_start_uses_staged_path_and_launch_verified_companion(
     isolated_config_root: Path,
     tmp_path: Path,

@@ -43,7 +43,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -77,6 +77,7 @@ from local_operator.computer_use.protocol import (
     ErrorCode,
     Frame,
     FrameGeometry,
+    LeaseInfo,
     LeaseMode,
     LeaseUpdateAction,
     Node,
@@ -176,6 +177,12 @@ READ_ONLY_OPS: frozenset[str] = frozenset(
 #: Swift's [5, 300] bounds while physical user input still revokes immediately
 #: and ``cleanup_turn()`` still releases at turn end.
 DEFAULT_AUTO_DIRECT_INPUT_TTL_S = 120
+
+#: Sliding renewal window (seconds) for active direct foreground ``input``
+#: leases. Reusing an existing matching direct lease renews once remaining
+#: monotonic lifetime falls to ``min(window, ttl_s / 3)`` so short bursts incur
+#: zero extra RPCs while long multi-app runs never silently hit TTL expiry.
+DIRECT_LEASE_SLIDING_RENEW_WINDOW_S: float = 45.0
 
 
 class ComputerParams(BaseModel):
@@ -347,7 +354,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=RECORD_MIN_BYTES,
         le=RECORD_MAX_BYTES,
-        description="Max bytes, default 64 MiB (record_start).",
+        description="Max bytes, default 192 MiB (record_start).",
     )
     record_events: bool | None = Field(
         default=None,
@@ -1094,11 +1101,12 @@ class _OpContext:
 
     def clear_bound_lease(self) -> None:
         # An in-flight read can outlive a release and reacquisition. Only retire
-        # its original binding, never the replacement or the worker assignment.
+        # its original binding (same lease_id, even after in-place TTL renewal),
+        # never a sibling's replacement or the worker assignment.
         if self.worker_record is not None:
-            if self.worker_record.lease is self.lease:
+            if _same_lease(self.worker_record.lease, self.lease):
                 self.worker_record.lease = None
-        elif self.controller.direct_lease is self.lease:
+        elif _same_lease(self.controller.direct_lease, self.lease):
             self.controller.direct_lease = None
 
     def handle_lease_error(self, code: str) -> None:
@@ -1284,6 +1292,52 @@ _EXPIRED_LEASE_CODES: frozenset[str] = frozenset({ErrorCode.LEASE_EXPIRED.value,
 _RpcT = TypeVar("_RpcT")
 
 
+def _same_lease(a: ComputerLease | None, b: ComputerLease | None) -> bool:
+    """Return True when ``a`` and ``b`` refer to the same host lease."""
+    return a is not None and b is not None and (a is b or a.lease_id == b.lease_id)
+
+
+def _extract_lease_ttl_s(
+    result: Mapping[str, Any] | None,
+    *,
+    fallback_ttl_s: int | None = None,
+) -> int | None:
+    """Extract a positive integer TTL from a ``/lease`` response or fallback."""
+    candidates: list[Any] = []
+    if isinstance(result, Mapping):
+        lease_obj = result.get("lease")
+        if isinstance(lease_obj, Mapping):
+            candidates.append(lease_obj.get("ttl_s"))
+        candidates.append(result.get("ttl_s"))
+    candidates.append(fallback_ttl_s)
+    for raw in candidates:
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+            return raw
+    return None
+
+
+def _is_compatible_replacement_direct_lease(
+    oc: _OpContext,
+    candidate: ComputerLease | None,
+    *,
+    expired: ComputerLease,
+    target: Target,
+) -> bool:
+    """Return True when ``candidate`` is a sibling's compatible fresh direct ``input`` lease."""
+    if candidate is None or candidate.lease_id == expired.lease_id:
+        return False
+    if candidate.mode != "input":
+        return False
+    expected_scope: CursorScope = oc.params.cursor_scope or expired.cursor_scope
+    if candidate.cursor_scope != expected_scope:
+        return False
+    if normalize_app_id(candidate.target.app_id) != normalize_app_id(target.app_id):
+        return False
+    if candidate.target.window_id is not None and target.window_id != candidate.target.window_id:
+        return False
+    return True
+
+
 def _is_auto_direct_input_eligible(oc: _OpContext) -> bool:
     """Return True when a call may auto-acquire or re-acquire a direct foreground ``input`` lease.
 
@@ -1301,7 +1355,7 @@ def _is_auto_direct_input_eligible(oc: _OpContext) -> bool:
 
 
 async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResult | None:
-    """Auto-acquire or switch a direct foreground ``input`` lease after policy passes.
+    """Auto-acquire, renew, or switch a direct foreground ``input`` lease after policy passes.
 
     Never touches worker leases, ``background``/``stream`` leases, interrupted
     sessions, or calls carrying an explicit ``lease_id``.
@@ -1312,6 +1366,74 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
 
     auto_ttl_s = params.ttl_s if params.ttl_s is not None else DEFAULT_AUTO_DIRECT_INPUT_TTL_S
     lease = oc.lease
+
+    if lease is not None:
+        if lease.mode != "input":
+            return None
+        target_differs = normalize_app_id(target.app_id) != normalize_app_id(
+            lease.target.app_id
+        ) or (
+            lease.target.window_id is not None
+            and target.window_id is not None
+            and target.window_id != lease.target.window_id
+        )
+        if not target_differs:
+            # Sliding TTL renewal for active matching direct foreground leases
+            # (both app-scoped and desktop-scoped): renew only once >= 2/3 of
+            # TTL has elapsed (or <= 45s remains), keeping short bursts free of
+            # extra RPCs while preventing silent expiry during multi-minute runs.
+            if lease.expires_at_mono is not None and hasattr(oc.client, "lease_renew"):
+                effective_ttl = lease.ttl_s if lease.ttl_s is not None else auto_ttl_s
+                renew_threshold = min(
+                    DIRECT_LEASE_SLIDING_RENEW_WINDOW_S, float(effective_ttl) / 3.0
+                )
+                if (lease.expires_at_mono - time.monotonic()) <= renew_threshold:
+                    try:
+                        await oc.client.lease_renew(
+                            lease_id=lease.lease_id,
+                            ttl_s=auto_ttl_s,
+                            session_id=oc.session_id,
+                            turn_id=oc.turn_id,
+                            worker_id=None,
+                        )
+                    except ComputerHostError as exc:
+                        if exc.code not in _EXPIRED_LEASE_CODES:
+                            raise
+                        current = oc.controller.direct_lease
+                        if _is_compatible_replacement_direct_lease(
+                            oc, current, expired=lease, target=target
+                        ):
+                            oc.lease = current
+                            return None
+                        if _same_lease(current, lease):
+                            prev_scope = lease.cursor_scope
+                            oc.clear_bound_lease()
+                            oc.controller.pending_direct_cursor_scope = (
+                                params.cursor_scope or prev_scope
+                            )
+                        elif current is None:
+                            if oc.controller.pending_direct_cursor_scope is None:
+                                oc.controller.pending_direct_cursor_scope = (
+                                    params.cursor_scope or lease.cursor_scope
+                                )
+                        else:
+                            # Sibling holds an incompatible replacement lease; preserve it.
+                            raise
+                        oc.lease = None
+                        lease = None
+                    else:
+                        renewed = replace(
+                            lease,
+                            ttl_s=auto_ttl_s,
+                            expires_at_mono=time.monotonic() + float(auto_ttl_s),
+                        )
+                        oc.lease = renewed
+                        if _same_lease(oc.controller.direct_lease, lease):
+                            oc.controller.direct_lease = renewed
+                        return None
+            if lease is not None:
+                return None
+
     if lease is None:
         scope: CursorScope = (
             params.cursor_scope or oc.controller.pending_direct_cursor_scope or oc.cursor_scope
@@ -1328,7 +1450,15 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         lease_id = result.get("lease_id")
         if not isinstance(lease_id, str) or not lease_id.strip():
             return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
-        new_lease = ComputerLease(lease_id, "input", target, scope, oc.turn_id)
+        new_lease = ComputerLease(
+            lease_id,
+            "input",
+            target,
+            scope,
+            oc.turn_id,
+            ttl_s=auto_ttl_s,
+            expires_at_mono=time.monotonic() + float(auto_ttl_s),
+        )
         oc.lease = new_lease
         oc.controller.direct_lease = new_lease
         oc.controller.pending_direct_cursor_scope = None
@@ -1340,15 +1470,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         )
         return None
 
-    if lease.mode != "input" or lease.cursor_scope != "desktop" or oc.cursor_scope != "desktop":
-        return None
-
-    target_differs = normalize_app_id(target.app_id) != normalize_app_id(lease.target.app_id) or (
-        lease.target.window_id is not None
-        and target.window_id is not None
-        and target.window_id != lease.target.window_id
-    )
-    if not target_differs:
+    if lease.cursor_scope != "desktop" or oc.cursor_scope != "desktop":
         return None
 
     # Release the previous desktop-scoped input lease before acquiring the new
@@ -1385,7 +1507,13 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
                 restored_id = rollback.get("lease_id")
                 if isinstance(restored_id, str) and restored_id.strip():
                     restored = ComputerLease(
-                        restored_id, "input", old_target, "desktop", old_turn_id
+                        restored_id,
+                        "input",
+                        old_target,
+                        "desktop",
+                        old_turn_id,
+                        ttl_s=auto_ttl_s,
+                        expires_at_mono=time.monotonic() + float(auto_ttl_s),
                     )
                     oc.lease = restored
                     oc.controller.direct_lease = restored
@@ -1419,7 +1547,15 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     if not isinstance(lease_id, str) or not lease_id.strip():
         await _recover_desktop_scope(attempt_reacquire=True)
         return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
-    switched = ComputerLease(lease_id, "input", target, "desktop", oc.turn_id)
+    switched = ComputerLease(
+        lease_id,
+        "input",
+        target,
+        "desktop",
+        oc.turn_id,
+        ttl_s=auto_ttl_s,
+        expires_at_mono=time.monotonic() + float(auto_ttl_s),
+    )
     oc.lease = switched
     oc.controller.direct_lease = switched
     oc.controller.pending_direct_cursor_scope = None
@@ -1437,6 +1573,129 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     return None
 
 
+# A reflex is one scoped foreground effect, not an interactive direct session.
+# The host-only fence is checked again after the acquire round trip. It cannot
+# be supplied by the model or inherited by concurrent System 2 tool calls.
+REFLEX_FENCE: ContextVar[Callable[[ComputerUseWorkerController], bool] | None] = ContextVar(
+    "computer_reflex_fence", default=None
+)
+
+
+async def _call_with_reflex_lease(
+    oc: _OpContext,
+    target: Target,
+    rpc_fn: Callable[[], Awaitable[_RpcT]],
+    current: Callable[[ComputerUseWorkerController], bool],
+) -> tuple[_RpcT | None, ToolResult | None]:
+    def available() -> bool:
+        return (
+            current(oc.controller)
+            and _is_auto_direct_input_eligible(oc)
+            and oc.controller.direct_lease is None
+            and oc.cursor_scope == "desktop"
+            and oc.controller.session_id == oc.session_id
+            and bool(oc.turn_id)
+        )
+
+    if oc.lease is not None or not available():
+        return None, _error_result(ErrorCode.POLICY_DENIED.value, "Reflex unavailable.")
+    # Don't orphan a granted lease when a steer cancels an in-flight acquire.
+    # Only the acquisition is shielded: cancellation can never start an action.
+    acquire = asyncio.create_task(
+        oc.client.lease_acquire(
+            mode="input",
+            target=target,
+            cursor_scope=oc.cursor_scope,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=None,
+        )
+    )
+    cancelled = False
+    try:
+        result = await asyncio.shield(acquire)
+    except asyncio.CancelledError:
+        cancelled = True
+        result = await acquire
+    lease = LeaseInfo.model_validate(result.get("lease"))
+    owned = (
+        lease.lease_id == result.get("lease_id")
+        and bool(lease.lease_id.strip())
+        and lease.session_id == oc.session_id
+        and lease.turn_id == oc.turn_id
+        and lease.worker_id is None
+    )
+    if not owned:
+        return None, _error_result(ErrorCode.LEASE_REQUIRED.value, "Unbound input lease.")
+    try:
+        if cancelled:
+            raise asyncio.CancelledError
+        if lease.interrupted:
+            return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
+        if lease.mode != "input" or lease.target != target or not available():
+            return None, _error_result(ErrorCode.POLICY_DENIED.value, "Stale or mismatched lease.")
+        # Approval and lease acquisition both yield. Never trust the earlier
+        # snapshot for the surface about to lose focus, nor a now-revoked grant.
+        from local_operator.computer_use.dual_process import DESKTOP_STATUS_CAP_S
+
+        status = await oc.client.status(
+            session_id=oc.session_id, turn_id=oc.turn_id, timeout_s=DESKTOP_STATUS_CAP_S
+        )
+        live = status.active_lease
+        if live is None or (
+            live.lease_id != lease.lease_id
+            or live.session_id != lease.session_id
+            or live.turn_id != lease.turn_id
+            or live.worker_id is not None
+            or live.mode != "input"
+            or live.target != target
+        ):
+            return None, _error_result(ErrorCode.LEASE_REQUIRED.value, "Input lease changed.")
+        if live.interrupted:
+            return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
+        if not live.expires_at > time.time():
+            return None, _error_result(ErrorCode.LEASE_EXPIRED.value, "Input lease expired.")
+        if (
+            "secure_input" not in status.model_fields_set
+            or not status.frontmost_app_id
+            or status.permissions.accessibility != "granted"
+            or status.permissions.input != "granted"
+            or not available()
+        ):
+            return None, _error_result(ErrorCode.PERMISSION_DENIED.value, "Input unavailable.")
+        foreground = oc.policy.check_target(
+            status.frontmost_app_id, session_id=oc.session_id, is_secure_input=status.secure_input
+        )
+        if not foreground.allowed:
+            return None, _policy_denied_result(foreground, session_id=oc.session_id)
+        policy = oc.policy.check_target(
+            target, session_id=oc.session_id, allowed_app_ids=oc.effective_allowed_apps
+        )
+        if not policy.allowed:
+            return None, _policy_denied_result(policy, session_id=oc.session_id)
+        # Keep this capability invocation-local: never publish it to a sibling
+        # or let an automatic direct-lease retry repeat an uncertain launch.
+        oc.lease = ComputerLease(lease.lease_id, "input", target, oc.cursor_scope, oc.turn_id)
+        return await rpc_fn(), None
+    finally:
+        # Physical input may already have revoked the lease. Don't let a
+        # secondary cleanup error mask user_interrupted or invite a replay.
+        async def release() -> None:
+            try:
+                await oc.client.lease_release(
+                    lease_id=lease.lease_id, session_id=oc.session_id, turn_id=oc.turn_id
+                )
+            except (ComputerHostError, ComputerHostUnreachable):
+                logger.warning("Computer reflex lease release not confirmed")
+
+        cleanup = asyncio.create_task(release())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+
 async def _call_with_direct_input_lease_retry(
     oc: _OpContext,
     target: Target,
@@ -1446,11 +1705,17 @@ async def _call_with_direct_input_lease_retry(
 
     Native companion handlers validate the lease before dispatching any focus,
     launch, or input side effects, so retrying once after ``lease_expired`` or
-    ``lease_invalid`` is side-effect-free. Never retries on ``user_interrupted``,
-    ``desktop_busy``, ``stale_observation``, ``policy_denied``, ``permission_denied``,
-    worker leases, ``background``/``stream`` leases, interrupted sessions, or calls
-    carrying an explicit ``lease_id``.
+    ``lease_invalid`` is side-effect-free. If a parallel sibling call already
+    replaced the expired lease with a compatible fresh direct ``input`` lease
+    targeting the same app/window and ``cursor_scope``, adopts that replacement
+    without issuing a redundant ``lease_acquire`` or clobbering it. Never
+    retries on ``user_interrupted``, ``desktop_busy``, ``stale_observation``,
+    ``policy_denied``, ``permission_denied``, worker leases,
+    ``background``/``stream`` leases, interrupted sessions, or calls carrying an
+    explicit ``lease_id``.
     """
+    if current := REFLEX_FENCE.get():
+        return await _call_with_reflex_lease(oc, target, rpc_fn, current)
     if lease_err := await _ensure_direct_input_lease(oc, target):
         return None, lease_err
     try:
@@ -1461,11 +1726,17 @@ async def _call_with_direct_input_lease_retry(
             and _is_auto_direct_input_eligible(oc)
             and oc.lease is not None
             and oc.lease.mode == "input"
-            and oc.controller.direct_lease in (oc.lease, None)
         ):
             raise
+        current = oc.controller.direct_lease
+        if _is_compatible_replacement_direct_lease(oc, current, expired=oc.lease, target=target):
+            oc.lease = current
+            return await rpc_fn(), None
+        if not (current is None or _same_lease(current, oc.lease)):
+            raise
         prev_scope = oc.lease.cursor_scope
-        oc.clear_bound_lease()
+        if _same_lease(current, oc.lease):
+            oc.clear_bound_lease()
         oc.lease = None
         # Preserve cursor_scope across silent TTL expiry (e.g. "desktop" stays
         # "desktop" on the next turn without forcing the caller to repeat it).
@@ -1516,14 +1787,14 @@ async def _observe_with_expired_direct_lease_fallback(
 
     Read-only ``observe`` and ``ground`` auto-observe do not require an input
     lease. If a direct foreground ``input`` lease expired silently on the
-    companion, drop that exact stale binding, preserve its ``cursor_scope`` for
-    the next foreground action, and retry ``/observe`` once with ``lease_id=None``
-    (never re-acquiring a lease).
+    companion, clear that exact stale binding only when it is still active
+    (never clobbering a fresh replacement lease acquired by a concurrent sibling
+    ``act``/``batch`` call), preserve its ``cursor_scope`` when clearing, and
+    retry ``/observe`` once with ``lease_id=None`` (never re-acquiring a lease).
 
     Never retries on ``user_interrupted``, ``desktop_busy``, ``policy_denied``,
     ``permission_denied``, ``stale_observation``, ``background``/``stream``
-    leases, worker leases, explicit ``params.lease_id``, or a raced replacement
-    lease.
+    leases, worker leases, interrupted sessions, or explicit ``params.lease_id``.
     """
     try:
         return await rpc_fn(initial_lease_id)
@@ -1538,13 +1809,13 @@ async def _observe_with_expired_direct_lease_fallback(
             and oc.lease.mode == "input"
             and initial_lease_id is not None
             and initial_lease_id == oc.lease.lease_id
-            and oc.controller.direct_lease is oc.lease
         ):
             raise
-        prev_scope = oc.lease.cursor_scope
-        oc.clear_bound_lease()
+        if _same_lease(oc.controller.direct_lease, oc.lease):
+            prev_scope = oc.lease.cursor_scope
+            oc.clear_bound_lease()
+            oc.controller.pending_direct_cursor_scope = oc.params.cursor_scope or prev_scope
         oc.lease = None
-        oc.controller.pending_direct_cursor_scope = oc.params.cursor_scope or prev_scope
         return await rpc_fn(None)
 
 
@@ -3512,7 +3783,21 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     lease_id = result.get("lease_id")
     if not isinstance(lease_id, str) or not lease_id.strip():
         return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
-    lease = ComputerLease(lease_id, lease_mode, target, oc.cursor_scope, oc.turn_id)
+    known_ttl_s = (
+        _extract_lease_ttl_s(result, fallback_ttl_s=params.ttl_s)
+        if oc.worker_record is None
+        else None
+    )
+    expires_at_mono = time.monotonic() + float(known_ttl_s) if known_ttl_s is not None else None
+    lease = ComputerLease(
+        lease_id,
+        lease_mode,
+        target,
+        oc.cursor_scope,
+        oc.turn_id,
+        ttl_s=known_ttl_s,
+        expires_at_mono=expires_at_mono,
+    )
     if oc.worker_record is not None:
         worker = oc.worker_record
         worker.lease = lease
@@ -3556,6 +3841,25 @@ async def _op_lease_update(oc: _OpContext) -> ToolResult:
         turn_id=oc.turn_id,
         worker_id=oc.worker_id,
     )
+    if (
+        params.lease_action == "renew"
+        and oc.worker_record is None
+        and oc.lease is not None
+        and oc.lease.lease_id == lease_id
+        and _same_lease(oc.controller.direct_lease, oc.lease)
+    ):
+        renewed_ttl_s = _extract_lease_ttl_s(
+            result,
+            fallback_ttl_s=params.ttl_s if params.ttl_s is not None else oc.lease.ttl_s,
+        )
+        if renewed_ttl_s is not None:
+            updated = replace(
+                oc.lease,
+                ttl_s=renewed_ttl_s,
+                expires_at_mono=time.monotonic() + float(renewed_ttl_s),
+            )
+            oc.lease = updated
+            oc.controller.direct_lease = updated
     oc.record_event(
         "lease_updated",
         summary=f"Updated lease {lease_id} ({params.lease_action})",
@@ -3792,6 +4096,7 @@ async def _op_worker_steer(oc: _OpContext) -> ToolResult:
     except StaleEscalationError:
         return ToolResult(
             tool_call_id=_CURRENT_CALL_ID.get(),
+            tool_name="computer",
             content=[TextContent(text=json.dumps({"ok": False, "error": "stale_escalation"}))],
             is_error=True,
             details={"ok": False, "error": "stale_escalation"},
@@ -3848,6 +4153,7 @@ async def _op_ask_executive(oc: _OpContext) -> ToolResult:
     if not outcome.get("ok"):
         return ToolResult(
             tool_call_id=_CURRENT_CALL_ID.get(),
+            tool_name="computer",
             content=[TextContent(text=json.dumps(outcome))],
             is_error=True,
             details=outcome,
@@ -4300,6 +4606,7 @@ def build_computer_tool(
 
 __all__ = [
     "DEFAULT_AUTO_DIRECT_INPUT_TTL_S",
+    "DIRECT_LEASE_SLIDING_RENEW_WINDOW_S",
     "READ_ONLY_OPS",
     "ComputerOp",
     "ComputerParams",

@@ -1,0 +1,4 @@
+{
+  "wire.computer_hud.turn_failed.step": "Couldn't finish",
+  "wire.computer_hud.turn_failed.text": "Something went wrong before I could answer. Try again, or check the session for details."
+}

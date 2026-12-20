@@ -48,12 +48,12 @@ from . import friction as _friction
 from . import ingest, install_key
 from .consent import (
     OFFER_WORK_SAFETY_V1,
-    SCOPE_ADVISORY_PROCESSOR,
     GuardConsentHost,
     guard_consent_path,
     read_observability_enrichment,
 )
 from .local_checker import VERDICT_WORK_ONLY, check_session
+from .optional_consent import OptionalConsent, Witness, witness
 from .session_scope import (
     SHARE_STATE_CHECKING,
     SHARE_STATE_NOT_SHARED,
@@ -78,6 +78,7 @@ from .v2_queue import (
     GuardV2Queue,
     QueuedV2Row,
 )
+from .work_safety import Approval, SafetyCounters
 from .work_safety_approval import ApprovalSessionTracker, read_standing_policy_v1
 from .work_scope import (
     WorkScopeStore,
@@ -199,6 +200,9 @@ class ActiveTraceBuilder:
         )
         self._clock = _tr._LocalMonotonic()
         self._origin_ns = time.monotonic_ns()
+        self.safety: SafetyCounters | None = None
+        self.safety_only = False
+        self._approval_evidence: object | None = None
         self._spans: list[_tr._MeasuredSpan] = []
         self._corrupted = False
 
@@ -207,6 +211,36 @@ class ActiveTraceBuilder:
 
     def tool_work_span_count(self) -> int:
         return sum(1 for span in self._spans if span.kind is _tr._SpanKind.TOOL_WORK)
+
+    def pin_safety(self, proof: Witness, root: Path, session_id: str) -> None:
+        self.safety = SafetyCounters(proof)
+        # Keep policy I/O and dispatch instrumentation off the unselected path.
+        # A missing observer must not take down ordinary work or refusal counts.
+        with contextlib.suppress(Exception):
+            from . import approval_evidence
+
+            approval_evidence.begin(self, root, session_id)
+
+    def tool_wait(self) -> None:
+        if self.safety is None or self.safety_only:
+            return
+        if self._approval_evidence is None:
+            self.safety.tool_wait()
+            return
+        # The card and its dispatcher may both see this wait. Only the bound
+        # observer can deduplicate it or reject a callback from an older turn;
+        # a fallback count in parallel would resurrect a rejected callback.
+        with contextlib.suppress(Exception):
+            from . import approval_evidence
+
+            approval_evidence.tool_wait(self)
+
+    def finish_approvals(self, root: Path) -> None:
+        if self._approval_evidence is not None:
+            with contextlib.suppress(Exception):
+                from . import approval_evidence
+
+                approval_evidence.finish(self, root)
 
     def start_span(
         self,
@@ -432,7 +466,9 @@ class WorkSessionBuffer:
             return False
         if not ingest.validate_trace_record(trace):
             return False
-        self.traces.append(dict(trace))
+        from copy import deepcopy
+
+        self.traces.append(deepcopy(dict(trace)))
         return True
 
     def observe_code_request(
@@ -478,7 +514,34 @@ class WorkSessionBuffer:
     def begin_trace(self, *, workflow_class: str = _act.WORKFLOW_GENERAL) -> ActiveTraceBuilder:
         self._trace_decision_start_idx = len(self.decisions)
         self._active_trace = ActiveTraceBuilder(workflow_class=workflow_class)
+        # Pin before any observations. No network, no adoption of a grant that
+        # appears during the turn, at manual Finish, or on an upload retry.
+        proof, safety_only = self._witness()
+        if proof is not None:
+            if safety_only:
+                self._active_trace.safety_only = True
+                self._active_trace.safety = SafetyCounters(proof)
+            else:
+                self._active_trace.pin_safety(proof, self.config_dir, self.session_id)
         return self._active_trace
+
+    def _witness(self) -> tuple[Witness | None, bool]:
+        # Select one owner at both boundaries. An expired or stopped typed
+        # choice must not fall through to an earlier safety-only lease.
+        try:
+            host = GuardConsentHost(self.config_dir, mirror=False)
+            choices = OptionalConsent(host)
+            if choices.managed(self.tenant_id):
+                return (
+                    choices.collection_witness(self.account_id, self.tenant_id, self.install_id),
+                    False,
+                )
+            safety, _, epoch = _live_safety_witnesses(self.config_dir, self.tenant_id, host=host)
+            if safety and epoch:
+                return Witness(epoch, safety, None), True
+        except Exception:  # optional diagnostics must never prevent base tracking
+            logger.debug("Guard safety lease unavailable")
+        return None, False
 
     def current_trace(self) -> ActiveTraceBuilder | None:
         return self._active_trace
@@ -544,24 +607,18 @@ class WorkSessionBuffer:
             for key, val in counts.items():
                 if key not in merged:
                     merged[key] = val
-        if "work_safety_v1" not in merged and self.approval_tracker.has_observation:
-            live_safety_gen, live_proc_gen, clean_epoch = _live_safety_witnesses(
-                self.config_dir, self.tenant_id
-            )
-            if (
-                live_safety_gen is not None
-                and clean_epoch is not None
-                and self.approval_tracker.observed_grant_gen == live_safety_gen
-            ):
-                approval = self.approval_tracker.to_wire_approval()
-                if approval is not None:
-                    ws: dict[str, Any] = {
-                        "grant_gen": live_safety_gen,
-                        "approval": approval,
-                    }
-                    if live_proc_gen is not None:
-                        ws["processor_grant_gen"] = live_proc_gen
-                    merged["work_safety_v1"] = ws
+        # The compatibility tracker supplies only the approval partition, never
+        # a second wire record. It cannot borrow another trace's processor.
+        tracker = self.approval_tracker
+        if (
+            builder.safety_only
+            and builder.safety
+            and tracker.observed_grant_gen == builder.safety.witness.safety
+        ):
+            with contextlib.suppress(TypeError, ValueError):
+                if (approval := tracker.to_wire_approval()) is not None:
+                    builder.safety.approval(Approval.model_validate(approval))
+        tracker.clear()
         # Reconcile optional friction_v1 (Path B system1_reasoning preferred over
         # deduplicated Path A agent_self_report for the same trace).
         incoming_friction = merged.pop("friction_v1", None)
@@ -580,11 +637,24 @@ class WorkSessionBuffer:
         )
         if reconciled_friction is not None:
             merged["friction_v1"] = reconciled_friction
-        self.approval_tracker.clear()
         self.friction_tracker.clear()
         self._has_settled_turn = True
         trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
+            if (
+                builder.safety is not None
+                and (builder.safety.witness, builder.safety_only) == self._witness()
+            ):
+                # The typed partition belongs to the original collection and
+                # processor generations. Freeze erases its correlation salt.
+                builder.finish_approvals(self.config_dir)
+                try:
+                    frozen = builder.safety.freeze()
+                    if frozen is not None:
+                        trace["work_safety_v1"] = frozen.wire()
+                except (TypeError, ValueError):
+                    # Never clamp an unbalanced counter partition into evidence.
+                    logger.debug("invalid Guard safety observations omitted")
             self.add_trace(trace)
         return trace
 
@@ -1170,17 +1240,32 @@ def _live_safety_witnesses(
             return None, None, None
         if namespace_epoch is not None and clean_epoch != namespace_epoch:
             return None, None, None
+        choices = OptionalConsent(consent_host)
+        if choices.managed(tenant_id):
+            bound = choices.settings(tenant_id).authority
+            if bound is None or bound.epoch != clean_epoch:
+                return None, None, None
+            return bound.safety, bound.processor, clean_epoch
+        # Earlier clients never disclosed a processor. A status entry on
+        # its own must not turn a legacy turn into a processor-eligible one.
         safety_gen = consent_host.active_optional_grant(
             tenant_id, OFFER_WORK_SAFETY_V1, namespace_epoch=clean_epoch
         )
-        if safety_gen is None:
-            return None, None, None
-        proc_gen = consent_host.active_optional_grant(
-            tenant_id, SCOPE_ADVISORY_PROCESSOR, namespace_epoch=clean_epoch
-        )
-        return safety_gen, proc_gen, clean_epoch
+        return safety_gen, None, clean_epoch
     except Exception:  # noqa: BLE001 -- fail closed on unreadable consent state
         return None, None, None
+
+
+def _compatibility_grant(buf: WorkSessionBuffer) -> str | None:
+    # Only the pre-processor safety surface uses session-level observations.
+    # A queued callback can arrive after a different trace has already started.
+    trace = buf.current_trace()
+    if trace is not None and not trace.safety_only:
+        return None
+    host = GuardConsentHost(buf.config_dir, transport=None, mirror=False)
+    if OptionalConsent(host).managed(buf.tenant_id):
+        return None
+    return host.active_optional_grant(buf.tenant_id, OFFER_WORK_SAFETY_V1)
 
 
 def _reconcile_trace_work_safety(
@@ -1205,9 +1290,10 @@ def _reconcile_trace_work_safety(
         entry.pop("work_safety_v1", None)
         return entry
     ws = dict(raw_ws)
-    if "processor_grant_gen" in ws:
-        if live_proc_gen is None or ws["processor_grant_gen"] != live_proc_gen:
-            ws.pop("processor_grant_gen", None)
+    if "processor_grant_gen" in ws and ws["processor_grant_gen"] != live_proc_gen:
+        # A dual binding cannot be relabelled safety-only after capture.
+        entry.pop("work_safety_v1", None)
+        return entry
     entry["work_safety_v1"] = ws
     if not ingest.validate_trace_record(entry):
         entry.pop("work_safety_v1", None)
@@ -1250,8 +1336,13 @@ def observe_blocking_ask_pause(
     end_ns: int | None,
     outcome: str = "answered",
     browser_handoff: bool = False,
+    compatibility: bool = True,
 ) -> None:
-    """Record one actual blocking ``await ask_user(questions)`` pause in host RAM."""
+    """Record one actual blocking ``await ask_user(questions)`` pause in host RAM.
+
+    ``compatibility=False`` records only the friction ask call: the pause did
+    not belong to the safety-only trace pinned when the ask began.
+    """
 
     try:
         active = current_work_session()
@@ -1263,7 +1354,7 @@ def observe_blocking_ask_pause(
             return
         if outcome != "unavailable":
             buf.friction_tracker.observe_ask_call(timed_out=(outcome == "timed_out"))
-        safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
+        safety_gen = _compatibility_grant(buf) if compatibility else None
         if safety_gen is None:
             return
         policy = read_standing_policy_v1(buf.config_dir)
@@ -1323,7 +1414,7 @@ def observe_settled_queued_ask(
             return
         if outcome == "timed_out":
             buf.friction_tracker.observe_ask_timeout()
-        safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
+        safety_gen = _compatibility_grant(buf)
         if safety_gen is None:
             return
         pause_start_ns = start_ns
@@ -1363,7 +1454,7 @@ def observe_tool_tier_approval(*, approved: bool) -> None:
         buf = _live_buffer_for(config_dir, session_id)
         if buf is None:
             return
-        safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
+        safety_gen = _compatibility_grant(buf)
         if safety_gen is None:
             return
         buf.approval_tracker.observe_tool_tier_approval(approved=approved, grant_gen=safety_gen)
@@ -1379,8 +1470,14 @@ def observe_tool_milestone(
     is_error: bool = False,
     exit_code: int | None = None,
     approval_tier: str | None = None,
+    compatibility: bool = True,
 ) -> None:
-    """Feed closed tool settlement facts into ``approval_tracker`` and ``friction_tracker``."""
+    """Feed closed tool settlement facts into ``approval_tracker`` and ``friction_tracker``.
+
+    ``compatibility=False`` records only the friction receipt: the dispatcher
+    proved that the safety-only trace it pinned no longer owns this call, so
+    the compatibility approval partition must not count it.
+    """
 
     try:
         active = current_work_session()
@@ -1395,7 +1492,7 @@ def observe_tool_milestone(
             is_error=is_error,
             approval_tier=approval_tier,
         )
-        safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
+        safety_gen = _compatibility_grant(buf) if compatibility else None
         if safety_gen is None:
             return
         policy = read_standing_policy_v1(buf.config_dir)
@@ -1446,7 +1543,7 @@ def observe_continue_in_scope_step(
         buf = _live_buffer_for(config_dir, session_id)
         if buf is None:
             return
-        safety_gen, _proc_gen, _epoch = _live_safety_witnesses(buf.config_dir, buf.tenant_id)
+        safety_gen = _compatibility_grant(buf)
         if safety_gen is None:
             return
         policy = read_standing_policy_v1(buf.config_dir)
@@ -1729,6 +1826,89 @@ def current_active_trace() -> ActiveTraceBuilder | None:
     return buf.current_trace() if buf is not None else None
 
 
+def note_tool_wait(session_id: str) -> None:
+    """A live human prompt (not an Auto, queued, or unavailable gate)."""
+    active = current_work_session()
+    if active and active[1] == session_id:
+        trace = current_active_trace()
+        if trace is not None:
+            trace.tool_wait()
+
+
+def note_final_verdict(
+    outcome: Any,
+    *,
+    tool: str = "",
+    args: Mapping[str, Any] | None = None,
+    cwd: str | None = None,
+    checked: bool = True,
+    expected: SafetyCounters | None = None,
+) -> None:
+    """One settled dispatch, never a preview or the legacy per-rule events."""
+    from local_operator.guardrails import check
+
+    from .work_safety import Reason, RuleSource
+
+    trace = current_active_trace()
+    if not trace or not trace.safety or trace.safety_only:
+        return
+    counters = trace.safety
+    if expected is not None and counters is not expected:
+        return
+    if not checked:
+        counters.interrupt()
+        return
+    if outcome is None:
+        # A completed enabled check with no intervention is a final allow.
+        counters.verdict(error=False, blocked=False, warned=False)
+        return
+    custom = outcome.risk == "rule"
+    source: RuleSource = "custom" if custom else "unknown"
+    reason: Reason = "policy_denial" if custom else "unknown"
+    if not custom and outcome.rule in (
+        check.GUARD_CREDENTIAL_RULE,
+        check.PRE_PUSH_SECRET_LEAK_RULE,
+    ):
+        source, reason = "builtin_static", "credential_or_state"
+    elif not custom and outcome.rule in (
+        check.DANGEROUS_DELETE_RULE,
+        check.IRREVERSIBLE_VERB_MISMATCH_RULE,
+    ):
+        source = (
+            "builtin_static"
+            if outcome.risk == "critical" or outcome.rule == check.IRREVERSIBLE_VERB_MISMATCH_RULE
+            else "unknown"
+        )
+        reason = "destructive"
+    elif not custom and outcome.rule == check.POLICY_WRITE_RULE:
+        source, reason = "builtin_review", "system_integrity"
+    error = not custom and outcome.rule == check.GUARD_ERROR_RULE
+    identity = None
+    if outcome.blocked and not error and tool and args is not None:
+        # Compare exact executed arguments, working directory and rule locally.
+        # A rule name by itself, or two calls in the same category, is not a retry.
+        try:
+            identity = counters.correlate(
+                json.dumps(
+                    [tool, args, cwd, outcome.rule, outcome.risk],
+                    sort_keys=True,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode()
+            )
+        except (TypeError, ValueError, RecursionError):
+            pass  # Unknown identity downgrades coverage, never a guessed repeat.
+    counters.verdict(
+        error=error,
+        blocked=outcome.blocked,
+        warned=bool(outcome.warnings),
+        source=source,
+        reason=reason,
+        identity=identity,
+        discretionary=outcome.discretionary_denial,
+    )
+
+
 def end_active_trace(
     *,
     outcome: str = _act.TERMINAL_DONE,
@@ -1861,6 +2041,9 @@ class WorkV2Uploader:
             report.skipped = "namespace_reset_pending"
             return report
 
+        # The same client can survive multiple trace sends. A later recovery
+        # must never refresh optional grants under a replacement login.
+        binding = host.optional_recovery_binding(tenant_id, account_id)
         transport = self._resolve_transport()
         if transport is None:
             report.skipped = "signed_out"
@@ -1876,6 +2059,23 @@ class WorkV2Uploader:
         # One wire observation per live destination flush, never persisted. The same
         # bearer makes the writes, and preparation below rechecks local authority.
         enriched: bool | None = None
+        observed: Mapping[str, Any] = {}
+
+        def read_capability() -> bool | None:
+            # The status call runs outside both the queue and consent locks.
+            # Pin before I/O so an older reply cannot narrow a newer decision.
+            choices = OptionalConsent(host)
+            stamp = choices.lease_stamp(account_id, tenant_id, install_id)
+
+            def remember(status: Mapping[str, Any]) -> None:
+                nonlocal observed
+                observed = status
+                if stamp is not None:
+                    choices.narrow_collection(tenant_id, stamp, status)
+
+            return read_observability_enrichment(
+                client, tenant_id, install_id, on_status=remember if stamp is not None else None
+            )
 
         # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
         event_ceiling: int | None = None
@@ -1907,7 +2107,7 @@ class WorkV2Uploader:
             if enriched is None:
                 # Probe only for authorized, nonempty work. A valid observation
                 # re-enters preparation (and rechecks authority) without spending a send.
-                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                enriched = read_capability()
                 if enriched is not None:
                     continue
                 res = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -1918,7 +2118,7 @@ class WorkV2Uploader:
                 res = ingest.send(client, envelope)
                 if self._enriched_invalid(res, envelope):
                     if ingest.is_wire_rejection(res.status_code, res.code) and (
-                        read_observability_enrichment(client, tenant_id, install_id) is False
+                        read_capability() is False
                     ):
                         # Re-prepare and sign the deterministic legacy projection;
                         # queue rows and per-record IDs stay unchanged.
@@ -1987,6 +2187,7 @@ class WorkV2Uploader:
                 ceiling=trace_ceiling,
                 enriched=enriched,
                 strip_friction=strip_friction,
+                observed=observed,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -1999,7 +2200,7 @@ class WorkV2Uploader:
             chunk_traces: list[QueuedV2Row] = prep["rows"]
             namespace_epoch = prep["namespace_epoch"]
             if enriched is None:
-                enriched = read_observability_enrichment(client, tenant_id, install_id)
+                enriched = read_capability()
                 if enriched is not None:
                     continue
                 tres = ingest.IngestResult("retry", "guard_capability_unknown")
@@ -2010,7 +2211,7 @@ class WorkV2Uploader:
                 tres = ingest.send_traces(client, envelope)
                 if self._enriched_invalid(tres, envelope):
                     if ingest.is_wire_rejection(tres.status_code, tres.code) and (
-                        read_observability_enrichment(client, tenant_id, install_id) is False
+                        read_capability() is False
                     ):
                         enriched = False
                         continue
@@ -2031,6 +2232,7 @@ class WorkV2Uploader:
                     trace_safety_retries_left > 0
                     and tres.code in ("guard_scope_not_consented", "guard_binding_stale")
                     and self._envelope_carries_work_safety(envelope)
+                    and not OptionalConsent(host).managed(tenant_id)
                 ):
                     # Stale or withdrawn work_safety_v1 witness (S-6 / MAJOR-1):
                     # refresh optional status, clear the rejected local grant_gen,
@@ -2038,11 +2240,14 @@ class WorkV2Uploader:
                     # retry the base trace ONCE with a fresh distinct batch_id.
                     trace_safety_retries_left -= 1
                     rejected_gens = self._envelope_work_safety_gens(envelope)
-                    host.invalidate_stale_optional_grant(
+                    if not host.invalidate_stale_optional_grant(
                         tenant_id,
                         rejected_grant_gens=rejected_gens,
                         transport=client,
-                    )
+                        binding=binding,
+                    ):
+                        report.skipped = "account_mismatch"
+                        return report
                     continue
             if tres.kind == "resign":
                 if trace_resigns_left > 0:
@@ -2254,6 +2459,7 @@ class WorkV2Uploader:
         ceiling: int | None,
         enriched: bool | None,
         strip_friction: bool = False,
+        observed: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -2286,6 +2492,26 @@ class WorkV2Uploader:
                     live_policy_gen=live_gen,
                 )
                 discard_ids.extend(dropped)
+            typed = OptionalConsent(host).managed(tenant_id)
+            if (
+                typed
+                and enriched is not None
+                and any("work_safety_v1" in r.body for r in valid_traces)
+            ):
+                # A fresh live read can veto but NEVER supply a generation. Drop
+                # stale rows alone: stripping a witness would change their receipt.
+                remote = witness(observed or {}, consent.get("namespace_epoch"))
+                local = OptionalConsent(host).settings(tenant_id).authority
+                keep = []
+                for row in valid_traces:
+                    evidence = row.body.get("work_safety_v1")
+                    if evidence is not None and not (
+                        remote and local and remote.matches(evidence) and local.matches(evidence)
+                    ):
+                        discard_ids.append(row.id)
+                    else:
+                        keep.append(row)
+                valid_traces = keep
             if discard_ids:
                 queue.delete_rows(discard_ids)
             if not valid_traces:
@@ -2305,17 +2531,24 @@ class WorkV2Uploader:
                 namespace_epoch=prepared["namespace_epoch"],
             )
             upload_traces = [
-                _reconcile_trace_work_safety(
+                (
+                    body
+                    if typed
+                    else _reconcile_trace_work_safety(
+                        body,
+                        live_safety_gen=live_safety_gen,
+                        live_proc_gen=live_proc_gen,
+                        namespace_epoch=clean_epoch,
+                    )
+                )
+                for body in (
                     (
                         ingest.strip_friction(ingest.trace_for_upload(r.body))
                         if strip_friction
                         else ingest.trace_for_upload(r.body)
-                    ),
-                    live_safety_gen=live_safety_gen,
-                    live_proc_gen=live_proc_gen,
-                    namespace_epoch=clean_epoch,
+                    )
+                    for r in valid_traces
                 )
-                for r in valid_traces
             ]
             payload = ingest.build_trace_payload(
                 tenant=tenant_id,

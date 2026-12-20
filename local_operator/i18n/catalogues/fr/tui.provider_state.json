@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "clé d’environnement",
   "tui.provider_state.needs_login": "connexion requise",
   "tui.provider_state.local_ready": "serveur configuré",
-  "tui.provider_state.local_unconfigured": "configurer le serveur"
+  "tui.provider_state.local_unconfigured": "configurer le serveur",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} exige la vérification en deux étapes. Exécutez /login radient pour la configurer et vous connecter.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Votre organisation exige la vérification en deux étapes. Exécutez /login radient pour la configurer et vous connecter.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} exige une connexion vérifiée. Exécutez /login radient pour vous connecter avec un code.",
+  "tui.provider_state.mfa_reauth_required_generic": "Votre organisation exige une connexion vérifiée. Exécutez /login radient pour vous connecter avec un code."
 }

@@ -21,5 +21,12 @@
   "tui.bridge_card.context.dm": "सीधा संदेश",
   "tui.bridge_card.context.channel": "चैनल",
   "tui.bridge_card.context.group": "समूह वार्तालाप",
-  "tui.bridge_card.context.thread_reply": "थ्रेड में जवाब"
+  "tui.bridge_card.context.thread_reply": "थ्रेड में जवाब",
+  "tui.bridge_card.transfer.received": "क्रेडेंशियल प्राप्त हुआ",
+  "tui.bridge_card.transfer.saved_as": "{name} नाम से सहेजा गया",
+  "tui.bridge_card.vault.item": "Vault आइटम",
+  "tui.bridge_card.transfer.account": "खाता {account}",
+  "tui.bridge_card.transfer.detail_saved": "सत्यापित किया गया और इस मशीन के सीक्रेट स्टोर में {name} नाम से सहेजा गया। किसी ने भी इसका मान नहीं पढ़ा है।",
+  "tui.bridge_card.transfer.detail_agent": "आपके एजेंट के पास इसे इस्तेमाल करने के लिए ज़रूरी सब कुछ है, और वह प्रेषक को इसके मिलने की पुष्टि कर देगा। आपको कुछ नहीं करना है।",
+  "tui.bridge_card.vault.open_console": "Radient Console में खोलें"
 }

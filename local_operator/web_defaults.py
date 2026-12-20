@@ -89,6 +89,7 @@ WEB_SEARCH_PROVIDER_IDS: tuple[str, ...] = (
     # credential-free MCP endpoints.
     "parallel",
     "serpapi",
+    "keenable",
     "searxng",
     # The native-search family (``web_search/native/``): a model vendor's own
     # built-in search, billed to the user's plan or model key. Last because they

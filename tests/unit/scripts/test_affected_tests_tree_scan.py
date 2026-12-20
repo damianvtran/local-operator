@@ -778,7 +778,23 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `tests.unit.pipx_disk.make_pipx_tree` builds under `tmp_path / "venv"`, to
 #: empty it before `rmdir()` (a missing dist-info is no answer), never scanning
 #: product code.
-_UNSEEN_WALKS = 479
+#: 479 -> 480 after #5544 (04a4b2c5800, 2026-12-20):
+#: tests/unit/test_install_health_and_rescue.py:623 calls `iterdir()` on
+#: `update_mod.generations_dir()` to check that only the good generation remains.
+#: `isolated_home` sets HOME to `tmp_path`, so `stable_root()` expands `~` there,
+#: never scanning product code.
+#: 480 -> 490 for #5543 (2026-12-20):
+#: tests/unit/network/test_mesh_file_agent_tool.py:133 calls `iterdir()` to
+#: check staging cleanup in `tmp_path/{a,b}/network/staging/files` (`devices`
+#: roots both relays under `tmp_path`). Line 267 checks for leftover files in
+#: `tmp_path/b/sessions/req000000001/scratchpad/pulled/device-a` after a repull.
+#: tests/unit/tools/test_sessions_file_ops.py:259,269,354,424,436 check that
+#: refusals leave the `pull_files` pad empty with `iterdir()` on
+#: `tmp_path/config/sessions/000000000001/scratchpad`. Line 301 checks the
+#: sibling `tmp_path/config/sessions/000000000002` is untouched; 321 and 339
+#: check for stray files in `pad/pulled/laptop-1` and `pad/pulled/laptop`,
+#: respectively, after name collisions. None of these walks scans product code.
+_UNSEEN_WALKS = 490
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

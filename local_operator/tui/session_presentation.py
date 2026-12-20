@@ -27,7 +27,11 @@ from local_operator.session.inline_ui_text import (
     terminal_inline_ui_overlay,
 )
 from local_operator.team_bridge.card import bridge_card_sender, bridge_card_text
-from local_operator.tui.bridge_card_body import card_body_loader, card_conversation
+from local_operator.tui.bridge_card_body import (
+    card_body_loader,
+    card_conversation,
+    card_vault_items,
+)
 from local_operator.tui.session_interaction import SessionDraft
 from local_operator.tui.widgets.image_block import ImageBlock
 from local_operator.tui.widgets.inline_replies import ReplySheet
@@ -1187,6 +1191,7 @@ def project_settled_rows(
         SESSION_INCIDENT_MESSAGE_TYPE,
         SESSION_SEND_NOTICE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     )
 
     # The row DECISIONS this fold shares with the phone's. Held outside both
@@ -1217,6 +1222,7 @@ def project_settled_rows(
         MonitorDeltaBlock,
         PeerMessageBlock,
         TeamBridgeBlock,
+        TransferNoticeBlock,
         UserBlock,
         WakeBlock,
         _resume_tail_start,
@@ -1584,8 +1590,18 @@ def project_settled_rows(
                                     str(getattr(message, "id", "")),
                                 ),
                                 conversation=card_conversation(details),
+                                vault_items=card_vault_items(details),
                             )
                         )
+                        appended = True
+                continue
+            # The host's "credential received" notice: same dedup and
+            # cross-session gates as the bridge card above, its own compact row.
+            if getattr(message, "custom_type", None) == TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE:
+                details = getattr(message, "details", None) or {}
+                if str(getattr(message, "id", "")) not in self._live_peer_receipts:
+                    if not hide_cross_session:
+                        self._append_block(TransferNoticeBlock(details, fold_width=fold_width))
                         appended = True
                 continue
             # A gate that timed out unattended is the most expensive event

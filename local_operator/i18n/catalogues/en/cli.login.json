@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "Local setup failed for {label}: {error}\nRetry with: lop login {provider}",
   "cli.login.unavailable_build": "Error: provider login support is not available in this build. Reinstall with `lop-update` or `pip install -e '.[all]'` and try again.",
   "cli.login.non_chat_unchanged": "Nothing changed — connect a chat provider with `lop login <provider>` or `lop config edit hosting <provider>`.",
-  "cli.login.not_chat_hint": "Run `lop login radient` to connect a chat provider, or `lop config edit hosting <provider>`."
+  "cli.login.not_chat_hint": "Run `lop login radient` to connect a chat provider, or `lop config edit hosting <provider>`.",
+  "cli.login.denied": "Sign-in was canceled in your browser. Start again when you are ready.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} requires two-step verification before you can access it. Run lop login radient to set up an authenticator app and sign in again.",
+  "cli.login.org_mfa_enrollment_required_generic": "Your organization requires two-step verification before you can access it. Run lop login radient to set up an authenticator app and sign in again.",
+  "cli.login.org_mfa_reauth_required": "{org_name} requires a Radient sign-in verified with two-step verification. Run lop login radient to sign in again with your authenticator code.",
+  "cli.login.org_mfa_reauth_required_generic": "Your organization requires a Radient sign-in verified with two-step verification. Run lop login radient to sign in again with your authenticator code."
 }

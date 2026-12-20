@@ -9,6 +9,10 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def denied() -> Msg:
+    return Msg("cli.login.denied", {})
+
+
 def failed_cta(*, error: str, provider: str) -> Msg:
     return Msg("cli.login.failed_cta", {"error": error, "provider": provider})
 
@@ -30,6 +34,22 @@ def non_chat_unchanged() -> Msg:
 
 def not_chat_hint() -> Msg:
     return Msg("cli.login.not_chat_hint", {})
+
+
+def org_mfa_enrollment_required(*, org_name: str) -> Msg:
+    return Msg("cli.login.org_mfa_enrollment_required", {"org_name": org_name})
+
+
+def org_mfa_enrollment_required_generic() -> Msg:
+    return Msg("cli.login.org_mfa_enrollment_required_generic", {})
+
+
+def org_mfa_reauth_required(*, org_name: str) -> Msg:
+    return Msg("cli.login.org_mfa_reauth_required", {"org_name": org_name})
+
+
+def org_mfa_reauth_required_generic() -> Msg:
+    return Msg("cli.login.org_mfa_reauth_required_generic", {})
 
 
 def unavailable_build() -> Msg:

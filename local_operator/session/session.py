@@ -158,6 +158,7 @@ from local_operator.harness.message_types import (
     SESSION_MODEL_SWITCH_MESSAGE_TYPE,
     SESSION_SEND_NOTICE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
 )
 from local_operator.harness.redaction import current_tool_source, set_shape_hit_reporter
@@ -15734,7 +15735,7 @@ class Session:
             message._guard_direct_input = bool(
                 owner_typed
                 and not machine_input
-                and not mesh_origin
+                and mesh_origin is None
                 and effective_surface in {"desktop", "tui"}
                 and not (images or audio or documents)
             )
@@ -16318,7 +16319,27 @@ class Session:
                 f"unknown peer custom_type {chosen!r}; refusing to stamp an "
                 "unverifiable provenance kind"
             )
-        if chosen == TEAM_BRIDGE_MESSAGE_TYPE:
+        transfer_fields: dict[str, Any] | None = None
+        if chosen == TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE:
+            # A HOST notice (``team_bridge/transfer_notice.py``): only this
+            # machine's connector produces it, so a mesh/remote frame claiming
+            # the kind is refused outright, and the carried text is NEVER used —
+            # the closed field set is re-validated and the text re-rendered from
+            # it. The wrap carries no untrusted-sender clause because no
+            # teammate-authored text reaches it AS PROSE: the one sender-chosen
+            # field, the directory label, is rendered JSON-quoted inside a span
+            # marked sender-chosen display data (``transfer_notice.model_sender``);
+            # the verified account id is the identity.
+            from local_operator.team_bridge import transfer_notice as _tn
+
+            if sender.get("remote_origin") or sender.get("mesh_device_id"):
+                raise ValueError("a transfer notice is host-local; refusing a remote sender")
+            transfer_fields = _tn.validated_notice(sender.pop(_tn.NOTICE_KEY, None))
+            if transfer_fields is None:
+                raise ValueError("invalid transfer notice fields; refusing to stamp")
+            text = _tn.notice_text(transfer_fields)
+            wrapped = _tn.notice_envelope(transfer_fields)
+        elif chosen == TEAM_BRIDGE_MESSAGE_TYPE:
             # A dedicated provenance envelope for bridge wakes (§13.4): the
             # peer wrap's ``from_pid``/``conversation`` are misleading for an
             # org member (there is no local pid), and the model should read the
@@ -16471,6 +16492,15 @@ class Session:
             # byte-identical to what this function built before the carriage.
             peer_fields["id"] = entry_id
         details: dict[str, Any] = {"text": wrapped, "body": text, "sender": sender}
+        if transfer_fields is not None:
+            # Display facts for the TUI/desktop/phone rows, all from the
+            # validated set: the desktop paints ``sender_label`` (a name, never an
+            # id; bounded for its row) and ``status``. A notice exists only for a
+            # saved copy (queued or a replayed duplicate), so ``saved`` is a fact.
+            details["transfer_notice"] = transfer_fields
+            details["status"] = "saved"
+            if transfer_fields["sender_label"]:
+                details["sender_label"] = transfer_fields["sender_label"][:64].rstrip()
         if chosen == TEAM_BRIDGE_MESSAGE_TYPE and display_carriage:
             from local_operator.team_bridge.authority import authority_fence
             from local_operator.team_bridge.display_receipt import (
@@ -21461,6 +21491,9 @@ class Session:
             # Boot admission may have learned the hub capability AFTER the
             # factory built the session. Never change a published turn's prefix.
             self._reconcile_bridge_tool()
+            # A `lop login radient` in ANOTHER process may have published this
+            # machine's transfer device since construction: offer `transfer` now.
+            self._reconcile_transfer_device()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -23416,7 +23449,7 @@ class Session:
             or getattr(getattr(self, "bridge_runtime", None), "run_external_read_tainted", False)
         )
 
-    def owner_turn_witness(self, required_text: str) -> Any:
+    def owner_turn_witness(self, required_text: str, transfer: Any = None) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
 
         For tool ops that act AS the human owner (the bridge ``channel_rename``).
@@ -23428,13 +23461,23 @@ class Session:
         remote prompt, a wake, a monitor, a subagent, a tool result or an
         agent-opened workstream's brief can never stand in for the operator.
         Fails closed: an unreadable lineage is "not operator-opened".
+
+        ``transfer`` (a ``TransferSnapshot``) is only for an exact transfer
+        command: it lets ``decide_transfer`` bind a plain-language request to
+        the same latest operator row. It carries the host's own directory and
+        store metadata, never authority; every gate below still applies.
         """
         from local_operator.harness import owner_turn
 
+        is_transfer = owner_turn.transfer_command(required_text) is not None
+        if transfer is not None and not (
+            is_transfer and isinstance(transfer, owner_turn.TransferSnapshot)
+        ):
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_NOT_NAMED)
         try:
             from local_operator.guardrails.provenance import session_lineage
 
-            if owner_turn.transfer_command(required_text):
+            if is_transfer:
                 # No second card for an exact transfer command. The default
                 # notification surface (including headless argv) is NOT evidence
                 # of a local person, nor is an old row in another run.
@@ -23460,7 +23503,7 @@ class Session:
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
-        verdict = owner_turn.decide(
+        facts: dict[str, Any] = dict(
             owner_host=self._owner_prompt_consent,
             is_subagent=bool(self._parent_session_id),
             operator_opened=operator_opened,
@@ -23469,6 +23512,11 @@ class Session:
             external_read_taint=self._has_external_read_taint(),
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
+        )
+        verdict = (
+            owner_turn.decide_transfer(**facts, snapshot=transfer)
+            if is_transfer
+            else owner_turn.decide(**facts)
         )
         if not verdict.ok:
             return verdict
@@ -27213,6 +27261,86 @@ class Session:
         if owner:
             self._merge_capability_tools(("bridge",))
 
+    def _reconcile_transfer_device(self) -> None:
+        """Pick up a transfer device published after this session was built.
+
+        The device is resolved once at construction, and the only producer is a
+        fresh Radient sign-in -- usually ``lop login radient`` in another
+        process, run because this very session told the operator to. Without
+        this the agent kept lacking ``secret(op='transfer')`` until the session
+        was reopened. Runs at the per-turn inventory boundary, so the verb
+        enters the NEXT published array and never changes a published prefix.
+
+        Same audience as the construction-time extension plus the Bridge
+        binding guards: owner-prompted, UI-hosted, top-level sessions only --
+        never a subagent, job, side conversation or agent-opened session. It
+        only extends a ``secret`` tool the session already holds. Cheap when
+        nothing changed: a zero-DB ``has_transfer_state`` stat first, and a
+        device file whose stat signature already failed to load is not re-read.
+        """
+        runtime = getattr(self, "bridge_runtime", None)
+        if (
+            runtime is None
+            or getattr(runtime, "transfer_device", None) is not None
+            or not self._owner_prompt_consent
+            or not self._has_ui
+            or self._origin_parent_session_id
+            or self._parent_session_ref is not None
+            or self._parent_session_id
+            or self._job_id is not None
+            or self._side_conversation
+            or getattr(runtime, "session_id", None) != self._session_id
+        ):
+            return
+        held = next((tool for tool in self._tools if tool.name == "secret"), None)
+        if held is None:
+            return
+        try:
+            from local_operator.vault_agent.transfer_runtime import (
+                has_transfer_state,
+                load_transfer_device,
+                sync_setup_notice,
+                transfer_devices_path,
+            )
+
+            config_dir = Path(runtime.config_dir)
+            if not has_transfer_state(config_dir):
+                return
+            try:
+                stat = transfer_devices_path(config_dir).lstat()
+                # The writer replaces the file atomically (new inode); ctime and
+                # mtime also cover an in-place rewrite within one size.
+                signature: tuple[int, int, int, int] | None = (
+                    stat.st_ino,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                    stat.st_size,
+                )
+            except OSError:
+                signature = None  # live in-process device only: always load
+            if signature is not None and signature == getattr(
+                self, "_transfer_probe_signature", None
+            ):
+                return
+            device = load_transfer_device(config_dir, runtime.owner)
+            if device is None:
+                self._transfer_probe_signature = signature
+                return
+            from local_operator.tools.secret_tool import with_transfer_schema
+
+            runtime.transfer_device = device
+            runtime.transfer_setup = "ready"
+            extended = with_transfer_schema(held, self._build_tool_context())
+            if extended is not held:
+                self.refresh_tools(
+                    [extended if tool is held else tool for tool in self._tools],
+                    republish=False,
+                )
+            # Retire the "sign in once more" notice this machine no longer needs.
+            sync_setup_notice(config_dir, self._session_id, "ready")
+        except Exception:  # noqa: BLE001 - a missing verb is the safe direction
+            logger.debug("transfer device reconcile failed code=reconcile_failed")
+
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
 
@@ -28848,9 +28976,21 @@ class Session:
         self,
         text: str,
         kind: Literal["info", "warning", "error"] = "warning",
+        *,
+        code: str = "",
+        params: dict[str, Any] | None = None,
+        headline: str = "",
     ) -> None:
         """Bridge provider-routing diagnostics onto the session event stream."""
-        await self._emit(NoticeEvent(text=text, kind=kind))
+        await self._emit(
+            NoticeEvent(
+                text=text,
+                kind=kind,
+                code=code,
+                params=dict(params or {}),
+                headline=headline,
+            )
+        )
 
     async def _on_fast_refused(self, selector: str, message: str) -> None:
         """A provider refused fast mode; take the session's own dial off.
@@ -38299,7 +38439,7 @@ class Session:
         self._has_live_user_advice = False
         self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
 
-    async def _drain_steering(self) -> list[AgentMessage]:
+    async def _drain_steering(self, *, single: bool = False) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
         ``new_messages``.
@@ -38334,7 +38474,10 @@ class Session:
         self._flush_context_journal()
         messages: list[AgentMessage] = []
         advice_inputs: list[AgentMessage] = []
-        while not self._steering_queue.empty():
+        # A native Computer replacement owns just the vetted head. An arrival
+        # during its journal write must get its own admission/dispatch decision.
+        took_head = False
+        while not self._steering_queue.empty() and not (single and took_head):
             if self._body_turn_yields_to_person():
                 # A person's words must never ride a request that carries a
                 # Team Bridge body (the frame goes last, after them). Leave the
@@ -38344,6 +38487,7 @@ class Session:
                 # and a person can steer during it.
                 break
             message = self._steering_queue.get_nowait()
+            took_head = True
             # THE PRODUCERS MAP IS KEYED BY THE QUEUED OBJECT'S IDENTITY, so it
             # is captured before the append below can REPLACE the object with a
             # refreshed ask row (``_append_injected_message``): popping by the
@@ -38418,7 +38562,8 @@ class Session:
         # The drain is the ONLY consumer, so every courtesy message queued
         # before this boundary just left with it; anything queued after is a
         # fresh count.
-        self._courtesy_wake_count = 0
+        if not single or self._steering_queue.empty():
+            self._courtesy_wake_count = 0
         if messages:
             await self._hydrate_deferred_images(messages)
             # After persistence, not before: the receipt says the message is in
@@ -48399,7 +48544,12 @@ class Session:
         tools-free) so a check cannot disturb the turn's routing state. Errors
         propagate: the guardrail turns every failure into a block.
         """
+        from local_operator.guardrails.judge import judge_model_label, note_judge_model
+
         spec = self._lowest_effort(self.effective_model)
+        # Noted BEFORE the call so a timeout is still attributed to its model
+        # (``guardrails/judge_outcomes.py`` counts outcomes per model label).
+        note_judge_model(judge_model_label(spec), "context_free")
         # Cache the STATIC judge prompt only (``guardrails/judge.py``, ~1.3k
         # tokens, re-sent at a 68 s median gap — inside the 5m TTL). The
         # default marker sat on the unique user turn after it, so the 7-day
@@ -48424,10 +48574,17 @@ class Session:
         without a real creating call. Any fork failure falls back to the
         context-free errand.
         """
-        from local_operator.guardrails.judge import ContextFreeAnswer
+        from local_operator.guardrails.judge import (
+            ContextFreeAnswer,
+            judge_model_label,
+            note_judge_model,
+        )
 
         if not getattr(self._context, "messages", None):
             return ContextFreeAnswer(await self._guard_judge(system, prompt))
+        # ``complete_aside`` answers on the session's own model; a fallback
+        # below re-notes the context-free route, and the last note wins.
+        note_judge_model(judge_model_label(getattr(self, "_model", None)), "forked")
         try:
             return await self.complete_aside(
                 [Message.user(f"{system}\n\n{prompt}")], aside_instruction=False

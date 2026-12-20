@@ -3689,6 +3689,47 @@ def _handle_diagnose_asks(
     )
 
 
+def _local_judge_outcomes(root: Path) -> tuple[str, dict[str, Any]] | None:
+    """THIS device's guardrail-judge section and counts, or ``None`` if unreadable."""
+    try:
+        from local_operator.guardrails import judge_outcomes
+
+        data = judge_outcomes.summary(root)
+        return judge_outcomes.format_summary(data), data
+    except Exception:  # noqa: BLE001 -- local counts are optional diagnostics
+        logger.debug("guard judge outcome summary unavailable")
+        return None
+
+
+def _with_local_judge_outcomes(
+    result: ToolResult, root: Path, local: tuple[str, dict[str, Any]] | None = None
+) -> ToolResult:
+    """Append THIS device's guardrail-judge counts to a ``diagnostics`` result.
+
+    Local and read-only (``guardrails/judge_outcomes.py``): outcome, latency, model
+    and off-contract shape counts, never brief or answer text. Appended to the
+    org reply, or to its error when the server is unreachable or signed out,
+    because the counts do not depend on the server. Never sent anywhere; an
+    unreadable store leaves the result untouched. ``local`` is the section the
+    caller already read (and reserved room for); ``None`` reads it here.
+    """
+    from local_operator.harness.types import TextContent
+
+    if local is None:
+        local = _local_judge_outcomes(root)
+    if local is None:
+        return result
+    section, data = local
+    content = list(result.content)
+    if content and isinstance(content[0], TextContent):
+        content[0] = TextContent(text=f"{content[0].text}\n\n{section}")
+    else:
+        content.insert(0, TextContent(text=section))
+    details = dict(result.details or {})
+    details["local_judge_outcomes"] = data
+    return result.model_copy(update={"content": content, "details": details})
+
+
 def _execute(
     tool_call_id: str,
     params: GuardParams,
@@ -3805,22 +3846,38 @@ def _execute(
             )
 
         if params.action == "diagnostics":
-            return _call_insights_api(
-                tool_call_id,
-                action="diagnostics",
-                tenant=tenant,
-                org_name=name,
-                root=root,
-                caller=lambda client: client.get_guard_insights_diagnostics(
-                    tenant,
-                    from_day=params.from_day,
-                    to_day=params.to_day,
-                    account_id=params.account_id,
-                    harness=params.harness,
-                    team=params.team,
+            from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS
+
+            # ``_format_diagnostics`` fills the tool body cap so stored and
+            # replayed text match (no "characters elided on replay"). The local
+            # counts are appended after it, so their bytes (plus the blank-line
+            # join) come out of that same cap rather than spilling past it. The
+            # section is bounded (16 model lines, 96-char labels), so the org
+            # rows always keep most of the budget.
+            local = _local_judge_outcomes(root)
+            reserve = len(local[0].encode()) + 2 if local is not None else 0
+            return _with_local_judge_outcomes(
+                _call_insights_api(
+                    tool_call_id,
+                    action="diagnostics",
+                    tenant=tenant,
+                    org_name=name,
+                    root=root,
+                    caller=lambda client: client.get_guard_insights_diagnostics(
+                        tenant,
+                        from_day=params.from_day,
+                        to_day=params.to_day,
+                        account_id=params.account_id,
+                        harness=params.harness,
+                        team=params.team,
+                    ),
+                    formatter=partial(
+                        _format_diagnostics, max_chars=TOOL_OUTPUT_LIMIT_CHARS - reserve
+                    ),
+                    read=params,
                 ),
-                formatter=_format_diagnostics,
-                read=params,
+                root,
+                local,
             )
 
         # traces

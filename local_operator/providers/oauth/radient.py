@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import math
 import os
 import time
 import urllib.parse
@@ -57,6 +58,25 @@ CALLBACK_PORT = 54549
 CALLBACK_PATH = "/callback"
 _IDENTITY_TIMEOUT = 10.0
 EXPIRY_SKEW_MS = 5 * 60 * 1000  # 5 minutes skew
+#: 10-minute loopback callback timeout so users prompted for inline org MFA
+#: enrollment (install authenticator app + verify TOTP + save recovery codes +
+#: authorize) can finish in one pass (RFC §5.3 / D-11). Bounded below
+#: DesktopAuth.LOGIN_TIMEOUT_S (900 s).
+RADIENT_OAUTH_TIMEOUT_SECONDS = 600.0
+
+
+def _refresh_skew_ms(expires_in_ms: int) -> int:
+    """Bound refresh skew proportionally to token lifetime (RFC GAP-3 / §5.3).
+
+    Near an org MFA grace deadline, agent-server clamps short-lived access
+    tokens below 1 hour. Subtracting a fixed 5-minute skew from a <=5-minute
+    token immediately marks it expired and triggers a refresh loop; capping
+    skew at 25% of lifetime keeps the token usable until the server's
+    skew-refusal floor takes over.
+    """
+    if expires_in_ms <= 0:
+        return 0
+    return min(EXPIRY_SKEW_MS, expires_in_ms // 4)
 
 
 class RadientLoginDisabled(LoginError):
@@ -153,6 +173,7 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             CallbackFlowOptions(
                 preferred_port=CALLBACK_PORT,
                 callback_path=CALLBACK_PATH,
+                timeout_seconds=RADIENT_OAUTH_TIMEOUT_SECONDS,
                 manual_input_only=manual_input_only,
                 provider_label="Radient",
             ),
@@ -301,7 +322,8 @@ class RadientOAuthFlow(OAuthCallbackFlow):
         if not isinstance(access_token, str) or not access_token.strip():
             raise LoginError("Radient token response missing access_token")
 
-        expires_at = int(time.time() * 1000) + expires_in * 1000 - EXPIRY_SKEW_MS
+        expires_in_ms = expires_in * 1000
+        expires_at = int(time.time() * 1000) + expires_in_ms - _refresh_skew_ms(expires_in_ms)
 
         account_id = await verify_canonical_account(
             access_token, http_client=self._http, signal=self._signal
@@ -531,8 +553,19 @@ async def refresh_radient_token(
     if not access_token:
         raise LoginError("Radient refresh response missing access_token")
 
-    expires_in = data.get("expires_in", 3600)
-    expires_at = int(time.time() * 1000) + int(expires_in * 1000) - EXPIRY_SKEW_MS
+    raw_expires = data.get("expires_in", 3600)
+    if isinstance(raw_expires, bool) or not isinstance(raw_expires, (int, float, str)):
+        raw_expires = 3600
+    try:
+        expires_s = float(raw_expires)
+        if not math.isfinite(expires_s):
+            raise ValueError("non-finite expires_in")
+        expires_in_ms = int(expires_s * 1000)
+    except (ValueError, TypeError, OverflowError):
+        expires_in_ms = 3600 * 1000
+    if expires_in_ms <= 0:
+        expires_in_ms = 3600 * 1000
+    expires_at = int(time.time() * 1000) + expires_in_ms - _refresh_skew_ms(expires_in_ms)
 
     # If server rotated the refresh token, save new one; otherwise retain existing
     new_refresh = data.get("refresh_token") or refresh_token

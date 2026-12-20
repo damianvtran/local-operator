@@ -184,7 +184,7 @@ from local_operator.session.remote_open import (
     PeerSessionAmbiguous,
     PeerSessionUnresolved,
 )
-from local_operator.session.retention import COMPUTER_SHAPE
+from local_operator.session.retention import COMPUTER_SHAPE, read_desktop_shape
 from local_operator.session.row_clip import (
     ROW_RANGE_MAX_BYTES,
     RowRangeUnsatisfiable,
@@ -7768,7 +7768,20 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
             # the owner was mid-turn. A mirror that cannot vouch for itself gets
             # DIALED: the owner's own receipt is the answer, and a dial that
             # cannot complete is the ladder's 503 (NOT ``idle``).
-            if not _work_is_running(bridge.remote) and bridge.remote.canonical_current:
+            # A dedicated local Computer owner may have an in-flight admission
+            # or a worker between states even after the assistant settled. Only
+            # that owner can stop it; never infer ownership from a peer's id.
+            if (
+                not _work_is_running(bridge.remote)
+                and bridge.remote.canonical_current
+                and (
+                    getattr(bridge, "remote_row", None) is not None
+                    or await asyncio.to_thread(
+                        read_desktop_shape, store_root(request) / "sessions" / session_id
+                    )
+                    != COMPUTER_SHAPE
+                )
+            ):
                 # Nothing was stopped, so "what survived" is simply what is
                 # running. ``children_running`` is zero by construction (a
                 # running ``task`` job is a term above), while backgrounded

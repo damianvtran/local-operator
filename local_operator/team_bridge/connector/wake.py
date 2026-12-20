@@ -1039,6 +1039,120 @@ async def deliver_wake(
     return f"engaged {session_id} ({getattr(outcome, 'state', 'started')})"
 
 
+async def _transfer_sender_label(client: Any, owner: Any, account_id: str) -> str:
+    """The directory's display label for ``account_id``, or ``""``.
+
+    Best effort and bounded to the directory's own cached read: a label is
+    presentation only, so any failure (offline, signed out, no such member)
+    reads as absent and the notice names the account id instead.
+    """
+
+    try:
+        directory = await client.directory_cached(
+            owner.tenant_id, expected_account_id=owner.account_id
+        )
+    except Exception:  # noqa: BLE001 — presentation only; absent beats guessed
+        return ""
+    members = directory.get("members") if isinstance(directory, dict) else None
+    for member in members if isinstance(members, list) else ():
+        if isinstance(member, dict) and member.get("account_id") == account_id:
+            return str(member.get("display_label") or "")
+    return ""
+
+
+async def deliver_transfer_notice(
+    owner: Any,
+    *,
+    session_id: str,
+    config_dir: Path,
+    client: Any,
+    delivery: Any,
+    saved_name: str,
+) -> str:
+    """Tell the designated session a teammate's credential was saved. Never raises.
+
+    WHY. The transfer lane saves a verified credential blind as
+    ``inbox.<hex>`` and routes no body; without this the receiving agent never
+    learns it exists and the sender never hears back. The text is a
+    HOST-AUTHORED template over verified delivery facts
+    (``team_bridge/transfer_notice.py``) — never the teammate's message.
+
+    Same three delivery branches as :func:`deliver_wake` (live, cold with
+    durable history, cold designated engagement) but with its own custom type,
+    no card hand-off binding, and a DETERMINISTIC message id derived from the
+    transfer id, so a replayed delivery dedupes in the receiving transcript.
+    Every failure is logged by code and swallowed: the credential is already
+    saved and published, and a missed notice must not turn into a held message.
+    """
+
+    from local_operator.harness.message_types import (
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
+    )
+    from local_operator.team_bridge import transfer_notice
+
+    try:
+        account = str(delivery.sender_account_id)
+        label = await _transfer_sender_label(client, owner, account)
+        fields = transfer_notice.notice_fields(
+            saved_name=saved_name,
+            sender_label=label,
+            sender_account_id=account,
+            conversation_id=str(delivery.conversation_id),
+            message_id=str(delivery.message_id),
+        )
+        message_id = transfer_notice.notice_id(str(delivery.transfer.id))
+        text = transfer_notice.notice_text(fields)
+        sender = {
+            "account_id": owner.account_id,
+            "source": TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
+            transfer_notice.NOTICE_KEY: fields,
+        }
+        from local_operator.mobile.peer_send import (
+            DELIVERY_FAILED,
+            deliver_peer_message_outcome,
+            session_has_durable_history,
+        )
+
+        if session_has_durable_history(session_id):
+            outcome = await deliver_peer_message_outcome(
+                None,
+                session_id=session_id,
+                text=text,
+                mode="mailbox",
+                wake=True,
+                sender=sender,
+                custom_type=TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
+                message_id=message_id,
+            )
+            if outcome.state == DELIVERY_FAILED:
+                logger.info("bridge: transfer notice undelivered code=delivery_failed")
+                return "delivery_failed"
+            return str(outcome.detail)
+        from local_operator.session.runtime.launch import (
+            PeerMessageErrand,
+            engage_runtime,
+        )
+
+        engaged = await engage_runtime(
+            session_id,
+            "",
+            PeerMessageErrand(
+                text=text,
+                mode="mailbox",
+                wake=True,
+                sender=sender,
+                # The errand's own id rides the frame as the message id.
+                command_id=message_id,
+                custom_type=TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
+            ),
+            config_dir=config_dir,
+        )
+        return f"engaged {session_id} ({getattr(engaged, 'state', 'started')})"
+    except Exception as failure:  # noqa: BLE001 — the save stands; never a hold
+        logger.info("bridge: transfer notice undelivered code=%s", type(failure).__name__[:64])
+        return "notice_failed"
+
+
 #: The owner-action hold codes that raise a contentless owner notice. Literals
 #: rather than an import of ``screening.OWNER_ACTION_HOLD_CODES`` so this
 #: module keeps the screening pipeline off its import path; a unit test pins

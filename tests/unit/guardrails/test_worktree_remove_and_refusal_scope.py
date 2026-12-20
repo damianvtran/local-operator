@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from local_operator.guardrails import provenance as prov
+from local_operator.guardrails import removals
 from local_operator.guardrails.check import (
     REFUSAL_SCOPE,
     CallContext,
@@ -281,6 +282,35 @@ def test_relative_registration_paths_are_resolved(home: Path, repo: Path) -> Non
     assert prov.worktree_state(str(wt)) == "clean"
 
 
+def test_guard_status_probes_disable_repo_callbacks(home: Path, repo: Path) -> None:
+    from unittest.mock import patch
+
+    # Observe real Git argv: optional locks alone prevent most index writes,
+    # so a silent post-index-change marker would not prove hooks were disabled.
+    _git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=repo)
+    tree = home / "detached"
+    path = str(tree)
+    with patch.object(prov.subprocess, "run", wraps=subprocess.run) as run:
+        assert prov.clone_state(str(repo)) == "clean"
+        _git("worktree", "add", "-q", "--detach", path, cwd=repo)
+        assert prov.worktree_state(path) == "clean"
+        assert prov.describe_changes(path) == "uncommitted changes: none"
+        assert removals.change_flags(path) == (False, False)
+
+        (tree / "f").write_text("modified")
+        (tree / "notes").write_text("new")
+        assert prov.worktree_state(path) == "dirty"
+        assert prov.worktree_changes(path) == [" M f", "?? notes"]
+        assert prov.own_detached_scratch(path) is not None
+        assert removals.change_flags(path) == (True, True)
+
+    # The clone's ls-files preflight can start the same monitor as status.
+    for call in run.call_args_list:
+        cmd = call.args[0]
+        if "status" in cmd or "ls-files" in cmd:
+            assert cmd[3:7] == ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+
+
 def test_status_probe_gets_the_measured_bound_and_a_timeout_fails_closed(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -299,6 +329,9 @@ def test_status_probe_gets_the_measured_bound_and_a_timeout_fails_closed(
     monkeypatch.setattr(prov.subprocess, "run", fake_run)
     assert prov.worktree_state(str(wt)) == "unknown"
     assert seen == [prov._WORKTREE_STATUS_TIMEOUT_S]
+    assert prov.worktree_changes(str(wt)) is None
+    assert removals.change_flags(str(wt)) == (None, None)
+    assert seen[-2:] == [prov._WORKTREE_STATUS_TIMEOUT_S, prov._GIT_TIMEOUT_S]
     assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.HIGH
 
 

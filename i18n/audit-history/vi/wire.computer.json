@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.computer",
+  "history_sha256": "87a5b930f704e45fe85b7a1b9d34aef6814e5bf8f2ad9194d6ae6d519c5eaea5",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.computer",
+      "source_sha256": "d36e09d56901a7d9c4518a8904daa2f91cecd5bab3c03a306c5e7f7ad3d4d04a",
+      "context_sha256": "fe57c8403692ff8182b5e923907cc48fc04f2882fd0a2dab691121f88df18b4c",
+      "target_sha256": "ff281d9a53166bcb9d1465031e5085b3d270c0c94e6c6c4305c96a265c7b06bb",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "992c9a9c362f",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "fallback": "none observed"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "92c93bcac61a",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0
+      },
+      "second_audit": {
+        "agent": "i18n-auditor",
+        "session": "8cb9b7ace3d0",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "status": "passed"
+      },
+      "status": "passed",
+      "note": "Both independent auditors reported APPROVED — TERMINAL to the manager on these exact bytes (5/5 keys in this locale, 35/35 across seven locales). They checked verified foreground, blocked, unverified and stopped outcomes, with no invented success or access and no unresolved findings of any severity. Same model, distinct sessions. Verdicts and auditor identities supplied by the manager; recorded mechanically by the translator."
+    }
+  ]
+}

@@ -856,3 +856,34 @@ async def test_no_override_or_port_fallback(
     flow = radient.RadientOAuthFlow(transfer_signin=port.signin)
     assert "inbox_commitment" not in await flow.generate_auth_url("state", redirect)
     assert not port.events and not (config_dir / "secrets").exists()
+
+
+@pytest.mark.asyncio
+async def test_six_hundred_second_radient_timeout_preserves_inbox_commitment(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slice S4a: raising RADIENT_OAUTH_TIMEOUT_SECONDS to 600s for inline MFA
+    enrollment must carry through to the signed install commitment lifetime so
+    transfer sign-in succeeds past the old 300s mark while still rejecting any
+    pairing that extends past the 600s cap."""
+    clock = [1_700_000_000.0]
+    monkeypatch.setattr(radient.time, "time", lambda: clock[0])
+    monkeypatch.setattr("local_operator.vault_agent.transfer_signin.time.time", lambda: clock[0])
+
+    assert radient.RADIENT_OAUTH_TIMEOUT_SECONDS == 600.0
+    port = SyntheticPort(config_dir, "google")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(port._provider)) as client:
+        flow = radient.RadientOAuthFlow(http_client=client, transfer_signin=port.signin)
+        assert flow.options.timeout_seconds == 600.0
+        state = "mfa-600s-state"
+        port._navigate(await flow.generate_auth_url(state, _REDIRECT))
+        fields = _signed_fields(port.install, "install", "SSSBBBBN", 6)
+        # Signed install commitment expiry is anchored to the 600s flow window.
+        assert fields[7] == int(clock[0] + 600.0)
+        # Advance 450s (past the former 300s timeout, inside the new 600s cap):
+        # completion must still succeed cleanly and sign children.
+        clock[0] += 450.0
+        await flow.exchange_token(port.code, state, _REDIRECT)
+    assert len(port.results) == 1
+    assert port.results[0].signed_install == port.install
+    assert len(port.results[0].children) == 2

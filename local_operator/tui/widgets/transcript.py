@@ -1051,6 +1051,18 @@ class TranscriptBlock(Static):
         The open itself is delegated to the app, which owns the scheme guard
         and the browser boundary; the block's whole job is to say which URL
         the pointer was over.
+
+        SUBCLASSES MUST NOT CALL ``super().on_click``. Textual already runs
+        EVERY ``on_click`` defined along the MRO, most-derived first
+        (``MessagePump._get_dispatch_methods``), and only
+        ``event.prevent_default()`` ends that walk — ``event.stop()`` ends the
+        bubble to the parent, not the walk. An explicit ``super()`` call
+        therefore runs the inherited handler a second time per level: the
+        bridge card's console link opened three tabs per click and its header
+        toggled twice (a visible no-op) before this was written down. A
+        subclass that claims a click calls ``prevent_default()`` so the
+        handlers below it never see it; one that does not claim it simply
+        returns and lets the walk reach them.
         """
         url = self.link_at(event.x, event.y)
         # Textual dispatches inherited handlers on the SAME widget even after
@@ -1477,9 +1489,12 @@ class ExpandableActionBlock(TranscriptBlock):
         URL is reachable only on the handful of cells it was painted on. The
         specific target beats the general one, and neither becomes
         unreachable.
+
+        On a link this only RETURNS: Textual's MRO walk delivers the same
+        click to :meth:`TranscriptBlock.on_click` next, which opens it. A
+        ``super()`` call here opened the URL twice (see that method).
         """
         if self.link_at(event.x, event.y) is not None:
-            super().on_click(event)
             return
         if self.activate():
             event.stop()
@@ -1579,7 +1594,13 @@ _fork_t = display_tr("relay.fork_point")
 _t = display_tr("tui.transcript", technical_params=("pid",), technical_literals=("esc",))
 #: The inbound Team Bridge card's body copy (``tui.bridge_card``). ``m`` is the
 #: literal show-more key, kept an LTR island in every locale.
-_bt = display_tr("tui.bridge_card", technical_literals=("m",))
+# ``name`` (a transfer notice's ``inbox.<hex>`` handle) is a technical token:
+# an LTR island in RTL locales, never translated.
+_bt = display_tr("tui.bridge_card", technical_params=("name", "account"), technical_literals=("m",))
+#: The same copy UNPROJECTED, with its source locale, for sentences that are
+#: wrapped before their bidi isolates are added (``wrapped_display_rows``): a
+#: wrap over projected text can cut an island in two.
+_bt_record = tr_record("tui.bridge_card")
 
 # Raw constants are layout inputs. Projection happens after each marker line is
 # wrapped, so a narrow frame can never cut through an isolate.
@@ -3871,9 +3892,14 @@ class TeamBridgeBlock(PeerMessageBlock):
         fold_width: int = 0,
         body_loader: Any = None,
         conversation: dict[str, Any] | None = None,
+        vault_items: Sequence[Any] = (),
     ) -> None:
         # Set BEFORE the base constructor: it builds the first frame, and that
         # build reads these.
+        #: Vault item pills the host-authored card names
+        #: (``bridge_card_body.card_vault_items``): ids only, painted as one
+        #: compact line each in the open card. Never a value or a grant.
+        self._vault_items = tuple(vault_items)
         #: Zero-arg coroutine factory answering the resolver's ``{v, items,
         #: more}`` (``tui.bridge_card_body``). ``None`` = no local journal to
         #: key on, so the card keeps today's copy exactly.
@@ -4173,6 +4199,16 @@ class TeamBridgeBlock(PeerMessageBlock):
         super().on_key(event)
 
     def on_click(self, event) -> None:  # type: ignore[no-untyped-def]
+        """The show-more row toggles the clamp; every other click falls through.
+
+        A claimed click calls ``prevent_default()`` as well as ``stop()``:
+        Textual walks the MRO after this returns, and without it
+        :meth:`ExpandableActionBlock.on_click` activated the same click and
+        collapsed the card the user had just asked to see more of. Anything
+        else returns without ``super()`` — the walk itself delivers it to the
+        row's expand/collapse and the link opener exactly once each (see
+        :meth:`TranscriptBlock.on_click`).
+        """
         if (
             self._show_more_row >= 0
             and self._expanded
@@ -4181,8 +4217,8 @@ class TeamBridgeBlock(PeerMessageBlock):
         ):
             self.toggle_show_more()
             event.stop()
+            event.prevent_default()
             return
-        super().on_click(event)
 
     def _state_line(self, item: dict[str, Any], *, header: bool = False) -> str:
         """One item's state sentence; ``header`` picks the collapsed-row form."""
@@ -4281,7 +4317,16 @@ class TeamBridgeBlock(PeerMessageBlock):
         line_width = max(width - 2 - inset, self.MIN_BODY)
         resolved = self._resolved_rows(line_width) if self._expanded else None
         if resolved is None:
-            return super()._build_content(width)
+            row = super()._build_content(width)
+            if self._expanded and self._vault_items:
+                # No resolver (no local journal): the pills still belong on the
+                # open card, after the receipt line; nothing changes without them.
+                indent = self._detail_inset(width)[1]
+                for pill in self._vault_items:
+                    for line in self._vault_pill_lines(pill, line_width):
+                        row.append("\n" + indent)
+                        row.append_text(line)
+            return row
         original = self._text
         # Build the base card with NO body so its identity header and chrome
         # accounting stay exactly the base's, then append our region.
@@ -4306,6 +4351,11 @@ class TeamBridgeBlock(PeerMessageBlock):
             row.append("\n" + indent, style=dim)
             row.append(context, style=Style(color=theme_mod.semantic_color("muted")))
             self._chrome_rows += 1
+        for pill in self._vault_items:
+            for line in self._vault_pill_lines(pill, line_width):
+                row.append("\n" + indent, style=dim)
+                row.append_text(line)
+                self._chrome_rows += 1
         shown = resolved
         total = len(resolved)
         clamped = total > self.BODY_CLAMP_ROWS
@@ -4337,6 +4387,71 @@ class TeamBridgeBlock(PeerMessageBlock):
             row.append(label, style=Style(color=theme_mod.semantic_color("accent")))
             self._show_more_row = len(row.plain.splitlines()) - 1
         return row
+
+    @staticmethod
+    def _vault_pill_lines(pill: Any, width: int) -> list[Text]:
+        """``Vault item · vit_…`` and a console link that is ALWAYS offered.
+
+        The link is the human click target (the console shows metadata first and
+        the value only on a separate deliberate click). The wire carries no item
+        name, so a short item id is the identity. Design round 1 (D2): the bare
+        ~110-cell URL used to be the only link, so below ~118 columns there was
+        none at all, and it was plain text. Now, widest first:
+
+        - ``label · <url>`` when the whole URL fits beside the label;
+        - else ``label · Open in Radient console``, the label and the link text
+          on two lines when even that does not fit, plus the full URL on its
+          own line when it fits whole (to copy; a cut-off URL would not open).
+
+        Every link segment carries ``link=url`` (OSC 8, and the transcript's
+        own click-to-open, :meth:`TranscriptBlock.on_click`) in
+        :func:`_card_link_style`. The label is ``muted`` metadata. Each line is
+        fitted RAW-then-balanced so an Urdu island is never left open.
+        """
+        from local_operator.tui.widgets.tool_card import truncate_cells
+
+        muted = Style(color=theme_mod.semantic_color("muted"))
+        dim = Style(color=theme_mod.semantic_color("dim"))
+        url = pill.console_url()
+        link = _card_link_style(url)
+        short = pill.item_id[:12]
+        # D7: mark the cut only when there is one (ids are fixed-width today).
+        shown = short + "…" if short != pill.item_id else short
+        label = f"{_bt(tui_bridge_card.vault_item())} · {shown}"
+        open_text = _bt(tui_bridge_card.vault_open_console())
+
+        def fit(text: str, style: Style) -> Text:
+            line = Text(truncate_cells(text, width), style=style)
+            balance_display_line(line)
+            return line
+
+        for target in (url, open_text):
+            if cell_len(f"{label} · {target}") <= width:
+                line = Text(label, style=muted)
+                line.append(" · ", style=dim)
+                line.append(target, style=link)
+                rows = [line]
+                break
+        else:
+            rows = [fit(label, muted), fit(open_text, link)]
+        if rows[0].plain.endswith(url):
+            return rows
+        return [*rows, *([Text(url, style=link)] if cell_len(url) <= width else [])]
+
+    def _summary(self) -> tuple[str, str]:
+        """The base row, with a ``Vault item`` cue LEADING the snippet (design D4).
+
+        The pill and its console link exist only in the open card, so a
+        collapsed card gave no sign there was anything to open. The cue leads
+        the snippet because the row sheds from the right. Only on a NAMED
+        sender's row: an unnamed one is projected as one catalogue run, and
+        this already-projected cue inside it would double-isolate.
+        """
+        identity, snippet = super()._summary()
+        if self._vault_items and self._summary_source_locale is None:
+            cue = _bt(tui_bridge_card.vault_item())
+            snippet = f"{cue} · {snippet}" if snippet else cue
+        return identity, snippet
 
     def _context_line(self) -> str:
         """``<conversation>[ · thread reply][ · time]`` for an open card, or "".
@@ -4399,6 +4514,174 @@ class TeamBridgeBlock(PeerMessageBlock):
             return super()._sender_name()
         organization = _sanitize_sender_field(self._sender.get("organization"))
         return (f"{name} ({organization})" if organization else name), False
+
+
+def _card_link_style(url: str) -> Style:
+    """The link ink on a card's ``$lo-surface``: underlined, OSC 8, AA-checked.
+
+    ``signal`` is the transcript's link token (``SupplementBlock._link_style``),
+    and ``accent`` is reserved for the live indicator and focus (design round
+    1, D3: the vault pill painted ``accent``, 4.43:1 on the light card). Cards
+    paint on ``surface``, not ``bg``, and the light ramp's ``signal`` measures
+    4.49:1 there, just under the 4.5:1 AA floor for normal text. So the ink is
+    MEASURED against the active theme: ``signal`` where it clears 4.5:1 on
+    ``surface`` (dark 6.81:1), else ``fg`` (13.86:1 light) — the underline
+    and the click target say "link" either way.
+    """
+    signal = theme_mod.semantic_color("signal")
+    surface = theme_mod.semantic_color("surface")
+    ink = signal if theme_mod.contrast(signal, surface) >= 4.5 else theme_mod.semantic_color("fg")
+    return Style(color=ink, underline=True, link=url)
+
+
+class TransferNoticeBlock(PeerMessageBlock):
+    """The host's "credential received" notice, as one compact receipt row.
+
+    Collapsed: ``Credential received · <sender> · saved as inbox.<hex8>…`` — what
+    arrived, from whom, and the handle the agent uses, never a value. Open: a
+    HUMAN view (design round 1, D1), not the agent's instructions: the sender
+    and their account, that it was verified and saved as ``inbox.<hex8>…``
+    with nobody reading the value, and that their agent has what it needs and
+    nothing is asked of them. The agent's full notice (use and confirm steps)
+    stays in :meth:`text`, byte-identical to what the model read.
+    Every fact comes from the row's VALIDATED field set
+    (``team_bridge.transfer_notice.validated_notice``), the same set the session
+    re-rendered the model text from; an invalid set shows the stored body only.
+    """
+
+    # EXPANDED_CLASS stays the base's ``peer-expanded``: the stylesheet's
+    # ``PeerMessageBlock.peer-expanded`` rule is what makes an open card
+    # content-sized (a new class name pinned the open card at one row).
+    tool_name = "vault"
+
+    def __init__(self, details: Any, *, fold_width: int = 0) -> None:
+        from local_operator.team_bridge import transfer_notice
+
+        details = details if isinstance(details, dict) else {}
+        self._notice = transfer_notice.validated_notice(details.get("transfer_notice"))
+        body = (
+            transfer_notice.notice_text(self._notice)
+            if self._notice is not None
+            else str(details.get("body") or "")
+        )
+        super().__init__(body, {}, fold_width=fold_width)
+        self.remove_class("peer-message-block")
+        self.add_class("transfer-notice-block")
+
+    def _summary(self) -> tuple[str, str]:
+        from local_operator.team_bridge import transfer_notice
+
+        self._summary_literals = ()
+        self._summary_source_locale = None
+        identity = _bt(tui_bridge_card.transfer_received())
+        if self._notice is None:
+            return identity, self._snippet
+        sender = _sanitize_sender_field(transfer_notice.sender_display(self._notice))
+        full_name = self._notice["saved_name"]
+        short_name = transfer_notice.short_saved_name(full_name)
+        # `name` is a technical param: `_bt` makes it an LTR island in Urdu, and
+        # the island validator admits printable ASCII only, so the value must be
+        # the bare ASCII prefix (a trailing `…` raised and the row never painted).
+        # The cut is marked AFTER projection, directly behind the value: inside
+        # the island it trails the hex; outside it, the RTL run would paint it on
+        # the island's left, where it reads as a cut at the head of the handle.
+        # Every other locale gets the same bytes it had: `inbox.<hex8>…`.
+        saved = _bt(tui_bridge_card.transfer_saved_as(name=short_name))
+        if short_name != full_name:
+            saved = saved.replace(short_name, short_name + "…", 1)
+        return identity, " · ".join(part for part in (sender, saved) if part)
+
+    def _sender_name(self) -> tuple[str, bool]:
+        from local_operator.team_bridge import transfer_notice
+
+        if self._notice is None:
+            return "", False
+        return _sanitize_sender_field(transfer_notice.sender_display(self._notice)), False
+
+    def _identity_rows(self, width: int) -> list[str]:
+        """``<name> · account <id>`` on one line when it fits, else two.
+
+        Split at the separator rather than word-wrapped: the account phrase is
+        projected copy (an Urdu island around the id), and a wrap inside it
+        would cut the island.
+        """
+        assert self._notice is not None
+        name = _sanitize_sender_field(self._notice["sender_label"])
+        account = _bt(tui_bridge_card.transfer_account(account=self._notice["sender_account_id"]))
+        joined = f"{name} · {account}" if name else account
+        if cell_len(joined) <= width or not name:
+            return [joined]
+        return [name, account]
+
+    def _human_rows(self, width: int) -> list[str]:
+        """The open card's body: what happened, and that nothing is asked of them.
+
+        Wrapped RAW, then projected per row (``wrapped_display_rows``), so the
+        ``inbox.<hex8>`` island survives an Urdu wrap whole. The cut mark joins
+        the handle after projection, inside its island, as in :meth:`_summary`,
+        and one cell is held back for it so the row never overflows.
+        """
+        from local_operator.team_bridge import transfer_notice
+        from local_operator.tui.i18n_status import (
+            technical_parameter_spans,
+            wrapped_display_rows,
+        )
+
+        assert self._notice is not None
+        full_name = self._notice["saved_name"]
+        short_name = transfer_notice.short_saved_name(full_name)
+        cut = short_name != full_name
+
+        def rows_of(message: Any, cells: int, technical: tuple[str, ...]) -> list[str]:
+            record = _bt_record(message)
+            if record.source_locale != "ur":
+                return wrap_cells(record.text, cells)
+            spans = technical_parameter_spans(record, message.params, technical)
+            return wrapped_display_rows(record, cells, spans)
+
+        saved = rows_of(
+            tui_bridge_card.transfer_detail_saved(name=short_name),
+            max(width - 1, 1) if cut else width,
+            ("name",),
+        )
+        if cut:
+            saved = [row.replace(short_name, short_name + "…", 1) for row in saved]
+        return [*saved, *rows_of(tui_bridge_card.transfer_detail_agent(), width, ())]
+
+    def _build_content(self, width: int) -> Text:
+        """Collapsed: the base row. Open: identity, a blank row, the human body.
+
+        Same ink ramp and chrome accounting as :meth:`PeerMessageBlock._build_content`
+        (summary, ``muted`` identity, blank separator, ``fg`` body), so a drag
+        over the open card copies the body sentences and not the app's labels.
+        """
+        if self._notice is None or not self._expanded:
+            return super()._build_content(width)
+        from local_operator.tui.widgets.tool_card import truncate_cells
+
+        row = self._build_row(width)
+        dim = Style(color=theme_mod.semantic_color("dim"))
+        header_style = Style(color=theme_mod.semantic_color("muted"))
+        text_style = Style(color=theme_mod.semantic_color("fg"))
+        inset, indent = self._detail_inset(width)
+        line_width = max(width - 2 - inset, self.MIN_BODY)
+
+        def fitted(text: str, style: Style) -> Text:
+            line = Text(truncate_cells(text, line_width), style=style)
+            balance_display_line(line)
+            return line
+
+        chrome = 1
+        for text in self._identity_rows(line_width):
+            row.append("\n" + indent, style=header_style)
+            row.append_text(fitted(text, header_style))
+            chrome += 1
+        row.append("\n", style=dim)
+        self._chrome_rows = chrome + 1
+        for text in self._human_rows(line_width):
+            row.append("\n" + indent, style=text_style)
+            row.append_text(fitted(text, text_style))
+        return row
 
 
 class HubMessageBlock(PeerMessageBlock):

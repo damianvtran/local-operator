@@ -1025,6 +1025,49 @@ def _ended_row(tenant_id: str, **extra: Any) -> dict[str, Any]:
     return row
 
 
+async def test_status_reports_transfer_signin_readiness_from_the_fresh_receipt(api, monkeypatch):
+    """``transfer.state`` drives the desktop "sign in once" banner.
+
+    It comes from the shared readiness helper, fed the discipline's own
+    allow-listed feature receipt; no receipt (older hub, stale or failed
+    status) is ``unavailable``, so the renderer never prompts.
+    """
+    from local_operator.team_bridge.types import OwnerSnapshot
+    from local_operator.vault_agent import transfer_runtime as tr
+    from local_operator.vault_agent import transfer_wire as tw
+    from local_operator.vault_agent import trust
+
+    client, _root, discipline = api
+    base = "https://api.radienthq.com/v1"
+    owner = OwnerSnapshot(7, "acc_1", "tnt_1", "bep_1", base, 1)
+    monkeypatch.setattr(trust, "RELEASE_ROOT_PK", b"\x01" * 32)
+    monkeypatch.setattr(
+        tw, "BRIDGE_PIN", tw.BridgePin("synthetic", base, "bridge", b"\x02" * 32, 0, 2**40)
+    )
+    monkeypatch.setattr(tr, "_read_bridge_active_owner", lambda _root: (True, owner))
+    monkeypatch.setattr(tr, "has_transfer_state", lambda _root: False)
+    receipt: dict[str, int] = {}
+    discipline.cached_conversation_features = lambda: dict(receipt)
+
+    async def state() -> Any:
+        result = (await client.get("/v1/desktop/team-bridge/status")).json()["result"]
+        return result["transfer"]
+
+    assert await state() == {"state": "unavailable"}
+    receipt[tr.TRANSFER_INBOX_FEATURE] = 1
+    assert await state() == {"state": "signin_required"}
+    monkeypatch.setattr(tr, "has_transfer_state", lambda _root: True)
+    monkeypatch.setattr(tr, "load_transfer_device", lambda _root, _owner: object())
+    assert await state() == {"state": "ready"}
+
+    def refused() -> dict[str, int]:
+        raise tb_client.BridgeSignInRequired("signed out")
+
+    monkeypatch.setattr(tr, "has_transfer_state", lambda _root: False)
+    discipline.cached_conversation_features = refused
+    assert await state() == {"state": "unavailable"}
+
+
 async def test_status_carries_an_ended_trial_org_through_state_a(api):
     client, _root, discipline = api
     discipline.check_result = _status_check(

@@ -104,6 +104,21 @@ def card_conversation(details: Any) -> dict[str, Any]:
     return {"kind": conversation.get("kind"), "label": conversation.get("label")}
 
 
+def card_vault_items(details: Any) -> tuple[Any, ...]:
+    """The vault item pills a card names, from its HOST-AUTHORED card text.
+
+    ``details["body"]`` is the card ``build_conversation_card`` wrote from typed
+    connector metadata (never the teammate's body), and the pill lines are read
+    with an anchored, closed grammar (``team_bridge.types.vault_items_from_card``).
+    Ids only, for display; the open card links each to the Radient console.
+    """
+
+    from local_operator.team_bridge.types import vault_items_from_card
+
+    details = details if isinstance(details, dict) else {}
+    return vault_items_from_card(details.get("body"))
+
+
 def card_body_loader(session: Any, entry_id: str) -> CardBodyLoader | None:
     """A coroutine factory for ``entry_id`` in ``session``, or None."""
 

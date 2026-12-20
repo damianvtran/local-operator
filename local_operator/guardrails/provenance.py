@@ -825,7 +825,11 @@ def owned_record(
 
 
 def exact_record(
-    path: str, session_id: str, *, state_root: str | os.PathLike[str] | None = None
+    path: str,
+    session_id: str,
+    *,
+    state_root: str | os.PathLike[str] | None = None,
+    worktree_generation: bool = False,
 ) -> CreationRecord | None:
     """A family row recording EXACTLY ``path``, or its worktree ``.git`` file.
 
@@ -837,6 +841,10 @@ def exact_record(
     told the judge a peer's tree was this session's. Same family rule as
     ``owned_record`` (no kin), same generation proof: the directory's dev,
     ino and stamp (or its ``.git`` companion), or the ``.git`` file's own.
+
+    ``worktree_generation`` asks about the checkout itself. A directory can
+    keep its birth stamp while changing from the parent of a nested checkout
+    to a peer's checkout. Require its current Git file even on a stamp match.
     """
     if not session_id or not path:
         return None
@@ -866,6 +874,19 @@ def exact_record(
         if relation is None:
             continue
         rec = CreationRecord(*row[:8], relation=relation)
+        companions = gitfiles.get(row[8], {})
+        if worktree_generation:
+            if rec.path != real or rec.kind != "worktree":
+                continue
+            # write_records stamps one creation batch together. A later row
+            # under the same owner cannot corroborate an earlier directory.
+            companion = companions.get(gitfile)
+            if companion is not None and (
+                companion.creator != rec.creator
+                or companion.created_at != rec.created_at
+                or companion.command != rec.command
+            ):
+                continue
         try:
             if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
                 st = os.lstat(gitfile)
@@ -878,10 +899,12 @@ def exact_record(
                         return rec
             elif rec.path == real and rec.kind not in ("symlink", WORKTREE_GITFILE_KIND):
                 st = os.stat(real)
-                if (st.st_dev, st.st_ino) == (rec.dev, rec.ino) and (
-                    (rec.stamp is not None and creation_stamp(st) == rec.stamp)
-                    or _gitfile_generation_holds(rec, gitfiles.get(row[8], {}))
-                ):
+                if (st.st_dev, st.st_ino) != (rec.dev, rec.ino):
+                    continue
+                if not worktree_generation and rec.stamp is not None:
+                    if creation_stamp(st) == rec.stamp:
+                        return rec
+                if _gitfile_generation_holds(rec, companions):
                     return rec
         except OSError:
             continue
@@ -1871,6 +1894,252 @@ def _git_proc(
 def _git(args: Sequence[str], cwd: str, *, timeout: float = _GIT_TIMEOUT_S) -> str | None:
     proc = _git_proc(args, cwd, timeout=timeout)
     return proc.stdout if proc is not None and proc.returncode == 0 else None
+
+
+#: Full Git object ID (40-char SHA-1 or 64-char SHA-256 lowercase hex).
+_HEX_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+#: The ref namespaces whose commits survive a worktree removal.
+_DURABLE_REF_SCOPES = ("refs/heads", "refs/remotes", "refs/tags")
+#: :func:`_first_containing_ref`'s answer for a commit some durable ref
+#: reaches without pointing at it (no single ref name is looked up).
+_IN_DURABLE_HISTORY = "the history of a branch, remote-tracking ref or tag"
+
+
+def _first_containing_ref(real: str, commit: str) -> str | None:
+    """What keeps ``commit``: a ref name, ``""`` if nothing, ``None`` on git error.
+
+    Keeping ``""`` distinct from ``None`` lets detached-HEAD callers fail
+    closed on git errors/timeouts and fall back to
+    :func:`_reproducible_clean_merge` only when git affirmatively answered
+    that no branch, remote-tracking ref or tag contains ``commit``. A
+    contained commit no ref points at answers :data:`_IN_DURABLE_HISTORY`.
+
+    WHY NOT ``for-each-ref --contains`` (the probe this replaces): it walks
+    history once per ref. Measured 2026-12-19 on ``~/local-operator``
+    (5,539 refs in these scopes, load average 35-50): 11.5-50.6 s for a fresh
+    merge HEAD and 16.9 s for ``origin/main``'s tip, past
+    :data:`_GIT_TIMEOUT_S`, so the field case read ``dirty`` before any merge
+    proof could run. Same answers, one walk each:
+    - ``--points-at`` (0.3-0.7 s): an exact tip, which also names it;
+    - ``rev-list -n 1 <commit> --not --branches --remotes --tags`` (1.4-2.2 s,
+      n=9): prints nothing exactly when some ref in those namespaces reaches
+      ``commit``. Its only error mode (clock-skew slop) prints a reachable
+      commit, i.e. answers "not kept" — the fail-closed direction.
+    ``--no-replace-objects``: ``refs/replace`` can rewrite parents for reads,
+    but removal and gc keep only what the REAL object graph reaches.
+    """
+    if not commit or commit.startswith("-"):
+        return None
+    tip = _git(
+        [
+            "--no-replace-objects",
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname:short)",
+            "--points-at",
+            commit,
+            *_DURABLE_REF_SCOPES,
+        ],
+        real,
+    )
+    if tip is None:
+        return None
+    if tip.strip():
+        return tip.strip()
+    outside = _git(
+        [
+            "--no-replace-objects",
+            "rev-list",
+            "-n",
+            "1",
+            commit,
+            "--not",
+            "--branches",
+            "--remotes",
+            "--tags",
+        ],
+        real,
+    )
+    if outside is None:
+        return None
+    return "" if outside.strip() else _IN_DURABLE_HISTORY
+
+
+#: ``git config --get-regexp`` pattern for every custom merge driver: the
+#: only configured program a ``merge-tree --write-tree`` content merge runs
+#: once filters and lazy fetches are off (see :func:`_reproducible_clean_merge`).
+#: Git accepts an empty name: both ``merge=`` and ``merge.default=""``
+#: can select ``merge..driver``.
+_MERGE_DRIVER_RE = "^merge[.].*[.]driver$"
+
+
+def _no_merge_driver_configured(real: str) -> bool:
+    """True only when git affirmatively reports no ``merge.<name>.driver`` for ``real``.
+
+    WHY (PR #5539 review MAJOR-1, the PR #4098 m1 defect class): a driver is
+    an arbitrary program. ``merge-tree`` runs it for any path both parents
+    changed whose attributes say ``merge=<name>``, and those attributes can
+    come from the working tree, ``info/attributes``, ``core.attributesFile``
+    or ``attr.tree`` (measured: a driver mapped only from an uncommitted
+    ``.gitattributes`` or only from ``info/attributes`` both ran). So no
+    attribute lookup can prove a driver unmapped, and a custom merge cannot
+    be proven reproducible without running it: ANY configured driver means
+    no fast path. The tree then keeps its normal ranking and review — the
+    pre-PR behaviour — never a hard refusal.
+
+    Read from the same directory and through the same environment as
+    ``merge-tree``, so it sees exactly the config ``merge-tree`` would:
+    system, global (``~/.gitconfig`` and the XDG file), repository,
+    per-worktree ``config.worktree``, and ``include.path``/``includeIf``
+    (``git config`` follows includes when reading all scopes). ``_git_proc``
+    strips ``GIT_CONFIG_*`` and ``-c`` parameters from both alike.
+    ``_git_proc``, not ``_git``: rc 1 means "no such key" and must stay
+    distinct from errors (rc 128 for a malformed config file, ``None`` on a
+    timeout), which fail closed.
+    """
+    proc = _git_proc(["config", "--get-regexp", _MERGE_DRIVER_RE], real)
+    # Only a silent no-match is conclusive; never ignore a config diagnostic.
+    return proc is not None and proc.returncode == 1 and proc.stdout == proc.stderr == ""
+
+
+def _merge_parent_label(kept: str) -> str:
+    """How a clean-merge fact names what keeps one parent: a ref, or a history."""
+    return "history of a branch/remote/tag" if kept == _IN_DURABLE_HISTORY else kept
+
+
+def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
+    """``"clean merge of two ref-kept parents (<a>; <b>)"`` for an unmodified 2-parent merge.
+
+    Each of ``<a>``/``<b>`` is the ref name pointing at that parent, or
+    ``history of a branch/remote/tag`` when a ref only reaches it.
+
+    WHY (2026-12-19, field sessions 43541 and deb3a984f34f): throwaway
+    detached worktrees created to test a pushed branch merged with
+    ``origin/main`` (``git worktree add --detach <wt> <sha> && git merge
+    --no-edit origin/main``) leave HEAD on an unreferenced 2-parent merge
+    commit. Removing the tree loses zero unique work when BOTH parents are
+    kept by durable refs and ``git merge-tree --write-tree`` of those exact
+    parents reproduces ``commit^{tree}`` byte-for-byte — rejecting manual
+    conflict resolutions, ``--no-commit`` edits, evil merges, ``-s ours``
+    overrides, unrelated histories, octopus merges, and stacked commits.
+    Every git error or unsupported git version (``merge-tree --write-tree``
+    is Git 2.38+) fails closed to ``None``.
+
+    HARDENING. The proof must describe the commit that removal actually
+    loses, so nothing that rewrites history on read may shape it:
+    - parents and tree come from the RAW commit object (``cat-file`` with
+      ``--no-replace-objects``), which ``refs/replace``, ``info/grafts`` and
+      a commit-graph file cannot alter (``rev-list --parents`` honours all
+      three);
+    - a grafts file fails closed: it would also steer ``merge-tree``'s merge
+      base, so "reproducible" would hinge on a deprecated, mutable local file
+      rather than the real history (``--no-replace-objects`` does not switch
+      grafts off, and ``_git`` strips ``GIT_GRAFT_FILE`` with every ``GIT_*``);
+    - ``merge-tree`` runs with replace objects and the commit-graph off
+      (measured 0.09-0.53 s on ``~/local-operator`` without the graph);
+    - the tree comparison runs before the parents' ref walks, so a merge
+      whose content is not reproducible is rejected without them.
+    ``merge-tree --write-tree`` writes the merged tree's objects; for a
+    match they already exist (``HEAD^{tree}``), otherwise they are
+    unreachable loose objects that gc collects.
+
+    NOTHING CONFIGURED RUNS (PR #5539 review MAJOR-1). This runs inside
+    classification, including ``preview_tool_call`` ("Nothing runs"), on any
+    tree's removal — another session's too. Every path by which
+    ``merge-tree --write-tree`` can start a configured program, each
+    measured 2026-12-19 on Git 2.55 with the program writing a marker:
+    - merge drivers (``merge.<name>.driver``): refused up front by
+      :func:`_no_merge_driver_configured`. An attribute naming an undefined
+      driver (``merge=foo``, no ``merge.foo.*`` key) runs nothing: ll-merge's
+      ``find_ll_merge_driver`` falls back to the built-in 3-way text merge
+      (measured: same tree as without the attribute, no marker). A
+      ``merge.foo.name`` or ``merge.foo.recursive`` with no ``driver``
+      dies "custom merge driver foo lacks command line" (rc 128) before
+      running anything; ``merge.default`` and ``.recursive`` can only name
+      drivers the check already covers or built-ins;
+    - clean/smudge/``process`` filters: merge-ort converts blobs only to
+      renormalize, so ``-c merge.renormalize=false`` (command-line config
+      beats every file scope) keeps them off — measured 6 filter runs with
+      ``merge.renormalize=true``, 0 with the override, same tree;
+    - lazy fetches in a partial clone (``~/local-operator`` itself is a
+      ``blob:none`` clone): a missing blob would spawn ``git fetch`` and
+      with it ssh/``core.sshCommand``, ``remote.<name>.uploadpack`` or a
+      credential helper (measured: a planted ``uploadpack`` ran).
+      ``--no-lazy-fetch`` turns a missing object into rc 128 → ``None``
+      instead; the field case never needs it, because the merge that built
+      HEAD already fetched every blob ``merge-tree`` reads. Git older than
+      2.45 rejects the option (rc 129) → ``None``: no fast path, never a
+      fetch. Failing closed on promisor config instead would have disabled
+      the proof for the field repository.
+    Never reached by ``merge-tree --write-tree`` (it writes no commit, ref,
+    index or working tree, and renders no diff), measured with each one
+    configured to write a marker while ``git status`` in the same repo ran
+    the fsmonitor and ``post-index-change`` hooks as a control: hooks,
+    ``core.fsmonitor``, textconv and ``diff.external`` (rename detection
+    compares raw blobs), and the pager (output is captured, never a TTY).
+    """
+    if not commit or commit.startswith("-"):
+        return None
+    grafts = _git(["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"], real)
+    grafts = (grafts or "").strip()
+    if not grafts or os.path.lexists(grafts):
+        return None
+    raw = _git(["--no-replace-objects", "cat-file", "commit", commit], real)
+    if raw is None:
+        return None
+    trees: list[str] = []
+    parents: list[str] = []
+    for line in raw.split("\n"):
+        if not line:
+            break  # end of the header; the message follows
+        key, _, value = line.partition(" ")
+        if key == "tree":
+            trees.append(value)
+        elif key == "parent":
+            parents.append(value)
+    oids = (*trees, *parents)
+    if len(trees) != 1 or len(parents) != 2 or not all(_HEX_OID_RE.fullmatch(o) for o in oids):
+        return None
+    head_tree, (p1, p2) = trees[0], parents
+    if p1 == p2:
+        return None
+    if not _no_merge_driver_configured(real):
+        return None  # a driver is an arbitrary program: never run one to classify
+    merged = _git(
+        [
+            "--no-replace-objects",
+            # Never fetch from a promisor remote (ssh, uploadpack, credential
+            # helpers): a missing object fails the proof instead.
+            "--no-lazy-fetch",
+            "-c",
+            "core.commitGraph=false",
+            # Renormalizing is the only way merge-ort runs clean/smudge/process
+            # filters; command-line config overrides every config file.
+            "-c",
+            "merge.renormalize=false",
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            p1,
+            p2,
+        ],
+        real,
+    )
+    if merged is None:
+        # Conflicts exit 1; unrelated histories and missing objects 128;
+        # git without ``merge-tree --write-tree`` or ``--no-lazy-fetch`` 129.
+        return None
+    lines = [line for line in merged.strip().splitlines() if line]
+    if len(lines) != 1 or lines[0] != head_tree:
+        return None
+    ref1 = _first_containing_ref(real, p1)
+    if not ref1:
+        return None
+    ref2 = _first_containing_ref(real, p2)
+    if not ref2:
+        return None
+    parents_kept = f"{_merge_parent_label(ref1)}; {_merge_parent_label(ref2)}"
+    return f"clean merge of two ref-kept parents ({parents_kept})"
 
 
 #: Ignored entries a clean-worktree removal may take with it: build and
@@ -3012,7 +3281,7 @@ def worktree_state(
     # hides ``??`` entries, the tree reads clean, and ``git worktree remove``
     # (which reads the same config) deletes them. ``normal`` overrides the
     # config and keeps the collapsed ``!! dir/`` shape the walk expects.
-    ignored = _git(
+    ignored = _git_quiet(
         ["status", "--porcelain", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -3077,21 +3346,11 @@ def worktree_state(
         # not depend on that caller having run first.
         if _ignored_entry_holds_git(os.path.join(real, entry), name):
             return "dirty"
-    # A detached HEAD whose commit no ref contains is lost with the tree.
+    # A detached HEAD whose commit no ref contains is lost with the tree,
+    # unless it is an unmodified 2-parent merge of two ref-backed commits.
     if _git(["symbolic-ref", "-q", "HEAD"], real) is None:
-        refs = _git(
-            [
-                "for-each-ref",
-                "--count=1",
-                "--contains",
-                "HEAD",
-                "refs/heads",
-                "refs/remotes",
-                "refs/tags",
-            ],
-            real,
-        )
-        if not (refs or "").strip():
+        ref = _first_containing_ref(real, "HEAD")
+        if ref is None or (ref == "" and _reproducible_clean_merge(real, "HEAD") is None):
             return "dirty"
     return "stale-initializing" if stale_initializing else "clean"
 
@@ -3229,19 +3488,8 @@ def registered_plain_worktree(
     if _live_cwd_inside(path, fresh=True) is not False:
         return "busy", activity
     if ref is None:
-        refs = _git(
-            [
-                "for-each-ref",
-                "--count=1",
-                "--contains",
-                commit,
-                "refs/heads",
-                "refs/remotes",
-                "refs/tags",
-            ],
-            path,
-        )
-        if not (refs or "").strip():
+        kept = _first_containing_ref(path, commit)
+        if kept is None or (kept == "" and _reproducible_clean_merge(path, commit) is None):
             return "detached HEAD has no durable ref", activity
     payload = registered_plain_payload(path, own=own)
     if payload != "clean":
@@ -4962,12 +5210,13 @@ def _interrupted_cleanup_state(
 
 
 def detached_head(path: str) -> tuple[str, str | None] | None:
-    """``(short HEAD, ref containing it)`` for a DETACHED tree, else ``None``.
+    """``(short HEAD, ref or clean-merge phrase)`` for a DETACHED tree, else ``None``.
 
     ``None`` = HEAD is on a branch, or git could not answer (fail closed: the
-    caller then keeps its ordinary ranking). The ref is ``None`` when no
-    branch, remote-tracking ref or tag contains HEAD — commits made in the
-    detached tree that only its own HEAD file names, which removal loses.
+    caller then keeps its ordinary ranking). The second element is ``None``
+    when no branch, remote-tracking ref or tag contains HEAD and HEAD is not a
+    reproducible clean 2-parent merge of two ref-backed commits — commits made
+    in the detached tree that only its own HEAD file names, which removal loses.
     """
     real = os.path.realpath(path)
     if _git(["symbolic-ref", "-q", "HEAD"], real) is not None:
@@ -4975,22 +5224,11 @@ def detached_head(path: str) -> tuple[str, str | None] | None:
     head = _git(["rev-parse", "--short", "HEAD"], real)
     if not (head or "").strip():
         return None
-    refs = _git(
-        [
-            "for-each-ref",
-            "--count=1",
-            "--format=%(refname:short)",
-            "--contains",
-            "HEAD",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ],
-        real,
-    )
-    if refs is None:
+    ref = _first_containing_ref(real, "HEAD")
+    if ref is None:
         return None  # unknown reachability is not "reachable"
-    return (head or "").strip(), (refs.strip() or None)
+    kept = _reproducible_clean_merge(real, "HEAD") if ref == "" else ref
+    return (head or "").strip(), kept
 
 
 def own_detached_scratch(path: str) -> str | None:
@@ -5032,7 +5270,7 @@ def own_detached_scratch(path: str) -> str | None:
     # With ``-z`` each record is ``XY <path>`` NUL-terminated, verbatim; a
     # rename's extra source record follows its ``R``/``C`` entry and is
     # skipped (only ``??``/``!!`` records are read, and they never have one).
-    status = _git(
+    status = _git_quiet(
         ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -5368,7 +5606,7 @@ def worktree_changes(path: str) -> list[str] | None:
     nothing to weigh). Ignored entries are left out on purpose: git's own
     ``worktree remove`` deletes those. ``None`` = git could not answer.
     """
-    out = _git(
+    out = _git_quiet(
         ["status", "--porcelain", "--untracked-files=normal"],
         os.path.realpath(path),
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -5406,7 +5644,7 @@ def _hidden_work(path: str) -> list[str]:
     # ``-z``: paths verbatim, NUL-terminated. Without it git C-quotes a
     # non-ASCII name (``"\303\251…"``), which never resolved, so that entry
     # silently dropped out of the brief (R2-NIT-1, PR #3802).
-    out = _git(
+    out = _git_quiet(
         ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"],
         real,
         timeout=_WORKTREE_STATUS_TIMEOUT_S,
@@ -6853,9 +7091,8 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
 def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S) -> str | None:
     """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
 
-    ``core.fsmonitor`` and hooks are the configured executables a read-only
-    probe could otherwise start; the object-store reads that use this need
-    neither.
+    Even with optional index writes disabled, ``git status`` can run the
+    configured filesystem monitor. Guard's probes need neither it nor hooks.
     """
     quiet = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
     return _git(quiet, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(quiet, real)
@@ -6864,7 +7101,7 @@ def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_
 def _ignored_unregenerable(real: str) -> bool:
     """An ignored entry outside :data:`_REGENERABLE`, or a nested repository
     in one (``None`` from git counts: fail closed)."""
-    ignored = _git(["status", "--porcelain", "--ignored"], real)
+    ignored = _git_quiet(["status", "--porcelain", "--ignored"], real)
     if ignored is None:
         return True
     for line in ignored.splitlines():
@@ -7018,7 +7255,7 @@ def clone_state(path: str) -> str:
     if not never_checked_out:
         # assume-unchanged (lowercase tag) and skip-worktree (``S``) entries
         # hide edits from ``git status`` (review M1).
-        flags = _git(["ls-files", "-v"], real)
+        flags = _git_quiet(["ls-files", "-v"], real)
         if flags is None:
             return "unknown"
         # A sparse checkout marks every path outside its cone ``S``: there is
@@ -7030,7 +7267,7 @@ def clone_state(path: str) -> str:
             (hidden_tags and ln[:1] == hidden_tags) or ln[:1].islower() for ln in flags.splitlines()
         ):
             return "dirty: files hidden from git status"
-        status = _git(["status", "--porcelain", "--untracked-files=all"], real)
+        status = _git_quiet(["status", "--porcelain", "--untracked-files=all"], real)
         if status is None:
             return "unknown"
         if status.strip():
@@ -7141,11 +7378,13 @@ def _custom_kind(custom_type: str) -> str | None:
         HUB_MESSAGE_TYPE,
         PEER_MESSAGE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     )
 
     return {
         PEER_MESSAGE_MESSAGE_TYPE: "peer-agent message",
         TEAM_BRIDGE_MESSAGE_TYPE: "Team Bridge delivery",
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE: "Team Bridge credential transfer notice",
         HUB_MESSAGE_TYPE: "hub message",
     }.get(custom_type)
 

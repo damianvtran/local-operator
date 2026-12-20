@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "环境密钥",
   "tui.provider_state.needs_login": "需登录",
   "tui.provider_state.local_ready": "服务器已配置",
-  "tui.provider_state.local_unconfigured": "请配置服务器"
+  "tui.provider_state.local_unconfigured": "请配置服务器",
+  "tui.provider_state.mfa_enrollment_required": "{org_name}要求启用两步验证。请运行/login radient进行设置并登录。",
+  "tui.provider_state.mfa_enrollment_required_generic": "你的组织要求启用两步验证。请运行/login radient进行设置并登录。",
+  "tui.provider_state.mfa_reauth_required": "{org_name}要求已通过验证的登录。请运行/login radient并使用验证码登录。",
+  "tui.provider_state.mfa_reauth_required_generic": "你的组织要求已通过验证的登录。请运行/login radient并使用验证码登录。"
 }

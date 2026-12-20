@@ -977,7 +977,7 @@ STATIC_READ_TIER = {
     "agent": "durable writer: classified by op",
     "ask": "asks the operator",
     "ask_withdraw": "local ask bookkeeping",
-    "computer_hud": "local desktop HUD event",
+    "COMPUTER_HUD_TOOL_NAME": "local desktop HUD event",
     "glob": "local file names",
     "grep": "local content; cross-session reads are a pull (S-60)",
     "hub": "in-process children; latch linked (R1)",

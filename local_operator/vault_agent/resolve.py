@@ -221,6 +221,24 @@ def refusal_for(
     """
 
     status, code, details = _code(exc)
+    if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+        )
+
+        # Hybrid org-MFA 403 on an unexpired access token: guide re-login
+        # WITHOUT clearing cached grants or closing Vault eligibility (the
+        # delegation is intact once the user completes MFA sign-in).
+        return VaultAgentRefusal(
+            code,
+            org_mfa_guidance(
+                code,
+                org_name=extract_org_mfa_org_name(details),
+                surface="wire",
+                locale="en",
+            ),
+        )
     if code in ("payment_card_resolve_refused", "payment_card_not_resolvable") or (
         code in ("vault_denied", "unsupported_item_kind")
         and (

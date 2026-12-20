@@ -43,6 +43,11 @@ BRIDGE_PIN: Final[BridgePin | None] = BridgePin(
 class TransferError(Exception):
     """Closed local outcomes only. Never interpolate server or store errors."""
 
+    #: Closed local facts, never upstream text: the HTTP status of a refused
+    #: Authority call, and the verb whose signed proof the Authority denied (403).
+    http_status: int | None = None
+    refused_at: str | None = None
+
 
 def require(condition: bool) -> None:
     if not condition:

@@ -8140,6 +8140,65 @@ def dead_grant_reason(auth: Any, provider: str) -> tuple[bool, str | None]:
         return False, None
 
 
+def dead_grant_context(auth: Any, provider: str) -> tuple[bool, str | None, str | None]:
+    """``(dead, reason, org_name)`` when every usable row for ``provider`` is dead.
+
+    Extends :func:`dead_grant_reason` with the enforcing organization name
+    recorded alongside org-MFA dead grants (``GRANT_DEAD_ORG_NAME_KEY``).
+    ``org_name`` is returned only when ``reason`` is agreed across all dead
+    effective rows AND every effective row agrees on the same non-empty
+    sanitized org name; otherwise ``None`` so callers fall back to the
+    ``_generic`` copy variant without naming the wrong organization.
+    """
+    is_dead = getattr(auth, "grant_is_dead", None)
+    if not callable(is_dead) or not isinstance(auth, CredentialLister):
+        return False, None, None
+    try:
+        from local_operator.providers.auth_store import (
+            GRANT_DEAD_ORG_NAME_KEY,
+            AuthStore,
+            aggregate_dead_grant_rows,
+        )
+        from local_operator.providers.oauth.callback_server import sanitize_org_name
+
+        reason_of: Any = None
+        reason_loaded = False
+
+        def read_reason(row: Any) -> Any:
+            nonlocal reason_of, reason_loaded
+            if not reason_loaded:
+                reason_of = getattr(auth, "grant_dead_reason", None)
+                reason_loaded = True
+            return reason_of(row.id) if callable(reason_of) else None
+
+        rows = [row for row in auth.list_credentials(provider) if row.disabled_cause is None]
+        dead, reason = aggregate_dead_grant_rows(
+            rows,
+            provider,
+            row_is_dead=lambda row: bool(is_dead(row.id)),
+            row_dead_reason=read_reason,
+        )
+        if not dead or not reason:
+            return dead, reason, None
+        effective = rows
+        if provider == "google-ai-ultra":
+            selected = AuthStore.google_ai_ultra_account(rows)
+            effective = [selected] if selected is not None else []
+        org_of = getattr(auth, "grant_dead_org_name", None)
+        org_names: set[str | None] = set()
+        for row in effective:
+            if callable(org_of):
+                raw_org = org_of(row.id)
+            else:
+                data = getattr(row, "data", None)
+                raw_org = data.get(GRANT_DEAD_ORG_NAME_KEY) if isinstance(data, Mapping) else None
+            org_names.add(sanitize_org_name(raw_org))
+        agreed_org = org_names.pop() if len(org_names) == 1 else None
+        return True, reason, agreed_org
+    except Exception:  # noqa: BLE001 - diagnosis must never mask the real failure
+        return False, None, None
+
+
 def dead_grant_rows(auth: Any, provider: str) -> tuple[list[Any], int]:
     """``(dead_rows, enabled_count)``: the signed-out OAuth rows of ``provider``.
 
@@ -8184,15 +8243,21 @@ def partial_sign_out_text(provider: str, total: int, identity: str, *, locale: s
 
 
 def sign_in_required_text(
-    provider: str, reason: str | None, *, locale: str, display: bool = False
+    provider: str,
+    reason: str | None,
+    *,
+    locale: str,
+    display: bool = False,
+    org_name: str | None = None,
 ) -> str:
     """The keyed "sign in again" sentence for ``provider``, rendered in ``locale``.
 
     One rendering for the failover error (English: it is persisted and can reach
     the model) and the session's one-shot notice (the user's active locale), so
-    the two cannot drift. ``reason`` selects the Google Workspace session-policy
-    wording, which is the only cause worth naming: it explains why a sign-in that
-    worked this morning stopped working with nothing revoked.
+    the two cannot drift. ``reason`` selects policy-specific wording when the
+    IdP told us why a working sign-in stopped working with nothing revoked
+    (Google Workspace session control or Radient org-enforced two-step
+    verification).
 
     ``display=True`` is for the notice a person reads, never the error text.
     That notice reaches every host as finished prose that is painted as-is
@@ -8211,21 +8276,41 @@ def sign_in_required_text(
     from local_operator.i18n.messages import render_record
     from local_operator.providers.login_catalog import picker_label
     from local_operator.providers.oauth.callback_server import (
+        ORG_MFA_REAUTH_REASONS,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        REAUTH_REASON_MFA_REAUTH_REQUIRED,
         REAUTH_REASON_SESSION_POLICY,
+        sanitize_org_name,
     )
 
-    # The short product name the login picker shows ("Vertex AI"), not the
-    # registry's long descriptive name, so the sentence reads naturally.
-    label = picker_label(provider, provider)
+    clean_org = sanitize_org_name(org_name)
     # The key is SELECTED by reference and rendered here, in-process: the
     # namespace is deferred from the eager client bundle (catalogues.
     # DEFERRED_NAMESPACES), so only finished text may leave this function.
-    key = (
-        wire_providers_reauth.session_policy
-        if reason == REAUTH_REASON_SESSION_POLICY
-        else wire_providers_reauth.sign_in_expired
-    )
-    message = key(label=label, provider=provider)
+    if reason == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+        if clean_org:
+            key = wire_providers_reauth.mfa_enrollment_required
+            message = key(org_name=clean_org)
+        else:
+            key = wire_providers_reauth.mfa_enrollment_required_generic
+            message = key()
+    elif reason == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+        if clean_org:
+            key = wire_providers_reauth.mfa_reauth_required
+            message = key(org_name=clean_org)
+        else:
+            key = wire_providers_reauth.mfa_reauth_required_generic
+            message = key()
+    else:
+        # The short product name the login picker shows ("Vertex AI"), not the
+        # registry's long descriptive name, so the sentence reads naturally.
+        label = picker_label(provider, provider)
+        key = (
+            wire_providers_reauth.session_policy
+            if reason == REAUTH_REASON_SESSION_POLICY
+            else wire_providers_reauth.sign_in_expired
+        )
+        message = key(label=label, provider=provider)
     record = render_record(message.code, dict(message.params), locale=locale)
     # Only Urdu-source copy is projected. The span validator also runs for
     # other locales and refuses a command glued to prose, which is correct
@@ -8233,13 +8318,84 @@ def sign_in_required_text(
     if not display or record.source_locale != "ur":
         return record.text
     spans: list[TechnicalSpan] = []
-    for command in (f"/login {provider}", f"lop login {provider}"):
+    commands = (
+        ("/login radient", "lop login radient")
+        if reason in ORG_MFA_REAUTH_REASONS
+        else (f"/login {provider}", f"lop login {provider}")
+    )
+    for command in commands:
         start = record.text.find(command)
         # A translation that dropped a command is the auditor's to catch; the
         # notice must still paint, so a missing one is simply not isolated.
         if start >= 0:
             spans.append(TechnicalSpan(start, start + len(command), command))
     return isolated_status_text(record, spans)
+
+
+def org_mfa_guidance(
+    code: str,
+    *,
+    org_name: str | None = None,
+    surface: Literal["wire", "desktop"] = "wire",
+    locale: str | None = None,
+) -> str:
+    """Actionable re-login guidance for HTTP 403 ``org_mfa_*`` refusals.
+
+    Rendered in-process inside ``failover.py`` so the deferred
+    ``wire.providers.reauth`` namespace stays confined to its verified
+    plain-string render points (no deferred key crosses a wire boundary).
+
+    * ``surface="wire"`` names both ``/login radient`` and ``lop login radient``
+      for transport-neutral API/Bridge/Guard/Vault/billing clients.
+    * ``surface="desktop"`` names ``Sign in to Radient`` (never terminal or
+      slash commands) for Desktop API routes consumed by Local Operator UI.
+    """
+    from local_operator.i18n.keys import wire_providers_reauth
+    from local_operator.i18n.messages import render, render_resolved
+    from local_operator.providers.oauth.callback_server import (
+        ORG_MFA_ENROLLMENT_REQUIRED_CODE,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        sanitize_org_name,
+    )
+
+    clean_org = sanitize_org_name(org_name)
+    is_enrollment = code in (
+        ORG_MFA_ENROLLMENT_REQUIRED_CODE,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+    )
+    if surface == "desktop":
+        if is_enrollment:
+            if clean_org:
+                fn = wire_providers_reauth.desktop_org_mfa_enrollment_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.desktop_org_mfa_enrollment_required_generic
+                message = fn_g()
+        else:
+            if clean_org:
+                fn = wire_providers_reauth.desktop_org_mfa_reauth_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.desktop_org_mfa_reauth_required_generic
+                message = fn_g()
+    else:
+        if is_enrollment:
+            if clean_org:
+                fn = wire_providers_reauth.org_mfa_enrollment_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.org_mfa_enrollment_required_generic
+                message = fn_g()
+        else:
+            if clean_org:
+                fn = wire_providers_reauth.org_mfa_reauth_required
+                message = fn(org_name=clean_org)
+            else:
+                fn_g = wire_providers_reauth.org_mfa_reauth_required_generic
+                message = fn_g()
+    if locale is not None:
+        return render(message.code, dict(message.params), locale=locale)
+    return render_resolved(message)
 
 
 def _dead_grant_error(auth: Any, provider: str) -> ProviderError | None:
@@ -8263,13 +8419,13 @@ def _dead_grant_error(auth: Any, provider: str) -> ProviderError | None:
     the sign-in notice and ``login-status`` shows ``sign-in required``. Each is
     the truthful reading of a grant only a sign-in can fix.
     """
-    dead, reason = dead_grant_reason(auth, provider)
+    dead, reason, org_name = dead_grant_context(auth, provider)
     if not dead:
         return None
     return _mark_prewire_refusal(
         ProviderError(
             None,
-            sign_in_required_text(provider, reason, locale="en"),
+            sign_in_required_text(provider, reason, locale="en", org_name=org_name),
             retryable=True,
             kind="auth",
             request_sent=False,

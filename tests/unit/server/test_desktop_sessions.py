@@ -2384,6 +2384,22 @@ async def test_an_interrupt_on_a_warm_session_with_nothing_to_stop_is_idle(tmp_p
             # asserted here rather than watched on screen.
             assert (result["children_running"], result["background_jobs"]) == (0, 1), result
             assert owner.ops == [], "the owner was dialled for a session with nothing to stop"
+
+        # Same canonical idle roster, but a dedicated Computer owner can still
+        # have a pending input acquisition or an independently running worker.
+        computer_id = await pool.create(str(tmp_path), shape="computer")
+        async with pool.session(computer_id) as computer:
+            assert computer.remote is not None
+            computer_owner = InterruptClient()
+            computer.remote._client = computer_owner  # type: ignore[assignment]
+            computer.remote._ready_for_events = True
+            _publish_roster(computer, streaming=False, jobs=[])
+            response = await client.post(
+                f"/v1/desktop/sessions/{computer_id}/interrupt",
+                json={"request_id": str(uuid.uuid4())},
+            )
+            assert response.status_code == 200, response.text
+            assert computer_owner.ops == ["abort"] and owner.ops == []
     await pool.close()
 
 

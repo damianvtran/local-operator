@@ -157,15 +157,22 @@ class Inbox:
     def __init__(self, owner):
         self.owner = owner
         self.queued = []
+        self.deleted = False
+        self.notices: list[dict[str, Any]] = []
 
     def verified_for(self, owner):
         return owner == self.owner
 
+    @staticmethod
+    def saved_name(delivery: TransferDelivery) -> str:
+        return "inbox." + hashlib.sha256(delivery.transfer.id.encode()).hexdigest()
+
     def enqueue(self, delivery: TransferDelivery):
+        name = self.saved_name(delivery)
         if delivery in self.queued:
-            return "duplicate"
+            return ("deleted" if self.deleted else "duplicate"), name
         self.queued.append(delivery)
-        return "queued"
+        return "queued", name
 
 
 @pytest.fixture
@@ -195,6 +202,13 @@ def lane(hub, rig, monkeypatch):
     monkeypatch.setattr(
         conv, "_hand_off_card", lambda *_a, **_kw: pytest.fail("transfer woke a session")
     )
+
+    # The ONE session-facing effect: a host notice naming the saved copy.
+    async def notice(owner_, **kwargs):
+        box.notices.append(kwargs)
+        return "delivered"
+
+    monkeypatch.setattr(conv, "deliver_transfer_notice", notice)
     ref = ConversationFeedRef(CONV, MESSAGE, 1, False, sender_kind="agent").validated()
 
     def run(*, inbox=box, feed=ref, identity=access):
@@ -225,6 +239,12 @@ def test_loopback_admission_replay_and_private_surface(lane, hub, rig, caplog):
     }
     assert run()["action"] == "duplicate"
     [delivery] = box.queued
+    # Notified on the save AND on the replay (a crash may fall between save and
+    # notice); the deterministic id dedupes the second at the receiver.
+    assert len(box.notices) == 2
+    for sent in box.notices:
+        assert sent["delivery"] == delivery and sent["saved_name"] == box.saved_name(delivery)
+        assert sent["session_id"] == store.designated_session_for(owner)
     assert delivery.owner == owner and delivery.sender_account_id == "acc_sender"
     assert delivery.sender_endpoint_id == "bep_source" and delivery.transfer.id == PILL["id"]
     assert delivery.transfer.receipt_digest == PILL["receipt_digest"]
@@ -246,6 +266,14 @@ def test_loopback_admission_replay_and_private_surface(lane, hub, rig, caplog):
         asyncio.run(wire.conversation_body(CONV, MESSAGE, **params))
     for value in (PILL["id"], PILL["receipt_digest"]):
         assert value not in caplog.text + repr(delivery) + repr(page)
+
+
+def test_deleted_copy_is_not_announced(lane):
+    run, box, *_ = lane
+    assert run()["action"] == "delivered" and len(box.notices) == 1
+    box.deleted = True
+    # A copy the operator removed is never announced again (no dangling name).
+    assert run()["action"] == "duplicate" and len(box.notices) == 1
 
 
 def test_admitted_transfer_stays_private_on_all_page_reads(lane, hub, rig, monkeypatch):

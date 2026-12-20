@@ -283,13 +283,99 @@ def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
     parameters = deepcopy(tool.parameters)
     properties = parameters["properties"]
     properties["op"]["enum"].append("transfer")
-    properties["recipient"] = {"type": "string", "description": "transfer: exact teammate name"}
+    properties["recipient"] = {
+        "type": "string",
+        "description": "transfer: teammate's exact directory display label",
+    }
+    # The owner asks in their own words; the host checks that request itself
+    # (harness/owner_turn.decide_transfer), so the model is told to pass the
+    # canonical selectors, not to make the owner type a command.
     description = tool.description + (
-        " transfer: only for the local owner’s exact ‘send MY_KEY to Ben’s agent’ request."
-        " Pass name and recipient only (no value). Sends an independent copy via DM;"
-        " not a revocable share. Never retry an unknown outcome via another route."
+        " transfer: when the local owner plainly asks to send/share/give a stored"
+        " credential to a teammate’s agent (e.g. ‘send Ben the OpenAI key’). Pass the"
+        " stored name and the teammate’s exact directory display label only (no value);"
+        " the host verifies the owner’s request, no card. Only after a successful send,"
+        " post one short `bridge dm` to them saying what was sent and why, never the"
+        " value (no DM when refused or unknown). Sends an"
+        " independent copy, not a revocable share. If refused, ask the owner to name"
+        " the person and credential plainly. Never retry an unknown outcome another way."
     )
     return tool.model_copy(update={"parameters": parameters, "description": description})
+
+
+_TRANSFER_NOT_CONFIRMED = " Transfer not confirmed. Do not resend or fall back."
+#: This machine has no transfer device and the hub advertises transfers: only a
+#: fresh browser sign-in makes one. The agent runs it when its operator asked
+#: for the send; the human only completes the browser step. The verb appears on
+#: the next turn, so a fresh owner request is what actually sends. Offered only
+#: past ``owner_request_plausible``, and still worded as a condition: the host
+#: checked provenance, not intent, so the copy never asserts the operator asked.
+_TRANSFER_SIGNIN_REMEDY = (
+    " Not sent: credential transfers aren't set up on this computer yet; one fresh"
+    " Radient sign-in turns them on. If your operator asked you in their own message"
+    " to send this, run `lop login radient` yourself; they only complete the sign-in"
+    " page in their browser. Then ask them to repeat the send request. Don't use"
+    " vault_share or any other route instead."
+)
+#: No device and readiness not learned yet in this session: the status command
+#: is the source of truth, and each state has exactly one next step. Same
+#: ``owner_request_plausible`` gate and conditional wording as above.
+_TRANSFER_READINESS_REMEDY = (
+    " Not sent: credential transfers aren't ready in this session. Check"
+    " `lop vault status --json` (`transfers.state`). `signin_required`: if your"
+    " operator asked you in their own message to send this, run `lop login radient`"
+    " yourself (they only complete the browser sign-in), then ask them to repeat"
+    " the send request. `ready`: ask them to repeat it. `unavailable`: report that"
+    " transfers aren't available here. Don't use vault_share or any other route"
+    " instead."
+)
+#: This machine is ready, and the Authority refused at prepare, the recipient
+#: check, before anything posted. The usual cause is a teammate who has not
+#: signed in since transfers went live; it cannot be proven from here, so it is
+#: offered as "may", and the only follow-up is one plain DM, never a resend.
+_TRANSFER_RECIPIENT_REMEDY = (
+    " Not sent; nothing was delivered. The recipient may not have credential"
+    " transfers set up yet. Tell your operator, and send ONE plain `bridge` `dm`"
+    " to their agent saying a credential transfer couldn't be delivered and asking"
+    " them to have their operator sign in once (`lop login radient`, or Sign in on"
+    " the app's Team Bridge banner). Never include a value. Do not resend, retry"
+    " or use vault_share."
+)
+
+
+def _transfer_unavailable_guidance(
+    context: ToolContext | None, refused_at: object, args: dict[str, Any]
+) -> str:
+    """Closed remedy copy for ``transfer_unavailable``; no upstream text, ever.
+
+    Distinguishes only what this machine knows locally: no device here (the
+    sign-in remedy, or the readiness check when not yet learned), a refusal at
+    prepare while ready here (likely the recipient), or an unknown outcome.
+
+    With no device, ``send`` fails at ``available`` before any owner-turn
+    check (and the loop does not enforce the ``op`` enum), so the no-device
+    remedies re-apply the send's own owner-turn gates here: a peer/bridge-
+    driven turn, a job or a child session gets the plain closed copy, never
+    "run `lop login radient` yourself". The recipient remedy needs no extra
+    gate: ``prepare`` is reached only after the witnessed owner request.
+    """
+    from local_operator.vault_agent.transfer import (
+        PREPARE_REFUSED,
+        owner_request_plausible,
+    )
+
+    runtime = getattr(context, "bridge_runtime", None)
+    if runtime is None:
+        return _TRANSFER_NOT_CONFIRMED
+    if getattr(runtime, "transfer_device", None) is None:
+        if not owner_request_plausible(context, args):
+            return _TRANSFER_NOT_CONFIRMED
+        if getattr(runtime, "transfer_setup", None) == "signin_required":
+            return _TRANSFER_SIGNIN_REMEDY
+        return _TRANSFER_READINESS_REMEDY
+    if refused_at == PREPARE_REFUSED:
+        return _TRANSFER_RECIPIENT_REMEDY
+    return _TRANSFER_NOT_CONFIRMED
 
 
 #: Per-row description cap for ``op='list'``. Long enough to tell two similar
@@ -328,13 +414,14 @@ async def execute_secret(
         # This is a separate closed schema. Even validation errors must not
         # reflect unknown values, upstream bodies or diagnostics into the loop.
         code = "transfer_unavailable"
+        refused_at: object = None
         try:
             from local_operator.vault_agent.transfer import send
             from local_operator.vault_agent.transfer_wire import TransferError
 
             if context is not None:
                 try:
-                    locator = await send(context, args, signal)
+                    locator, recipient = await send(context, args, signal)
                 except TransferError as exc:
                     if exc.args and exc.args[0] in (
                         "transfer_refused",
@@ -344,20 +431,49 @@ async def execute_secret(
                         "invalid_transfer",
                     ):
                         code = exc.args[0]
+                    refused_at = getattr(exc, "refused_at", None)
                 else:
+                    # Name and label are the verified selectors, never a value.
                     return _text(
                         tool_call_id,
                         "secret",
-                        "Transfer published; local save not confirmed.",
-                        details={"op": "transfer", "state": "published", "id": locator},
+                        # Published is not saved: only their agent's reply
+                        # confirms that, so the text must not read as done.
+                        f"Sent {args['name']} to {recipient}’s agent. Wait for "
+                        "their reply to confirm it was saved.",
+                        details={
+                            "op": "transfer",
+                            "state": "published",
+                            "id": locator,
+                            "recipient": recipient,
+                        },
                     )
         except Exception:
             # The result may be unknown, not a license to repeat an upload.
             pass
+        # Closed codes only: no typed row, label or upstream text is reflected.
+        guidance = (
+            # Refused before anything moved: the remedy is a clearer owner
+            # request, never a different route. Say what "plain" rules out, so
+            # a refusal caused by a hedge or deferral word does not dead-end,
+            # and name the exact form as the fallback that always binds.
+            # Placeholders only: nothing typed, no label and no name is echoed.
+            " Not sent: a plain request is one line naming one teammate and one"
+            " stored credential, with no condition, deferral, correction or quote."
+            " Ask the owner to restate it that way, or to type the exact form"
+            " `send NAME to Label's agent`, which always works; retry only after"
+            " that new message. Never fall back to another route."
+            if code == "owner_request_required"
+            else (
+                _transfer_unavailable_guidance(context, refused_at, args)
+                if code == "transfer_unavailable"
+                else _TRANSFER_NOT_CONFIRMED
+            )
+        )
         return _error(
             tool_call_id,
             "secret",
-            f"{code}. Transfer not confirmed. Do not resend or fall back.",
+            f"{code}.{guidance}",
             details={"op": "transfer", "code": code},
         )
     if args.get("op") == "vault_resolve":

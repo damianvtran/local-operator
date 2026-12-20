@@ -59,6 +59,7 @@ from local_operator.teams import TeamEditFields, TeamRegistry
 from local_operator.tools import guard_tool
 from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS, truncate_output
 from local_operator.tools.registry import TOOL_BUILDERS
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.harness.test_loop import make_config, tool_call_delta
 
 ACCOUNT = "acct_q1q4"
@@ -1921,6 +1922,9 @@ def test_guard_tool_admin_q1q4_actions_and_sanitization(
     assert "stale_teams=1" in q3_txt
     assert "stale_skills=3" in q3_txt
     assert "Run lop-update." in q3_txt
+    # This device's judge counts ride along (local, never from the server).
+    assert "This device's guardrail judge" in q3_txt
+    assert "local_judge_outcomes" in q3.details
 
     # Traces
     guard_server.get_responses["/v1/guard/insights/traces"] = (
@@ -1957,6 +1961,7 @@ def test_guard_tool_admin_q1q4_actions_and_sanitization(
     signed_out = _run_tool({"action": "diagnostics"})
     assert signed_out.is_error
     assert signed_out.details["code"] == "guard_signed_out"
+    assert "This device's guardrail judge" in _text(signed_out)
 
     # Invalid filter input rejected by Pydantic schema before network.
     bad_date = _run_tool({"action": "usage_adoption", "from_day": "2026-13-45"})
@@ -3823,6 +3828,80 @@ def test_guard_diagnostics_budget_survives_responses_wire(
         assert '"Member advisory 01"' in _text(narrowed)
         assert guard_server.get_requests[-1][1]["account_id"] == ["page-member-01"]
     assert not guard_server.put_requests and not guard_server.ingests and not guard_server.traces
+
+
+def test_local_judge_counts_fit_inside_the_diagnostics_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_server: _GuardQ1Q4Server
+) -> None:
+    """PR #5077 x main's diagnostics budget: the local counts never overflow the cap.
+
+    Main fills ``TOOL_OUTPUT_LIMIT_CHARS`` with org rows so stored and replayed
+    text match; #5077 appends this device's judge counts after them. Seeded at
+    the section's own bound (16 model lines of 96-char labels, every outcome),
+    the counts must come out of that cap, whole, and the org header must stay.
+    """
+    from local_operator.guardrails import judge_outcomes
+    from local_operator.guardrails.judge import JudgeAttempt
+
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore(), role="admin")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+    shapes = sorted(s for s in judge_outcomes.SHAPES if s)
+    for m in range(judge_outcomes.MAX_MODELS_PER_DAY):
+        model = f"provider-{m:02}/" + "m" * 80
+        judge_outcomes.record(
+            tmp_path,
+            [
+                JudgeAttempt(1, outcome, 31.0, model, "forked", shape)
+                for outcome in sorted(judge_outcomes.OUTCOMES)
+                for shape in (shapes if outcome == "off_contract" else [""])
+            ],
+        )
+    section = guard_tool._local_judge_outcomes(tmp_path)
+    assert section is not None
+    last_model = section[0].splitlines()[-1]
+    assert last_model.startswith(f"- model provider-{judge_outcomes.MAX_MODELS_PER_DAY - 1:02}/")
+    assert len(section[0].encode()) > 2000  # large enough to overflow without the reserve
+
+    def member(i: int) -> dict[str, Any]:
+        return {
+            "display_name": f"Page member {i:02}",
+            "advisories": [
+                {
+                    "code": "outdated_harness",
+                    "severity": "medium",
+                    "title": f"Member advisory {i:02}",
+                    "detail": "The member was last seen with a previous harness release. " * 3,
+                    "agent": {"mcp_args": {"scope": "org", "account_id": f"page-member-{i:02}"}},
+                }
+            ],
+        }
+
+    path = "/v1/guard/insights/diagnostics"
+    data = {
+        "from": "2026-12-01",
+        "to": "2026-12-05",
+        "coverage_status": "partial_scan",
+        "partial": True,
+        "summary": {"members_assessed": 36},
+        "total_members": 36,
+        "members": [member(i) for i in range(1, 26)],
+        "next_cursor": "opaque-page-token",
+    }
+    # Negative control: the org rows alone fill the cap, so appending the
+    # section without reserving its bytes would overflow it.
+    unreserved = guard_tool._format_diagnostics("Acme Eng", guard_tool._sanitize_data(data))
+    assert len(unreserved.encode()) + 2 + len(section[0].encode()) > TOOL_OUTPUT_LIMIT_CHARS
+
+    guard_server.get_responses[path] = (200, {"result": data})
+    args = {"action": "diagnostics", "from_day": data["from"], "to_day": data["to"]}
+    text, replay, stored = asyncio.run(_guard_wire_exchange(tmp_path, args))
+    assert text == replay == _text(stored)
+    assert 0 < len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS
+    assert "characters elided on replay" not in text
+    assert 'coverage_status="partial_scan", partial=true' in text
+    assert text.endswith("\n\n" + section[0])
+    assert last_model in text
 
 
 def test_compact_member_approvals_keep_one_caveat_on_responses_wire(

@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "Opening app…",
+  "wire.computer.opened": "The app is in front.",
+  "wire.computer.blocked": "Computer can’t open this app.",
+  "wire.computer.unverified": "I couldn’t confirm the app came to the front.",
+  "wire.computer.interrupted": "Stopped."
+}

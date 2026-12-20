@@ -7852,7 +7852,7 @@ def _rollback_to_healthy_generation(
     """Atomically switch ``current`` to a verified-healthy generation under lock.
 
     Probes candidate generations OUTSIDE ``install.lock`` so slow subprocess
-    health checks (up to 30 s per candidate) cannot starve other install
+    health checks (each with its own stall window and ceiling) cannot starve other install
     transactions, then acquires the lock and re-verifies structural validity
     and baseline ``current`` before flipping. Never deletes any generation.
     Returns ``(old_generation, old_version, target_generation,

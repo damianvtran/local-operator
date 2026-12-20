@@ -281,6 +281,10 @@ _FIELD_EXAMPLES: dict[str, Any] = {
     "job": "3f9c1a7e5b20",
     "version": 1,
     "state": "queued",
+    # ``ComputerTurnSettledEvent`` follows the latest negotiated HUD ACK.
+    "turn_id": "ct-example",
+    "generation": 1,
+    "outcome": "complete",
     # ``ComputerWorkerEscalationEvent`` / ``ComputerWorkerEscalationResolvedEvent``:
     "escalation_id": "esc-1",
     "worker_id": "wrk-1",

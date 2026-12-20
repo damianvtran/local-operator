@@ -43,11 +43,16 @@ from local_operator.session.session import Session
 # ---------------------------------------------------------------------------
 
 
-def test_the_deliverable_allowlist_is_exactly_the_two_kinds() -> None:
-    """Widening this set is a wire decision; the test names it as one."""
+def test_the_deliverable_allowlist_is_exactly_the_three_kinds() -> None:
+    """Widening this set is a wire decision; the test names it as one.
+
+    The third kind is the host's credential-transfer notice: the receiving
+    session re-renders it from validated fields and refuses it from a remote
+    sender (``test_transfer_notice.py``), so carrying the kind grants no text.
+    """
 
     assert PEER_DELIVERABLE_CUSTOM_TYPES == frozenset(
-        {PEER_MESSAGE_MESSAGE_TYPE, TEAM_BRIDGE_MESSAGE_TYPE}
+        {PEER_MESSAGE_MESSAGE_TYPE, TEAM_BRIDGE_MESSAGE_TYPE, "team_bridge_transfer_notice"}
     )
 
 

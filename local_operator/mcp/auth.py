@@ -3500,6 +3500,7 @@ class LoopbackAuthFlow:
         #: Why the bind failed, when it did. "Could not listen" and "could not
         #: have listened" need different advice, so the two are kept apart.
         self._bind_error: str | None = None
+        self.notify_authorization = True
 
     # --- notices ---------------------------------------------------------
 
@@ -3559,7 +3560,8 @@ class LoopbackAuthFlow:
                 logger.debug("MCP authorization observer raised", exc_info=True)
         if self._server is not None:
             lines.append(f"Waiting for the redirect to {self.redirect_uri} …")
-        self._notify(*lines)
+        if self.notify_authorization:
+            self._notify(*lines)
 
     async def callback_handler(self) -> AuthorizationCodeResult:
         """Wait for the provider's redirect (or a pasted URL) and return the code.
@@ -4006,7 +4008,7 @@ OAUTH_DISCOVERY_CACHE_MAX_ENTRIES = 64
 
 
 async def discover_oauth_endpoints(
-    server_url: str, *, force: bool = False
+    server_url: str, *, force: bool = False, resource_metadata_url: str | None = None
 ) -> DiscoveredOAuthEndpoints | None:
     """Resolve a server's OAuth metadata via SEP-985 PRM then RFC 8414 ASM.
 
@@ -4054,9 +4056,13 @@ async def discover_oauth_endpoints(
         cached = _DISCOVERED_ENDPOINTS_CACHE.get(server_url)
         if cached is not None:
             return cached
-        if _oauth_discovery_negative_is_fresh(server_url):
+        if not resource_metadata_url and _oauth_discovery_negative_is_fresh(server_url):
             return None
-    probe = await _discover_oauth_endpoints_uncached(server_url)
+    probe = (
+        await _discover_oauth_endpoints_uncached(server_url, resource_metadata_url)
+        if resource_metadata_url
+        else await _discover_oauth_endpoints_uncached(server_url)
+    )
     if probe.endpoints is not None:
         _remember_discovered_endpoints(server_url, probe.endpoints)
     elif probe.answered_negative:
@@ -4154,7 +4160,9 @@ def _refuses_metadata(status_code: int) -> bool:
     return 400 <= status_code < 500 and status_code not in _RETRYABLE_DISCOVERY_STATUSES
 
 
-async def _discover_oauth_endpoints_uncached(server_url: str) -> _OAuthProbe:
+async def _discover_oauth_endpoints_uncached(
+    server_url: str, resource_metadata_url: str | None = None
+) -> _OAuthProbe:
     """The actual PRM/ASM fetch; :func:`discover_oauth_endpoints` caches it.
 
     Returns a :class:`_OAuthProbe`, not ``None``: a 4xx from every
@@ -4197,7 +4205,9 @@ async def _discover_oauth_endpoints_uncached(server_url: str) -> _OAuthProbe:
     timeout = httpx.Timeout(REFRESH_HTTP_TIMEOUT_S)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            for url in build_protected_resource_metadata_discovery_urls(None, server_url):
+            for url in build_protected_resource_metadata_discovery_urls(
+                resource_metadata_url, server_url
+            ):
                 try:
                     response = await client.get(url)
                 except httpx.HTTPError:
@@ -5358,7 +5368,10 @@ async def _perform_refresh_exchange(
 
     import httpx
     from mcp.shared.auth import OAuthToken
-    from mcp.shared.auth_utils import resource_url_from_server_url
+    from mcp.shared.auth_utils import (
+        check_resource_allowed,
+        resource_url_from_server_url,
+    )
 
     if send_state is None:
         send_state = RefreshSendState()
@@ -5412,11 +5425,15 @@ async def _perform_refresh_exchange(
             "refresh_token": tokens.refresh_token,
             "client_id": client_info.client_id,
         }
-        # RFC 8707 resource indicator: included when the server publishes
-        # protected resource metadata, matching the SDK's
-        # ``should_include_resource_param``.
-        if endpoints.protected_resource_metadata is not None:
-            data["resource"] = resource_url_from_server_url(server_url)
+        # Match OAuthContext.get_resource_url at consent: a validated parent
+        # resource can differ in path, trailing slash or query. Never use it
+        # as the storage or refresh-lock identity, or trust arbitrary metadata.
+        prm = endpoints.protected_resource_metadata
+        if prm is not None:
+            resource = resource_url_from_server_url(server_url)
+            if prm.resource and check_resource_allowed(resource, str(prm.resource)):
+                resource = str(prm.resource)
+            data["resource"] = resource
 
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -5673,6 +5690,8 @@ async def ensure_mcp_oauth_fresh(
     server_url: str,
     cfg: MCPServerConfig,
     store: StructuralAuthStore | None = None,
+    *,
+    resource_metadata_url: str | None = None,
 ) -> DiscoveredOAuthEndpoints | None:
     """Refresh a stored OAuth grant before connecting, race-free. Best-effort.
 
@@ -5709,7 +5728,14 @@ async def ensure_mcp_oauth_fresh(
     if server_rejects_oauth(cfg):
         return None
     storage = McpTokenStorage(server_url, store)
-    endpoints = await discover_oauth_endpoints(server_url)
+    # A fixed client may already know the challenge's resource_metadata URL.
+    # Carry it through cold-start refresh: the SDK only sees a 401 *after*
+    # this point, and its default discovery URLs intentionally drop queries.
+    endpoints = (
+        await discover_oauth_endpoints(server_url, resource_metadata_url=resource_metadata_url)
+        if resource_metadata_url
+        else await discover_oauth_endpoints(server_url)
+    )
 
     if _stored_token_is_fresh(storage, await storage.get_tokens()):
         return endpoints

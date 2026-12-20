@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "Error en la configuración local de {label}: {error}\nVuelve a intentarlo con: lop login {provider}",
   "cli.login.unavailable_build": "Error: la compatibilidad de inicio de sesión con proveedores no está disponible en esta compilación. Reinstala con `lop-update` o `pip install -e '.[all]'` y vuelve a intentarlo.",
   "cli.login.non_chat_unchanged": "No se cambió nada — conecta un proveedor de chat con `lop login <provider>` o `lop config edit hosting <provider>`.",
-  "cli.login.not_chat_hint": "Ejecuta `lop login radient` para conectar un proveedor de chat, o `lop config edit hosting <provider>`."
+  "cli.login.not_chat_hint": "Ejecuta `lop login radient` para conectar un proveedor de chat, o `lop config edit hosting <provider>`.",
+  "cli.login.denied": "Se canceló el inicio de sesión en tu navegador. Vuelve a empezar cuando quieras.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} exige verificación en dos pasos para que puedas acceder. Ejecuta lop login radient para configurar una aplicación de autenticación y volver a iniciar sesión.",
+  "cli.login.org_mfa_enrollment_required_generic": "Tu organización exige verificación en dos pasos para que puedas acceder. Ejecuta lop login radient para configurar una aplicación de autenticación y volver a iniciar sesión.",
+  "cli.login.org_mfa_reauth_required": "{org_name} exige un inicio de sesión en Radient confirmado con verificación en dos pasos. Ejecuta lop login radient para volver a iniciar sesión con tu código de autenticación.",
+  "cli.login.org_mfa_reauth_required_generic": "Tu organización exige un inicio de sesión en Radient confirmado con verificación en dos pasos. Ejecuta lop login radient para volver a iniciar sesión con tu código de autenticación."
 }

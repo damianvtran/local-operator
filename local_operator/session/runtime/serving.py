@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import sys
 import threading
 import time
 import unicodedata
@@ -911,6 +912,7 @@ class _PromptCommand:
     #: outage all read the same), and the sentence is the whole of what makes the
     #: failure actionable. Empty for every turn that did not fail.
     failure: str = ""
+    interrupted: bool = False
     #: Silent input metadata (see ``Message.input_mode``) carried from the wire
     #: to the durable row: set by the desktop composer for a dictation send and
     #: for the reserved ``input_path`` route slot; ``None`` for every legacy
@@ -1952,6 +1954,8 @@ class ServingSessionHandle(SessionHandle):
             if session_grant_covers(
                 self._approval_grant(), title=tool_name, sensitive_reference=sensitive_reference
             ):
+                if evidence := sys.modules.get("local_operator.guard.approval_evidence"):
+                    evidence.gate_result(self._session, automatic=True)
                 return True
             if upload and self._auto_approve:
                 # The implicit grant didn't cover this turn. No substitute
@@ -2001,6 +2005,10 @@ class ServingSessionHandle(SessionHandle):
                 # wait begins, so this is the wait that applies even if a surface
                 # attaches later and flips the policy (see `_record_gate_timeout`).
                 timeout_s = self._gate_timeout_s()
+                if not future.done() and (
+                    evidence := sys.modules.get("local_operator.guard.approval_evidence")
+                ):
+                    evidence.gate_result(self._session, automatic=False)
                 return await asyncio.wait_for(future, timeout=timeout_s)
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
@@ -2104,7 +2112,14 @@ class ServingSessionHandle(SessionHandle):
                     # Read once per question, for the same reason as the approval
                     # gate: the deadline `wait_for` enforces is fixed right here.
                     timeout_s = self._gate_timeout_s()
-                    answer = await asyncio.wait_for(future, timeout=timeout_s)
+                    evidence = sys.modules.get("local_operator.guard.approval_evidence")
+                    wait = (
+                        evidence.ask_wait(self._session)
+                        if evidence is not None and not future.done()
+                        else contextlib.nullcontext()
+                    )
+                    with wait:
+                        answer = await asyncio.wait_for(future, timeout=timeout_s)
                 except TimeoutError:
                     await self._record_gate_timeout(
                         "ask", prose, kind="ask", waited_s=timeout_s or 0.0
@@ -6081,6 +6096,17 @@ class ServingSessionHandle(SessionHandle):
         """
         from local_operator.session import naming
 
+        # This hidden copilot can complete a direct app request entirely on
+        # device. Don't race the turn with a title-generation provider call
+        # (or publish the utterance as a provisional conversation title).
+        if (
+            getattr(getattr(self._session, "_goal_state", None), "run_brief_tag", None)
+            == "computer-copilot"
+        ):
+            from local_operator.computer_use.app_intent import parse_app_request
+
+            if parse_app_request(text) is not None:
+                return
         text = user_row_text(text)
         if self._name_requested or naming.is_low_signal(text):
             return
@@ -6452,6 +6478,11 @@ class ServingSessionHandle(SessionHandle):
                     # ``wait_for_turn=False`` existed. A streaming turn still takes
                     # the immediate refusal and the steer path.
                     await self._await_turn_lock_free()
+                if command.interrupted:
+                    self._refuse_admitted(command.command_id)
+                    if not command.admitted.done():
+                        command.admitted.set_exception(RuntimeError("Computer prompt interrupted"))
+                    continue
                 # An iteration can already be queued behind a user turn that
                 # stops it. Withdraw only that unadmitted iteration, never the
                 # user's turn or the queue drain that owns them both.
@@ -6635,6 +6666,13 @@ class ServingSessionHandle(SessionHandle):
         # ``input_surface``: see ``prompt`` — the ADR 0009 origin of this steer.
         self._check_loop_thread()
         command_id = command_id or str(uuid.uuid4())
+        # A steer can be in the durable spool write when Stop reaches this
+        # owner. Capture before any wait, not when it finally enters the queue.
+        computer_epoch = (
+            self._session._abort_epoch
+            if callable(getattr(self._session, "stop_computer_workers", None))
+            else None
+        )
         # Duplicate retry fast-path: if this ``command_id`` is ALREADY accepted
         # (durable in transcript or live-accepted in ``_command_reservations``),
         # return immediately BEFORE decoding base64/PIL images or waiting on
@@ -6700,6 +6738,7 @@ class ServingSessionHandle(SessionHandle):
                     audio_blocks=audio_blocks_decoded,
                     document_blocks=document_blocks_decoded,
                     carries_attachments=carries_attachments,
+                    computer_epoch=computer_epoch,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
                     machine_input=machine_input,
@@ -6795,6 +6834,7 @@ class ServingSessionHandle(SessionHandle):
         document_blocks: list[Any],
         carries_attachments: bool,
         harness_injected: bool,
+        computer_epoch: int | None = None,
         owner_typed: bool = True,
         delivery: str | None = None,
         mesh_origin: Mapping[str, Any] | None = None,
@@ -6955,6 +6995,10 @@ class ServingSessionHandle(SessionHandle):
         try:
             if "inline_ui" in parameters and (inline_ui or input_surface == "tui"):
                 fields["inline_ui"] = inline_ui
+            if computer_epoch is not None and computer_epoch != self._session._abort_epoch:
+                # Same refusal/undo as a failed insertion; a successor must
+                # not wake to the very work the operator just interrupted.
+                raise RuntimeError("Computer steer interrupted before admission")
             self._session.steer(text, blocks, **fields)
             # Preempt an obsolete non-tool LLM stream immediately for dictated
             # voice steers (any session) or desktop steers on a Computer copilot
@@ -7222,6 +7266,16 @@ class ServingSessionHandle(SessionHandle):
         self._session.abort("stopped from mobile")
         before = self._running_children()
         self._cancel_children("stopped from mobile")
+        stop_computer: Callable[[], Awaitable[None]] | None = getattr(
+            self._session, "stop_computer_workers", None
+        )
+        if stop_computer is not None:
+            # A dedicated Computer request waiting on the owner's admission
+            # lock must not start a new worker after Stop returns.
+            for command in self._prompt_queue:
+                if not command.admitted.done():
+                    command.interrupted = True
+            await stop_computer()
         flush_held_job_stops: Callable[[], Awaitable[None]] | None = getattr(
             self._session, "flush_held_job_stops", None
         )

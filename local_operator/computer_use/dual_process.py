@@ -30,11 +30,15 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from local_operator.computer_use.backend import ComputerHostClient
+from local_operator.computer_use.backend import (
+    ComputerHostClient,
+    ComputerHostError,
+    ComputerHostUnreachable,
+)
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
@@ -42,12 +46,18 @@ from local_operator.computer_use.policy import (
     normalize_app_id,
     validate_app_id,
 )
-from local_operator.computer_use.protocol import AxAction, ScrollAction, Target
+from local_operator.computer_use.protocol import (
+    AxAction,
+    ErrorCode,
+    ScrollAction,
+    Target,
+)
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
     Message,
     StreamTextDelta,
+    ToolResult,
 )
 from local_operator.providers.model_tiers import TierTarget
 
@@ -98,13 +108,19 @@ SAFE_AX_ROLES: frozenset[str] = frozenset(
 
 #: Timing and confidence invariants (from arch spec §2 Fixes #4 & #5).
 DESKTOP_CONTEXT_TTL_S: float = 1.5
-DESKTOP_STATUS_CAP_S: float = 0.080
+DESKTOP_PREWARM_STATUS_CAP_S: float = 0.250
+#: Per-turn live ``status()`` cap. It was 80 ms while the first HUD ack awaited
+#: this probe; the ack now reads the cache without I/O, so the cap only bounds
+#: when Lane 1 starts. Measured live ``status()`` under normal shared-host load:
+#: 4.1-79.2 ms plus timeouts at 109-115 ms (n=12 per-turn, n=36 cold). An 80 ms
+#: miss makes the snapshot ungrounded and sends a ~1 s System 1 answer to System 2
+#: (6.5-7.3 s), so the cap sits above the observed max.
+DESKTOP_STATUS_CAP_S: float = DESKTOP_PREWARM_STATUS_CAP_S
 #: Backward-compatible alias retained for callers/tests importing the old name.
 DESKTOP_CONTEXT_FETCH_CAP_S: float = DESKTOP_STATUS_CAP_S
 DESKTOP_APPS_TTL_S: float = 5.0
 DESKTOP_APPS_TIMEOUT_S: float = 0.8
 DESKTOP_APPS_RETRY_BACKOFF_S: float = 2.0
-DESKTOP_PREWARM_STATUS_CAP_S: float = 0.250
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
 REFLEX_OUTER_TIMEOUT_S: float = 2.0
@@ -176,7 +192,11 @@ REFLEX_SYSTEM_PROMPT = (
     "- For trivial reversible UI commands (focus/open app, scroll) or trivial instant "
     "answers with high certainty, emit a crisp hud_step/hud_text.\n"
     "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
-    'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.'
+    'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.\n'
+    '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty: never '
+    "state what is open or running; set needs_system2=true. If the user explicitly asks to use "
+    "a tool (e.g. list or inspect via computer), that is never an instant_answer: emit "
+    'intent_class="delegate_or_plan", needs_system2=true.'
 )
 
 
@@ -196,6 +216,32 @@ class FrontmostContextSnapshot:
     aida_name: str | None
     companion_available: bool = True
     apps_age_ms: int | None = None
+
+
+class SnapshotGrounding(TypedDict):
+    """Which desktop facts a :class:`FrontmostContextSnapshot` actually observed."""
+
+    frontmost: bool
+    roster: bool
+
+
+def snapshot_grounding(snapshot: FrontmostContextSnapshot) -> SnapshotGrounding:
+    """Report whether ``snapshot`` observed the frontmost app and the running-app roster.
+
+    An unavailable companion or a probe that missed its cap yields an *empty*
+    snapshot, which is indistinguishable from "nothing is open" unless callers ask
+    this question explicitly. Lane 1 renders unobserved facts as unknown and the
+    session refuses to let an ungrounded System-1 answer end the turn.
+
+    The roster counts as loaded only when it is non-empty: a live macOS session
+    always runs at least Finder, so an empty list means the ``apps(list)`` refresh
+    has not landed (or returned nothing usable), never "no apps are running".
+    """
+    available = bool(snapshot.companion_available)
+    return SnapshotGrounding(
+        frontmost=available and bool((snapshot.app_id or "").strip()),
+        roster=available and bool(snapshot.running_apps),
+    )
 
 
 class ReflexDecision(BaseModel):
@@ -240,6 +286,8 @@ class ReflexActionReceipt:
     worker_id: str | None = None
     hud_text: str | None = None
     error: str | None = None
+    route: str | None = None
+    elapsed_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -431,6 +479,10 @@ async def evaluate_reflex_safety(
             reason_code = getattr(getattr(fm_verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"frontmost_app_blocked:{reason_code}:{frontmost_norm}")
 
+    # App activation has no implicit target: a missing ID must never reopen
+    # whichever unrelated app happened to be in front.
+    if decision.action_kind in ("focus_app", "open_app") and not decision.target_app_id:
+        return SafetyVerdict(False, "missing_target_app_id")
     raw_app_id = decision.target_app_id or snapshot.app_id
     normalized_app: str | None = None
     if decision.action_kind in ("focus_app", "open_app", "worker_start"):
@@ -555,6 +607,15 @@ class DesktopContextCache:
         self._apps_mono: float = 0.0
         self._apps_task: asyncio.Task[None] | None = None
         self._apps_backoff_until: float = 0.0
+        # Single-flight prewarm so the first turn can join the probe (and roster
+        # refresh) that session construction already started instead of racing it.
+        self._prewarm_task: asyncio.Task[None] | None = None
+        # Single-flight live ``status()`` probe shared by prewarm and turns: a turn
+        # joins a probe already in flight rather than issuing a second one.
+        self._status_task: asyncio.Task[Any] | None = None
+        # Set by aclose(): a snapshot() resuming after close must not schedule a
+        # refresh or open a fresh owned client that nothing would ever close.
+        self._closed: bool = False
 
     @property
     def _cached(self) -> FrontmostContextSnapshot | None:
@@ -565,6 +626,8 @@ class DesktopContextCache:
         self._status_snapshot = value
 
     def _get_client(self) -> ComputerHostClient:
+        if self._closed:
+            raise ComputerHostUnreachable("desktop context cache is closed")
         if self._client is not None:
             return self._client
         if self._owned_client is None:
@@ -585,16 +648,43 @@ class DesktopContextCache:
             return None
 
     async def aclose(self) -> None:
-        task = self._apps_task
-        self._apps_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        self._closed = True
+        # Prewarm first: it may spawn the status/apps tasks read just after it.
+        for attr in ("_prewarm_task", "_status_task", "_apps_task"):
+            task = getattr(self, attr)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            setattr(self, attr, None)
         if self._owned_client is not None:
             client = self._owned_client
             self._owned_client = None
             with contextlib.suppress(Exception):
                 await client.aclose()
+
+    def peek(self, *, max_age_s: float | None = None) -> FrontmostContextSnapshot | None:
+        """Return the last cached status snapshot without any I/O (``None`` if never probed).
+
+        Feeds the turn's first HUD ack, which must not wait on desktop I/O. When
+        the last status observation is older than ``max_age_s`` the desktop fields
+        are dropped (the user may have switched apps since: an ack must never say
+        "Checking Google Chrome…" while Slack is frontmost); config-derived fields
+        such as ``aida_name`` are kept.
+        """
+        snap = self._status_snapshot
+        if snap is None or max_age_s is None:
+            return snap
+        if (time.monotonic() - self._status_mono) <= max_age_s:
+            return snap
+        return replace(
+            snap,
+            app_id=None,
+            app_name=None,
+            window_title=None,
+            running_apps=(),
+            companion_available=False,
+            apps_age_ms=None,
+        )
 
     def seed(self, snapshot: FrontmostContextSnapshot) -> None:
         """Seed or update the cached snapshot (used by tests and focus-epoch hooks)."""
@@ -669,6 +759,8 @@ class DesktopContextCache:
 
     def _maybe_schedule_apps_refresh(self, now_mono: float) -> None:
         """Fire-and-forget single-flight refresh of ``client.apps(list)`` when stale."""
+        if self._closed:
+            return
         if self._apps_task is not None and not self._apps_task.done():
             return
         if now_mono < self._apps_backoff_until:
@@ -683,8 +775,8 @@ class DesktopContextCache:
 
     async def _refresh_apps(self) -> None:
         """Background SWR refresh for ``client.apps(operation='list')``."""
-        client = self._get_client()
         try:
+            client = self._get_client()
             apps_res = await asyncio.wait_for(
                 client.apps(
                     operation="list",
@@ -760,8 +852,36 @@ class DesktopContextCache:
             secure_input=secure_input,
         )
 
+    def start_prewarm(
+        self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S
+    ) -> asyncio.Task[None] | None:
+        """Start, or return the in-flight, single-flight prewarm task (needs a running loop).
+
+        Synchronous so the task exists as soon as the caller returns: a turn that
+        starts before the loop yields must find it in :meth:`snapshot` and join it.
+        The task never raises (every probe failure is swallowed); :meth:`aclose`
+        owns its cancellation. Returns ``None`` once the cache is closed.
+        """
+        if self._closed:
+            return None
+        task = self._prewarm_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._prewarm_once(status_cap_s))
+            self._prewarm_task = task
+        return task
+
     async def prewarm(self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S) -> None:
-        """Warm both ``status()`` (generous cap) and background ``apps(list)`` off-path."""
+        """Warm ``status()`` (generous cap) and then ``apps(list)``, single-flight.
+
+        Concurrent callers share one in-flight prewarm. ``asyncio.wait`` (not a
+        bare ``await``) keeps a cancelled caller from cancelling the shared task
+        that :meth:`snapshot` may be joining.
+        """
+        task = self.start_prewarm(status_cap_s=status_cap_s)
+        if task is not None:
+            await asyncio.wait({task})
+
+    async def _prewarm_once(self, status_cap_s: float) -> None:
         aida_name = self._read_aida_name()
         cap = max(self._fetch_cap_s, float(status_cap_s))
         try:
@@ -777,6 +897,68 @@ class DesktopContextCache:
         except Exception:  # noqa: BLE001 — prewarm is best-effort
             pass
         self._maybe_schedule_apps_refresh(time.monotonic())
+        # Await the roster refresh (bounded by ``apps_timeout_s``) so a first-turn
+        # join in ``snapshot()`` can return the roster, not just the frontmost id.
+        apps_task = self._apps_task
+        if apps_task is not None and not apps_task.done():
+            await asyncio.wait({apps_task})
+
+    async def _join_first_prewarm(self) -> bool:
+        """Join an in-flight prewarm while the cache has never been grounded.
+
+        On a fresh session the construction-time prewarm (status, then roster) is
+        often still running when the first turn arrives. Probing separately would
+        at best return the frontmost id without the roster, i.e. an ungrounded
+        snapshot, even though both land moments later. Joining the prewarm instead
+        is bounded by :data:`DESKTOP_PREWARM_STATUS_CAP_S` (measured on the live
+        helper: cold ``status()`` p50 ~13 ms / max 115 ms, ``apps(list)`` p50
+        ~50 ms / max 199 ms, n=36 each). Returns True when it waited.
+        """
+        task = self._prewarm_task
+        if task is None or task.done():
+            return False
+        if self._status_snapshot is not None and self._apps_snapshot is not None:
+            return False
+        await asyncio.wait({task}, timeout=DESKTOP_PREWARM_STATUS_CAP_S)
+        return True
+
+    def _fail_closed_snapshot(
+        self,
+        cached: FrontmostContextSnapshot | None,
+        *,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+        aida_name: str | None,
+    ) -> FrontmostContextSnapshot:
+        # Invalidate the cached status timestamp and downgrade any cached snapshot
+        # so an immediate non-forced snapshot() inside TTL cannot return stale
+        # companion_available=True after a live probe failure.
+        self._status_mono = 0.0
+        self._maybe_schedule_apps_refresh(time.monotonic())
+        if cached is not None:
+            downgraded = replace(
+                cached,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name or cached.aida_name,
+                companion_available=False,
+            )
+            self._status_snapshot = downgraded
+            return downgraded
+        return FrontmostContextSnapshot(
+            captured_at_ms=int(time.time() * 1000),
+            focus_epoch=focus_epoch,
+            app_id=None,
+            app_name=None,
+            window_title=None,
+            secure_input=False,
+            running_apps=(),
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=aida_name,
+            companion_available=False,
+        )
 
     async def snapshot(
         self,
@@ -787,8 +969,11 @@ class DesktopContextCache:
         force_refresh: bool = False,
     ) -> FrontmostContextSnapshot:
         """Return a fast desktop snapshot using sync ``status()`` + async SWR ``apps(list)``."""
+        joined_prewarm = False if force_refresh else await self._join_first_prewarm()
         now_mono = time.monotonic()
         cached = self._status_snapshot
+        # Age of the last successful status observation when this probe is issued.
+        status_age_s = now_mono - self._status_mono
         epoch_advanced = (
             focus_epoch is not None
             and cached is not None
@@ -820,6 +1005,18 @@ class DesktopContextCache:
             return cached
 
         aida_name = self._read_aida_name()
+        if joined_prewarm:
+            # The joined prewarm WAS this turn's status probe and it produced no
+            # fresh status within the prewarm cap. Stacking a second probe would
+            # push the turn past that cap; the ungrounded snapshot is safe because
+            # Lane 1 renders it as unknown and cannot end the turn on it.
+            return self._fail_closed_snapshot(
+                cached,
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name,
+            )
         try:
             refreshed = await self._fetch_status_live(
                 focus_epoch=focus_epoch,
@@ -830,34 +1027,36 @@ class DesktopContextCache:
             )
             self._maybe_schedule_apps_refresh(time.monotonic())
             return refreshed
-        except Exception:  # noqa: BLE001 — fail closed with companion_available=False
-            # Invalidate the cached status timestamp and downgrade any cached snapshot
-            # so an immediate non-forced snapshot() inside TTL cannot return stale
-            # companion_available=True after a live probe failure.
-            self._status_mono = 0.0
-            self._maybe_schedule_apps_refresh(time.monotonic())
-            if cached is not None:
-                downgraded = replace(
-                    cached,
+        except Exception as exc:  # noqa: BLE001 — fail closed with companion_available=False
+            if (
+                _is_probe_timeout(exc)
+                and cached is not None
+                and cached.companion_available
+                and status_age_s <= self._ttl_s
+            ):
+                # A slow answer is not an absent helper: a timeout right after a
+                # successful observation (<= the status TTL) keeps that observation
+                # grounded, so a loaded host does not turn a ~1 s System 1 answer
+                # into a multi-second System 2 turn. Only a real probe failure
+                # (connection error, closed cache) or a stale observation downgrades.
+                now_after = time.monotonic()
+                self._maybe_schedule_apps_refresh(now_after)
+                return self._merge_with_apps(
+                    frontmost_id=cached.app_id,
+                    status_secure_input=self._status_secure_input,
+                    focus_epoch=cached.focus_epoch,
                     active_worker_id=active_worker_id,
                     active_worker_goal=active_worker_goal,
-                    aida_name=aida_name or cached.aida_name,
-                    companion_available=False,
+                    aida_name=cached.aida_name,
+                    companion_available=True,
+                    now_mono=now_after,
                 )
-                self._status_snapshot = downgraded
-                return downgraded
-            return FrontmostContextSnapshot(
-                captured_at_ms=int(time.time() * 1000),
+            return self._fail_closed_snapshot(
+                cached,
                 focus_epoch=focus_epoch,
-                app_id=None,
-                app_name=None,
-                window_title=None,
-                secure_input=False,
-                running_apps=(),
                 active_worker_id=active_worker_id,
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name,
-                companion_available=False,
             )
 
     async def _fetch_status_live(
@@ -869,11 +1068,17 @@ class DesktopContextCache:
         aida_name: str | None,
         timeout_s: float,
     ) -> FrontmostContextSnapshot:
-        client = self._get_client()
-        status_res = await asyncio.wait_for(
-            client.status(session_id=self._session_id, timeout_s=timeout_s),
-            timeout=timeout_s,
-        )
+        task = self._status_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._probe_status(timeout_s))
+            task.add_done_callback(_retrieve_task_exception)
+            self._status_task = task
+        # Join, never duplicate, an in-flight probe; ``asyncio.wait`` keeps a
+        # cancelled joiner (steer, dispose) from cancelling the shared probe.
+        await asyncio.wait({task})
+        if task.cancelled():
+            raise ComputerHostUnreachable("desktop status probe was cancelled")
+        status_res = task.result()
         frontmost_id = getattr(status_res, "frontmost_app_id", None)
         status_secure_input = bool(getattr(status_res, "secure_input", False))
         status_epoch = getattr(status_res, "focus_epoch", None)
@@ -894,6 +1099,27 @@ class DesktopContextCache:
         self._status_snapshot = merged
         self._status_mono = now_mono
         return merged
+
+    async def _probe_status(self, timeout_s: float) -> Any:
+        client = self._get_client()
+        return await asyncio.wait_for(
+            client.status(session_id=self._session_id, timeout_s=timeout_s),
+            timeout=timeout_s,
+        )
+
+
+def _is_probe_timeout(exc: BaseException) -> bool:
+    """True for a status probe that was slow, as opposed to unreachable or failed."""
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, ComputerHostError) and exc.code == ErrorCode.TIMEOUT.value
+
+
+def _retrieve_task_exception(task: asyncio.Task[Any]) -> None:
+    # Joiners re-raise the probe's failure; if every joiner went away first,
+    # retrieve it here so asyncio never logs "exception was never retrieved".
+    if not task.cancelled():
+        task.exception()
 
 
 class TurnActionLedger:
@@ -1086,16 +1312,38 @@ class ReflexRouteBench:
 
 
 def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot) -> str:
-    """Build compact (~250 tok) user prompt for Lane 1 ``mini`` classification."""
-    running = ", ".join(f"{name}({aid})" for aid, name in snapshot.running_apps[:8]) or "none"
-    parts = [
-        f"Utterance: {utterance.strip()}",
-        f"Frontmost app: {snapshot.app_name or 'unknown'} ({snapshot.app_id or 'none'})",
-    ]
-    if snapshot.window_title:
-        parts.append(f"Window: {snapshot.window_title[:80]}")
+    """Build compact (~250 tok) user prompt for Lane 1 ``mini`` classification.
+
+    Unobserved desktop facts are rendered as explicitly *unknown*. The previous
+    ``Frontmost app: unknown (none)`` / ``Running apps: none`` rendering of an
+    empty snapshot read as fact, and System 1 confidently answered "no app is
+    open" while Chrome was frontmost.
+    """
+    grounding = snapshot_grounding(snapshot)
+    parts = [f"Utterance: {utterance.strip()}"]
+    if grounding["frontmost"]:
+        app_id = (snapshot.app_id or "").strip()
+        name = (snapshot.app_name or "").strip()
+        parts.append(f"Frontmost app: {name} ({app_id})" if name else f"Frontmost app: {app_id}")
+        if snapshot.window_title:
+            parts.append(f"Window: {snapshot.window_title[:80]}")
+    else:
+        parts.append(
+            "Desktop context: not observed yet. Do not state what is open or running; "
+            "set needs_system2=true."
+        )
     parts.append(f"SecureInput: {'true' if snapshot.secure_input else 'false'}")
-    parts.append(f"Running apps: {running}")
+    if grounding["roster"]:
+        shown = snapshot.running_apps[:8]
+        running = ", ".join(f"{name}({aid})" for aid, name in shown)
+        # A truncated list read as complete: live, System 1 answered "8 apps
+        # running" while 12 ran. Mark it partial so it is never counted.
+        if len(snapshot.running_apps) > len(shown):
+            parts.append(f"Running apps (partial, first {len(shown)}; do not count): {running}")
+        else:
+            parts.append(f"Running apps: {running}")
+    else:
+        parts.append("Running apps: not loaded yet")
     if snapshot.active_worker_id:
         parts.append(
             f"Active worker: {snapshot.active_worker_id} "
@@ -1166,9 +1414,8 @@ async def execute_safe_reflex_action(
     decision: ReflexDecision,
     *,
     normalized_app_id: str | None,
-    session_id: str,
-    turn_id: str,
     controller: Any,
+    dispatch: Callable[[dict[str, Any]], Awaitable[ToolResult]],
     mid_tier: TierTarget | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Execute one already-vetted reversible Lane 1 action via ``controller``.
@@ -1176,7 +1423,6 @@ async def execute_safe_reflex_action(
     Returns ``(ok, worker_id, error)``. Must ONLY be called after
     :func:`evaluate_reflex_safety` returned ``allowed=True``.
     """
-    client = getattr(controller, "client", None)
     if decision.action_kind == "worker_start":
         assert normalized_app_id is not None and decision.worker_goal is not None
         record = await controller.start(
@@ -1187,73 +1433,61 @@ async def execute_safe_reflex_action(
         )
         return True, record.worker_id, None
 
-    if client is None:
-        return False, None, "computer_host_client_unavailable"
-
-    target = Target(app_id=normalized_app_id) if normalized_app_id else None
-
-    if decision.action_kind == "focus_app":
-        assert target is not None
-        await client.apps(
-            operation="focus",
-            session_id=session_id,
-            target=target,
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
+    # Use the same scoped tool as System 2. A raw client.apps/act call misses
+    # the guard, cursor label, and mandatory foreground input lease. Policy
+    # compares normalized IDs; NSRunningApplication requires the original case.
+    app_id = decision.target_app_id or normalized_app_id
+    if not app_id or normalize_app_id(app_id) != normalized_app_id:
+        return False, None, "missing_target_app_id"
+    # Dedicated Computer reflexes are visible foreground requests. This is a
+    # presentation hint, not permission to act outside the vetted target.
+    args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "desktop"}
+    if decision.action_kind in ("focus_app", "open_app"):
+        args.update(
+            op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"
         )
-        return True, None, None
-
-    if decision.action_kind == "open_app":
-        assert target is not None
-        await client.apps(
-            operation="launch",
-            session_id=session_id,
-            target=target,
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
-
-    if decision.action_kind == "scroll":
-        await client.act(
-            action=ScrollAction(
-                observation_id=decision.observation_id or "obs_reflex",
-                frame_id="frame_reflex",
-                x=0,
-                y=0,
-                delta_x=decision.scroll_dx,
-                delta_y=decision.scroll_dy,
-            ),
-            session_id=session_id,
-            target=target,
-            settle="none",
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
-
-    if decision.action_kind == "click_ax":
+    elif decision.action_kind == "scroll":
+        args["action"] = ScrollAction(
+            observation_id=decision.observation_id or "obs_reflex",
+            frame_id="frame_reflex",
+            x=0,
+            y=0,
+            delta_x=decision.scroll_dx,
+            delta_y=decision.scroll_dy,
+        ).model_dump(mode="json", exclude_none=True)
+        args["settle"] = "none"
+    elif decision.action_kind == "click_ax":
         if not decision.observation_id or not decision.ax_ref:
             return False, None, "missing_ax_observation_ref"
-        await client.act(
-            action=AxAction(
-                observation_id=decision.observation_id,
-                ref=decision.ax_ref,
-                ax_op="press",
-            ),
-            session_id=session_id,
-            target=target,
-            settle="change",
-            turn_id=turn_id,
-            auto_start=False,
-            timeout_s=2.0,
-        )
-        return True, None, None
+        args["action"] = AxAction(
+            observation_id=decision.observation_id, ref=decision.ax_ref, ax_op="press"
+        ).model_dump(mode="json", exclude_none=True)
+        args["settle"] = "change"
+    else:
+        return False, None, "unsupported_reflex_action"
 
-    return False, None, f"unsupported_reflex_action:{decision.action_kind}"
+    result = await dispatch(args)
+    details = result.details or {}
+    if result.is_error:
+        # Never copy arbitrary host messages or diagnostics into the ledger.
+        try:
+            code = ErrorCode(details.get("code")).value
+        except ValueError:
+            code = "tool_refused"
+        return False, None, code
+    if args["op"] == "apps":
+        # A successful launch/activation RPC isn't proof of the visible outcome.
+        # A newly launched app may have no window, so verify the app, not a title.
+        front = [
+            row.get("app_id")
+            for row in details.get("apps", ())
+            if isinstance(row, Mapping) and row.get("frontmost") is True
+        ]
+        if front != [app_id]:
+            return False, None, "frontmost_unverified"
+    elif details.get("ok") is not True:
+        return False, None, "action_failed"
+    return True, None, None
 
 
 def mint_receipt_id() -> str:
@@ -1287,6 +1521,7 @@ __all__ = [
     "ReflexRouteBench",
     "SAFE_AX_ROLES",
     "SafetyVerdict",
+    "SnapshotGrounding",
     "TurnActionLedger",
     "build_reflex_user_prompt",
     "classify_launch_track",
@@ -1298,4 +1533,5 @@ __all__ = [
     "invoke_reflex_model",
     "mint_receipt_id",
     "parse_reflex_decision",
+    "snapshot_grounding",
 ]

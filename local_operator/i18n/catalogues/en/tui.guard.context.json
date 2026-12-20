@@ -728,5 +728,115 @@
     "role": "Button to refresh agent reporting status",
     "tone": "plain, calm, factual",
     "note": "The initial grant may have arrived but is not confirmed. Refreshing is not itself a grant."
+  },
+  "tui.guard.optional_device": {
+    "role": "TUI /guard optional member consent · device",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_title": {
+    "role": "TUI /guard optional member consent · safety title",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_summary": {
+    "role": "TUI /guard optional member consent · safety summary",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_details": {
+    "role": "TUI /guard optional member consent · safety details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_allow": {
+    "role": "TUI /guard optional member consent · safety allow",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_safety_skip": {
+    "role": "TUI /guard optional member consent · safety skip",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_title": {
+    "role": "TUI /guard optional member consent · ai title",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_summary": {
+    "role": "TUI /guard optional member consent · ai summary",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Before consent (scrollable 80-column card). Both choices are voluntary and separate. Only new activity after both opt-ins here qualifies, even in eligible sessions already open. Keep rounded counts and percentages, selected eligible work and private purpose. Global routing requires workspace permission for global processing. Inference is US-only. Keep OpenRouter, InferenceNet and DeepSeek V4.1 Flash 1214 (FP8) intact. Providers must not keep or train on request or response content. Radient pays, not the workspace, and keeps usage and cost records including token counts."
+  },
+  "tui.guard.optional_ai_details": {
+    "role": "TUI /guard optional member consent · ai details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Expanded AI review details. Percentages are rounded independently, not derived from rounded counts. Keep every exclusion. AI may suggest priorities or abstain; no approvals, action or policy changes. Stopping blocks future requests only for this computer’s work and hides any current review for the workspace. Do not promise deletion. Sent requests cannot be recalled."
+  },
+  "tui.guard.optional_ai_allow": {
+    "role": "TUI /guard optional member consent · ai allow",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_skip": {
+    "role": "TUI /guard optional member consent · ai skip",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_details": {
+    "role": "TUI /guard optional member consent · details",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_less": {
+    "role": "TUI /guard optional member consent · less",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_stop_help": {
+    "role": "TUI /guard optional member consent · stop help",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep /guard verbatim as a Local Operator terminal command. Guard settings are in Console. Deselecting one team stops future uploads for that team only, on this computer. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_stop": {
+    "role": "TUI /guard optional member consent · safety stop",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_ai_stop": {
+    "role": "TUI /guard optional member consent · ai stop",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Preserve “also” or “skip” where present; this is independent of sharing safety signals. Stacked action label. Keep concise."
+  },
+  "tui.guard.optional_safety_on": {
+    "role": "TUI /guard optional member consent · safety on",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_on": {
+    "role": "TUI /guard optional member consent · ai on",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_safety_off": {
+    "role": "TUI /guard optional member consent · safety off",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_ai_off": {
+    "role": "TUI /guard optional member consent · ai off",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep {org} (workspace) and {device} (this computer) verbatim. Preserve “also” or “skip” where present; this is independent of sharing safety signals. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_failed": {
+    "role": "TUI /guard optional member consent · failed",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Keep /guard verbatim. Wrap in a scrollable 80-column card."
+  },
+  "tui.guard.optional_review": {
+    "role": "TUI /guard optional member consent · review",
+    "tone": "Plain, calm privacy copy. Keep the choice voluntary and specific.",
+    "note": "Stacked action label. Keep concise."
   }
 }

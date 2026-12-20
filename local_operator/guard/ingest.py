@@ -52,7 +52,6 @@ carries a different id at each org and cannot be joined on it.
 from __future__ import annotations
 
 import base64
-import copy
 import datetime as _dt
 import hashlib
 import math
@@ -251,7 +250,6 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
             "mcp_unhealthy_servers",
             "stale_team_names",
             "stale_skill_names",
-            "work_safety_v1",
             "friction_v1",
         }
     )
@@ -261,7 +259,11 @@ _TRACE_RECORD_OPTIONAL_KEYS: Final = (
     | _TRACE_SMALL_COUNT_FIELDS
     | _TRACE_BOOL_FIELDS
 )
-_TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
+# Deliberately NOT an enrichment: a model/environment mapping cannot inject
+# evidence and a legacy projection may not strip or repair a witness.
+_TRACE_RECORD_KEYS: Final = (
+    _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS | {"work_safety_v1"}
+)
 # Only keys added after agent-server 7c73938d; trace attribution, counters
 # and the estimated total already worked on that server.
 _TRACE_ENRICHMENT_KEYS: Final = frozenset(
@@ -1109,10 +1111,6 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
-        if key == "work_safety_v1":
-            if _valid_trace_optional_field(key, value):
-                clean[key] = copy.deepcopy(dict(value))
-            continue
         if key == "friction_v1":
             if _friction.validate_friction_v1(value):
                 clean[key] = dict(value)
@@ -1203,7 +1201,14 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
         done.update(path)
     if len(canonical_json(list(spans))) > _TRACE_MAX_BYTES:
         return False
-    for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
+    if "work_safety_v1" in record:
+        from .work_safety import validated
+
+        if validated(record["work_safety_v1"]) is None or not _valid_trace_optional_field(
+            "work_safety_v1", record["work_safety_v1"]
+        ):
+            return False
+    for opt_key in keys & _TRACE_RECORD_OPTIONAL_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
     return _valid_cost_split(record)
@@ -1412,9 +1417,7 @@ def sign(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
 def trace_for_upload(trace: Mapping[str, Any]) -> dict[str, Any]:
     """Repair newly invalid optional fields from old queued rows, without changing IDs."""
     entry = dict(trace)
-    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label", "work_safety_v1"}) & (
-        entry.keys()
-    ):
+    for key in (_TRACE_ENRICHMENT_KEYS | {"model_id", "team_label"}) & (entry.keys()):
         if not _valid_trace_optional_field(key, entry[key]):
             del entry[key]
     if all(
@@ -1492,6 +1495,15 @@ def build_trace_payload(
             "outcome": trace["outcome"],
             "spans": [dict(s) for s in trace["spans"]],
         }
+        if "work_safety_v1" in trace:
+            from .work_safety import validated
+
+            evidence = validated(trace["work_safety_v1"])
+            if evidence is None or namespace_epoch is None:
+                raise ValueError("signed work safety requires valid evidence and namespace_epoch")
+            # Fresh containers: nested counters cannot mutate between validation
+            # and signing via the queue row or a producer's mutable dictionary.
+            entry["work_safety_v1"] = evidence.wire()
         for opt_key in sorted(_TRACE_RECORD_OPTIONAL_KEYS):
             if opt_key in trace:
                 val = trace[opt_key]
@@ -1503,8 +1515,6 @@ def build_trace_payload(
                     entry[opt_key] = [dict(item) for item in val]
                 elif opt_key in ("stale_team_names", "stale_skill_names"):
                     entry[opt_key] = list(val)
-                elif opt_key == "work_safety_v1":
-                    entry[opt_key] = copy.deepcopy(dict(val))
                 elif opt_key == "friction_v1":
                     entry[opt_key] = dict(val)
                 else:

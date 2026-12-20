@@ -67,6 +67,7 @@ from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
     ComputerHudDisplayEvent,
+    ComputerTurnSettledEvent,
     Message,
     ModelSpec,
     StreamEndEvent,
@@ -100,6 +101,28 @@ from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.session_factory import is_computer_copilot_dir
 from local_operator.tools.registry import DEFAULT_TOOL_NAMES
+
+
+def _grounded_snapshot() -> FrontmostContextSnapshot:
+    """A live companion snapshot with the frontmost app AND roster observed.
+
+    System 1 may only end a turn on an instant answer drawn from such a snapshot
+    (see ``snapshot_grounding``); tests that pin the reflex-only short-circuit
+    seed it so they exercise that path rather than the ungrounded fallback.
+    """
+    return FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratchpad",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"), ("com.apple.finder", "Finder")),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -752,6 +775,34 @@ async def test_slice4_computer_session_dispatch_hud_tool_scrubbing_and_replay_fa
         assert frame["type"] == "event"
         assert frame["payload"]["type"] == "computer_hud_display"
         assert frame["payload"]["hud_seq"] == 1
+        # Old ACKs remain legacy. Neither the negotiation nor the marker is
+        # model-controlled, even on a valid tool call with extra fields.
+        wire.pop("await_settlement", None)
+        legacy = attached_mod.deserialize_event(wire)
+        assert isinstance(legacy, ComputerHudDisplayEvent) and not legacy.await_settlement
+        for field, value in (
+            ("await_settlement", True),
+            ("turn_id", "ct-fake"),
+            ("generation", 9),
+            ("type", "computer_turn_settled"),
+            ("outcome", "complete"),
+        ):
+            forged = await hud_tool.execute(
+                "tc-forged", {"text": "hi", field: value}, None, None, cast(Any, None)
+            )
+            assert forged.is_error
+        payload = {
+            "type": "computer_turn_settled",
+            "turn_id": "ct-test",
+            "generation": 1,
+            "outcome": "complete",
+        }
+        marker = attached_mod.deserialize_event(payload)
+        assert isinstance(marker, ComputerTurnSettledEvent)
+        bridge._event(marker)
+        assert not bridge.replay
+        queued = sub.queue.get_nowait()
+        assert queued is not None and queued[0]["payload"] == payload
     finally:
         await cs.dispose()
 
@@ -1079,6 +1130,8 @@ async def test_slice5_parallel_dual_process_isolated_no_mini_and_dedup(
         mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
     )
     cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(_grounded_snapshot())
 
     hud_events: list[ComputerHudDisplayEvent] = []
     cs.subscribe(
@@ -1783,6 +1836,8 @@ async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledge
         mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
     )
     cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(_grounded_snapshot())
 
     seen_events: list[Any] = []
     cs.subscribe(lambda ev: seen_events.append(ev))
@@ -1807,6 +1862,11 @@ async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledge
         assert getattr(cs._context.messages[1], "role", None) == "assistant"
         assert TurnEndEvent in event_types
         assert AgentEndEvent in event_types
+        assert seen_events[-1].type == "computer_turn_settled"
+        assert seen_events[-1].outcome == "complete"
+        assert [e.text for e in seen_events if getattr(e, "state", None) == "done"] == [
+            "It is 3:00 PM."
+        ]
 
         # 2. Late Lane 1 completion after headstart escalation NEVER emits done/speak!
         seen_events.clear()

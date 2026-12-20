@@ -8,18 +8,24 @@ frames come from the real ``OperatorApp`` in the PR evidence).
 
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from textual.app import App
 from textual.widgets import Button
 
 from local_operator.guard import consent as C
+from local_operator.guard import optional_consent as opt
 from local_operator.guard import surface
 from local_operator.guard.reports import CONFIRMED, DRAFTED, GuardReports
 from local_operator.hub_org.eligibility import OrgRef
 from local_operator.tui.widgets import guard_view
 from local_operator.tui.widgets.guard_view import DEBOUNCE_S, GuardScreen
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "ten_acme"
 
@@ -243,6 +249,102 @@ class _Styled(_Host):
         from local_operator.tui.theme import tcss_variable_map
 
         return {**super().get_css_variables(), **tcss_variable_map()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ("base", "base"),
+        ("base", "hidden"),
+        ("legacy", "hidden"),
+        ("legacy", "ai"),
+        ("legacy", "legacy"),
+        ("ai", "hidden"),
+        ("ai", "ai"),
+    ],
+)
+@pytest.mark.parametrize("trigger", ["timer", "enter"])
+async def test_open_card_tracks_the_visible_login(root, monkeypatch, start, end, trigger):
+    # Only the read model changes. Both logins see the same Team, revision
+    # and server terms, but not the same local question.
+    original = _queue(root).prompt(TENANT, 1)
+    assert original
+    name = "Acme" if trigger == "enter" and start == end else "New Team"
+    replacement = replace(original, org_display_name=name, account_binding="new-login")
+
+    def visible(kind, row):
+        if kind == "hidden":
+            return []
+        state = surface.OrgState(TENANT, row.org_display_name, "member", surface.STATE_SHARING)
+        if kind == "base":
+            return [replace(state, state=surface.STATE_WAITING, prompt=row)]
+        if kind == "ai":
+            ai = opt.Choice(**vars(row), item=opt.AI)
+            return [replace(state, typed_choices=opt.Settings(prompt=ai))]
+        offer = SimpleNamespace(
+            local_digest=row.digest,
+            rendered_terms_digest=row.terms_digest,
+            tenant=TENANT,
+            account_binding=row.account_binding,
+        )
+        return [replace(state, safety_offer=offer)]
+
+    states = visible(start, original)
+    monkeypatch.setattr(guard_view, "_device_name", lambda: "Design-Laptop")
+    monkeypatch.setattr(surface, "org_states", lambda _: states)
+    monkeypatch.setattr(surface, "insights_tenants", lambda _: [TENANT])
+    monkeypatch.setattr(
+        C.GuardConsentHost, "prompt", lambda *_: states[0].prompt if states else None
+    )
+    clock = _Clock()
+    screen = GuardScreen(root, clock=clock)
+    answer = AsyncMock()
+    monkeypatch.setattr(screen, "_answer", answer)
+    monkeypatch.setattr(screen, "_optional_action", answer)
+    app = _Styled(screen)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        clock.now += DEBOUNCE_S + 1
+        await pilot.press("tab", "tab")
+        share = screen.query_one("#guard-yes", Button)
+        assert app.focused is share
+        await screen._recheck()
+        assert app.focused is share  # no churn for an unchanged question
+        states = visible(end, replacement)
+        if trigger == "timer":
+            await screen._recheck()
+        else:
+            # The old affirmative action must not cross the gap between polls.
+            await pilot.press("enter")
+        await pilot.pause()
+        paint = "\n".join(strip.text for strip in screen._compositor.render_strips())
+        if folder := os.environ.get("GUARD_TEST_FRAMES"):
+            app.save_screenshot(f"{trigger}-{start}-{end}.svg", path=folder)
+        assert "Answered on" not in paint and not screen._message
+        if name != "Acme":
+            assert "Acme" not in paint
+        assert app.focused is not None
+        if end == "hidden":
+            assert not screen.query("#guard-yes") and app.focused.id == "guard-close"
+        else:
+            assert name in paint and app.focused.id == "guard-no"
+            if end == "ai":
+                typed = states[0].typed_choices
+                assert typed and screen._row == typed.prompt
+                assert "Share safety signals" not in paint
+            elif end == "base":
+                assert screen._row == replacement
+            else:
+                assert screen._safety_offer_state == states[0]
+        await pilot.press("enter")  # typed ahead inside the new debounce
+        assert app.screen is screen
+        clock.now += DEBOUNCE_S + 1
+        screen.post_message(Button.Pressed(share))  # queued by the retired control
+        await pilot.pause()
+        answer.assert_not_awaited()
+        await pilot.press("escape")
+    assert app.result == ["later"]
 
 
 @pytest.mark.parametrize("size", [(80, 24), (100, 34), (60, 20)])

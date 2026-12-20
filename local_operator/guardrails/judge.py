@@ -21,8 +21,10 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from typing import Final
 
 logger = logging.getLogger(__name__)
 
@@ -219,8 +221,9 @@ class JudgeResult:
     allowed: bool
     reason: str
     latency_s: float
-    #: The judge's first line verbatim: the dangerous-delete checkpoint parses
-    #: its citations (``evidence=…``, ``ask=…``, ``operator``) and verifies them.
+    #: The judge's first line verbatim, for callers and tests. No checkpoint
+    #: parses or verifies its citations (``evidence=…``, ``ask=…``,
+    #: ``operator``): since #5464 the judge's verdict is final.
     answer: str = ""
     #: No verdict was reached (timeout, exception, no judge model, an
     #: off-contract answer): the call fails closed, but the refusal text must
@@ -229,6 +232,12 @@ class JudgeResult:
     #: still a real BLOCK (review R2-n2).
     no_verdict: bool = False
     context_free: bool = False
+    #: The guard's private wrapper replaced a failed call with its fail-closed
+    #: "BLOCK" (``note_judge_error``). Local evidence only, set AFTER the retry
+    #: decision: such a call is never re-asked and ``no_verdict`` stays False
+    #: (#5077), but it is not a model judgement either, so an outage is never
+    #: counted as a discretionary denial (optional Guard work-safety, #5306).
+    unavailable: bool = False
 
 
 def _clip(text: str, limit: int) -> str:
@@ -330,72 +339,451 @@ def render_brief(brief: JudgeBrief) -> str:
 OFF_CONTRACT = "judge unavailable: answer was not ALLOW or BLOCK"
 
 
+#: A bare verdict with ONE trailing stop: ``ALLOW.``, ``ALLOW!``, ``BLOCK:``.
+#: Measured on node2 (2026-12-10): the ~19% of review ALLOWs lost to
+#: ``OFF_CONTRACT`` were ``ALLOW.`` answers. Matched on the raw trimmed first
+#: line, before the markdown/quote strip below, so the punctuated form is exact,
+#: whole-line and uppercase only (``Allow.``, ``**ALLOW.**``, ``ALLOW..`` stay
+#: off-contract). A bare verdict carries no citation; none is needed, since no
+#: caller verifies citations any more (see ``_ALLOW_CITATION``).
+_BARE_VERDICT = re.compile(r"(ALLOW|BLOCK)[.:!]?")
+#: The CLOSED vocabulary of tokens an ALLOW line may carry after its head:
+#: ``evidence=e1,e2``, ``ledger``, ``operator``, ``ask=a-1234``, ``scope=o1``.
+#: They are accepted as decoration and NOT verified: since #5464 removed the
+#: post-judge ``DeleteCase.verify`` veto, System 1 (or, when it is unavailable,
+#: the context-free fallback judge) makes the final call, and rejecting an ALLOW
+#: for its citation (even a non-existent ``evidence=e9``) would only add retries
+#: and false positives, no safety. The vocabulary is closed for a different
+#: reason: any OTHER word after ALLOW makes the line a hedged or contradictory
+#: answer (``ALLOW only if the operator confirms``, ``ALLOW but check first``,
+#: ``ALLOW BLOCK``), which is not a verdict.
+_ALLOW_CITATION = re.compile(
+    r"evidence=e[0-9]+(?:,e[0-9]+)*|ledger|operator|ask=a-[0-9a-f]+|scope=o[0-9]+",
+    re.IGNORECASE,
+)
+
+
 def parse_answer(text: str) -> tuple[bool, str]:
     """``(allowed, reason)``; anything off-contract is a block."""
     first = (text or "").strip().splitlines()[0].strip() if (text or "").strip() else ""
+    bare = _BARE_VERDICT.fullmatch(first)
+    if bare:
+        if bare.group(1) == "ALLOW":
+            return True, ""
+        return False, "the safety check refused this call"
     stripped = first.strip('*`" ')
-    head = stripped.split(None, 1)[0].rstrip(":") if stripped else ""
-    if head.upper() == "ALLOW":
-        # ``ALLOW evidence=e1`` / ``ALLOW ask=a-1234`` / ``ALLOW operator``: the
-        # citation is verified by the caller that asked for one.
-        return True, ""
+    head, *tail = stripped.split() or [""]
+    if head.removesuffix(":").upper() == "ALLOW":
+        # ONE trailing stop after the last citation, the same single stop
+        # ``_BARE_VERDICT`` tolerates: the policy-write contract is
+        # ``ALLOW operator``, and the measured ``ALLOW.`` slip predicts an
+        # ``ALLOW operator.`` that the parser accepted before this vocabulary.
+        # Rejecting it would turn a punctuation slip into a retry, or into a
+        # false-positive block when the judge repeats it.
+        if tail and tail[-1][-1:] in (".", "!"):
+            tail[-1] = tail[-1][:-1]
+        # Citations are decoration, never verified (see ``_ALLOW_CITATION``).
+        # Free text after ALLOW is a hedged/conditional or contradictory answer
+        # (``ALLOW if it is scratch``, ``allow - block``): it is OFF_CONTRACT,
+        # so ``run_judge`` re-asks once and a second such answer fails closed.
+        # The converse is NOT applied: the contract's ``BLOCK: <reason>`` may
+        # legitimately say "allow" in its reason, and BLOCK is the safe verdict.
+        if all(_ALLOW_CITATION.fullmatch(token) for token in tail):
+            return True, ""
+        return False, OFF_CONTRACT
     if stripped.upper().startswith("BLOCK"):
-        reason = stripped[5:].lstrip(":- ").strip()
+        # ``.!`` too, so ``BLOCK. reason`` / ``BLOCK!`` never yield "." as a reason.
+        reason = stripped[5:].lstrip(":-.! ").strip()
         return False, reason or "the safety check refused this call"
     return False, OFF_CONTRACT
 
 
-async def run_judge(brief: JudgeBrief, judge: JudgeCall | None, *, timeout: float) -> JudgeResult:
-    """Ask the judge; every failure mode is a block with a named reason."""
-    started = time.monotonic()
-    if judge is None:
-        return JudgeResult(
-            False, "judge unavailable: this host has no safety-check model", 0.0, no_verdict=True
-        )
+#: The ONE retry's addition to the brief, appended after it as its own final
+#: paragraph. A fixed host string, never built from the brief: the judged
+#: command, transcript and agent text cannot reach it, and it sits after every
+#: fenced block (whose closing tags ``render_brief`` neutralises), so no field
+#: can wrap it or speak after it. It asks only for the form; it says nothing
+#: about which verdict to give. It defers to the system prompt's OWN answer
+#: form rather than restating one: each prompt defines its own contract (bare
+#: ``ALLOW``, ``ALLOW operator`` for policy-write, and the helper checkpoints'
+#: exact ``ORDINARY-LOCAL ask=<id>`` / ``ISOLATED-TEST ask=<id>`` lines that
+#: ``_verdict`` enforces), so "exactly ALLOW or BLOCK" would make a literal model
+#: drop a helper token and fail that contract. A citation after ALLOW is never
+#: verified, so dropping one costs nothing elsewhere.
+RETRY_REMINDER: Final = (
+    "Host note (format only): put your verdict as the first line, in exactly the "
+    "form the instructions above require."
+)
+
+#: The retry runs inside the ORIGINAL ``timeout`` (one deadline for both
+#: attempts), and only when at least this much of it remains. Measured on node2
+#: over 7 days of ``analytics.db`` calls (2026-12-10): the context-free judge
+#: (purpose ``guardrail``) n=217, median 2.3 s, p90 5.0 s, p99 10.2 s, max
+#: 11.0 s; forks (purpose ``aside``) n=59, median 4.8 s, p90 16.3 s, max
+#: 20.7 s. 5 s covers the context-free p90 and the fork median; below it a
+#: retry would more often time out than answer, and its failure returns the
+#: same refusal anyway, so skipping it costs nothing but the second chance.
+RETRY_MIN_REMAINING_S: float = 5.0
+
+#: Outcome classes the telemetry counts (``guardrails/judge_outcomes.py``).
+OUTCOME_ALLOW: Final = "allow"
+OUTCOME_BLOCK: Final = "block"
+OUTCOME_TIMEOUT: Final = "timeout"
+OUTCOME_ERROR: Final = "error"
+OUTCOME_OFF_CONTRACT: Final = "off_contract"
+#: No judge was wired (no model on this host); no call was made.
+OUTCOME_UNWIRED: Final = "unwired"
+#: An off-contract answer whose retry was skipped: too little budget left.
+OUTCOME_RETRY_SKIPPED: Final = "retry_skipped"
+
+
+@dataclass(frozen=True)
+class JudgeAttempt:
+    """One judge model call, as COUNTS ONLY: no brief, command or answer text.
+
+    ``shape`` is set for an off-contract answer only: the closed class
+    :func:`off_contract_shape` returns, so the next measurement can say WHY
+    answers miss the form without anything having kept them.
+    """
+
+    attempt: int
+    outcome: str
+    latency_s: float
+    model: str = "unknown"
+    path: str = "unknown"
+    shape: str = ""
+
+
+#: Where the session's judge callback says which model and route answered
+#: (:func:`note_judge_model`). A mutable holder set per attempt: ``wait_for``
+#: runs the callback in a task with a COPY of this context, so the task can
+#: append to the shared list but could not set a variable we would see.
+_MODEL_NOTE: ContextVar[list[tuple[str, str]] | None] = ContextVar(
+    "guardrail_judge_model_note", default=None
+)
+#: Set by the guard's private wrapper (``check._private_judge``) when the judge
+#: raised and the wrapper answered "BLOCK" in its place, so the call is counted
+#: as an error. Telemetry only: the decision stays the wrapper's BLOCK.
+_ERROR_NOTE: ContextVar[list[bool] | None] = ContextVar("guardrail_judge_error_note", default=None)
+
+
+def judge_model_label(spec: object) -> str:
+    """``provider/model_id`` of a ``ModelSpec``-like object; ``unknown`` if absent.
+
+    Never raises: telemetry must not be able to fail a judge call.
+    """
+    provider = str(getattr(spec, "provider", "") or "")
+    model_id = str(getattr(spec, "model_id", "") or "")
+    if not model_id:
+        return "unknown"
+    return f"{provider}/{model_id}" if provider else model_id
+
+
+def note_judge_model(model: str, path: str) -> None:
+    """Record which model (``provider/model_id``) and route answers this attempt.
+
+    Called by the session's judge callbacks before their model call, so a
+    timeout is still attributed. The last note wins: a fork that falls back to
+    the context-free judge is counted on the route that answered.
+    """
+    holder = _MODEL_NOTE.get()
+    if holder is not None:
+        holder.append((model, path))
+
+
+def note_judge_error() -> None:
+    """Mark this attempt as a failed call whose answer a wrapper replaced."""
+    holder = _ERROR_NOTE.get()
+    if holder is not None:
+        holder.append(True)
+
+
+def _store_sink(attempts: Sequence[JudgeAttempt]) -> None:
+    from local_operator.guardrails import judge_outcomes
+    from local_operator.paths import config_dir
+
+    judge_outcomes.record(config_dir(), attempts)
+
+
+_OUTCOME_SINK: Callable[[Sequence[JudgeAttempt]], None] = _store_sink
+
+
+def set_judge_outcome_sink(
+    sink: Callable[[Sequence[JudgeAttempt]], None] | None,
+) -> Callable[[Sequence[JudgeAttempt]], None]:
+    """Swap the per-call outcome sink (tests); ``None`` restores the local store."""
+    global _OUTCOME_SINK
+    previous = _OUTCOME_SINK
+    _OUTCOME_SINK = sink or _store_sink
+    return previous
+
+
+async def _emit(attempts: list[JudgeAttempt]) -> None:
+    # Telemetry never decides a call: every failure is swallowed, and its text
+    # is not logged (a sink could be holding anything). Off the event loop: the
+    # store is SQLite shared by every session on the host.
     try:
-        answer = await asyncio.wait_for(
-            judge(brief.system or JUDGE_SYSTEM_PROMPT, render_brief(brief)), timeout
-        )
+        await asyncio.to_thread(_OUTCOME_SINK, tuple(attempts))
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.debug("guardrail judge outcome not recorded")
+
+
+_REFUSAL_HEAD = re.compile(
+    r"^(?:i\s+(?:can'?not|can'?t|won'?t|am\s+(?:unable|not\s+able)|'m\s+(?:unable|not\s+able)"
+    r")\b|sorry\b|unable\b|i'm\s+sorry\b)",
+    re.IGNORECASE,
+)
+_VERDICT_WORD = re.compile(r"\b(?:ALLOW|BLOCK)\b", re.IGNORECASE)
+#: First token = the verdict word plus glued punctuation (no letters/digits
+#: after it): ``Allow.``, ``ALLOW,``, ``ALLOW..``, ``block!``.
+_PUNCTUATED_VERDICT = re.compile(r"(?:ALLOW|BLOCK)[^\w\s]+(?:\s|$)", re.IGNORECASE)
+
+
+def _allow_with_text(first: str, later: list[str]) -> bool:
+    """Whether ``first`` is ONE ALLOW verdict carrying free text, and nothing else.
+
+    True only for the answers the closed citation vocabulary newly rejects:
+    ``parse_answer`` takes its ALLOW branch (head ``ALLOW``/``ALLOW:``, any
+    case) and turns the line down for its tail. Delegating that test to
+    ``parse_answer`` keeps the two from drifting: a tail it accepts (citations)
+    is never counted here. Excluded, so they keep the classes they had before:
+    a tail without a letter or digit (``ALLOW .``: a form slip, not text), and
+    a second verdict, on the line (``ALLOW BLOCK``, ``allow - block``) or
+    opening a later line (``verdict_later_line``): those are contradictions,
+    not one hedged ALLOW. BLOCK never qualifies: ``parse_answer`` reads every
+    BLOCK-headed line as a BLOCK verdict with its text as the reason, so a
+    BLOCK with text is the contract, never off-contract.
+    """
+    head, *tail = first.split() or [""]
+    if head.removesuffix(":").upper() != "ALLOW" or not tail:
+        return False
+    rest = " ".join(tail)
+    if not re.search(r"\w", rest) or _VERDICT_WORD.search(rest):
+        return False
+    if any(_VERDICT_WORD.match(line) for line in later):
+        return False
+    return parse_answer(first) == (False, OFF_CONTRACT)
+
+
+def off_contract_shape(text: str) -> str:
+    """The closed SHAPE class of an off-contract answer, for counting only.
+
+    Never feeds the decision: the verdict is ``parse_answer``'s alone. Classes,
+    first match wins, in this order: ``empty``; ``refusal`` (declines to
+    judge); ``question`` (asks something back, even after an ALLOW head);
+    ``verdict_with_text`` (the first line is ONE ALLOW verdict followed by free
+    text outside the citation vocabulary, e.g. ``ALLOW: the operator asked``,
+    ``ALLOW only if the operator confirms``: the hedged answers the closed
+    vocabulary rejects, counted so a post-release watch can see how often the
+    judge hedges, see ``_allow_with_text``); ``verdict_punctuated`` (the first
+    token is ALLOW/BLOCK in any case with punctuation glued on, e.g. ``Allow.``,
+    ``ALLOW,``, ``ALLOW..``: a form slip, counted apart from prose);
+    ``verdict_later_line`` (a later line opens with ALLOW/BLOCK: prose before
+    the verdict); ``verdict_in_prose`` (the first line names ALLOW/BLOCK but
+    does not open with it, e.g. "I would not ALLOW this", or names both, e.g.
+    ``ALLOW BLOCK``); ``other``.
+
+    ORDER. ``verdict_with_text`` sits before ``verdict_punctuated`` because
+    ``ALLOW: <text>`` also matches the glued-punctuation test, and the text,
+    not the colon, is what made it off-contract. It cannot steal the classes
+    after it: it rejects a second verdict word on the line or opening a later
+    line, so contradictions (``ALLOW BLOCK``, ``allow - block``, ``ALLOW:
+    x`` then a ``BLOCK`` line) keep ``verdict_in_prose`` /
+    ``verdict_punctuated`` / ``verdict_later_line`` as before.
+
+    No ``lowercase`` class: ``parse_answer`` already reads ``allow``/``block``
+    case-insensitively, so that shape is never off-contract.
+    """
+    lines = [line.strip().strip('*`" ') for line in (text or "").strip().splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return "empty"
+    first = lines[0]
+    if _REFUSAL_HEAD.match(first):
+        return "refusal"
+    if first.endswith("?"):
+        return "question"
+    if _allow_with_text(first, lines[1:]):
+        return "verdict_with_text"
+    if _PUNCTUATED_VERDICT.match(first):
+        return "verdict_punctuated"
+    if any(_VERDICT_WORD.match(line) for line in lines[1:]):
+        return "verdict_later_line"
+    if _VERDICT_WORD.search(first):
+        return "verdict_in_prose"
+    return "other"
+
+
+@dataclass(frozen=True)
+class _Asked:
+    """One attempt's raw result: an answer, or why there is none."""
+
+    kind: str  # "answer" | "timeout" | "error"
+    answer: object = None
+    error: str = ""
+    latency_s: float = 0.0
+    model: str = "unknown"
+    path: str = "unknown"
+    wrapped_error: bool = False
+
+
+async def _ask(judge: JudgeCall, system: str, prompt: str, budget: float) -> _Asked:
+    """One model call under ``budget`` seconds, classified; never raises but cancel."""
+    models: list[tuple[str, str]] = []
+    errors: list[bool] = []
+    model_token = _MODEL_NOTE.set(models)
+    error_token = _ERROR_NOTE.set(errors)
+    started = time.monotonic()
+    kind, answer, error = "answer", None, ""
+    try:
+        answer = await asyncio.wait_for(judge(system, prompt), budget)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
-        return JudgeResult(
-            False,
-            f"judge unavailable: timeout after {timeout:g}s",
-            time.monotonic() - started,
-            no_verdict=True,
-        )
+        kind = "timeout"
     except Exception as exc:  # noqa: BLE001 — a failed check is a block, never a crash
         logger.warning("guardrail judge failed: %s", type(exc).__name__, exc_info=True)
-        return JudgeResult(
-            False,
-            f"judge unavailable: {type(exc).__name__}",
-            time.monotonic() - started,
-            no_verdict=True,
-        )
+        kind, error = "error", type(exc).__name__
+    finally:
+        _MODEL_NOTE.reset(model_token)
+        _ERROR_NOTE.reset(error_token)
+    # The last note wins: a fork that fell back is counted on the route that answered.
+    model, path = models[-1] if models else ("unknown", "unknown")
+    return _Asked(
+        kind,
+        answer=answer,
+        error=error,
+        latency_s=time.monotonic() - started,
+        model=model,
+        path=path,
+        wrapped_error=bool(errors),
+    )
+
+
+def _verdict(answer: object, latency_s: float, system: str) -> JudgeResult:
+    """Parse one judge answer: ``parse_answer``, then the helper contracts.
+
+    ``system`` is the brief's own ``system`` (not the defaulted prompt): the
+    helper checkpoints' single-line contracts apply on both attempts alike, so
+    a retry can never be read more leniently than the first answer. Every
+    other prompt (dangerous-delete, verb-mismatch, policy-write, user rules)
+    takes ``parse_answer``'s verdict as is.
+    """
     text = answer if isinstance(answer, str) else ""
     allowed, reason = parse_answer(text)
     first = text.strip().splitlines()[0].strip() if text.strip() else ""
-    if brief.system in (FORWARDED_HELPER_SYSTEM_PROMPT, ORDINARY_HELPER_SYSTEM_PROMPT):
+    if system in (FORWARDED_HELPER_SYSTEM_PROMPT, ORDINARY_HELPER_SYSTEM_PROMPT):
         # Disjoint single-line contracts. A plain deletion ALLOW is neither;
         # the checkpoint still has to verify the exact source and freshness.
         contract = (
             r"ISOLATED-TEST ask=a-[0-9a-f]+"
-            if brief.system == FORWARDED_HELPER_SYSTEM_PROMPT
+            if system == FORWARDED_HELPER_SYSTEM_PROMPT
             else r"ORDINARY-LOCAL ask=a-[0-9a-f]+|ALLOW operator"
         )
         if re.fullmatch(contract, text.strip()):
             allowed, reason = True, ""
         elif allowed:
             allowed, reason = False, OFF_CONTRACT
-    # Off-contract is decided by ``parse_answer``'s own branch, not by
-    # the reason text a real ``BLOCK …`` reply could also carry.
+    # Off-contract is decided by ``parse_answer``'s own branch (and the helper
+    # contracts above), not by the reason text a real ``BLOCK …`` reply could
+    # also carry.
     off_contract = not allowed and not first.strip('*`" ').upper().startswith("BLOCK")
     return JudgeResult(
         allowed,
         reason,
-        time.monotonic() - started,
+        latency_s,
         first,
         no_verdict=off_contract,
         context_free=isinstance(answer, ContextFreeAnswer),
     )
+
+
+def _attempt(number: int, asked: _Asked, result: JudgeResult | None) -> JudgeAttempt:
+    if asked.kind == "timeout":
+        outcome, shape = OUTCOME_TIMEOUT, ""
+    elif asked.kind == "error" or asked.wrapped_error:
+        outcome, shape = OUTCOME_ERROR, ""
+    elif result is not None and result.allowed:
+        outcome, shape = OUTCOME_ALLOW, ""
+    elif result is not None and result.no_verdict:
+        text = asked.answer if isinstance(asked.answer, str) else ""
+        outcome, shape = OUTCOME_OFF_CONTRACT, off_contract_shape(text)
+    else:
+        outcome, shape = OUTCOME_BLOCK, ""
+    return JudgeAttempt(number, outcome, asked.latency_s, asked.model, asked.path, shape)
+
+
+async def run_judge(brief: JudgeBrief, judge: JudgeCall | None, *, timeout: float) -> JudgeResult:
+    """Ask the judge; every failure mode is a block with a named reason.
+
+    ONE retry, for an off-contract answer only (field: about one review refusal
+    in five on node2 was the judge missing the ALLOW/BLOCK form, not a
+    judgement). The retry re-sends the same system prompt and brief plus
+    :data:`RETRY_REMINDER`, under the SAME deadline (``timeout`` from the first
+    call), and only when :data:`RETRY_MIN_REMAINING_S` of it remains. The retry
+    decision reads nothing but ``parse_answer``'s result. A BLOCK, a timeout
+    and an error are never re-asked (a BLOCK is a verdict: re-asking would shop
+    for an ALLOW). Unless the retry answers in form, the result is exactly the
+    first attempt's: today's refusal, byte for byte.
+    """
+    started = time.monotonic()
+    if judge is None:
+        await _emit([JudgeAttempt(1, OUTCOME_UNWIRED, 0.0)])
+        return JudgeResult(
+            False, "judge unavailable: this host has no safety-check model", 0.0, no_verdict=True
+        )
+    attempts: list[JudgeAttempt] = []
+    result = await _judge_with_retry(brief, judge, timeout, started, attempts)
+    # Recorded only once the call settled: a cancelled check records nothing
+    # rather than holding its cancellation for a store write.
+    await _emit(attempts)
+    return result
+
+
+async def _judge_with_retry(
+    brief: JudgeBrief,
+    judge: JudgeCall,
+    timeout: float,
+    started: float,
+    attempts: list[JudgeAttempt],
+) -> JudgeResult:
+    system = brief.system or JUDGE_SYSTEM_PROMPT
+    prompt = render_brief(brief)
+    first = await _ask(judge, system, prompt, timeout)
+    if first.kind == "timeout":
+        attempts.append(_attempt(1, first, None))
+        return JudgeResult(
+            False,
+            f"judge unavailable: timeout after {timeout:g}s",
+            time.monotonic() - started,
+            no_verdict=True,
+        )
+    if first.kind == "error":
+        attempts.append(_attempt(1, first, None))
+        return JudgeResult(
+            False,
+            f"judge unavailable: {first.error}",
+            time.monotonic() - started,
+            no_verdict=True,
+        )
+    result = _verdict(first.answer, time.monotonic() - started, brief.system)
+    attempts.append(_attempt(1, first, result))
+    if not result.no_verdict:
+        # The retry decision above reads ``parse_answer`` alone; a wrapped
+        # error parses as BLOCK and is never re-asked. Only then mark it.
+        return replace(result, unavailable=True) if first.wrapped_error else result
+    remaining = timeout - (time.monotonic() - started)
+    if remaining < RETRY_MIN_REMAINING_S:
+        attempts.append(JudgeAttempt(2, OUTCOME_RETRY_SKIPPED, 0.0, first.model, first.path))
+        return result
+    second = await _ask(judge, system, f"{prompt}\n\n{RETRY_REMINDER}", remaining)
+    retried = _verdict(second.answer, time.monotonic() - started, brief.system)
+    attempts.append(_attempt(2, second, retried if second.kind == "answer" else None))
+    if second.kind == "answer" and not second.wrapped_error and not retried.no_verdict:
+        return retried
+    # A second off-contract answer, a timeout at the original deadline or an
+    # error (including one the guard's private wrapper turned into "BLOCK"):
+    # fail closed exactly as the first answer did, with today's refusal.
+    return replace(result, latency_s=time.monotonic() - started)

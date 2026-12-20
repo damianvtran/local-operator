@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from local_operator.web_search.providers import (
     LEG_MODE,
     PROVIDERS,
     ChainLeg,
+    ProviderBands,
     provider_refusal,
     resolve_provider_bands,
     resolve_providers,
@@ -174,9 +176,6 @@ def reset_round_robin_for_tests() -> None:
         _ROUND_ROBIN_OFFSET = 0
 
 
-TavilyOAuthSearch = Callable[[str, int], Awaitable[SearchResponse]]
-
-
 def _tainted_refusal() -> str:
     from local_operator.harness.bridge_egress import SEARCH_PROVIDER_REFUSAL
 
@@ -201,7 +200,6 @@ class WebSearchService:
         config_dir: Path | None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
-        tavily_oauth_search: TavilyOAuthSearch | None = None,
         io: WebReadIO | None = None,
         restrict_to: frozenset[str] | None = None,
     ) -> None:
@@ -219,7 +217,6 @@ class WebSearchService:
         #: read ``config_dir`` off it (PR2b).
         self.config_dir = config_dir
         self.transport = transport
-        self.tavily_oauth_search = tavily_oauth_search
         self.io = io
 
     def resolve(self) -> list[SearchProviderId]:
@@ -263,15 +260,14 @@ class WebSearchService:
         if self.restrict_to is not None:
             allowed = self.restrict_to
             restricted = [
-                leg for leg in self._unrestricted_candidates() if str(leg.provider) in allowed
+                leg for leg in self._unrestricted_candidates(bands) if str(leg.provider) in allowed
             ]
             if not restricted:
                 raise RuntimeError(_tainted_refusal())
             return restricted
-        return self._unrestricted_candidates()
+        return self._unrestricted_candidates(bands)
 
-    def _unrestricted_candidates(self) -> list[ChainLeg]:
-        bands = resolve_provider_bands(self.settings, self.config_dir)
+    def _unrestricted_candidates(self, bands: ProviderBands) -> list[ChainLeg]:
         # ONE rotating free pool: the listed free legs in their listed order, then
         # the auto-joined free band. Rotating only the auto band pinned the first
         # attempt to providers[0] on every install (round-1 M1/Q1/D2/U1).
@@ -332,25 +328,6 @@ class WebSearchService:
             for leg in candidates:
                 provider_id = leg.provider
                 label = leg.label
-                # The OAuth MCP delegate is Tavily's FREE tier on the user's own
-                # account, so it runs on the free leg only -- never in front of
-                # the keyed leg in the API_KEY band.
-                if (
-                    provider_id == "tavily"
-                    and leg.band in ("rotate", "fallback")
-                    and self.tavily_oauth_search is not None
-                ):
-                    try:
-                        oauth_response = await self.tavily_oauth_search(clean_query, limit)
-                    except Exception as error:
-                        # OAuth MCP is an optional higher-trust transport. Its
-                        # failure must not suppress Tavily's keyless/API path.
-                        failures.append(f"tavily OAuth MCP: {error}")
-                    else:
-                        if oauth_response.sources or (oauth_response.answer or "").strip():
-                            oauth_response.failures = list(failures)
-                            return oauth_response
-                        failures.append("tavily OAuth MCP: returned no results")
                 if not leg.mode:
                     # Kept INSIDE the loop on purpose: a provider the user LISTED but
                     # that has no usable credential stays in the chain and reports
@@ -372,20 +349,33 @@ class WebSearchService:
                 # the free leg of a keyed provider must not spend the key.
                 token = LEG_MODE.set(leg.mode)
                 try:
-                    response = await PROVIDERS[provider_id].search(
-                        client,
-                        self.config_dir,
-                        self.settings,
-                        clean_query,
-                        limit,
-                    )
+                    if leg.mode == "oauth-mcp":
+                        from local_operator.web_search.oauth import search
+
+                        async with asyncio.timeout(self.settings.timeout_seconds):
+                            response = await search(
+                                provider_id, self.config_dir, clean_query, limit
+                            )
+                    else:
+                        response = await PROVIDERS[provider_id].search(
+                            client, self.config_dir, self.settings, clean_query, limit
+                        )
                 except Exception as error:  # one provider failure is the fallback trigger
                     # `str(error) or type(error).__name__`: a transport error whose
                     # message is empty -- httpx.ReadTimeout is the one that happens --
                     # used to render as a bare `exa: ` in the digest and, once the
                     # lead moved to the last leg, as an empty LEAD sentence in the
                     # cropped card (round-2 N4/Q2-2, round-1 Q3).
-                    failures.append(f"{label}: {str(error) or type(error).__name__}")
+                    # SDK exceptions can contain registration responses, bearer
+                    # headers or callback parameters. Never render them.
+                    if leg.mode == "oauth-mcp":
+                        message = web_search_copy.native_no_credential(
+                            vendor=PROVIDERS[provider_id].label
+                        )
+                        reason = render(message.code, message.params, locale="en")
+                    else:
+                        reason = str(error)
+                    failures.append(f"{label}: {reason or type(error).__name__}")
                     continue
                 finally:
                     LEG_MODE.reset(token)

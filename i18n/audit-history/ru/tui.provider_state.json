@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "tui.provider_state",
-  "history_sha256": "9defc262cb3bb5c9b1180d38d9181a3c742400081d016e00d7085118b9d18350",
+  "history_sha256": "f9f12d2e9f0e3069e8e74405e355a72b6be174cfbc0a1e153730a9c39efc298d",
   "entries": [
     {
       "locale": "ru",
@@ -62,6 +62,51 @@
       },
       "status": "passed",
       "note": "i18n/audits/evidence/ru/tui.provider_state/ru22B/record.json; independent B 5/5 lexical; no styled/native/eligibility approval"
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.provider_state",
+      "source_sha256": "bcb38c87f3f5ab482c263bc5b430f7e0b9e45f1573b788ab106ff84031457690",
+      "context_sha256": "9f2481b4f230c8bd49e8e1a29061d64890eb3ba8755db5cbf57ca329263a86fe",
+      "target_sha256": "45749b0e175f489ac259068dffe7f765c86daa4c6a5e654edae29e80f25f19a0",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), Slice S4a (feat/org-mfa-s4-hooks) over base cb85b5a08e6. 4 new keys (mfa_enrollment_required[_generic], mfa_reauth_required[_generic]); 5 pre-existing keys byte-identical to cb85b5a08e6. Plain-language two-step verification term used; placeholders, Radient brand, literal /login radient & lop login radient commands, and local-operator-ui localized Sign in to Radient Desktop CTA preserved verbatim. NFC & zero manual bidi control characters verified. Independent i18n-auditor pass NOT completed; status stays translated (never self-audited) until an independent auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "ru",
+      "namespace": "tui.provider_state",
+      "source_sha256": "bcb38c87f3f5ab482c263bc5b430f7e0b9e45f1573b788ab106ff84031457690",
+      "context_sha256": "9f2481b4f230c8bd49e8e1a29061d64890eb3ba8755db5cbf57ca329263a86fe",
+      "target_sha256": "45749b0e175f489ac259068dffe7f765c86daa4c6a5e654edae29e80f25f19a0",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent consolidated Wave 1 pass; did not author English source or translator bytes)",
+        "session": "e9081c0e-db1b-4cf9-b6e6-a653a896f57a",
+        "model": "unknown (not exposed in subagent session context)",
+        "fallback": "none observed",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave 1 audit (base cb85b5a08e6): 4 new org-MFA banner keys passed, 0 findings. Plain-language 2-step terms, {org_name} and /login radient, style/RTL/bidi isolation verified; 5 prior keys unchanged. Single LLM audit."
     }
   ]
 }

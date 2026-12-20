@@ -2932,8 +2932,10 @@ class ToolContext(BaseModel):
     #: the exact command the operator must have typed, it answers
     #: whether THIS run's own operator turn asked for it, and which entry did.
     #: For tool ops that act AS the human owner. ``None`` (SDK hosts, children
-    #: built without a session) is a refusal, never a permission.
-    owner_turn_witness: Callable[[str], Any] | None = Field(default=None, exclude=True, repr=False)
+    #: built without a session) is a refusal, never a permission. A transfer
+    #: may pass a second argument, the host-read ``TransferSnapshot`` its
+    #: plain-language binding is checked against (never authority by itself).
+    owner_turn_witness: Callable[..., Any] | None = Field(default=None, exclude=True, repr=False)
     # Session-named variables behind the list_variables / read_variable tools.
     # Values are never baked into the prompt; the model lists names and reads
     # single values on demand. ``None`` degrades those tools to the process
@@ -4423,6 +4425,22 @@ class ComputerHudDisplayEvent(AgentEvent[Literal["computer_hud_display"]]):
     generation: int = 0
     hud_seq: int = 0
     source: ComputerHudSource = "system2"
+    # Only host-issued initial/steer ACKs opt into the live completion fence.
+    # Missing/false preserves the legacy generic-end behavior on older peers.
+    await_settlement: bool = False
+
+
+class ComputerTurnSettledEvent(AgentEvent[Literal["computer_turn_settled"]]):
+    """Live-only boundary after Computer HUD delivery, not a display update.
+
+    The generic step/run boundaries can precede both tool continuations and
+    the final HUD card. Match the latest negotiated ACK, including a steer.
+    """
+
+    type: Literal["computer_turn_settled"] = "computer_turn_settled"
+    turn_id: str = Field(min_length=1)
+    generation: int = Field(gt=0, strict=True)
+    outcome: Literal["complete", "stopped"]
 
 
 class ComputerWorkerEscalationEvent(AgentEvent[Literal["computer_worker_escalation"]]):

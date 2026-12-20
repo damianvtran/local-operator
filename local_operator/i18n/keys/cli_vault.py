@@ -113,6 +113,10 @@ def status_not_connected() -> Msg:
     return Msg("cli.vault.status_not_connected", {})
 
 
+def status_transfers_signin(*, command: str) -> Msg:
+    return Msg("cli.vault.status_transfers_signin", {"command": command})
+
+
 def store_error() -> Msg:
     return Msg("cli.vault.store_error", {})
 
@@ -215,6 +219,22 @@ def title(*, org: str) -> Msg:
 
 def title_bare() -> Msg:
     return Msg("cli.vault.title_bare", {})
+
+
+def transfer_sent_body(*, name: str, recipient: str) -> Msg:
+    return Msg("cli.vault.transfer_sent_body", {"name": name, "recipient": recipient})
+
+
+def transfer_sent_title() -> Msg:
+    return Msg("cli.vault.transfer_sent_title", {})
+
+
+def transfer_setup_body(*, command: str) -> Msg:
+    return Msg("cli.vault.transfer_setup_body", {"command": command})
+
+
+def transfer_setup_title() -> Msg:
+    return Msg("cli.vault.transfer_setup_title", {})
 
 
 def unavailable() -> Msg:

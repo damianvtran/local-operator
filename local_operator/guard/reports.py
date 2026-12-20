@@ -86,9 +86,10 @@ _DDL: Final = (
 class GuardReportRefused(Exception):
     """A report operation was refused; nothing was drafted, confirmed or sent."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, org_name: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.org_name = org_name
 
 
 @dataclass(frozen=True)
@@ -600,6 +601,21 @@ def send_settings_report(
                     k: v for k, v in action_payload.items() if k not in ("team_label", "model_id")
                 }
                 continue
+            if getattr(exc, "status_code", None) == 403 and code in (
+                "org_mfa_enrollment_required",
+                "org_mfa_reauth_required",
+            ):
+                from local_operator.providers.failover import org_mfa_guidance
+                from local_operator.providers.oauth.callback_server import (
+                    extract_org_mfa_org_name,
+                )
+
+                mfa_org = extract_org_mfa_org_name(getattr(exc, "details", None))
+                raise GuardReportRefused(
+                    code,
+                    org_mfa_guidance(code, org_name=mfa_org, surface="wire", locale="en"),
+                    org_name=mfa_org,
+                ) from None
             raise GuardReportRefused(code, "Could not create Guard report action.") from None
         break
 
@@ -679,6 +695,21 @@ def send_settings_report(
         consume_res = client.guard_consume_report_action_v2(consume_envelope)
     except Exception as exc:  # noqa: BLE001
         code = str(getattr(exc, "code", "") or "guard_report_consume_failed")
+        if getattr(exc, "status_code", None) == 403 and code in (
+            "org_mfa_enrollment_required",
+            "org_mfa_reauth_required",
+        ):
+            from local_operator.providers.failover import org_mfa_guidance
+            from local_operator.providers.oauth.callback_server import (
+                extract_org_mfa_org_name,
+            )
+
+            mfa_org = extract_org_mfa_org_name(getattr(exc, "details", None))
+            raise GuardReportRefused(
+                code,
+                org_mfa_guidance(code, org_name=mfa_org, surface="wire", locale="en"),
+                org_name=mfa_org,
+            ) from None
         raise GuardReportRefused(code, "Could not send Guard report.") from None
 
     if not isinstance(consume_res, Mapping) or not isinstance(consume_res.get("receipt_id"), str):

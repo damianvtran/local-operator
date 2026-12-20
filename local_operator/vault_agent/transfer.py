@@ -2,20 +2,28 @@
 
 The model supplies two selectors, never authority. All identifiers come from
 trusted host state, a fresh directory, the reservation and signed evidence.
+The owner may ask in plain language ("send Ben the OpenAI key"); the session's
+witness binds that row to the selectors (``harness.owner_turn.decide_transfer``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import sqlite3
 import unicodedata
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from local_operator.harness.owner_turn import OwnerTurnWitness, transfer_command
+from local_operator.harness.owner_turn import (
+    REASON_PLAIN_UNVERIFIED,
+    OwnerTurnWitness,
+    TransferSnapshot,
+    transfer_command,
+)
 from local_operator.harness.types import AbortSignal, ToolContext
 from local_operator.paths import config_dir
 from local_operator.secrets.access import open_store
@@ -25,7 +33,23 @@ from local_operator.team_bridge.host import admission_refusal, outbound_tool_fen
 
 from . import crypto, transfer_wire, wire
 from .transfer_client import Device, TransferClient
-from .transfer_wire import Party, Route, TransferError, digest, domain, require, scalar
+from .transfer_wire import (
+    Party,
+    Route,
+    TransferError,
+    Verifier,
+    digest,
+    domain,
+    require,
+    scalar,
+)
+
+logger = logging.getLogger(__name__)
+
+#: ``TransferError.refused_at`` (set by ``TransferClient.request``) when the
+#: Authority denied ``share/prepare`` with a 403: its recipient check, which a
+#: teammate without a transfer device fails. Nothing was posted by then.
+PREPARE_REFUSED = "prepare"
 
 
 def available(context: ToolContext | None) -> bool:
@@ -45,6 +69,51 @@ def available(context: ToolContext | None) -> bool:
         and bool(context.session_id)
         and runtime.session_id == context.session_id
         and device.owner == runtime.owner
+    )
+
+
+def owner_request_plausible(context: ToolContext | None, args: dict[str, Any]) -> bool:
+    """Could this call be the operator's own send request? Local facts only.
+
+    For remedy copy, never for authority. With no device here, ``send`` stops at
+    ``available`` before any owner-turn check, so a "sign in, then ask again"
+    remedy would otherwise reach a peer/bridge-driven turn, a job or a child
+    session and tell it the operator asked. This applies the exact gates the
+    real send would apply first, minus the device: ``available``'s session
+    shape (top level, no job, a host witness, the runtime bound to this
+    session), no Team Bridge content presented this turn (``guard``), and
+    phase 1's witness verdict for the canonical command (``decide_transfer``:
+    every provenance/taint refusal, a later trigger, or a latest typed row
+    that cannot be a request for this name and person fails it). No new
+    heuristic: a call failing here would also fail ``send`` before any network.
+    """
+    if not isinstance(context, ToolContext):
+        return False
+    runtime = context.bridge_runtime
+    owner_turn = context.owner_turn_witness
+    if (
+        runtime is None
+        or context.ancestor_session_ids
+        or context.job_id is not None
+        or not callable(owner_turn)
+        or not context.session_id
+        or getattr(runtime, "session_id", None) != context.session_id
+        or getattr(runtime, "bridge_input_presented", True)
+    ):
+        return False
+    name, recipient = args.get("name"), args.get("recipient")
+    if type(name) is not str or type(recipient) is not str:
+        return False
+    command = f"send {name} to {recipient}'s agent"
+    if transfer_command(command) != ("transfer", name, recipient) or is_reserved_secret_name(name):
+        return False
+    try:
+        verdict = owner_turn(command)
+    except Exception:  # noqa: BLE001 -- an unreadable witness is "not asked"
+        logger.debug("transfer remedy: owner-turn witness unreadable", exc_info=True)
+        return False
+    return isinstance(verdict, OwnerTurnWitness) and (
+        verdict.ok or verdict.reason == REASON_PLAIN_UNVERIFIED
     )
 
 
@@ -130,7 +199,10 @@ class _Outbox:
             require(updated.rowcount == 1)
 
 
-async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal | None) -> str:
+async def send(
+    context: ToolContext, args: dict[str, Any], signal: AbortSignal | None
+) -> tuple[str, str]:
+    """Publish one copy; return ``(transfer_id, recipient display label)``."""
     if not available(context):
         raise TransferError("transfer_unavailable")
     require(set(args) == {"op", "name", "recipient"} and args["op"] == "transfer")
@@ -156,20 +228,30 @@ async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal |
         raise TransferError("transfer_unavailable")
     if owner_turn is None:
         raise TransferError("owner_request_required")
+
+    def witnessed(verdict: object) -> bool:
+        return (
+            isinstance(verdict, OwnerTurnWitness)
+            and verdict.ok
+            and bool(verdict.entry_id)
+            and type(verdict.admission) is int
+            and verdict.admission > 0
+        )
+
+    # Phase 1: the exact typed command, from local facts only (no network).
     witness = owner_turn(command)
-    if not (
-        isinstance(witness, OwnerTurnWitness)
-        and witness.ok
-        and witness.entry_id
-        and type(witness.admission) is int
-        and witness.admission > 0
-    ):
-        raise TransferError("owner_request_required")
+    # What every guard() re-asks and must get back unchanged. Before phase 2
+    # has a witness it pins phase 1's own refusal verdict: a new taint,
+    # trigger or typed row in the meantime is a change, so it refuses.
+    pinned: tuple[TransferSnapshot | None, object] = (None, witness)
+
+    def ask(snapshot: TransferSnapshot | None) -> Any:
+        return owner_turn(command) if snapshot is None else owner_turn(command, snapshot)
 
     def guard() -> None:
         if (
             context.owner_turn_witness is not owner_turn
-            or owner_turn(command) != witness
+            or ask(pinned[0]) != pinned[1]
             or context.session_id != session
             or not available(context)
             or context.bridge_runtime is not runtime
@@ -185,16 +267,60 @@ async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal |
         ):
             raise TransferError("transfer_refused")
 
+    if not witnessed(witness) and not (
+        isinstance(witness, OwnerTurnWitness) and witness.reason == REASON_PLAIN_UNVERIFIED
+    ):
+        # A provenance/taint refusal, or a latest row that cannot be a plain
+        # request for this name and person: spend no network on it.
+        raise TransferError("owner_request_required")
     relay = TransferClient(client, device, guard)
-    # Claim this validated entry before even the first source lookup. A failed
+    snapshot: TransferSnapshot | None = None
+    members: list[dict[str, Any]] | None = None
+    bootstrapped: tuple[Verifier, Party] | None = None
+    if not witnessed(witness):
+        # Phase 2: the operator asked in their own words. Read the directory
+        # and the store listing's METADATA so the witness can bind that row to
+        # exactly this credential and this person. ``list`` is the same
+        # enumeration the agent's own ``secret list`` uses: names are sealed
+        # with their records, so it authenticates each one inside the store,
+        # but it returns, audits and logs no value. Nothing is reserved,
+        # pinned or read (``get``) before the witness answers, so a refusal
+        # here has moved nothing.
+        bootstrapped = await relay.bootstrap(base)
+        members = await relay.directory()
+        records = await asyncio.to_thread(lambda: open_store(base).list())
+        snapshot = TransferSnapshot(
+            name=name,
+            recipient=recipient,
+            labels=_labels(members),
+            secrets=tuple(
+                (record.name, record.description)
+                for record in records
+                if not is_reserved_secret_name(record.name)
+            ),
+            reserved=tuple(
+                record.name for record in records if is_reserved_secret_name(record.name)
+            ),
+        )
+        del records
+        witness = ask(snapshot)
+        if not witnessed(witness):
+            raise TransferError("owner_request_required")
+        pinned = (snapshot, witness)
+        guard()
+    # Claim this validated entry before the first source lookup. A failed
     # read or directory wait must not let a second call pin a replacement row.
     outbox = _Outbox(base, session, witness)
     # Bind the encrypted record at entry before any network wait. Never use
     # describe/prepare_delete here: even their metadata path opens the value.
     revision = await asyncio.to_thread(lambda: open_store(base).revision(name))
     require(revision.kind == "string")
-    verifier, actor = await relay.bootstrap(base)
-    account, bep = _recipient(await relay.directory(), actor, recipient)
+    verifier, actor = bootstrapped or await relay.bootstrap(base)
+    # A plain-language request resolves against the SAME directory its
+    # witness was decided on; the exact command reads a fresh one.
+    account, bep = _recipient(
+        members if members is not None else await relay.directory(), actor, recipient
+    )
     op = outbox.operation
     conversation = await relay.dm(actor, account, bep, session)
     reservation = await relay.bridge(
@@ -230,7 +356,13 @@ async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal |
     transfer_id, key = verifier.upload_key(ticket, actor=actor, intent=intent)
     # A rename, rebind, homonym or withdrawal during prepare is a veto, never
     # a reason to re-resolve onto a different recipient in the same operation.
-    require(_recipient(await relay.directory(), actor, recipient) == (account, bep))
+    fresh = await relay.directory()
+    require(_recipient(fresh, actor, recipient) == (account, bep))
+    if snapshot is not None:
+        # The same holds for the plain-language binding: a new first-name
+        # homonym or label now extending into the request vetoes the send.
+        require(ask(replace(snapshot, labels=_labels(fresh))) == witness)
+    del fresh
     outbox.mark(transfer_id, "ready")
     store = await asyncio.to_thread(open_store, base)
     relay.check()
@@ -293,4 +425,44 @@ async def send(context: ToolContext, args: dict[str, Any], signal: AbortSignal |
         route, ticket, pending, seal_digest=seal_digest, commit=commit, published=published
     )
     outbox.mark(transfer_id, "published")
-    return transfer_id
+    await _notify_sent(base, session, transfer_id, name, recipient)
+    return transfer_id, recipient
+
+
+def _labels(members: list[dict[str, Any]]) -> tuple[str, ...]:
+    # One entry per member, unfiltered: a disabled or invited homonym still
+    # makes a first name ambiguous. A non-string label fails closed.
+    labels = tuple(person["display_label"] for person in members)
+    require(all(isinstance(label, str) for label in labels))
+    return labels
+
+
+async def _notify_sent(
+    base: Path, session: str, transfer_id: str, name: str, recipient: str
+) -> None:
+    """Tell the owner what left, once; metadata only, never the value.
+
+    No confirmation card guards a transfer, so this inbox notice is the
+    owner's after-the-fact record of it. It is chrome: a failed write must not
+    turn a published transfer into an error the model might "retry". The key
+    is the transfer id, so a repeated write collapses into the same item.
+    """
+
+    def write() -> None:
+        from local_operator.i18n.keys import cli_vault as _k
+        from local_operator.i18n.text import tr
+        from local_operator.notifications.store import NotificationStore
+
+        t = tr("cli.vault")
+        NotificationStore(base).notify(
+            session,
+            title=t(_k.transfer_sent_title()),
+            body_md=t(_k.transfer_sent_body(name=name, recipient=recipient)),
+            priority="normal",
+            key=f"vault-transfer:{transfer_id}",
+        )
+
+    try:
+        await asyncio.to_thread(write)
+    except Exception:  # noqa: BLE001 -- a notice is chrome; the transfer stands
+        logger.info("vault transfer: sent notice unrecorded code=notify_failed")

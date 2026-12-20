@@ -101,9 +101,15 @@ def _consent_record(root: Path, approval_id: str) -> dict[str, Any]:
         raise _not_found()
     try:
         record = approvals.load_record(approval_id, root=root)
+        if record.get("kind") == consent_op.OP:
+            consent_op.require_current(record, root)
     except (MeshRefusal, OSError, ValueError):
         raise _not_found() from None
     if record.get("kind") != consent_op.OP:
+        raise _not_found()
+    # The phone understands only the original disclosure. Never let a same-revision
+    # optional card reach the legacy decline or signature paths.
+    if (record.get("what") or {}).get(consent_op.OP, {}).get("version") != 1:
         raise _not_found()
     return record
 
@@ -356,7 +362,7 @@ def decline(root: Path, approval_id: str) -> dict[str, Any]:
         row = host.prompt(tenant, int(facts["collection_rev"]))
         if row is None or row.approval_id != approval_id:
             raise not_waiting
-        host.decline(tenant, row.collection_rev, surface="mobile")
+        host.decline(tenant, row.collection_rev, surface="mobile", expected_digest=row.digest)
         queue_declined = True
     except GuardConsentRefused:
         # Lost the race: an accept claimed or settled the row between the read above and the

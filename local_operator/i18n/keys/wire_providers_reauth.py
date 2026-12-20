@@ -9,6 +9,54 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def desktop_org_mfa_enrollment_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.desktop_org_mfa_enrollment_required", {"org_name": org_name})
+
+
+def desktop_org_mfa_enrollment_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.desktop_org_mfa_enrollment_required_generic", {})
+
+
+def desktop_org_mfa_reauth_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.desktop_org_mfa_reauth_required", {"org_name": org_name})
+
+
+def desktop_org_mfa_reauth_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.desktop_org_mfa_reauth_required_generic", {})
+
+
+def mfa_enrollment_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.mfa_enrollment_required", {"org_name": org_name})
+
+
+def mfa_enrollment_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.mfa_enrollment_required_generic", {})
+
+
+def mfa_reauth_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.mfa_reauth_required", {"org_name": org_name})
+
+
+def mfa_reauth_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.mfa_reauth_required_generic", {})
+
+
+def org_mfa_enrollment_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.org_mfa_enrollment_required", {"org_name": org_name})
+
+
+def org_mfa_enrollment_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.org_mfa_enrollment_required_generic", {})
+
+
+def org_mfa_reauth_required(*, org_name: str) -> Msg:
+    return Msg("wire.providers.reauth.org_mfa_reauth_required", {"org_name": org_name})
+
+
+def org_mfa_reauth_required_generic() -> Msg:
+    return Msg("wire.providers.reauth.org_mfa_reauth_required_generic", {})
+
+
 def partial_sign_out(*, total: str, label: str, identity: str, provider: str) -> Msg:
     return Msg(
         "wire.providers.reauth.partial_sign_out",
@@ -22,6 +70,14 @@ def session_policy(*, label: str, provider: str) -> Msg:
 
 def sign_in_expired(*, label: str, provider: str) -> Msg:
     return Msg("wire.providers.reauth.sign_in_expired", {"label": label, "provider": provider})
+
+
+def status_mfa_enrollment_required() -> Msg:
+    return Msg("wire.providers.reauth.status_mfa_enrollment_required", {})
+
+
+def status_mfa_reauth_required() -> Msg:
+    return Msg("wire.providers.reauth.status_mfa_reauth_required", {})
 
 
 def status_session_policy() -> Msg:

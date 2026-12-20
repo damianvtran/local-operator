@@ -41,6 +41,7 @@ from local_operator.teams import TeamRegistry
 from local_operator.tools import builtin, guard_tool
 from local_operator.tools.eval import build_eval_tool
 from tests.unit.guard import test_guard_work_only_launch as fixture
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = fixture.ORG_A
 ACCOUNT = fixture.ACCOUNT
@@ -474,7 +475,7 @@ async def test_eval_verb_mismatch_review_basis_and_fail_closed(tmp_path: Path) -
     assert evidence.basis(eval_tool, EVAL, prior_blocked) is None
 
     async def allowing_judge(_system: str, _prompt: str) -> str:
-        return "ALLOW: operator explicitly requested this action."
+        return "ALLOW"
 
     allowed = await check_tool_call(
         "eval",

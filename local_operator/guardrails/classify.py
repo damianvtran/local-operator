@@ -42,6 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from local_operator.guardrails import expansion_tripwire
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
     Creation,
@@ -104,6 +105,9 @@ class RankedTarget:
     hold_conditions: tuple[str, ...] = ()
     #: A lifted ignored-only hold still needs the live-holder settlement check.
     cleanup_consent: bool = False
+    #: Display only: exact registration and an open change on a single plain
+    #: removal. The legacy route can emit the same reason without that proof.
+    registered_open_worktree: str | None = None
 
     @property
     def path(self) -> str:
@@ -3338,7 +3342,7 @@ def _rank_target(
             return strict
     plain_activity: WorktreeActivity | None = None
     if exact_cleanup and target.worktree_remove and not target.forced:
-        plain = _exact_plain_cleanup(target, path, prot, session_id, env)
+        plain = _exact_plain_cleanup(target, path, prot, session_id, env, single_literal_cleanup)
         if isinstance(plain, RankedTarget):
             return plain
         plain_activity = plain
@@ -4592,7 +4596,12 @@ def _cleanup_git_env_known(env: Mapping[str, str]) -> bool:
 
 
 def _exact_plain_cleanup(
-    target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
+    target: Target,
+    path: str,
+    prot: _Protected,
+    session_id: str,
+    env: Mapping[str, str],
+    single_literal_cleanup: bool,
 ) -> RankedTarget | WorktreeActivity | None:
     """Rank exact plain cleanup, or pass its forge observation to legacy ranking."""
     from local_operator.guardrails import provenance as prov
@@ -4626,6 +4635,7 @@ def _exact_plain_cleanup(
             Risk.CRITICAL,
             f"branch {activity.branch} has open {activity.pr_ref}; "
             f"finish or close it first ({facts})",
+            registered_open_worktree=path if single_literal_cleanup else None,
         )
     if state == "open PR/MR could not be ruled out":
         # A durable ref alone does not establish that a PR is closed. Keep
@@ -5498,6 +5508,37 @@ def classify_bash(
     session_id: str = "",
 ) -> Verdict:
     """Rank a bash command. Pure parse: the command is never executed."""
+    verdict = _classify_bash_text(
+        command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
+    )
+    # Final, separate pass (stopgap ahead of the general expansion-body walk,
+    # docs/design/guard-expansion-walk.md): it only ever RAISES a tier, so it
+    # cannot weaken anything the resolver above already ranked.
+    if verdict.risk is Risk.LOW:
+        scan = expansion_tripwire.scan(command)
+        if scan.fires:
+            # No path to name: the delete sits in text the walker never
+            # examined, so a judge reviews the whole command (as for an opaque
+            # reason). ``check.build_delete_case`` carries this reason into the
+            # judge's facts and the preview (review R1-m2).
+            verdict = dataclasses.replace(
+                verdict,
+                risk=Risk.HIGH,
+                reasons=[*verdict.reasons, scan.reason],
+                warnings=[],
+            )
+    return verdict
+
+
+def _classify_bash_text(
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    scratchpad: str | None,
+    session_id: str,
+) -> Verdict:
+    """The resolver's ranking of ``command`` (``classify_bash`` minus its final checks)."""
     home = env.get("HOME") or os.path.expanduser("~")
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain

@@ -32,8 +32,11 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote, urlsplit
+
+if TYPE_CHECKING:
+    from .optional_consent import Settings
 
 _INSIGHTS_RECEIPT_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _INSIGHTS_OPEN_PATH_RE: Final = re.compile(r"^/guard/open/[A-Za-z0-9_.-]{1,128}$")
@@ -131,6 +134,16 @@ class OrgState:
     safety_active: bool = False
     #: True when a local work_safety withdrawal is committed and awaiting server confirmation.
     safety_withdraw_pending: bool = False
+    #: Typed settings own both choices, including when neither is currently active.
+    typed_choices: Settings | None = None
+
+    @property
+    def can_withdraw_safety(self) -> bool:
+        # Only the compatibility owner can queue a stop without a descriptor.
+        return not self.safety_withdraw_pending and (
+            self.safety_withdrawal is not None
+            or (self.typed_choices is None and self.safety_active)
+        )
 
 
 def one_line(text: str) -> str:
@@ -493,10 +506,12 @@ def org_states(config_dir: Path | str) -> list[OrgState]:
     if not orgs:
         return []
     from local_operator.guard.consent import GuardConsentHost, guard_consent_path
+    from local_operator.guard.optional_consent import SAFETY, OptionalConsent, Settings
 
     if not guard_consent_path(config_dir).is_file():
         return []
     host = GuardConsentHost(config_dir, transport=None)
+    optional = OptionalConsent(host)
     pending = {row.tenant: row for row in host.pending()}
     revoke_pending = _revoke_pending_tenants(host)
     states: list[OrgState] = []
@@ -529,6 +544,12 @@ def org_states(config_dir: Path | str) -> list[OrgState]:
             state = OrgState(tenant, _asked_name(host, tenant) or name, org.role, STATE_WILL_ASK)
         else:
             continue  # this org never raised Guard for this member
+        # Use one owner for both the indicator and its stop. A damaged typed
+        # snapshot cannot hide a base stop or fall back to a second ledger.
+        try:
+            typed = optional.owned_settings(tenant)
+        except Exception:  # noqa: BLE001
+            typed = Settings()
         states.append(
             OrgState(
                 state.tenant,
@@ -539,10 +560,19 @@ def org_states(config_dir: Path | str) -> list[OrgState]:
                 state.prompt,
                 _last_answer_surface(host, tenant),
                 state.since,
-                safety_offer=host.optional_offer(tenant),
-                safety_withdrawal=host.optional_withdrawal(tenant),
-                safety_active=host.active_optional_grant(tenant) is not None,
-                safety_withdraw_pending=host.optional_withdraw_pending(tenant),
+                safety_offer=host.optional_offer(tenant) if typed is None else None,
+                safety_withdrawal=(
+                    host.optional_withdrawal(tenant)
+                    if typed is None
+                    else next((stop for stop in typed.stops if stop.item == SAFETY), None)
+                ),
+                safety_active=(
+                    host.active_optional_grant(tenant) is not None
+                    if typed is None
+                    else typed.authority is not None
+                ),
+                safety_withdraw_pending=typed is None and host.optional_withdraw_pending(tenant),
+                typed_choices=typed,
             )
         )
     return states
@@ -558,7 +588,13 @@ def _sticky_origin(host: Any, tenant: str) -> tuple[str, float]:
 
 def _ever_asked(host: Any, tenant: str) -> bool:
     try:
-        return bool(host._rows("SELECT 1 FROM prompts WHERE tenant = ? LIMIT 1", (tenant,)))
+        # A hidden pending prompt from another login is not a prior answer.
+        return bool(
+            host._rows(
+                "SELECT 1 FROM prompts WHERE tenant = ? AND decided_via IS NOT NULL LIMIT 1",
+                (tenant,),
+            )
+        )
     except Exception:  # noqa: BLE001
         return False
 
@@ -566,7 +602,7 @@ def _ever_asked(host: Any, tenant: str) -> bool:
 def _asked_name(host: Any, tenant: str) -> str:
     try:
         rows = host._rows(
-            "SELECT org_display_name FROM prompts WHERE tenant = ?"
+            "SELECT org_display_name FROM prompts WHERE tenant = ? AND decided_via IS NOT NULL"
             " ORDER BY collection_rev DESC LIMIT 1",
             (tenant,),
         )

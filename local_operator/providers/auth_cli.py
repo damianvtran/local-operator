@@ -23,6 +23,7 @@ from local_operator.providers.oauth.callback_server import (
     LoginCallbacks,
     LoginCancelledError,
     LoginDeferredError,
+    LoginDeniedError,
     LoginError,
 )
 from local_operator.providers.registry import (
@@ -985,6 +986,12 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
+        if isinstance(exc, LoginDeniedError):
+            # Browser-side ?error=access_denied (user canceled consent or
+            # backed out of inline MFA setup): show neutral cancel copy without
+            # the "Login failed:" prefix or claiming MFA setup failed.
+            print(_t_cli(_cli_login_keys.denied()))
+            return 1
         if getattr(exc, "has_cta", False):
             print(str(exc))
         else:
@@ -1024,6 +1031,12 @@ def run_login(
         if isinstance(exc, LoginCancelledError):
             print(_cancelled_message(definition))
             return 130
+        if isinstance(exc, LoginDeniedError):
+            # Browser-side ?error=access_denied (user canceled consent or
+            # backed out of inline MFA setup): show neutral cancel copy without
+            # the "Login failed:" prefix or claiming MFA setup failed.
+            print(_t_cli(_cli_login_keys.denied()))
+            return 1
         if getattr(exc, "has_cta", False):
             print(str(exc))
         else:
@@ -1369,17 +1382,66 @@ def format_retained_radient_logins(
     ]
 
 
-def _sign_in_required_state(reason: str | None) -> str:
-    """The ``login-status`` state word for a dead grant, in the user's language."""
+def _sign_in_required_state(reason: str | None, *, locale: str | None = None) -> str:
+    """The ``login-status`` state word for a dead grant, in ``locale`` or the resolved language."""
     from local_operator.i18n.keys import wire_providers_reauth as k
-    from local_operator.i18n.messages import render_resolved
+    from local_operator.i18n.messages import render, render_resolved
     from local_operator.providers.oauth.callback_server import (
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        REAUTH_REASON_MFA_REAUTH_REQUIRED,
         REAUTH_REASON_SESSION_POLICY,
     )
 
+    if locale is None:
+        if reason == REAUTH_REASON_SESSION_POLICY:
+            return render_resolved(k.status_session_policy())
+        if reason == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+            return render_resolved(k.status_mfa_enrollment_required())
+        if reason == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+            return render_resolved(k.status_mfa_reauth_required())
+        return render_resolved(k.status_sign_in_required())
     if reason == REAUTH_REASON_SESSION_POLICY:
-        return render_resolved(k.status_session_policy())
-    return render_resolved(k.status_sign_in_required())
+        return render(k.status_session_policy().code, {}, locale=locale)
+    if reason == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+        return render(k.status_mfa_enrollment_required().code, {}, locale=locale)
+    if reason == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+        return render(k.status_mfa_reauth_required().code, {}, locale=locale)
+    return render(k.status_sign_in_required().code, {}, locale=locale)
+
+
+def org_mfa_cli_guidance(code: str, *, org_name: str | None = None) -> str:
+    """Actionable CLI re-login copy for HTTP 403 ``org_mfa_*`` refusals.
+
+    Always names ``lop login radient`` (never slash commands or Desktop buttons)
+    for terminal-first CLI handlers (Bridge, Vault, Org, Tunnels, Remote
+    Compute).
+    """
+    from local_operator.i18n.keys import cli_login
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.providers.oauth.callback_server import (
+        ORG_MFA_ENROLLMENT_REQUIRED_CODE,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        sanitize_org_name,
+    )
+
+    clean_org = sanitize_org_name(org_name)
+    is_enrollment = code in (
+        ORG_MFA_ENROLLMENT_REQUIRED_CODE,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+    )
+    if is_enrollment:
+        message = (
+            cli_login.org_mfa_enrollment_required(org_name=clean_org)
+            if clean_org
+            else cli_login.org_mfa_enrollment_required_generic()
+        )
+    else:
+        message = (
+            cli_login.org_mfa_reauth_required(org_name=clean_org)
+            if clean_org
+            else cli_login.org_mfa_reauth_required_generic()
+        )
+    return render_resolved(message)
 
 
 def change_google_ai_ultra_account(

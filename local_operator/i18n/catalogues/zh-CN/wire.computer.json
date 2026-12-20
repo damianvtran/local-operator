@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "正在打开应用……",
+  "wire.computer.opened": "应用已在前台。",
+  "wire.computer.blocked": "Computer无法打开此应用。",
+  "wire.computer.unverified": "无法确认应用是否已切换到前台。",
+  "wire.computer.interrupted": "已停止"
+}

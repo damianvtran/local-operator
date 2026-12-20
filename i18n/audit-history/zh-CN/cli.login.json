@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.login",
-  "history_sha256": "84b62d73da2805cef439e75cb1c223217c3e3880eaa89c4ea736bdf88540fe7a",
+  "history_sha256": "43136450d91e4912aae1471aef96f01d5ee379818920c21524f162e1ef96dde2",
   "entries": [
     {
       "locale": "zh-CN",
@@ -49,6 +49,51 @@
       },
       "status": "passed",
       "note": "Independent delta audit of zh-CN/cli.login (local_setup_failed_cta) at bed4004d8c8f (unchanged at f0f38b57129d) by i18n-auditor (anthropic/claude-opus-4-6): clean pass, 0 findings."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.login",
+      "source_sha256": "300eb9042fa99cecd9a0cc885828ae5d77658d54b5b11fe7a98aec2b79da1fe3",
+      "context_sha256": "d4bd179c928bc39a2aaddc975cbac0776ccd9b9512608834a1f361243b1417eb",
+      "target_sha256": "9a81fb4d75f358df33a0288204f8422f8f4122b2fd8e7bce47f1437339b277c2",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), Slice S4a (feat/org-mfa-s4-hooks) over base cb85b5a08e6. 5 new keys (denied, org_mfa_enrollment_required[_generic], org_mfa_reauth_required[_generic]); 7 pre-existing keys byte-identical to cb85b5a08e6. Plain-language two-step verification term used; placeholders, Radient brand, literal /login radient & lop login radient commands, and local-operator-ui localized Sign in to Radient Desktop CTA preserved verbatim. NFC & zero manual bidi control characters verified. Independent i18n-auditor pass NOT completed; status stays translated (never self-audited) until an independent auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.login",
+      "source_sha256": "300eb9042fa99cecd9a0cc885828ae5d77658d54b5b11fe7a98aec2b79da1fe3",
+      "context_sha256": "d4bd179c928bc39a2aaddc975cbac0776ccd9b9512608834a1f361243b1417eb",
+      "target_sha256": "9a81fb4d75f358df33a0288204f8422f8f4122b2fd8e7bce47f1437339b277c2",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent consolidated Wave 1 pass; did not author English source or translator bytes)",
+        "session": "e9081c0e-db1b-4cf9-b6e6-a653a896f57a",
+        "model": "unknown (not exposed in subagent session context)",
+        "fallback": "none observed",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave 1 audit (base cb85b5a08e6): 5 new keys (denied + 4 org-MFA) passed, 0 findings. Neutral cancel copy, plain-language 2-step terms, {org_name}/Radient/lop login radient, style/RTL verified; 7 prior keys unchanged. Single LLM audit."
     }
   ]
 }

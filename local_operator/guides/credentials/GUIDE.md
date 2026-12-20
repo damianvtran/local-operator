@@ -325,24 +325,24 @@ to be byte-exact.
 
 ## Sharing a credential with teammates
 
-The long-term store (`secret` tool, `lop secret`, `/credential --persist`) is **this machine only**
-and stays the default. It cannot share a value with a teammate by itself. Pairing your own devices
-(`guide://network`) is different. Radient Vault sharing requires a Radient Team plan (including
-active 30-day free trials). **Vaults** is visible in the Radient console sidebar even without access:
-`https://console.radienthq.com/dashboard/vaults`. Don't infer eligibility or pitch it when unknown.
+The default long-term store (`secret` tool, `lop secret`, `/credential --persist`) is **this machine only**.
+It cannot share a value with a teammate by itself. Pairing your devices (`guide://network`) is different.
+Radient Vault requires a Radient Team plan (including active 30-day free trials). **Vaults** is visible in the Radient
+console sidebar (`https://console.radienthq.com/dashboard/vaults`) even without access. Don't infer eligibility or pitch it when unknown.
 
-On an explicit operator request, check the current tools. Vault reads and blind shares of existing
-credentials are only possible when your tools offer them. Follow the listed `radient-vault` guide
-if available. Share by name with required approvals, never via a raw value. Send only the structured
-reference via Team Bridge; it neither grants access nor proves receipt or use.
+On an explicit operator request, check the current tools. Sending a stored credential to a teammate's agent,
+reading a Vault item, or blind-sharing an existing credential is only possible when your tools offer it.
+Follow the listed `radient-vault` guide if available (it also covers a credential a teammate sent you). Share
+by name, never via a raw value. A Bridge Vault reference neither grants access nor proves receipt.
 
-For readiness, inspect only `lop vault status --json | jq '{state,available,connected,can_share,generation}'`.
-Report the state, not the full output. If signed out, ineligible, unavailable or locally stopped,
-stop and name that condition. If available but tools are absent, check a fresh session on the
-current runtime. Unknown command? Check `lop --version` for an unsupported build. Never call
-hidden operations. A missing grant is different: `connected` doesn't prove write access and native
-`can_share` is not authoritative. Report the blocker; never bypass it or ask for re-entry.
-Never paste the value into a chat, Team Bridge message, PR or shared or committed file.
+Inspect only `lop vault status --json | jq '{state,available,connected,can_share,generation,transfer_state:.transfers.state}'`.
+Report the state, not the full output. If signed out, ineligible for Team or locally stopped, stop and say why.
+For transfers use `transfer_state`, not Vault `available`: `ready` means local setup, not permission.
+`signin_required`: run `lop login radient`; after the operator signs in via browser, ask for a new explicit request.
+Missing (older build), unknown or `unavailable`? No transfer. Never retry or reroute a send, even via a person.
+`enroll_required` is for Vault access only. `connected` doesn't prove write access; native `can_share` isn't authoritative.
+Ready but tool absent? Check a fresh session. Unknown command? Check `lop --version` for an unsupported build.
+Report holds and refusals. No hidden operations, re-entry or values in chat, a Team Bridge message, PR or shared or committed file.
 
 ## Published copies and secret names
 

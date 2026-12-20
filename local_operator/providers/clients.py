@@ -1549,6 +1549,32 @@ def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
         # credential: never flag them as rejected auth or retryable blips.
         auth_error = False
         retryable = False
+    if is_radient and status == 403:
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            ORG_MFA_403_CODES,
+            extract_org_mfa_org_name,
+        )
+
+        top_code = payload.get("code") if isinstance(payload, Mapping) else None
+        mfa_code = (
+            error_code
+            if error_code in ORG_MFA_403_CODES
+            else (top_code if isinstance(top_code, str) and top_code in ORG_MFA_403_CODES else None)
+        )
+        if mfa_code is not None:
+            # Hybrid org-MFA 403 on an unexpired access token: surface exact
+            # re-login guidance (naming /login radient and lop login radient)
+            # instead of raw server prose or generic 403 permission wording.
+            error_code = mfa_code
+            message = org_mfa_guidance(
+                mfa_code,
+                org_name=extract_org_mfa_org_name(payload),
+                surface="wire",
+                locale="en",
+            )
+            auth_error = True
+            retryable = False
     error = ProviderError(
         status,
         message,
@@ -9977,6 +10003,16 @@ class GoogleClient:
         contents: list[dict[str, Any]] = []
         last_tool_result = False
         rendered_call_ids: dict[str, str | None] = {}
+        # The rendered call's NAME, keyed like ``rendered_call_ids``. Gemini's
+        # ``functionResponse.name`` is REQUIRED: an empty string is "missing" to
+        # the proto, and Vertex rejects the WHOLE request with HTTP 400
+        # ``REQUIRED_FIELD_MISSING``. A tool row persisted without
+        # ``tool_name`` (``computer_hud`` results before the fix that named
+        # them) therefore failed every later request of its session -- a
+        # Computer turn ended after one call with nothing on screen. The paired
+        # call is the authoritative name (it is the call the result answers),
+        # so it backfills a nameless row instead of the row bricking history.
+        rendered_call_names: dict[str, str] = {}
         wire_messages = request.wire_messages()
         for message in _without_unrenderable_tool_calls(wire_messages):
             if message.role != "tool":
@@ -9986,6 +10022,7 @@ class GoogleClient:
                 native_calls = [part["functionCall"] for part in native if "functionCall" in part]
                 for call, wire_call in zip(message.tool_calls, native_calls):
                     rendered_call_ids[call.id] = wire_call.get("id")
+                    rendered_call_names[call.id] = str(wire_call.get("name") or call.name or "")
                 contents.append({"role": "model", "parts": native})
                 continue
             # The `if parts or ...` guard below already skips an assistant
@@ -10034,6 +10071,9 @@ class GoogleClient:
                     for call in message.tool_calls
                 ]
                 rendered_call_ids.update((call.id, call.id) for call in message.tool_calls)
+                rendered_call_names.update(
+                    (call.id, call.name or "") for call in message.tool_calls
+                )
                 if _is_gemini_3_or_later(request.model.model_id):
                     # Imported/model-switched history has no valid signature.
                     # Google's documented migration marker avoids a 400 while
@@ -10045,7 +10085,8 @@ class GoogleClient:
                 parts.extend(call_parts)
             if message.role == "tool":
                 response_part: dict[str, Any] = {
-                    "name": message.tool_name or "",
+                    "name": message.tool_name
+                    or rendered_call_names.get(message.tool_call_id or "", ""),
                     "response": {"content": self._tool_response_content(message)},
                 }
                 # Gemini 3 and later (Gemini 4's Neon guide documents the same

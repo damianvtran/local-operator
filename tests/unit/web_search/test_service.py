@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import httpx
 import pytest
 
 from local_operator.web_search.models import (
@@ -137,30 +138,32 @@ async def test_free_pool_rotates_across_the_prefix_and_the_auto_free_band(
 
 
 @pytest.mark.asyncio
-async def test_tavily_oauth_delegate_precedes_direct_transport(tmp_path, monkeypatch) -> None:
-    direct_called = False
+async def test_free_then_oauth_then_key_without_echoing_auth_errors(tmp_path, monkeypatch):
+    from local_operator.web_search import oauth, providers
+
+    calls = []
 
     async def direct(*_args):
-        nonlocal direct_called
-        direct_called = True
+        mode = providers.LEG_MODE.get()
+        calls.append(mode)
+        if mode == "keyless":
+            raise RuntimeError("rate limited")
         return _response("tavily")
 
-    async def oauth(_query: str, _limit: int) -> SearchResponse:
-        response = _response("tavily")
-        response.auth_mode = "oauth-mcp"
-        return response
+    async def login_search(*_args):
+        calls.append("oauth-mcp")
+        raise RuntimeError("private-auth-material")
 
+    monkeypatch.setenv("TAVILY_API_KEY", "synthetic")
+    monkeypatch.setattr(providers, "signed_in_endpoints", lambda base: {"tavily": True})
+    monkeypatch.setattr(oauth, "search", login_search)
     monkeypatch.setitem(PROVIDERS, "tavily", replace(PROVIDERS["tavily"], search=direct))
-    service = WebSearchService(
-        _chain("tavily"),
-        _credentials(tmp_path),
-        tavily_oauth_search=oauth,
-    )
-
-    response = await service.search("query")
-
-    assert response.auth_mode == "oauth-mcp"
-    assert direct_called is False
+    service = WebSearchService(_chain("tavily"), _credentials(tmp_path))
+    response = await service.search("query", forced_provider="tavily")
+    assert calls == ["keyless", "oauth-mcp", "api-key"]
+    assert "private-auth-material" not in response.model_dump_json()
+    assert "tavily (OAuth): " in response.failures[-1]
+    assert "sign in again" in response.failures[-1]
 
 
 @pytest.mark.asyncio
@@ -219,6 +222,77 @@ async def test_forced_provider_must_be_in_the_chain(tmp_path, monkeypatch) -> No
         match=r"cannot serve yet on this install.*search setup brave.*BRAVE_API_KEY",
     ):
         await service.search("query", forced_provider="brave")
+
+
+@pytest.mark.asyncio
+async def test_keenable_without_key_never_dispatches_even_when_named(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Keenable received a query without a key")
+
+    transport = httpx.MockTransport(handler)
+    service = WebSearchService(WebSearchSettings(), _credentials(tmp_path), transport=transport)
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="KEENABLE_API_KEY"):
+        await service.search("query", forced_provider="keenable")
+
+    listed = WebSearchService(_chain("keenable"), _credentials(tmp_path), transport=transport)
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query", forced_provider="keenable")
+    with pytest.raises(RuntimeError, match="not configured"):
+        await listed.search("query")
+
+
+@pytest.mark.asyncio
+async def test_keenable_failure_is_safe_in_a_successful_fallback(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("KEENABLE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("BRAVE_API_KEY", "fallback-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.keenable.ai":
+            content = [{"type": "text", "text": "rejected " + request.headers["x-api-key"]}]
+            return httpx.Response(200, json={"result": {"isError": True, "content": content}})
+        assert request.url.host == "api.search.brave.com"
+        assert "x-api-key" not in request.headers
+        return httpx.Response(200, json={"web": {"results": [{"url": "https://example.org"}]}})
+
+    service = WebSearchService(
+        _chain("keenable", "brave"), _credentials(tmp_path), transport=httpx.MockTransport(handler)
+    )
+    response = await service.search("query")
+    assert response.provider == "brave"
+    assert len(response.failures) == 1
+    assert response.failures[0].endswith("Keenable MCP tool error")
+    assert "synthetic-key" not in response.model_dump_json()
+
+
+def test_keenable_joins_only_the_metered_band_and_respects_priority_and_exclusion(
+    tmp_path, monkeypatch
+) -> None:
+    from local_operator.web_search.providers import free_pool, resolve_provider_bands
+
+    credentials = _credentials(tmp_path)
+    settings = WebSearchSettings()
+    monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+    default_free = free_pool(settings, credentials)
+    monkeypatch.setenv("BRAVE_API_KEY", "test-brave")
+    monkeypatch.setenv("KEENABLE_API_KEY", "test-keenable")
+    assert free_pool(settings, credentials) == default_free
+    bands = resolve_provider_bands(settings, credentials)
+    assert [(leg.band, leg.mode) for leg in bands.legs() if leg.provider == "keenable"] == [
+        ("metered", "api-key")
+    ]
+    service = WebSearchService(settings, credentials)
+    assert service.candidates("keenable") == ["keenable"]
+    settings.providers = ["keenable", "brave"]
+    bands = resolve_provider_bands(settings, credentials)
+    assert [leg.provider for leg in bands.metered[:2]] == ["keenable", "brave"]
+    assert all(leg.provider != "keenable" for leg in bands.prefix)
+    settings.excluded_providers = ["keenable"]
+    assert "keenable" not in service.resolve()
+    with pytest.raises(RuntimeError, match="excluded"):
+        service.candidates("keenable")
 
 
 @pytest.mark.asyncio
