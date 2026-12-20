@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -2629,7 +2630,8 @@ async def test_observe_and_ground_expired_direct_input_lease_recovery_and_negati
     assert [r["path"] for r in host.requests[before:]] == ["/observe"]
     assert worker_record.lease is None
 
-    # 7) Raced replacement lease MUST NEVER be cleared or retried by a late expiry!
+    # 7) Raced replacement lease MUST NEVER be cleared while read-only observe
+    #    recovers cleanly via ONE unleased retry!
     from local_operator.computer_use.backend import ComputerHostError
 
     acq_race = await tool.execute(
@@ -2643,19 +2645,28 @@ async def test_observe_and_ground_expired_direct_input_lease_recovery_and_negati
     old_lease_id = controller.direct_lease.lease_id
     host.expire_active_lease(code=expiry_code)
     real_observe = controller.client.observe
+    raced_once = False
 
     async def raced_observe(**kwargs: Any) -> Any:
+        nonlocal raced_once
         try:
             return await real_observe(**kwargs)
         except ComputerHostError:
-            await tool.execute("c-race-rel", {"op": "lease_release"}, None, None, ctx)
-            await tool.execute(
-                "c-race-acq",
-                {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1"},
-                None,
-                None,
-                ctx,
-            )
+            if not raced_once:
+                raced_once = True
+                await tool.execute("c-race-rel", {"op": "lease_release"}, None, None, ctx)
+                await tool.execute(
+                    "c-race-acq",
+                    {
+                        "op": "lease_acquire",
+                        "app_id": APP_A,
+                        "window_id": "w1",
+                        "cursor_scope": "desktop",
+                    },
+                    None,
+                    None,
+                    ctx,
+                )
             raise
 
     monkeypatch.setattr(controller.client, "observe", raced_observe)
@@ -2666,10 +2677,10 @@ async def test_observe_and_ground_expired_direct_input_lease_recovery_and_negati
         None,
         ctx,
     )
-    assert race_res.is_error is True
-    assert race_res.details is not None and race_res.details["code"] == expiry_code
+    assert race_res.is_error is False, race_res.text
     assert controller.direct_lease is not None
     assert controller.direct_lease.lease_id != old_lease_id
+    assert controller.pending_direct_cursor_scope is None
 
 
 @pytest.mark.asyncio
@@ -3101,3 +3112,464 @@ async def test_desktop_scoped_cross_app_and_cross_window_observe_and_ground_with
     assert w_denied.is_error is True and w_denied.details is not None
     assert w_denied.details["code"] == ErrorCode.POLICY_DENIED.value
     assert len(host.requests) == before
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_and_observe_crossing_expired_lease_both_succeed(
+    env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel batch + observe hitting expired L1: batch installs L2, observe succeeds unleased."""
+    from local_operator.computer_use.backend import ComputerHostError
+
+    host, controller, tool, ctx = env
+
+    # Seed observation & desktop direct input lease L1.
+    obs0 = await tool.execute(
+        "c-par-obs0",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs0.is_error is False and obs0.details is not None
+    obs_id = obs0.details["observation_id"]
+
+    acq = await tool.execute(
+        "c-par-acq",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq.is_error is False and controller.direct_lease is not None
+    l1_id = controller.direct_lease.lease_id
+    host.expire_active_lease(code="lease_expired")
+
+    real_batch = controller.client.batch
+    real_observe = controller.client.observe
+    both_sent_l1 = asyncio.Event()
+    l2_installed = asyncio.Event()
+    l1_senders = 0
+
+    async def synced_batch(**kwargs: Any) -> Any:
+        nonlocal l1_senders
+        if kwargs.get("lease_id") == l1_id:
+            l1_senders += 1
+            if l1_senders >= 2:
+                both_sent_l1.set()
+            await both_sent_l1.wait()
+            return await real_batch(**kwargs)
+        # Second call carries fresh L2; release waiting observe sibling now.
+        l2_installed.set()
+        return await real_batch(**kwargs)
+
+    async def synced_observe(**kwargs: Any) -> Any:
+        nonlocal l1_senders
+        if kwargs.get("lease_id") == l1_id:
+            l1_senders += 1
+            if l1_senders >= 2:
+                both_sent_l1.set()
+            await both_sent_l1.wait()
+            try:
+                return await real_observe(**kwargs)
+            except ComputerHostError:
+                # Hold observe's expiry handler until batch has replaced L1 with L2.
+                await l2_installed.wait()
+                raise
+        return await real_observe(**kwargs)
+
+    monkeypatch.setattr(controller.client, "batch", synced_batch)
+    monkeypatch.setattr(controller.client, "observe", synced_observe)
+
+    before = len(host.requests)
+    batch_res, obs_res = await asyncio.gather(
+        tool.execute(
+            "c-par-batch",
+            {
+                "op": "batch",
+                "app_id": APP_A,
+                "window_id": "w1",
+                "actions": [
+                    {
+                        "kind": "ax_action",
+                        "observation_id": obs_id,
+                        "ref": "e2",
+                        "ax_op": "press",
+                    }
+                ],
+            },
+            None,
+            None,
+            ctx,
+        ),
+        tool.execute(
+            "c-par-obs",
+            {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        ),
+    )
+
+    assert batch_res.is_error is False, batch_res.text
+    assert obs_res.is_error is False, obs_res.text
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.lease_id != l1_id
+    assert controller.direct_lease.cursor_scope == "desktop"
+    assert controller.pending_direct_cursor_scope is None
+
+    delta = host.requests[before:]
+    observe_reqs = [r for r in delta if r["path"] == "/observe"]
+    assert [r["envelope"]["lease_id"] for r in observe_reqs] == [l1_id, None]
+    acquire_reqs = [
+        r
+        for r in delta
+        if r["path"] == "/lease" and r["envelope"]["params"]["operation"] == "acquire"
+    ]
+    assert len(acquire_reqs) == 1
+
+
+@pytest.mark.asyncio
+async def test_observe_never_retries_when_direct_interrupted_during_race(
+    env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """observe with direct_interrupted=True or user_interrupted NEVER retries on expiry."""
+    from local_operator.computer_use.backend import ComputerHostError
+
+    host, controller, tool, ctx = env
+    acq = await tool.execute(
+        "c-int-obs-acq",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq.is_error is False and controller.direct_lease is not None
+    host.expire_active_lease(code="lease_expired")
+
+    real_observe = controller.client.observe
+
+    async def interrupt_during_observe(**kwargs: Any) -> Any:
+        try:
+            return await real_observe(**kwargs)
+        except ComputerHostError:
+            # Simulate sibling hitting user_interrupted before observe handles lease_expired.
+            controller.direct_interrupted = True
+            controller.direct_lease = None
+            raise
+
+    monkeypatch.setattr(controller.client, "observe", interrupt_during_observe)
+    before = len(host.requests)
+    res = await tool.execute(
+        "c-int-obs",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert res.is_error is True
+    assert res.details is not None and res.details["code"] == "lease_expired"
+    assert [r["path"] for r in host.requests[before:]] == ["/observe"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_act_and_batch_adopts_sibling_replacement_lease(
+    env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel act + batch on expired L1: second call adopts L2 without redundant acquire."""
+    from local_operator.computer_use.backend import ComputerHostError
+
+    host, controller, tool, ctx = env
+    obs0 = await tool.execute(
+        "c-ab-obs0",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs0.is_error is False and obs0.details is not None
+    obs_id = obs0.details["observation_id"]
+    press = {"kind": "ax_action", "observation_id": obs_id, "ref": "e2", "ax_op": "press"}
+
+    acq = await tool.execute(
+        "c-ab-acq",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w1", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert acq.is_error is False and controller.direct_lease is not None
+    l1_id = controller.direct_lease.lease_id
+    host.expire_active_lease(code="lease_expired")
+
+    real_batch = controller.client.batch
+    real_act = controller.client.act
+    both_sent_l1 = asyncio.Event()
+    l2_installed = asyncio.Event()
+    l1_senders = 0
+
+    async def synced_batch(**kwargs: Any) -> Any:
+        nonlocal l1_senders
+        if kwargs.get("lease_id") == l1_id:
+            l1_senders += 1
+            if l1_senders >= 2:
+                both_sent_l1.set()
+            await both_sent_l1.wait()
+            return await real_batch(**kwargs)
+        l2_installed.set()
+        return await real_batch(**kwargs)
+
+    async def synced_act(**kwargs: Any) -> Any:
+        nonlocal l1_senders
+        if kwargs.get("lease_id") == l1_id:
+            l1_senders += 1
+            if l1_senders >= 2:
+                both_sent_l1.set()
+            await both_sent_l1.wait()
+            try:
+                return await real_act(**kwargs)
+            except ComputerHostError:
+                await l2_installed.wait()
+                raise
+        return await real_act(**kwargs)
+
+    monkeypatch.setattr(controller.client, "batch", synced_batch)
+    monkeypatch.setattr(controller.client, "act", synced_act)
+
+    before = len(host.requests)
+    batch_res, act_res = await asyncio.gather(
+        tool.execute(
+            "c-ab-batch",
+            {"op": "batch", "app_id": APP_A, "window_id": "w1", "actions": [press]},
+            None,
+            None,
+            ctx,
+        ),
+        tool.execute(
+            "c-ab-act",
+            {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+            None,
+            None,
+            ctx,
+        ),
+    )
+
+    assert batch_res.is_error is False, batch_res.text
+    assert act_res.is_error is False, act_res.text
+    assert controller.direct_lease is not None
+    l2_id = controller.direct_lease.lease_id
+    assert l2_id != l1_id
+
+    delta = host.requests[before:]
+    acquire_reqs = [
+        r
+        for r in delta
+        if r["path"] == "/lease" and r["envelope"]["params"]["operation"] == "acquire"
+    ]
+    assert len(acquire_reqs) == 1
+    act_reqs = [r for r in delta if r["path"] == "/act"]
+    assert [r["envelope"]["lease_id"] for r in act_reqs] == [l1_id, l2_id]
+
+    # Negative control: incompatible sibling replacement (different app) is neither
+    # adopted nor clobbered.
+    host.expire_active_lease(code="lease_expired")
+    swapped_once = False
+
+    async def swap_to_other_app_on_act(**kwargs: Any) -> Any:
+        nonlocal swapped_once
+        try:
+            return await real_act(**kwargs)
+        except ComputerHostError:
+            if not swapped_once:
+                swapped_once = True
+                await tool.execute(
+                    "c-ab-swap-b",
+                    {
+                        "op": "apps",
+                        "operation": "focus",
+                        "app_id": APP_B,
+                        "cursor_scope": "desktop",
+                    },
+                    None,
+                    None,
+                    ctx,
+                )
+            raise
+
+    monkeypatch.setattr(controller.client, "act", swap_to_other_app_on_act)
+    bad_res = await tool.execute(
+        "c-ab-incompat",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert bad_res.is_error is True
+    assert bad_res.details is not None and bad_res.details["code"] == "lease_expired"
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.target.app_id == APP_B
+
+
+@pytest.mark.asyncio
+async def test_sliding_ttl_renewal_on_active_direct_input_leases(
+    env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct foreground input leases renew past >=2/3 TTL and fall through on expiry."""
+    import local_operator.computer_use.tool as tool_mod
+
+    host, controller, tool, ctx = env
+    clock = [1000.0]
+    monkeypatch.setattr(tool_mod.time, "monotonic", lambda: clock[0])
+
+    obs0 = await tool.execute(
+        "c-sl-obs",
+        {"op": "observe", "app_id": APP_A, "window_id": "w1", "mode": "ax"},
+        None,
+        None,
+        ctx,
+    )
+    assert obs0.is_error is False and obs0.details is not None
+    obs_id = obs0.details["observation_id"]
+    press = {"kind": "ax_action", "observation_id": obs_id, "ref": "e2", "ax_op": "press"}
+
+    # 1) Auto-acquire desktop direct input lease (120s TTL -> expires_at_mono = 1120.0).
+    res1 = await tool.execute(
+        "c-sl-act1",
+        {
+            "op": "act",
+            "app_id": APP_A,
+            "window_id": "w1",
+            "cursor_scope": "desktop",
+            "action": press,
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res1.is_error is False, res1.text
+    assert controller.direct_lease is not None
+    lease1_id = controller.direct_lease.lease_id
+    assert controller.direct_lease.ttl_s == 120
+    assert controller.direct_lease.expires_at_mono == pytest.approx(1120.0)
+
+    # 2) Short burst (+30s, 90s remaining > 40s threshold) -> ZERO lease_renew RPCs!
+    clock[0] = 1030.0
+    before = len(host.requests)
+    res2 = await tool.execute(
+        "c-sl-act2",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res2.is_error is False, res2.text
+    assert [r["path"] for r in host.requests[before:]] == ["/act"]
+    assert controller.direct_lease.expires_at_mono == pytest.approx(1120.0)
+
+    # 3) Advance past 2/3 TTL (+81s -> 39s remaining <= min(45, 120/3)=40s) -> triggers lease_renew!
+    clock[0] = 1081.0
+    before = len(host.requests)
+    res3 = await tool.execute(
+        "c-sl-act3",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res3.is_error is False, res3.text
+    delta = host.requests[before:]
+    assert [r["path"] for r in delta] == ["/lease", "/act"]
+    assert delta[0]["envelope"]["lease_id"] == lease1_id
+    assert delta[0]["envelope"]["params"] == {"operation": "renew", "ttl_s": 120}
+    assert delta[1]["envelope"]["lease_id"] == lease1_id
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.lease_id == lease1_id
+    assert controller.direct_lease.ttl_s == 120
+    assert controller.direct_lease.expires_at_mono == pytest.approx(1081.0 + 120.0)
+
+    # 4) Subsequent immediate call (+10s, 110s remaining) does NOT re-renew.
+    clock[0] = 1091.0
+    before = len(host.requests)
+    res4 = await tool.execute(
+        "c-sl-act4",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res4.is_error is False, res4.text
+    assert [r["path"] for r in host.requests[before:]] == ["/act"]
+
+    # 5) Lease crossed TTL on host right before renew -> cleanly falls through to fresh acquire
+    #    with ZERO wasted /act round-trip, preserving cursor_scope="desktop"!
+    clock[0] = 1170.0  # 31s remaining <= 40s
+    host.expire_active_lease(code="lease_expired")
+    before = len(host.requests)
+    res5 = await tool.execute(
+        "c-sl-act5",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res5.is_error is False, res5.text
+    delta5 = host.requests[before:]
+    assert [r["path"] for r in delta5] == ["/lease", "/lease", "/act"]
+    assert delta5[0]["envelope"]["params"] == {"operation": "renew", "ttl_s": 120}
+    assert delta5[1]["envelope"]["params"]["operation"] == "acquire"
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.lease_id != lease1_id
+    assert controller.direct_lease.cursor_scope == "desktop"
+    assert delta5[2]["envelope"]["lease_id"] == controller.direct_lease.lease_id
+
+    # 6) App-scoped direct input lease also gets sliding TTL renewal!
+    await tool.execute("c-sl-rel", {"op": "lease_release"}, None, None, ctx)
+    clock[0] = 2000.0
+    res_app1 = await tool.execute(
+        "c-sl-app1",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res_app1.is_error is False and controller.direct_lease is not None
+    assert controller.direct_lease.cursor_scope == "app"
+    app_lease_id = controller.direct_lease.lease_id
+    clock[0] = 2085.0  # 35s remaining <= 40s
+    before = len(host.requests)
+    res_app2 = await tool.execute(
+        "c-sl-app2",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res_app2.is_error is False, res_app2.text
+    delta_app = host.requests[before:]
+    assert [r["path"] for r in delta_app] == ["/lease", "/act"]
+    assert delta_app[0]["envelope"]["params"] == {"operation": "renew", "ttl_s": 120}
+    assert delta_app[0]["envelope"]["lease_id"] == app_lease_id
+
+    # 7) Non-expiry error on lease_renew (e.g. user_interrupted) propagates and marks interrupted!
+    from local_operator.computer_use.backend import ComputerHostError
+
+    async def fail_renew_interrupted(**_kwargs: Any) -> Any:
+        raise ComputerHostError("user_interrupted", "human moved cursor", http_status=409)
+
+    monkeypatch.setattr(controller.client, "lease_renew", fail_renew_interrupted)
+    clock[0] = 2170.0
+    res_int = await tool.execute(
+        "c-sl-int",
+        {"op": "act", "app_id": APP_A, "window_id": "w1", "action": press},
+        None,
+        None,
+        ctx,
+    )
+    assert res_int.is_error is True
+    assert res_int.details is not None and res_int.details["code"] == "user_interrupted"
+    assert controller.direct_interrupted is True
+    assert controller.direct_lease is None
