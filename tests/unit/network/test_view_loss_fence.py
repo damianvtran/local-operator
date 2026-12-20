@@ -383,6 +383,138 @@ def test_open_audit_precedes_publication_and_enqueue_failure_is_balanced(
     assert link.register_egress("s_welcome")
 
 
+class _EndedDial:
+    """An owner dial whose session ends at once: the pump goes straight to teardown."""
+
+    eof = True
+
+    def recv(self, timeout: float) -> None:
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+def _pump_to_unqueued_notice(
+    server: relay.RelayServer, monkeypatch: pytest.MonkeyPatch, link: relay.PeerLink
+) -> None:
+    """Open one owner stream whose terminal ``closed`` notice cannot be queued."""
+    monkeypatch.setattr(
+        relay.session_dial, "dial_owner", lambda *a, **kw: (_EndedDial(), {"part": "welcome"})
+    )
+    send = link.send
+
+    def refuse_notice(frame: dict[str, Any], **kwargs: Any) -> bool:
+        # The reliable FIFO stayed full past op_wait_s, or the link began closing.
+        if frame.get("action") == "closed":
+            return False
+        return send(frame, **kwargs)
+
+    monkeypatch.setattr(link, "send", refuse_notice)
+    assert server._accept_stream(link, {"session_id": "synthetic"}, "s_unqueued")["opened"]
+    for thread in threading.enumerate():
+        if thread.name == "mesh-stream-s_unqueued":
+            thread.join(WAIT)
+    assert "s_unqueued" not in server._streams
+
+
+def test_unqueued_terminal_notice_releases_the_stream_and_ends_a_live_transport(
+    server: relay.RelayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock = _Socket()
+    link = _link(server, sock)
+    assert server._admit_link(link) == ""
+    _pump_to_unqueued_notice(server, monkeypatch, link)
+    # Without the release the id stayed reserved on a transport that kept running,
+    # and the far side was never told its stream ended.
+    assert "s_unqueued" not in link._egress_live
+    assert not link.alive and sock.shutdowns == 1
+    assert link.link_id not in server.links and id(link) not in server._transports
+    assert server.redial.snapshot(AFFECTED)["state"] == "reconnecting"
+
+
+def test_unqueued_terminal_notice_on_a_closing_link_keeps_its_flush(
+    server: relay.RelayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock = _Socket()
+    link = _link(server, sock)
+    assert server._admit_link(link) == ""
+    monkeypatch.setattr(relay.session_dial, "dial_owner", lambda *a, **kw: (_EndedDial(), {}))
+    flushing = link._flushing
+    original_send = link.send
+
+    def close_after_welcome(frame: dict[str, Any], **kwargs: Any) -> bool:
+        queued = original_send(frame, **kwargs)
+        flushing.set()  # a graceful close began once the welcome was queued
+        return queued
+
+    monkeypatch.setattr(link, "send", close_after_welcome)
+    assert server._accept_stream(link, {"session_id": "synthetic"}, "s_closing")["opened"]
+    for thread in threading.enumerate():
+        if thread.name == "mesh-stream-s_closing":
+            thread.join(WAIT)
+    assert "s_closing" not in link._egress_live
+    # The close in progress still owns termination: no abort cut its flush short.
+    assert link.alive and link.closing and sock.shutdowns == 0
+    assert link.link_id in server.links
+
+
+def test_admission_is_one_stat_per_push_until_the_record_changes(
+    server: relay.RelayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = _link(server, _Socket())
+    reads: list[str] = []
+    raw_network = server.store_view.raw_network
+
+    def counted(network: str) -> dict[str, Any] | None:
+        reads.append(network)
+        return raw_network(network)
+
+    monkeypatch.setattr(server.store_view, "raw_network", counted)
+    assert all(server._egress_admitted(link) for _ in range(50))
+    assert len(reads) == 1  # one validated read; every later push is a stat
+    # A save by another process withdraws View: the next push re-reads and refuses.
+    with store.mutate(NET, server.root) as record:
+        relay.set_member_capabilities(record, device_id=AFFECTED, revoke=["view"])
+        store.save(record, server.root)
+    assert not server._egress_admitted(link)
+    assert not server._egress_admitted(link)
+    assert len(reads) == 3  # a refusal is never remembered
+    with store.mutate(NET, server.root) as record:
+        relay.set_member_capabilities(record, device_id=AFFECTED, grant=["view"])
+        store.save(record, server.root)
+    assert server._egress_admitted(link) and server._egress_admitted(link)
+    assert len(reads) == 4
+    # Another link starts cold, whatever this one remembered.
+    assert server._egress_admitted(_link(server, _Socket(), link_id="l_other"))
+    assert len(reads) == 5
+
+
+def test_admission_remembers_a_racing_replace_under_the_identity_it_replaced(
+    server: relay.RelayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = _link(server, _Socket())
+    raw_network = server.store_view.raw_network
+    stale = raw_network(NET)
+    reads: list[str] = []
+
+    def replaced_during_read(network: str) -> dict[str, Any] | None:
+        reads.append(network)
+        if len(reads) == 1:
+            # The withdrawal lands after the stat and before this read returns the
+            # older bytes, which still grant View.
+            with store.mutate(NET, server.root) as record:
+                relay.set_member_capabilities(record, device_id=AFFECTED, revoke=["view"])
+                store.save(record, server.root)
+            return stale
+        return raw_network(network)
+
+    monkeypatch.setattr(server.store_view, "raw_network", replaced_during_read)
+    assert server._egress_admitted(link)  # decided on the bytes it read
+    assert not server._egress_admitted(link)  # the next push sees a new identity
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize(
     "reply,code",
     [

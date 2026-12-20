@@ -4756,6 +4756,10 @@ class StoreView(NetworkState):
         except OSError:
             return None
 
+    def record_signature(self, network_id: str) -> tuple[int, ...] | None:
+        """The record file's identity (:func:`store.record_signature`); ``None`` if absent."""
+        return store.record_signature(network_id, self._root)
+
     def local_session_ids(self) -> set[str]:
         return self._sessions()
 
@@ -5798,6 +5802,9 @@ class PeerLink:
         # Canonical member at the cutoff, guarded by the relay's links lock. A
         # duplicate revoke joins only marked transports, never their replacements.
         self._view_retirement = ""
+        # Record-file identity the writer last ADMITTED a push under (see
+        # ``RelayServer._egress_admitted``); ``None`` means decide from disk.
+        self._view_admission: tuple[int, ...] | None = None
         #: When :meth:`RelayServer.note_link_activity` last PERSISTED this link's
         #: liveness onto the member row (throttled; zero = never).
         self.seen_persisted_at = 0.0
@@ -5952,6 +5959,17 @@ class PeerLink:
         self._wake.set()
         if threading.current_thread() is not self._writer:
             self._flushed.wait(flush_s)
+        if self._claim_close():
+            self._shutdown_transport()
+            self.server.link_closed(self, reason)
+
+    def abort(self, reason: str) -> None:
+        """End the transport now, without the flush :meth:`close` grants its queue.
+
+        For a caller whose own frame could not be queued: the tail it would wait
+        for is the thing that is already broken. Same single terminal claim as
+        ``close``, so a concurrent close or abort runs cleanup exactly once.
+        """
         if self._claim_close():
             self._shutdown_transport()
             self.server.link_closed(self, reason)
@@ -6260,7 +6278,7 @@ class PeerLink:
             if isinstance(frame, _StagedTeamRestoreAck):
                 # Last check at emission (#4939): a grant or custody change since the
                 # reply was staged strips the restore slot, never the whole ack.
-                self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])  # noqa: SLF001
+                self.server._finalize_team_restore_claims(self, frame["detail"]["sessions"])
             payload = self.codec.seal(frame)
             self.sock.sendall(payload)
             self.bytes_out += len(payload)
@@ -14810,6 +14828,17 @@ class RelayServer:
 
         Decoding repairs missing and malformed fields. Read the raw record instead
         so undecidable authority drops the push, without resetting any transport.
+
+        PER PUSH THE COST IS ONE ``stat`` of the record file. The validated read
+        runs only when the file's identity differs from the one this link was last
+        ADMITTED under (measured on this tree: a raw read is ~0.1 ms at 2 members
+        and ~0.4 ms at 64, paid by every queued frame behind it on the writer).
+        Only "allow" is remembered, per link object, so a fresh link starts cold
+        and a refusal is re-decided from disk on the next push. Every record save
+        stages a new file and renames it (``store._stage_private``), so any change
+        presents a new inode and mtime; the stat is taken BEFORE the read, so a
+        replace racing the read is remembered under the identity it replaced,
+        which the next push no longer matches.
         """
         try:
             if not link.alive or not link.peer_verified or link.phase != "member":
@@ -14819,6 +14848,20 @@ class RelayServer:
                 return False
             if not (isinstance(device_id, str) and device_id):
                 return False
+            signature = self.store_view.record_signature(network_id)
+            if signature is not None and link._view_admission == signature:  # noqa: SLF001
+                return True
+            link._view_admission = None  # noqa: SLF001
+            admitted = self._raw_view_grant(link, network_id, device_id)
+            if admitted and signature is not None:
+                link._view_admission = signature  # noqa: SLF001
+            return admitted
+        except Exception:  # noqa: BLE001 — undecidable is never "allow"
+            return False
+
+    def _raw_view_grant(self, link: PeerLink, network_id: str, device_id: str) -> bool:
+        """The validated raw-record decision behind :meth:`_egress_admitted`."""
+        try:
             data = self.store_view.raw_network(network_id)
             if not isinstance(data, dict) or data.get("network_id") != network_id:
                 return False
@@ -14910,16 +14953,26 @@ class RelayServer:
                 break
         stream.closed = True
         # Tell the opening relay the owner is gone so its viewer stops waiting.
-        if stream.link is not None:
-            stream.link.send(
-                {
-                    "op": "net_stream",
-                    "action": "closed",
-                    "stream": stream.stream_id,
-                    "reason": "owner-gone",
-                }
-            )
+        link = stream.link
+        notified = link is not None and link.send(
+            {
+                "op": "net_stream",
+                "action": "closed",
+                "stream": stream.stream_id,
+                "reason": "owner-gone",
+            }
+        )
         self._close_stream(stream.stream_id, notify_peer=False, cause="owner-gone", expected=stream)
+        if link is not None and not notified:
+            # Only the writer's emission of this notice retires the stream id, so
+            # an unqueued notice would pin it on a live transport forever, and the
+            # opening relay's viewer would wait on a stream nobody will end. Release
+            # the id here and end the transport: link loss closes every stream that
+            # rode it on the far side, and that member redials on its own. A link
+            # already closing keeps its bounded flush (a queued rotation or bye).
+            link.retire_egress(stream.stream_id)
+            if not link.closing:
+                link.abort("stream-notice-unqueued")
 
     # -- the opening relay's half of a stream --------------------------------
 
