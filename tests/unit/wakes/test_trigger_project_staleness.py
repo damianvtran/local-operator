@@ -378,3 +378,16 @@ def test_enriched_payload_carries_name_milestones_snippet_and_busy_bit(
     assert by_id["ab12cd34ef56"]["busy"] is True
     assert by_id["ab12cd34ef57"]["busy"] is False
     assert "busy" not in by_id["ab12cd34ef58"]
+
+
+def test_duplicate_names_keep_the_stale_validation_identity(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    old_id = "1234abcd56784aef8b90123456789abc"
+    done_id = "9876dcba43214fed9abc56789012abcd"
+    _row(root, old_id, name="staging-sync-pipeline", status="validation", progress="Waiting")
+    _row(root, done_id, name="staging-sync-pipeline", status="done", progress="Finished")
+    instances = _evaluate(root)
+    assert len(instances) == 1
+    assert instances[0].key == old_id
+    assert instances[0].fingerprint[0] == old_id
+    assert instances[0].payload["status"] == "validation"

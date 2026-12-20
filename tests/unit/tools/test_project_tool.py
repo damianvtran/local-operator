@@ -926,7 +926,7 @@ async def test_the_listing_declares_the_rows_the_page_left_out(
     assert "dormant-row" not in body
     assert "showing the 1 most recently active of 2 stored projects" in body
     assert "1 row is not listed here" in body
-    assert "op='show' name='<name>' resolves any project the store can read" in body
+    assert "op='show' name='<id>' resolves any project the store can read" in body
 
 
 @pytest.mark.asyncio
@@ -1216,3 +1216,296 @@ async def test_list_honors_status_filter_and_reports_empty_match_counts(
     assert "1 active" in empty_match
     assert "1 qa" in empty_match
     assert "1 done" in empty_match
+
+
+# These pre-existing duplicate rows must remain independently addressable: the
+# completed replacement must never absorb a stale predecessor's bookkeeping.
+OLD_PROJECT_ID = "1234abcd56784aef8b90123456789abc"
+DONE_PROJECT_ID = "9876dcba43214fed9abc56789012abcd"
+
+
+@pytest.fixture()
+def duplicate_projects(registry):
+    from local_operator.projects import Project
+
+    registry.projects_dir.mkdir(parents=True, exist_ok=True)
+    for project_id, status, progress in (
+        (OLD_PROJECT_ID, "validation", "Awaiting validation"),
+        (DONE_PROJECT_ID, "done", "Replacement completed"),
+    ):
+        row = Project(
+            id=project_id,
+            name="staging-sync-pipeline",
+            status=status,
+            progress=progress,
+            progress_updated_at=1,
+            sessions=[SESSION],
+        )
+        path = registry.projects_dir / f"{project_id}.json"
+        path.write_text(row.model_dump_json(by_alias=True))
+        if status == "validation":
+            os.utime(path, (1, 1))  # A first-match lookup would choose the done row.
+    registry.refresh()
+    return registry
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        {"op": "show"},
+        {"op": "update", "progress": "2026-11-02: validation checked"},
+        {"op": "refresh"},
+        {"op": "link", "session_id": "abcdef123456"},
+        {"op": "unlink"},
+        {"op": "milestone", "milestone": "validation evidence"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_exact_id_targets_stale_duplicate(context, duplicate_projects, operation):
+    sibling = duplicate_projects.projects_dir / f"{DONE_PROJECT_ID}.json"
+    before = sibling.read_bytes()
+    result = await execute_project("tc", {"name": OLD_PROJECT_ID, **operation}, None, None, context)
+    assert not result.is_error, result.text
+    assert sibling.read_bytes() == before
+    old = duplicate_projects.get_project(OLD_PROJECT_ID)
+    if operation["op"] == "update":
+        assert old.progress == operation["progress"]
+    elif operation["op"] == "refresh":
+        assert old.progress_refreshed_at > 1
+        assert old.updates == []  # A textless check is not a history append.
+    elif operation["op"] == "link":
+        assert "abcdef123456" in old.sessions
+    elif operation["op"] == "unlink":
+        assert SESSION not in old.sessions
+    elif operation["op"] == "milestone":
+        assert old.milestones[0].name == "validation evidence"
+    else:
+        assert "Awaiting validation" in result.text
+
+
+@pytest.mark.parametrize(
+    "op", ["show", "update", "refresh", "link", "unlink", "milestone", "delete"]
+)
+@pytest.mark.asyncio
+async def test_duplicate_name_refuses_with_exact_candidates(context, duplicate_projects, op):
+    paths = list(duplicate_projects.projects_dir.glob("*.json"))
+    before = {p.name: p.read_bytes() for p in paths}
+    if op == "delete":
+        result = await execute_project_delete(
+            "tc", {"name": "staging-sync-pipeline"}, None, None, context
+        )
+    else:
+        args = {"op": op, "name": "STAGING-SYNC-PIPELINE"}
+        if op == "update":
+            args["progress"] = "2026-11-02: validation checked"
+        if op == "milestone":
+            args["milestone"] = "check"
+        result = await execute_project("tc", args, None, None, context)
+    assert result.is_error
+    assert f"{OLD_PROJECT_ID} [validation]" in result.text
+    assert f"{DONE_PROJECT_ID} [done]" in result.text
+    assert "exact project id in name=" in result.text
+    assert {p.name: p.read_bytes() for p in paths} == before
+
+
+@pytest.mark.asyncio
+async def test_exact_id_delete_preserves_duplicate(context, duplicate_projects):
+    sibling = duplicate_projects.projects_dir / f"{DONE_PROJECT_ID}.json"
+    before = sibling.read_bytes()
+    result = await execute_project_delete("tc", {"name": OLD_PROJECT_ID}, None, None, context)
+    assert not result.is_error, result.text
+    assert not (duplicate_projects.projects_dir / f"{OLD_PROJECT_ID}.json").exists()
+    assert sibling.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_unique_folded_name_and_missing_selector(context, registry):
+    from local_operator.projects import ProjectEdit
+
+    row = registry.create_project(ProjectEdit(name="Unique-Project"))
+    result = await execute_project(
+        "tc", {"op": "show", "name": " unique-PROJECT "}, None, None, context
+    )
+    assert not result.is_error, result.text
+    assert row.id in result.text
+    missing = await execute_project("tc", {"op": "show", "name": "absent"}, None, None, context)
+    assert missing.is_error
+    assert "no project named" in missing.text
+
+
+def test_exact_id_wins_over_a_different_rows_name(duplicate_projects):
+    from local_operator.projects import ProjectEdit
+
+    other = duplicate_projects.create_project(ProjectEdit(name=OLD_PROJECT_ID))
+    selected = duplicate_projects.resolve_project(OLD_PROJECT_ID)
+    assert selected is not None and selected.id == OLD_PROJECT_ID
+    # Only genuine absence permits that same spelling to mean a name.
+    (duplicate_projects.projects_dir / f"{OLD_PROJECT_ID}.json").unlink()
+    duplicate_projects.refresh()
+    selected = duplicate_projects.resolve_project(OLD_PROJECT_ID)
+    assert selected is not None and selected.id == other.id
+
+
+def test_name_resolution_checks_beyond_recency_page(duplicate_projects, monkeypatch):
+    import local_operator.projects as projects
+
+    monkeypatch.setattr(projects, "_MAX_ROWS", 1)
+    duplicate_projects.refresh()
+    assert [p.id for p in duplicate_projects.list_projects()] == [DONE_PROJECT_ID]
+    with pytest.raises(ValueError, match="ambiguous") as exc:
+        duplicate_projects.resolve_project("staging-sync-pipeline")
+    assert OLD_PROJECT_ID in str(exc.value) and DONE_PROJECT_ID in str(exc.value)
+    addressed = duplicate_projects.resolve_project(OLD_PROJECT_ID)
+    assert addressed is not None and addressed.id == OLD_PROJECT_ID
+    # Once unique, the off-page row still resolves by folded name.
+    (duplicate_projects.projects_dir / f"{DONE_PROJECT_ID}.json").unlink()
+    duplicate_projects.create_project(projects.ProjectEdit(name="recent-unrelated"))
+    duplicate_projects.refresh()
+    assert OLD_PROJECT_ID not in [p.id for p in duplicate_projects.list_projects()]
+    selected = duplicate_projects.resolve_project("STAGING-SYNC-PIPELINE")
+    assert selected is not None and selected.id == OLD_PROJECT_ID
+
+
+@pytest.mark.parametrize("damage", ["malformed", "wrong-id", "symlink", "unreadable"])
+def test_existing_id_errors_never_fall_back_to_namesake(duplicate_projects, monkeypatch, damage):
+    from local_operator.projects import ProjectEdit
+
+    duplicate_projects.create_project(ProjectEdit(name=OLD_PROJECT_ID))
+    path = duplicate_projects.projects_dir / f"{OLD_PROJECT_ID}.json"
+    if damage == "malformed":
+        path.write_text("{broken")
+    elif damage == "wrong-id":
+        raw = json.loads(path.read_text())
+        raw["id"] = "different-id"
+        path.write_text(json.dumps(raw))
+    elif damage == "symlink":
+        path.unlink()
+        path.symlink_to(duplicate_projects.projects_dir / f"{DONE_PROJECT_ID}.json")
+    else:
+        read_text = Path.read_text
+
+        def deny_selected(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError("selected row unreadable")
+            return read_text(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny_selected)
+    with pytest.raises((ValueError, OSError)):
+        duplicate_projects.resolve_project(OLD_PROJECT_ID)
+
+
+def test_name_lookup_does_not_swallow_store_load_errors(registry, monkeypatch):
+    def denied(**kwargs):
+        raise PermissionError("project store unreadable")
+
+    monkeypatch.setattr(registry, "_row_files", denied)
+    registry.refresh()
+    with pytest.raises(PermissionError, match="unreadable"):
+        registry.resolve_project("absent")
+
+
+@pytest.mark.asyncio
+async def test_refresh_of_done_exact_id_is_a_textless_noop(context, duplicate_projects):
+    path = duplicate_projects.projects_dir / f"{DONE_PROJECT_ID}.json"
+    before = path.read_bytes()
+    result = await execute_project(
+        "tc", {"op": "refresh", "name": DONE_PROJECT_ID}, None, None, context
+    )
+    assert not result.is_error, result.text
+    assert "nothing written" in result.text
+    assert path.read_bytes() == before
+
+
+def test_exact_id_reads_in_place_rewrite_before_snapshot_expires(duplicate_projects):
+    registry = ProjectRegistry(duplicate_projects.config_dir, refresh_interval=3600)
+    assert registry.get_project(OLD_PROJECT_ID).progress == "Awaiting validation"
+    path = registry.projects_dir / f"{OLD_PROJECT_ID}.json"
+    directory_mtime = registry.projects_dir.stat().st_mtime_ns
+    raw = json.loads(path.read_text())
+    raw["progress"] = "2026-11-02: validation evidence collected"
+    raw["progress_updated_at"] = 2
+    # An in-place writer changes the row, not the directory revision used to
+    # invalidate the snapshot; no explicit registry refresh should be needed.
+    path.write_text(json.dumps(raw))
+    assert registry.projects_dir.stat().st_mtime_ns == directory_mtime
+    assert registry.get_project(OLD_PROJECT_ID).progress == "Awaiting validation"
+
+    resolved = registry.resolve_project(OLD_PROJECT_ID)
+
+    assert resolved is not None and resolved.id == OLD_PROJECT_ID
+    assert resolved.progress == raw["progress"]
+    assert resolved.progress_updated_at == 2
+
+
+def test_name_uniqueness_does_not_ignore_stat_errors(duplicate_projects, monkeypatch):
+    from contextlib import contextmanager
+
+    class Denied:
+        name = f"{OLD_PROJECT_ID}.json"
+
+        def stat(self, *, follow_symlinks):
+            assert not follow_symlinks
+            raise PermissionError("candidate stat denied")
+
+    scandir = os.scandir
+
+    @contextmanager
+    def deny_one(directory):
+        with scandir(directory) as entries:
+            yield (Denied() if entry.name == Denied.name else entry for entry in entries)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "scandir", deny_one)
+        with pytest.raises(PermissionError, match="candidate stat denied"):
+            duplicate_projects.resolve_project("staging-sync-pipeline")
+
+
+@pytest.mark.asyncio
+async def test_duplicate_candidate_ids_survive_model_redaction(duplicate_projects):
+    from local_operator.variables import VariableStore
+
+    variables = VariableStore(cwd=".")
+    context = ToolContext(cwd=".", project_registry=duplicate_projects, variables=variables)
+    refusal = await call(context, op="show", name="staging-sync-pipeline")
+    text = variables.redact(refusal + "\ntoken: " + OLD_PROJECT_ID)
+    assert f"{OLD_PROJECT_ID} [validation]" in text and f"{DONE_PROJECT_ID} [done]" in text
+    assert text.count(OLD_PROJECT_ID) == 1  # The later credential still masks.
+    shown = variables.redact(await call(context, op="show", name=DONE_PROJECT_ID))
+    assert f"id: {DONE_PROJECT_ID}" in shown and "Replacement completed" in shown
+
+
+@pytest.mark.asyncio
+async def test_exact_id_keeps_reader_recovery_and_durable_write_guard(context, duplicate_projects):
+    path = duplicate_projects.projects_dir / f"{OLD_PROJECT_ID}.json"
+    data = json.loads(path.read_text())
+    data["progress"] = "x" * (PROGRESS_MAX + 1)
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    assert "progress truncated" in await call(context, op="show", name=OLD_PROJECT_ID)
+    result = await execute_project(
+        "tc", {"op": "update", "name": OLD_PROJECT_ID, "title": "Changed"}, None, None, context
+    )
+    assert result.is_error and "replace progress" in result.text
+    assert before == path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_invalid_matching_row_refuses_without_echoing_input(context, registry):
+    from local_operator.projects import ProjectEdit
+
+    row = registry.create_project(ProjectEdit(name="healthy"))
+    damaged = registry.projects_dir / "broken.json"
+    damaged.write_text("{broken")
+    # Unrelated junk must not turn the entire store into an error.
+    assert row.id in await call(context, op="show", name="healthy")
+    damaged.write_text(
+        json.dumps({"id": "broken", "name": "healthy", "sessions": ["private-data"]})
+    )
+    path = registry.projects_dir / f"{row.id}.json"
+    before = path.read_bytes()
+    for selector in ("healthy", "broken"):
+        result = await execute_project(
+            "tc", {"op": "update", "name": selector, "progress": "unsafe"}, None, None, context
+        )
+        assert result.is_error and "private-data" not in result.text
+        assert path.read_bytes() == before

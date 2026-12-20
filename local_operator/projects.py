@@ -301,6 +301,22 @@ def _refuse_temporary_sessions(config_dir: Path, session_ids: Sequence[str]) -> 
             raise TemporarySessionError(session_id)
 
 
+class AmbiguousProjectNameError(ValueError):
+    """A tool selector must identify one row, not the most recently edited one."""
+
+    def __init__(self, matches: Sequence[Project]) -> None:
+        # Only validated ids and recognized status words belong in a refusal.
+        # Stored statuses are deliberately open-ended for forward compatibility.
+        self.candidates = sorted(
+            (row.id, row.status if row.status in PROJECT_STATUSES else "unknown") for row in matches
+        )
+        super().__init__(self.describe(str))
+
+    def describe(self, render_id: Callable[[str], str]) -> str:
+        candidates = ", ".join(f"{render_id(pid)} [{status}]" for pid, status in self.candidates)
+        return f"ambiguous project name: {candidates}. Use an exact project id in name= instead."
+
+
 class ProjectDoneGateError(ValueError):
     """``status='done'`` was refused because milestones are still incomplete.
 
@@ -2064,7 +2080,7 @@ class ProjectRegistry:
                 self._load()
             return self._load_error
 
-    def _row_files(self) -> list[_RowFile]:
+    def _row_files(self, *, strict: bool = False) -> list[_RowFile]:
         """Every row file in the store, MOST RECENTLY WRITTEN FIRST.
 
         Recency, not filename, is the order because filename order is unrelated
@@ -2078,8 +2094,9 @@ class ProjectRegistry:
         lock and in-flight temp writes, a symlink is never a row (a crafted one
         must not turn a read into an operation outside the registry root), and
         only regular ``.json`` files are candidates. Raises ``OSError`` from the
-        listing only; a row that disappears between the listing and its stat is
-        the documented atomic-publish gap and is skipped, not an error.
+        listing only by default. Selectors request strict stat errors: a row
+        whose identity cannot be checked cannot establish uniqueness. A row
+        that disappears between listing and stat is still a normal publish gap.
         """
         rows: list[_RowFile] = []
         with os.scandir(self.projects_dir) as entries:
@@ -2089,7 +2106,11 @@ class ProjectRegistry:
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
                 except OSError:
+                    if strict:
+                        raise
                     continue
                 if not _stat.S_ISREG(info.st_mode):
                     continue
@@ -2475,7 +2496,7 @@ class ProjectRegistry:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(data, dict):
             return None
@@ -2487,7 +2508,13 @@ class ProjectRegistry:
         return project if project.id == project_id else None
 
     def _find_on_disk_by_name(self, name: str, *, exclude_id: str = "") -> Project | None:
-        """One project by name across EVERY row file, not just the page.
+        """Legacy first-match and conflict checks need only one valid row."""
+        return next(self._matching_rows(name, exclude_id=exclude_id), None)
+
+    def _matching_rows(
+        self, name: str, *, exclude_id: str = "", strict: bool = False
+    ) -> Iterator[Project]:
+        """Projects by name across EVERY row file, not just the page.
 
         The snapshot holds the recency page, so a name lookup that only scanned
         it would answer "no such project" for a dormant row that is on disk and
@@ -2503,17 +2530,36 @@ class ProjectRegistry:
         """
         wanted = (name or "").strip().casefold()
         if not wanted:
-            return None
+            return
         try:
-            row_files = self._row_files()
+            row_files = self._row_files(strict=True) if strict else self._row_files()
+        except FileNotFoundError:
+            return
         except OSError:
-            return None
+            if strict:
+                raise
+            return
         for row in row_files:
             if exclude_id and row.path.stem == exclude_id:
                 continue
+            if strict:
+                # resolve_project holds _state_lock. Reuse only a matching file
+                # revision, not the interval snapshot or a stale in-place edit.
+                cached = self._row_cache.get(row.path.name)
+                revision = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
+                if cached is not None and cached[:4] == revision:
+                    if cached[4].name.casefold() == wanted:
+                        yield cached[4]
+                    continue
             try:
                 data = json.loads(row.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except OSError:
+                if strict:
+                    raise
+                continue
+            except (ValueError, RecursionError):
+                # Unrelated malformed JSON isn't a project. An explicitly
+                # addressed id is handled separately and never falls through.
                 continue
             if not isinstance(data, dict):
                 continue
@@ -2522,11 +2568,14 @@ class ProjectRegistry:
                 continue
             try:
                 project = _validate_stored_project(data)
-            except Exception:  # noqa: BLE001 — an unreadable row is not a conflict
+            except Exception as exc:  # noqa: BLE001 — never return stored input in an error
+                if strict:
+                    raise ValueError("invalid project row matching that name") from exc
                 continue
             if project.id == row.path.stem:
-                return project
-        return None
+                yield project
+            elif strict:
+                raise ValueError("matching project row id does not match filename")
 
     def list_projects(self) -> list[Project]:
         """Every project on the page, metadata only, sorted by name (case-insensitive).
@@ -2581,6 +2630,32 @@ class ProjectRegistry:
         if found is not None:
             return found
         return self._find_on_disk_by_name(name)
+
+    def resolve_project(self, selector: str) -> Project | None:
+        """Tool addressing: exact stored id first, else a unique folded name.
+
+        Only an absent id permits lookup by name. The ordinary addressed reader
+        treats damaged rows as misses, so distinguish absence first, then return
+        its fresh read (including any recoverable progress), never the snapshot.
+        """
+        selector = validate_project_id(selector.strip())
+        path = self.projects_dir / f"{selector}.json"
+        with self._state_lock:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                project = self._read_row_from_disk(selector)
+                if project is None:
+                    raise ValueError("unsafe, unreadable or invalid project row for that id")
+                return project
+
+            # A page hit alone says nothing about namesakes in the dormant tail.
+            matches = list(self._matching_rows(selector, strict=True))
+            if len(matches) > 1:
+                raise AmbiguousProjectNameError(matches)
+            return matches[0] if matches else None
 
     def _resolve_locked(self, project_id: str) -> Project:
         """The row for ``project_id``: the page first, else its own file.

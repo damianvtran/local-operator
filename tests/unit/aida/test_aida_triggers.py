@@ -610,3 +610,33 @@ async def test_aida_reconcile_now_returns_false_on_persist_failure_and_true_on_s
 
     succeeding = _SessionStub(fail_persist=False)
     assert await Session._aida_reconcile_now(cast("Any", succeeding)) is True
+
+
+@pytest.mark.parametrize("project_id", ["1234abcd56784aef8b90123456789abc", "a" * 128])
+def test_trigger_guidance_preserves_exact_project_id(isolated_root: Path, project_id: str) -> None:
+    from local_operator.variables import VariableStore
+
+    root = _root_with_row(isolated_root)
+    done_id = "9876dcba43214fed9abc56789012abcd"
+    entries = []
+    # A pending namesake may have finished before the actual check-in arms.
+    for key, status in ((project_id, "validation"), (done_id, "done")):
+        entry = _instance_entry(key=key)
+        entry["payload"].update(name="staging-sync-pipeline", status="validation")
+        entries.append(entry)
+        row = {
+            "id": key,
+            "name": "staging-sync-pipeline",
+            "status": status,
+            "progress_updated_at": 1,
+            "progress": "Waiting",
+        }
+        (root / "projects" / f"{key}.json").write_text(json.dumps(row))
+    _record(root, entries)
+    out = proactive.consume_triggers([], config_dir=root, session_id=SESSION_ID, now_ms=NOW_MS)
+    (armed,) = out.schedules
+    assert project_id in VariableStore(cwd=str(root)).redact(armed.message)
+    assert done_id not in armed.message
+    assert "staging-sync-pipeline" in armed.message and "status validation" in armed.message
+    assert "exact project id" in armed.message and "name=" in armed.message
+    assert "do not update the records yourself" in armed.message
