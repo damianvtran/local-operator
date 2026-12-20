@@ -47,10 +47,17 @@ class Issuer:
             f"https://{urlsplit(self.url).netloc}/.well-known/oauth-protected-resource"
             f"{urlsplit(self.url).path}"
         )
+        self.resource = {
+            "exa": "https://mcp.exa.ai/mcp",
+            "tavily": "https://mcp.tavily.com/mcp",
+            "perplexity": "https://api.perplexity.ai",
+        }.get(provider, self.url)
         self.grants = []
+        self.resources = []
         self.calls = []
         self.browsers = 0
         self.refuse = False
+        self.refuse_token = False
         self.requests = []
 
     def handle(self, request):
@@ -61,11 +68,7 @@ class Issuer:
             return reply(
                 200,
                 json={
-                    "resource": {
-                        "exa": "https://mcp.exa.ai/mcp",
-                        "tavily": "https://mcp.tavily.com/mcp",
-                        "perplexity": "https://api.perplexity.ai",
-                    }.get(self.provider, self.url),
+                    "resource": self.resource,
                     "authorization_servers": [self.authority],
                     "scopes_supported": ["*"] if self.endpoint.scope is None else ["openid"],
                 },
@@ -90,6 +93,13 @@ class Issuer:
             return reply(201, json={**metadata, "client_id": "synthetic-client"})
         if url == self.authority + "/token":
             fields = parse_qs(request.content.decode())
+            self.resources.append(fields.get("resource"))
+            if fields.get("resource") != [self.resource]:
+                return reply(400, json={"error": "invalid_target"})
+            if self.refuse_token:
+                return reply(
+                    400, json={"error": "invalid_grant", "error_description": "private-body"}
+                )
             if fields["grant_type"] == ["authorization_code"]:
                 assert fields["code"] == ["consented"] and fields["code_verifier"]
                 self.grants.append("login")
@@ -154,6 +164,7 @@ class Issuer:
     async def consent(self, url):
         self.browsers += 1
         params = parse_qs(urlsplit(url).query)
+        assert params["resource"] == [self.resource]
         assert params["code_challenge_method"] == ["S256"]
         assert params["scope"] == [self.endpoint.scope or "*"]
         callback = {"state": params["state"][0]}
@@ -206,6 +217,7 @@ async def test_real_sdk_rotates_on_cold_search_and_logs_out(
     store = oauth._store(tmp_path)
     for rotation in (2, 3):
         (row,) = store.list_credentials(auth.MCP_OAUTH_PROVIDER)
+        assert row.identity_key == issuer.url
         row.data[auth.TOKENS_OBTAINED_AT_KEY] = 1
         storage = auth.McpTokenStorage(issuer.url, store)
         assert storage._write(row.data)
@@ -229,6 +241,7 @@ async def test_real_sdk_rotates_on_cold_search_and_logs_out(
             assert "untrusted-content.example" in (response.sources[0].snippet or "")
         if provider == "perplexity":
             assert response.cost.usd is None and "Sonar" not in response.cost.basis
+        assert issuer.resources == [[issuer.resource]] * rotation
         assert issuer.grants == ["login"] + ["refresh"] * (rotation - 1)
         assert issuer.browsers == 1
         assert len(issuer.calls) == rotation - 1
@@ -238,6 +251,35 @@ async def test_real_sdk_rotates_on_cold_search_and_logs_out(
         await oauth.search(provider, tmp_path, "query", 2)
     assert issuer.browsers == 1
     assert not (tmp_path / "mcp.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resource", ["https://unrelated.example/", "https://api.keenable.ai/other"]
+)
+async def test_refresh_does_not_adopt_an_unrelated_resource(
+    tmp_path, monkeypatch, unused_tcp_port, resource
+):
+    from dataclasses import replace
+
+    from mcp.shared.auth import ProtectedResourceMetadata
+
+    issuer = Issuer("keenable")
+    issuer.install(monkeypatch, unused_tcp_port, tmp_path)
+    await oauth.login(issuer.provider, tmp_path, desktop=True)
+    endpoints = await auth.discover_oauth_endpoints(issuer.url)
+    assert endpoints is not None
+    # A subsequent discovery might supply an unrelated origin or a sibling
+    # path. Neither can replace the canonical server URL in a token request.
+    metadata = ProtectedResourceMetadata.model_validate(
+        {"resource": resource, "authorization_servers": [issuer.authority]}
+    )
+    storage = auth.McpTokenStorage(issuer.url, oauth._store(tmp_path))
+    outcome = await auth._refresh_oauth_token_locked(
+        issuer.url, storage, replace(endpoints, protected_resource_metadata=metadata)
+    )
+    assert outcome == "refreshed"
+    assert issuer.resources == [[issuer.url], [issuer.url]]
 
 
 @pytest.mark.asyncio

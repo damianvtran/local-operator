@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from logging import LogRecord
+
     from local_operator.providers.auth_store import AuthStore
     from local_operator.web_search.models import (
         SearchProviderId,
@@ -58,6 +60,13 @@ OAUTH_ENDPOINTS = {
 }
 
 
+def _grant_urls(provider: str) -> tuple[str, ...]:
+    # Only legacy Tavily setup accepted two spellings. Both are independent
+    # grants and both must be forgotten on an explicit provider logout.
+    url = OAUTH_ENDPOINTS[provider].url
+    return (url, url.rstrip("/")) if provider == "tavily" else (url,)
+
+
 def _store(base: Path | None) -> AuthStore:
     from local_operator.providers.auth_store import shared_auth_store
 
@@ -81,8 +90,7 @@ def signed_in_endpoints(base: Path | None) -> dict[str, SearchEndpoint]:
     try:
         store = AuthStore(db, config_dir=base, read_only=True)
         try:
-            eligible = {ep.url for ep in OAUTH_ENDPOINTS.values()}
-            eligible.add(OAUTH_ENDPOINTS["tavily"].url.rstrip("/"))
+            eligible = {url for name in OAUTH_ENDPOINTS for url in _grant_urls(name)}
             urls: set[str] = set()
             for row in store.list_credentials(MCP_OAUTH_PROVIDER):
                 if not row.identity_key or row.identity_key not in eligible:
@@ -100,25 +108,37 @@ def signed_in_endpoints(base: Path | None) -> dict[str, SearchEndpoint]:
             store.close()
     except Exception:  # An unavailable auth store must not disable free or keyed search.
         return {}
-    found = {name: ep for name, ep in OAUTH_ENDPOINTS.items() if ep.url in urls}
-    # Legacy `search setup tavily --oauth` accepted either spelling. Do not
-    # normalize *other* paths or consult a same-named project configuration.
-    tavily = OAUTH_ENDPOINTS["tavily"]
-    if "tavily" not in found and tavily.url.rstrip("/") in urls:
-        from dataclasses import replace
-
-        found["tavily"] = replace(tavily, url=tavily.url.rstrip("/"))
+    found = {}
+    for name, endpoint in OAUTH_ENDPOINTS.items():
+        for url in _grant_urls(name):
+            if url in urls:
+                found[name] = replace(endpoint, url=url)
+                break
     return found
 
 
 def logout(provider: str, base: Path | None) -> bool:
     from local_operator.mcp.auth import McpTokenStorage, record_oauth_challenge
 
-    endpoint = signed_in_endpoints(base).get(provider)
-    if endpoint is None or not McpTokenStorage(endpoint.url, _store(base)).clear():
+    if provider not in signed_in_endpoints(base):
         return False
-    record_oauth_challenge(endpoint.url, oauth_available=True)
-    return True
+    store = _store(base)
+    removed = False
+    for url in _grant_urls(provider):
+        if McpTokenStorage(url, store).clear():
+            record_oauth_challenge(url, oauth_available=True)
+            removed = True
+    return removed and provider not in signed_in_endpoints(base)
+
+
+_SEARCH_OAUTH = ContextVar("search_oauth", default=False)
+
+
+def _allow_sdk_log(record: LogRecord) -> bool:
+    # The SDK logs its exception *before* propagating it. Its traceback can
+    # include a raw callback description or token response. Keep unrelated
+    # MCP sessions' diagnostics, including those running concurrently.
+    return not (_SEARCH_OAUTH.get() and record.exc_info)
 
 
 async def _exchange(
@@ -129,6 +149,10 @@ async def _exchange(
     Enter and exit both anyio scopes in this task. A session manager would
     re-read ambient configuration by name and expose unrelated plugin tools.
     """
+    # CLI parser construction reads the endpoint table; defer the async stack.
+    import asyncio
+
+    from mcp.client.auth import oauth2
     from mcp.client.session import ClientSession
     from mcp.client.streamable_http import (
         create_mcp_http_client,
@@ -164,6 +188,10 @@ async def _exchange(
     # the terminal fallback must not copy it into a daemon log.
     auth._loopback_flow.notify_authorization = not desktop
     async with AsyncExitStack() as stack:
+        # Logger.addFilter deduplicates the stable callable. A per-task flag
+        # follows SDK child tasks without racing to remove a shared filter.
+        oauth2.logger.addFilter(_allow_sdk_log)
+        stack.callback(_SEARCH_OAUTH.reset, _SEARCH_OAUTH.set(True))
         # The SDK's callback normally closes the listener, but cancellation
         # during the browser launch can precede entry into that callback.
         if interactive:
@@ -191,6 +219,8 @@ async def _exchange(
 
 
 async def login(provider: str, base: Path | None, *, desktop: bool = False) -> None:
+    import asyncio
+
     from local_operator.mcp.grants import GRANT_TIMEOUT_MS
 
     async with asyncio.timeout(GRANT_TIMEOUT_MS / 1000):
@@ -198,6 +228,8 @@ async def login(provider: str, base: Path | None, *, desktop: bool = False) -> N
 
 
 async def run_operation(op: dict[str, Any], base: Path) -> None:
+    import asyncio
+
     from local_operator.mcp.auth import AUTHORIZATION_OBSERVER
     from local_operator.mcp.desktop import observe_authorization
 

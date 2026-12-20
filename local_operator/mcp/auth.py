@@ -5368,7 +5368,10 @@ async def _perform_refresh_exchange(
 
     import httpx
     from mcp.shared.auth import OAuthToken
-    from mcp.shared.auth_utils import resource_url_from_server_url
+    from mcp.shared.auth_utils import (
+        check_resource_allowed,
+        resource_url_from_server_url,
+    )
 
     if send_state is None:
         send_state = RefreshSendState()
@@ -5422,11 +5425,15 @@ async def _perform_refresh_exchange(
             "refresh_token": tokens.refresh_token,
             "client_id": client_info.client_id,
         }
-        # RFC 8707 resource indicator: included when the server publishes
-        # protected resource metadata, matching the SDK's
-        # ``should_include_resource_param``.
-        if endpoints.protected_resource_metadata is not None:
-            data["resource"] = resource_url_from_server_url(server_url)
+        # Match OAuthContext.get_resource_url at consent: a validated parent
+        # resource can differ in path, trailing slash or query. Never use it
+        # as the storage or refresh-lock identity, or trust arbitrary metadata.
+        prm = endpoints.protected_resource_metadata
+        if prm is not None:
+            resource = resource_url_from_server_url(server_url)
+            if prm.resource and check_resource_allowed(resource, str(prm.resource)):
+                resource = str(prm.resource)
+            data["resource"] = resource
 
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",

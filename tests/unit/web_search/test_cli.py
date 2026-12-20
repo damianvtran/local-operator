@@ -36,7 +36,9 @@ def test_search_enable_disable_and_order_persist(monkeypatch, tmp_path) -> None:
 
 
 @pytest.mark.parametrize("provider", ["tavily", "exa", "parallel", "perplexity", "keenable"])
-def test_setup_oauth_preserves_ambient_servers_and_exclusions(monkeypatch, tmp_path, provider):
+def test_setup_oauth_preserves_ambient_servers_and_exclusions(
+    monkeypatch, tmp_path, provider, capsys
+):
     from local_operator.web_search import oauth
 
     base = tmp_path / "config"
@@ -52,7 +54,11 @@ def test_setup_oauth_preserves_ambient_servers_and_exclusions(monkeypatch, tmp_p
         seen.append((name, root))
 
     monkeypatch.setattr(oauth, "login", login)
+    capsys.readouterr()
     assert search_command(_args("setup", provider, "--oauth")) == 0
+    receipt = capsys.readouterr().out
+    assert "OAuth: logged in" in receipt
+    assert f"lop search enable {provider}" in receipt
     assert seen == [(provider, base)]
     assert plugin.read_text() == original
     assert provider in load_search_settings(ConfigManager(base)).excluded_providers
@@ -131,6 +137,34 @@ def test_cli_login_failure_is_actionable_without_private_details(monkeypatch, tm
     message = capsys.readouterr().out
     assert "private-access-value" not in message and "search_oauth_failed" not in message
     assert "sign in again" in message and "lop search setup parallel --oauth" in message
+
+
+@pytest.mark.parametrize("refusal", ["callback", "token"])
+def test_cli_sdk_refusal_keeps_provider_text_off_logs_and_streams(
+    monkeypatch, tmp_path, unused_tcp_port, capsys, caplog, refusal
+):
+    from tests.unit.web_search.test_oauth import Issuer
+
+    issuer = Issuer("exa")
+    issuer.install(monkeypatch, unused_tcp_port, tmp_path)
+    issuer.refuse = refusal == "callback"
+    issuer.refuse_token = refusal == "token"
+    assert search_command(_args("setup", "exa", "--oauth")) == 1
+    assert issuer.browsers == 1 and bool(issuer.resources) == issuer.refuse_token
+    streams = capsys.readouterr()
+    observed = streams.out + streams.err + caplog.text
+    assert "private-" not in observed and "Traceback" not in observed
+    assert "sign in again" in streams.out and "lop search setup exa --oauth" in streams.out
+
+
+@pytest.mark.parametrize("provider", ["exa", "parallel"])
+def test_setup_free_names_both_optional_credentials(monkeypatch, tmp_path, capsys, provider):
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    assert search_command(_args("setup", provider)) == 0
+    receipt = capsys.readouterr().out
+    assert "free" in receipt and "--api-key" in receipt
+    assert f"lop search setup {provider} --oauth" in receipt
+    assert not (tmp_path / "auth.db").exists()
 
 
 def test_setup_rejects_oauth_for_key_only_provider(monkeypatch, tmp_path, capsys) -> None:

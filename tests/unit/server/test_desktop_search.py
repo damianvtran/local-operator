@@ -124,17 +124,49 @@ async def test_desktop_login_logout_no_session(
     assert not (tmp_path / "mcp.json").exists()
 
 
+async def test_confirmed_logout_clears_both_tavily_grants_only(desktop, tmp_path):
+    client, host = desktop
+    store = oauth._store(tmp_path)
+    url = oauth.OAUTH_ENDPOINTS["tavily"].url
+    grants = [auth.McpTokenStorage(u, store) for u in (url, url.rstrip("/"))]
+    other = auth.McpTokenStorage(url + "other", store)
+    for storage in [*grants, other]:
+        assert storage._write({"tokens": {"access_token": "synthetic"}})
+    store_provider_key("TAVILY_API_KEY", "synthetic-key", base=tmp_path)
+    body = {"provider": "tavily", "action": "logout"}
+    assert (await client.post(URL, json=body)).status_code == 422
+    assert all(storage.has_stored_row() for storage in grants)
+    assert oauth.signed_in_endpoints(tmp_path)["tavily"].url == url
+    op = data(await client.post(URL, json={**body, "confirmed": True}))["operation"]
+    await asyncio.gather(*host.ops.tasks)
+    result = data(await client.post(URL, json={"action": "status", "operation_id": op["id"]}))
+    assert result["operation"]["status"] == "complete"
+    assert result["operation"]["credential_removed"]
+    assert not any(storage.has_stored_row() for storage in grants)
+    assert not oauth.signed_in_endpoints(tmp_path)
+    with pytest.raises(RuntimeError, match="search_oauth_required"):
+        await oauth.search("tavily", tmp_path, "query", 2)
+    assert other.has_stored_row()
+    assert provider_secret_value("TAVILY_API_KEY", base=tmp_path) == "synthetic-key"
+
+
+@pytest.mark.parametrize("refusal", ["callback", "token"])
 async def test_refusal_does_not_echo_or_start_ordinary_consent(
-    desktop, tmp_path, monkeypatch, unused_tcp_port, capsys
+    desktop, tmp_path, monkeypatch, unused_tcp_port, capsys, caplog, refusal
 ):
     client, host = desktop
     issuer = Issuer("exa")
     issuer.install(monkeypatch, unused_tcp_port, tmp_path)
-    issuer.refuse = True
+    issuer.refuse = refusal == "callback"
+    issuer.refuse_token = refusal == "token"
     data(await client.post(URL, json={"provider": "exa", "action": "login"}))
     await asyncio.gather(*host.ops.tasks)
     result = await client.get(URL)
-    assert "private-error" not in result.text and "code_challenge=" not in capsys.readouterr().err
+    streams = capsys.readouterr()
+    observed = result.text + streams.out + streams.err + caplog.text
+    assert "code_challenge=" not in observed
+    assert "private-" not in observed and "Traceback" not in observed
+    assert bool(issuer.resources) == issuer.refuse_token
     (op,) = data(result)["operations"]
     assert op["status"] == "failed" and op["authorization_url"] is None
     assert not oauth.signed_in_endpoints(tmp_path)
@@ -142,8 +174,10 @@ async def test_refusal_does_not_echo_or_start_ordinary_consent(
 
 
 async def test_cancel_while_browser_launches_tears_down_listener(
-    desktop, monkeypatch, tmp_path, unused_tcp_port
+    desktop, monkeypatch, tmp_path, unused_tcp_port, caplog
 ):
+    from mcp.client.auth import oauth2
+
     client, host = desktop
     issuer = Issuer("parallel")
     issuer.install(monkeypatch, unused_tcp_port, tmp_path)
@@ -157,6 +191,10 @@ async def test_cancel_while_browser_launches_tears_down_listener(
     start = {"action": "login", "provider": "parallel"}
     op = data(await client.post(URL, json=start))["operation"]
     await ready.wait()
+    # The same SDK logger must still report exceptions from a concurrent
+    # non-search task while the login is in progress, not just after it exits.
+    oauth2.logger.error("unrelated flow", exc_info=RuntimeError("unrelated diagnostic"))
+    assert "unrelated diagnostic" in caplog.text
     final = data(await client.post(URL, json={"action": "cancel", "operation_id": op["id"]}))
     assert final["operation"]["status"] == "cancelled"
     assert not host.ops.running

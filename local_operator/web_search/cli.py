@@ -185,7 +185,12 @@ def _setup_provider(args: argparse.Namespace) -> int:
     if args.oauth:
         import asyncio
 
+        from local_operator.i18n.keys import tui_provider_state as state
+        from local_operator.i18n.keys import web_search as copy
+        from local_operator.i18n.text import tr
         from local_operator.web_search.oauth import OAUTH_ENDPOINTS, login
+        from local_operator.web_search.providers import PROVIDERS
+        from local_operator.web_search.service import load_search_settings
 
         if provider_id not in OAUTH_ENDPOINTS:
             print(f"--oauth: {', '.join(OAUTH_ENDPOINTS)}")
@@ -193,16 +198,17 @@ def _setup_provider(args: argparse.Namespace) -> int:
         try:
             asyncio.run(login(provider_id, config_dir))
         except Exception:
-            from local_operator.i18n.keys import web_search as copy
-            from local_operator.i18n.text import tr
-            from local_operator.web_search.providers import PROVIDERS
-
             print(tr("web_search")(copy.native_no_credential(vendor=PROVIDERS[provider_id].label)))
             print(f"lop search setup {provider_id} --oauth")
             return 1
-        # Authentication is not permission to change exclusions or install
-        # a plugin. The local grant is visible on the next search.
+        # The status table reports routing, not sign-in. An excluded provider
+        # stays excluded even after its credential is ready.
         print(format_search_status(manager, config_dir))
+        print(
+            f"{PROVIDERS[provider_id].label} OAuth: {tr('tui.provider_state')(state.logged_in())}"
+        )
+        if provider_id in load_search_settings(manager).excluded_providers:
+            print(f"lop search enable {provider_id}")
         return 0
     try:
         if provider_id == "tavily" and args.api_key:
@@ -238,6 +244,7 @@ def _setup_provider(args: argparse.Namespace) -> int:
                     f"{provider_id} works keyless (free MCP tier, no key needed). Pass "
                     f"--api-key to store a key and use the higher-limit keyed API."
                 )
+                print(f"OAuth: lop search setup {provider_id} --oauth")
         elif provider_id in ("brave", "serpapi", "keenable"):
             _store_api_key(provider_id)
         elif provider_id == "searxng":
