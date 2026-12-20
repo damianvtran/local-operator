@@ -377,11 +377,15 @@ async def execute_secret(
         # Closed codes only: no typed row, label or upstream text is reflected.
         guidance = (
             # Refused before anything moved: the remedy is a clearer owner
-            # request, never a rigid command or a different route.
-            " Not sent: the owner’s current request must plainly name one teammate"
-            " and one stored credential. Ask the owner to say who and which credential"
-            " in their own words (no special command); retry only after that new"
-            " request. Never fall back to another route."
+            # request, never a different route. Say what "plain" rules out, so
+            # a refusal caused by a hedge or deferral word does not dead-end,
+            # and name the exact form as the fallback that always binds.
+            # Placeholders only: nothing typed, no label and no name is echoed.
+            " Not sent: a plain request is one line naming one teammate and one"
+            " stored credential, with no condition, deferral, correction or quote."
+            " Ask the owner to restate it that way, or to type the exact form"
+            " `send NAME to Label's agent`, which always works; retry only after"
+            " that new message. Never fall back to another route."
             if code == "owner_request_required"
             else " Transfer not confirmed. Do not resend or fall back."
         )

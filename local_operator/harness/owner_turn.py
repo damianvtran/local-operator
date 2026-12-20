@@ -166,13 +166,17 @@ _IMPERATIVE = re.compile(rf"(?:(?:{_FILLER}|(?P<modal>{_MODAL}))[ ,.!:;-]+)*{_VE
 # A slot keyword (or a send verb) is followed by who receives the credential.
 # A list continuation ("and", "or", a comma...) is a slot too: "send Ben and
 # Ola the key" names two people and must refuse, not quietly pick Ben.
-_SLOT = re.compile(rf"(?:(?<![\w'-])(?:to|with|for|and|or|plus|{_VERB}) +|[,&/+] *)@?")
+_SLOT = re.compile(
+    rf"(?:(?<![\w'-])(?:to|with|for|(?P<more>and|or|plus)|{_VERB}) +|(?P<list>[,&/+]) *)@?"
+)
 _POSSESSIVE_AGENT = re.compile(r"'s agents?(?![\w'-])")
 # Negation, cancellation, condition, correction, hedging, deferral and
 # attribution: a request that is not plainly "do it now" must not move a
 # credential without a card. Words here split identifiers on ``_`` too
 # (``NOT_A_KEY`` vetoes), so prefixes common in env names (``NEXT_PUBLIC_``)
 # are phrases in ``_VETO_PHRASES`` instead, where ``_`` is part of the word.
+# The request's own operands (the chosen credential's name and the recipient
+# at a primary slot) are masked before this scan: see ``_operand_spans``.
 _VETO_WORDS = frozenset(
     {
         "not", "no", "never", "nothing", "nobody", "none", "neither", "nor",
@@ -185,6 +189,9 @@ _VETO_WORDS = frozenset(
         # "or should we wait?", "hold on".
         "rather", "actually", "should", "shall", "ought", "might", "perhaps",
         "possibly", "wait", "hold",
+        # "..., sorry I meant Ola", "..., correction: Ola": the row names the
+        # first person in its slot, but the operator wants the second.
+        "meant", "correction", "corrected", "oops", "typo",
         # Deferral to a later time: "in an hour", "next week", "on Monday".
         "soon", "afterwards", "afterward", "minute", "minutes", "mins", "hour",
         "hours", "hrs", "day", "days", "week", "weeks", "weekend", "month",
@@ -334,7 +341,80 @@ def _bounded(text: str, start: int, end: int) -> bool:
     return not word(text[end : end + 1] or " ")
 
 
-def _imperative(text: str, folded: str) -> bool:
+# Nouns that make a run of a credential name's words read as naming that
+# credential ("the hold token", "the monday api key").
+_CREDENTIAL_NOUNS = frozenset(
+    {
+        "key", "keys", "api", "apis", "token", "tokens", "secret", "secrets",
+        "credential", "credentials", "cred", "creds", "password", "passwords",
+        "passphrase", "login",
+    }
+)  # fmt: skip
+# What a masked operand reads as in the veto scan: a word character (so a
+# bordering phrase such as "next <operand>" still vetoes) that the word scan
+# never reads as a word (``[^\W_]+``) and no veto phrase contains.
+_MASK = "_"
+
+
+def _operand_spans(folded: str, name: str, recipient: str) -> list[tuple[int, int]]:
+    """Spans of ``folded`` that ARE the request's operands, not words about it.
+
+    The veto scan must not read the credential or person the row is being
+    checked for: ``HOLD_TOKEN``, ``MONDAY_API_TOKEN`` or a teammate called
+    "Sunday Adeyemi" or "Jason Day" would otherwise refuse on every phrasing.
+    Only these spans are masked, so a veto word anywhere else still refuses
+    ("send Sana the hold token, hold on", "send Sunday the key on Sunday"):
+
+    * the chosen stored name spelled as an identifier (``hold_token``), only
+      when it has a ``_`` or digit, so a one-word name (``WAIT``) is never a
+      licence to ignore that word as an ordinary hedge;
+    * a run of the name's words, in the name's order, that reads as naming a
+      credential: it ends in a credential noun or one follows it ("the hold
+      token", "the monday api token", "the monday token"), so "hold on" or
+      "wait" on its own is never masked even for ``HOLD_ON`` or ``WAIT``;
+    * the recipient's label (or unique first name) at a primary recipient
+      slot, read as ``_mentioned_members`` reads it, from the recipient alone
+      so both phases mask the same spans.
+
+    Depending only on ``(folded, name, recipient)`` keeps ``_plain_candidate``
+    a necessary condition for ``_plain_transfer``.
+    """
+    spans: list[tuple[int, int]] = []
+    stored = _fold(name)
+    if stored and not stored.isalpha():
+        pattern = rf"(?<![\w'-]){re.escape(stored)}(?![\w'-])"
+        spans += [match.span() for match in re.finditer(pattern, folded)]
+    parts = [part for part in re.split(r"[\W_]+", stored) if part]
+    runs = {tuple(parts[i:j]) for i in range(len(parts)) for j in range(i + 1, len(parts) + 1)}
+    words = list(re.finditer(r"[^\W_]+", folded))
+
+    def joined(left: re.Match[str], right: re.Match[str]) -> bool:
+        # One space, hyphen or underscore between two words of the run.
+        return right.start() - left.end() == 1 and folded[left.end()] in " -_"
+
+    for i in range(len(words)):
+        end = None
+        for j in range(i, len(words)):
+            if j > i and not joined(words[j - 1], words[j]):
+                break
+            if tuple(word[0] for word in words[i : j + 1]) not in runs:
+                break
+            after = words[j + 1] if j + 1 < len(words) else None
+            if words[j][0] in _CREDENTIAL_NOUNS or (
+                after is not None and joined(words[j], after) and after[0] in _CREDENTIAL_NOUNS
+            ):
+                end = words[j].end()
+        if end is not None and _bounded(folded, words[i].start(), end):
+            spans.append((words[i].start(), end))
+    # Only a primary slot (a send verb, to/with/for, ``'s agent``) masks:
+    # after a list separator alone the word is as likely a hedge or deferral
+    # ("send the key, Sunday") as a recipient.
+    mentions = _slot_mentions(folded, _candidates((recipient,)), continuations=False)
+    spans += [(start, end) for start, end, _ in mentions]
+    return spans
+
+
+def _imperative(text: str, folded: str, name: str, recipient: str) -> bool:
     """One direct, unconditional, single-line request opening with a send verb."""
     stripped = text.strip()
     # ``splitlines`` breaks on every line and paragraph separator (U+2028,
@@ -345,11 +425,16 @@ def _imperative(text: str, folded: str) -> bool:
         return False
     if any(q in folded for q in _QUOTES):
         return False
+    # The operands are masked first (``_operand_spans``); everything else in
+    # the row stays visible to the veto scan.
+    masked = folded
+    for start, end in sorted(set(_operand_spans(folded, name, recipient)), reverse=True):
+        masked = masked[:start] + _MASK * (end - start) + masked[end:]
     # Combining marks are not word characters, so one between two letters
     # splits a word ("i\u0336f"); check the words with marks removed as well.
     # This only ever adds words to veto on.
-    marked = "".join(c for c in folded if not unicodedata.category(c).startswith("M"))
-    for form in {folded, marked}:
+    marked = "".join(c for c in masked if not unicodedata.category(c).startswith("M"))
+    for form in {masked, marked}:
         words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", form)
         if any(w.replace("'", "") in _VETO_WORDS or w.endswith("n't") for w in words):
             return False
@@ -365,20 +450,34 @@ def _imperative(text: str, folded: str) -> bool:
     return not asks or (asks == 1 and asked.endswith("?") and bool(opened["modal"]))
 
 
-def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
-    """Every member a recipient slot of ``folded`` can refer to.
+def _word_prefix(label: str, key: str) -> bool:
+    """Whether folded ``label`` starts with ``key`` and then a word break.
 
-    A slot follows ``to``/``with``/``for`` or a send verb, or precedes
-    ``'s agent``. A slot refers to a member by full display label, or by a
-    first name no other member shares. ALL candidates that fit a slot count,
-    not just the longest: if "Ben" and "Ben the" are both members, "send Ben the
-    key" names two people and refuses, so a teammate cannot capture a transfer
-    by choosing a display label that extends a colleague's name into the request.
+    A break is any character that is not a letter, digit or combining mark:
+    a space, but also the hyphen and apostrophe ``_PERSON_WORD`` joins names
+    with ("Ola-Fagbemi", "Ng'ang'a") and the period or underscore of a
+    handle-like label. Breaking on all of them can only add ambiguity.
+    """
+    if len(label) <= len(key) or not label.startswith(key):
+        return False
+    char = label[len(key)]
+    return not (char.isalnum() or unicodedata.category(char).startswith("M"))
+
+
+def _candidates(labels: Sequence[str]) -> dict[str, set[int]]:
+    """Each reference a recipient slot may hold, and every member it can mean.
+
+    A slot refers to a member by full display label, or by a first name no
+    other member shares. ALL candidates that fit a slot count, not just the
+    longest: if "Ben" and "Ben the" are both members, "send Ben the key" names
+    two people and refuses, so a teammate cannot capture a transfer by choosing
+    a display label that extends a colleague's name into the request.
 
     The reverse holds too: a reference also fits every member whose label it
-    starts by whole words. With members "Ola" and "Ola Fagbemi", "send Ola the
-    key" may mean either (by label, or by first name), so it names both and
-    refuses, whichever label the caller passed and whatever the case or width.
+    starts by whole words. With members "Ola" and "Ola Fagbemi" (or
+    "Ola-Fagbemi"), "send Ola the key" may mean either (by label, or by first
+    name), so it names both and refuses, whichever label the caller passed and
+    whatever the case or width.
 
     A reference made only of function words ("The", "My", "A", "Our") is not a
     reference at all: "please share the key" names nobody, even when a member is
@@ -403,19 +502,41 @@ def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
             del candidates[key]
             continue
         # Every member this reference could abbreviate by leading whole words.
-        candidates[key] |= {i for i, label in folded_labels.items() if label.startswith(key + " ")}
-    mentioned: set[int] = set()
+        candidates[key] |= {i for i, label in folded_labels.items() if _word_prefix(label, key)}
+    return candidates
+
+
+def _slot_mentions(
+    folded: str, candidates: dict[str, set[int]], *, continuations: bool = True
+) -> list[tuple[int, int, set[int]]]:
+    """``(start, end, members)`` for each candidate reference at a recipient slot.
+
+    A slot follows ``to``/``with``/``for`` or a send verb, or precedes
+    ``'s agent``; with ``continuations`` also a list continuation (``and``,
+    ``or``, ``plus``, a comma...).
+    """
+    found: list[tuple[int, int, set[int]]] = []
     for slot in _SLOT.finditer(folded):
+        if not continuations and (slot["more"] or slot["list"]):
+            continue
         start = slot.end()
         for key, members in candidates.items():
             if folded.startswith(key, start) and _bounded(folded, start, start + len(key)):
-                mentioned |= members
+                found.append((start, start + len(key), members))
     for agent in _POSSESSIVE_AGENT.finditer(folded):
         end = agent.start()
         for key, members in candidates.items():
             start = end - len(key)
             if start >= 0 and folded[start:end] == key and _bounded(folded, start, end):
-                mentioned |= members
+                found.append((start, end, members))
+    return found
+
+
+def _mentioned_members(folded: str, labels: Sequence[str]) -> set[int]:
+    """Every member a recipient slot of ``folded`` can refer to (see ``_candidates``)."""
+    mentioned: set[int] = set()
+    for _, _, members in _slot_mentions(folded, _candidates(labels)):
+        mentioned |= members
     return mentioned
 
 
@@ -443,7 +564,7 @@ def _verbatim_name(text: str, folded: str, snapshot: TransferSnapshot) -> tuple[
     return True, exact[0] if len(exact) == 1 else ""
 
 
-def _plain_candidate(text: str, recipient: str) -> bool:
+def _plain_candidate(text: str, name: str, recipient: str) -> bool:
     """Local precondition for ``_plain_transfer``, before any directory read.
 
     Necessary, never sufficient: the request shape holds and a recipient slot
@@ -455,7 +576,7 @@ def _plain_candidate(text: str, recipient: str) -> bool:
     folded = _fold(text)
     return (
         bool(folded)
-        and _imperative(text, folded)
+        and _imperative(text, folded, name, recipient)
         and bool(_mentioned_members(folded, (recipient,)))
     )
 
@@ -463,7 +584,7 @@ def _plain_candidate(text: str, recipient: str) -> bool:
 def _plain_transfer(text: str, snapshot: TransferSnapshot) -> bool:
     """Whether ONE operator row plainly asks to send ``snapshot.name`` to ``snapshot.recipient``."""
     folded = _fold(text)
-    if not folded or not _imperative(text, folded):
+    if not folded or not _imperative(text, folded, snapshot.name, snapshot.recipient):
         return False
     # Recipient: the slots must name exactly the chosen member, and that
     # member's label must be the exact one the caller passed.
@@ -662,7 +783,7 @@ def decide_transfer(
     if snapshot is None:
         # Tell the caller a snapshot is worth fetching only when the row could
         # possibly pass; anything else stays a plain ``not_named``.
-        if entry_id and _plain_candidate(text, requested[2]):
+        if entry_id and _plain_candidate(text, requested[1], requested[2]):
             return OwnerTurnWitness(False, reason=REASON_PLAIN_UNVERIFIED)
         return verdict
     if (

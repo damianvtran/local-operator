@@ -264,6 +264,155 @@ def test_ordinary_spacing_names_and_identifiers_still_pass():
     assert _decide("send Ben NEXT_PUBLIC_KEY", "NEXT_PUBLIC_KEY", "Ben", secrets=secrets).ok
 
 
+# Credentials and teammates whose own names contain a veto word. The veto scan
+# must not read the operands it is checking (round-2 review, M2).
+OPERAND_LABELS = (
+    "Ben",
+    "Ola Fagbemi",
+    "Damian Tran",
+    "Sana",
+    "Sunday Adeyemi",
+    "Friday Okon",
+    "Jason Day",
+    "Soon Park",
+    "Dan Rather",
+)
+OPERAND_SECRETS = (
+    *SECRETS,
+    ("HOLD_TOKEN", "Release hold service token"),
+    ("MONDAY_API_TOKEN", "monday.com API token for the project board"),
+)
+
+
+def _both_phases(text: str, name: str, recipient: str, **kw: Any) -> bool:
+    """Phase 1 (no snapshot) must ask for one, and phase 2 must then pass."""
+    first = _decide(text, name, recipient, snapshot=None, **kw)
+    if first.reason != owner_turn.REASON_PLAIN_UNVERIFIED:
+        return False
+    return _decide(text, name, recipient, **kw).ok
+
+
+def _passes_for_anyone(text: str, labels: tuple[str, ...], secrets: Any) -> list[tuple[str, str]]:
+    """Every (credential, member) a model could pass that the witness accepts."""
+    return [
+        (name, label)
+        for name, _ in secrets
+        for label in labels
+        if _decide(text, name, label, labels=labels, secrets=secrets).ok
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "recipient"),
+    [
+        ("send HOLD_TOKEN to Sana", "HOLD_TOKEN", "Sana"),
+        ("send Sana the HOLD_TOKEN", "HOLD_TOKEN", "Sana"),
+        ("share the hold token with Sana", "HOLD_TOKEN", "Sana"),
+        ("hand Sana the hold token", "HOLD_TOKEN", "Sana"),
+        ("please send Sana the Hold-Token", "HOLD_TOKEN", "Sana"),
+        ("send Sana the hold token, she's holding the release", "HOLD_TOKEN", "Sana"),
+        ("send Ben the MONDAY_API_TOKEN", "MONDAY_API_TOKEN", "Ben"),
+        ("send Ben the monday token", "MONDAY_API_TOKEN", "Ben"),
+        ("share the Monday API token with Ben", "MONDAY_API_TOKEN", "Ben"),
+        ("send Ben the monday api key", "MONDAY_API_TOKEN", "Ben"),
+        ("send Sunday the OpenAI key", "OPENAI_API_KEY", "Sunday Adeyemi"),
+        ("share OPENAI_API_KEY with Sunday's agent", "OPENAI_API_KEY", "Sunday Adeyemi"),
+        ("send Friday the OpenAI key", "OPENAI_API_KEY", "Friday Okon"),
+        ("send the OpenAI key to Friday Okon", "OPENAI_API_KEY", "Friday Okon"),
+        ("send Jason Day the OpenAI key", "OPENAI_API_KEY", "Jason Day"),
+        ("send Soon the OpenAI key", "OPENAI_API_KEY", "Soon Park"),
+        ("send Dan Rather the OpenAI key", "OPENAI_API_KEY", "Dan Rather"),
+        ("send Sunday the hold token", "HOLD_TOKEN", "Sunday Adeyemi"),
+    ],
+)
+def test_operands_containing_a_veto_word_still_pass(text, name, recipient):
+    assert _both_phases(text, name, recipient, labels=OPERAND_LABELS, secrets=OPERAND_SECRETS), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The same veto words OUTSIDE the operands still refuse.
+        "send Sana the hold token, hold on",
+        "send Sana the hold token, wait",
+        "hold on, send Sana the hold token",
+        "send Sana the HOLD_TOKEN on hold",
+        "send Sunday the OpenAI key on Sunday",
+        "send Ben the monday token monday",
+        "send Ben the MONDAY_API_TOKEN next monday",
+        "send Friday the OpenAI key on Friday",
+        "send Jason Day the OpenAI key in a day",
+        "send Soon the OpenAI key soon",
+        "send Dan Rather the OpenAI key, or rather Ben",
+        "send Sunday, or rather Friday, the OpenAI key",
+        # Only a primary slot masks the recipient: after a list separator the
+        # word may as well be a deferral.
+        "send the OpenAI key, Sunday",
+        "send the OpenAI key and Sunday",
+        # Corrections name the first person in the slot but mean the second
+        # (round-2 review, MINOR 4).
+        "send Ben the OpenAI key, sorry I meant Ola",
+        "send Ben the OpenAI key, correction: Ola",
+        "send Ben the OpenAI key, oops, Ola",
+    ],
+)
+def test_veto_words_outside_the_operands_still_refuse_for_every_choice(text):
+    assert _passes_for_anyone(text, OPERAND_LABELS, OPERAND_SECRETS) == []
+
+
+def test_a_one_word_or_unkeyed_name_never_licenses_ignoring_a_hedge():
+    # Only a run of the name's words that reads as naming a credential (an
+    # identifier, or ending in / followed by a credential noun) is masked.
+    secrets = (*SECRETS, ("WAIT", "wait list key"), ("HOLD_ON", "hold-on service"))
+    for text in (
+        "send Ben the OpenAI key, wait",
+        "send Ben the key, wait",
+        "send Ben the OpenAI key, hold on",
+        "wait, send Ben the wait key",
+        "send Ben the wait key wait",
+    ):
+        assert _passes_for_anyone(text, LABELS, secrets) == [], text
+    assert _both_phases("send Ben the wait key", "WAIT", "Ben", secrets=secrets)
+    assert _both_phases("send Ben HOLD_ON", "HOLD_ON", "Ben", secrets=secrets)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ("Ben", "Ola", "Ola-Fagbemi"),
+        ("Ben", "Ola-Fagbemi", "Ola"),
+        ("Ben", "Ola", "Ola'Fagbemi"),
+        ("Ben", "Ola", "Ola\u2019Fagbemi"),
+        ("Ben", "Ola", "Ola.Fagbemi"),
+        ("Ben", "OLA", "ola-fagbemi"),
+    ],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "send Ola the OpenAI key",
+        "share OPENAI_API_KEY with Ola's agent",
+        "send the OpenAI key to @Ola",
+    ],
+)
+def test_a_label_joined_by_a_hyphen_or_apostrophe_is_a_prefix_too(labels, text):
+    # Round-2 review, MINOR 5: the short label may mean either member.
+    for recipient in labels[1:]:
+        verdict = _decide(text, "OPENAI_API_KEY", recipient, labels=labels)
+        assert not verdict.ok and verdict.reason == owner_turn.REASON_NOT_NAMED, recipient
+    assert _decide("send Ben the OpenAI key", "OPENAI_API_KEY", "Ben", labels=labels).ok
+
+
+def test_the_full_joined_label_still_names_only_its_member():
+    labels = ("Ben", "Ola", "Ola-Fagbemi")
+    text = "send Ola-Fagbemi the OpenAI key"
+    assert _decide(text, "OPENAI_API_KEY", "Ola-Fagbemi", labels=labels).ok
+    assert not _decide(text, "OPENAI_API_KEY", "Ola", labels=labels).ok
+    # Unrelated longer names are not prefixes: "Olamide" does not start "Ola ".
+    labels = ("Ben", "Ola", "Olamide")
+    assert _decide("send Ola the OpenAI key", "OPENAI_API_KEY", "Ola", labels=labels).ok
+
+
 @pytest.mark.parametrize(
     ("text", "word"),
     [

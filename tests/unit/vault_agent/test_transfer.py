@@ -927,7 +927,11 @@ async def test_plain_request_that_names_nothing_unique_moves_nothing(relay, row,
     result = await relay.run(recipient=label)
     assert result.details == {"op": "transfer", "code": "owner_request_required"}
     text = result.content[0].text
-    assert "in their own words" in text and "no special command" in text
+    # The guidance says what a plain request rules out and names the exact
+    # form as the fallback, in placeholders only.
+    assert "one line naming one teammate and one stored credential" in text
+    assert "no condition, deferral, correction or quote" in text
+    assert "`send NAME to Label's agent`, which always works" in text
     # No typed text, label or name is reflected into the model's context.
     assert row not in text and label not in text and "MY_KEY" not in text
     assert relay.paths == ["/v1/vaults/agent/bootstrap", "/v1/messaging/directory"]
@@ -981,6 +985,59 @@ async def test_rows_that_cannot_be_a_plain_request_never_touch_the_network(relay
         assert (await relay.run()).details["code"] == "owner_request_required"
     relay.text, relay.untrusted = PLAIN, True
     assert (await relay.run()).details["code"] == "owner_request_required"
+    assert not relay.paths and all(s is None for s in relay.snapshots)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        "share the hold token with Sunday",
+        "send HOLD_TOKEN to Sunday",
+        "send Sunday Adeyemi the HOLD_TOKEN",
+    ],
+)
+async def test_operands_containing_veto_words_publish_on_the_real_path(relay, config_dir, row):
+    # Round-2 review, M2: the veto scan masks the operands it checks, so a
+    # credential called HOLD_TOKEN or a teammate called Sunday is sendable.
+    # Real Session witness, real execute_secret/send, fake hub.
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    # The fake hub checks the sealed value against ``relay.secret``.
+    relay.store.set("HOLD_TOKEN", relay.secret.encode(), description="Release hold service token")
+    relay.label = "Sunday Adeyemi"
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(row)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    relay.context.owner_turn_witness = session.owner_turn_witness
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        result = await relay.run(name="HOLD_TOKEN", recipient="Sunday Adeyemi")
+        assert result.details["state"] == "published", relay.paths
+        assert result.details["recipient"] == "Sunday Adeyemi"
+        assert sum(entry.event == "get" for entry in relay.store.audit_entries()) == 1
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_veto_words_beside_the_operands_still_refuse_before_the_network(relay):
+    relay.store.set(
+        "HOLD_TOKEN", secrets.token_urlsafe().encode(), description="Release hold service token"
+    )
+    relay.label = "Sunday Adeyemi"
+    for row in (
+        "share the hold token with Sunday, hold on",
+        "send Sunday the hold token on Sunday",
+        "send HOLD_TOKEN to Sunday, wait",
+    ):
+        relay.text = row
+        result = await relay.run(name="HOLD_TOKEN", recipient="Sunday Adeyemi")
+        assert result.details["code"] == "owner_request_required", row
     assert not relay.paths and all(s is None for s in relay.snapshots)
 
 
