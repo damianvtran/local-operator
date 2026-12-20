@@ -1113,6 +1113,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # instructions): 208 -> 201 (-7) — "load balancing" kept only in the
     # ``provider`` description, ``max_results`` drops "Maximum" (the schema
     # carries the bound), tighter fetch/parallel wording. Enum unchanged.
+    # Keenable adds one enum entry; the shorter provider override description
+    # offsets it without changing the measured total.
     "web_search": 201,
     "write": 137,
 }

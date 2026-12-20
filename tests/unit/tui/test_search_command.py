@@ -102,12 +102,7 @@ async def test_search_order_notice_is_word_for_word_the_cli_sentence(monkeypatch
 async def test_search_setup_names_the_route_for_every_provider_that_has_one(
     monkeypatch, tmp_path
 ) -> None:
-    """Round-1 N1: `/search setup perplexity` fell through to the DuckDuckGo line.
-
-    The setup tuple lost `perplexity` when `parallel` joined it, and `deepseek`
-    -- the provider this change makes auto-join -- answered with "DuckDuckGo needs
-    no setup" too.
-    """
+    """A provider with a setup route must not fall through to DuckDuckGo's notice."""
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
@@ -129,7 +124,9 @@ async def test_search_setup_names_the_route_for_every_provider_that_has_one(
         text = _transcript_text(app)
 
     for provider in ("tavily", "exa", "parallel", "perplexity", "keenable"):
-        assert f"search setup {provider} --oauth" in text
+        # The OAuth and API-key alternatives must both be present, even
+        # when a narrow frame wraps the last flag onto a second line.
+        assert f"search setup {provider} --oauth (or --api-key)" in " ".join(text.split())
     for provider in ("brave", "serpapi"):
         assert f"search setup {provider} --api-key" in text
         assert f"search setup {provider} --oauth" not in text

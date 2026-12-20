@@ -2422,6 +2422,44 @@ async def test_keenable_requires_a_key_even_at_dispatch(tmp_path, monkeypatch) -
             )
 
 
+@pytest.mark.parametrize(
+    ("failure", "diagnostic"),
+    [
+        ("http", "Keenable returned HTTP 401"),
+        ("rpc", "Keenable MCP JSON-RPC error"),
+        ("tool", "Keenable MCP tool error"),
+        ("malformed", "Keenable MCP returned an unparseable response"),
+        ("transport", "Keenable MCP transport error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_keenable_errors_never_echo_the_key_or_upstream_details(
+    tmp_path, monkeypatch, failure, diagnostic
+) -> None:
+    monkeypatch.setenv("KEENABLE_API_KEY", "synthetic-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reflected = "upstream detail: " + request.headers["x-api-key"]
+        if failure == "http":
+            return httpx.Response(401, text=reflected)
+        if failure == "rpc":
+            return httpx.Response(200, json={"error": {"code": reflected, "message": reflected}})
+        if failure == "transport":
+            raise httpx.LocalProtocolError(reflected)
+        result = {"content": [{"type": "text", "text": reflected}], "isError": failure == "tool"}
+        return httpx.Response(200, text=_mcp_sse({"result": result}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError) as caught:
+            await PROVIDERS["keenable"].search(
+                client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
+            )
+
+    assert str(caught.value) == diagnostic
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
 @pytest.mark.asyncio
 async def test_keenable_does_not_follow_redirects(tmp_path, monkeypatch) -> None:
     """Only the fixed provider endpoint can receive the query or API key."""
@@ -2430,12 +2468,16 @@ async def test_keenable_does_not_follow_redirects(tmp_path, monkeypatch) -> None
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(str(request.url))
-        return httpx.Response(307, headers={"Location": "https://other.example/search"})
+        return httpx.Response(
+            307,
+            headers={"Location": "https://other.example/search"},
+            text=request.headers["x-api-key"],
+        )
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), follow_redirects=True
     ) as client:
-        with pytest.raises(RuntimeError, match="307"):
+        with pytest.raises(RuntimeError, match="^Keenable returned HTTP 307$"):
             await PROVIDERS["keenable"].search(
                 client, _credentials(tmp_path), WebSearchSettings(), "effect ts", 4
             )

@@ -1282,9 +1282,14 @@ async def _mcp_call(
     *,
     label: str,
     headers: dict[str, str] | None = None,
-    follow_redirects: bool | None = None,
+    private_headers: bool = False,
 ) -> dict[str, Any]:
-    """One JSON-RPC ``tools/call`` against an MCP search server."""
+    """One JSON-RPC ``tools/call`` against an MCP search server.
+
+    A custom key header can travel on redirects and be echoed by an error
+    response. Keep it at the original endpoint and keep upstream diagnostics
+    out of the failure list, even when a later provider succeeds.
+    """
     response = await client.post(
         endpoint,
         headers={
@@ -1299,15 +1304,18 @@ async def _mcp_call(
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments},
         },
-        follow_redirects=(
-            httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects
-        ),
+        follow_redirects=False if private_headers else httpx.USE_CLIENT_DEFAULT,
     )
-    _ensure_success(label, response)
-    return _mcp_payload(response, label)
+    if not response.is_success:
+        if private_headers:
+            raise RuntimeError(f"{label} returned HTTP {response.status_code}")
+        raise _http_error(label, response)
+    return _mcp_payload(response, label, include_error_details=not private_headers)
 
 
-def _mcp_payload(response: httpx.Response, label: str) -> dict[str, Any]:
+def _mcp_payload(
+    response: httpx.Response, label: str, *, include_error_details: bool
+) -> dict[str, Any]:
     """The JSON-RPC envelope, from either framing these servers use.
 
     Exa answers SSE (``event: message`` + ``data: {...}``) and Parallel answers
@@ -1337,10 +1345,15 @@ def _mcp_payload(response: httpx.Response, label: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise RuntimeError(f"{label} MCP returned an unparseable response")
     error = payload.get("error")
+    if error is not None and not include_error_details:
+        # Even the JSON-RPC code is untrusted, not necessarily a number.
+        raise RuntimeError(f"{label} MCP JSON-RPC error")
     if isinstance(error, dict):
         raise RuntimeError(f"{label} MCP error {error.get('code')}: {error.get('message')}")
     result = payload.get("result")
     if isinstance(result, dict) and result.get("isError"):
+        if not include_error_details:
+            raise RuntimeError(f"{label} MCP tool error")
         raise RuntimeError(f"{label} MCP error: {_mcp_text(payload) or 'unknown error'}")
     return payload
 
@@ -1560,8 +1573,9 @@ def parse_keenable_mcp_json(text: str, limit: int) -> list[SearchSource]:
     """
     try:
         payload = json.loads(text)
-    except ValueError as error:
-        raise RuntimeError("Keenable MCP returned an unparseable response") from error
+    except ValueError:
+        # JSONDecodeError retains the entire input. Raise outside its context.
+        payload = None
     if not isinstance(payload, dict):
         raise RuntimeError("Keenable MCP returned an unparseable response")
     if limit <= 0:
@@ -1608,16 +1622,22 @@ async def _search_keenable(
     key = _credential(config_dir, "KEENABLE_API_KEY")
     if not key:
         raise RuntimeError("Keenable: KEENABLE_API_KEY is not configured")
-    payload = await _mcp_call(
-        client,
-        KEENABLE_MCP_ENDPOINT,
-        "search_web_pages",
-        {"query": query, "max_results": limit, "output_format": "json"},
-        label="Keenable",
-        headers={"X-API-Key": key},
-        # The shared search client follows redirects, including custom headers.
-        follow_redirects=False,
-    )
+    try:
+        payload = await _mcp_call(
+            client,
+            KEENABLE_MCP_ENDPOINT,
+            "search_web_pages",
+            {"query": query, "max_results": limit, "output_format": "json"},
+            label="Keenable",
+            headers={"X-API-Key": key},
+            private_headers=True,
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        # Header validation and transport failures can include the raw header.
+        # Do not chain a request-bearing exception into the public diagnostic.
+        payload = None
+    if payload is None:
+        raise RuntimeError("Keenable MCP transport error")
     return SearchResponse(
         provider="keenable",
         auth_mode="api-key",
