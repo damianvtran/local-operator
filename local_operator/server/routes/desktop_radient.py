@@ -916,6 +916,10 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
     if operation not in ORG_OPERATIONS and response.status_code != 403:
         return _upstream_refusal(response.status_code, upstream_status=response.status_code)
 
+    aiter_bytes = getattr(response, "aiter_bytes", None)
+    if not callable(aiter_bytes):
+        return _upstream_refusal(response.status_code, upstream_status=response.status_code)
+
     content = bytearray()
     try:
         async for chunk in response.aiter_bytes():
