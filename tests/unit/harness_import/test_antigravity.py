@@ -725,6 +725,56 @@ async def test_repeated_progress_and_incomplete_batches_are_inert_without_shifti
 
 
 @pytest.mark.asyncio
+async def test_truncated_journal_preserves_visible_turns_and_only_verified_batches(isolated):
+    home, config = isolated
+    calls = [{"name": "run_command", "args": {"command": "example"}}]
+    partial = {"truncated_fields": ["tool_calls"], "tool_calls": calls}
+    data = _rows(
+        _row(0, "user", _envelope("/ops review"), truncated_fields=["content"]),
+        _row(1, "assistant", "Opening notes", **partial),
+        _row(2, "tool", "Partial arguments", status="DONE"),
+        _row(3, "assistant", tool_calls=calls * 2),
+        _row(4, "tool", "Incomplete result", status="DONE", truncated_fields=["content"]),
+        _row(5, "tool", "Same batch", status="DONE"),
+        _row(6, "assistant", **partial),
+        _row(7, "tool", "Another result", status="ERROR"),
+        _row(8, "assistant", "Verifying", tool_calls=calls, truncated_fields=["thinking"]),
+        _row(9, "tool", "No timing prefix", exit_code=3, status="DONE"),
+        _row(10, "assistant", "Available text", truncated_fields=["content", "private-field"]),
+    )
+    path = _journal(home, data=data)
+    service = HarnessImportService(config)
+    request = ImportRequest(sources=["antigravity"], all=True)
+    (listed,) = (await service.browse_page("antigravity")).sessions
+    assert listed.warnings == ["antigravity_truncated_fields"]
+    (outcome,) = (await service.import_sessions(request)).sessions
+    assert outcome.outcome == "imported" and outcome.skipped == 0
+    assert outcome.tool_calls == outcome.tool_results == 1
+    assert sorted(outcome.warnings) == [
+        "antigravity_truncated_fields",
+        "antigravity_unpaired_tool_calls",
+        "antigravity_unpaired_tool_result",
+    ]
+    directory = config / "sessions" / outcome.target_session_id
+    history = _replay(directory)
+    assert [m.text for m in history] == [
+        "/ops review",
+        "Opening notes",
+        "Verifying",
+        "No timing prefix",
+        "Available text",
+    ]
+    assert history[3].is_error and history[3].tool_call_id == history[2].tool_calls[0].id
+    transcript = Transcript(directory).path.read_text()
+    assert "private-field" not in transcript
+    for inert in ("Partial arguments", "Incomplete result", "Same batch", "Another result"):
+        assert inert in transcript
+    adapter = antigravity.AntigravityAdapter()
+    assert adapter.read_journal_snapshot(listed).team_keys == {""}
+    assert path.read_bytes() == data
+
+
+@pytest.mark.asyncio
 async def test_conflicting_steps_bad_arguments_and_malformed_suffixes_stay_unsupported(isolated):
     home, config = isolated
     running = {"created_at": "2026-01-01T00:00:00Z", "status": "RUNNING"}
@@ -741,6 +791,9 @@ async def test_conflicting_steps_bad_arguments_and_malformed_suffixes_stay_unsup
         _rows(progress, _row(0, "tool", **{**running, "created_at": "2026-01-01T00:00:01Z"})),
         _rows(progress, _row(0, "tool", tool_call_id="other", **running)),
         _rows(_row(0, "assistant", tool_calls=[{"name": " "}])),
+        _rows(_row(0, "assistant", truncated_fields="tool_calls")),
+        _rows(_row(0, "assistant", truncated_fields=[None])),
+        _rows(_row(0, "tool", exit_code=False)),
         _rows(_row(0, "assistant", tool_calls=[{"name": "read_file", "args": None}])),
         _rows(
             _row(0, "user", wrapper.replace("\n<USER_SETTINGS_CHANGE>", "<USER_SETTINGS_CHANGE>"))
