@@ -33,6 +33,7 @@ from typing import Any, Literal
 
 from local_operator.clients._http import scrub_secrets
 from local_operator.computer_use.dual_process import (
+    DESKTOP_CONTEXT_TTL_S,
     HEAD_START_CAP_S,
     REFLEX_SKIP_S2_CONFIDENCE,
     DesktopContextCache,
@@ -914,13 +915,27 @@ class ComputerSession(Session):
             if decision is None or generation != self._computer_turn_generation or abort.aborted:
                 return
 
+            # Deterministic grounding gate: correctness must not depend on the model
+            # obeying the "not observed yet" prompt line. Text drawn from a snapshot
+            # that never observed the frontmost app and the roster may be a confident
+            # falsehood ("no app is open" while Chrome is frontmost), so it can
+            # neither end the turn nor reach the HUD, whatever the intent class.
+            grounding = snapshot_grounding(snapshot)
+            grounded = grounding["frontmost"] and grounding["roster"]
+
             # Emit fast System-1 HUD cue immediately when still current generation
             # and System 2 has not already started visible output.
             if decision.intent_class == "delegate_or_plan":
                 if not self._turn_visible_output_started:
-                    step = decision.hud_step or "Thinking…"
+                    if grounded:
+                        step = decision.hud_step or "Thinking…"
+                        text = decision.hud_text
+                    else:
+                        # Same rule as an ungrounded instant answer: ack copy only.
+                        step = deterministic_ack_step(utterance, snapshot.aida_name)
+                        text = ""
                     self.emit_hud_display(
-                        text=decision.hud_text,
+                        text=text,
                         state="ack",
                         step=step,
                         speak=False,
@@ -932,13 +947,6 @@ class ComputerSession(Session):
                 return
 
             if decision.intent_class == "instant_answer":
-                # Deterministic grounding gate: correctness must not depend on the
-                # model obeying the "not observed yet" prompt line. An answer drawn
-                # from a snapshot that never observed the frontmost app and the
-                # roster may be a confident falsehood ("no app is open" while Chrome
-                # is frontmost), so it can neither end the turn nor reach the HUD.
-                grounding = snapshot_grounding(snapshot)
-                grounded = grounding["frontmost"] and grounding["roster"]
                 ledger.record(
                     ReflexActionReceipt(
                         receipt_id=mint_receipt_id(),
@@ -1318,7 +1326,9 @@ class ComputerSession(Session):
             cache = self._desktop_context_cache
             await self._emit_initial_hud_ack(
                 text,
-                cache.peek() if cache is not None else None,
+                # App identity older than the status TTL is dropped: the user may
+                # have switched apps since, and the ack must not name the wrong one.
+                cache.peek(max_age_s=DESKTOP_CONTEXT_TTL_S) if cache is not None else None,
                 turn_id=turn_id,
                 generation=generation,
             )
