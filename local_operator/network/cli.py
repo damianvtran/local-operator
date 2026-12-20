@@ -8499,7 +8499,20 @@ def _resolve_act_target(
         for candidate in peer_rows_mod.peer_session_rows(config_dir)
         if candidate.owner_device == owner_device
     )
-    return peer_rows_mod.select_peer_session(target, rows)
+    row, candidates = peer_rows_mod.select_peer_session(target, rows)
+    if row is not None or candidates:
+        return row, candidates
+    # THE LISTING IS CAPPED; THE OWNER IS NOT (2026-12-20). Every read above is
+    # the federated listing, which carries only a peer's newest
+    # ``CATALOG_SCAN_LIMIT`` stored sessions, so an idle session older than that
+    # missed here and the act refused ``session_unknown`` for a conversation
+    # the peer holds. The named device is asked about this exact id; it answers
+    # from its own disk, and a row only ever comes back for THAT device
+    # (``owner_session_row``), so this can never route to another holder.
+    # Last, after the name tier, so every target that resolved before resolves
+    # the same way, and the extra question is paid only on what was a miss.
+    exact = peer_rows_mod.owner_session_row(target, owner_device, config_dir)
+    return (exact, ()) if exact is not None else (None, ())
 
 
 def _translate_act_target(target: str, peer: str) -> str:
@@ -9962,6 +9975,13 @@ def _pilot_fresh_row(session_id: str, owner: str, root: Path) -> tuple[Any | Non
         if candidate.id == session_id and candidate.is_remote and candidate.owner_device == owner:
             return candidate, True
     silent = any(peer.device_id == owner for peer in unanswered)
+    if not silent:
+        # The listing above is capped at the owner's newest stored sessions, so
+        # its miss is not yet the owner's "no": ask the owner about this id
+        # (``owner_session_row``, bound to ``owner`` like the loop above).
+        exact = peer_rows_mod.owner_session_row(session_id, owner, root)
+        if exact is not None:
+            return exact, True
     return None, not silent and bool(rows or unanswered)
 
 
