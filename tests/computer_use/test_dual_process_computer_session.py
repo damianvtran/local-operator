@@ -102,6 +102,28 @@ from local_operator.session_factory import is_computer_copilot_dir
 from local_operator.tools.registry import DEFAULT_TOOL_NAMES
 
 
+def _grounded_snapshot() -> FrontmostContextSnapshot:
+    """A live companion snapshot with the frontmost app AND roster observed.
+
+    System 1 may only end a turn on an instant answer drawn from such a snapshot
+    (see ``snapshot_grounding``); tests that pin the reflex-only short-circuit
+    seed it so they exercise that path rather than the ungrounded fallback.
+    """
+    return FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id="com.apple.Notes",
+        app_name="Notes",
+        window_title="Scratchpad",
+        secure_input=False,
+        running_apps=(("com.apple.Notes", "Notes"), ("com.apple.finder", "Finder")),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=True,
+    )
+
+
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
@@ -1079,6 +1101,8 @@ async def test_slice5_parallel_dual_process_isolated_no_mini_and_dedup(
         mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
     )
     cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(_grounded_snapshot())
 
     hud_events: list[ComputerHudDisplayEvent] = []
     cs.subscribe(
@@ -1783,6 +1807,8 @@ async def test_wave1_m3_m5_sealed_disposed_reflex_lifecycle_escalation_and_ledge
         mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
     )
     cs._tier_resolver.resolve = lambda *a, **kw: fixed  # type: ignore[method-assign]
+    assert cs._desktop_context_cache is not None
+    cs._desktop_context_cache.seed(_grounded_snapshot())
 
     seen_events: list[Any] = []
     cs.subscribe(lambda ev: seen_events.append(ev))

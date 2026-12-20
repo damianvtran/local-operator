@@ -30,7 +30,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -176,7 +176,11 @@ REFLEX_SYSTEM_PROMPT = (
     "- For trivial reversible UI commands (focus/open app, scroll) or trivial instant "
     "answers with high certainty, emit a crisp hud_step/hud_text.\n"
     "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
-    'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.'
+    'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.\n'
+    '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty: never '
+    "state what is open or running; set needs_system2=true. If the user explicitly asks to use "
+    "a tool (e.g. list or inspect via computer), that is never an instant_answer: emit "
+    'intent_class="delegate_or_plan", needs_system2=true.'
 )
 
 
@@ -196,6 +200,32 @@ class FrontmostContextSnapshot:
     aida_name: str | None
     companion_available: bool = True
     apps_age_ms: int | None = None
+
+
+class SnapshotGrounding(TypedDict):
+    """Which desktop facts a :class:`FrontmostContextSnapshot` actually observed."""
+
+    frontmost: bool
+    roster: bool
+
+
+def snapshot_grounding(snapshot: FrontmostContextSnapshot) -> SnapshotGrounding:
+    """Report whether ``snapshot`` observed the frontmost app and the running-app roster.
+
+    An unavailable companion or a probe that missed its cap yields an *empty*
+    snapshot, which is indistinguishable from "nothing is open" unless callers ask
+    this question explicitly. Lane 1 renders unobserved facts as unknown and the
+    session refuses to let an ungrounded System-1 answer end the turn.
+
+    The roster counts as loaded only when it is non-empty: a live macOS session
+    always runs at least Finder, so an empty list means the ``apps(list)`` refresh
+    has not landed (or returned nothing usable), never "no apps are running".
+    """
+    available = bool(snapshot.companion_available)
+    return SnapshotGrounding(
+        frontmost=available and bool((snapshot.app_id or "").strip()),
+        roster=available and bool(snapshot.running_apps),
+    )
 
 
 class ReflexDecision(BaseModel):
@@ -555,6 +585,9 @@ class DesktopContextCache:
         self._apps_mono: float = 0.0
         self._apps_task: asyncio.Task[None] | None = None
         self._apps_backoff_until: float = 0.0
+        # Single-flight prewarm so the first turn can join the probe that session
+        # construction already started instead of racing it with an 80 ms probe.
+        self._prewarm_task: asyncio.Task[None] | None = None
 
     @property
     def _cached(self) -> FrontmostContextSnapshot | None:
@@ -585,16 +618,25 @@ class DesktopContextCache:
             return None
 
     async def aclose(self) -> None:
-        task = self._apps_task
+        for task in (self._prewarm_task, self._apps_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self._prewarm_task = None
         self._apps_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         if self._owned_client is not None:
             client = self._owned_client
             self._owned_client = None
             with contextlib.suppress(Exception):
                 await client.aclose()
+
+    def peek(self) -> FrontmostContextSnapshot | None:
+        """Return the last cached status snapshot without any I/O (``None`` if never probed).
+
+        Feeds the turn's first HUD ack, which must not wait on desktop I/O. The
+        value may be older than the TTL; it labels a progress cue, never an answer.
+        """
+        return self._status_snapshot
 
     def seed(self, snapshot: FrontmostContextSnapshot) -> None:
         """Seed or update the cached snapshot (used by tests and focus-epoch hooks)."""
@@ -760,8 +802,32 @@ class DesktopContextCache:
             secure_input=secure_input,
         )
 
+    def start_prewarm(
+        self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S
+    ) -> asyncio.Task[None]:
+        """Start, or return the in-flight, single-flight prewarm task (needs a running loop).
+
+        Synchronous so the task exists as soon as the caller returns: a turn that
+        starts before the loop yields must find it in :meth:`snapshot` and join it.
+        The task never raises (every probe failure is swallowed); :meth:`aclose`
+        owns its cancellation.
+        """
+        task = self._prewarm_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._prewarm_once(status_cap_s))
+            self._prewarm_task = task
+        return task
+
     async def prewarm(self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S) -> None:
-        """Warm both ``status()`` (generous cap) and background ``apps(list)`` off-path."""
+        """Warm ``status()`` (generous cap) and then ``apps(list)``, single-flight.
+
+        Concurrent callers share one in-flight prewarm. ``asyncio.wait`` (not a
+        bare ``await``) keeps a cancelled caller from cancelling the shared task
+        that :meth:`snapshot` may be joining.
+        """
+        await asyncio.wait({self.start_prewarm(status_cap_s=status_cap_s)})
+
+    async def _prewarm_once(self, status_cap_s: float) -> None:
         aida_name = self._read_aida_name()
         cap = max(self._fetch_cap_s, float(status_cap_s))
         try:
@@ -777,6 +843,69 @@ class DesktopContextCache:
         except Exception:  # noqa: BLE001 — prewarm is best-effort
             pass
         self._maybe_schedule_apps_refresh(time.monotonic())
+        # Await the roster refresh (bounded by ``apps_timeout_s``) so a first-turn
+        # join in ``snapshot()`` can return the roster, not just the frontmost id.
+        apps_task = self._apps_task
+        if apps_task is not None and not apps_task.done():
+            await asyncio.wait({apps_task})
+
+    async def _join_first_prewarm(self) -> bool:
+        """Join an in-flight prewarm while the cache has never been grounded.
+
+        On a fresh session the first live ``status()`` probe regularly misses
+        :data:`DESKTOP_STATUS_CAP_S` (cold client) while the construction-time
+        prewarm, with its larger cap, is still running. Starting a second probe
+        then yields an empty ``companion_available=False`` snapshot even though
+        the desktop answers moments later. Joining the prewarm instead is bounded
+        by :data:`DESKTOP_PREWARM_STATUS_CAP_S` (measured on the live helper:
+        cold ``status()`` p50 ~13 ms / max 115 ms, ``apps(list)`` p50 ~50 ms /
+        max 199 ms, n=36 each). Returns True when it waited.
+        """
+        task = self._prewarm_task
+        if task is None or task.done():
+            return False
+        if self._status_snapshot is not None and self._apps_snapshot is not None:
+            return False
+        await asyncio.wait({task}, timeout=DESKTOP_PREWARM_STATUS_CAP_S)
+        return True
+
+    def _fail_closed_snapshot(
+        self,
+        cached: FrontmostContextSnapshot | None,
+        *,
+        focus_epoch: int | None,
+        active_worker_id: str | None,
+        active_worker_goal: str | None,
+        aida_name: str | None,
+    ) -> FrontmostContextSnapshot:
+        # Invalidate the cached status timestamp and downgrade any cached snapshot
+        # so an immediate non-forced snapshot() inside TTL cannot return stale
+        # companion_available=True after a live probe failure.
+        self._status_mono = 0.0
+        self._maybe_schedule_apps_refresh(time.monotonic())
+        if cached is not None:
+            downgraded = replace(
+                cached,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name or cached.aida_name,
+                companion_available=False,
+            )
+            self._status_snapshot = downgraded
+            return downgraded
+        return FrontmostContextSnapshot(
+            captured_at_ms=int(time.time() * 1000),
+            focus_epoch=focus_epoch,
+            app_id=None,
+            app_name=None,
+            window_title=None,
+            secure_input=False,
+            running_apps=(),
+            active_worker_id=active_worker_id,
+            active_worker_goal=active_worker_goal,
+            aida_name=aida_name,
+            companion_available=False,
+        )
 
     async def snapshot(
         self,
@@ -787,6 +916,7 @@ class DesktopContextCache:
         force_refresh: bool = False,
     ) -> FrontmostContextSnapshot:
         """Return a fast desktop snapshot using sync ``status()`` + async SWR ``apps(list)``."""
+        joined_prewarm = False if force_refresh else await self._join_first_prewarm()
         now_mono = time.monotonic()
         cached = self._status_snapshot
         epoch_advanced = (
@@ -820,6 +950,18 @@ class DesktopContextCache:
             return cached
 
         aida_name = self._read_aida_name()
+        if joined_prewarm:
+            # The joined prewarm WAS this turn's status probe and it produced no
+            # fresh status within the prewarm cap. Stacking a second probe would
+            # push the turn past that cap; the ungrounded snapshot is safe because
+            # Lane 1 renders it as unknown and cannot end the turn on it.
+            return self._fail_closed_snapshot(
+                cached,
+                focus_epoch=focus_epoch,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name,
+            )
         try:
             refreshed = await self._fetch_status_live(
                 focus_epoch=focus_epoch,
@@ -831,33 +973,12 @@ class DesktopContextCache:
             self._maybe_schedule_apps_refresh(time.monotonic())
             return refreshed
         except Exception:  # noqa: BLE001 — fail closed with companion_available=False
-            # Invalidate the cached status timestamp and downgrade any cached snapshot
-            # so an immediate non-forced snapshot() inside TTL cannot return stale
-            # companion_available=True after a live probe failure.
-            self._status_mono = 0.0
-            self._maybe_schedule_apps_refresh(time.monotonic())
-            if cached is not None:
-                downgraded = replace(
-                    cached,
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
-                    aida_name=aida_name or cached.aida_name,
-                    companion_available=False,
-                )
-                self._status_snapshot = downgraded
-                return downgraded
-            return FrontmostContextSnapshot(
-                captured_at_ms=int(time.time() * 1000),
+            return self._fail_closed_snapshot(
+                cached,
                 focus_epoch=focus_epoch,
-                app_id=None,
-                app_name=None,
-                window_title=None,
-                secure_input=False,
-                running_apps=(),
                 active_worker_id=active_worker_id,
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name,
-                companion_available=False,
             )
 
     async def _fetch_status_live(
@@ -1086,16 +1207,38 @@ class ReflexRouteBench:
 
 
 def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot) -> str:
-    """Build compact (~250 tok) user prompt for Lane 1 ``mini`` classification."""
-    running = ", ".join(f"{name}({aid})" for aid, name in snapshot.running_apps[:8]) or "none"
-    parts = [
-        f"Utterance: {utterance.strip()}",
-        f"Frontmost app: {snapshot.app_name or 'unknown'} ({snapshot.app_id or 'none'})",
-    ]
-    if snapshot.window_title:
-        parts.append(f"Window: {snapshot.window_title[:80]}")
+    """Build compact (~250 tok) user prompt for Lane 1 ``mini`` classification.
+
+    Unobserved desktop facts are rendered as explicitly *unknown*. The previous
+    ``Frontmost app: unknown (none)`` / ``Running apps: none`` rendering of an
+    empty snapshot read as fact, and System 1 confidently answered "no app is
+    open" while Chrome was frontmost.
+    """
+    grounding = snapshot_grounding(snapshot)
+    parts = [f"Utterance: {utterance.strip()}"]
+    if grounding["frontmost"]:
+        app_id = (snapshot.app_id or "").strip()
+        name = (snapshot.app_name or "").strip()
+        parts.append(f"Frontmost app: {name} ({app_id})" if name else f"Frontmost app: {app_id}")
+        if snapshot.window_title:
+            parts.append(f"Window: {snapshot.window_title[:80]}")
+    else:
+        parts.append(
+            "Desktop context: not observed yet. Do not state what is open or running; "
+            "set needs_system2=true."
+        )
     parts.append(f"SecureInput: {'true' if snapshot.secure_input else 'false'}")
-    parts.append(f"Running apps: {running}")
+    if grounding["roster"]:
+        shown = snapshot.running_apps[:8]
+        running = ", ".join(f"{name}({aid})" for aid, name in shown)
+        # A truncated list read as complete: live, System 1 answered "8 apps
+        # running" while 12 ran. Mark it partial so it is never counted.
+        if len(snapshot.running_apps) > len(shown):
+            parts.append(f"Running apps (partial, first {len(shown)}; do not count): {running}")
+        else:
+            parts.append(f"Running apps: {running}")
+    else:
+        parts.append("Running apps: not loaded yet")
     if snapshot.active_worker_id:
         parts.append(
             f"Active worker: {snapshot.active_worker_id} "
@@ -1287,6 +1430,7 @@ __all__ = [
     "ReflexRouteBench",
     "SAFE_AX_ROLES",
     "SafetyVerdict",
+    "SnapshotGrounding",
     "TurnActionLedger",
     "build_reflex_user_prompt",
     "classify_launch_track",
@@ -1298,4 +1442,5 @@ __all__ = [
     "invoke_reflex_model",
     "mint_receipt_id",
     "parse_reflex_decision",
+    "snapshot_grounding",
 ]
