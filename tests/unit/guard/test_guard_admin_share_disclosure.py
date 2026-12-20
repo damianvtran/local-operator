@@ -37,6 +37,7 @@ from local_operator.i18n import resolve as i18n_resolve
 from local_operator.i18n import text as i18n_text
 from local_operator.tui.widgets import guard_view
 from local_operator.tui.widgets.guard_view import GuardScreen
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.guard.test_guard_screen import _Clock, _Styled
 
 TENANT = "ten_acme"

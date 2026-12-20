@@ -6,8 +6,10 @@ import copy
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -20,6 +22,7 @@ from local_operator.network.types import MeshRefusal
 from tests.unit.guard import test_guard_consent as base
 from tests.unit.guard import test_guard_consent_desktop as desktop
 from tests.unit.guard import test_guard_work_only_launch as work
+from tests.unit.guard.test_prompt_account import _login, _refresh
 
 root = desktop.root
 fixture_server = desktop.fixture_server
@@ -132,7 +135,9 @@ class Server:
 
 
 def _enroll(root: Path, fixture_server: Any, monkeypatch: pytest.MonkeyPatch, *, offers=True):
-    work._write_org_hub_record(root, [(TENANT, "Acme", "member")])
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    monkeypatch.setenv("RADIENT_API_BASE_URL", fixture_server.base)
+    _login(root, work.ACCOUNT)
     srv = Server(fixture_server)
     if not offers:
         srv.status_override = {"status": "sharing", "namespace_epoch": EPOCH}
@@ -159,6 +164,182 @@ def rig(root: Path, fixture_server: Any, monkeypatch: pytest.MonkeyPatch):  # no
     choices, srv = _enroll(root, fixture_server, monkeypatch)
     assert choices.settings(TENANT).prompt is not None
     return choices, srv
+
+
+@pytest.mark.parametrize("change", ["signout", "switch", "relogin", "rejoin", "origin"])
+def test_optional_cards_require_the_same_active_login(rig, change, monkeypatch):
+    choices, srv = rig
+    shown = choices.settings(TENANT).prompt
+    record = approvals.load_record(shown.approval_id, root=choices.root)
+    assert consent_op.require_current(record, choices.root) == shown
+    version = choices.pin_refresh(TENANT)
+    if change == "rejoin":
+        _refresh(choices.root, work.ACCOUNT, active=False)
+        _refresh(choices.root, work.ACCOUNT)
+    elif change == "origin":
+        monkeypatch.setenv("RADIENT_API_BASE_URL", "http://127.0.0.1:1/v1")
+    else:
+        _login(choices.root, {"signout": None, "switch": "other", "relogin": work.ACCOUNT}[change])
+    choices.observe(TENANT, "Acme", srv.status(), version=version)
+    assert not choices.settings(TENANT).prompt
+    assert not approvals.list_records(root=choices.root)
+    with pytest.raises(MeshRefusal):
+        consent_op.require_deny_safe(record, choices.root)
+    for yes in (False, True):
+        assert choices.answer(shown, yes=yes, capability=True).status == "refused"
+    assert len(srv.grants) == 1 and not srv.held
+    if change in ("rejoin", "relogin"):
+        c.check_point(choices.root, boundary="tick", typed_choices=True)
+        current = choices.settings(TENANT).prompt
+        assert current.item == shown.item and current.digest != shown.digest
+        assert current.approval_id and current.approval_id != shown.approval_id
+        assert len(srv.grants) == 1
+
+
+@pytest.mark.parametrize("during", ["review", "sign"])
+def test_relogin_during_optional_answer_never_sends_or_adopts_a_reply(rig, monkeypatch, during):
+    choices, srv = rig
+    shown = choices.settings(TENANT).prompt
+    read = srv.guard_status
+    calls = []
+
+    def review(*args, **kwargs):
+        calls.append("review")
+        status = read(*args, **kwargs)
+        if during == "review":
+            _login(choices.root, work.ACCOUNT)
+        return status
+
+    def sign(*args, **kwargs):
+        calls.append("sign")
+        _login(choices.root, work.ACCOUNT)
+        return {}
+
+    monkeypatch.setattr(srv, "guard_status", review)
+    monkeypatch.setattr(c, "signed_grant", sign)
+    monkeypatch.setattr(srv, "guard_grant", lambda *_: pytest.fail("sent after login changed"))
+    assert choices.answer(shown, yes=True, capability=True).status == "refused"
+    assert calls == (["review"] if during == "review" else ["review", "sign"])
+    assert choices.settings(TENANT).prompt is None and not srv.held
+
+
+@pytest.mark.parametrize("change", ["relogin", "rejoin"])
+def test_skip_is_durable_before_the_followup_read(rig, monkeypatch, change):
+    choices, srv = rig
+    read = srv.guard_status
+    observed = []
+
+    def interrupted(*args, **kwargs):
+        status = read(*args, **kwargs)
+        observed.append(json.loads(choices._read(TENANT)["skipped"]))
+        if change == "rejoin":
+            _refresh(choices.root, work.ACCOUNT, active=False)
+            _refresh(choices.root, work.ACCOUNT)
+        else:
+            _login(choices.root, work.ACCOUNT)
+        return status
+
+    for item in (opt.SAFETY, opt.AI):
+        shown = choices.settings(TENANT).prompt
+        assert shown.item == item
+        with monkeypatch.context() as patch:
+            patch.setattr(srv, "guard_status", interrupted)
+            assert choices.answer(shown, yes=False, capability=True).status == "skipped"
+        assert choices.settings(TENANT).prompt is None  # stale response was discarded
+        assert choices._read(TENANT)["state"] == c.PROMPT_SUPERSEDED
+        c.check_point(choices.root, boundary="tick", typed_choices=True)
+    assert observed == [[opt.SAFETY], sorted([opt.SAFETY, opt.AI])]
+    assert not choices.settings(TENANT).prompt and not choices.host.sticky(TENANT)
+    assert len(srv.grants) == 1 and not srv.held
+
+
+@pytest.mark.parametrize(
+    "winner,account",
+    [
+        ("refusal", work.ACCOUNT),
+        ("retirement", work.ACCOUNT),
+        ("unreadable", work.ACCOUNT),
+        ("unrelated", work.ACCOUNT),
+        ("refusal", "other-member"),
+    ],
+)
+def test_optional_relogin_retires_exact_mirror_before_unlink(rig, monkeypatch, winner, account):
+    choices, srv = rig
+    shown = choices.settings(TENANT).prompt
+    requested = approvals.load_record(shown.approval_id, root=choices.root)
+    assert requested["state"] == approvals.STATE_REQUESTED
+    locked = []
+    record_lock = approvals._record_lock
+
+    @contextmanager
+    def observe(approval_id, root):
+        with record_lock(approval_id, root):
+            locked.append((approval_id, choices._read(TENANT)))
+            yield
+
+    def snapshot(*args, **kwargs):
+        # Inert snapshots on either side of the record lock, not desktop actions.
+        if locked:
+            if winner == "unreadable":
+                raise OSError("unreadable mirror")
+            if winner == "unrelated":
+                return dict(requested, request_id="another-request")
+            if winner == "refusal":
+                return dict(requested, state=approvals.STATE_DENIED)
+        return copy.deepcopy(requested)
+
+    written = Mock()
+    monkeypatch.setattr(approvals, "_record_lock", observe)
+    monkeypatch.setattr(approvals, "_load_raw", snapshot)
+    monkeypatch.setattr(approvals, "_write_record", written)
+    monkeypatch.setattr(approvals, "_audit", Mock())
+    monkeypatch.setattr(consent_op, "file_mirror", lambda *a, **kw: "ap_next-card")
+    choices.refresh(TENANT, shown.org_display_name)
+    assert not locked and choices.settings(TENANT).prompt == shown
+    old = choices._read(TENANT)
+    _login(choices.root, account)
+    choices.refresh(TENANT, shown.org_display_name)
+    assert locked == [(shown.approval_id, old)]
+    if winner in ("unreadable", "unrelated"):
+        assert choices._read(TENANT) == old and not choices.settings(TENANT).prompt
+        written.assert_not_called()
+        return
+    current = choices.settings(TENANT).prompt
+    assert current.approval_id == "ap_next-card" and current.digest != shown.digest
+    if winner == "refusal":
+        written.assert_not_called()
+        same_owner = account == work.ACCOUNT
+        assert current.item == (opt.AI if same_owner else opt.SAFETY)
+        expected = [opt.SAFETY] if same_owner else []
+        assert json.loads(choices._read(TENANT)["skipped"]) == expected
+    else:
+        written.assert_called_once()
+        assert written.call_args.args[0]["state"] == approvals.STATE_WITHDRAWN
+        assert current.item == opt.SAFETY
+    assert len(srv.grants) == 1 and not srv.held and not choices.host.sticky(TENANT)
+
+
+def test_optional_declines_are_independent_and_missing_offer_is_not_a_grant(rig):
+    choices, srv = rig
+    safety = choices.settings(TENANT).prompt
+    assert safety.item == opt.SAFETY
+    assert choices.answer(safety, yes=False, capability=True).status == "skipped"
+    ai = choices.settings(TENANT).prompt
+    assert ai.item == opt.AI and ai.asked_scopes == (opt.AI,)
+    srv.status_override = srv.status()
+    del srv.status_override["offers"][opt.AI]
+    assert choices.answer(ai, yes=True, capability=True).status == "refused"
+    assert choices.settings(TENANT).prompt is None
+    srv.status_override = None
+    c.check_point(choices.root, boundary="tick", typed_choices=True)
+    again = choices.settings(TENANT).prompt
+    assert again.item == opt.AI and again.approval_id != ai.approval_id
+    assert choices.answer(again, yes=False, capability=True).status == "skipped"
+    _login(choices.root, work.ACCOUNT)
+    c.check_point(choices.root, boundary="tick", typed_choices=True)
+    assert not choices.settings(TENANT).prompt and not choices.host.sticky(TENANT)
+    assert not choices.host.optional_offer(TENANT)
+    assert len(srv.grants) == 1 and not srv.held
 
 
 @pytest.mark.parametrize("safety,ai", [(False, False), (False, True), (True, False), (True, True)])

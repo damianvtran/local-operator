@@ -496,6 +496,64 @@ class DesktopLogin:
 
 
 @dataclass(frozen=True)
+class TeamIdentity:
+    """Local-only, stable across token and catalogue refreshes, not leave/rejoin."""
+
+    base: str
+    account: str
+    row_id: int
+    created_at: int
+    memberships: tuple[tuple[str, str], ...]
+
+
+def team_identity(root: Path) -> TeamIdentity | None:
+    """Join an eligible membership snapshot to this login without refreshing either."""
+    from local_operator.providers.auth_store import AuthStore
+
+    try:
+        record = read_record(root) or {}
+        orgs = eligible_orgs(root)
+        generations = record.get("membership_generations", {})
+        if not orgs or not isinstance(generations, dict):
+            return None
+        memberships = []
+        for org in orgs:
+            generation = generations.get(org.tenant_id, "")  # legacy, until first transition
+            if not isinstance(generation, str):
+                return None
+            memberships.append((org.tenant_id, generation))
+        desktop = _desktop_store.get()
+        store = desktop if desktop is not None else AuthStore.open_read_only(root / "auth.db")
+        try:
+            if store.db_path != (root / "auth.db").resolve():
+                return None
+            login = DesktopLogin.capture(store, _configured_base_url(root))
+            current = read_record(root) or {}
+            if (
+                login is None
+                or not login.current()
+                or record.get("account_id") != login.account
+                or record.get("base_url") != login.base
+                or current.get("checked_at") != record.get("checked_at")
+                or current.get("membership_generations", {}) != generations
+            ):
+                return None
+            return TeamIdentity(
+                login.base,
+                login.account,
+                login.row_id,
+                login.created_at,
+                tuple(sorted(memberships)),
+            )
+        finally:
+            if desktop is None:
+                store.close()
+    except Exception:  # noqa: BLE001 - unknown identity is never a match
+        logger.debug("Team login unavailable", exc_info=True)
+        return None
+
+
+@dataclass(frozen=True)
 class TeamRead:
     """Tie both status reads to the login and the membership verdict that launched them."""
 
@@ -659,8 +717,14 @@ def refresh_memberships_locked(
                 }
             )
 
+    activated = False
+
     def _write(data: dict[str, Any]) -> None:
-        if (data.get("base_url"), data.get("account_id")) != (base_url, account_id):
+        nonlocal activated
+        same_person = (data.get("base_url"), data.get("account_id")) == (base_url, account_id)
+        previous = _memberships(data) if same_person else {}
+        activated = any(org["tenant_id"] not in previous for org in orgs)
+        if not same_person:
             # A different account (or a sign-out) must not inherit the previous
             # account's enrol bookkeeping or private summaries.
             data["seen"] = {}
@@ -681,6 +745,16 @@ def refresh_memberships_locked(
         )
 
     update_record(config_dir, _write, guard=admit)
+    # Whichever verified GET wins (sign-in, profile worker or another boundary)
+    # owns the transition. Replays and unverified UI hints do not expire the
+    # negative cache. Only the locked Bridge reader can enroll.
+    if activated and account_id and (admit is None or admit()):
+        try:
+            from local_operator.team_bridge.client import get_status_discipline
+
+            get_status_discipline(config_dir, base_url=base_url).team_activated(account_id)
+        except Exception:  # noqa: BLE001 - never delay Vault/Guard on Bridge failure
+            logger.warning("Team Bridge activation cache refresh failed")
     logger.debug("org hub eligibility refreshed (%s): %d org(s)", boundary, len(orgs))
     return True
 

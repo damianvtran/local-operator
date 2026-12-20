@@ -70,6 +70,55 @@ async def test_plugin_features_are_single_source_and_desktop_only(test_app_clien
 
 
 @pytest.mark.asyncio
+async def test_setup_revision_is_only_for_authenticated_desktop(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from local_operator.hub_org import eligibility, enrol
+    from local_operator.server.routes import capabilities
+    from local_operator.team_bridge import client as bridge
+
+    token = "synthetic-desktop-capabilities-test"
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", "https://desktop.example")
+    monkeypatch.setattr(
+        bridge,
+        "get_status_discipline",
+        lambda _: SimpleNamespace(cached_conversation_features=lambda: {}),
+    )
+    reads = []
+    selected = object()
+
+    def revision(root):
+        assert eligibility._desktop_store.get() is selected
+        reads.append(root)
+        return "opaque-test-revision"
+
+    monkeypatch.setattr(enrol, "team_setup_revision", revision)
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    app.state.desktop_auth = SimpleNamespace(store=selected)
+    app.include_router(capabilities.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        for headers in (
+            {},
+            {"Authorization": "malformed"},
+            {"Authorization": "Bearer other"},
+            {"Authorization": f"Bearer {token}", "Origin": "https://untrusted.example"},
+        ):
+            public = await client.get("/v1/capabilities", headers=headers)
+            assert (
+                public.status_code == 200 and "team_setup_revision" not in public.json()["result"]
+            )
+        assert reads == []
+        private = await client.get("/v1/capabilities", headers={"Authorization": f"Bearer {token}"})
+        assert private.json()["result"]["team_setup_revision"] == "opaque-test-revision"
+        assert reads == [tmp_path]
+
+
+@pytest.mark.asyncio
 async def test_a_default_process_advertises_references(test_app_client, monkeypatch):
     """The writer the renderer waits for, present with no configuration.
 

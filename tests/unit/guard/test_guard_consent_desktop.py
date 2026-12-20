@@ -31,6 +31,7 @@ from local_operator.server import desktop
 from local_operator.server.routes import desktop_approvals as approval_routes
 from local_operator.server.routes import desktop_credentials as operation_routes
 from local_operator.server.utils.desktop_sessions import DesktopSessions
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.guard.test_guard_consent import (
     TENANT,
     CountingKeyStore,

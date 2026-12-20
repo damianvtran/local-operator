@@ -14439,6 +14439,10 @@ def _cmd_approvals(args: argparse.Namespace) -> int:
         return _emit_wrapped(args, payload, lines or ["no approvals on this device"])
     if verb == "show":
         record = approval_store.load_record(args.approval)
+        if record.get("kind") == approval_store.KIND_GUARD_CONSENT:
+            from local_operator.guard import consent_op
+
+            consent_op.require_current(record, None)
         return _emit_wrapped(args, {"ok": True, "approval": record}, _approval_lines(record))
     if verb == "request":
         return _cmd_approvals_request(args)

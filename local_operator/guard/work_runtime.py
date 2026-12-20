@@ -2041,6 +2041,9 @@ class WorkV2Uploader:
             report.skipped = "namespace_reset_pending"
             return report
 
+        # The same client can survive multiple trace sends. A later recovery
+        # must never refresh optional grants under a replacement login.
+        binding = host.optional_recovery_binding(tenant_id, account_id)
         transport = self._resolve_transport()
         if transport is None:
             report.skipped = "signed_out"
@@ -2237,11 +2240,14 @@ class WorkV2Uploader:
                     # retry the base trace ONCE with a fresh distinct batch_id.
                     trace_safety_retries_left -= 1
                     rejected_gens = self._envelope_work_safety_gens(envelope)
-                    host.invalidate_stale_optional_grant(
+                    if not host.invalidate_stale_optional_grant(
                         tenant_id,
                         rejected_grant_gens=rejected_gens,
                         transport=client,
-                    )
+                        binding=binding,
+                    ):
+                        report.skipped = "account_mismatch"
+                        return report
                     continue
             if tres.kind == "resign":
                 if trace_resigns_left > 0:

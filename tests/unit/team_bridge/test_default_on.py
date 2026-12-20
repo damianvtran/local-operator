@@ -10,6 +10,7 @@ stay byte-identical to the consent hold (#2712), v2 enrols exactly once.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -152,6 +153,145 @@ def _enrolment_writes(hub: Hub) -> list[httpx.Request]:
 
 
 # -- the happy path ----------------------------------------------------------
+
+
+async def test_verified_activation_refreshes_only_its_accounts_negative(tmp_path: Path):
+    hub = Hub(eligible=False, version=CONSENT_VERSION_V3, accepted=[CONSENT_VERSION_V3])
+    discipline = _discipline(hub, tmp_path)
+    await discipline.check(Boundary.SIGN_IN)
+    hub.eligible = True
+    discipline.team_activated("another")
+    assert (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert not hub.writes
+    discipline.team_activated("acc_1")
+    assert not (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert (await discipline.check(Boundary.APP_START)).from_cache
+    assert len(_enrolment_writes(hub)) == 1
+
+
+@pytest.mark.parametrize("winner", ["sign-in", "profile"])
+async def test_verified_setup_wakes_the_same_negative_once(tmp_path: Path, monkeypatch, winner):
+    from local_operator.hub_org import eligibility as el
+    from local_operator.hub_org import enrol
+    from local_operator.hub_org.team_catalogue import desktop_login
+    from local_operator.providers.auth_store import AuthStore
+
+    base = "https://hub.example/v1"
+    hub = Hub(eligible=False)
+    discipline = _discipline(hub, tmp_path)
+    monkeypatch.setenv("RADIENT_ORG_ALLOW_NONCANONICAL_BASE", "1")
+    monkeypatch.setattr(el, "_configured_base_url", lambda _: base)
+    monkeypatch.setattr(tb_client, "get_status_discipline", lambda *a, **kw: discipline)
+    monkeypatch.setattr(enrol, "_refresh_vault_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(enrol, "sync_new_teams", lambda *_: None)
+    # A Team without Guard still needs the edge, but not during the worker.
+    seen = []
+    monkeypatch.setattr(
+        enrol,
+        "_guard_check_point",
+        lambda *a, **kw: seen.append(enrol.team_setup_revision(tmp_path)),
+    )
+
+    outage = False
+
+    class Memberships:
+        def list_memberships(self):
+            if outage:
+                raise OSError("synthetic outage")
+            if not hub.eligible:
+                return []
+            return [
+                dict(tenant_id="tnt_1", role="member", status="active", plan={"status": "active"})
+            ]
+
+    monkeypatch.setattr(el, "person_client", lambda *_: (Memberships(), "acc_1"))
+    store = AuthStore(db_path=tmp_path / "auth.db", config_dir=tmp_path)
+
+    def login(account):
+        store.upsert_credential(
+            "radient",
+            {
+                "type": "oauth",
+                "account_id": account,
+                "access": f"synthetic-{account}",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            },
+        )
+        store.observe_desktop_login("radient", f"synthetic-{account}", account)
+
+    def hint():
+        return enrol.on_desktop_team_change(
+            tmp_path,
+            store,
+            base=base,
+            boundary="desktop-team",
+            tenants={"tnt_1"},
+            account_id="acc_1",
+        )
+
+    try:
+        login("acc_1")
+        assert not el.refresh(tmp_path, boundary="sign-in", force=True)
+        await discipline.check(Boundary.SIGN_IN)
+        hub.eligible = True
+        assert (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+        assert enrol.team_setup_revision(tmp_path) is None
+        if winner == "sign-in":
+            enrol.run_boundary(tmp_path, "sign-in", force=True)
+            assert hint() is None  # the verified sign-in already won
+        else:
+            worker = hint()
+            assert worker is not None
+            worker.join(5)
+            assert not worker.is_alive()
+        assert seen == [None] and not hub.writes
+        revision = enrol.team_setup_revision(tmp_path)
+        assert revision and "acc_1" not in revision and "tnt_1" not in revision
+        assert not (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+        assert len(_enrolment_writes(hub)) == 1
+        enrol.run_boundary(tmp_path, "sign-in", force=True)
+        assert hint() is None and enrol.team_setup_revision(tmp_path) == revision
+        assert (await discipline.check(Boundary.SIGN_IN)).from_cache
+        assert len(_enrolment_writes(hub)) == 1
+        hub.eligible = False
+        assert not el.refresh(tmp_path, boundary="timer", force=True)
+        assert enrol.team_setup_revision(tmp_path) is None
+        hub.eligible = True
+        assert el.refresh(tmp_path, boundary="timer", force=True)
+        assert enrol.team_setup_revision(tmp_path) is None  # not completed yet
+        outage = True
+        enrol.run_boundary(tmp_path, "sign-in", force=True)
+        # A retained positive record on network failure is no new verification.
+        assert el.eligible_orgs(tmp_path) and enrol.team_setup_revision(tmp_path) is None
+        outage = False
+        enrol.run_boundary(tmp_path, "timer", force=True)
+        assert enrol.team_setup_revision(tmp_path) not in (None, revision)
+        login("acc_2")
+        with desktop_login(store, refresh=False):
+            assert enrol.team_setup_revision(tmp_path) is None
+    finally:
+        store.close()
+        el.reset_memo()
+
+
+async def test_activation_overtakes_an_inflight_negative(tmp_path: Path, monkeypatch):
+    hub = Hub(eligible=False, version=CONSENT_VERSION_V3, accepted=[CONSENT_VERSION_V3])
+    discipline = _discipline(hub, tmp_path)
+    status = discipline._client.status
+
+    async def read(**kwargs):
+        payload = await status(**kwargs)
+        if not hub.eligible:
+            hub.eligible = True
+            discipline.team_activated("acc_1")
+        return payload
+
+    monkeypatch.setattr(discipline._client, "status", read)
+    await discipline.check(Boundary.SIGN_IN)
+    assert not hub.writes
+    assert not (await discipline.check(Boundary.APP_START)).from_cache
+    assert (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert len(_enrolment_writes(hub)) == 1
 
 
 async def test_v2_enrols_once_commits_the_v2_receipt_and_sends_no_consented_via(tmp_path: Path):

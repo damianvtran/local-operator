@@ -87,6 +87,7 @@ none (pinned by test).
 ```
 GuardStatus {
   mode: "none" | "orgs" | "non_team" | "unavailable"
+  prompt_account_bound?: true  # only present for verified, account-filtered prompts
   badge: "" | "waiting" | "report_waiting" | "sharing_pending" | "sharing"
   orgs: GuardOrg[]            # one per Team org that raised Guard for this member
   reports: GuardReportDraft[] # agent-drafted, enum-only, awaiting a person; `created_at` floored to the minute
@@ -113,6 +114,9 @@ GuardPrompt { approval_id | null, collection_rev, reason, widening,
   (read-only; show "unavailable").
 * `sharing_pending` is "still sharing, new items waiting" — **never** render it
   as paused. `waiting` is "first grant pending; nothing is shared yet".
+* Only surface an invitation automatically when `prompt_account_bound` is exactly
+  `true`. Older backends cannot attest to the selected login. Re-read both
+  snapshots on a login change; the capability is not consent or permission to sign.
 * `prompt.approval_id` names the card in `GET /v1/desktop/approvals`. `null`
   means this computer has no operator key to file a card against; the person
   answers in the terminal `/guard`.

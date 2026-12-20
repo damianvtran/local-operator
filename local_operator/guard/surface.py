@@ -588,7 +588,13 @@ def _sticky_origin(host: Any, tenant: str) -> tuple[str, float]:
 
 def _ever_asked(host: Any, tenant: str) -> bool:
     try:
-        return bool(host._rows("SELECT 1 FROM prompts WHERE tenant = ? LIMIT 1", (tenant,)))
+        # A hidden pending prompt from another login is not a prior answer.
+        return bool(
+            host._rows(
+                "SELECT 1 FROM prompts WHERE tenant = ? AND decided_via IS NOT NULL LIMIT 1",
+                (tenant,),
+            )
+        )
     except Exception:  # noqa: BLE001
         return False
 
@@ -596,7 +602,7 @@ def _ever_asked(host: Any, tenant: str) -> bool:
 def _asked_name(host: Any, tenant: str) -> str:
     try:
         rows = host._rows(
-            "SELECT org_display_name FROM prompts WHERE tenant = ?"
+            "SELECT org_display_name FROM prompts WHERE tenant = ? AND decided_via IS NOT NULL"
             " ORDER BY collection_rev DESC LIMIT 1",
             (tenant,),
         )

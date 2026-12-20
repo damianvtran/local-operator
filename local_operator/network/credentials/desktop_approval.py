@@ -503,6 +503,10 @@ def _validated(
             "What this card discloses changed since it was reviewed. Nothing was approved; "
             "review it again.",
         )
+    if op == approvals.KIND_GUARD_CONSENT:
+        from local_operator.guard import consent_op
+
+        consent_op.require_current(record, root)
     return record, facts
 
 

@@ -28,6 +28,7 @@ from local_operator.cli import serve_command
 from local_operator.guard import consent as C
 from local_operator.guard import surface
 from local_operator.server.app import app as asgi_app
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.guard.test_guard_consent import TENANT, _offer
 from tests.unit.guard.test_guard_consent import (
     fixture_server as _consent_fixture_server,

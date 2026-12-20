@@ -9162,6 +9162,7 @@ class _AccountState:
     # A read started before an edit cannot satisfy that edit, even if its
     # response finishes afterwards. Ordinary reads still obey the TTL alone.
     identity_revision: int = 0
+    activation: object | None = None
 
 
 def _api_supported(payload: Mapping[str, Any]) -> bool:
@@ -9439,6 +9440,7 @@ class StatusDiscipline:
         self._last_observed_check: StatusCheck | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._identity_revision = 0
+        self._activations: dict[str, object] = {}
         #: ``endpoint_id -> agent_name`` this process last re-sent SUCCESSFULLY.
         #: The debounce for :meth:`_sync_agent_name`: a hub that lags its own
         #: echo is not re-PUT on every fresh read. Recorded only after a 2xx
@@ -9717,6 +9719,14 @@ class StatusDiscipline:
                     return True
                 if publish_retry:
                     return False
+            if (
+                state.check.error is None
+                and state.activation is not self._activations.get(key)
+                and _surface_state(state.check) in {"A", "F"}
+            ):
+                # A verified membership has overtaken this negative. The
+                # ordinary locked reader still owns every enrollment decision.
+                return False
             return state.identity_revision >= identity_revision
 
         state = self._states.get(key)
@@ -9755,6 +9765,7 @@ class StatusDiscipline:
         publish_guard: Callable[[], None] | None = None,
     ) -> StatusCheck:
         revision = self._identity_revision
+        activation = self._activations.get(key)
         prior = self._states.get(key)
         texts = prior.texts if prior is not None else AcceptedTexts()
         try:
@@ -9854,7 +9865,11 @@ class StatusDiscipline:
             else:
                 deferred.append((check, access))
         self._states[key] = _AccountState(
-            last_attempt=time.monotonic(), check=check, texts=texts, identity_revision=revision
+            last_attempt=time.monotonic(),
+            check=check,
+            texts=texts,
+            identity_revision=revision,
+            activation=activation,
         )
         return check
 
@@ -10420,6 +10435,14 @@ class StatusDiscipline:
         await avatar_publish.reconcile(
             self._client, check, tenant_id, self._config_dir, endpoint_id
         )
+
+    def team_activated(self, account: str) -> None:
+        """Fence only this login's older negative, including an in-flight read.
+
+        Called from the membership worker. Publish one marker; never mutate the
+        loop's shared locks or evict another account's answer or a throttle.
+        """
+        self._activations[account] = object()
 
     def invalidate(self) -> None:
         """Drop every cached answer: the next check reads fresh.
