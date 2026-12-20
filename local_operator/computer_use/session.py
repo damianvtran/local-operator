@@ -31,7 +31,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from local_operator.clients._http import scrub_secrets
 from local_operator.computer_use.dual_process import (
     DESKTOP_CONTEXT_TTL_S,
     HEAD_START_CAP_S,
@@ -55,11 +54,13 @@ from local_operator.computer_use.hud_tool import (
     HUD_STEP_MAX_CHARS,
     HUD_TEXT_MAX_CHARS,
     build_computer_hud_tool,
+    plain_hud_text,
 )
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
+    AgentEvent,
     AgentMessage,
     AgentStartEvent,
     AgentTool,
@@ -68,6 +69,7 @@ from local_operator.harness.types import (
     ComputerHudMode,
     ComputerHudSource,
     ComputerHudState,
+    ComputerTurnSettledEvent,
     DocumentContent,
     ImageContent,
     Message,
@@ -84,13 +86,61 @@ from local_operator.providers.model_tiers import (
     ResolvedModelTiers,
     TierTarget,
 )
-from local_operator.redaction_shapes import scrub_shapes
+from local_operator.redaction_shapes import (
+    REDACTION_MARKER,
+    scrub_secrets,
+    scrub_shapes,
+    scrub_values,
+)
 from local_operator.session.session import SESSION_CAPABILITY_TOOLS, Session
 
 logger = logging.getLogger(__name__)
 
 _WORKER_HUD_STEP_MAX_CHARS: int = 40
 _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
+#: HUD states that END a turn's card: once one of these is on screen the user
+#: has an outcome (an answer, a hand-off, or a failure) and the turn-end
+#: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
+_TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
+
+
+def _hud_redaction_values(variables: Any) -> list[str]:
+    # VariableStore's public API first; keep the older embedder interfaces.
+    result: list[str] = []
+    for attr in ("redaction_values", "secret_values", "values_to_redact"):
+        getter = getattr(variables, attr, None)
+        if callable(getter):
+            values = getter()
+            if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+                result.extend(str(v) for v in values if v)
+    return result
+
+
+def _plain_s2_text(raw: str, variables: Any) -> str:
+    """Compare the raw and painted views *before* either loses information.
+
+    Link collapse can expose a cut at any raw offset, even at whitespace
+    between words of a registered value. Don't guess where the normalized
+    match ends outside the bounded regex window; withhold that whole card.
+    """
+    if not raw:
+        return raw
+    if len(raw) > 3 * HUD_TEXT_MAX_CHARS:
+        return REDACTION_MARKER
+    values = _hud_redaction_values(variables)
+    plain = plain_hud_text(raw, max_chars=len(raw))
+    masked = scrub_secrets(raw, values)
+    if masked == raw:
+        return plain  # The caller always scrubs the painted view before clamping.
+    if plain == raw:
+        return masked
+    # A shape mask can consume only the prefix of a longer known value
+    # whose suffix is in a code span. Neither order alone is safe when the
+    # two disagree. Never let an ambiguous remainder through to Desktop.
+    painted = scrub_secrets(plain, values)
+    if plain_hud_text(masked, max_chars=len(masked)) != painted:
+        return REDACTION_MARKER
+    return painted
 
 
 def scrub_computer_text(
@@ -111,23 +161,15 @@ def scrub_computer_text(
                 text = redacted
         except Exception:  # noqa: BLE001
             pass
-    if variables is not None:
-        secret_values: list[str] = []
-        # Check VariableStore.redaction_values() first (real production API),
-        # keeping legacy fallbacks for lightweight test doubles.
-        for attr in ("redaction_values", "secret_values", "values_to_redact"):
-            getter = getattr(variables, attr, None)
-            if callable(getter):
-                try:
-                    vals = getter()
-                    if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
-                        secret_values.extend(str(v) for v in vals if v)
-                except Exception:  # noqa: BLE001
-                    pass
-        if secret_values:
-            text = scrub_secrets(text, secret_values)
-    text = scrub_shapes(text)
-    return text[:max_chars]
+    try:
+        secret_values = _hud_redaction_values(variables)
+    except Exception:  # noqa: BLE001 — never publish with an unreadable mask set
+        return REDACTION_MARKER
+    # Markdown can assemble a new match. Apply both passes to the actual
+    # painted text, even when the session knows no credential values.
+    if secret_values:
+        text = scrub_values(text, secret_values)
+    return scrub_shapes(text)[:max_chars]
 
 
 _COMPUTER_BASE_PREAMBLE = (
@@ -213,6 +255,24 @@ class ComputerSession(Session):
         self._reflex_bench = ReflexRouteBench()
         self._action_gate = asyncio.Lock()
         self._system2_computer_active: bool = False
+        # Per-turn facts for the visible-outcome guarantee, read once when the
+        # turn finalizes (``_ensure_turn_hud_outcome``). The HUD facts are keyed
+        # by generation: a steered continuation can run in this prompt or in
+        # a separate wake after the last boundary drain.
+        #   * ``_turn_terminal_hud_generation``: last generation a terminal card
+        #     (done/delegated/error) was painted at;
+        #   * ``_turn_s2_card``: the bounded, already plain and scrubbed answering
+        #     card (including appends), never a progress cue;
+        #   * ``_turn_s2_end``: how System 2's last run ended;
+        #   * ``_turn_token``: one settlement promise per negotiated ACK. A
+        #     steer invalidates the old promise before the new input is queued.
+        self._turn_terminal_hud_generation: int | None = None
+        self._turn_s2_card: ComputerHudDisplayEvent | None = None
+        self._turn_s2_end: AgentEndEvent | None = None
+        self._turn_token: object | None = None
+        self._pending_hud_steer: str | None = None
+        self._claimed_hud_steer: tuple[object, int] | None = None
+        self._hud_tail: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._desktop_context_cache: DesktopContextCache | None = DesktopContextCache(
             config_dir=self._config_dir,
@@ -458,6 +518,7 @@ class ComputerSession(Session):
                     ledger.reflex_outcome = "deduplicated_worker"
                     return ToolResult(
                         tool_call_id=tool_call_id,
+                        tool_name="computer",
                         content=[
                             TextContent(
                                 text=json.dumps(
@@ -489,6 +550,7 @@ class ComputerSession(Session):
                         ledger.reflex_outcome = "deduplicated_action"
                         return ToolResult(
                             tool_call_id=tool_call_id,
+                            tool_name="computer",
                             content=[
                                 TextContent(
                                     text=json.dumps(
@@ -565,8 +627,68 @@ class ComputerSession(Session):
         generation: int | None = None,
     ) -> ComputerHudDisplayEvent:
         """Scrub, fence, sequence, and emit one ephemeral ``ComputerHudDisplayEvent``."""
+        event = self._build_hud_display(
+            text=text,
+            state=state,
+            step=step,
+            speak=speak,
+            mode=mode,
+            source=source,
+            turn_id=turn_id,
+            generation=generation,
+        )
+        self._queue_hud(event)
+        return event
+
+    def _queue_hud(self, event: ComputerHudDisplayEvent) -> None:
+        """Keep synchronous tools/steers nonblocking, but order their deliveries.
+
+        Chain only this generation's HUD work, not the session's unrelated
+        background jobs. A steer starts a fresh chain immediately.
+        """
+        token = self._turn_token
+        if token is None:
+            self._emit_nowait(event)
+            return
+        previous = self._hud_tail
+
+        async def deliver() -> None:
+            if previous is not None and not previous.done():
+                await previous
+            if token is self._turn_token and event.generation == self._computer_turn_generation:
+                await self._emit(event)
+
+        self._hud_tail = self._spawn_background(deliver())
+
+    def _build_hud_display(
+        self,
+        *,
+        text: str = "",
+        state: ComputerHudState = "answering",
+        step: str | None = None,
+        speak: bool = False,
+        mode: ComputerHudMode = "replace",
+        source: ComputerHudSource = "system2",
+        turn_id: str | None = None,
+        generation: int | None = None,
+        already_plain: bool = False,
+    ) -> ComputerHudDisplayEvent:
+        """Scrub, fence and sequence one HUD event, recording its turn facts.
+
+        Split from :meth:`emit_hud_display` so the turn finalizer can AWAIT the
+        delivery: the fire-and-forget path lands on a later loop pass, after
+        ``prompt()`` has returned, and the end-of-turn card must reach every
+        subscriber before the turn is reported over.
+        """
         if source == "system2":
             self._turn_visible_output_started = True
+            if not already_plain:
+                try:
+                    text = _plain_s2_text(text, self._variables)
+                    if step is not None:
+                        step = _plain_s2_text(step, self._variables)
+                except Exception:  # noqa: BLE001 — a masking fault must fail closed
+                    text, step = REDACTION_MARKER, None
         clean_text = self._scrub_hud_value(text, max_chars=HUD_TEXT_MAX_CHARS)
         clean_step = (
             self._scrub_hud_value(step, max_chars=HUD_STEP_MAX_CHARS) if step is not None else None
@@ -582,8 +704,200 @@ class ComputerSession(Session):
             hud_seq=self.next_hud_seq(),
             source=source,
         )
-        self._emit_nowait(event)
+        if state in _TERMINAL_HUD_STATES:
+            self._turn_terminal_hud_generation = event.generation
+        if source == "system2":
+            event = self._record_s2_card(event)
         return event
+
+    def _record_s2_card(self, event: ComputerHudDisplayEvent) -> ComputerHudDisplayEvent:
+        """Return the safe live update, caching only intentional answers.
+
+        Desktop joins a raw append immediately. Sending the pieces separately
+        can expose a registered value before the final, masked replacement.
+        Own every System 2 join here, without re-parsing plain code literals.
+        """
+        if event.mode == "clear":
+            self._turn_s2_card = None
+            return event
+        text = event.text.strip()
+        step = event.step
+        previous = self._turn_s2_card
+        if event.mode == "append":
+            if previous and previous.generation == event.generation:
+                sep = "\n" if event.text.startswith(("\n", "\r")) else " "
+                joined = previous.text + sep + text if text else previous.text
+                text = self._scrub_hud_value(joined, max_chars=HUD_TEXT_MAX_CHARS + 1)
+                if len(text) > HUD_TEXT_MAX_CHARS:
+                    text = text[: HUD_TEXT_MAX_CHARS - 3] + "..."
+                if step is None:
+                    step = previous.step
+            event = event.model_copy(update={"text": text, "step": step, "mode": "replace"})
+        if event.state == "answering" and text:
+            self._turn_s2_card = event.model_copy(update={"text": text})
+        return event
+
+    async def _emit(self, event: AgentEvent) -> None:
+        # Remember how System 2's run ended so the turn finalizer can tell a
+        # failed turn (provider error, cut-off) from a clean or stopped one.
+        # Read BEFORE the base choke point re-labels it: ``error``/``aborted``/
+        # ``cut_off_cause`` already carry the verdict the finalizer needs.
+        if isinstance(event, AgentEndEvent) and self._pending_hud_steer is None:
+            self._turn_s2_end = event
+        await super()._emit(event)
+        if isinstance(event, AgentEndEvent):
+            # The consuming pipeline has flushed its held end (including
+            # continuations). Don't make the HUD wait for unrelated journal
+            # and background bookkeeping before releasing the wake's answer.
+            await self._finish_steer()
+
+    async def _settle_hud(
+        self,
+        token: object,
+        ledger: TurnActionLedger,
+        *,
+        abort_epoch: int,
+        cancelled: bool,
+        failed: bool,
+    ) -> None:
+        """One explicit live boundary, after the last card, even on early return.
+
+        An agent_end is neither this boundary nor necessarily the end of the
+        prompt. A subscriber may suspend, so recheck ownership after each await.
+        Disposal and supersession withdraw the old turn rather than settling it.
+        """
+        while token is self._turn_token and not self._disposed:
+            tail = self._hud_tail
+            if tail is not None and not tail.done():
+                await asyncio.shield(tail)
+                continue
+            generation = self._computer_turn_generation
+            end = self._turn_s2_end
+            stopped = (
+                cancelled
+                or self._abort_epoch != abort_epoch
+                # The loop also uses aborted=True for an involuntary output
+                # limit. Session classifies it as an error after we see it.
+                or bool(end and end.aborted and not (end.error or end.cut_off_cause))
+            )
+            if not stopped:
+                if failed:
+                    await self._show_turn_failure_hud(token)
+                else:
+                    await self._ensure_turn_hud_outcome(token=token, ledger=ledger)
+            if token is not self._turn_token or self._disposed:
+                return
+            if generation != self._computer_turn_generation or self._hud_tail is not tail:
+                continue
+            await self._emit(
+                ComputerTurnSettledEvent(
+                    turn_id=ledger.turn_id,
+                    generation=generation,
+                    outcome=(
+                        "stopped" if stopped or self._abort_epoch != abort_epoch else "complete"
+                    ),
+                )
+            )
+            return
+
+    async def _show_turn_failure_hud(self, token: object) -> None:
+        """Put the short, localized failure card on the HUD for the turn ``token``."""
+        if self._disposed or token is not self._turn_token:
+            return
+        generation = self._computer_turn_generation
+        if self._turn_terminal_hud_generation == generation:
+            return
+        from local_operator.i18n.keys import wire_computer_hud as _hud_copy
+        from local_operator.i18n.text import tr
+
+        _t = tr("wire.computer_hud")
+        await self._emit(
+            self._build_hud_display(
+                text=_t(_hud_copy.turn_failed_text()),
+                state="error",
+                step=_t(_hud_copy.turn_failed_step()),
+                mode="replace",
+                source="system2",
+                generation=generation,
+            )
+        )
+
+    async def _ensure_turn_hud_outcome(self, *, token: object, ledger: TurnActionLedger) -> None:
+        """Fill a missing answer or failure on a normal Computer turn.
+
+        System 2 reaches the HUD only through the ``computer_hud`` tool, so a
+        run that FAILED (a provider error such as Vertex's HTTP 400, a cut-off)
+        or answered in plain text without calling it left the user looking at
+        System 1's "On it…" ack forever -- the turn was over and nothing said
+        so. Measured live on google-vertex/gemini-4-neon: 3 of 3 turns ended
+        that way. This runs once, when the turn finalizes, at the generation
+        the turn ENDS on (a steered continuation's, never the superseded
+        one's), and adds at most one card -- none when a terminal card
+        (done/delegated/error) is already showing at that generation:
+
+        * a deliberate stop (``aborted`` without an error) adds nothing;
+        * a clean run where System 2 painted an answering card keeps THAT card's
+          text -- it is the answer the model chose to show; a trailing chat
+          line ("I showed it on the HUD.") must not replace it. A non-terminal
+          card (``answering``, the tool's default) is settled by re-emitting
+          the same text as ``done``, because non-terminal states keep the live
+          turn active on the HUD;
+        * a clean run that painted only progress or no card but whose final assistant
+          row has text mirrors that answer as the ``done`` card. The answer is
+          read from the run's own end event, NOT by index into the context:
+          end-of-turn compaction replaces the message list first (review M1);
+        * a clean run with no card and no text that still acted (a
+          ``computer`` call) is left as it is;
+        * anything else -- a failed run, or a clean run with no output at
+          all -- gets the short localized failure card.
+        """
+        if self._disposed or token is not self._turn_token:
+            return
+        generation = self._computer_turn_generation
+        steered = ledger.generation != generation
+        if self._turn_terminal_hud_generation == generation or (
+            ledger.reflex_completed_alone and not steered
+        ):
+            return
+        end = self._turn_s2_end
+        failed = end is not None and bool(end.error or end.cut_off_cause)
+        if not failed:
+            card = self._turn_s2_card
+            if card is not None and card.generation == generation:
+                await self._emit(
+                    self._build_hud_display(
+                        text=card.text,
+                        state="done",
+                        step=card.step,
+                        already_plain=True,
+                        mode="replace",
+                        source="system2",
+                        generation=generation,
+                    )
+                )
+                return
+            answer = ""
+            for message in reversed(end.messages if end is not None else []):
+                if getattr(message, "role", None) == "user":
+                    break  # Never search beyond the input that owns this reply.
+                if getattr(message, "role", None) == "assistant":
+                    answer = str(getattr(message, "text", "") or "").strip()
+                    if answer:
+                        break
+            if answer:
+                await self._emit(
+                    self._build_hud_display(
+                        text=answer,
+                        state="done",
+                        mode="replace",
+                        source="system2",
+                        generation=generation,
+                    )
+                )
+                return
+            if self._turn_visible_output_started:
+                return
+        await self._show_turn_failure_hud(token)
 
     def emit_worker_hud(
         self,
@@ -779,8 +1093,10 @@ class ComputerSession(Session):
             generation=generation,
             hud_seq=self.next_hud_seq(),
             source="system1",
+            await_settlement=True,
         )
-        await self._emit(event)
+        if generation == self._computer_turn_generation and not self._disposed:
+            await self._emit(event)
         return event
 
     def _pop_reflex_assistant_message(self) -> AgentMessage | None:
@@ -1270,6 +1586,9 @@ class ComputerSession(Session):
         if harness_injected or _loop_iteration or images or audio or documents or not text.strip():
             if not self._turn_lock.locked():
                 self._cancel_reflex_lane("bypass_turn")
+                self._turn_token = None
+                self._pending_hud_steer = None
+                self._hud_tail = None
                 self._computer_turn_generation += 1
                 self._active_ledger = None
                 self._system2_computer_active = False
@@ -1314,6 +1633,15 @@ class ComputerSession(Session):
         self._active_ledger = ledger
         escalation_gate = _EscalationGate(escalated=False)
         self._turn_visible_output_started = False
+        self._turn_terminal_hud_generation = None
+        self._turn_s2_card = None
+        self._turn_s2_end = None
+        turn_token = object()
+        self._turn_token = turn_token
+        self._pending_hud_steer = None
+        self._hud_tail = None
+        abort_epoch = self._abort_epoch
+        cancelled = failed = False
         turn_reflex_abort: AbortSignal | None = None
         self._turn_reflex_abort = None
         messages_before_turn = len(self._context.messages)
@@ -1364,6 +1692,12 @@ class ComputerSession(Session):
                     companion_available=False,
                 )
 
+            # A steer while the opening ACK or desktop snapshot was suspended
+            # already opened its own wake. Never compete for that wake's lock.
+            if turn_token is not self._turn_token:
+                if admitted is not None and not admitted.done():
+                    admitted.cancel()
+                return
             tiers = self.resolve_model_tiers()
 
             track, _ack_step = classify_launch_track(
@@ -1503,15 +1837,86 @@ class ComputerSession(Session):
                 if not has_assistant_row:
                     ledger.reflex_completed_alone = True
                     await self._finalize_reflex_assistant_message(ledger.reflex_final_text)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            # Includes setup after the ACK, not only exceptions from System 2.
+            failed = True
+            raise
         finally:
             if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
-            if self._computer_turn_generation == generation:
-                self._cancel_reflex_lane("turn_complete")
-            if self._active_ledger is ledger or self._computer_turn_generation == generation:
+            await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
+
+    async def _drain_steering(self) -> list[AgentMessage]:
+        """Claim a negotiated steer only after the base drain actually takes its row."""
+        messages = await super()._drain_steering()
+        pending = self._pending_hud_steer
+        if (
+            pending is not None
+            and self._turn_token is not None
+            and any(m.id == pending for m in messages)
+        ):
+            self._pending_hud_steer = None
+            self._claimed_hud_steer = (self._turn_token, self._abort_epoch)
+            self._turn_s2_end = None
+            self._turn_visible_output_started = False
+        return messages
+
+    async def _run_turn_pipeline(self, initial: list[AgentMessage], **kwargs: Any) -> None:
+        """Settle a steer on the pipeline that consumed it, which may be a wake.
+
+        Session holds the turn lock across this entire pipeline, including
+        automatic continuations. A steer past the final drain (e.g. during
+        compaction) stays pending for the next pipeline's opening drain. No
+        competing queue reader or guess based on the last agent_end is needed.
+        """
+        self._claimed_hud_steer = None
+        try:
+            await super()._run_turn_pipeline(initial, **kwargs)
+        except asyncio.CancelledError:
+            await self._finish_steer(cancelled=True)
+            raise
+        except Exception:
+            await self._finish_steer(failed=True)
+            raise
+        # Fallback for a pipeline that returned without emitting an end.
+        await self._finish_steer()
+
+    async def _finish_steer(self, *, cancelled: bool = False, failed: bool = False) -> None:
+        claim = self._claimed_hud_steer
+        self._claimed_hud_steer = None
+        ledger = self._active_ledger
+        if claim is not None and ledger is not None:
+            token, abort_epoch = claim
+            await self._finish_hud(token, ledger, abort_epoch, cancelled, failed)
+
+    async def _finish_hud(
+        self,
+        token: object,
+        ledger: TurnActionLedger,
+        abort_epoch: int,
+        cancelled: bool,
+        failed: bool,
+    ) -> None:
+        if token is not self._turn_token:
+            return
+        self._cancel_reflex_lane("turn_complete")
+        try:
+            await self._settle_hud(
+                token, ledger, abort_epoch=abort_epoch, cancelled=cancelled, failed=failed
+            )
+        finally:
+            # A subscriber can suspend even during marker delivery. A new
+            # steer has its own token before its ACK, so this cleanup can
+            # never retire that new promise.
+            if token is self._turn_token:
+                self._turn_token = None
+                self._hud_tail = None
                 self._active_ledger = None
                 self._system2_computer_active = False
-            self._schedule_context_prewarm()
+                self._schedule_context_prewarm()
 
     # -- <300 ms Mid-Turn User Steer Preemption ------------------------------
 
@@ -1571,6 +1976,16 @@ class ComputerSession(Session):
             # 1. Atomically advance generation fence & cancel obsolete Lane 1 reflex.
             self._computer_turn_generation += 1
             gen_new = self._computer_turn_generation
+            if self._turn_token is not None:
+                # Session.steer enqueues the user row with this same id. Until
+                # the actual drain, neither an old tool nor an old end belongs
+                # to the new generation, even if it arrives after this ACK.
+                message_id = message_id or uuid.uuid4().hex
+                self._pending_hud_steer = message_id
+                self._turn_token = object()
+            self._hud_tail = None
+            self._turn_s2_end = None
+            self._turn_visible_output_started = False
             self._cancel_reflex_lane("voice_steer_superseded")
             self._system2_computer_active = False
             if self._active_ledger is not None:
@@ -1583,8 +1998,9 @@ class ComputerSession(Session):
             self.interrupt_stream_for_steer("voice_steer_superseded")
             # 3. Steer all active ComputerUseWorkers (bumping their generation fence).
             self._schedule_worker_steers(text)
-            # 4. Emit immediate fresh Lane 1 HUD ack at gen_new.
-            self.emit_hud_display(
+            # 4. Only a normal active prompt owns a settlement promise. A
+            #    bypassed/idle steer must not make a legacy peer wait for one.
+            ack = self._build_hud_display(
                 text="",
                 state="ack",
                 step="Updating…",
@@ -1594,6 +2010,8 @@ class ComputerSession(Session):
                 generation=gen_new,
                 turn_id=self._current_turn_id,
             )
+            ack.await_settlement = self._turn_token is not None
+            self._queue_hud(ack)
 
         super().steer(
             text,
@@ -1617,6 +2035,10 @@ class ComputerSession(Session):
     # -- Cleanup -------------------------------------------------------------
 
     async def dispose(self) -> None:
+        # Invalidate before any cleanup await can resume prompt's finalizer.
+        self._turn_token = None
+        self._pending_hud_steer = None
+        self._hud_tail = None
         self._cancel_reflex_lane("session_disposed")
         self._active_ledger = None
         self._turn_reflex_abort = None
