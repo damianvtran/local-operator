@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 
+import httpx
 import pytest
 
 from local_operator.cli import build_cli_parser
@@ -118,6 +120,49 @@ def test_setup_tavily_oauth_rejects_shadowed_non_oauth_entry(monkeypatch, tmp_pa
 
     assert search_command(_args("setup", "tavily", "--oauth")) == 1
     assert "higher-priority entry" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [(), ("--api-key",)])
+def test_keenable_setup_stores_the_key_without_changing_priority(
+    monkeypatch, tmp_path, capsys, options
+) -> None:
+    from local_operator.providers.registry import provider_secret_value
+    from local_operator.web_search.providers import resolve_provider_bands
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "synthetic-key")
+    assert search_command(_args("disable", "keenable")) == 0
+    before = load_search_settings(ConfigManager(config_dir()))
+    assert search_command(_args("setup", "keenable", *options)) == 0
+    settings = load_search_settings(ConfigManager(config_dir()))
+
+    assert provider_secret_value("KEENABLE_API_KEY", base=config_dir()) == "synthetic-key"
+    assert "synthetic-key" not in capsys.readouterr().out
+    assert settings.providers == before.providers
+    assert "keenable" not in settings.excluded_providers
+    bands = resolve_provider_bands(settings, config_dir())
+    assert [leg.mode for leg in bands.metered if leg.provider == "keenable"] == ["api-key"]
+
+
+def test_keenable_search_test_shows_status_not_the_reflected_key(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    from local_operator.web_search.service import WebSearchService
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("KEENABLE_API_KEY", "synthetic-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="rejected " + request.headers["x-api-key"])
+
+    monkeypatch.setattr(
+        "local_operator.web_search.service.WebSearchService",
+        partial(WebSearchService, transport=httpx.MockTransport(handler)),
+    )
+    assert search_command(_args("test", "query", "--provider", "keenable")) == 1
+    output = capsys.readouterr()
+    assert "Keenable returned HTTP 401" in output.out
+    assert "synthetic-key" not in output.out + output.err
 
 
 def test_setup_searxng_validates_and_stores_endpoint(monkeypatch, tmp_path) -> None:

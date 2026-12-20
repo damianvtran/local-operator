@@ -75,6 +75,7 @@ spends can be rotated (or listed) ahead of a free leg.
 | DeepSeek | Model login or `DEEPSEEK_API_KEY` | Automatic (paid) |
 | Brave | `BRAVE_API_KEY` | Automatic (paid) |
 | SerpApi | `SERPAPI_API_KEY` | Automatic (paid) |
+| Keenable | `KEENABLE_API_KEY` | Automatic (paid) |
 | SearXNG | Self-hosted endpoint URL | Automatic (free, with an endpoint) |
 
 The same controls are available in-app via `/search`.

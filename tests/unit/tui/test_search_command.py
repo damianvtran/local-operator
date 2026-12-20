@@ -102,12 +102,7 @@ async def test_search_order_notice_is_word_for_word_the_cli_sentence(monkeypatch
 async def test_search_setup_names_the_route_for_every_provider_that_has_one(
     monkeypatch, tmp_path
 ) -> None:
-    """Round-1 N1: `/search setup perplexity` fell through to the DuckDuckGo line.
-
-    The setup tuple lost `perplexity` when `parallel` joined it, and `deepseek`
-    -- the provider this change makes auto-join -- answered with "DuckDuckGo needs
-    no setup" too.
-    """
+    """A provider with a setup route must not fall through to DuckDuckGo's notice."""
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
     session = FakeSession()
     app = OperatorApp(lambda: _factory(session))
@@ -115,12 +110,14 @@ async def test_search_setup_names_the_route_for_every_provider_that_has_one(
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         app._run_slash_command("/search setup perplexity")
+        app._run_slash_command("/search setup keenable")
         app._run_slash_command("/search setup deepseek")
         app._run_slash_command("/search setup exa")
         await pilot.pause()
         text = _transcript_text(app)
 
     assert "local-operator search setup perplexity --api-key" in text
+    assert "local-operator search setup keenable --api-key" in text
     assert "login deepseek" in text
     assert "exa works keyless (free MCP tier)" in text
     assert "DuckDuckGo needs no setup" not in text
