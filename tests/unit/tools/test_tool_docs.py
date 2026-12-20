@@ -921,8 +921,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # printed table.
     # RE-MEASURED (op='list' status filter & live-first ordering): 1174 -> 1224
     # (+50 on-demand doc tokens in TOOL_NOTES["project"]; 0 upfront wire tokens).
-    "project": 1224,
-    "project_delete": 91,
+    # RE-MEASURED (exact ID selectors): trim redundant op/owner/team help.
+    "project": 1217,
+    "project_delete": 95,
     # NEW (profile proposals, PR #3704): the deferred list/show/apply/reject
     # tool for Agents proposals; 116 tokens through this test's printed table.
     # RE-MEASURED (proposal ask summary): 116 -> 131 (+15), the description's

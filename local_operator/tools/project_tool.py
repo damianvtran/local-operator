@@ -82,12 +82,10 @@ logger = logging.getLogger(__name__)
 class ProjectParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "show", "create", "update", "refresh", "link", "unlink", "milestone"] = (
-        Field(description="The verb to run.")
-    )
+    op: Literal["list", "show", "create", "update", "refresh", "link", "unlink", "milestone"]
     name: str | None = Field(
         default=None,
-        description="Create: name. Other ops: exact id (wins) or unique case-insensitive name.",
+        description="Create: name. Existing: exact ID first, then unique case-insensitive name.",
     )
     description: str | None = Field(
         default=None,
@@ -105,8 +103,8 @@ class ProjectParams(BaseModel):
             f"(<= {DESCRIPTION_MAX} chars)."
         ),
     )
-    owner: str | None = Field(default=None, description="create/update: owner.")
-    team: str | None = Field(default=None, description="create/update: managing team.")
+    owner: str | None = None
+    team: str | None = None
     title: str | None = Field(
         default=None,
         description="create/update: display name (`name` stays the key).",
@@ -185,9 +183,7 @@ class ProjectDeleteParams(BaseModel):
     """Separate schema so irreversible removal can carry a write-tier gate."""
 
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(
-        description="Exact id (wins) or unique case-insensitive name to delete permanently."
-    )
+    name: str = Field(description="Exact ID first, then unique case-insensitive name.")
 
 
 def _registry(context: ToolContext | None) -> ProjectRegistry | None:
