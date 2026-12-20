@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.providers.reauth",
-  "history_sha256": "539d6135f08b0a23040ad19349099fab02f3b826aeba98dc4554d8d19708ea97",
+  "history_sha256": "1737672749c88b4c20d613031939e8d660b93279ce2a89a8cc493e613fb969a7",
   "entries": [
     {
       "locale": "es",
@@ -69,6 +69,51 @@
       "status": "passed",
       "note": "Independent audit (single round) of the new key wire.providers.reauth.partial_sign_out for PR #5457 at commit 76e07dd06; the English source changed, so the whole carried namespace (5 keys) is re-receipted at source sha256 6671c106dc206ea79869f2622ab87bdb2c4dad29591f639396a6d0bd0df91887. The four pre-existing keys are unchanged and were re-read. Changed \"Se ha cerrado 1 de tus {total} inicios de sesión…\" to \"1 de tus {total} inicios de sesión en {label} ya no es válido…\": a sign-in (inicio de sesión) is not something that is \"closed\", and the context says the sign-in was refused for good, so \"no longer valid\" is the accurate, idiomatic reading (minor). Placeholders {total} {label} {identity} {provider} and the /login {provider} / lop login {provider} literals verified byte-exact. target_sha256 is the committed file after applying the auditor's exact replacement. Warning/recovery copy, not destructive or safety copy: one independent audit. Native-speaker review and rendered-frame certification not claimed.",
       "round": "pso1"
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.providers.reauth",
+      "source_sha256": "7103674a7d1d02905bd4312c73f1ceb1db8fe84c69845af151667a8a62750015",
+      "context_sha256": "5908c7f94c6b9c4b3ffff745719f5c3fc3141b50165f272e64d2c13663e5adc7",
+      "target_sha256": "ae4ba04a9f4a20048f7bc81de0b576cfa7e2de7be644d3c5cd4f10724c60cc8c",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), Slice S4a (feat/org-mfa-s4-hooks) over base cb85b5a08e6. 14 new keys (mfa_enrollment_required[_generic], mfa_reauth_required[_generic], status_mfa_enrollment_required, status_mfa_reauth_required, org_mfa_enrollment_required[_generic], org_mfa_reauth_required[_generic], desktop_org_mfa_enrollment_required[_generic], desktop_org_mfa_reauth_required[_generic]); 5 pre-existing keys byte-identical to cb85b5a08e6. Plain-language two-step verification term used; placeholders, Radient brand, literal /login radient & lop login radient commands, and local-operator-ui localized Sign in to Radient Desktop CTA preserved verbatim. NFC & zero manual bidi control characters verified. Independent i18n-auditor pass NOT completed; status stays translated (never self-audited) until an independent auditor appends a passed receipt against this source hash."
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.providers.reauth",
+      "source_sha256": "7103674a7d1d02905bd4312c73f1ceb1db8fe84c69845af151667a8a62750015",
+      "context_sha256": "5908c7f94c6b9c4b3ffff745719f5c3fc3141b50165f272e64d2c13663e5adc7",
+      "target_sha256": "ae4ba04a9f4a20048f7bc81de0b576cfa7e2de7be644d3c5cd4f10724c60cc8c",
+      "translator": {
+        "agent": "i18n-translator (subagent, single-pass translator-only; independent of English author)",
+        "session": "a162b93f-59b8-4cd0-b8d4-ed0ffb51a58a",
+        "model": "unknown (not exposed in subagent session context)",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent consolidated Wave 1 pass; did not author English source or translator bytes)",
+        "session": "e9081c0e-db1b-4cf9-b6e6-a653a896f57a",
+        "model": "unknown (not exposed in subagent session context)",
+        "fallback": "none observed",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent Wave 1 audit (base cb85b5a08e6): 14 new org-MFA keys passed, 0 findings. Plain-language 2-step terms, {org_name}/Radient/commands, UI CTA, style/punctuation/RTL verified; 5 prior keys unchanged. Single LLM audit; no native-speaker claim."
     }
   ]
 }

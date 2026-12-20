@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "env key",
   "tui.provider_state.needs_login": "needs login",
   "tui.provider_state.local_ready": "configured server",
-  "tui.provider_state.local_unconfigured": "configure server"
+  "tui.provider_state.local_unconfigured": "configure server",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} requires two-step verification. Run /login radient to set it up and sign in.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Your organization requires two-step verification. Run /login radient to set it up and sign in.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} requires a verified sign-in. Run /login radient to sign in with a code.",
+  "tui.provider_state.mfa_reauth_required_generic": "Your organization requires a verified sign-in. Run /login radient to sign in with a code."
 }

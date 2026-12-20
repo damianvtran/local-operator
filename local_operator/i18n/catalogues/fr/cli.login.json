@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "Échec de la configuration locale pour {label} : {error}\nRéessayez avec : lop login {provider}",
   "cli.login.unavailable_build": "Erreur : la connexion aux fournisseurs n’est pas disponible dans cette version. Réinstallez avec `lop-update` ou `pip install -e '.[all]'`, puis réessayez.",
   "cli.login.non_chat_unchanged": "Rien n’a changé — connectez un fournisseur de chat avec `lop login <provider>` ou `lop config edit hosting <provider>`.",
-  "cli.login.not_chat_hint": "Exécutez `lop login radient` pour connecter un fournisseur de chat, ou `lop config edit hosting <provider>`."
+  "cli.login.not_chat_hint": "Exécutez `lop login radient` pour connecter un fournisseur de chat, ou `lop config edit hosting <provider>`.",
+  "cli.login.denied": "La connexion a été annulée dans votre navigateur. Recommencez quand vous le souhaitez.",
+  "cli.login.org_mfa_enrollment_required": "{org_name} exige la vérification en deux étapes avant que vous puissiez y accéder. Exécutez lop login radient pour configurer une application d’authentification et vous reconnecter.",
+  "cli.login.org_mfa_enrollment_required_generic": "Votre organisation exige la vérification en deux étapes avant que vous puissiez y accéder. Exécutez lop login radient pour configurer une application d’authentification et vous reconnecter.",
+  "cli.login.org_mfa_reauth_required": "{org_name} exige une connexion à Radient confirmée par la vérification en deux étapes. Exécutez lop login radient pour vous reconnecter avec votre code d’authentification.",
+  "cli.login.org_mfa_reauth_required_generic": "Votre organisation exige une connexion à Radient confirmée par la vérification en deux étapes. Exécutez lop login radient pour vous reconnecter avec votre code d’authentification."
 }

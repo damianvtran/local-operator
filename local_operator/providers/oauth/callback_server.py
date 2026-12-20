@@ -37,11 +37,14 @@ import re
 import secrets
 import shutil
 import subprocess
+import unicodedata
 import urllib.parse
 import webbrowser
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, NoReturn, TypeVar
 
+from local_operator.ansi import strip_control_sequences
 from local_operator.callback_page import Tone, render_callback_page
 from local_operator.harness.types import AbortSignal
 from local_operator.i18n.messages import RenderedMessage
@@ -296,58 +299,191 @@ class InvalidGrantError(LoginError):
 
 
 #: Why a grant died, persisted beside the dead-grant tombstone so a surface can
-#: name the cause without another refresh. Only one cause is distinguished
-#: today; every other dead grant carries no reason and reads as a plain
-#: "sign-in expired".
+#: name the cause without another refresh. Every other dead grant carries no
+#: reason and reads as a plain "sign-in expired".
 REAUTH_REASON_SESSION_POLICY = "session_policy"
+REAUTH_REASON_MFA_ENROLLMENT_REQUIRED = "mfa_enrollment_required"
+REAUTH_REASON_MFA_REAUTH_REQUIRED = "mfa_reauth_required"
+
+#: Org MFA reauth reasons emitted by Radient's token endpoint and 403 OrgMFAGuard.
+ORG_MFA_REAUTH_REASONS = frozenset(
+    {
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        REAUTH_REASON_MFA_REAUTH_REQUIRED,
+    }
+)
+
+#: Closed set of recognised persisted dead-grant reasons.
+KNOWN_REAUTH_REASONS = frozenset(
+    {
+        REAUTH_REASON_SESSION_POLICY,
+        REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+        REAUTH_REASON_MFA_REAUTH_REQUIRED,
+    }
+)
+
+#: HTTP 403 machine codes emitted by Radient's OrgMFAGuard on hybrid / multi-org
+#: API boundaries (RFC §3.1 / §5.3).
+ORG_MFA_ENROLLMENT_REQUIRED_CODE = "org_mfa_enrollment_required"
+ORG_MFA_REAUTH_REQUIRED_CODE = "org_mfa_reauth_required"
+ORG_MFA_403_CODES = frozenset(
+    {
+        ORG_MFA_ENROLLMENT_REQUIRED_CODE,
+        ORG_MFA_REAUTH_REQUIRED_CODE,
+    }
+)
+
+#: BiDi formatting / isolate / override controls stripped from untrusted display
+#: labels so an org name from an upstream error body cannot inject terminal
+#: control state, spoof visual order, or break Urdu isolate painting.
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+#: Maximum length of a persisted or rendered ``org_name`` label (RFC §5.3).
+ORG_NAME_MAX_CHARS = 80
+
+
+def sanitize_org_name(value: Any, *, max_chars: int = ORG_NAME_MAX_CHARS) -> str | None:
+    """Sanitize an untrusted ``org_name`` for persistence and terminal/UI display.
+
+    Strips 7-bit/8-bit ANSI escape sequences (with CSI/OSC payloads), C0/C1/DEL
+    control characters, Unicode line/paragraph separators (U+2028/U+2029), and
+    BiDi control characters; collapses whitespace to single spaces; and caps at
+    ``max_chars`` (default 80). Returns ``None`` if nothing printable remains.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = strip_control_sequences(value)
+    # Convert whitespace controls (\r, \n, \t, \v, \f, U+2028, U+2029) into
+    # spaces BEFORE stripping C0/C1/BiDi characters so multi-line or
+    # tab-separated names collapse cleanly ("Corp\n\tInc" -> "Corp Inc") rather
+    # than gluing words together.
+    normalized = "".join(" " if ch in "\r\n\t\v\f\u2028\u2029" else ch for ch in cleaned)
+    filtered = "".join(
+        ch
+        for ch in normalized
+        if ch not in _BIDI_CONTROL_CHARS
+        and unicodedata.category(ch) not in ("Cc", "Zl", "Zp", "Cs")
+    )
+    collapsed = " ".join(filtered.split())
+    if not collapsed:
+        return None
+    capped = collapsed[:max_chars].strip()
+    return capped or None
+
+
+def org_mfa_reason_for_code(code: str | None) -> str | None:
+    """Map an HTTP 403 ``org_mfa_*`` wire code to its canonical reauth reason."""
+    if code == ORG_MFA_ENROLLMENT_REQUIRED_CODE:
+        return REAUTH_REASON_MFA_ENROLLMENT_REQUIRED
+    if code == ORG_MFA_REAUTH_REQUIRED_CODE:
+        return REAUTH_REASON_MFA_REAUTH_REQUIRED
+    return None
+
+
+def extract_org_mfa_org_name(payload: Mapping[str, Any] | None) -> str | None:
+    """Extract and sanitize ``org_name`` from a 403/refresh ``org_mfa_*`` payload."""
+    if not isinstance(payload, Mapping):
+        return None
+    candidates: list[Any] = [payload.get("org_name")]
+    details = payload.get("details")
+    if isinstance(details, Mapping):
+        candidates.append(details.get("org_name"))
+    error_obj = payload.get("error")
+    if isinstance(error_obj, Mapping):
+        err_details = error_obj.get("details")
+        if isinstance(err_details, Mapping):
+            candidates.append(err_details.get("org_name"))
+        candidates.append(error_obj.get("org_name"))
+    for candidate in candidates:
+        cleaned = sanitize_org_name(candidate)
+        if cleaned:
+            return cleaned
+    return None
 
 
 class ReauthRequiredError(InvalidGrantError):
     """The IdP demands an interactive re-authentication by organisation policy.
 
-    Google answers a refresh with ``invalid_grant`` / ``error_subtype:
-    invalid_rapt`` ("reauth related error") when a Google Workspace admin has
-    turned on **Google Cloud session control**
-    (https://support.google.com/a/answer/9368756): every 1-24 h the user must
-    sign in again for gcloud, the Cloud console and any third-party app that
-    holds a Cloud scope. The refresh token itself is still valid, but no
-    client-side refresh can get past the policy, so for this store it is as
-    dead as any other ``invalid_grant`` -- the only remedies are an interactive
-    sign-in, or an admin exempting the OAuth client (Trusted apps + "Exempt
-    Trusted apps") or relaxing the policy.
+    Raised for both Google Workspace's **Google Cloud session control**
+    (``invalid_grant`` / ``error_subtype: invalid_rapt``) and Radient's
+    organization-enforced two-step verification refusals (``invalid_grant`` /
+    ``error_subtype: mfa_enrollment_required`` or ``mfa_reauth_required`` with
+    optional sanitized ``org_name``).
 
     A subclass of :class:`InvalidGrantError` so every dead-grant handler (the
-    tombstone, the cascade, ``/usage``) treats it identically; ``reason`` is
-    the extra fact the user-facing copy uses to explain WHY a sign-in that
-    worked this morning stopped working without anything having been revoked.
+    tombstone, the cascade, ``/usage``) treats it identically; ``reason`` and
+    ``org_name`` are instance attributes so surfaces explain WHY a working
+    session stopped renewing without guessing from prose.
     """
 
-    reason = REAUTH_REASON_SESSION_POLICY
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        reason: str = REAUTH_REASON_SESSION_POLICY,
+        org_name: str | None = None,
+        has_cta: bool = False,
+    ) -> None:
+        super().__init__(message, has_cta=has_cta)
+        self.reason = reason
+        self.org_name = sanitize_org_name(org_name)
+
+
+def parse_reauth_subtype(body: str) -> tuple[str, str | None] | None:
+    """Classify a token-endpoint body carrying an interactive re-auth policy subtype.
+
+    Returns ``(reason, sanitized_org_name)`` when ``body`` is a JSON object with
+    ``"error": "invalid_grant"`` and a recognised policy subtype:
+
+    * Google Cloud session control: ``error_subtype == "invalid_rapt"`` (or
+      fallback ``"invalid_rapt"`` in ``error_description``) ->
+      ``(REAUTH_REASON_SESSION_POLICY, None)``.
+    * Radient org-enforced MFA: ``error_subtype`` in
+      ``{"mfa_enrollment_required", "mfa_reauth_required"}`` ->
+      ``(subtype, sanitize_org_name(parsed.get("org_name")))``.
+
+    Requires the ``invalid_grant`` verdict so a body mentioning a subtype under
+    a transient/malformed error is never promoted to a permanent dead grant.
+    """
+    stripped = (body or "").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("error") != "invalid_grant":
+        return None
+    subtype = parsed.get("error_subtype")
+    if isinstance(subtype, str):
+        normalized = subtype.strip().lower()
+        if normalized == "invalid_rapt":
+            return (REAUTH_REASON_SESSION_POLICY, None)
+        if normalized == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+            return (
+                REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+                extract_org_mfa_org_name(parsed),
+            )
+        if normalized == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+            return (
+                REAUTH_REASON_MFA_REAUTH_REQUIRED,
+                extract_org_mfa_org_name(parsed),
+            )
+    description = parsed.get("error_description")
+    if isinstance(description, str) and "invalid_rapt" in description.lower():
+        return (REAUTH_REASON_SESSION_POLICY, None)
+    return None
 
 
 def is_reauth_policy_response(body: str) -> bool:
     """Whether a token-endpoint body is Google's session-control refusal.
 
-    Matched on the structured ``error_subtype`` first; the description text is
-    the fallback because Google documents the subtype only informally and the
-    description (``reauth related error (invalid_rapt)``) is what every
-    observed body carries. Requires the ``invalid_grant`` verdict as well, so a
-    body that merely mentions RAPT in some other error is not promoted.
+    Thin compatibility wrapper over :func:`parse_reauth_subtype`.
     """
-    stripped = (body or "").strip()
-    if not stripped.startswith("{"):
-        return False
-    try:
-        parsed = json.loads(stripped)
-    except ValueError:
-        return False
-    if not isinstance(parsed, dict) or parsed.get("error") != "invalid_grant":
-        return False
-    subtype = parsed.get("error_subtype")
-    if isinstance(subtype, str) and subtype.strip().lower() == "invalid_rapt":
-        return True
-    description = parsed.get("error_description")
-    return isinstance(description, str) and "invalid_rapt" in description.lower()
+    parsed = parse_reauth_subtype(body)
+    return parsed is not None and parsed[0] == REAUTH_REASON_SESSION_POLICY
 
 
 #: OAuth2 token-endpoint error codes that are terminal for a STORED grant
@@ -581,12 +717,34 @@ def raise_for_refresh_failure(
     classifies the failure without restyling anyone's error string.
     """
     message = message or f"{provider_label} refresh failed ({status_code}): {body}"
-    if is_reauth_policy_response(body):
-        raise ReauthRequiredError(
-            f"{provider_label} refresh refused: your Google Workspace's Google Cloud "
-            "session control requires you to sign in again "
-            f"(https://support.google.com/a/answer/9368756). {message}"
-        )
+    # 5xx and 429 are transient server/rate-limit answers, never dead-grant verdicts.
+    if status_code < 500 and status_code != 429:
+        reauth = parse_reauth_subtype(body)
+        if reauth is not None:
+            reason, org_name = reauth
+            if reason == REAUTH_REASON_SESSION_POLICY:
+                raise ReauthRequiredError(
+                    f"{provider_label} refresh refused: your Google Workspace's Google Cloud "
+                    "session control requires you to sign in again "
+                    f"(https://support.google.com/a/answer/9368756). {message}",
+                    reason=REAUTH_REASON_SESSION_POLICY,
+                )
+            org_label = org_name or "your organization"
+            if reason == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+                raise ReauthRequiredError(
+                    f"{provider_label} refresh refused: {org_label} requires two-step "
+                    f"verification before this session can renew. {message}",
+                    reason=REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+                    org_name=org_name,
+                )
+            if reason == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+                raise ReauthRequiredError(
+                    f"{provider_label} refresh refused: {org_label} requires a sign-in "
+                    f"verified with two-step verification before this session can renew. "
+                    f"{message}",
+                    reason=REAUTH_REASON_MFA_REAUTH_REQUIRED,
+                    org_name=org_name,
+                )
     if is_terminal_grant_response(status_code, body):
         raise InvalidGrantError(message)
     raise LoginError(message)
@@ -1210,14 +1368,35 @@ class OAuthCallbackFlow(ABC):
                 )
             elif error:
                 desc = query.get("error_description", "")
-                # The raw error code is preserved verbatim (it is the string a
-                # user searches for), but a bare `access_denied` left the
-                # terminal with a verdict and no next step. Naming the remedy
-                # matches the paste-fallback path's message above.
-                self._finish_error(
-                    f"Authorization failed: {error} {desc}".strip()
-                    + ". Nothing was connected — run the login again to retry."
-                )
+                state = query.get("state")
+                # If a callback explicitly carried a state that does not match
+                # this attempt, treat it as a forged/stale redirect rather than
+                # an intentional user cancellation (LoginDeniedError).
+                if (
+                    state is not None
+                    and self._sent_state is not None
+                    and not secrets.compare_digest(state, self._sent_state)
+                ):
+                    self._finish_error(
+                        "Authorization callback state mismatch — stale tab or forged redirect. "
+                        "Restart the login."
+                    )
+                else:
+                    # The raw error code is preserved verbatim (it is the string a
+                    # user searches for), but a bare `access_denied` left the
+                    # terminal with a verdict and no next step. Naming the remedy
+                    # matches the paste-fallback path's message above, and raising
+                    # typed LoginDeniedError lets Desktop/CLI distinguish an
+                    # intentional browser cancel from a provider failure (RFC §5.3).
+                    error_message = (
+                        f"Authorization failed: {error} {desc}".strip()
+                        + ". Nothing was connected — run the login again to retry."
+                    )
+                    self._finish_error(
+                        LoginDeniedError(error_message)
+                        if error == "access_denied"
+                        else error_message
+                    )
                 # The provider's words go in their own labelled trough rather
                 # than into our sentence — same voice boundary the MCP flow
                 # draws, and where a bare `access_denied` reads as data rather

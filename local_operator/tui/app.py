@@ -52266,7 +52266,10 @@ class OperatorApp(App[None]):
             # cut the provider id at 150 (QA round 1, Q1); the generic access
             # note degrades to `N hidden…` instead, which still says rows hid.
             status=_status_line(
-                _reauth_status(statuses),
+                _reauth_status(
+                    statuses,
+                    auth_store=self._providers.auth_store if self._providers is not None else None,
+                ),
                 note,
                 _catalogue_status(statuses),
                 self._owner_catalogue_clipped_note(),
@@ -54383,14 +54386,20 @@ class OperatorApp(App[None]):
                     expires = row.data.get("expires")
                     state = "expired" if expires is not None and int(expires) < now_ms else "active"
                     if (
-                        row.provider == "google-ai-ultra"
+                        row.provider in ("google-ai-ultra", "radient")
                         and AuthStore._grant_dead_at(row.data) is not None
                     ):
                         from local_operator.providers.auth_cli import (
                             _sign_in_required_state,
                         )
+                        from local_operator.providers.auth_store import (
+                            GRANT_DEAD_REASON_KEY,
+                        )
 
-                        state = _sign_in_required_state(None)
+                        raw_reason = row.data.get(GRANT_DEAD_REASON_KEY)
+                        state = _sign_in_required_state(
+                            raw_reason if isinstance(raw_reason, str) and raw_reason else None
+                        )
                     detail = f"oauth · {state} · {identity}"
                     if selected is not None and row.id == selected.id:
                         detail += (
@@ -67635,6 +67644,29 @@ class OperatorApp(App[None]):
         or assistant message has retired the splash, the same event is
         just another transcript line.
         """
+        # Radient org-MFA fallback notices carry a non-deferred TUI key on
+        # ``message.code`` so the TUI renders the slash-command banner
+        # (``/login radient``, never ``lop login radient``) on both the splash
+        # screen and the transcript.
+        notice_text = message.text
+        if message.code:
+            from local_operator.tui.provider_state import (
+                MFA_NOTICE_CODE_TO_REASON,
+                mfa_reauth_banner,
+            )
+
+            mfa_reason = MFA_NOTICE_CODE_TO_REASON.get(message.code)
+            if mfa_reason is not None:
+                raw_org = (
+                    message.params.get("org_name") if isinstance(message.params, dict) else None
+                )
+                rendered_mfa = mfa_reauth_banner(
+                    mfa_reason,
+                    raw_org if isinstance(raw_org, str) else None,
+                    display=True,
+                )
+                if rendered_mfa:
+                    notice_text = rendered_mfa
         # `_welcome_pending` is the same fact mid-swap: the replacement is
         # empty and the splash is about to come back, so a preflight notice
         # must not land as a transcript row that the splash then sits on.
@@ -67643,7 +67675,7 @@ class OperatorApp(App[None]):
             # 35-cell cut of the sentence (design round 1, D3). See
             # `NoticeEvent.headline`.
             self._announce_on_splash(
-                message.text, message.kind, headline=getattr(message, "headline", "") or None
+                notice_text, message.kind, headline=getattr(message, "headline", "") or None
             )
             return
         if message.code in {
@@ -67673,7 +67705,7 @@ class OperatorApp(App[None]):
 
             self._append_block(NoticeBlock(record.text, "note", display_rows=display_rows))
             return
-        self._append_block(NoticeBlock(message.text, message.kind))
+        self._append_block(NoticeBlock(notice_text, message.kind))
 
     def on_wake_delivered(self, message: WakeDelivered) -> None:
         """Paint the expandable wake receipt for the prompt just delivered.
@@ -71084,7 +71116,7 @@ def _catalogue_status(statuses: dict[str, str]) -> str:
     return " · ".join(bits)
 
 
-def _reauth_status(statuses: dict[str, str]) -> str:
+def _reauth_status(statuses: dict[str, str], *, auth_store: Any = None) -> str:
     """Footer clause naming each provider whose STORED sign-in is dead.
 
     ``reauth_required`` is a provider the user DID sign in to whose stored grant
@@ -71093,8 +71125,9 @@ def _reauth_status(statuses: dict[str, str]) -> str:
     access filter — so `_catalogue_rows` counts nothing for it, and without this
     clause the picker showed the bundled rows with no hint that every turn on
     them would fail until a fresh ``/login``. One clause per provider, in the
-    welcome screen's own audited words (``not logged in — /login <id>``), so the
-    user gets the exact command; the provider id is the command's argument.
+    welcome screen's own audited words (``not logged in — /login <id>``), or
+    for Radient org-enforced MFA the dedicated TUI two-step verification banner
+    (always instructing ``/login radient``, never ``lop login radient``).
 
     Separate from `_catalogue_status` because of WHERE it goes: the caller puts
     it first in the status, ahead of the access note. ``model_picker._fit_clauses``
@@ -71107,10 +71140,18 @@ def _reauth_status(statuses: dict[str, str]) -> str:
     # module already defers its other imports from it to the call sites.
     from local_operator.providers.controller import REAUTH_REQUIRED_STATUS
 
-    return " · ".join(
-        _t_welcome(tui_welcome.status_login_required(provider=provider))
-        for provider in sorted(p for p, s in statuses.items() if s == REAUTH_REQUIRED_STATUS)
-    )
+    clauses: list[str] = []
+    for provider in sorted(p for p, s in statuses.items() if s == REAUTH_REQUIRED_STATUS):
+        banner: str | None = None
+        if auth_store is not None:
+            from local_operator.providers.failover import dead_grant_context
+            from local_operator.tui.provider_state import mfa_reauth_banner
+
+            dead, reason, org_name = dead_grant_context(auth_store, provider)
+            if dead and reason:
+                banner = mfa_reauth_banner(reason, org_name, display=True)
+        clauses.append(banner or _t_welcome(tui_welcome.status_login_required(provider=provider)))
+    return " · ".join(clauses)
 
 
 def _status_line(*bits: str) -> str:

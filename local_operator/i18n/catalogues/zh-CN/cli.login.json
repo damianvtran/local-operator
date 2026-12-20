@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "{label}的本地设置失败：{error}\n请使用以下命令重试：lop login {provider}",
   "cli.login.unavailable_build": "错误：此构建不支持提供商登录。请使用`lop-update`或`pip install -e '.[all]'`重新安装后重试。",
   "cli.login.non_chat_unchanged": "未做任何更改 — 请使用`lop login <provider>`或`lop config edit hosting <provider>`连接对话提供商。",
-  "cli.login.not_chat_hint": "请运行`lop login radient`连接对话提供商，或运行`lop config edit hosting <provider>`。"
+  "cli.login.not_chat_hint": "请运行`lop login radient`连接对话提供商，或运行`lop config edit hosting <provider>`。",
+  "cli.login.denied": "已在浏览器中取消登录。准备好后请重新开始。",
+  "cli.login.org_mfa_enrollment_required": "{org_name}要求先启用两步验证才能访问。请运行lop login radient设置验证器应用并重新登录。",
+  "cli.login.org_mfa_enrollment_required_generic": "你的组织要求先启用两步验证才能访问。请运行lop login radient设置验证器应用并重新登录。",
+  "cli.login.org_mfa_reauth_required": "{org_name}要求通过两步验证的Radient登录。请运行lop login radient，使用验证器代码重新登录。",
+  "cli.login.org_mfa_reauth_required_generic": "你的组织要求通过两步验证的Radient登录。请运行lop login radient，使用验证器代码重新登录。"
 }

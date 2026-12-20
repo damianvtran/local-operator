@@ -411,6 +411,19 @@ def _terminal_poll_error(exc: Exception, gate: Any, *, root: Path | None = None)
                 tenant_name=getattr(gate, "tenant_name", None),
             )
         )
+    if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
+        from local_operator.providers.auth_cli import org_mfa_cli_guidance
+        from local_operator.providers.oauth.callback_server import (
+            extract_org_mfa_org_name,
+            sanitize_org_name,
+        )
+
+        # Hybrid org-MFA 403: do NOT misreport as "no Vault access"; instruct
+        # ``lop login radient`` directly so the operator sets up / completes MFA.
+        clean_org = extract_org_mfa_org_name(getattr(exc, "details", None)) or sanitize_org_name(
+            getattr(gate, "tenant_name", None)
+        )
+        return org_mfa_cli_guidance(code, org_name=clean_org)
     if code == "vault_no_access" or status == 403:
         org = gate.tenant_name or gate.tenant_id
         return _t(_v.no_access(org=org))

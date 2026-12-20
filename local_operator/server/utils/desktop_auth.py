@@ -21,6 +21,7 @@ from local_operator.harness.types import AbortSignal
 from local_operator.providers.auth_store import AuthStore
 from local_operator.providers.oauth.callback_server import (
     LoginCallbacks,
+    LoginDeniedError,
     LoginTimeoutError,
 )
 from local_operator.providers.registry import (
@@ -608,6 +609,14 @@ class DesktopAuth:
             )
         except asyncio.CancelledError:
             settle("cancelled", "Sign-in cancelled.")
+        except LoginDeniedError:
+            # Browser-side ?error=access_denied (user canceled consent or backed
+            # out of inline MFA setup): settle as cancelled with neutral copy
+            # rather than generic "Sign-in failed" or claiming MFA setup failed.
+            from local_operator.i18n.keys import cli_login
+            from local_operator.i18n.messages import render_resolved
+
+            settle("cancelled", render_resolved(cli_login.denied()))
         except (TimeoutError, LoginTimeoutError):
             # ``LoginTimeoutError`` is the FLOW's own timeout (no callback within
             # 300 s, or a device code that expired). It subclasses ``LoginError``,

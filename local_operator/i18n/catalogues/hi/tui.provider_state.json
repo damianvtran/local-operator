@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "परिवेश चर से कुंजी",
   "tui.provider_state.needs_login": "लॉग इन ज़रूरी",
   "tui.provider_state.local_ready": "सर्वर कॉन्फ़िगर है",
-  "tui.provider_state.local_unconfigured": "सर्वर कॉन्फ़िगर करें"
+  "tui.provider_state.local_unconfigured": "सर्वर कॉन्फ़िगर करें",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} में दो-चरणीय सत्यापन ज़रूरी है। इसे सेट अप करने और साइन इन करने के लिए /login radient चलाएँ।",
+  "tui.provider_state.mfa_enrollment_required_generic": "आपके संगठन में दो-चरणीय सत्यापन ज़रूरी है। इसे सेट अप करने और साइन इन करने के लिए /login radient चलाएँ।",
+  "tui.provider_state.mfa_reauth_required": "{org_name} में सत्यापित साइन-इन ज़रूरी है। कोड के साथ साइन इन करने के लिए /login radient चलाएँ।",
+  "tui.provider_state.mfa_reauth_required_generic": "आपके संगठन में सत्यापित साइन-इन ज़रूरी है। कोड के साथ साइन इन करने के लिए /login radient चलाएँ।"
 }

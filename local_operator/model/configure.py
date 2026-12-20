@@ -6825,15 +6825,43 @@ class SessionStreamFn:
         text = render(message.code, dict(message.params), locale=active_locale())
         await self._notice(text, "warning")
 
-    async def _notice(self, text: str, kind: str = "warning") -> None:
+    async def _notice(
+        self,
+        text: str,
+        kind: str = "warning",
+        *,
+        code: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> None:
         if self._notice_handler is None:
             return
-        result = self._notice_handler(text, kind)
+        if code:
+            try:
+                sig = inspect.signature(self._notice_handler)
+                accepts_code = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "code"
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_code = False
+            if accepts_code:
+                result = self._notice_handler(text, kind, code=code, params=dict(params or {}))
+            else:
+                result = self._notice_handler(text, kind)
+        else:
+            result = self._notice_handler(text, kind)
         if inspect.isawaitable(result):
             await result
 
     async def _announce_quota_change(
-        self, selector: str, token: str, text: str, kind: str = "warning"
+        self,
+        selector: str,
+        token: str,
+        text: str,
+        kind: str = "warning",
+        *,
+        code: str = "",
+        params: dict[str, Any] | None = None,
     ) -> None:
         """Emit a quota notice once per distinct CONDITION for ``selector``.
 
@@ -6861,7 +6889,7 @@ class SessionStreamFn:
             announced = set()
             self._last_quota_state[selector] = announced
         announced.add(token)
-        await self._notice(text, kind)
+        await self._notice(text, kind, code=code, params=params)
 
     async def _announce_pinned_strand(self, selector: str, lead: str, pin: str) -> None:
         """Announce that a STRICT pinned route has no same-family fallback to move to.
@@ -6983,11 +7011,17 @@ class SessionStreamFn:
         try:
             from local_operator.i18n.resolve import resolve_language
             from local_operator.providers.failover import (
-                dead_grant_reason,
+                dead_grant_context,
                 sign_in_required_text,
             )
+            from local_operator.providers.oauth.callback_server import (
+                REAUTH_REASON_MFA_ENROLLMENT_REQUIRED,
+                REAUTH_REASON_MFA_REAUTH_REQUIRED,
+            )
 
-            dead, cause = await asyncio.to_thread(dead_grant_reason, self._auth_store, provider)
+            dead, cause, org_name = await asyncio.to_thread(
+                dead_grant_context, self._auth_store, provider
+            )
             if not dead:
                 return
             # The CONFIGURED language, not ``text.active_locale``: only the TUI
@@ -6995,8 +7029,38 @@ class SessionStreamFn:
             # `lop exec` (see ``messages.render_resolved``).
             # ``display=True``: this is the copy a person reads, so the two
             # commands are kept whole in an RTL (Urdu) paragraph.
-            text = sign_in_required_text(provider, cause, locale=resolve_language(), display=True)
-            await self._announce_quota_change(primary, SIGN_IN_REQUIRED_TOKEN, text)
+            text = sign_in_required_text(
+                provider, cause, locale=resolve_language(), display=True, org_name=org_name
+            )
+            # For Radient org-MFA dead grants, also tag the NoticeEvent with the
+            # non-deferred TUI key so TUI views render the TUI-specific 1-line
+            # banner (always ``/login radient``, never ``lop login radient``),
+            # while headless/CLI callers still receive ``text``.
+            notice_code = ""
+            notice_params: dict[str, Any] = {}
+            if cause == REAUTH_REASON_MFA_ENROLLMENT_REQUIRED:
+                notice_code = (
+                    "tui.provider_state.mfa_enrollment_required"
+                    if org_name
+                    else "tui.provider_state.mfa_enrollment_required_generic"
+                )
+                if org_name:
+                    notice_params = {"org_name": org_name}
+            elif cause == REAUTH_REASON_MFA_REAUTH_REQUIRED:
+                notice_code = (
+                    "tui.provider_state.mfa_reauth_required"
+                    if org_name
+                    else "tui.provider_state.mfa_reauth_required_generic"
+                )
+                if org_name:
+                    notice_params = {"org_name": org_name}
+            await self._announce_quota_change(
+                primary,
+                SIGN_IN_REQUIRED_TOKEN,
+                text,
+                code=notice_code,
+                params=notice_params,
+            )
         except Exception as exc:  # noqa: BLE001 - a notice must never fail the turn
             logger.debug("sign-in notice failed (%s)", type(exc).__name__)
 

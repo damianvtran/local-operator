@@ -23,5 +23,25 @@
     "role": "short local-provider configuration-action label",
     "tone": "terse, actionable, lower-case instruction",
     "note": "Human presentation of machine state local_unconfigured: the local inference server still needs configuration. 'configure server' is an instruction, not a claim that configuration succeeded, a login failure, or the name of a clickable button. Contrast local_ready's completed-state label 'configured server'. Shared by provider listings, login-choice details and model-access suffixes; settings retains its stored-credential filter. Preserve opaque IDs, server addresses and command syntax. Zero arguments; no plural/select branches. No fixed maxCells: settings truncates the state segment to max(pane width - provider-ID cell width - 4, 3); other consumers apply their own fitting. Prefer compact natural action wording; preserve existing English bytes."
+  },
+  "tui.provider_state.mfa_enrollment_required": {
+    "role": "TUI one-line re-authentication banner",
+    "tone": "plain, calm, actionable",
+    "note": "Shown in TUI surfaces (/usage, model picker footer, fallback notice, /guard) when a Radient organization requires two-step verification and the user must set up an authenticator app. {org_name} is the sanitized organization display name (single-brace placeholder). TUI ALWAYS instructs '/login radient' (never 'lop login radient'); keep '/login radient' verbatim as one token."
+  },
+  "tui.provider_state.mfa_enrollment_required_generic": {
+    "role": "TUI one-line re-authentication banner",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for tui.provider_state.mfa_enrollment_required when no organization name is present. TUI ALWAYS instructs '/login radient' (never 'lop login radient'); keep '/login radient' verbatim as one token."
+  },
+  "tui.provider_state.mfa_reauth_required": {
+    "role": "TUI one-line re-authentication banner",
+    "tone": "plain, calm, actionable",
+    "note": "Shown in TUI surfaces (/usage, model picker footer, fallback notice, /guard) when a Radient organization requires a sign-in verified with two-step verification and the user must sign in again with an authenticator code. {org_name} is the sanitized organization display name (single-brace placeholder). TUI ALWAYS instructs '/login radient' (never 'lop login radient'); keep '/login radient' verbatim as one token."
+  },
+  "tui.provider_state.mfa_reauth_required_generic": {
+    "role": "TUI one-line re-authentication banner",
+    "tone": "plain, calm, actionable",
+    "note": "Generic fallback for tui.provider_state.mfa_reauth_required when no organization name is present. TUI ALWAYS instructs '/login radient' (never 'lop login radient'); keep '/login radient' verbatim as one token."
   }
 }

@@ -43,6 +43,20 @@ def main(args: argparse.Namespace) -> int:
         answer = asyncio.run(_run(args))
     except Exception as exc:  # noqa: BLE001 - a CLI reports the refusal it was given
         code = getattr(exc, "code", None)
+        http_status = getattr(exc, "http_status", None)
+        if (
+            isinstance(code, str)
+            and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required")
+            and http_status in (403, None)
+        ):
+            from local_operator.providers.auth_cli import org_mfa_cli_guidance
+            from local_operator.providers.oauth.callback_server import (
+                extract_org_mfa_org_name,
+            )
+
+            clean_org = extract_org_mfa_org_name(getattr(exc, "details", None))
+            print(org_mfa_cli_guidance(code, org_name=clean_org))
+            return 1
         print(f"team-bridge avatar: {type(exc).__name__}{f' ({code})' if code else ''}")
         return 1
     if getattr(args, "json", False):

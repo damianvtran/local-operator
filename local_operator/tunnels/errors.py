@@ -31,6 +31,16 @@ class LoginRequired(ValueError):
     none of them should have to learn a new base class to keep working.
     """
 
+    def __init__(
+        self,
+        *args: object,
+        code: str | None = None,
+        org_name: str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.code = code
+        self.org_name = org_name
+
 
 class LocalPrerequisite(ValueError):
     """A local prerequisite is missing, so no retry can change the outcome.

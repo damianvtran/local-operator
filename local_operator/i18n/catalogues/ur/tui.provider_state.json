@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "ماحولیاتی متغیر سے کلید",
   "tui.provider_state.needs_login": "سائن ان درکار ہے",
   "tui.provider_state.local_ready": "سرور کی ترتیب مکمل",
-  "tui.provider_state.local_unconfigured": "سرور ترتیب دیں"
+  "tui.provider_state.local_unconfigured": "سرور ترتیب دیں",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} کے لیے دو مرحلہ تصدیق لازمی ہے۔ اسے سیٹ اپ کرنے اور سائن ان کرنے کے لیے /login radient چلائیں۔",
+  "tui.provider_state.mfa_enrollment_required_generic": "آپ کی تنظیم کے لیے دو مرحلہ تصدیق لازمی ہے۔ اسے سیٹ اپ کرنے اور سائن ان کرنے کے لیے /login radient چلائیں۔",
+  "tui.provider_state.mfa_reauth_required": "{org_name} کے لیے تصدیق شدہ سائن ان لازمی ہے۔ کوڈ کے ساتھ سائن ان کرنے کے لیے /login radient چلائیں۔",
+  "tui.provider_state.mfa_reauth_required_generic": "آپ کی تنظیم کے لیے تصدیق شدہ سائن ان لازمی ہے۔ کوڈ کے ساتھ سائن ان کرنے کے لیے /login radient چلائیں۔"
 }

@@ -166,9 +166,10 @@ _STALE_REVOCATION_CODES: Final = frozenset({"guard_revocation_stale", "guard_con
 class GuardConsentRefused(Exception):
     """A consent operation was refused; nothing was granted or sent."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, org_name: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.org_name = org_name
 
 
 def canonical_json(payload: Any) -> bytes:
@@ -832,6 +833,7 @@ class AcceptOutcome:
 
     status: str
     code: str = ""
+    org_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1922,6 +1924,19 @@ class GuardConsentHost:
                 else:
                     self._observe_console_revoke(row)
                 return AcceptOutcome("revoked_first", code)
+            if getattr(exc, "status_code", None) == 403 and code in (
+                "org_mfa_enrollment_required",
+                "org_mfa_reauth_required",
+            ):
+                from local_operator.providers.oauth.callback_server import (
+                    extract_org_mfa_org_name,
+                )
+
+                return AcceptOutcome(
+                    "failed",
+                    code,
+                    org_name=extract_org_mfa_org_name(getattr(exc, "details", None)),
+                )
             logger.info("guard consent grant failed (%s)", code)
             return AcceptOutcome("failed", code)
         now = self._clock()
@@ -3117,6 +3132,19 @@ class GuardConsentHost:
                 return AcceptOutcome("revoked_first", code)
             if code == "guard_offer_stale":
                 self.refresh_optional_status(tenant)
+            if getattr(exc, "status_code", None) == 403 and code in (
+                "org_mfa_enrollment_required",
+                "org_mfa_reauth_required",
+            ):
+                from local_operator.providers.oauth.callback_server import (
+                    extract_org_mfa_org_name,
+                )
+
+                return AcceptOutcome(
+                    "failed",
+                    code,
+                    org_name=extract_org_mfa_org_name(getattr(exc, "details", None)),
+                )
             return AcceptOutcome("failed", code)
 
         # Revoke-wins concurrency fence (S-7): verify neither a base revoke nor

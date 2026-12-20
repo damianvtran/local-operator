@@ -2111,7 +2111,7 @@ async def _real_callback_flow(callbacks, *, signal=None, timeout=300.0, open_bro
 
 @pytest.mark.parametrize(
     ("ending", "terminal"),
-    [("timeout", "expired"), ("denied", "failed"), ("callback", "succeeded")],
+    [("timeout", "expired"), ("denied", "cancelled"), ("callback", "succeeded")],
 )
 async def test_an_optional_paste_sign_in_ends_in_its_terminal_state(
     desktop, monkeypatch, ending, terminal
@@ -2171,6 +2171,10 @@ async def test_an_optional_paste_sign_in_ends_in_its_terminal_state(
             break
         await asyncio.sleep(0.01)
     assert done is not None and done["state"] == terminal, done
+    if ending == "denied":
+        assert done["message"] == (
+            "Sign-in was canceled in your browser. Start again when you are ready."
+        )
     # Let every cancelled prompt task run its `finally`, then look again: the
     # regression was a LATE overwrite, so the first terminal read proves nothing.
     for _ in range(20):

@@ -1,7 +1,21 @@
 {
   "wire.providers.reauth.sign_in_expired": "Phiên đăng nhập {label} đã hết hạn và không thể tự động gia hạn. Hãy đăng nhập lại: /login {provider} trong ứng dụng hoặc lop login {provider} trong terminal.",
   "wire.providers.reauth.session_policy": "Tổ chức Google Workspace của bạn yêu cầu đăng nhập lại vào {label} (Google Cloud session control), nên phiên đăng nhập không thể tự động gia hạn. Hãy đăng nhập lại: /login {provider} trong ứng dụng hoặc lop login {provider} trong terminal.",
+  "wire.providers.reauth.mfa_enrollment_required": "{org_name} yêu cầu xác minh hai bước, nên phiên đăng nhập Radient của bạn không thể tự động gia hạn. Hãy đăng nhập lại để thiết lập ứng dụng xác thực: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.mfa_enrollment_required_generic": "Tổ chức của bạn yêu cầu xác minh hai bước, nên phiên đăng nhập Radient của bạn không thể tự động gia hạn. Hãy đăng nhập lại để thiết lập ứng dụng xác thực: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.mfa_reauth_required": "{org_name} yêu cầu phiên đăng nhập Radient đã được xác minh hai bước, nên phiên này không thể tự động gia hạn. Hãy đăng nhập lại bằng mã xác thực của bạn: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.mfa_reauth_required_generic": "Tổ chức của bạn yêu cầu phiên đăng nhập Radient đã được xác minh hai bước, nên phiên này không thể tự động gia hạn. Hãy đăng nhập lại bằng mã xác thực của bạn: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
   "wire.providers.reauth.status_sign_in_required": "cần đăng nhập lại",
   "wire.providers.reauth.status_session_policy": "cần đăng nhập lại (chính sách Workspace)",
-  "wire.providers.reauth.partial_sign_out": "1 trong {total} phiên đăng nhập {label} đã bị đăng xuất ({identity}). Hãy đăng nhập lại: /login {provider} trong ứng dụng hoặc lop login {provider} trong terminal."
+  "wire.providers.reauth.status_mfa_enrollment_required": "cần đăng nhập lại (thiết lập xác minh hai bước)",
+  "wire.providers.reauth.status_mfa_reauth_required": "cần đăng nhập lại (xác minh hai bước)",
+  "wire.providers.reauth.partial_sign_out": "1 trong {total} phiên đăng nhập {label} đã bị đăng xuất ({identity}). Hãy đăng nhập lại: /login {provider} trong ứng dụng hoặc lop login {provider} trong terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required": "{org_name} yêu cầu xác minh hai bước để truy cập tổ chức này. Hãy đăng nhập lại để thiết lập ứng dụng xác thực: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.org_mfa_enrollment_required_generic": "Tổ chức của bạn yêu cầu xác minh hai bước để truy cập tổ chức này. Hãy đăng nhập lại để thiết lập ứng dụng xác thực: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required": "{org_name} yêu cầu phiên đăng nhập Radient đã được xác minh hai bước để truy cập tổ chức này. Hãy đăng nhập lại bằng mã xác thực của bạn: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.org_mfa_reauth_required_generic": "Tổ chức của bạn yêu cầu phiên đăng nhập Radient đã được xác minh hai bước để truy cập tổ chức này. Hãy đăng nhập lại bằng mã xác thực của bạn: /login radient trong ứng dụng hoặc lop login radient trong terminal.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required": "{org_name} yêu cầu xác minh hai bước để truy cập tổ chức này. Chọn “Đăng nhập Radient” để thiết lập ứng dụng xác thực và khôi phục quyền truy cập.",
+  "wire.providers.reauth.desktop_org_mfa_enrollment_required_generic": "Tổ chức của bạn yêu cầu xác minh hai bước để truy cập tổ chức này. Chọn “Đăng nhập Radient” để thiết lập ứng dụng xác thực và khôi phục quyền truy cập.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required": "{org_name} yêu cầu phiên đăng nhập Radient đã được xác minh hai bước để truy cập tổ chức này. Chọn “Đăng nhập Radient” để xác minh bằng mã xác thực của bạn và khôi phục quyền truy cập.",
+  "wire.providers.reauth.desktop_org_mfa_reauth_required_generic": "Tổ chức của bạn yêu cầu phiên đăng nhập Radient đã được xác minh hai bước để truy cập tổ chức này. Chọn “Đăng nhập Radient” để xác minh bằng mã xác thực của bạn và khôi phục quyền truy cập."
 }

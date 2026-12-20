@@ -913,7 +913,7 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
         # upstream body (prose the renderer never shows) is not read.
         return _failure(response.status_code, code, message, upstream_status=response.status_code)
 
-    if operation not in ORG_OPERATIONS:
+    if operation not in ORG_OPERATIONS and response.status_code != 403:
         return _upstream_refusal(response.status_code, upstream_status=response.status_code)
 
     content = bytearray()
@@ -929,6 +929,33 @@ async def _upstream_refusal_for(operation: str, response: Any, token: str | None
         envelope = json.loads(content) if content else {}
     except ValueError:
         envelope = None
+
+    if response.status_code == 403 and isinstance(envelope, dict):
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            ORG_MFA_403_CODES,
+            extract_org_mfa_org_name,
+        )
+
+        raw_code = envelope.get("code")
+        nested_err = envelope.get("error")
+        if not isinstance(raw_code, str) and isinstance(nested_err, dict):
+            raw_code = nested_err.get("code")
+        if isinstance(raw_code, str) and raw_code in ORG_MFA_403_CODES:
+            clean_org = extract_org_mfa_org_name(envelope)
+            extra: dict[str, Any] = {"upstream_status": 403}
+            if clean_org:
+                extra["org_name"] = clean_org
+            return _failure(
+                403,
+                raw_code,
+                org_mfa_guidance(raw_code, org_name=clean_org, surface="desktop"),
+                **extra,
+            )
+
+    if operation not in ORG_OPERATIONS:
+        return _upstream_refusal(response.status_code, upstream_status=response.status_code)
+
     code = _org_refusal_code(operation, envelope)
     if code is None:
         return _upstream_refusal(response.status_code, upstream_status=response.status_code)
@@ -1574,7 +1601,28 @@ async def _org_team_subscription(
     try:
         memberships = await asyncio.to_thread(client.list_memberships)
     except Exception as error:  # noqa: BLE001 - match the desktop proxy's refusal envelope
-        raise _upstream_refusal(getattr(error, "status_code", None) or 502) from error
+        err_status = getattr(error, "status_code", None)
+        err_code = getattr(error, "code", None)
+        if err_status == 403 and err_code in (
+            "org_mfa_enrollment_required",
+            "org_mfa_reauth_required",
+        ):
+            from local_operator.providers.failover import org_mfa_guidance
+            from local_operator.providers.oauth.callback_server import (
+                extract_org_mfa_org_name,
+            )
+
+            clean_org = extract_org_mfa_org_name(getattr(error, "details", None))
+            extra_mfa: dict[str, Any] = {"upstream_status": 403}
+            if clean_org:
+                extra_mfa["org_name"] = clean_org
+            raise _failure(
+                403,
+                err_code,
+                org_mfa_guidance(err_code, org_name=clean_org, surface="desktop"),
+                **extra_mfa,
+            ) from error
+        raise _upstream_refusal(err_status or 502) from error
     membership = next(
         (m for m in memberships if isinstance(m, dict) and m.get("tenant_id") == body.tenant_id),
         None,

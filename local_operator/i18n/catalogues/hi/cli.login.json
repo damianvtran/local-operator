@@ -5,5 +5,10 @@
   "cli.login.local_setup_failed_cta": "{label} के लिए स्थानीय सेटअप विफल: {error}\nइस कमांड से फिर कोशिश करें: lop login {provider}",
   "cli.login.unavailable_build": "त्रुटि: इस बिल्ड में प्रोवाइडर लॉगिन समर्थन उपलब्ध नहीं है। `lop-update` या `pip install -e '.[all]'` से फिर इंस्टॉल करें और दोबारा कोशिश करें।",
   "cli.login.non_chat_unchanged": "कुछ नहीं बदला — `lop login <provider>` या `lop config edit hosting <provider>` से कोई चैट प्रोवाइडर जोड़ें।",
-  "cli.login.not_chat_hint": "चैट प्रोवाइडर जोड़ने के लिए `lop login radient` चलाएँ, या `lop config edit hosting <provider>` का उपयोग करें।"
+  "cli.login.not_chat_hint": "चैट प्रोवाइडर जोड़ने के लिए `lop login radient` चलाएँ, या `lop config edit hosting <provider>` का उपयोग करें।",
+  "cli.login.denied": "आपके ब्राउज़र में साइन-इन रद्द कर दिया गया था। जब आप तैयार हों, तब फिर से शुरू करें।",
+  "cli.login.org_mfa_enrollment_required": "{org_name} को एक्सेस करने से पहले दो-चरणीय सत्यापन ज़रूरी है। ऑथेंटिकेटर ऐप सेट अप करने और फिर से साइन इन करने के लिए lop login radient चलाएँ।",
+  "cli.login.org_mfa_enrollment_required_generic": "आपके संगठन को एक्सेस करने से पहले दो-चरणीय सत्यापन ज़रूरी है। ऑथेंटिकेटर ऐप सेट अप करने और फिर से साइन इन करने के लिए lop login radient चलाएँ।",
+  "cli.login.org_mfa_reauth_required": "{org_name} के लिए दो-चरणीय सत्यापन से सत्यापित Radient साइन-इन ज़रूरी है। अपने ऑथेंटिकेटर कोड के साथ फिर से साइन इन करने के लिए lop login radient चलाएँ।",
+  "cli.login.org_mfa_reauth_required_generic": "आपके संगठन के लिए दो-चरणीय सत्यापन से सत्यापित Radient साइन-इन ज़रूरी है। अपने ऑथेंटिकेटर कोड के साथ फिर से साइन इन करने के लिए lop login radient चलाएँ।"
 }

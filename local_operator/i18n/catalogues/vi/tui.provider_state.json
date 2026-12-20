@@ -3,5 +3,9 @@
   "tui.provider_state.env_key": "khóa từ biến môi trường",
   "tui.provider_state.needs_login": "cần đăng nhập",
   "tui.provider_state.local_ready": "máy chủ đã cấu hình",
-  "tui.provider_state.local_unconfigured": "cấu hình máy chủ"
+  "tui.provider_state.local_unconfigured": "cấu hình máy chủ",
+  "tui.provider_state.mfa_enrollment_required": "{org_name} yêu cầu xác minh hai bước. Chạy /login radient để thiết lập và đăng nhập.",
+  "tui.provider_state.mfa_enrollment_required_generic": "Tổ chức của bạn yêu cầu xác minh hai bước. Chạy /login radient để thiết lập và đăng nhập.",
+  "tui.provider_state.mfa_reauth_required": "{org_name} yêu cầu đăng nhập đã xác minh. Chạy /login radient để đăng nhập bằng mã.",
+  "tui.provider_state.mfa_reauth_required_generic": "Tổ chức của bạn yêu cầu đăng nhập đã xác minh. Chạy /login radient để đăng nhập bằng mã."
 }

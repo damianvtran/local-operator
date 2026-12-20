@@ -1549,6 +1549,32 @@ def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
         # credential: never flag them as rejected auth or retryable blips.
         auth_error = False
         retryable = False
+    if is_radient and status == 403:
+        from local_operator.providers.failover import org_mfa_guidance
+        from local_operator.providers.oauth.callback_server import (
+            ORG_MFA_403_CODES,
+            extract_org_mfa_org_name,
+        )
+
+        top_code = payload.get("code") if isinstance(payload, Mapping) else None
+        mfa_code = (
+            error_code
+            if error_code in ORG_MFA_403_CODES
+            else (top_code if isinstance(top_code, str) and top_code in ORG_MFA_403_CODES else None)
+        )
+        if mfa_code is not None:
+            # Hybrid org-MFA 403 on an unexpired access token: surface exact
+            # re-login guidance (naming /login radient and lop login radient)
+            # instead of raw server prose or generic 403 permission wording.
+            error_code = mfa_code
+            message = org_mfa_guidance(
+                mfa_code,
+                org_name=extract_org_mfa_org_name(payload),
+                surface="wire",
+                locale="en",
+            )
+            auth_error = True
+            retryable = False
     error = ProviderError(
         status,
         message,
