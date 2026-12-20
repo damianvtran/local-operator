@@ -59,6 +59,7 @@ from local_operator.harness_import.types import (
     SourceInfo,
     SourceSession,
 )
+from local_operator.redaction_shapes import REDACTION_MARKER
 
 MAX_RECORDS = 200_000
 _UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
@@ -89,6 +90,22 @@ def _database(root: Path) -> Path:
     return root / "state_5.sqlite"
 
 
+def _rollout_file(root: Path, path: Path) -> bool:
+    """A SQLite path is a hint, not authority to read arbitrary local files."""
+    try:
+        parts = path.relative_to(root).parts
+        if (
+            len(parts) < 2
+            or parts[0] not in {"sessions", "archived_sessions"}
+            or not path.name.endswith((".jsonl", ".jsonl.zst", ".zst"))
+        ):
+            return False
+        with store.open_source_file(root, *parts[:-1], name=parts[-1]):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def _archived_index(root: Path) -> tuple[dict[str, Path], list[Path]]:
     """Walk ``archived_sessions`` once so thread lookups stay O(1) instead of O(N*M)."""
     archived = root / "archived_sessions"
@@ -100,7 +117,7 @@ def _archived_index(root: Path) -> tuple[dict[str, Path], list[Path]]:
         for name in names:
             if name.endswith((".jsonl", ".zst")):
                 candidate = parent / name
-                if candidate.is_file():
+                if _rollout_file(root, candidate):
                     files.append(candidate)
     files.sort()
     by_key: dict[str, Path] = {}
@@ -145,7 +162,7 @@ def _resolve_body(
 ) -> Path | None:
     if rollout:
         path = Path(rollout).expanduser()
-        if path.exists():
+        if _rollout_file(root, path):
             return path
     if archived_index is not None:
         return _archived_body_indexed(archived_index, source_id)
@@ -187,7 +204,7 @@ def _text_handle(path: Path) -> Iterator[TextIO]:
         yield handle
 
 
-def _source_id_from_body(path: Path) -> str:
+def _session_meta(path: Path) -> dict[str, Any]:
     """The authoritative id is ``session_meta.payload.id``, never the filename.
 
     A real rollout filename ends in a UUID whose own hyphens make a
@@ -201,25 +218,66 @@ def _source_id_from_body(path: Path) -> str:
                 if not line:
                     break
                 if len(line) > store.MAX_LINE_BYTES:
-                    continue
+                    break  # A continuation of this line is not a new header.
                 try:
-                    record = json.loads(line)
-                except ValueError:
+                    record = json.loads(line, object_pairs_hook=_index_object)
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(record, dict) or record.get("type") != "session_meta":
                     continue
-                payload = json_object(record.get("payload"))
-                value = payload.get("id")
-                if isinstance(value, str) and value:
-                    return value
-    except (OSError, UnsupportedBody, TypeError, ValueError):
-        return ""
-    return ""
+                return json_object(record.get("payload"))
+    except (OSError, UnsupportedBody, TypeError, ValueError, EOFError):
+        pass
+    return {}
+
+
+def _source_id_from_body(path: Path) -> str:
+    value = _session_meta(path).get("id")
+    return value if isinstance(value, str) else ""
+
+
+def _link_spawns(rows: list[SourceSession]) -> None:
+    """Only an explicit spawn authorizes expansion. A fork alone never does."""
+    for row in rows:
+        if row.availability != "full":
+            continue
+        meta = _session_meta(row.path)
+        if meta.get("id") != row.source_id:
+            # A stale SQLite pointer is not evidence for this conversation.
+            row.availability = "unsupported"
+            continue
+        source = json_object(meta.get("source"))
+        spawn = json_object(json_object(source.get("subagent")).get("thread_spawn"))
+        parent = spawn.get("parent_thread_id")
+        if (
+            isinstance(parent, str)
+            and parent.strip()
+            and parent != row.source_id
+            and meta.get("parent_thread_id", parent) == parent
+        ):
+            # Spawned threads may ALSO have forked_from_id; it describes how
+            # they were initialized and must not negate the explicit spawn.
+            row.kind = "subagent"
+            row.parent_source_id = parent
 
 
 def _records(path: Path, stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
     try:
-        return _records_uncapped(path, stats)
+        rows = _records_uncapped(path, stats)
+        # Codex SessionMeta defines the ordinal over the *rollout*, counting
+        # session_meta itself. Keep that header for model metadata, but remove
+        # inherited prompts, tools and compactions before dedupe and rollback.
+        for row in rows:
+            if row.get("type") != "session_meta":
+                continue
+            start = json_object(row.get("payload")).get("subagent_history_start_ordinal")
+            if start is not None:
+                if type(start) is not int or start < 0:
+                    raise UnsupportedBody("codex_invalid_history_start")
+                if start:
+                    return [row, *rows[start:]]
+            break
+        return rows
     except (TypeError, ValueError) as exc:
         raise UnsupportedBody(f"rollout unreadable: {type(exc).__name__}") from exc
 
@@ -402,13 +460,46 @@ def _sidebar_titles(root: Path, source_ids: Collection[str]) -> dict[str, str]:
     return titles
 
 
+def _required_word(needle: str) -> str:
+    # Whitespace folding, clipping and masking cannot create an ASCII word
+    # except in the marker or generated Codex/UTC/hex fallback. Take only a
+    # necessary fragment: it can reject a miss but NEVER approve a hit.
+    return max(
+        (
+            word
+            for word in re.findall("[a-z]+", needle)
+            if word not in REDACTION_MARKER.lower()
+            and word not in SOURCE_LABELS["codex"].lower()
+            and word not in "utc"
+            and not re.fullmatch("[a-f]+", word)
+        ),
+        default="",
+        key=len,
+    )
+
+
+def _possible_match(thread: dict[str, Any], word: str) -> bool:
+    # The structured scrubber may decode escaped text or reserialize JSON.
+    # Leave such cases, and any potential match, to the real display pipeline.
+    for value in (thread.get("title"), thread.get("first_user_message")):
+        if isinstance(value, str) and (
+            "\\" in value or "{" in value or "__LOP_IMPORT_PATH_" in value or word in value.lower()
+        ):
+            return True
+    return False
+
+
 def _thread_metadata(root: Path, thread: dict[str, Any], archived_index_fn: Any) -> SourceSession:
     # A rollback can invalidate first_user_message without updating the index.
     # Only use it for index-only rows with no rollout reference or archived
     # body. Search and display must agree without opening a rollout to check.
     sid = str(thread.get("id") or "")
     value = thread.get("title")
-    title = usable_title(value, sid) if isinstance(value, str) else ""
+    # This derived field lives only as long as the stat-stamped SQLite
+    # snapshot. Never cache the separate, append-only sidebar overlay here.
+    if "_display_title" not in thread:
+        thread["_display_title"] = usable_title(value, sid) if isinstance(value, str) else ""
+    title = thread["_display_title"]
     first = thread.get("first_user_message")
     topic = ""
     if (
@@ -440,8 +531,8 @@ def _thread_to_session(
     rollout = thread.get("rollout_path")
     body: Path | None = None
     if rollout:
-        candidate = Path(rollout).expanduser()
-        if candidate.exists():
+        candidate = Path(rollout)
+        if _rollout_file(root, candidate):
             body = candidate
     if body is None:
         body = _archived_body_indexed(archived_index_fn(), source_id)
@@ -668,7 +759,9 @@ class CodexAdapter(SourceAdapter):
             else sessions_root.rglob("rollout-*.jsonl*")
         )
         for path in sorted(candidates):
-            if not store.is_confined(sessions_root, path):
+            # The SQLite row is authoritative for these paths; avoid doing
+            # a filesystem walk and an open for every indexed rollout on search.
+            if path in indexed_rollout_paths or not _rollout_file(root, path):
                 continue
             try:
                 st = path.stat()
@@ -703,8 +796,6 @@ class CodexAdapter(SourceAdapter):
                             ],
                         )
                     )
-                continue
-            if Path(os.path.normpath(str(path))) in indexed_rollout_paths:
                 continue
             stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             try:
@@ -771,12 +862,12 @@ class CodexAdapter(SourceAdapter):
         include_subagents: bool = False,
         status: store.BrowseStatus | None = None,
     ) -> SessionPage:
-        del include_subagents
         cursor_key: tuple[int, str] | None = None
         if cursor is not None:
             ck, cid = decode_cursor(cursor)
             cursor_key = (-ck, cid)
         needle = (query or "").strip().lower()
+        required_word = _required_word(needle)
         status = status or store.BrowseStatus()
         root = resolve_root()
         threads, reason = self._threads_cached(status)
@@ -814,7 +905,7 @@ class CodexAdapter(SourceAdapter):
             )
 
         # Renaming needn't touch SQLite or a rollout. Overlay a fresh index
-        # for both search and display, never mutate cached thread dictionaries.
+        # for both search and display, never fold a rename into the SQL cache.
         sidebar_titles = _sidebar_titles(root, indexed_ids)
         candidates.sort(key=lambda item: (-item[0], item[1]))
         total_unfiltered = len(candidates)
@@ -833,14 +924,27 @@ class CodexAdapter(SourceAdapter):
             if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                 continue
             if needle:
-                row = (
-                    item
-                    if isinstance(item, SourceSession)
-                    else _thread_metadata(root, item, get_archived_index)
-                )
-                row.sidebar_title = sidebar_titles.get(row.source_id)
-                if not matches_query(row, needle):
-                    continue
+                sid = item.source_id if isinstance(item, SourceSession) else str(item["id"])
+                # A usable sidebar name completely replaces the SQLite fallback.
+                # The latter may be an entire pasted prompt: don't redact and
+                # normalize all of them on every keystroke just to discard them.
+                if sidebar := sidebar_titles.get(sid):
+                    if needle not in sidebar.lower():
+                        continue
+                else:
+                    if (
+                        required_word
+                        and isinstance(item, dict)
+                        and not _possible_match(item, required_word)
+                    ):
+                        continue
+                    row = (
+                        item
+                        if isinstance(item, SourceSession)
+                        else _thread_metadata(root, item, get_archived_index)
+                    )
+                    if not matches_query(row, needle):
+                        continue
             selected.append((rank_key_ns, cid, item))
             if need is not None and len(selected) >= need:
                 break
@@ -860,6 +964,8 @@ class CodexAdapter(SourceAdapter):
                 page_sessions.append(item)
             else:
                 page_sessions.append(_thread_to_session(root, item, reason, get_archived_index))
+        if include_subagents:
+            _link_spawns(page_sessions)
         for row in page_sessions:
             row.sidebar_title = sidebar_titles.get(row.source_id)
 
@@ -879,7 +985,6 @@ class CodexAdapter(SourceAdapter):
         status: store.BrowseStatus | None = None,
         full_validation: bool = True,
     ) -> list[SourceSession]:
-        del include_subagents
         wanted_list = list(dict.fromkeys(session_ids))
         if not wanted_list:
             return []
@@ -939,13 +1044,14 @@ class CodexAdapter(SourceAdapter):
         for sid, title in _sidebar_titles(root, rows).items():
             rows[sid].sidebar_title = title
         result = list(rows.values())
+        if include_subagents:
+            _link_spawns(result)
         result.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return result
 
     def list_sessions(
         self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
     ) -> list[SourceSession]:
-        del include_subagents  # Codex has no child-transcript files here
         root = resolve_root()
         threads, reason = self._threads(status)
         archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
@@ -974,6 +1080,8 @@ class CodexAdapter(SourceAdapter):
         for sid, title in _sidebar_titles(root, rows).items():
             rows[sid].sidebar_title = title
         result = list(rows.values())
+        if include_subagents:
+            _link_spawns(result)
         result.sort(key=lambda row: row.updated_ts, reverse=True)
         if status is not None and any(row.availability == "unsupported" for row in result):
             status.complete = False

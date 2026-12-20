@@ -559,10 +559,18 @@ async def test_discovery_keeps_forks_and_gates_children_on_parent(staged):
     assert all_rows["ses_child"].kind == "subagent"
     assert {row.source_id for row in found if row.availability == "full"} == {_SID, "ses_child"}
     assert all_rows["ses_orphan"].warnings == ["opencode_parent_export_unavailable"]
+    # A parent expands only along a complete, unambiguous staged chain.
+    grandchild = _read(path.with_name("child.json"))
+    grandchild["info"].update(id="ses_grandchild", parentID="ses_child")
+    _stage(path.with_name("grandchild.json"), grandchild)
+    preview = await service.preview(_request(_SID, children=True))
+    assert {r["source_id"] for r in preview.sessions} == {_SID, "ses_child", "ses_grandchild"}
+    assert (await service.preview(_request(_SID))).total_sessions == 1
     refused = await service.import_sessions(_request("ses_child"))
     assert not refused.sessions and refused.warnings[0].code == "session_not_found"
     allowed = await service.import_sessions(_request("ses_child", children=True))
-    (row,) = allowed.sessions
+    assert {s.source_id for s in allowed.sessions} == {"ses_child", "ses_grandchild"}
+    row = next(s for s in allowed.sessions if s.source_id == "ses_child")
     assert row.outcome == "imported"
     directory = config / "sessions" / row.target_session_id
     imported = manifest.read_manifest(directory)

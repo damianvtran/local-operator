@@ -41,6 +41,7 @@ from local_operator.harness_import.sources.base import (
     paginate_sessions,
 )
 from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
+from local_operator.harness_import.sources.children import acyclic, linked_ids
 from local_operator.harness_import.sources.claude import ClaudeAdapter
 from local_operator.harness_import.sources.codex import CodexAdapter
 from local_operator.harness_import.sources.grokbot import GrokBotAdapter, snapshot_label
@@ -300,6 +301,18 @@ class HarnessImportService:
             adapter = self.adapters.get(name)
             if adapter is None:
                 continue
+            expand = request.include_subagents and not (request.all or request.exact_session_ids)
+            # Journals and sidecars can expose a cheap, source-local link index.
+            # Resolve just that closure, not every transcript body in the store.
+            lookup = getattr(adapter, "child_links", None)
+            # An exact worker must not enumerate sidecars twice. Only the
+            # direct Antigravity resolver needs the external ancestry index
+            # to annotate a pinned cohort (its journals contain no parent ID).
+            need_index = expand or (
+                request.exact_session_ids and isinstance(adapter, AntigravityAdapter)
+            )
+            links = acyclic(lookup()) if request.include_subagents and need_index and lookup else {}
+            candidates = linked_ids(wanted, links) if expand else wanted
             if isinstance(adapter, SnapshotSourceAdapter):
                 if (
                     not request.all
@@ -353,10 +366,13 @@ class HarnessImportService:
                     not request.all
                     and wanted
                     and resolve_fn is not None
+                    # Codex stores the spawn relationship in the rollout header.
+                    # Its indexed listing already resolves the authoritative path.
+                    and not (expand and isinstance(adapter, CodexAdapter))
                     and _is_unpatched(adapter, "list_sessions", base_cls)
                 ):
                     sessions = resolve_fn(
-                        wanted,
+                        candidates,
                         include_subagents=request.include_subagents,
                         full_validation=True,
                     )
@@ -364,10 +380,66 @@ class HarnessImportService:
                     sessions = adapter.list_sessions(include_subagents=request.include_subagents)
                 if discovered is not None:
                     discovered[name] = _source_info_from_sessions(adapter, sessions)
+            if request.include_subagents:
+                if lookup is None:
+                    # OpenCode validates staged parent chains during its scan;
+                    # Codex requires an explicit thread_spawn, never just a fork.
+                    links = acyclic(
+                        {
+                            row.source_id: row.parent_source_id
+                            for row in sessions
+                            if row.kind == "subagent"
+                            and row.parent_source_id
+                            and not row.fork_parent_source_id
+                        }
+                    )
+                for row in sessions:
+                    if row.source_id in links:
+                        row.kind = "subagent"
+                        row.parent_source_id = links[row.source_id]
+            if request.all and request.include_subagents:
+                # A preview can report unavailable children without authorizing
+                # a transcript that materializes only after that preview.
+                available = []
+                for row in sessions:
+                    if row.kind == "subagent" and row.availability != "full":
+                        warnings.append(
+                            ImportWarning(
+                                name,
+                                row.source_id,
+                                "session_not_found",
+                                f"{name}:{row.source_id} (session_not_found)",
+                            )
+                        )
+                    else:
+                        available.append(row)
+                sessions = available
             if not request.all:
                 # An explicit selection may have become stale since preview.
                 # Missing IDs are outcomes to report, never a fallback to all.
                 by_id = {session.source_id: session for session in sessions}
+                if expand:
+                    # A missing root never grants access to an orphan; recheck
+                    # reachability after actual resolution, not only discovery.
+                    # A broken auto-child must not become newly readable after
+                    # approval. Report it without adding it to the pinned IDs.
+                    readable = {sid for sid, row in by_id.items() if row.availability == "full"}
+                    explicit = set(wanted)
+                    reachable = linked_ids(
+                        wanted,
+                        {child: parent for child, parent in links.items() if parent in readable},
+                    )
+                    wanted = [sid for sid in reachable if sid in explicit or sid in readable]
+                    for sid in reachable:
+                        if sid not in explicit and sid not in readable:
+                            warnings.append(
+                                ImportWarning(
+                                    name,
+                                    sid,
+                                    "session_not_found",
+                                    f"{name}:{sid} (session_not_found)",
+                                )
+                            )
                 sessions = []
                 for sid in dict.fromkeys(wanted):
                     if sid in by_id:
@@ -387,6 +459,20 @@ class HarnessImportService:
             deduped.values(), key=lambda item: (item[1].source, item[1].updated_ts), reverse=False
         )
         if request.max_sessions is not None:
+            if request.include_subagents:
+                # Keep historical time order among roots; an older child must
+                # not displace its parent when a caller bounds the selection.
+                parents = {
+                    (a.source, row.source_id): (a.source, row.parent_source_id)
+                    for a, row in ordered
+                    if row.kind == "subagent"
+                    and row.parent_source_id
+                    and (a.source, row.parent_source_id) in deduped
+                }
+                keys = [(a.source, row.source_id) for a, row in ordered]
+                roots = [key for key in keys if key not in parents]
+                priority = linked_ids(roots, parents)
+                ordered = [deduped[key] for key in dict.fromkeys([*priority, *keys])]
             ordered = ordered[: max(0, request.max_sessions)]
         if scoped_warnings:
             cohort = {(a.source, s.source_id): s for a, s in ordered}
@@ -418,7 +504,7 @@ class HarnessImportService:
         preview = ImportPreview()
         discovered: dict[str, SourceInfo] = {}
         selected = self._select(request, warnings=preview.warnings, discovered=discovered)
-        preview.warnings.extend(self._option_warnings(request, selected))
+        preview.warnings.extend(self._option_warnings(request))
         for adapter, session in selected:
             if session.snapshot_digest is not None:
                 preview.snapshot_identities[adapter.source, session.source_id] = (
@@ -543,7 +629,7 @@ class HarnessImportService:
             # an unsupported preview row must never be promoted by re-staging it
             # with readable text while the approval prompt is up.
             memory_eligible: list[tuple[SourceAdapter, SourceSession]] = []
-            result.warnings.extend(self._option_warnings(request, selected))
+            result.warnings.extend(self._option_warnings(request))
             emit("importing", total=len(selected))
             imported_by_thread: dict[str, dict[str, str]] = {}
             imported_by_cwd: dict[str, dict[str, list[str]]] = {}
@@ -708,12 +794,16 @@ class HarnessImportService:
             # A snapshot adapter can fingerprint the selected conversation rather
             # than its shared container. It owns validation at read time; never
             # fall back to the container's prefix or append semantics.
-            is_snapshot = isinstance(adapter, SnapshotSourceAdapter)
-            fingerprint = (
-                adapter.snapshot_fingerprint(session)
-                if is_snapshot
-                else store.fingerprint(self._primary_path(session))
-            )
+            # An embedded Pi child shares a file with its siblings. Its own
+            # digest, not the growth of that file, determines sameness.
+            if isinstance(adapter, SnapshotSourceAdapter) or (
+                isinstance(adapter, PiFamilyAdapter) and session.snapshot_digest is not None
+            ):
+                is_snapshot = True
+                fingerprint = adapter.snapshot_fingerprint(session)
+            else:
+                is_snapshot = False
+                fingerprint = store.fingerprint(self._primary_path(session))
             manifests = self._existing_manifests(session, adapter.source)
             latest = manifests[0] if manifests else None
             if latest is not None:
@@ -1207,11 +1297,7 @@ class HarnessImportService:
         found.reverse()
         return found
 
-    def _option_warnings(
-        self,
-        request: ImportRequest,
-        selected: Sequence[tuple[SourceAdapter, SourceSession]],
-    ) -> list[ImportWarning]:
+    def _option_warnings(self, request: ImportRequest) -> list[ImportWarning]:
         """Surface options this slice cannot apply, instead of ignoring them."""
         warnings: list[ImportWarning] = []
         if request.include_cleared_segments:
@@ -1226,18 +1312,7 @@ class HarnessImportService:
                     ),
                 )
             )
-        if request.include_subagents and any(adapter.source == "claude" for adapter, _ in selected):
-            warnings.append(
-                ImportWarning(
-                    source="claude",
-                    session_id="",
-                    code="option_unsupported",
-                    message=(
-                        "Claude sidechain/subagent inclusion is not supported by "
-                        "this slice; sidechain records are skipped"
-                    ),
-                )
-            )
+
         return warnings
 
     def _materialise_target(
@@ -1304,6 +1379,7 @@ class HarnessImportService:
             "compaction_anchors": mapped.compaction_anchors,
             "cwd": session.cwd,
             "parent_source_session_id": session.parent_source_id,
+            "source_kind": session.kind,
             "model_history": mapped.model_history,
             "warnings": [*session.warnings, *mapped.warnings],
             "capture_memory": False,

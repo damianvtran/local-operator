@@ -169,6 +169,8 @@ def display_sources(sources: list[SourceInfo], *, presence_only: bool) -> list[d
     for info in sources:
         row = info.to_dict()
         row["detail"] = info.display_detail(locale=locale)
+        if info.source in {"antigravity", "claude", "codex", "omp", "opencode", "pi"}:
+            row["supports_subagent_expansion"] = True
         if presence_only:
             row.update(session_count=None, availability=None)
         rows.append(row)
@@ -349,6 +351,9 @@ class ImportRequest:
     #: ``candidate`` only for explicit instruction-derived session facts.
     memory_status: Literal["active", "candidate"] = "active"
     max_sessions: int | None = None
+    #: Workers receive the *expanded* preview IDs. Never traverse a live child
+    #: graph from those IDs; that could import newly arrived, unapproved data.
+    exact_session_ids: bool = False
     #: Only the approved agent-tool worker sets this. An empty pin set still
     #: forbids admitting newly discovered project memory. Never sent over wire.
     claude_project_pins: dict[str, ClaudeProjectPin] | None = field(default=None, repr=False)

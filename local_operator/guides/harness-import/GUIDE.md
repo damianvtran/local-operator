@@ -201,13 +201,15 @@ Conversation IDs have distinct `app:`, `cli:`, or `ide:` prefixes even when thei
 UUIDs match. Supported journals import chat and verified historical tool call/result
 pairs without running those tools. A native request keeps its text, not the
 surrounding metadata or settings change. Repeated progress updates, tool batches
-with missing arguments or results, checkpoints and recognized system steps stay
-in redacted history only, not replay or live instructions.
+with missing arguments or results, checkpoints and recognized system steps
+(including `SYSTEM_MESSAGE` from `SYSTEM_SDK`) stay in redacted history only,
+not replay or live instructions.
 
 The sidebar name comes from `conversation_summaries.db` beside `brain/`,
 matching the exact journal UUID in the same product. The importer makes a
-private temporary copy of the database and any write-ahead log. It queries only
-`conversation_id` and `title` in the [summary table](https://seanthegeek.net/doubleagent/research/antigravity.html#summaries-database),
+private temporary copy of the database and any write-ahead log. It reads
+`conversation_id`, `title` and available parent/depth metadata in the
+[summary table](https://seanthegeek.net/doubleagent/research/antigravity.html#summaries-database),
 never `preview`. The index cannot add sessions.
 Without a usable title the importer tries a user request, then a visible reply.
 
@@ -224,6 +226,37 @@ A missing or unsupported journal is reported per conversation without hiding
 supported siblings. A journal that changed during import can be retried from a
 fresh preview.
 
+## Importing linked subagents
+
+Pass `include_subagents=true` in **both** preview and import to include linked
+children recursively, or in `op="sessions"` to browse child transcripts. For
+example, preview `session_ids={"claude": ["parent-id"]}` with the flag, check
+the expanded count and warnings, then reuse that selection and flag with the
+preview token. The job admits only IDs seen in the preview. Children arriving
+later need a new preview. Selecting a child does not select its ancestors;
+overlapping selections count once. The default never expands a selection.
+A child imports as a separate session with source ancestry in its manifest,
+not a running agent or a set of instructions. Message counts are estimates.
+
+- **Antigravity:** the default list hides verified children. The importer joins
+  same-product journal IDs using native `.system_generated/subagents/<uuid>.json`
+  descriptors and available summary-index parent IDs, not titles, task text or
+  embedded paths. Missing journals are not recovered from summary text.
+- **Claude Code:** reads verified `subagents/**/agent-<id>.jsonl` sidecars under
+  the parent session directory, including nested SDK agents linked by
+  `parentAgentId`. Inline sidechains without a separate verified journal are
+  skipped. No agent profile or instructions are restored.
+- **Codex:** uses `session_meta.source.subagent.thread_spawn.parent_thread_id`
+  in local rollouts. A fork alone is not a spawn. The child excludes inherited
+  history when the [rollout boundary](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs#L3722-L3727)
+  is present. Previously visible standalone rollouts remain selectable.
+- **Pi and omp:** a top-level `parentSession` alone is a fork, not a child.
+  The importer joins nested transcripts only to discovered parent files. Pi
+  also supports active-branch subagent tool results containing embedded
+  `details.results[].messages`; summaries without messages are not transcripts.
+- **OpenCode:** stage the exports and their parent chain as described above.
+  ChatGPT and Grok Bot do not expose verified child transcripts here.
+
 ## Memory and instructions
 
 Curated foreign memory becomes Local Operator facts under the core scope rules:
@@ -236,10 +269,7 @@ them choose what, if anything, to adopt.
 
 `include_memory=false` skips both stages. `include_instructions=false` skips
 only instruction review when memory is included.
-`include_subagents` is honored where the source has child transcripts: omp
-includes nested sessions, OpenCode requires staged child exports and their
-parent chain, Claude reports its sidechain boundary, and Codex has no child
-transcript files. `include_cleared_segments` is not a parameter of
+`include_cleared_segments` is not a parameter of
 this tool in the current slice; do not pass it.
 
 ## Cancel and failures

@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import stat
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -35,10 +36,15 @@ from local_operator.harness_import.sources.base import (
     encode_cursor,
     json_object,
     matches_query,
+    paginate_sessions,
     parse_ts,
     session_rank_key_ns,
 )
-from local_operator.harness_import.sources.claude_desktop import DesktopTitles
+from local_operator.harness_import.sources.children import linked_ids
+from local_operator.harness_import.sources.claude_desktop import (
+    DesktopTitleCache,
+    DesktopTitles,
+)
 from local_operator.harness_import.sources.claude_project_memory import (
     ClaudeMemoryRead,
     ClaudeSession,
@@ -167,7 +173,8 @@ def _warm_files(root: Path, cancelled: threading.Event) -> Iterator[tuple[Path, 
                             depth = None if jobs_depth is None else jobs_depth - 1
                             yield from walk(fd, path / entry.name, depth)
                     elif not jobs_depth and entry.name.endswith(".jsonl"):
-                        yield path / entry.name, fd
+                        if not _sidecar_path(path / entry.name):
+                            yield path / entry.name, fd
         except (OSError, ValueError):
             return  # An unavailable subtree can still be retried on demand.
 
@@ -179,10 +186,149 @@ def _warm_files(root: Path, cancelled: threading.Event) -> Iterator[tuple[Path, 
         return
 
 
+# Claude's agent journals use the *parent's* sessionId. They cannot enter
+# normal session grouping, even as fallback paths: a sidecar could otherwise
+# win canonical precedence or contaminate the parent's title, count and replay.
+_AGENT_PREFIX = "claude-agent:"
+
+
+def _sidecar_path(path: Path) -> bool:
+    return "subagents" in path.parts and path.name.startswith("agent-")
+
+
+def _agent_parent(root: Path, path: Path, parent: str) -> str | None:
+    """The optional SDK sidecar can narrow the parent to another agent."""
+    try:
+        with store.open_source_file(
+            root, *path.parent.relative_to(root).parts, name=path.stem + ".meta.json"
+        ) as metadata:
+            data = metadata.read(store.MAX_LINE_BYTES + 1)
+    except FileNotFoundError:
+        return parent
+    if len(data) > store.MAX_LINE_BYTES:
+        return None
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        return None
+    agent = value.get("parentAgentId")
+    if agent is None:
+        return parent
+    if not isinstance(agent, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", agent):
+        return None
+    return f"{_AGENT_PREFIX}{parent}:{agent}"
+
+
+def _agent_files(root: Path) -> dict[str, tuple[Path, str]]:
+    """Inventory native siblings only; never derive a path from a requested ID."""
+    projects = root / "projects"
+    files: dict[str, tuple[Path, str]] = {}
+    ambiguous: set[str] = set()
+    parents: dict[tuple[str, str], bool] = {}
+    if projects.is_symlink():
+        return files
+    for path in projects.rglob("agent-*.jsonl"):
+        parts = path.relative_to(projects).parts
+        if len(parts) < 4 or parts[2] != "subagents":
+            continue
+        project, parent = parts[:2]
+        agent = path.stem.removeprefix("agent-")
+        if not all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in (parent, agent)):
+            continue
+        if (project, parent) not in parents:
+            try:
+                with store.open_source_file(root, "projects", project, name=parent + ".jsonl") as f:
+                    # A directory name alone is not a parent claim. Confirm it
+                    # against the adjacent canonical transcript (not a job).
+                    parents[project, parent] = _first_session_id(f) == parent
+            except (OSError, ValueError, RecursionError):
+                parents[project, parent] = False
+        if not parents[project, parent]:
+            continue
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            owner = _agent_parent(root, path, parent)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if owner is None:
+            continue
+        sid = f"{_AGENT_PREFIX}{parent}:{agent}"
+        if sid in files:
+            ambiguous.add(sid)
+        files[sid] = path, owner
+    # Don't reparent inaccessible or cyclic SDK chains to the user session.
+    roots = {parent for (_, parent), valid in parents.items() if valid}
+    links = {sid: owner for sid, (_, owner) in files.items() if sid not in ambiguous}
+    return {sid: files[sid] for sid in linked_ids(roots, links) if sid in files}
+
+
+def _agent_records(
+    root: Path, path: Path, sid: str, stats: dict[str, int] | None = None
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Project only this verified agent onto its own local branch namespace."""
+    _, parent, agent = sid.split(":")
+    with store.open_source_file(root, *path.parent.relative_to(root).parts, name=path.name) as raw:
+        size = os.fstat(raw.fileno()).st_size
+        if size > store.MAX_SOURCE_BYTES:
+            raise ValueError("claude_agent_source_too_large")
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as text:
+            for n, record in store.iter_jsonl_stream(text, stats=stats, max_chars=size):
+                if record.get("sessionId") != parent or record.get("agentId", agent) != agent:
+                    continue
+                if record.get(
+                    "isSidechain", record.get("agentId") == agent
+                ) is not True and not _is_boundary(record):
+                    continue
+                # Reuse Claude's normal segment/active-branch mapper, without
+                # teaching it to admit inline sidechains in parent transcripts.
+                yield n, {**record, "sessionId": sid, "isSidechain": False}
+
+
+def _agent_rows(root: Path, wanted: set[str] | None = None) -> list[SourceSession]:
+    rows = []
+    for sid, (path, parent) in _agent_files(root).items():
+        if wanted is not None and sid not in wanted:
+            continue
+        try:
+            scan = _summarize(
+                _agent_records(root, path, sid),
+                collect_topic=path.lstat().st_size <= _BROWSE_FULL_THRESHOLD,
+            )
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not scan["messages"]:
+            continue
+        rows.append(
+            SourceSession(
+                source="claude",
+                source_id=sid,
+                path=path,
+                kind="subagent",
+                parent_source_id=parent,
+                topic=scan.get("topic", ""),
+                created_ts=scan["created"],
+                updated_ts=scan["updated"],
+                cwd=scan["cwd"],
+                message_count=scan["messages"],
+                compaction_count=scan["compactions"],
+                model=scan["model"],
+            )
+        )
+    return rows
+
+
+def _warn_inline(rows: list[SourceSession], groups: dict[str, dict[str, Any]]) -> None:
+    # Inline branches lack a verified separate agent identity. Only report
+    # those actually seen, never a blanket warning on every opted-in parent.
+    for row in rows:
+        if groups.get(row.source_id, {}).get("scan", {}).get("inline_sidechain"):
+            row.warnings.append("claude_inline_sidechain_skipped")
+
+
 def _candidates(root: Path) -> Iterator[Path]:
     projects = root / "projects"
     if projects.is_dir():
-        yield from projects.rglob("*.jsonl")
+        yield from (p for p in projects.rglob("*.jsonl") if not _sidecar_path(p))
     jobs = root / "jobs"
     if jobs.is_dir():
         yield from jobs.glob("*/tmp/*.jsonl")
@@ -353,6 +499,8 @@ def _summarize(
             info["created"] = ts if not info["created"] else min(info["created"], ts)
             info["updated"] = max(info["updated"], ts)
         kind = record.get("type")
+        if _is_sidechain(record):
+            info["inline_sidechain"] = True
         _collect_titles(info, record)
         if kind in ("user", "assistant") and not _is_meta(record) and not _is_sidechain(record):
             info["messages"] += _record_cost(record)
@@ -445,7 +593,9 @@ def _browse_files_with_stats(
     result: dict[Path, tuple[tuple[int, ...] | None, int]] = {}
     for base, subdirs in ((root / "projects", None), (root / "jobs", ("*", "tmp"))):
         candidates = sorted(
-            p for p in status.files(base, subdirs=subdirs) if p.name.endswith(".jsonl")
+            p
+            for p in status.files(base, subdirs=subdirs)
+            if p.name.endswith(".jsonl") and not _sidecar_path(p)
         )
         for parent, paths in groupby(candidates, key=lambda p: p.parent):
             # Resolve no absolute path per warm hit. Pin the whole parent chain
@@ -491,8 +641,11 @@ def _safe_component(name: str) -> bool:
 def _peek_session_id(path: Path) -> str | None:
     """Read only the leading lines of ``path`` to discover its embedded ``sessionId``."""
     with path.open("rb") as handle:
-        head = handle.read(65_536)
-    for raw in head.splitlines()[:64]:
+        return _first_session_id(handle)
+
+
+def _first_session_id(handle: BinaryIO) -> str | None:
+    for raw in handle.read(65_536).splitlines()[:64]:
         if not raw.strip():
             continue
         try:
@@ -512,6 +665,7 @@ class ClaudeAdapter(SourceAdapter):
 
     def __init__(self) -> None:
         self._browse_lock = threading.Lock()
+        self._desktop_titles = DesktopTitleCache()
         self._index: dict[Path, tuple[tuple[int, ...], bytes]] = {}
         self._index_bytes = 0
         self._sid_cache: dict[Path, tuple[tuple[int, ...], str | None]] = {}
@@ -698,11 +852,20 @@ class ClaudeAdapter(SourceAdapter):
                     self._index_put(path, before, json.dumps(result).encode())
                 return result
 
-            if limit is None and cursor is None and not needle:
+            if include_subagents or (limit is None and cursor is None and not needle):
                 history_rows = self._cached_history(root, status)
                 rows = self._list_sessions(
                     indexed, include_subagents, root, files, status, history_rows=history_rows
                 )
+                if include_subagents:
+                    return paginate_sessions(
+                        rows,
+                        limit=limit,
+                        cursor=cursor,
+                        query=query,
+                        complete=status.complete,
+                        total_if_unfiltered=len(rows),
+                    )
                 return SessionPage(
                     sessions=rows,
                     complete=status.complete,
@@ -838,7 +1001,7 @@ class ClaudeAdapter(SourceAdapter):
             candidates.sort(key=lambda item: (-item[0], item[1]))
 
             matched: list[tuple[int, str, SourceSession]] = []
-            desktop = DesktopTitles(root)
+            desktop = DesktopTitles(root, self._desktop_titles)
             seen_sids: set[str] = set()
             need = limit + 1 if limit is not None else None
             for rank_key_ns, cid, kind, payload in candidates:
@@ -977,11 +1140,6 @@ class ClaudeAdapter(SourceAdapter):
                         desktop.enrich(emitted_rows[-1], merged["titles"].get("custom"))
 
                 for row in emitted_rows:
-                    if include_subagents:
-                        row.warnings.append(
-                            "Claude sidechain/subagent inclusion is not supported; "
-                            "sidechain records were skipped"
-                        )
                     if needle and not matches_query(row, needle):
                         continue
                     matched.append((rank_key_ns, cid, row))
@@ -1020,6 +1178,9 @@ class ClaudeAdapter(SourceAdapter):
             limit=None, include_subagents=include_subagents, status=status
         ).sessions
 
+    def child_links(self) -> dict[str, str]:
+        return {sid: owner for sid, (_, owner) in _agent_files(resolve_root()).items()}
+
     def resolve_sessions(
         self,
         session_ids: Sequence[str],
@@ -1029,10 +1190,12 @@ class ClaudeAdapter(SourceAdapter):
         full_validation: bool = True,
     ) -> list[SourceSession]:
         """O(K) resolution preserving multi-project claims, job alternates and history."""
-        wanted = set(session_ids)
-        if not wanted:
-            return []
         root = resolve_root()
+        child_ids = {sid for sid in session_ids if sid.startswith(_AGENT_PREFIX)}
+        children = _agent_rows(root, child_ids) if include_subagents and child_ids else []
+        wanted = set(session_ids) - child_ids
+        if not wanted:
+            return children
         projects = root / "projects"
         jobs = root / "jobs"
         candidate_paths: list[Path] = []
@@ -1190,7 +1353,11 @@ class ClaudeAdapter(SourceAdapter):
                     else projects.rglob("*.jsonl")
                 )
                 for path in sorted(walker):
-                    if path not in seen_paths and store.is_confined(projects, path):
+                    if (
+                        not _sidecar_path(path)
+                        and path not in seen_paths
+                        and store.is_confined(projects, path)
+                    ):
                         seen_paths.add(path)
                         extra_paths.append(path)
             except OSError:
@@ -1260,13 +1427,10 @@ class ClaudeAdapter(SourceAdapter):
                 status.complete = False
 
         _enrich_titles(root, rows, groups)
-        rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         if include_subagents:
-            for row in rows:
-                row.warnings.append(
-                    "Claude sidechain/subagent inclusion is not supported; "
-                    "sidechain records were skipped"
-                )
+            _warn_inline(rows, groups)
+        rows.extend(children)
+        rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return rows
 
     def probe(self) -> SourceInfo:
@@ -1414,13 +1578,10 @@ class ClaudeAdapter(SourceAdapter):
                     raise
                 status.complete = False
         _enrich_titles(root, rows, groups)
-        rows.sort(key=lambda row: row.updated_ts, reverse=True)
         if include_subagents:
-            for row in rows:
-                row.warnings.append(
-                    "Claude sidechain/subagent inclusion is not supported; "
-                    "sidechain records were skipped"
-                )
+            _warn_inline(rows, groups)
+            rows.extend(_agent_rows(root))
+        rows.sort(key=lambda row: row.updated_ts, reverse=True)
         return rows
 
     def preview_counts(self, session: SourceSession) -> tuple[int, int]:
@@ -1598,7 +1759,9 @@ class ClaudeAdapter(SourceAdapter):
         if user_memory.is_dir():
             records.extend(_memory_dir(user_memory, "personal", None))
         for session in sessions:
-            if not session.cwd:
+            # A linked agent's cwd is provenance, not permission to discover
+            # another project's memory through a foreign transcript field.
+            if session.kind == "subagent" or not session.cwd:
                 continue
             cwd = Path(session.cwd).expanduser()
             for name, local in (
@@ -1660,6 +1823,16 @@ def _memory_dir(
 def _load_records(
     session: SourceSession, stats: dict[str, int] | None = None
 ) -> list[dict[str, Any]]:
+    if session.kind == "subagent":
+        return _session_records(
+            (
+                record
+                for _, record in _agent_records(
+                    resolve_root(), session.path, session.source_id, stats
+                )
+            ),
+            session.source_id,
+        )
     return _session_records(
         (
             record

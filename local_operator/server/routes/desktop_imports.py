@@ -209,8 +209,16 @@ async def import_preview(body: ImportBody, request: Request) -> CRUDResponse[Any
 @router.post("/jobs")
 async def import_start(body: ImportBody, request: Request) -> CRUDResponse[Any]:
     service = service_for(request)
+    selection = body.request()
+    # The desktop sends the IDs from preview.sessions, including the children.
+    # Reject a live enumeration rather than silently broadening its consent.
+    if selection.include_subagents and (selection.all or not any(selection.session_ids.values())):
+        raise HTTPException(
+            status_code=422, detail="include_subagents requires preview session_ids"
+        )
+    selection.exact_session_ids = True
     try:
-        job = JOBS.start(service, body.request())
+        job = JOBS.start(service, selection)
     except ImportJobBusy as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return CRUDResponse(

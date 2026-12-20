@@ -113,6 +113,7 @@ class _PreparedImport:
             self.request,
             all=False,
             session_ids=ids_by_source,
+            exact_session_ids=True,
             claude_project_pins=self.claude_project_pins,
             snapshot_identities=self.snapshot_identities,
         )
