@@ -515,6 +515,14 @@ def test_validate_record_start_args_defaults_and_bounds(tmp_path: Path) -> None:
     assert validate_record_start_options()["timeout_s"] == 300
     assert "default 300" in (ComputerParams.model_fields["timeout_s"].description or "")
 
+    assert RECORD_DEFAULT_MAX_BYTES == 192 * 1024 * 1024
+    assert validate_record_start_options()["max_bytes"] == 192 * 1024 * 1024
+    assert "default 192 MiB" in (ComputerParams.model_fields["max_bytes"].description or "")
+    guide_path = (
+        Path(__file__).resolve().parents[3] / "local_operator" / "guides" / "computer" / "GUIDE.md"
+    )
+    assert "default 192 MiB" in guide_path.read_text(encoding="utf-8")
+
     out = tmp_path / "demo.mp4"
 
     # Default display scope when neither app_id nor window_id provided

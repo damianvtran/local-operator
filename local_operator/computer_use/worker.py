@@ -605,6 +605,8 @@ class ComputerLease:
     target: Target
     cursor_scope: CursorScope
     turn_id: str | None
+    ttl_s: int | None = None
+    expires_at_mono: float | None = None
 
 
 @dataclass

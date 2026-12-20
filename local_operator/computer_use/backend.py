@@ -337,6 +337,68 @@ def verify_staged_companion(
     )
 
 
+def _unredirected_user_config_dir() -> Path | None:
+    """Return the real login user's unredirected ``~/.local-operator`` root, or ``None``.
+
+    Uses ``pwd.getpwuid(os.getuid()).pw_dir`` on POSIX so isolated tests or QA
+    runs redirecting ``HOME`` or ``LOCAL_OPERATOR_CONFIG_DIR`` fail closed
+    rather than letting macOS LaunchServices drop caller environment variables.
+    """
+    if os.name != "posix":
+        return None
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        return None
+    if not pw_dir:
+        return None
+    try:
+        return (Path(pw_dir) / DEFAULT_CONFIG_DIRNAME).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def should_launch_via_macos_open(app_path: Path, root: Path | None = None) -> bool:
+    """Return ``True`` when launching via ``/usr/bin/open`` preserves TCC and isolation.
+
+    macOS attributes Accessibility, Input Monitoring, and Screen Recording TCC
+    grants to the ``.app`` bundle identity only when launched through
+    LaunchServices (``/usr/bin/open``). Direct ``subprocess.Popen`` of the
+    mach-o executable causes macOS to attribute TCC to the parent Python or
+    terminal process instead.
+
+    Because ``/usr/bin/open`` drops caller environment variables on app
+    activation, LaunchServices is safe only when the effective config root and
+    ``HOME`` both resolve to the real login user's unredirected
+    ``~/.local-operator`` directory. Live ``lop`` sessions export
+    ``LOCAL_OPERATOR_CONFIG_DIR=~/.local-operator`` and pass
+    ``root=~/.local-operator``; both resolve to the unredirected default and
+    qualify, whereas any redirected test/QA run falls back to direct execution.
+    """
+    if sys.platform != "darwin" or app_path.suffix != ".app":
+        return False
+    real_default = _unredirected_user_config_dir()
+    if real_default is None:
+        return False
+    try:
+        effective_root = (root if root is not None else default_config_dir()).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return False
+    if effective_root != real_default:
+        return False
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        try:
+            home_default = (Path(env_home) / DEFAULT_CONFIG_DIRNAME).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return False
+        if home_default != real_default:
+            return False
+    return True
+
+
 def _unredirected_default_config_dir() -> Path:
     """Return the real login user's unredirected ``~/.local-operator`` root.
 
@@ -1077,17 +1139,13 @@ class ComputerHostClient:
         if self._root is not None:
             env["LOCAL_OPERATOR_CONFIG_DIR"] = str(self._root)
 
-        # Never use `/usr/bin/open -g -a` when config dir is redirected via
-        # `self._root` or `LOCAL_OPERATOR_CONFIG_DIR`: LaunchServices drops
-        # caller env vars on app activation, breaking isolated HOME/config runs.
-        has_config_dir_env = bool(os.environ.get("LOCAL_OPERATOR_CONFIG_DIR"))
-        if (
-            sys.platform == "darwin"
-            and probe.path.suffix == ".app"
-            and self._root is None
-            and not has_config_dir_env
-        ):
-            cmd = ["/usr/bin/open", "-g", "-a", str(probe.path), "--args", *extra_args]
+        # Use `/usr/bin/open -g -n -a` on macOS for the real unredirected user
+        # root so LaunchServices attributes TCC permissions to the `.app` bundle
+        # (`-n` avoids silent no-ops when a lingering registration exists). Any
+        # redirected `root`, `LOCAL_OPERATOR_CONFIG_DIR`, or `HOME` spawns the
+        # binary directly so LaunchServices never drops isolated env vars.
+        if should_launch_via_macos_open(probe.path, self._root):
+            cmd = ["/usr/bin/open", "-g", "-n", "-a", str(probe.path), "--args", *extra_args]
         else:
             cmd = [str(executable), *extra_args]
 
@@ -1788,13 +1846,19 @@ class ComputerHostClient:
         *,
         lease_id: str,
         session_id: str,
+        ttl_s: int | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         timeout_s: float = 10.0,
     ) -> dict[str, Any]:
+        if ttl_s is not None and (isinstance(ttl_s, bool) or ttl_s < 5 or ttl_s > MAX_LEASE_TTL_S):
+            raise ValueError(f"ttl_s must be between 5 and {MAX_LEASE_TTL_S}")
+        params: dict[str, Any] = {"operation": "renew"}
+        if ttl_s is not None:
+            params["ttl_s"] = int(ttl_s)
         return await self.call(
             "/lease",
-            {"operation": "renew"},
+            params,
             session_id=session_id,
             turn_id=turn_id,
             worker_id=worker_id,
@@ -2176,6 +2240,7 @@ __all__ = [
     "find_companion_pids_for_root",
     "is_companion_process",
     "release_session_lease_best_effort",
+    "should_launch_via_macos_open",
     "stop_companion_pids",
     "verify_staged_companion",
 ]

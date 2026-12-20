@@ -887,3 +887,172 @@ async def test_launch_verified_companion_never_signals_recycled_unrelated_pid(
         assert unrelated.poll() is None
     finally:
         _terminate_test_process(unrelated)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unset_env", "unredirected_env", "unredirected_root"])
+async def test_launch_verified_companion_uses_macos_open_for_unredirected_default_root(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real unredirected ~/.local-operator root launches via /usr/bin/open -g -n -a for TCC."""
+    import local_operator.computer_use.backend as backend_mod
+
+    fake_home = (tmp_path / "real-user-home").resolve()
+    fake_default = (fake_home / ".local-operator").resolve()
+    fake_default.mkdir(parents=True)
+
+    app_bundle = tmp_path / "Local Operator Computer.app"
+    macos_dir = app_bundle / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    exe = macos_dir / "LocalOperatorComputer"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(backend_mod, "_unredirected_user_config_dir", lambda: fake_default)
+    monkeypatch.setattr(backend_mod, "find_companion_pids_for_root", lambda _root=None: [])
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    client_root: Path | None = None
+    if case == "unset_env":
+        monkeypatch.delenv("LOCAL_OPERATOR_CONFIG_DIR", raising=False)
+        client_root = None
+    elif case == "unredirected_env":
+        # Live `lop` shells export LOCAL_OPERATOR_CONFIG_DIR=~/.local-operator
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(fake_default))
+        client_root = None
+    elif case == "unredirected_root":
+        # Live ComputerUseWorkerController passes root=Path("~/.local-operator")
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(fake_default))
+        client_root = fake_default
+
+    monkeypatch.setattr(
+        backend_mod,
+        "verify_staged_companion",
+        lambda path, **kw: CompanionProbeResult(
+            ok=True,
+            path=app_bundle,
+            proto=1,
+            platform="darwin",
+            arch="arm64",
+            bundle_id="com.local-operator.computer",
+            version="0.79.31",
+        ),
+    )
+
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        del kwargs
+        spawned_cmds.append(list(cmd))
+        state_store.publish(
+            state_store.ComputerHostState(
+                instance_id=f"inst-open-{case}",
+                pid=os.getpid(),
+                port=54331,
+                session_key=secrets.token_hex(32),
+                platform="darwin",
+                arch="arm64",
+                app_version="0.79.31",
+            ),
+            fake_default,
+        )
+        return object()
+
+    monkeypatch.setattr(backend_mod.subprocess, "Popen", fake_popen)
+
+    async def fake_health(self: ComputerHostClient, current: Any, **kw: Any) -> Any:
+        del self, kw
+        return {"ok": True, "ready": True, "instance_id": current.instance_id}
+
+    monkeypatch.setattr(ComputerHostClient, "probe_health", fake_health)
+
+    async with ComputerHostClient(root=client_root, staged_path=app_bundle) as client:
+        rec = await client.launch_verified_companion(timeout_s=2.0)
+        assert rec.instance_id == f"inst-open-{case}"
+
+    assert spawned_cmds == [
+        ["/usr/bin/open", "-g", "-n", "-a", str(app_bundle), "--args", "--daemon"]
+    ]
+
+
+def test_should_launch_via_macos_open_guards_redirections_and_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """should_launch_via_macos_open rejects redirected HOME/root/env, non-.app, and non-Darwin."""
+    import local_operator.computer_use.backend as backend_mod
+
+    fake_home = (tmp_path / "real-home").resolve()
+    fake_default = (fake_home / ".local-operator").resolve()
+    redirected_home = (tmp_path / "iso-home").resolve()
+    redirected_cfg = (tmp_path / "iso-cfg").resolve()
+    app_bundle = tmp_path / "Local Operator Computer.app"
+    raw_bin = tmp_path / "LocalOperatorComputer"
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(backend_mod, "_unredirected_user_config_dir", lambda: fake_default)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("LOCAL_OPERATOR_CONFIG_DIR", raising=False)
+
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=None) is True
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=fake_default) is True
+
+    # Redirected root -> False
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=redirected_cfg) is False
+
+    # Redirected LOCAL_OPERATOR_CONFIG_DIR -> False
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(redirected_cfg))
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=None) is False
+
+    # Redirected HOME -> False even if LOCAL_OPERATOR_CONFIG_DIR matches real_default
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(fake_default))
+    monkeypatch.setenv("HOME", str(redirected_home))
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=None) is False
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=fake_default) is False
+
+    # Restore HOME, test non-.app, non-darwin, and unavailable real_default
+    monkeypatch.setenv("HOME", str(fake_home))
+    assert backend_mod.should_launch_via_macos_open(raw_bin, root=None) is False
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=None) is False
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(backend_mod, "_unredirected_user_config_dir", lambda: None)
+    assert backend_mod.should_launch_via_macos_open(app_bundle, root=None) is False
+
+
+@pytest.mark.asyncio
+async def test_lease_renew_forwards_and_validates_ttl_s(
+    mock_computer_host: MockComputerHostServer,
+) -> None:
+    """lease_renew sends optional ttl_s inside /lease renew params and validates bounds."""
+    async with ComputerHostClient(mock_computer_host.config_root) as client:
+        acq = await client.lease_acquire(
+            mode="input",
+            target=Target(app_id="com.example.Notes"),
+            ttl_s=60,
+            session_id="sess-renew",
+        )
+        lease_id = str(acq["lease_id"])
+
+        await client.lease_renew(lease_id=lease_id, ttl_s=120, session_id="sess-renew")
+        last_with_ttl = mock_computer_host.requests[-1]
+        assert last_with_ttl["path"] == "/lease"
+        assert last_with_ttl["envelope"]["lease_id"] == lease_id
+        assert last_with_ttl["envelope"]["params"] == {"operation": "renew", "ttl_s": 120}
+
+        await client.lease_renew(lease_id=lease_id, session_id="sess-renew")
+        last_without_ttl = mock_computer_host.requests[-1]
+        assert last_without_ttl["envelope"]["params"] == {"operation": "renew"}
+
+        for bad_ttl in (4, 301, True, False):
+            with pytest.raises(ValueError, match="ttl_s must be between 5 and"):
+                await client.lease_renew(
+                    lease_id=lease_id,
+                    ttl_s=bad_ttl,
+                    session_id="sess-renew",
+                )

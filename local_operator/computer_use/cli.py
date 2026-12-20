@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -239,6 +238,7 @@ def launch_permissions_wizard(companion_path: Path | None = None) -> tuple[bool,
     from local_operator.computer_use.backend import (
         companion_executable_for,
         default_staged_companion_path,
+        should_launch_via_macos_open,
         verify_staged_companion,
     )
 
@@ -247,10 +247,9 @@ def launch_permissions_wizard(companion_path: Path | None = None) -> tuple[bool,
     if not probe.ok:
         return (False, f"Cannot open permissions wizard: {probe.error} ({target})")
     try:
-        has_config_dir_env = bool(os.environ.get("LOCAL_OPERATOR_CONFIG_DIR"))
-        if sys.platform == "darwin" and target.suffix == ".app" and not has_config_dir_env:
+        if should_launch_via_macos_open(target, root=None):
             subprocess.Popen(
-                ["/usr/bin/open", "-a", str(target), "--args", "--permissions-wizard"],
+                ["/usr/bin/open", "-n", "-a", str(target), "--args", "--permissions-wizard"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
