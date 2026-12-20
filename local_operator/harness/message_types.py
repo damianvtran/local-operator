@@ -358,8 +358,10 @@ TEAM_BRIDGE_MESSAGE_TYPE = "team_bridge_message"
 #: machine's connector sends its designated chief-of-staff session after a
 #: teammate's credential transfer was verified and saved blind as
 #: ``inbox.<hex>`` (``team_bridge/transfer_notice.py``). A DEDICATED type, not a
-#: ``team_bridge_message``: no teammate text rides it, so it is wrapped WITHOUT
-#: the untrusted-sender clause, and the receiving session RE-RENDERS the text
+#: ``team_bridge_message``: no teammate message text rides it, and its one
+#: sender-chosen field (the directory label) is rendered only JSON-quoted and
+#: marked as display data (``transfer_notice.model_sender``), so it is wrapped
+#: WITHOUT the untrusted-sender clause, and the receiving session RE-RENDERS the text
 #: from a closed, validated field set rather than trusting the carried text, so
 #: a forged frame can at most name a different ``inbox.<hex>``. Refused from a
 #: mesh/remote sender. Deliberately NOT in ``PEER_FAMILY_INPUT_TYPES`` (a run it

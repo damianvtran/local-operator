@@ -24,5 +24,9 @@
   "tui.bridge_card.context.thread_reply": "Thread reply",
   "tui.bridge_card.transfer.received": "Credential received",
   "tui.bridge_card.transfer.saved_as": "saved as {name}",
-  "tui.bridge_card.vault.item": "Vault item"
+  "tui.bridge_card.vault.item": "Vault item",
+  "tui.bridge_card.transfer.account": "account {account}",
+  "tui.bridge_card.transfer.detail_saved": "Verified and saved as {name} in this machine's secret store. Nobody has read the value.",
+  "tui.bridge_card.transfer.detail_agent": "Your agent has what it needs to use it and will confirm receipt to the sender. Nothing is needed from you.",
+  "tui.bridge_card.vault.open_console": "Open in Radient console"
 }

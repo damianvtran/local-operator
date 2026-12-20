@@ -1334,8 +1334,8 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     assert "https://console.radienthq.com/dashboard/vaults" in prose
     # Reading and blind sharing are conditional on the gated verbs; never raw values.
     assert (
-        "Vault reads and blind shares of existing credentials are only possible "
-        "when your tools offer them" in prose
+        "Sending a stored credential to a teammate's agent, reading a Vault item, or "
+        "blind-sharing an existing credential is only possible when your tools offer it" in prose
     )
     assert "never via a raw value" in prose
     # Ungated guide: gated verbs are not named to sessions without access.
@@ -1563,6 +1563,12 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "secret(op='transfer', name=" in prose and "Pass no value" in prose
     assert "One transfer per request" in prose and "never retry it" in prose
     assert "`inbox.<hex>`. Never read it." in prose and "new_post=true" in prose
+    # Design D5: confirm receipt at once (canonical `body=`), use only on need
+    # or a requested test, and report a test's result on the same DM.
+    assert "Confirm receipt on the same DM at once, without the value" in prose
+    assert 'body="Received and saved; I haven\'t read it."' in prose and "text=" not in prose
+    assert "your operator or a task needs it, or the sender's message asks for a test" in prose
+    assert "one real use whose output never shows the value" in prose
     assert "credentials go only into the secret store" in prose
     assert "Don't echo, save or send them" not in prose
     # Two flows were added; the bound moved from 40 to keep the guide concise.

@@ -16325,8 +16325,11 @@ class Session:
             # machine's connector produces it, so a mesh/remote frame claiming
             # the kind is refused outright, and the carried text is NEVER used —
             # the closed field set is re-validated and the text re-rendered from
-            # it. That is why the wrap carries no untrusted-sender clause: no
-            # teammate-authored text can reach it.
+            # it. The wrap carries no untrusted-sender clause because no
+            # teammate-authored text reaches it AS PROSE: the one sender-chosen
+            # field, the directory label, is rendered JSON-quoted inside a span
+            # marked sender-chosen display data (``transfer_notice.model_sender``);
+            # the verified account id is the identity.
             from local_operator.team_bridge import transfer_notice as _tn
 
             if sender.get("remote_origin") or sender.get("mesh_device_id"):

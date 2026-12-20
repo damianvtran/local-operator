@@ -101,6 +101,18 @@ def header_open_to_load() -> Msg:
     return Msg("tui.bridge_card.header.open_to_load", {})
 
 
+def transfer_account(*, account: str) -> Msg:
+    return Msg("tui.bridge_card.transfer.account", {"account": account})
+
+
+def transfer_detail_agent() -> Msg:
+    return Msg("tui.bridge_card.transfer.detail_agent", {})
+
+
+def transfer_detail_saved(*, name: str) -> Msg:
+    return Msg("tui.bridge_card.transfer.detail_saved", {"name": name})
+
+
 def transfer_received() -> Msg:
     return Msg("tui.bridge_card.transfer.received", {})
 
@@ -111,3 +123,7 @@ def transfer_saved_as(*, name: str) -> Msg:
 
 def vault_item() -> Msg:
     return Msg("tui.bridge_card.vault.item", {})
+
+
+def vault_open_console() -> Msg:
+    return Msg("tui.bridge_card.vault.open_console", {})
