@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.bridge_card",
-  "history_sha256": "8aefd9ba0c48f118fcc9eb9d7e798994d82773f8380bd52212c74c059c9a5723",
+  "history_sha256": "6b5fd2bc3ed60ea788fdef8b0865a0f693e021afc7b18bed6a5dc2024d5c2691",
   "entries": [
     {
       "locale": "vi",
@@ -183,6 +183,32 @@
       },
       "status": "translated",
       "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 1962bc9f055. New keys translated: transfer.account, transfer.detail_saved, transfer.detail_agent, vault.open_console; the other 26 keys are byte-identical to the last passed row's target (f8e14ebd7bcb…, en 8b05f45991c2…). Placeholders {account}/{name} preserved byte-for-byte, values NFC (checked by script). Terms: tài khoản (body.other_account), kho bí mật (wire.team_integrations/cli.vault), máy này (corpus 'this machine'), người gửi (wire.settings sender), tác nhân của bạn (bridge-card body.pending); detail_saved parallels saved_as 'đã lưu với tên {name}'; NFC checked. vault.open_console keeps the glossary §1 brand 'Radient Console' intact (capital C, as cli.vault/tunnel.status), not the en source's lowercase 'console'. detail_agent kept calm and short: reassurance, not a task. Independent audit NOT completed: this locale must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered preview only (TransferNoticeBlock open view at 40/60/80 cells, _vault_pill_lines at 40/80/160, shipped set patched): no row over width; no native-speaker, RTL-visual or design audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "29090e8c5afd041d47e2f8c68078379560c442f054db3fd69db93f89d19859e9",
+      "context_sha256": "15b8a6282b9fd449f32af1f20fccbb875e974bda8774aeea1e08992038346f92",
+      "target_sha256": "553f60effcfdc3c96d28c8074154df8d0823bb15e72559f6829926afcc97e1b2",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 round-2 translator-only pass; independent of the English author)",
+        "session": "deb3a984f34f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "358f9d16292f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n-auditor pass, PR #5533 @ f3494fb7: 4 new keys (transfer.account/detail_saved/detail_agent, vault.open_console). Meaning, calm tone, {account}/{name} parity, brand Radient Console, NFC, TUI 40/60/80 checked. 26 other keys unchanged. 0 findings."
     }
   ]
 }
