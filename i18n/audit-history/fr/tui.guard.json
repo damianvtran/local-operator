@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.guard",
-  "history_sha256": "be531ce5747d35eead6306b43ae9650b59d91c5b238363ffb2f68eb69fd79854",
+  "history_sha256": "adb0a417ca471fa8938453927473d2c92d0ecb1038505a32e6d59f832bcab9f5",
   "entries": [
     {
       "locale": "fr",
@@ -1262,6 +1262,145 @@
           "prior94_plus_optional22": "77af0a6fffd8a6edb5fb976cbc293763111dfb69a3a9fcca9f390a9730509cb5"
         },
         "provenance_check": "All 16 manifest pins match; original translator objects verified by cohort against frozen history. Reconstructed 94- and 116-key targets match prior target hashes. The 114-key safety row pins English, not a target hash; combined target pinned by freeze."
+      }
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "0393c31580bbf474f6c24167ee6416461be61fae",
+      "merged_base": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d",
+      "round": 1,
+      "date": "2026-12-19",
+      "scope": "#5306 integration i18n audit 1: independent delta audit of the 22 PR-added tui.guard.optional_* keys on the integrated 168-key file. The 146 main keys are byte-identical to origin/main (en, context, target) and carry main's passing receipts. No source or target edits.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "63129d69a883b3ef73df872251a5be0bc76e2fb2773a6c6ad64f58c53e2e2d73",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "93e789d6968e33890f967c27c38aff5b6939a1ebb5707e06b3eeaf583c03b164",
+      "target_path": "local_operator/i18n/catalogues/fr/tui.guard.json",
+      "target_sha256": "2869b9c1d48a425a0236c9c4b69cfe4302af3e3b50b21496c766e9a0537d1d36",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/fr.md",
+      "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7",
+      "translator": {
+        "agent": "Existing translators only; no new translation. optional22: i18n-translator sessions 0f861a9fc876 and cabc0663729e. main146: as recorded in origin/main tui.guard receipts.",
+        "model": "optional22: openai/gpt-6.3-astra; main146: as recorded in origin/main receipts",
+        "date": "optional22: 2026-12-15; no new translation date"
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team)",
+        "session": "e0879437ff39",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "actual_model_source": "session header of the auditing session",
+        "independent_from_translator_sessions": [
+          "0f861a9fc876",
+          "cabc0663729e"
+        ],
+        "result": "passed",
+        "findings": 2,
+        "unresolved_blocker_major": 0
+      },
+      "details": [
+        {
+          "id": "FR-M1",
+          "severity": "MINOR",
+          "key": "tui.guard.optional_ai_summary",
+          "current": "Sur ce poste, deux choix : partage des signaux de sécurité et analyse par IA. Seule compte l’activité qui suit les deux accords, même en session de travail éligible déjà ouverte. Si l’espace de travail permet le traitement mondial, Guard envoie via la passerelle mondiale d’OpenRouter les décomptes et pourcentages arrondis du travail éligible choisi. Vous seul voyez les conseils. InferenceNet n’exécute DeepSeek V4.1 Flash 1214 (FP8) qu’aux États-Unis. Guard interdit de stocker le contenu des requêtes et réponses ou de l’utiliser pour l’entraînement. Radient paie, pas l’espace de travail, et garde à part les données d’utilisation et de coût, dont le nombre de tokens.",
+          "detail": "“ce poste” is the only such use in fr catalogues; 95 this-computer strings, including this card's identity/stop copy, say “cet ordinateur”. Replacement measures 10/10 lines at wrap(69) and passed the native 80x24 card tests via a scratch catalogue overlay.",
+          "replacement": "Sur cet ordinateur, deux choix : partage des signaux de sécurité et analyse par IA. Seule compte l’activité qui suit les deux accords, même en session éligible déjà ouverte. Si l’espace de travail permet le traitement mondial, Guard envoie via la passerelle mondiale d’OpenRouter les décomptes et pourcentages arrondis du travail éligible choisi. Vous seul voyez les conseils. InferenceNet n’exécute DeepSeek V4.1 Flash 1214 (FP8) qu’aux États-Unis. Guard interdit de stocker le contenu des requêtes et réponses ou de l’utiliser pour l’entraînement. Radient paie, pas l’espace de travail, et garde à part les données d’utilisation et de coût, dont le nombre de tokens."
+        },
+        {
+          "id": "FR-N1",
+          "severity": "NIT",
+          "key": "tui.guard.optional_ai_summary",
+          "current": "Vous seul voyez les conseils.",
+          "detail": "Masculine default; main's fr safety details use neutral phrasing. Swap keeps 10/10 lines at wrap(69).",
+          "replacement": "Les conseils restent privés."
+        }
+      ],
+      "note": "#5306 integration audit 1: 22 optional_* keys on the 168-key file; 146 main keys byte-identical to main and carried. Consent and withdrawal accurate. 0 blocker/major; MINOR FR-M1 (ce poste→cet ordinateur, fitted), 1 NIT.",
+      "verification": {
+        "reviewed_messages": 22,
+        "carried_unchanged": 146,
+        "carry_proof": "146 en/context/target values equal origin/main f36b364735bf (tui.guard unchanged since d21f4fbc4ab6); main's last receipt is passed against en fc4b64cb2c87.",
+        "mechanical": "check.py --audit-base origin/main ok (catalogues consistent). Placeholders {org}/{device}, /guard, Local Operator, Console, Guard, Radient, OpenRouter, InferenceNet, DeepSeek V4.1 Flash 1214 (FP8) and 14 preserved; no bidi/control chars (fr U+202F before : and ? only); vi NFC; no plural/select arms.",
+        "fit": "tests/unit/guard/test_guard_choices_tui.py 21/21 passed (native 80x24 keyboard card flow, 8 locales). optional_ai_summary wrap(69) = 10/10 lines.",
+        "semantic": "Each of the 22 values read against English, context notes, glossary and locale guide: voluntary/separate choices, both-on requirement, new-activity-only, workspace global-processing condition, rounded counts, private advice, US inference, zero retention/no training, Radient pays, stop/withdraw scope, no deletion promise."
+      }
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "0393c31580bbf474f6c24167ee6416461be61fae",
+      "merged_base": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d",
+      "round": 2,
+      "date": "2026-12-19",
+      "scope": "#5306 i18n audit 2 (Wave 2 focused delta): only tui.guard.optional_ai_summary, changed by the Wave 1 remediation in the uncommitted working tree on 0393c31580bb; retest FR-M1 (MINOR) resolved. Other 167 entries byte-identical to the Wave 1-audited target 2869b9c1d48a and carry Wave 1. No source or target edits.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "63129d69a883b3ef73df872251a5be0bc76e2fb2773a6c6ad64f58c53e2e2d73",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "93e789d6968e33890f967c27c38aff5b6939a1ebb5707e06b3eeaf583c03b164",
+      "target_path": "local_operator/i18n/catalogues/fr/tui.guard.json",
+      "target_sha256": "a6191465cb532dcceff018cf313c4e644ee191c855716c13d8233979dff71b55",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/fr.md",
+      "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7",
+      "translator": {
+        "agent": "i18n-translator (lopdev team): #5306 Wave 1 remediation of the single key below, as described in the manager's brief (session id not supplied to the auditor). Original optional22: sessions 0f861a9fc876 and cabc0663729e.",
+        "model": "remediation: not supplied to the auditor; optional22: openai/gpt-6.3-astra",
+        "date": "remediation 2026-12-19 (uncommitted working tree); optional22 2026-12-15"
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team), Wave 2 focused delta",
+        "session": "3519208ea086",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "actual_model_source": "session header of the auditing session",
+        "independent_from_translator_sessions": [
+          "0f861a9fc876",
+          "cabc0663729e"
+        ],
+        "independent_from_wave1_auditor_session": "e0879437ff39",
+        "result": "passed",
+        "findings": 2,
+        "unresolved_blocker_major": 0
+      },
+      "details": [
+        {
+          "id": "FR-M1",
+          "severity": "MINOR",
+          "status": "resolved",
+          "key": "tui.guard.optional_ai_summary",
+          "current": "Sur cet ordinateur, deux choix : partage des signaux de sécurité et analyse par IA. Seule compte l’activité qui suit les deux accords, même en session éligible déjà ouverte. Si l’espace de travail permet le traitement mondial, Guard envoie via la passerelle mondiale d’OpenRouter les décomptes et pourcentages arrondis du travail éligible choisi. Vous seul voyez les conseils. InferenceNet n’exécute DeepSeek V4.1 Flash 1214 (FP8) qu’aux États-Unis. Guard interdit de stocker le contenu des requêtes et réponses ou de l’utiliser pour l’entraînement. Radient paie, pas l’espace de travail, et garde à part les données d’utilisation et de coût, dont le nombre de tokens.",
+          "detail": "Applies the Wave 1 replacement with one byte-level difference: U+202F before «:» (Wave 1 receipt had U+0020). U+202F is correct — fr style guide requires the narrow no-break space before : ; ! ? in prose, and the pre-fix value already had it. «cet ordinateur» now matches 89 fr strings; «ce poste» no longer occurs in fr catalogues."
+        },
+        {
+          "id": "FR-N2",
+          "severity": "NIT",
+          "status": "deferred",
+          "key": "tui.guard.optional_ai_summary",
+          "current": "même en session éligible déjà ouverte",
+          "detail": "Determiner-less «en session» + adjective reads clipped; a determiner is more natural French. Non-blocking; the alternative also measures 10/10 lines at wrap(69).",
+          "replacement": "même dans une session éligible déjà ouverte"
+        }
+      ],
+      "note": "#5306 i18n audit 2: FR-M1 resolved (cet ordinateur). U+202F before : is correct per fr guide; W1 receipt's plain space was the error. Consent, both-accords gate, new-only, US-only, no retention/training, Radient pays intact. 10/10 lines; 21/21. 1 NIT deferred.",
+      "verification": {
+        "reviewed_messages": 1,
+        "carried_unchanged": 167,
+        "retest": "FR-M1 (MINOR) resolved",
+        "mechanical": "check.py --audit-base origin/main EXIT=0 (297 files, catalogues consistent). Only the fixed key differs from HEAD; other 167 values byte-identical to the Wave 1-audited target. Guard/Radient/OpenRouter/InferenceNet/DeepSeek V4.1 Flash 1214 (FP8) intact; no placeholders/plural arms; NFC; no bidi/control chars.",
+        "fit": "tests/unit/guard/test_guard_choices_tui.py 21/21 passed (-n 0, isolated HOME/config, 110.96s; native 80x24 keyboard card flow, 8 locales). Painted frames inspected: Allow shown, nothing clipped. optional_ai_summary wrap(69) = 10 lines (en 10).",
+        "deferred_not_worsened": "RU-GSIG, RU-N1, RU-N2, FR-N1, ES-N1, ES-N2: their keys are byte-unchanged since Wave 1.",
+        "semantic": "Read against current English + context: «deux choix» + «Seule compte l’activité qui suit les deux accords» keeps both opt-ins voluntary, separate and jointly required, new activity only, «même en session éligible déjà ouverte»; global-processing condition, OpenRouter global gateway, rounded counts/percentages; «Vous seul voyez les conseils» (FR-N1 deferred, unchanged); «qu’aux États-Unis» US-only; «interdit de stocker … ou de l’utiliser pour l’entraînement»; «Radient paie, pas l’espace de travail», separate usage/cost incl. tokens."
       }
     }
   ]

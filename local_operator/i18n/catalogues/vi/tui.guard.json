@@ -148,7 +148,7 @@
   "tui.guard.optional_device": "{org} · {device}",
   "tui.guard.optional_safety_title": "Chia sẻ tín hiệu an toàn?",
   "tui.guard.optional_safety_summary": "Chia sẻ số liệu từ các phiên làm việc đã chọn trên máy tính này: số lần tạm dừng để chờ phê duyệt, số lần bị chặn lặp lại, số hành động rủi ro đã thực hiện và số lần phát hiện thông tin xác thực ở dạng văn bản thuần.",
-  "tui.guard.optional_safety_details": "Không tính các phiên riêng tư và tạm thời. Phiên làm việc bắt đầu theo cách thủ công chỉ được tính sau khi bạn kết thúc phiên. Không tải lên mã, lệnh, đường dẫn tệp, thông tin xác thực hay nội dung bản ghi. Chỉ bạn thấy các tín hiệu này, trừ khi bạn cũng chia sẻ với quản trị viên không gian làm việc. Guard có thể bỏ sót hoạt động và không cách ly hoạt động trong sandbox của hệ điều hành.",
+  "tui.guard.optional_safety_details": "Không tính các phiên riêng tư và tạm thời. Phiên làm việc bắt đầu theo cách thủ công chỉ được tính sau khi bạn kết thúc phiên. Không tải lên mã, lệnh, đường dẫn tệp, thông tin xác thực hay nội dung bản ghi. Chỉ bạn thấy các tín hiệu này, trừ khi bạn cũng chia sẻ với quản trị viên không gian làm việc. Guard có thể bỏ sót hoạt động và không phải là cơ chế sandbox cấp hệ điều hành.",
   "tui.guard.optional_safety_allow": "Chia sẻ tín hiệu an toàn",
   "tui.guard.optional_safety_skip": "Giữ cài đặt hiện tại",
   "tui.guard.optional_ai_title": "Cho phép thêm bước đánh giá bằng AI?",

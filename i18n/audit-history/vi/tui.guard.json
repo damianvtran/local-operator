@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.guard",
-  "history_sha256": "4468a74feef6997307279a27bee3a606227259677c252b4d19dc57d6edfdb5aa",
+  "history_sha256": "f20780fd9399e07cf60d3977018285160423ee604b582402d405095f685d2c1f",
   "entries": [
     {
       "locale": "vi",
@@ -1419,6 +1419,128 @@
           "prior94_plus_optional22": "77af0a6fffd8a6edb5fb976cbc293763111dfb69a3a9fcca9f390a9730509cb5"
         },
         "provenance_check": "All 16 manifest pins match; original translator objects verified by cohort against frozen history. Reconstructed 94- and 116-key targets match prior target hashes. The 114-key safety row pins English, not a target hash; combined target pinned by freeze."
+      }
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "0393c31580bbf474f6c24167ee6416461be61fae",
+      "merged_base": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d",
+      "round": 1,
+      "date": "2026-12-19",
+      "scope": "#5306 integration i18n audit 1: independent delta audit of the 22 PR-added tui.guard.optional_* keys on the integrated 168-key file. The 146 main keys are byte-identical to origin/main (en, context, target) and carry main's passing receipts. No source or target edits.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "63129d69a883b3ef73df872251a5be0bc76e2fb2773a6c6ad64f58c53e2e2d73",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "93e789d6968e33890f967c27c38aff5b6939a1ebb5707e06b3eeaf583c03b164",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "50d9a839103b0283d55062b2325ce9e209853fe78bf840ef84146a8070ca1960",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "Existing translators only; no new translation. optional22: i18n-translator sessions 0f861a9fc876 and cabc0663729e. main146: as recorded in origin/main tui.guard receipts.",
+        "model": "optional22: openai/gpt-6.3-astra; main146: as recorded in origin/main receipts",
+        "date": "optional22: 2026-12-15; no new translation date"
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team)",
+        "session": "e0879437ff39",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "actual_model_source": "session header of the auditing session",
+        "independent_from_translator_sessions": [
+          "0f861a9fc876",
+          "cabc0663729e"
+        ],
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "details": [
+        {
+          "id": "VI-M1",
+          "severity": "MINOR",
+          "key": "tui.guard.optional_safety_details",
+          "current": "Guard có thể bỏ sót hoạt động và không cách ly hoạt động trong sandbox của hệ điều hành.",
+          "detail": "Can read as “does not isolate activity inside the OS sandbox”; English is a plain disclaimer that Guard is not OS sandboxing. Main's identical-English body already says “Đây không phải cơ chế sandbox cấp hệ điều hành.”",
+          "replacement": "Guard có thể bỏ sót hoạt động và không phải là cơ chế sandbox cấp hệ điều hành."
+        }
+      ],
+      "note": "#5306 integration audit 1: 22 optional_* keys on the 168-key file; 146 main keys byte-identical to main and carried. Consent, both-on rule and stop copy accurate. 0 blocker/major; MINOR VI-M1 sandbox disclaimer wording.",
+      "verification": {
+        "reviewed_messages": 22,
+        "carried_unchanged": 146,
+        "carry_proof": "146 en/context/target values equal origin/main f36b364735bf (tui.guard unchanged since d21f4fbc4ab6); main's last receipt is passed against en fc4b64cb2c87.",
+        "mechanical": "check.py --audit-base origin/main ok (catalogues consistent). Placeholders {org}/{device}, /guard, Local Operator, Console, Guard, Radient, OpenRouter, InferenceNet, DeepSeek V4.1 Flash 1214 (FP8) and 14 preserved; no bidi/control chars (fr U+202F before : and ? only); vi NFC; no plural/select arms.",
+        "fit": "tests/unit/guard/test_guard_choices_tui.py 21/21 passed (native 80x24 keyboard card flow, 8 locales). optional_ai_summary wrap(69) = 9/10 lines.",
+        "semantic": "Each of the 22 values read against English, context notes, glossary and locale guide: voluntary/separate choices, both-on requirement, new-activity-only, workspace global-processing condition, rounded counts, private advice, US inference, zero retention/no training, Radient pays, stop/withdraw scope, no deletion promise."
+      }
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.guard",
+      "status": "passed",
+      "reviewed_head": "0393c31580bbf474f6c24167ee6416461be61fae",
+      "merged_base": "d21f4fbc4ab6e823a25a54335fc5bb400afd714d",
+      "round": 2,
+      "date": "2026-12-19",
+      "scope": "#5306 i18n audit 2 (Wave 2 focused delta): only tui.guard.optional_safety_details, changed by the Wave 1 remediation in the uncommitted working tree on 0393c31580bb; retest VI-M1 (MINOR) resolved. Other 167 entries byte-identical to the Wave 1-audited target 50d9a839103b and carry Wave 1. No source or target edits.",
+      "source_path": "local_operator/i18n/catalogues/en/tui.guard.json",
+      "source_sha256": "63129d69a883b3ef73df872251a5be0bc76e2fb2773a6c6ad64f58c53e2e2d73",
+      "context_path": "local_operator/i18n/catalogues/en/tui.guard.context.json",
+      "context_sha256": "93e789d6968e33890f967c27c38aff5b6939a1ebb5707e06b3eeaf583c03b164",
+      "target_path": "local_operator/i18n/catalogues/vi/tui.guard.json",
+      "target_sha256": "f5d0dc4de106ca7468292dd57842ac7334be3f74a58fa113f0ca06620238d821",
+      "glossary_path": "i18n/glossary.md",
+      "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+      "style_guide_path": "i18n/style-guides/vi.md",
+      "style_guide_sha256": "99eed3b6f9b619f9eb7fb00e4ffc8963df0adaea29891dfa3aefc58d658eba51",
+      "translator": {
+        "agent": "i18n-translator (lopdev team): #5306 Wave 1 remediation of the single key below, as described in the manager's brief (session id not supplied to the auditor). Original optional22: sessions 0f861a9fc876 and cabc0663729e.",
+        "model": "remediation: not supplied to the auditor; optional22: openai/gpt-6.3-astra",
+        "date": "remediation 2026-12-19 (uncommitted working tree); optional22 2026-12-15"
+      },
+      "independent": true,
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team), Wave 2 focused delta",
+        "session": "3519208ea086",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-19",
+        "fallback": "none observed",
+        "actual_model_source": "session header of the auditing session",
+        "independent_from_translator_sessions": [
+          "0f861a9fc876",
+          "cabc0663729e"
+        ],
+        "independent_from_wave1_auditor_session": "e0879437ff39",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "details": [
+        {
+          "id": "VI-M1",
+          "severity": "MINOR",
+          "status": "resolved",
+          "key": "tui.guard.optional_safety_details",
+          "current": "Guard có thể bỏ sót hoạt động và không phải là cơ chế sandbox cấp hệ điều hành.",
+          "detail": "Final sentence equals the Wave 1 replacement; rest of the value byte-unchanged. Now a plain disclaimer that Guard is not OS-level sandboxing (no 'does not isolate inside the OS sandbox' misreading), aligned with main's identical-English safety_offer_details_body «Đây không phải cơ chế sandbox cấp hệ điều hành»."
+        }
+      ],
+      "note": "#5306 i18n audit 2: VI-M1 resolved. optional_safety_details ends «… và không phải là cơ chế sandbox cấp hệ điều hành», a plain not-OS-sandboxing disclaimer matching main's safety body. Other sentences unchanged. 21/21 card tests. 0 blocker/major.",
+      "verification": {
+        "reviewed_messages": 1,
+        "carried_unchanged": 167,
+        "retest": "VI-M1 (MINOR) resolved",
+        "mechanical": "check.py --audit-base origin/main EXIT=0 (297 files, catalogues consistent). Only the fixed key differs from HEAD; other 167 values byte-identical to the Wave 1-audited target. Guard/Radient/OpenRouter/InferenceNet/DeepSeek V4.1 Flash 1214 (FP8) intact; no placeholders/plural arms; NFC; no bidi/control chars.",
+        "fit": "tests/unit/guard/test_guard_choices_tui.py 21/21 passed (-n 0, isolated HOME/config, 110.96s; native 80x24 keyboard card flow, 8 locales). Painted frames inspected: Allow shown, nothing clipped. optional_safety_details wrap(69) = 6 lines (scrollable details; en 5).",
+        "deferred_not_worsened": "RU-GSIG, RU-N1, RU-N2, FR-N1, ES-N1, ES-N2: their keys are byte-unchanged since Wave 1.",
+        "semantic": "Read against current English: private/temporary sessions excluded; manual sessions count only after you finish them; no code/commands/paths/credentials/transcript text uploaded; only you see signals unless also shared with workspace admins; can miss activity; not OS sandboxing. Natural vi, no stray «bạn» padding; glossary phiên/không gian làm việc/bản ghi."
       }
     }
   ]
