@@ -33,6 +33,7 @@ from typing import Any, Literal
 
 from local_operator.clients._http import scrub_secrets
 from local_operator.computer_use.dual_process import (
+    DESKTOP_CONTEXT_TTL_S,
     HEAD_START_CAP_S,
     REFLEX_SKIP_S2_CONFIDENCE,
     DesktopContextCache,
@@ -42,11 +43,13 @@ from local_operator.computer_use.dual_process import (
     ReflexRouteBench,
     TurnActionLedger,
     classify_launch_track,
+    deterministic_ack_step,
     evaluate_reflex_safety,
     execute_safe_reflex_action,
     initial_ack_step,
     invoke_reflex_model,
     mint_receipt_id,
+    snapshot_grounding,
 )
 from local_operator.computer_use.hud_tool import (
     HUD_STEP_MAX_CHARS,
@@ -311,22 +314,20 @@ class ComputerSession(Session):
         return bool(self._computer_config_section().get("serial_headstart", False))
 
     def _schedule_context_prewarm(self) -> None:
-        """Kick off a non-blocking background prewarm of DesktopContextCache."""
+        """Kick off a non-blocking background prewarm of DesktopContextCache.
+
+        The cache's single-flight prewarm task is created synchronously (not from a
+        wrapper task that has not run yet) so a first turn arriving before the loop
+        next yields can still join it. The cache owns and cancels it in ``aclose()``.
+        """
         cache = self._desktop_context_cache
         if cache is None or self._disposed:
             return
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             return
-
-        async def _run_prewarm() -> None:
-            with contextlib.suppress(Exception):
-                await cache.prewarm()
-
-        task = loop.create_task(_run_prewarm())
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        cache.start_prewarm()
 
     # -- Model tier resolution -----------------------------------------------
 
@@ -741,7 +742,7 @@ class ComputerSession(Session):
     async def _emit_initial_hud_ack(
         self,
         utterance: str,
-        snapshot: FrontmostContextSnapshot,
+        snapshot: FrontmostContextSnapshot | None,
         *,
         turn_id: str,
         generation: int,
@@ -751,11 +752,21 @@ class ComputerSession(Session):
         Awaits ``self._emit`` directly instead of scheduling a fire-and-forget task
         so subscribers / Desktop SSE bridges receive the ack immediately (<1 ms)
         before synchronous tier lookup or ``super().prompt()`` setup runs.
+
+        ``snapshot`` is whatever the desktop cache already holds (``None`` on a
+        session's first turn), never a fresh probe: the ack must not wait on
+        desktop I/O. An app name is used only from a companion-available snapshot.
         """
+        app_name: str | None = None
+        aida_name: str | None = None
+        if snapshot is not None:
+            aida_name = snapshot.aida_name
+            if snapshot.companion_available:
+                app_name = snapshot.app_name
         step = initial_ack_step(
             utterance,
-            app_name=snapshot.app_name,
-            aida_name=snapshot.aida_name,
+            app_name=app_name,
+            aida_name=aida_name,
         )
         clean_step = self._scrub_hud_value(step, max_chars=HUD_STEP_MAX_CHARS)
         event = ComputerHudDisplayEvent(
@@ -904,13 +915,27 @@ class ComputerSession(Session):
             if decision is None or generation != self._computer_turn_generation or abort.aborted:
                 return
 
+            # Deterministic grounding gate: correctness must not depend on the model
+            # obeying the "not observed yet" prompt line. Text drawn from a snapshot
+            # that never observed the frontmost app and the roster may be a confident
+            # falsehood ("no app is open" while Chrome is frontmost), so it can
+            # neither end the turn nor reach the HUD, whatever the intent class.
+            grounding = snapshot_grounding(snapshot)
+            grounded = grounding["frontmost"] and grounding["roster"]
+
             # Emit fast System-1 HUD cue immediately when still current generation
             # and System 2 has not already started visible output.
             if decision.intent_class == "delegate_or_plan":
                 if not self._turn_visible_output_started:
-                    step = decision.hud_step or "Thinking…"
+                    if grounded:
+                        step = decision.hud_step or "Thinking…"
+                        text = decision.hud_text
+                    else:
+                        # Same rule as an ungrounded instant answer: ack copy only.
+                        step = deterministic_ack_step(utterance, snapshot.aida_name)
+                        text = ""
                     self.emit_hud_display(
-                        text=decision.hud_text,
+                        text=text,
                         state="ack",
                         step=step,
                         speak=False,
@@ -929,11 +954,32 @@ class ComputerSession(Session):
                         generation=generation,
                         ts_ms=time.time_ns() // 1_000_000,
                         intent_class="instant_answer",
-                        status="succeeded",
+                        status="succeeded" if grounded else "refused_safety",
                         action_kind="hud_answer",
-                        hud_text=decision.hud_text,
+                        hud_text=decision.hud_text if grounded else None,
+                        error=None if grounded else "ungrounded_desktop_snapshot",
                     )
                 )
+                if not grounded:
+                    # System 2 answers. Show only neutral ack copy (never the reflex
+                    # hud_text or hud_step, either of which may carry the falsehood),
+                    # and never regress a HUD System 2 has already started driving.
+                    async with self._action_gate:
+                        if (
+                            generation == self._computer_turn_generation
+                            and not self._turn_visible_output_started
+                        ):
+                            self.emit_hud_display(
+                                text="",
+                                state="ack",
+                                step=deterministic_ack_step(utterance, snapshot.aida_name),
+                                speak=False,
+                                mode="replace",
+                                source="system1",
+                                turn_id=turn_id,
+                                generation=generation,
+                            )
+                    return
                 eligible_skip = (
                     allow_skip_system2
                     and not decision.needs_system2
@@ -1273,7 +1319,22 @@ class ComputerSession(Session):
         messages_before_turn = len(self._context.messages)
 
         try:
-            # 2. Fast status-only cached desktop snapshot + zero-I/O tier lookup.
+            # 2. Always emit the deterministic <=5 ms local HUD ack FIRST, from the
+            #    cache's already-held snapshot (None on a fresh session -> "On it…").
+            #    It must not wait on desktop I/O (a cold status probe pushed it to
+            #    329 ms live), tier lookup, or any LLM work; never a final answer.
+            cache = self._desktop_context_cache
+            await self._emit_initial_hud_ack(
+                text,
+                # App identity older than the status TTL is dropped: the user may
+                # have switched apps since, and the ack must not name the wrong one.
+                cache.peek(max_age_s=DESKTOP_CONTEXT_TTL_S) if cache is not None else None,
+                turn_id=turn_id,
+                generation=generation,
+            )
+
+            # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
+            #    rather than racing it) + zero-I/O tier lookup.
             controller = getattr(self, "_computer_worker", None)
             active_worker_id: str | None = None
             active_worker_goal: str | None = None
@@ -1283,7 +1344,6 @@ class ComputerSession(Session):
                         active_worker_id = str(row.get("worker_id") or "") or None
                         active_worker_goal = str(row.get("goal") or "") or None
                         break
-            cache = self._desktop_context_cache
             if cache is not None:
                 snapshot = await cache.snapshot(
                     active_worker_id=active_worker_id,
@@ -1303,15 +1363,6 @@ class ComputerSession(Session):
                     aida_name=None,
                     companion_available=False,
                 )
-            # 3. Always emit deterministic <=5 ms local HUD ack BEFORE tier lookup
-            #    or any LLM work (avoids cold AuthStore SQLite open delaying first ack;
-            #    never a deterministic final answer or OS action).
-            await self._emit_initial_hud_ack(
-                text,
-                snapshot,
-                turn_id=turn_id,
-                generation=generation,
-            )
 
             tiers = self.resolve_model_tiers()
 

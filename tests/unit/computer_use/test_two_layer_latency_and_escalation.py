@@ -8,6 +8,7 @@ import json
 import os
 import time
 import weakref
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -16,9 +17,19 @@ import pytest
 from pydantic import ValidationError
 
 from local_operator.computer_use import state as computer_state
+from local_operator.computer_use.backend import (
+    ComputerHostError,
+    ComputerHostUnreachable,
+)
 from local_operator.computer_use.dual_process import (
+    DESKTOP_CONTEXT_TTL_S,
+    DESKTOP_PREWARM_STATUS_CAP_S,
+    DESKTOP_STATUS_CAP_S,
+    REFLEX_SYSTEM_PROMPT,
     DesktopContextCache,
     FrontmostContextSnapshot,
+    build_reflex_user_prompt,
+    snapshot_grounding,
 )
 from local_operator.computer_use.protocol import (
     HostStatusResult,
@@ -155,7 +166,9 @@ async def test_desktop_context_cache_split(isolated_env: Path) -> None:
         async def status(self, **_kw: Any) -> HostStatusResult:
             await asyncio.sleep(0.002)
             if fail_status[0]:
-                raise TimeoutError("status unavailable")
+                # A real probe failure (not a slow answer, which keeps a
+                # just-observed snapshot grounded) must fail closed.
+                raise ComputerHostUnreachable("status unavailable")
             return _make_status(
                 "com.apple.Notes",
                 secure_input=status_secure[0],
@@ -2796,6 +2809,9 @@ async def test_reflex_preempt_scoped_strictly_to_parallel_computer_reflex_turns(
         cs_preempts.clear()
         cs_s2_entered.clear()
         cs_s2_release.clear()
+        # Re-seed: the reflex may only end the turn on a grounded snapshot, and the
+        # seed above can outlive the 1.5 s TTL on a loaded CI worker.
+        cs._desktop_context_cache.seed(live_snap)
         await asyncio.wait_for(cs.prompt("What is 6 times 7?"), timeout=5.0)
 
         assert len(cs_preempts) == 1
@@ -2825,3 +2841,623 @@ async def test_reflex_preempt_scoped_strictly_to_parallel_computer_reflex_turns(
     finally:
         cs_s2_release.set()
         await cs.dispose()
+
+
+# ---------------------------------------------------------------------------
+# System 1 grounding: unknown desktop facts never become a final reflex answer,
+# and the first HUD ack never waits on desktop I/O.
+# ---------------------------------------------------------------------------
+
+
+def _snap(
+    *,
+    companion_available: bool = True,
+    app_id: str | None = "com.google.Chrome",
+    app_name: str | None = "Google Chrome",
+    running_apps: tuple[tuple[str, str], ...] = (
+        ("com.google.Chrome", "Google Chrome"),
+        ("com.apple.finder", "Finder"),
+    ),
+    apps_age_ms: int | None = 120,
+) -> FrontmostContextSnapshot:
+    return FrontmostContextSnapshot(
+        captured_at_ms=int(time.time() * 1000),
+        focus_epoch=1,
+        app_id=app_id,
+        app_name=app_name,
+        window_title=None,
+        secure_input=False,
+        running_apps=running_apps,
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name=None,
+        companion_available=companion_available,
+        apps_age_ms=apps_age_ms,
+    )
+
+
+#: The shape DesktopContextCache.snapshot() returns when the companion is
+#: unreachable or the status probe misses its cap (the live turn-1 failure).
+_EMPTY_UNAVAILABLE = _snap(
+    companion_available=False,
+    app_id=None,
+    app_name=None,
+    running_apps=(),
+    apps_age_ms=None,
+)
+
+
+def test_reflex_prompt_renders_unobserved_desktop_as_unknown() -> None:
+    frontmost_only = _snap(app_name=None, running_apps=(), apps_age_ms=None)
+    for snap in (_EMPTY_UNAVAILABLE, _snap(app_id=None, app_name=None), frontmost_only):
+        rendered = build_reflex_user_prompt("What app is currently open?", snap)
+        assert "Running apps: none" not in rendered
+        assert "(none)" not in rendered
+    empty = build_reflex_user_prompt("What app is currently open?", _EMPTY_UNAVAILABLE)
+    assert "Desktop context: not observed yet." in empty
+    assert "set needs_system2=true" in empty
+    assert "Running apps: not loaded yet" in empty
+    assert "Frontmost app" not in empty
+
+    # Frontmost observed, roster not loaded: the id is a fact, the roster is not.
+    partial = build_reflex_user_prompt("What app is open?", frontmost_only)
+    assert "Frontmost app: com.google.Chrome" in partial
+    assert "not observed yet" not in partial
+    assert "Running apps: not loaded yet" in partial
+
+    grounded = build_reflex_user_prompt("What app is open?", _snap())
+    assert "Frontmost app: Google Chrome (com.google.Chrome)" in grounded
+    assert "Running apps: Google Chrome(com.google.Chrome), Finder(com.apple.finder)" in grounded
+    assert "not observed yet" not in grounded and "not loaded yet" not in grounded
+
+    # A roster longer than the rendered slice is marked partial, never "N apps".
+    many = tuple((f"com.example.app{i}", f"App{i}") for i in range(12))
+    truncated = build_reflex_user_prompt("How many apps are running?", _snap(running_apps=many))
+    assert "Running apps (partial, first 8; do not count): App0(com.example.app0)" in truncated
+    assert "App8(" not in truncated
+
+    # The system prompt tells the model what the markers mean, and that an
+    # explicit tool request is never an instant answer.
+    assert "not observed yet" in REFLEX_SYSTEM_PROMPT
+    assert "never an instant_answer" in REFLEX_SYSTEM_PROMPT
+
+
+def test_snapshot_grounding_truth_table() -> None:
+    assert snapshot_grounding(_snap(companion_available=False)) == {
+        "frontmost": False,
+        "roster": False,
+    }
+    assert snapshot_grounding(_snap(app_id=None, app_name=None)) == {
+        "frontmost": False,
+        "roster": True,
+    }
+    assert snapshot_grounding(_snap(app_id="  ")) == {"frontmost": False, "roster": True}
+    assert snapshot_grounding(_snap(running_apps=(), apps_age_ms=None)) == {
+        "frontmost": True,
+        "roster": False,
+    }
+    # A "loaded" but empty roster is not evidence that nothing runs.
+    assert snapshot_grounding(_snap(running_apps=(), apps_age_ms=50))["roster"] is False
+    assert snapshot_grounding(_snap()) == {"frontmost": True, "roster": True}
+    assert snapshot_grounding(_EMPTY_UNAVAILABLE) == {"frontmost": False, "roster": False}
+
+
+class _ScriptedDesktopCache:
+    """Stand-in for DesktopContextCache: fixed snapshot, optional slow probe."""
+
+    def __init__(
+        self,
+        snap: FrontmostContextSnapshot,
+        *,
+        delay_s: float = 0.0,
+        peeked: FrontmostContextSnapshot | None = None,
+    ) -> None:
+        self.snap = snap
+        self.delay_s = delay_s
+        self.peeked = peeked
+        self.snapshot_done_at: float | None = None
+
+    def peek(self, **_kw: Any) -> FrontmostContextSnapshot | None:
+        return self.peeked
+
+    async def snapshot(self, **_kw: Any) -> FrontmostContextSnapshot:
+        await asyncio.sleep(self.delay_s)
+        self.snapshot_done_at = time.perf_counter()
+        return self.snap
+
+    def start_prewarm(self, **_kw: Any) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+_REFLEX_TIERS = ResolvedModelTiers(
+    large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+    mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+    mini=TierTarget("anthropic", "claude-haiku-4-5-20251001", source="same_provider"),
+)
+
+_FALSE_REFLEX_TEXT = "No app is currently running"
+
+
+def _grounding_session(
+    isolated_env: Path,
+    name: str,
+    *,
+    s2_delay_s: float,
+    reflex_body: dict[str, Any] | None = None,
+) -> tuple[ComputerSession, dict[str, Any]]:
+    """ComputerSession whose reflex confidently answers and whose S2 answers after a delay."""
+    sdir = isolated_env / "sessions" / name
+    sdir.mkdir(parents=True)
+    seen: dict[str, Any] = {"s2_calls": 0, "reflex_prompts": []}
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        if getattr(request, "purpose", "") == "computer_reflex":
+            seen["reflex_prompts"].append(request.messages[-1].content[0].text)
+            body = reflex_body or {
+                "intent_class": "instant_answer",
+                "action_kind": "hud_answer",
+                "confidence": 0.97,
+                "needs_system2": False,
+                "hud_step": "No app open",
+                "hud_text": _FALSE_REFLEX_TEXT,
+            }
+            yield StreamStartEvent()
+            yield StreamTextDelta(delta=json.dumps(body))
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        seen["s2_calls"] += 1
+        deadline = time.perf_counter() + s2_delay_s
+        while time.perf_counter() < deadline:
+            if signal is not None and signal.aborted:
+                return
+            await asyncio.sleep(0.005)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Google Chrome is frontmost.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(isolated_env),
+    )
+    cs._tier_resolver.resolve = lambda *a, **kw: _REFLEX_TIERS  # type: ignore[method-assign]
+    return cs, seen
+
+
+async def _install_cache(cs: ComputerSession, cache: Any) -> None:
+    real = cs._desktop_context_cache
+    cs._desktop_context_cache = cache
+    if real is not None:
+        await real.aclose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "ungrounded",
+    [
+        _EMPTY_UNAVAILABLE,
+        _snap(running_apps=(), apps_age_ms=None),  # frontmost known, roster not loaded
+        _snap(app_id=None, app_name=None),  # roster loaded, frontmost unknown
+    ],
+    ids=["companion_unavailable", "roster_missing", "frontmost_missing"],
+)
+async def test_ungrounded_instant_answer_never_short_circuits_system2(
+    isolated_env: Path, ungrounded: FrontmostContextSnapshot
+) -> None:
+    # S2 is slow enough that the old gate would have aborted it pre-output.
+    cs, seen = _grounding_session(isolated_env, "ungrounded_ia", s2_delay_s=0.4)
+    await _install_cache(cs, _ScriptedDesktopCache(ungrounded))
+    huds: list[ComputerHudDisplayEvent] = []
+    cs.subscribe(lambda ev: huds.append(ev) if isinstance(ev, ComputerHudDisplayEvent) else None)
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        assert seen["s2_calls"] == 1
+        last = cs._context.messages[-1]
+        assert isinstance(last, Message) and last.text == "Google Chrome is frontmost."
+        assert not any(_FALSE_REFLEX_TEXT in ev.text for ev in huds)
+        assert not any(ev.step == "No app open" for ev in huds)
+        assert not any(ev.source == "system1" and ev.state == "done" for ev in huds)
+        # Lane 1 still ran and handed off with neutral ack copy only.
+        assert len(seen["reflex_prompts"]) == 1
+        s1_after_reflex = [ev for ev in huds if ev.source == "system1"][1:]
+        assert [(ev.state, ev.text, ev.step) for ev in s1_after_reflex] == [
+            ("ack", "", "Thinking…")
+        ]
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_grounded_instant_answer_still_short_circuits_system2(isolated_env: Path) -> None:
+    cs, seen = _grounding_session(isolated_env, "grounded_ia", s2_delay_s=2.0)
+    await _install_cache(cs, _ScriptedDesktopCache(_snap()))
+    huds: list[ComputerHudDisplayEvent] = []
+    cs.subscribe(lambda ev: huds.append(ev) if isinstance(ev, ComputerHudDisplayEvent) else None)
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        last = cs._context.messages[-1]
+        assert isinstance(last, Message) and last.text == _FALSE_REFLEX_TEXT
+        done = [ev for ev in huds if ev.source == "system1" and ev.state == "done"]
+        assert [ev.text for ev in done] == [_FALSE_REFLEX_TEXT]
+        assert "Running apps: Google Chrome(com.google.Chrome)" in seen["reflex_prompts"][0]
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_first_hud_ack_does_not_wait_on_desktop_snapshot(isolated_env: Path) -> None:
+    cs, _seen = _grounding_session(isolated_env, "ack_first", s2_delay_s=0.0)
+    slow = _ScriptedDesktopCache(_EMPTY_UNAVAILABLE, delay_s=0.3)
+    await _install_cache(cs, slow)
+    acks: list[tuple[float, ComputerHudDisplayEvent]] = []
+    cs.subscribe(
+        lambda ev: (
+            acks.append((time.perf_counter(), ev))
+            if isinstance(ev, ComputerHudDisplayEvent) and ev.state == "ack"
+            else None
+        )
+    )
+    try:
+        t0 = time.perf_counter()
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        first_ts, first = acks[0]
+        assert slow.snapshot_done_at is not None
+        assert first_ts < slow.snapshot_done_at
+        assert (first_ts - t0) * 1000.0 < 50.0
+        assert first.step == "On it…"  # nothing cached yet -> no app name guessed
+
+        # A cached snapshot labels the ack without any probe.
+        acks.clear()
+        slow.peeked = _snap()
+        t1 = time.perf_counter()
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        assert acks[0][1].step == "Checking Google Chrome…"
+        assert (acks[0][0] - t1) * 1000.0 < 50.0
+
+        # A cached-but-unavailable snapshot never names an app.
+        acks.clear()
+        slow.peeked = _snap(companion_available=False)
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        assert acks[0][1].step == "On it…"
+    finally:
+        await cs.dispose()
+
+
+class _SlowCompanion:
+    """Fake helper whose cold status/apps probes outlast the 80 ms turn cap."""
+
+    def __init__(
+        self,
+        *,
+        status_s: float,
+        apps_s: float,
+        status_error: BaseException | None = None,
+    ) -> None:
+        self.status_s = status_s
+        self.apps_s = apps_s
+        self.status_error = status_error
+        self.status_calls = 0
+        self.apps_calls = 0
+
+    async def status(self, **_kw: Any) -> HostStatusResult:
+        self.status_calls += 1
+        await asyncio.sleep(self.status_s)
+        if self.status_error is not None:
+            raise self.status_error
+        return _make_status("com.google.Chrome")
+
+    async def apps(self, **_kw: Any) -> dict[str, Any]:
+        self.apps_calls += 1
+        await asyncio.sleep(self.apps_s)
+        return {
+            "apps": [
+                {"app_id": "com.google.Chrome", "name": "Google Chrome", "frontmost": True},
+                {"app_id": "com.apple.finder", "name": "Finder"},
+            ]
+        }
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio()
+async def test_first_turn_joins_inflight_prewarm_for_grounded_snapshot(isolated_env: Path) -> None:
+    # ~120 ms prewarm: status 90 ms (> the old 80 ms turn cap) + apps 30 ms.
+    cs, seen = _grounding_session(isolated_env, "first_turn_join", s2_delay_s=2.0)
+    companion = _SlowCompanion(status_s=0.09, apps_s=0.03)
+    await _install_cache(
+        cs,
+        DesktopContextCache(
+            config_dir=isolated_env, session_id="first-turn-join", client=cast(Any, companion)
+        ),
+    )
+    cs._schedule_context_prewarm()  # what ComputerSession.__init__ does on a live loop
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        rendered = seen["reflex_prompts"][0]
+        assert "Frontmost app: Google Chrome (com.google.Chrome)" in rendered
+        assert (
+            "Running apps: Google Chrome(com.google.Chrome), Finder(com.apple.finder)" in rendered
+        )
+        assert "not observed yet" not in rendered
+        # The turn joined the prewarm's probe instead of racing a second one.
+        assert companion.status_calls == 1
+        # Grounded -> the (scripted) reflex answer may end the turn.
+        last = cs._context.messages[-1]
+        assert isinstance(last, Message) and last.text == _FALSE_REFLEX_TEXT
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_prewarm_join_is_bounded_and_never_stacks_a_second_probe(isolated_env: Path) -> None:
+    companion = _SlowCompanion(status_s=0.2, apps_s=1.0)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="join-bound", client=cast(Any, companion)
+    )
+    try:
+        assert cache.peek() is None
+        # Single-flight: concurrent prewarms share one probe.
+        first = asyncio.create_task(cache.prewarm())
+        second = asyncio.create_task(cache.prewarm())
+        await asyncio.sleep(0)
+        t0 = time.perf_counter()
+        snap = await cache.snapshot()
+        elapsed = time.perf_counter() - t0
+        # Status landed (200 ms) but the roster is still loading at the cap.
+        assert elapsed < DESKTOP_PREWARM_STATUS_CAP_S + 0.15
+        assert snap.companion_available is True and snap.app_id == "com.google.Chrome"
+        assert snapshot_grounding(snap) == {"frontmost": True, "roster": False}
+        assert companion.status_calls == 1
+        peeked = cache.peek()
+        assert peeked is not None and peeked.app_id == "com.google.Chrome"
+        await asyncio.gather(first, second)
+        assert companion.status_calls == 1 and companion.apps_calls == 1
+    finally:
+        await cache.aclose()
+
+    # Prewarm status slower than the cap: bounded wait, fail closed, no second probe.
+    stuck = _SlowCompanion(status_s=1.0, apps_s=0.01)
+    cache2 = DesktopContextCache(
+        config_dir=isolated_env, session_id="join-timeout", client=cast(Any, stuck)
+    )
+    try:
+        warm = asyncio.create_task(cache2.prewarm(status_cap_s=2.0))
+        await asyncio.sleep(0)
+        t0 = time.perf_counter()
+        snap2 = await cache2.snapshot()
+        elapsed2 = time.perf_counter() - t0
+        assert elapsed2 < DESKTOP_PREWARM_STATUS_CAP_S + 0.15
+        assert snap2.companion_available is False
+        assert snapshot_grounding(snap2) == {"frontmost": False, "roster": False}
+        assert stuck.status_calls == 1
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
+    finally:
+        await cache2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Round-1 remediation: a slow probe is not an absent desktop (MAJOR-1), the
+# ungrounded delegate ack (MINOR-1), stale peek labels (MINOR-2) and no work
+# after close (MINOR-3).
+# ---------------------------------------------------------------------------
+
+
+def _stale_grounded_cache(
+    companion: _SlowCompanion, session_id: str, cfg: Path
+) -> DesktopContextCache:
+    """A cache that observed Chrome + roster earlier, now past the status TTL."""
+    cache = DesktopContextCache(config_dir=cfg, session_id=session_id, client=cast(Any, companion))
+    cache.seed(_snap())
+    cache._status_mono -= DESKTOP_CONTEXT_TTL_S + 0.5
+    return cache
+
+
+def test_per_turn_status_cap_sits_above_measured_probe_max() -> None:
+    # Live per-turn status(): 4.1-79.2 ms plus timeouts at 109-115 ms.
+    assert DESKTOP_STATUS_CAP_S >= 0.2
+    assert DESKTOP_STATUS_CAP_S == DESKTOP_PREWARM_STATUS_CAP_S
+
+
+@pytest.mark.asyncio()
+# Probes slower than the old 80 ms cap, with headroom under the 250 ms cap for
+# loaded CI hosts (the cap value itself is pinned by the test above).
+@pytest.mark.parametrize("status_s", [0.09, 0.15], ids=["90ms", "150ms"])
+async def test_slow_status_probe_stays_grounded_and_system1_answers(
+    isolated_env: Path, status_s: float
+) -> None:
+    cs, seen = _grounding_session(
+        isolated_env, f"slow_probe_{int(status_s * 1000)}", s2_delay_s=3.0
+    )
+    companion = _SlowCompanion(status_s=status_s, apps_s=0.01)
+    await _install_cache(cs, _stale_grounded_cache(companion, "slow-probe", isolated_env))
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        assert companion.status_calls == 1
+        rendered = seen["reflex_prompts"][0]
+        assert "Frontmost app: Google Chrome (com.google.Chrome)" in rendered
+        assert "not observed yet" not in rendered and "not loaded yet" not in rendered
+        last = cs._context.messages[-1]
+        assert isinstance(last, Message) and last.text == _FALSE_REFLEX_TEXT  # S1 ended it
+        assert seen["s2_calls"] in (0, 1)  # S2 may have started; it never answered
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_never_grounded_cache_probes_with_turn_cap(isolated_env: Path) -> None:
+    # No prewarm in flight and a 120 ms probe: the old 80 ms cap returned empty.
+    companion = _SlowCompanion(status_s=0.12, apps_s=0.01)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="never-grounded", client=cast(Any, companion)
+    )
+    try:
+        snap = await cache.snapshot()
+        assert snap.companion_available is True and snap.app_id == "com.google.Chrome"
+        assert snapshot_grounding(snap)["frontmost"] is True
+        assert cache._apps_task is not None  # roster refresh scheduled behind it
+    finally:
+        await cache.aclose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("error", "recent", "expect_grounded"),
+    [
+        (None, True, True),  # asyncio timeout at the cap, observation <= TTL old
+        (ComputerHostError("timeout", "slow"), True, True),  # helper-reported timeout
+        (None, False, False),  # timeout but the observation is stale
+        (ComputerHostUnreachable("refused"), True, False),  # connection error
+        (ConnectionRefusedError("refused"), True, False),
+    ],
+    ids=["timeout-recent", "host-timeout-recent", "timeout-stale", "unreachable", "conn-refused"],
+)
+async def test_probe_timeout_keeps_recent_observation_but_failure_downgrades(
+    isolated_env: Path,
+    error: BaseException | None,
+    recent: bool,
+    expect_grounded: bool,
+) -> None:
+    status_s = 0.01 if error is not None else 1.0  # 1.0 s > cap -> asyncio timeout
+    companion = _SlowCompanion(status_s=status_s, apps_s=0.01, status_error=error)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="probe-fail", client=cast(Any, companion)
+    )
+    try:
+        cache.seed(_snap())
+        if not recent:
+            cache._status_mono -= DESKTOP_CONTEXT_TTL_S + 0.5
+        t0 = time.perf_counter()
+        # force_refresh reaches the probe even inside the TTL (as a focus-epoch
+        # advance does); a stale observation reaches it without forcing.
+        snap = await cache.snapshot(force_refresh=recent)
+        assert time.perf_counter() - t0 < DESKTOP_STATUS_CAP_S + 0.2
+        assert companion.status_calls == 1
+        grounding = snapshot_grounding(snap)
+        assert snap.companion_available is expect_grounded
+        assert grounding == {"frontmost": expect_grounded, "roster": expect_grounded}
+    finally:
+        await cache.aclose()
+
+
+@pytest.mark.asyncio()
+async def test_live_status_probe_is_single_flight(isolated_env: Path) -> None:
+    companion = _SlowCompanion(status_s=0.1, apps_s=0.01)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="single-flight", client=cast(Any, companion)
+    )
+    try:
+        snaps = await asyncio.gather(*(cache.snapshot(force_refresh=True) for _ in range(3)))
+        assert companion.status_calls == 1
+        assert all(s.companion_available and s.app_id == "com.google.Chrome" for s in snaps)
+        # A cancelled joiner does not cancel the probe another caller shares.
+        cache._status_mono = 0.0
+        loner = asyncio.create_task(cache.snapshot(force_refresh=True))
+        sharer = asyncio.create_task(cache.snapshot(force_refresh=True))
+        await asyncio.sleep(0.02)
+        loner.cancel()
+        snap = await sharer
+        assert snap.companion_available is True and companion.status_calls == 2
+        assert loner.cancelled()
+    finally:
+        await cache.aclose()
+
+
+@pytest.mark.asyncio()
+async def test_ungrounded_delegate_ack_never_shows_reflex_text(isolated_env: Path) -> None:
+    body = {
+        "intent_class": "delegate_or_plan",
+        "action_kind": "hud_answer",
+        "confidence": 0.9,
+        "needs_system2": True,
+        "hud_step": "No app open",
+        "hud_text": "No app is open right now.",
+    }
+    cs, _seen = _grounding_session(isolated_env, "delegate_ack", s2_delay_s=0.4, reflex_body=body)
+    await _install_cache(cs, _ScriptedDesktopCache(_EMPTY_UNAVAILABLE))
+    huds: list[ComputerHudDisplayEvent] = []
+    cs.subscribe(lambda ev: huds.append(ev) if isinstance(ev, ComputerHudDisplayEvent) else None)
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        s1 = [(ev.state, ev.text, ev.step) for ev in huds if ev.source == "system1"]
+        assert s1 == [("ack", "", "On it…"), ("ack", "", "Thinking…")]
+    finally:
+        await cs.dispose()
+
+    # Grounded: the delegate's own progress copy is still shown.
+    cs2, _ = _grounding_session(isolated_env, "delegate_ack_g", s2_delay_s=0.4, reflex_body=body)
+    await _install_cache(cs2, _ScriptedDesktopCache(_snap()))
+    huds.clear()
+    cs2.subscribe(lambda ev: huds.append(ev) if isinstance(ev, ComputerHudDisplayEvent) else None)
+    try:
+        await asyncio.wait_for(cs2.prompt("What app is currently open?"), timeout=5.0)
+        assert ("ack", "No app is open right now.", "No app open") in [
+            (ev.state, ev.text, ev.step) for ev in huds if ev.source == "system1"
+        ]
+    finally:
+        await cs2.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_stale_peek_never_names_an_app_in_the_first_ack(isolated_env: Path) -> None:
+    companion = _SlowCompanion(status_s=0.01, apps_s=0.01)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="peek", client=cast(Any, companion)
+    )
+    aida = replace(_snap(), aida_name="Jarvis")
+    cache.seed(aida)
+    fresh = cache.peek(max_age_s=DESKTOP_CONTEXT_TTL_S)
+    assert fresh is not None and fresh.app_name == "Google Chrome"
+    cache._status_mono -= DESKTOP_CONTEXT_TTL_S + 0.5
+    stale = cache.peek(max_age_s=DESKTOP_CONTEXT_TTL_S)
+    assert stale is not None and stale.app_name is None and stale.app_id is None
+    assert stale.aida_name == "Jarvis"  # config-derived label survives
+    unbounded = cache.peek()
+    assert unbounded is not None and unbounded.app_name == "Google Chrome"
+
+    cs, _seen = _grounding_session(isolated_env, "stale_peek", s2_delay_s=0.0)
+    await _install_cache(cs, cache)
+    acks: list[ComputerHudDisplayEvent] = []
+    cs.subscribe(
+        lambda ev: (
+            acks.append(ev)
+            if isinstance(ev, ComputerHudDisplayEvent) and ev.state == "ack"
+            else None
+        )
+    )
+    try:
+        await asyncio.wait_for(cs.prompt("What app is currently open?"), timeout=5.0)
+        assert acks[0].step == "On it…"
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_close_during_first_turn_join_leaves_no_background_work(isolated_env: Path) -> None:
+    companion = _SlowCompanion(status_s=0.2, apps_s=0.2)
+    cache = DesktopContextCache(
+        config_dir=isolated_env, session_id="close-mid-join", client=cast(Any, companion)
+    )
+    before = {t for t in asyncio.all_tasks() if not t.done()}
+    cache.start_prewarm()
+    joiner = asyncio.create_task(cache.snapshot())
+    await asyncio.sleep(0.05)  # the turn is now waiting on the prewarm
+    await cache.aclose()
+    snap = await asyncio.wait_for(joiner, timeout=1.0)
+    assert snap.companion_available is False
+    apps_calls_at_close = companion.apps_calls
+    await asyncio.sleep(0.3)
+    leftover = {t for t in asyncio.all_tasks() if not t.done()} - before
+    leftover.discard(asyncio.current_task())  # type: ignore[arg-type]
+    assert leftover == set()
+    assert companion.apps_calls == apps_calls_at_close == 0
+    assert cache._apps_task is None and cache._status_task is None
+    assert cache.start_prewarm() is None
+    assert (await cache.snapshot()).companion_available is False
