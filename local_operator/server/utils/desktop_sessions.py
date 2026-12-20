@@ -4164,6 +4164,7 @@ class DesktopSessionBridge:
         event_type = payload.get("type")
         ephemeral_event = event_type in {
             "computer_hud_display",
+            "computer_turn_settled",
             "computer_worker_escalation",
             "computer_worker_escalation_resolved",
         } or (event_type == "notice" and payload.get("code") in TEAM_RESTORE_NOTICE_CODES)

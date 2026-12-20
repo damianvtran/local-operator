@@ -52,6 +52,7 @@ from local_operator.harness.types import (
     CompactionEndEvent,
     CompactionStartEvent,
     ComputerHudDisplayEvent,
+    ComputerTurnSettledEvent,
     ComputerWorkerEscalationEvent,
     ComputerWorkerEscalationResolvedEvent,
     CustomMessage,
@@ -817,6 +818,7 @@ _EVENT_TYPES: dict[str, type[AgentEvent[Any]]] = {
         RetryEndEvent,
         SupplementProgressEvent,
         ComputerHudDisplayEvent,
+        ComputerTurnSettledEvent,
         ComputerWorkerEscalationEvent,
         ComputerWorkerEscalationResolvedEvent,
     )

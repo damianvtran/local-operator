@@ -120,7 +120,9 @@ def plain_hud_text(text: str, *, max_chars: int = 2 * HUD_TEXT_MAX_CHARS) -> str
     """
     if not text:
         return text
-    text = text[:max_chars]
+    # Private-use characters supplied by a model must never alias the
+    # temporary tokens below (or expand one code span many times).
+    text = text[:max_chars].replace(_MD_SPAN_OPEN, "").replace(_MD_SPAN_CLOSE, "")
     spans: list[str] = []
     out = _hold_code_spans(text, spans)
     out = _MD_IMAGE_RE.sub(r"\1", out)

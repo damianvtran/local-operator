@@ -58,7 +58,9 @@ from local_operator.i18n.keys import wire_computer_hud as hud_copy
 from local_operator.i18n.text import tr
 from local_operator.providers.clients import GoogleClient
 from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+from local_operator.redaction_shapes import REDACTION_MARKER
 from local_operator.session.transcript import Transcript
+from local_operator.variables import VariableStore
 
 _COMPUTER_USE_DIR = Path(__file__).resolve().parents[2] / "local_operator" / "computer_use"
 _VERTEX_MODEL = ModelSpec(provider="google-vertex", model_id="gemini-4-neon")
@@ -79,6 +81,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in list(os.environ):
         if name.startswith(("CMUX_", "LOP_")) or name.endswith("_API_KEY"):
             monkeypatch.delenv(name, raising=False)
+    # Scripted turns need no desktop status probe or background prewarm.
+    monkeypatch.setattr("local_operator.computer_use.session.DesktopContextCache", lambda **_: None)
     return root
 
 
@@ -257,6 +261,8 @@ async def test_failed_system2_turn_shows_a_failure_card(isolated_env: Path) -> N
     sdir = isolated_env / "sessions" / "vertexs2002"
     sdir.mkdir(parents=True)
     cs = _computer_session(sdir, _scripted_stream([_error(_VERTEX_400)]))
+    events: list[Any] = []
+    cs.subscribe(events.append)
     huds, ends = _record(cs)
     try:
         await cs.prompt("How many of those apps have at least one window?")
@@ -264,6 +270,7 @@ async def test_failed_system2_turn_shows_a_failure_card(isolated_env: Path) -> N
     finally:
         await cs.dispose()
 
+    _assert_settled(events, "complete")
     assert "error" in states_at_return
     assert len(ends) == 1 and ends[0].error and "REQUIRED_FIELD_MISSING" in ends[0].error
     terminal = [h for h in huds if h.state in ("done", "delegated", "error")]
@@ -365,6 +372,7 @@ async def test_computer_hud_accepts_the_intent_argument(isolated_env: Path) -> N
         ("Run `ls -la` now", "Run ls -la now"),
         ("``a ` b``", "a ` b"),
         ("`**raw**` stays literal", "**raw** stays literal"),
+        ("`literal` \ue0000\ue001", "literal 0"),
         ('[Docs](https://x.y/z "t") and ![alt](u.png)', "Docs and alt"),
         ("[**bold link**](http://a)", "bold link"),
         ("line1\n- **item**\nline3", "line1\n- item\nline3"),
@@ -491,13 +499,18 @@ async def test_painted_answering_card_is_settled_not_overwritten(isolated_env: P
 
 
 @pytest.mark.asyncio()
-async def test_appended_card_is_settled_whole(isolated_env: Path) -> None:
+@pytest.mark.parametrize(
+    ("prefix", "separator"), [("", " "), (" ", " "), ("\n", "\n"), ("\r\n", "\n")]
+)
+async def test_appended_card_is_settled_whole(
+    isolated_env: Path, prefix: str, separator: str
+) -> None:
     """An ``append`` card settles with everything it showed, not its last piece."""
     sdir = isolated_env / "sessions" / "hudappend01"
     sdir.mkdir(parents=True)
     script = [
         _tool_call("c1", "computer_hud", {"text": "Safari: 3 tabs."}),
-        _tool_call("c2", "computer_hud", {"text": " Notes: 1 window.", "mode": "append"}),
+        _tool_call("c2", "computer_hud", {"text": prefix + "Notes: 1 window.", "mode": "append"}),
         _text("Done."),
     ]
     cs = _computer_session(sdir, _scripted_stream(script))
@@ -507,7 +520,75 @@ async def test_appended_card_is_settled_whole(isolated_env: Path) -> None:
     finally:
         await cs.dispose()
     done = [h.text for h in huds if h.state == "done"]
-    assert done == ["Safari: 3 tabs. Notes: 1 window."]
+    assert done == [f"Safari: 3 tabs.{separator}Notes: 1 window."]
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("state", ["ack", "thinking", "acting", "answering"])
+async def test_settle_only_answering_content_once(isolated_env: Path, state: str) -> None:
+    sdir = isolated_env / "sessions" / "hudstate0001"
+    sdir.mkdir(parents=True)
+    text = "Use `__name__` here." if state == "answering" else "Checking…"
+    script = [
+        _tool_call("c1", "computer_hud", {"text": text, "state": state}),
+        _text("**7** windows are open."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    huds, _ends = _record(cs)
+    try:
+        await cs.prompt("How many windows?")
+    finally:
+        await cs.dispose()
+    expected = "Use __name__ here." if state == "answering" else "7 windows are open."
+    assert [h.text for h in huds if h.state == "done"] == [expected]
+
+
+@pytest.mark.asyncio()
+async def test_redact_before_lossy_markdown_window(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "hudsecret001"
+    sdir.mkdir(parents=True)
+    cs = _computer_session(sdir, _scripted_stream([]))
+    try:
+        known = "Plum-Orbit-7741-Quartz-Saddle"
+        long_known = "Ocean-Delta-" + "x" * 1600
+        cs._variables = VariableStore(env={})
+        cs._variables.register_redaction(known)
+        cs._variables.register_redaction(long_known)
+        # Dropping the URLs moves the edge of the raw window into the painted body.
+        links = "[PR](https://example.org/" + "x" * 350 + ") "
+        for value in (known, long_known, "ghp_" + "Q7a" * 12, "github_pat_" + "U2g" * 28):
+            for delimiter in ("", "`"):
+                prefix = (links * 10).ljust(2 * HUD_TEXT_MAX_CHARS - 16) + delimiter
+                raw = prefix + value + delimiter + " tail"
+                event = cs._build_hud_display(text=raw, state="done")
+                assert value[:6] not in event.text
+                assert event.text.startswith("PR PR")
+                assert len(event.text) <= HUD_TEXT_MAX_CHARS
+        # Normalization can assemble a value that the raw pass could not see.
+        for raw, needle in (
+            (known.replace("Orbit", "**Orbit**"), "Plum-Orbit"),
+            ("ghp_`Q7a`" + "Q7a" * 11, "ghp_"),
+        ):
+            card = cs._build_hud_display(text=raw, step=raw)
+            assert needle not in card.text and needle not in (card.step or "")
+            assert REDACTION_MARKER in card.text
+        # A registered spelling can span even the outer cut at a space.
+        spaced = "Canary-Cedar " + "blah " * HUD_TEXT_MAX_CHARS
+        cs._variables.register_redaction(spaced)
+        card = cs._build_hud_display(text=links * 10 + spaced)
+        assert "Canary-Cedar" not in card.text
+
+        # Desktop bounds each append and ellipsizes overflow. Recheck the
+        # join before cutting: neither half alone contains the known value.
+        cs._variables.register_redaction("Summer Atlas")
+        cs._build_hud_display(text="a" * (HUD_TEXT_MAX_CHARS - 7) + " Summer")
+        cs._build_hud_display(text="Atlas and more.", mode="append")
+        assert cs._turn_s2_card is not None
+        body = cs._turn_s2_card.text
+        assert len(body) == HUD_TEXT_MAX_CHARS and body.endswith("...")
+        assert "Sum" not in body
+    finally:
+        await cs.dispose()
 
 
 @pytest.mark.asyncio()
@@ -517,7 +598,7 @@ async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path)
     generation gets none."""
     sdir = isolated_env / "sessions" / "hudsteer0001"
     sdir.mkdir(parents=True)
-    steered = asyncio.Event()
+    started, steered = asyncio.Event(), asyncio.Event()
     calls = 0
 
     async def _stream_fn(request: Any, signal: Any = None) -> Any:
@@ -527,8 +608,8 @@ async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path)
         if calls == 1:
             # A slow first answer, superseded by the steer before it finishes.
             yield StreamStartEvent()
+            started.set()
             await steered.wait()
-            await asyncio.sleep(0.05)
             yield StreamTextDelta(delta="Stale answer.")
             yield StreamEndEvent(stop_reason="stop")
             return
@@ -537,9 +618,11 @@ async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path)
 
     cs = _computer_session(sdir, _stream_fn)
     huds, _ends = _record(cs)
+    events: list[Any] = []
+    cs.subscribe(events.append)
 
     async def _steer_soon() -> None:
-        await asyncio.sleep(0.2)
+        await started.wait()
         cs.steer("Actually just tell me the total.")
         steered.set()
 
@@ -556,6 +639,126 @@ async def test_steered_turn_ends_with_exactly_one_final_card(isolated_env: Path)
         await cs.dispose()
     assert cs.turn_generation == 2
     assert finals_at_return == [(2, "done", "Only the total: 12 apps.")]
+    _assert_settled(events, "complete", generations=(1, 2))
+
+
+def _assert_settled(
+    events: list[Any], outcome: str, *, generations: tuple[int, ...] = (1,)
+) -> None:
+    hud = [ev for ev in events if isinstance(ev, ComputerHudDisplayEvent)]
+    acks = [ev for ev in hud if ev.await_settlement]
+    assert tuple(ev.generation for ev in acks) == generations
+    assert all(ev.source == "system1" and ev.state == "ack" for ev in acks)
+    assert acks[0].turn_id and all(ev.turn_id == acks[0].turn_id for ev in hud)
+    markers = [ev for ev in events if ev.type == "computer_turn_settled"]
+    assert [(ev.turn_id, ev.generation, ev.outcome) for ev in markers] == [
+        (acks[-1].turn_id, generations[-1], outcome)
+    ]
+    assert events.index(markers[0]) > max(
+        i for i, ev in enumerate(events) if ev.type in {"computer_hud_display", "agent_end"}
+    )
+
+
+@pytest.mark.asyncio()
+async def test_settlement_follows_even_deferred_terminal_tool_delivery(isolated_env: Path) -> None:
+    sdir = isolated_env / "sessions" / "huddefer0001"
+    sdir.mkdir(parents=True)
+    script = [
+        _tool_call("c1", "computer_hud", {"text": "7 apps.", "state": "done"}),
+        _text("Shown."),
+    ]
+    cs = _computer_session(sdir, _scripted_stream(script))
+    events: list[Any] = []
+    ended = asyncio.Event()
+
+    async def _slow_subscriber(ev: Any) -> None:
+        if isinstance(ev, ComputerHudDisplayEvent) and ev.state == "done":
+            # A slow async observer of the nowait card overlaps the next model step.
+            await ended.wait()
+        if isinstance(ev, AgentEndEvent):
+            ended.set()
+        events.append(ev)
+
+    cs.subscribe(_slow_subscriber)
+    try:
+        await cs.prompt("List apps.")
+        _assert_settled(events, "complete")
+        assert [e.text for e in events if getattr(e, "state", None) == "done"] == ["7 apps."]
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("mode", ["abort", "cancel", "exception", "bypass"])
+async def test_settlement_non_success_paths(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    sdir = isolated_env / "sessions" / "hudstops0001"
+    sdir.mkdir(parents=True)
+
+    async def _stream(request: Any, signal: Any = None) -> Any:
+        yield StreamStartEvent()
+        if mode == "abort":
+            cs.abort()
+        yield StreamEndEvent(stop_reason="stop")
+
+    cs = _computer_session(sdir, _stream)
+    events: list[Any] = []
+    cs.subscribe(events.append)
+    try:
+        if mode in {"cancel", "exception"}:
+
+            def _fail() -> None:
+                if mode == "cancel":
+                    raise asyncio.CancelledError()
+                raise RuntimeError("tier failure after ack")
+
+            monkeypatch.setattr(cs, "resolve_model_tiers", _fail)
+            with pytest.raises(asyncio.CancelledError if mode == "cancel" else RuntimeError):
+                await cs.prompt("How many apps?")
+        else:
+            await cs.prompt("How many apps?", harness_injected=mode == "bypass")
+        if mode == "bypass":
+            assert not any(ev.type.startswith("computer_") for ev in events)
+            return
+        _assert_settled(events, "complete" if mode == "exception" else "stopped")
+        states = [e.state for e in events if isinstance(e, ComputerHudDisplayEvent)]
+        assert states == (["ack", "error"] if mode == "exception" else ["ack"])
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("dispose", [False, True])
+async def test_superseded_finalizer_cannot_settle_a_new_turn(
+    isolated_env: Path, dispose: bool
+) -> None:
+    sdir = isolated_env / "sessions" / "hudfence0001"
+    sdir.mkdir(parents=True)
+    cs = _computer_session(sdir, _scripted_stream([_text("First."), _text("Second.")]))
+    entered, release = asyncio.Event(), asyncio.Event()
+    events: list[Any] = []
+
+    async def _observer(ev: Any) -> None:
+        events.append(ev)
+        if isinstance(ev, ComputerHudDisplayEvent) and ev.text == "First.":
+            entered.set()
+            await release.wait()
+
+    cs.subscribe(_observer)
+    first = asyncio.create_task(cs.prompt("First question"))
+    try:
+        await entered.wait()
+        if dispose:
+            await cs.dispose()
+        else:
+            await cs.prompt("Next question")
+    finally:
+        release.set()
+        await first
+        await cs.dispose()
+    markers = [e for e in events if e.type == "computer_turn_settled"]
+    assert [e.generation for e in markers] == ([] if dispose else [2])
 
 
 def _timed(fn: Any, arg: str) -> float:
