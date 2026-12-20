@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "tui.bridge_card",
-  "history_sha256": "13f0a8c2a5fe149db98aef11673d6a701046aa99b8f2b823914ca2e511955050",
+  "history_sha256": "fb3ab86a757e58a84b3fbf5207f1b568040387c23bb3fb7727c5ae2852beaf91",
   "entries": [
     {
       "locale": "hi",
@@ -115,6 +115,100 @@
       },
       "status": "passed",
       "note": "Scoped bridge-card delta independently passed; untouched values retain prior audits. Evidence: i18n/receipts/bridge-card-copy-audit-9af46213ad99.json"
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "8b05f45991c279fd670fddf49fa13773e2224780f6470d933fdfa9d2f4c50ff3",
+      "context_sha256": "75c6272b41b2b6b1b8553c1448e8866df2d952abe3bf8b57a05eac403abbb7f5",
+      "target_sha256": "39baff852b3b17acaa6f37ecc054f118fc3f0975eb3ae6a444ea70bcf6c35b44",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 translator-only pass; independent of the English author)",
+        "session": "8f28f27db12a",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 626907db304. New keys translated: transfer.received, transfer.saved_as, vault.item; the other 23 keys are byte-identical to the last passed row's target (base en ce30b56df340…). Placeholder {name} preserved byte-for-byte and values NFC (checked by script). Credential = क्रेडेंशियल (glossary/hi guide; masculine as in 'दिखाया गया क्रेडेंशियल'). 'प्राप्त हुआ' matches tui.bridge_card.body.other_account; '{name} नाम से सहेजा गया' matches wire.team_integrations '{secret_name} नाम से सहेजा जाएगा'. 'Vault आइटम' follows cli.vault ('Vault कुंजी') and item = आइटम. Independent audit NOT completed: hi must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered-row preview only (TransferNoticeBlock/_vault_pill_lines under a patched shipped set at 60/80/160 cells); no native-speaker, RTL-visual or design audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "8b05f45991c279fd670fddf49fa13773e2224780f6470d933fdfa9d2f4c50ff3",
+      "context_sha256": "75c6272b41b2b6b1b8553c1448e8866df2d952abe3bf8b57a05eac403abbb7f5",
+      "target_sha256": "39baff852b3b17acaa6f37ecc054f118fc3f0975eb3ae6a444ea70bcf6c35b44",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 translator-only pass; independent of the English author)",
+        "session": "8f28f27db12a",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "676d84a7c529",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n-auditor pass, PR #5533 @ c4c118e7: 3 new keys. Meaning, {name} parity, glossary/cli.vault terms, TUI 60/80/160 checked. 23 other keys byte-identical to prior pass. 0 findings."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "29090e8c5afd041d47e2f8c68078379560c442f054db3fd69db93f89d19859e9",
+      "context_sha256": "15b8a6282b9fd449f32af1f20fccbb875e974bda8774aeea1e08992038346f92",
+      "target_sha256": "8cfa7a4c9b141ea8ec4bc91bb565953f5361046c76814e34be3b317685e3d140",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 round-2 translator-only pass; independent of the English author)",
+        "session": "deb3a984f34f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (direct LLM reasoning, no MT service), PR #5533 (feat/transfer-receiver-notice) at English head 1962bc9f055. New keys translated: transfer.account, transfer.detail_saved, transfer.detail_agent, vault.open_console; the other 26 keys are byte-identical to the last passed row's target (39baff852b3b…, en 8b05f45991c2…). Placeholders {account}/{name} preserved byte-for-byte, values NFC (checked by script). Terms: खाता (body.other_account), सीक्रेट स्टोर (wire.team_integrations/cli.vault), इस मशीन (corpus 'this machine'), प्रेषक (wire.settings sender), मान (cookie-value precedent); detail_saved parallels saved_as '{name} नाम से सहेजा गया'; आप register, nukta kept (ज़रूरी). vault.open_console keeps the glossary §1 brand 'Radient Console' intact (capital C, as cli.vault/tunnel.status), not the en source's lowercase 'console'. detail_agent kept calm and short: reassurance, not a task. Independent audit NOT completed: this locale must not be treated as carrying an audited tui.bridge_card until an independent i18n-auditor appends a passed receipt against this source hash. context_sha256 is the en tui.bridge_card.context.json file bytes. Hashes are of this worktree's file bytes. Rendered preview only (TransferNoticeBlock open view at 40/60/80 cells, _vault_pill_lines at 40/80/160, shipped set patched): no row over width; no native-speaker, RTL-visual or design audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.bridge_card",
+      "source_sha256": "29090e8c5afd041d47e2f8c68078379560c442f054db3fd69db93f89d19859e9",
+      "context_sha256": "15b8a6282b9fd449f32af1f20fccbb875e974bda8774aeea1e08992038346f92",
+      "target_sha256": "8cfa7a4c9b141ea8ec4bc91bb565953f5361046c76814e34be3b317685e3d140",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5533 round-2 translator-only pass; independent of the English author)",
+        "session": "deb3a984f34f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team, independent consolidated pass; did not author the translator bytes)",
+        "session": "358f9d16292f",
+        "model": "anthropic/claude-opus-5-5",
+        "fallback": "none observed",
+        "date": "2026-12-19",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent i18n-auditor pass, PR #5533 @ f3494fb7: 4 new keys (transfer.account/detail_saved/detail_agent, vault.open_console). Meaning, calm tone, {account}/{name} parity, brand Radient Console, danda/nukta, TUI 40/60/80 checked. 26 other keys unchanged. 0 findings."
     }
   ]
 }

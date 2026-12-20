@@ -21,5 +21,12 @@
   "tui.bridge_card.context.dm": "Message direct",
   "tui.bridge_card.context.channel": "Canal",
   "tui.bridge_card.context.group": "Conversation de groupe",
-  "tui.bridge_card.context.thread_reply": "Réponse dans un fil"
+  "tui.bridge_card.context.thread_reply": "Réponse dans un fil",
+  "tui.bridge_card.transfer.received": "Identifiant reçu",
+  "tui.bridge_card.transfer.saved_as": "enregistré sous {name}",
+  "tui.bridge_card.vault.item": "Élément Vault",
+  "tui.bridge_card.transfer.account": "compte {account}",
+  "tui.bridge_card.transfer.detail_saved": "Vérifié et enregistré sous {name} dans le coffre de secrets de cette machine. Personne n’a lu la valeur.",
+  "tui.bridge_card.transfer.detail_agent": "Votre agent a tout ce qu’il faut pour l’utiliser et en accusera réception auprès de l’expéditeur. Vous n’avez rien à faire.",
+  "tui.bridge_card.vault.open_console": "Ouvrir dans Radient Console"
 }

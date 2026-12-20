@@ -21,5 +21,12 @@
   "tui.bridge_card.context.dm": "私信",
   "tui.bridge_card.context.channel": "频道",
   "tui.bridge_card.context.group": "群组对话",
-  "tui.bridge_card.context.thread_reply": "讨论串回复"
+  "tui.bridge_card.context.thread_reply": "讨论串回复",
+  "tui.bridge_card.transfer.received": "已收到凭据",
+  "tui.bridge_card.transfer.saved_as": "已保存为{name}",
+  "tui.bridge_card.vault.item": "Vault条目",
+  "tui.bridge_card.transfer.account": "账户{account}",
+  "tui.bridge_card.transfer.detail_saved": "已验证并以{name}为名保存在本机的密钥存储中。没有人读取过该值。",
+  "tui.bridge_card.transfer.detail_agent": "你的智能体已具备使用它所需的一切，并会向发送者确认收到。无需任何操作。",
+  "tui.bridge_card.vault.open_console": "在Radient Console中打开"
 }

@@ -10,6 +10,7 @@ import sys
 from contextlib import closing
 from dataclasses import asdict, replace
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -309,6 +310,14 @@ def lane(enrolled, rig, monkeypatch):
     monkeypatch.setattr(conversation, "screen_item", screen)
     monkeypatch.setattr(conversation, "engagement_hold", lambda *_: "")
     monkeypatch.setattr(conversation, "_hand_off_card", lambda *a, **kw: pytest.fail("woke model"))
+    notices: list[dict[str, Any]] = []
+
+    async def notice(owner_, **kwargs):
+        notices.append(kwargs)
+        return "delivered"
+
+    monkeypatch.setattr(conversation, "deliver_transfer_notice", notice)
+    setattr(endpoint, "notices", notices)  # the lane's one session-facing effect
     monkeypatch.setattr(pull, "events", idle)
     monkeypatch.setattr(loop, "prescreen_conversation_refs", idle)
     master = secrets.token_bytes(32)
@@ -364,6 +373,10 @@ async def test_real_receiver_and_duplicate(lane, caplog):
     assert (await run())["action"] == "duplicate"
     [record] = store.list()
     assert record.name.startswith("inbox.") and not record.description
+    # The notice names EXACTLY the stored copy, on the save and on the replay.
+    notices = getattr(endpoint, "notices")
+    assert [n["saved_name"] for n in notices] == [record.name, record.name]
+    assert all(endpoint.r.secret not in repr(n) for n in notices)
     assert secrets.compare_digest(store.get(record.name), endpoint.r.secret.encode())
     assert endpoint.r.secret in variables.redaction_values()
     assert endpoint.r.secret not in caplog.text and endpoint.r.id not in caplog.text
@@ -644,3 +657,15 @@ async def test_name_already_owned_never_claims(lane):
     assert (await run())["action"] == "hold"
     assert not endpoint.attempts and not endpoint.saves
     assert secrets.compare_digest(store.get(name), old)
+
+
+@pytest.mark.asyncio
+async def test_deleted_copy_replays_without_a_notice(lane):
+    endpoint, store, _variables, run = lane
+    assert (await run())["action"] == "delivered"
+    [record] = store.list()
+    store.delete(record.name)
+    # The receipt pins the name; once the operator removed the copy a replay
+    # must not invite the agent to use a name that no longer exists.
+    assert (await run())["action"] == "duplicate"
+    assert [n["saved_name"] for n in getattr(endpoint, "notices")] == [record.name]

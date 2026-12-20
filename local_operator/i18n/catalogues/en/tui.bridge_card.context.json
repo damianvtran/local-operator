@@ -113,5 +113,40 @@
     "note": "Same line as tui.bridge_card.context.dm: the message is a reply inside a thread, not a top-level post (e.g. '#general · Thread reply · 14:56'). Short label, sentence case.",
     "role": "card context: thread marker",
     "tone": "plain, terse"
+  },
+  "tui.bridge_card.transfer.received": {
+    "note": "Collapsed terminal transcript row: a teammate's agent sent this user's agent a credential (password, API key, token) over Team Bridge, and this machine verified it and stored it in the local encrypted secret store. The value is never shown. Followed by the sender's name.",
+    "role": "card summary label",
+    "tone": "plain, factual"
+  },
+  "tui.bridge_card.transfer.saved_as": {
+    "note": "Follows the 'Credential received' label: the stored name the credential was saved under in the local secret store. {name} is a technical identifier such as inbox.1a2b3c4d… and must stay verbatim.",
+    "role": "card summary detail",
+    "tone": "plain, terse"
+  },
+  "tui.bridge_card.vault.item": {
+    "note": "Label on one line of an opened Team Bridge message card: the message references an item in a Radient Vault (a shared credential store). Followed by a link to open it in the Radient console. No secret is shown.",
+    "role": "pill label",
+    "tone": "plain, terse"
+  },
+  "tui.bridge_card.transfer.account": {
+    "note": "Opened 'Credential received' row, identity line under the sender's name (e.g. 'Ola Nordmann · account acc_8f31d0c2be'): the Team Bridge account the credential came from. {account} is a technical account identifier and must stay verbatim; translate only the word 'account'.",
+    "role": "card identity detail",
+    "tone": "plain, terse"
+  },
+  "tui.bridge_card.transfer.detail_saved": {
+    "note": "Opened 'Credential received' row, first body sentence for the human operator: a teammate's agent sent a credential (password, API key, token), this machine verified it and stored it in its local encrypted secret store, and no person or agent has looked at the secret. {name} is the stored name, a technical identifier such as inbox.1a2b3c4d, and must stay verbatim (the app adds the truncation mark).",
+    "role": "card body sentence",
+    "tone": "plain, reassuring, factual"
+  },
+  "tui.bridge_card.transfer.detail_agent": {
+    "note": "Opened 'Credential received' row, second body sentence: tells the human operator that their AI agent already received the instructions it needs to use the credential and will reply to the sender to confirm it arrived, so the operator does not have to do anything. Must read as reassurance, not as a task.",
+    "role": "card body sentence",
+    "tone": "plain, reassuring"
+  },
+  "tui.bridge_card.vault.open_console": {
+    "note": "Clickable link text on an opened Team Bridge message card, after 'Vault item · vit_…': opens that Radient Vault item in the Radient web console (the console shows the item's details; the secret itself is revealed only by a separate deliberate click there). 'Radient' is a product name and stays verbatim.",
+    "role": "link text",
+    "tone": "plain, terse, action"
   }
 }

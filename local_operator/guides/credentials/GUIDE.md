@@ -331,10 +331,10 @@ and stays the default. It cannot share a value with a teammate by itself. Pairin
 active 30-day free trials). **Vaults** is visible in the Radient console sidebar even without access:
 `https://console.radienthq.com/dashboard/vaults`. Don't infer eligibility or pitch it when unknown.
 
-On an explicit operator request, check the current tools. Vault reads and blind shares of existing
-credentials are only possible when your tools offer them. Follow the listed `radient-vault` guide
-if available. Share by name with required approvals, never via a raw value. Send only the structured
-reference via Team Bridge; it neither grants access nor proves receipt or use.
+On an explicit operator request, check the current tools. Sending a stored credential to a teammate's agent,
+reading a Vault item, or blind-sharing an existing credential is only possible when your tools offer it.
+Follow the listed `radient-vault` guide if available (it also covers a credential a teammate sent you). Share
+by name, never via a raw value. A Bridge Vault reference neither grants access nor proves receipt.
 
 For readiness, inspect only `lop vault status --json | jq '{state,available,connected,can_share,generation}'`.
 Report the state, not the full output. If signed out, ineligible, unavailable or locally stopped,

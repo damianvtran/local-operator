@@ -127,6 +127,7 @@ from local_operator.harness.jobs import roster_expired
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
+    TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
 )
 from local_operator.harness.rows import (
     is_harness_chrome,
@@ -271,7 +272,11 @@ from local_operator.tui.ask_open_policy import (
     read_queue,
 )
 from local_operator.tui.autocomplete import ArgumentChoice, SlashCommand
-from local_operator.tui.bridge_card_body import card_body_loader, card_conversation
+from local_operator.tui.bridge_card_body import (
+    card_body_loader,
+    card_conversation,
+    card_vault_items,
+)
 from local_operator.tui.busy_delivery import busy_delivery_mode
 from local_operator.tui.command_palette import (
     OperatorCommandPalette,
@@ -625,6 +630,7 @@ from local_operator.tui.widgets.transcript import (
     RichBlock,
     TeamBridgeBlock,
     TranscriptView,
+    TransferNoticeBlock,
     UserBlock,
     WakeBlock,
     WorkingBlock,
@@ -67728,8 +67734,13 @@ class OperatorApp(App[None]):
                         getattr(self, "_session", None), message.message_id or ""
                     ),
                     conversation=card_conversation(message.details),
+                    vault_items=card_vault_items(message.details),
                 )
             )
+        elif message.custom_type == TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE:
+            # The host's "credential received" notice paints the same compact
+            # row live as on replay (the replay skips this id afterwards).
+            self._append_block(TransferNoticeBlock(message.details))
         else:
             block = PeerMessageBlock(message.body, message.sender)
             if message.message_id:

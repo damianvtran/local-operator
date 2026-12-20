@@ -7141,11 +7141,13 @@ def _custom_kind(custom_type: str) -> str | None:
         HUB_MESSAGE_TYPE,
         PEER_MESSAGE_MESSAGE_TYPE,
         TEAM_BRIDGE_MESSAGE_TYPE,
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     )
 
     return {
         PEER_MESSAGE_MESSAGE_TYPE: "peer-agent message",
         TEAM_BRIDGE_MESSAGE_TYPE: "Team Bridge delivery",
+        TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE: "Team Bridge credential transfer notice",
         HUB_MESSAGE_TYPE: "hub message",
     }.get(custom_type)
 

@@ -543,7 +543,9 @@ class SupplementBlock(TranscriptBlock):
                     )
                     event.stop()
                 return
-            super().on_click(event)
+            # Not ``super().on_click``: Textual's MRO walk hands this click to
+            # ``TranscriptBlock.on_click`` next, and calling it here as well
+            # opened every non-file link twice.
             return
         if self._more_line is not None:
             padding = self.styles.padding.top if self.styles.padding else 0
