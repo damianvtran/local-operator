@@ -1945,7 +1945,9 @@ def _first_containing_ref(real: str, commit: str) -> str | None:
 #: ``git config --get-regexp`` pattern for every custom merge driver: the
 #: only configured program a ``merge-tree --write-tree`` content merge runs
 #: once filters and lazy fetches are off (see :func:`_reproducible_clean_merge`).
-_MERGE_DRIVER_RE = "^merge[.].+[.]driver$"
+#: Git accepts an empty name: both ``merge=`` and ``merge.default=""``
+#: can select ``merge..driver``.
+_MERGE_DRIVER_RE = "^merge[.].*[.]driver$"
 
 
 def _no_merge_driver_configured(real: str) -> bool:
@@ -1973,7 +1975,8 @@ def _no_merge_driver_configured(real: str) -> bool:
     timeout), which fail closed.
     """
     proc = _git_proc(["config", "--get-regexp", _MERGE_DRIVER_RE], real)
-    return proc is not None and proc.returncode == 1 and not proc.stdout.strip()
+    # Only a silent no-match is conclusive; never ignore a config diagnostic.
+    return proc is not None and proc.returncode == 1 and proc.stdout == proc.stderr == ""
 
 
 def _merge_parent_label(kept: str) -> str:

@@ -640,17 +640,19 @@ def _unguarded_merge_tree(cwd: Path, p1: str, p2: str) -> subprocess.CompletedPr
     return proc
 
 
-def _both_sides_merge(home: Path, repo: Path, name: str) -> tuple[Path, str, str]:
+def _both_sides_merge(
+    home: Path, repo: Path, name: str, *, merge_attr: str | None = "probe"
+) -> tuple[Path, str, str]:
     """A clean probe merge whose parents BOTH edit ``multi.txt``; ``(wt, p1, p2)``.
 
     Only a path changed on both sides reaches a content merge, which is where
     git runs a merge driver or renormalizes; the fixture's branches touch
-    disjoint files. ``.gitattributes`` maps every path to ``merge=probe``,
-    which names no driver until a test configures one.
+    disjoint files. ``None`` leaves the attribute unset (use ``merge.default``);
+    an empty string explicitly selects the empty-name driver.
     """
     lines = [f"l{i}\n" for i in range(1, 11)]
     (repo / "multi.txt").write_text("".join(lines))
-    (repo / ".gitattributes").write_text("* merge=probe\n")
+    (repo / ".gitattributes").write_text("" if merge_attr is None else f"* merge={merge_attr}\n")
     _git("add", "multi.txt", ".gitattributes", cwd=repo)
     _git("commit", "-qm", "multi base", cwd=repo)
     _git("checkout", "-qb", "feat-m", cwd=repo)
@@ -668,9 +670,17 @@ def _both_sides_merge(home: Path, repo: Path, name: str) -> tuple[Path, str, str
     return wt, p1, p2
 
 
-@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize(
+    "scope,driver_name,via_default",
+    [
+        pytest.param("local", "probe", False, id="local"),
+        pytest.param("global", "probe", False, id="global"),
+        pytest.param("local", "", False, id="empty-attribute"),
+        pytest.param("local", "", True, id="empty-default"),
+    ],
+)
 def test_configured_merge_driver_never_runs_and_fails_closed(
-    home: Path, repo: Path, scope: str
+    home: Path, repo: Path, scope: str, driver_name: str, via_default: bool
 ) -> None:
     """Any configured ``merge.<name>.driver`` means no fast path, and it never runs.
 
@@ -678,17 +688,22 @@ def test_configured_merge_driver_never_runs_and_fails_closed(
     ``GIT_CONFIG_GLOBAL=/dev/null`` included), so the guard's global scope is
     ``$HOME/.gitconfig`` — exactly the file planted here.
     """
-    wt, p1, p2 = _both_sides_merge(home, repo, f"driver-{scope}")
+    wt, p1, p2 = _both_sides_merge(
+        home, repo, f"driver-{scope}", merge_attr=None if via_default else driver_name
+    )
     marker = home / f"driver-{scope}.ran"
     # Same result as the built-in merge that built HEAD, so before the fix the
     # proof matched (LOW) *and* ran the driver.
     driver = f"echo ran >> {marker}; git merge-file %A %O %B"
     # ``git config`` quotes the value (``;`` would start a comment in the file).
     where = [] if scope == "local" else ["--file", str(home / ".gitconfig")]
-    _git("config", *where, "merge.probe.driver", driver, cwd=repo)
-    shown = prov._git_proc(["config", "--show-scope", "--get-regexp", "^merge[.]"], str(wt))
-    assert shown is not None
-    assert shown.stdout.split()[:2] == [scope, "merge.probe.driver"]
+    key = f"merge.{driver_name}.driver"
+    _git("config", *where, key, driver, cwd=repo)
+    if via_default:
+        _git("config", *where, "merge.default", driver_name, cwd=repo)
+    shown = prov._git_proc(["config", "--show-scope", "--get", key], str(wt))
+    assert shown is not None and shown.returncode == 0
+    assert shown.stdout.split(maxsplit=1) == [scope, driver + "\n"]
 
     control = _unguarded_merge_tree(wt, p1, p2)
     head_tree = _git("rev-parse", "HEAD^{tree}", cwd=wt).stdout.strip()
@@ -763,6 +778,7 @@ def test_merge_driver_config_read_errors_fail_closed(
         subprocess.CompletedProcess(["git"], 2, "", "error: bad option"),
         subprocess.CompletedProcess(["git"], 128, "", "fatal: bad config line 3"),
         subprocess.CompletedProcess(["git"], 1, "merge.x.driver true\n", ""),
+        subprocess.CompletedProcess(["git"], 1, "", "error: could not read config"),
         None,  # timeout / OSError
     ):
         _config_probe_fails(result)
