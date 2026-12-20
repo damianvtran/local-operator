@@ -1013,7 +1013,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # through this test's own printed table; the ONLY entry that moved.
     # Owner-only goal/loop: 905 -> 876 measured with the capable host fixture.
     # The op enum and field descriptions no longer repeat the accepted sets.
-    "sessions": 898,
+    # 898 -> 937 (mesh file transfer S3): the generic document carries the new
+    # enum entries, op descriptions and `path` field. This ledger calls render_tool_doc,
+    # not the special sessions help renderer (which has its own byte budget).
+    "sessions": 937,
     # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
     # vocabulary, the op split and the validation-by-registry contract. 191
     # tokens is the deliberate cost of the reference detail staying off the

@@ -245,7 +245,9 @@ async def test_session_controls_are_only_offered_and_callable_when_held(root: Pa
         fields = tool.parameters["properties"]
         result = await tool.execute("h", {"op": "help"}, None, None, context)
         assert not result.is_error and result.text == render_sessions_reference(tool)
-        assert len(result.text.encode()) <= 8 * 1024
+        # 8 -> 9 KiB for pull/push (mesh file transfer S3): see the arithmetic in
+        # ``test_the_reference_is_deterministic_bounded_and_never_raises``.
+        assert len(result.text.encode()) <= 9 * 1024
         for op in ("goal", "loop"):
             assert (op in fields["op"]["enum"]) is enabled
             assert (op in fields["prompt"]["description"]) is enabled
@@ -1384,7 +1386,14 @@ def test_schema_budget_is_measured_with_the_repos_own_ruler() -> None:
     # longer first clause measured 1429). Pinned at 1429, one-token headroom.
     # Its rules (needs `query`, a verbatim cursor) live in the validator's
     # refusals and the miss sentence that mints the value.
-    assert count_text_tokens(params) <= 1429
+    # RE-MEASURED for ``pull``/``push`` (mesh file transfer S3): two enum words and ONE
+    # optional string, ``path`` ("pull: file on `peer`; push: local file." — the first draft,
+    # naming both pull forms, measured 1,480) — 1428 -> 1469 with this test's own ruler (+41,
+    # the field's name/title/anyOf/null/default plumbing and its clause). Pinned at 1470,
+    # one-token headroom. What each op accepts and the forms `path` takes live in op='help'
+    # and in the refusals; the CI-side cost is the ratchet entry in
+    # ``scripts/bench_context_budget.py``.
+    assert count_text_tokens(params) <= 1470
     assert count_text_tokens(_SESSIONS_TOOL_DESCRIPTION) <= 273
 
 
@@ -2185,7 +2194,13 @@ def test_the_reference_is_deterministic_bounded_and_never_raises(
 
     first = render_sessions_reference(controls=True)
     assert first == render_sessions_reference(controls=True)
-    assert len(first.encode()) <= 8 * 1024, "the shared reference must stay under its 8 KiB cap"
+    # RAISED 8 -> 9 KiB for ``pull``/``push`` (mesh file transfer S3), with the arithmetic:
+    # the reference measured 7,671 bytes on main (controls held; 6,926 without) against the
+    # 8,192 cap, which left 521 bytes for two ops. The initial 1,442-byte addition
+    # shrank by 79 bytes when help clarified conflict handling and link refusals:
+    # 9,034 bytes (8,289 without controls), 182 bytes below the 9 KiB cap. This is
+    # ON-DEMAND ``op='help'`` text, not the always-loaded schema (pinned above).
+    assert len(first.encode()) <= 9 * 1024, "the shared reference must stay under its 9 KiB cap"
     for op in _SESSIONS_OP_FIELDS:
         assert f"`{op}` —" in first
 
@@ -2262,7 +2277,10 @@ async def test_a_stray_parameter_refusal_names_the_ops_accepted_set() -> None:
     mixed = await execute_sessions("t", {"op": "bogus", "timeout_ms": 1}, None, None, None)
     assert mixed.is_error
     assert mixed.text.startswith("invalid arguments:")
-    assert "The ops are list, info, spawn, resume, stop, park, peek, move, help." in mixed.text
+    assert (
+        "The ops are list, info, spawn, resume, stop, park, peek, pull, push, move, help."
+        in mixed.text
+    )
 
 
 @pytest.mark.asyncio

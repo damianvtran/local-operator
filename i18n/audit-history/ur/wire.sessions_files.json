@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "wire.sessions_files",
+  "history_sha256": "b8e2df001f376b5b685c2da8ce3fdf62ef2c4becb75f15bdb11b5d841e802941",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "wire.sessions_files",
+      "source_sha256": "340222073518139a984d519153eaf99a7eb57dcb97e6bbfed1ff73d703a1e4d4",
+      "context_sha256": "78c7076c8ae43f22e4363c392450a0a76aae918e44f31967ffe3ce63bbaa05d4",
+      "target_sha256": "2033b206c56fc78db208a0be24b0e43592ff6f9afc4e9503af81883c78da38b4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "3c3bac7a5826",
+        "job": "afa2a74a0c82",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "6e16a870e88b",
+        "job": "e60497396bda",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "PR #5543: independent audit A of both ur file-transfer approvals. Manager reported both independent audits (6e16a870e88b, 39e35e049ebe) passed with zero locale findings. Rendering and clipping are separate integration checks."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.sessions_files",
+      "source_sha256": "340222073518139a984d519153eaf99a7eb57dcb97e6bbfed1ff73d703a1e4d4",
+      "context_sha256": "78c7076c8ae43f22e4363c392450a0a76aae918e44f31967ffe3ce63bbaa05d4",
+      "target_sha256": "2033b206c56fc78db208a0be24b0e43592ff6f9afc4e9503af81883c78da38b4",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "3c3bac7a5826",
+        "job": "afa2a74a0c82",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "session": "39e35e049ebe",
+        "job": "2a9815ccf8dd",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-20",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "PR #5543: independent audit B of both ur file-transfer approvals. Manager reported both independent audits (6e16a870e88b, 39e35e049ebe) passed with zero locale findings. Rendering and clipping are separate integration checks."
+    }
+  ]
+}
