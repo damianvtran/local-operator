@@ -867,7 +867,7 @@ class _FakeRouteClock:
     """Wall and monotonic clocks in one deterministic millisecond domain."""
 
     def __init__(self) -> None:
-        self.now_ms = 1_000_000_000_000
+        self.start_ms = self.now_ms = 1_000_000_000_000
 
     def time(self) -> float:
         return self.now_ms / 1000.0
@@ -878,8 +878,8 @@ class _FakeRouteClock:
     def perf_counter(self) -> float:
         return self.now_ms / 1000.0
 
-    def advance(self, delta_ms: int) -> None:
-        self.now_ms += delta_ms
+    def advance_to(self, elapsed_ms: int) -> None:
+        self.now_ms = self.start_ms + elapsed_ms
 
 
 class _WorkerFailoverRig:
@@ -893,7 +893,7 @@ class _WorkerFailoverRig:
         message: str,
         retryable: bool,
         final_step: int,
-        advance_before_step: int | None,
+        elapsed_ms_by_step: dict[int, int] | None,
         recover_at_step: int | None,
     ) -> None:
         self.clock = clock
@@ -901,17 +901,24 @@ class _WorkerFailoverRig:
         self.message = message
         self.retryable = retryable
         self.final_step = final_step
-        self.advance_before_step = advance_before_step
+        self.elapsed_ms_by_step = dict(elapsed_ms_by_step or {})
         self.recover_at_step = recover_at_step
         self.step = 0
         self.healthy = False
-        self.advanced = False
         self.attempts: list[tuple[int, str]] = []
+        self.probes: list[tuple[int, str, ChatRequest]] = []
+        self.probe_rearmed = asyncio.Event()
 
-    def before_attempt(self) -> None:
-        if self.step == self.advance_before_step and not self.advanced:
-            self.clock.advance(61_000)
-            self.advanced = True
+    async def before_attempt(self, route: Any) -> None:
+        elapsed_ms = self.elapsed_ms_by_step.pop(self.step, None)
+        if elapsed_ms is not None:
+            self.clock.advance_to(elapsed_ms)
+            # Advancing wall time won't expire asyncio's timer. Wake the real
+            # controller and let a due failure rearm before the next tool result.
+            self.probe_rearmed.clear()
+            route.notify_probe_wake()
+            if 0 < route.next_probe_at_ms <= self.clock.now_ms:
+                await self.probe_rearmed.wait()
         if self.step == self.recover_at_step:
             self.healthy = True
 
@@ -945,17 +952,27 @@ class _WorkerFailoverRig:
 
 
 class _WorkerFailoverClient:
-    def __init__(self, rig: _WorkerFailoverRig, provider: str) -> None:
+    def __init__(self, rig: _WorkerFailoverRig, provider: str, route: Any) -> None:
         self.rig = rig
         self.provider = provider
+        self.route = route
 
     async def stream(self, request: ChatRequest, api_key: str | None, oauth_access: Any = None):
-        del request, api_key, oauth_access
-        self.rig.before_attempt()
+        del api_key, oauth_access
         self.rig.attempts.append((self.rig.step, self.provider))
+        is_probe = request.purpose == "recovery_probe"
+        if is_probe:
+            # A synthetic ping never consumes a step of the user's script.
+            clock = self.rig.clock
+            self.rig.probes.append((clock.now_ms - clock.start_ms, self.provider, request))
+        else:
+            await self.rig.before_attempt(self.route)
         error = self.rig.primary_error(self.provider)
         if error is not None:
             raise error
+        if is_probe:
+            yield StreamEndEvent(stop_reason="stop")
+            return
         events = self.rig.events()
         self.rig.step += 1
         for event in events:
@@ -971,28 +988,41 @@ async def _exercise_failover_worker(
     message: str,
     retryable: bool,
     final_step: int,
-    advance_before_step: int | None = None,
+    elapsed_ms_by_step: dict[int, int] | None = None,
     recover_at_step: int | None = None,
+    recovery_probe_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Drive a REAL worker child and SessionStreamFn over synthetic A/B clients."""
     from dataclasses import replace
 
     import local_operator.model.configure as configure_module
     import local_operator.providers.failover as failover_module
+    import local_operator.providers.recovery_probe as recovery_probe_module
     from tests.unit.providers.test_failover import FakeAuth
 
     clock = _FakeRouteClock()
     monkeypatch.setattr(configure_module, "time", clock)
     monkeypatch.setattr(failover_module, "time", clock)
+    # A real wall clock would see every deadline written by the fake clock
+    # as already expired, even immediately after a failed probe rearmed it.
+    monkeypatch.setattr(recovery_probe_module, "time", clock)
     rig = _WorkerFailoverRig(
         clock,
         status=status,
         message=message,
         retryable=retryable,
         final_step=final_step,
-        advance_before_step=advance_before_step,
+        elapsed_ms_by_step=elapsed_ms_by_step,
         recover_at_step=recover_at_step,
     )
+
+    original_failure = failover_module.FailoverRouteState.record_probe_failure
+
+    def record_failure(self: Any, now_ms: int | None = None) -> None:
+        original_failure(self, now_ms)
+        rig.probe_rearmed.set()
+
+    monkeypatch.setattr(failover_module.FailoverRouteState, "record_probe_failure", record_failure)
 
     class _RecoveryAuth(FakeAuth):
         # Keep the synthetic credential readable so a later probe can model
@@ -1011,21 +1041,22 @@ async def _exercise_failover_worker(
             return False
 
     auth = _RecoveryAuth({"a": ["synthetic-a"], "b": ["synthetic-b"]})
+    retry: dict[str, Any] = {
+        "usageAwareFallback": False,
+        "baseDelayMs": 1,
+        "maxRetries": 0,
+        "fallbackChains": {"default": ["b/fallback"]},
+    }
+    if recovery_probe_enabled is not None:
+        retry["recoveryProbeEnabled"] = recovery_probe_enabled
     stream = create_stream_fn(
         auth,  # type: ignore[arg-type]
-        {
-            "retry": {
-                "usageAwareFallback": False,
-                "baseDelayMs": 1,
-                "maxRetries": 0,
-                "fallbackChains": {"default": ["b/fallback"]},
-            }
-        },
+        {"retry": retry},
         session_id="route-parent",
     )
 
-    def client_for(_stream: Any, spec: ModelSpec) -> Any:
-        return _WorkerFailoverClient(rig, spec.provider)
+    def client_for(stream: Any, spec: ModelSpec) -> Any:
+        return _WorkerFailoverClient(rig, spec.provider, stream._route_state)
 
     monkeypatch.setattr(SessionStreamFn, "_client_for", client_for)
     route_events: list[tuple[str, str | None]] = []
@@ -1104,6 +1135,7 @@ async def _exercise_failover_worker(
         await asyncio.wait_for(record._watcher_task, timeout=20.0)
         return {
             "attempts": list(rig.attempts),
+            "probes": list(rig.probes),
             "route_events": list(route_events),
             "reprobes": list(reprobes),
             "state": record.state,
@@ -1132,7 +1164,7 @@ async def test_real_worker_metered_reprobe_recovers_primary_after_quota(
         message="Insufficient credits",
         retryable=False,
         final_step=3,
-        advance_before_step=2,
+        elapsed_ms_by_step={2: 61_000},
         recover_at_step=3,
     )
 
@@ -1140,6 +1172,7 @@ async def test_real_worker_metered_reprobe_recovers_primary_after_quota(
     # stay on B; the result after 61s arms one probe, and recovered A serves
     # the final call and settles the route back exactly once.
     assert result["attempts"] == [(0, "a"), (0, "b"), (1, "b"), (2, "b"), (3, "a")]
+    assert result["probes"] == []
     assert result["reprobes"] == [False]
     assert result["route_events"] == [
         ("change", "b/fallback"),
@@ -1164,7 +1197,9 @@ async def test_real_worker_failed_reprobe_resumes_fallback_without_route_spam(
         message="overloaded",
         retryable=True,
         final_step=4,
-        advance_before_step=2,
+        elapsed_ms_by_step={2: 61_000},
+        # Pin the metered path; the default periodic path is covered separately.
+        recovery_probe_enabled=False,
     )
 
     # The due probe hits A once and fails; B resumes the SAME script step. The
@@ -1179,10 +1214,60 @@ async def test_real_worker_failed_reprobe_resumes_fallback_without_route_spam(
         (3, "b"),
         (4, "b"),
     ]
+    assert result["probes"] == []
     assert result["reprobes"] == [False]
     assert result["route_events"] == [("change", "b/fallback"), ("settle", "b/fallback")]
     assert result["state"] == "completed", result["last_error"]
     assert result["host_requests"] == 4, result["tool_results"]
+
+
+@pytest.mark.asyncio
+async def test_real_worker_default_periodic_reprobes_keep_work_on_fallback(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cross the metered threshold, then sample both sides of the default
+    # 15-minute initial delay and the 30-minute interval after a failed ping.
+    result = await _exercise_failover_worker(
+        mock_computer_host,
+        tmp_path,
+        monkeypatch,
+        status=503,
+        message="overloaded",
+        retryable=True,
+        final_step=7,
+        elapsed_ms_by_step={2: 61_000, 3: 899_999, 4: 900_000, 5: 2_699_999, 6: 2_700_000},
+    )
+
+    assert [(ms, provider) for ms, provider, _ in result["probes"]] == [
+        (900_000, "a"),
+        (2_700_000, "a"),
+    ]
+    for _, _, ping in result["probes"]:
+        assert ping.isolated and not ping.system_blocks and not ping.tools
+        assert [(m.role, m.text) for m in ping.messages] == [("user", "ping")]
+    # Both pings fail while B is serving a request. Neither retries a user
+    # prompt on A, duplicates a computer action, nor changes the pinned route.
+    assert result["attempts"] == [
+        (0, "a"),
+        (0, "b"),
+        (1, "b"),
+        (2, "b"),
+        (3, "b"),
+        (4, "b"),
+        (4, "a"),
+        (5, "b"),
+        (6, "b"),
+        (6, "a"),
+        (7, "b"),
+    ]
+    assert result["reprobes"] == []
+    assert result["route_events"] == [("change", "b/fallback"), ("settle", "b/fallback")]
+    assert result["state"] == "completed", result["last_error"]
+    assert result["final_summary"] == "route task complete"
+    assert result["host_requests"] == 7, result["tool_results"]
+    assert [tool["is_error"] for tool in result["tool_results"]] == [False] * 7
 
 
 @pytest.mark.asyncio
