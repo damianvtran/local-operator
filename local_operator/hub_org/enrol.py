@@ -541,9 +541,25 @@ def on_desktop_team_change(
                     ):
                         return
                     read = el.TeamRead.capture(login)
-                if current() and pending.tenants.intersection(
-                    o.tenant_id for o in el.eligible_orgs(config_dir)
+                if (
+                    read is not None
+                    and pending.tenants.intersection(
+                        o.tenant_id for o in el.eligible_orgs(config_dir)
+                    )
+                    and read.current()
                 ):
+                    # Only a verified transition, never the proxy hint itself,
+                    # can supersede a five-minute no-Team status. No POST here.
+                    try:
+                        from local_operator.team_bridge.client import (
+                            get_status_discipline,
+                        )
+
+                        bridge = get_status_discipline(config_dir, base_url=base)
+                        if read.current():
+                            bridge.team_activated(account)
+                    except Exception:  # noqa: BLE001 - never delay Vault/Guard on Bridge failure
+                        logger.warning("Team Bridge activation cache refresh failed")
                     refresh_team_tools(config_dir, pending.boundary, read=read)
                     if current():
                         sync_new_teams(config_dir)

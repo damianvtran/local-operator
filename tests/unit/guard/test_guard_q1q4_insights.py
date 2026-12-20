@@ -59,6 +59,7 @@ from local_operator.teams import TeamEditFields, TeamRegistry
 from local_operator.tools import guard_tool
 from local_operator.tools.builtin import TOOL_OUTPUT_LIMIT_CHARS, truncate_output
 from local_operator.tools.registry import TOOL_BUILDERS
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.harness.test_loop import make_config, tool_call_delta
 
 ACCOUNT = "acct_q1q4"

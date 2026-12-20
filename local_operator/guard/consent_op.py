@@ -161,6 +161,26 @@ def mirror_state(root: Path, approval_id: str) -> str:
         return "missing"
 
 
+def require_current(record: Mapping[str, Any], root: Path | None) -> PromptRow:
+    """Require the exact account-bound mirror for display, signing and decision.
+
+    A tenant/revision or a signed payload alone is not a login witness. This
+    also rejects unsupported card versions and pre-binding queues.
+    """
+    from local_operator.guard.consent import GuardConsentHost
+    from local_operator.network.identity import network_root
+
+    try:
+        payload = _intent(record)
+        host = GuardConsentHost(network_root(root).parent, mirror=False)
+        row = host.prompt(payload["tenant"], payload["collection_rev"])
+        if row and row.approval_id == record.get("approval_id") and _payload(row) == payload:
+            return row
+    except Exception:  # noqa: BLE001 - no verifiable link, no disclosure or decision
+        pass
+    raise _refuse("guard_consent_expected_mismatch", "this is not the reviewed Guard card")
+
+
 def require_deny_safe(record: Mapping[str, Any], root: Path | None) -> None:
     """Refuse a ``deny`` of a card whose grant is in flight or already landed.
 
@@ -177,31 +197,11 @@ def require_deny_safe(record: Mapping[str, Any], root: Path | None) -> None:
     Deliberately NARROWER than "the prompt is no longer pending": a prompt already ``declined``
     or ``superseded`` (the relay declines the queue row FIRST so the queue arbitrates, then
     denies the card) must still let the card be denied, and refusing it would strand the
-    decision. An unreadable queue lets the deny through: it is the safe direction, and an
-    unreadable queue cannot hold a grant either.
+    decision. But an unreadable or unrelated queue cannot prove whose choice this is.
     """
+    from local_operator.guard.consent import PROMPT_ACCEPTED, PROMPT_COMMITTING
 
-    from local_operator.guard.consent import (
-        PROMPT_ACCEPTED,
-        PROMPT_COMMITTING,
-        GuardConsentHost,
-    )
-    from local_operator.network.identity import network_root
-
-    payload = (record.get("what") or {}).get(OP)
-    payload = payload if isinstance(payload, Mapping) else {}
-    tenant = str(payload.get("tenant") or "")
-    rev = payload.get("collection_rev")
-    if not tenant or not isinstance(rev, int) or isinstance(rev, bool):
-        return
-    try:
-        # ``root`` may be the store's default (None): the queue lives beside ``network/``.
-        queue_root = network_root(root).parent
-        row = GuardConsentHost(queue_root, transport=None, mirror=False).prompt(tenant, rev)
-    except Exception:  # noqa: BLE001 - see above: the safe direction is not blocked by a read error
-        return
-    if row is None or row.approval_id != str(record.get("approval_id") or ""):
-        return
+    row = require_current(record, root)
     if row.state in (PROMPT_COMMITTING, PROMPT_ACCEPTED):
         raise _refuse(
             "approval_decision_conflict",

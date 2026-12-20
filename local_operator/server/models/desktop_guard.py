@@ -167,6 +167,10 @@ class GuardStatus(BaseModel):
     """``GET /v1/desktop/guard``: everything the TUI ``/guard`` overview + badge show."""
 
     mode: GuardMode
+    # Absent/unknown is not permission to surface a cached invitation.
+    prompt_account_bound: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     badge: GuardBadge = ""
     orgs: list[GuardOrg] = Field(default_factory=list)
     reports: list[GuardReportDraft] = Field(default_factory=list)

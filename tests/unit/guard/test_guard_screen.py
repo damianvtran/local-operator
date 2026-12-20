@@ -20,6 +20,7 @@ from local_operator.guard.reports import CONFIRMED, DRAFTED, GuardReports
 from local_operator.hub_org.eligibility import OrgRef
 from local_operator.tui.widgets import guard_view
 from local_operator.tui.widgets.guard_view import DEBOUNCE_S, GuardScreen
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "ten_acme"
 

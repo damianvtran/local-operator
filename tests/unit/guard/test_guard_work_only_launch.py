@@ -78,6 +78,7 @@ from local_operator.tui.widgets.guard_view import (
     format_work_status,
     parse_guard_work_command,
 )
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 ACCOUNT = "acct_c4_launch"
 ORG_A = "tenant_org_a"

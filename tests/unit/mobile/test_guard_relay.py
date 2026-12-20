@@ -40,6 +40,7 @@ from local_operator.mobile import guard_relay
 from local_operator.mobile.daemon import MobileDaemon, build_app
 from local_operator.network import approvals as A
 from local_operator.network.credentials import desktop_approval
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 from tests.unit.guard.test_guard_consent import (
     TENANT,
     CountingKeyStore,

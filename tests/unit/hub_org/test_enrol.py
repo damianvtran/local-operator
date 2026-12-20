@@ -387,10 +387,12 @@ def test_background_boundary_runs_on_a_thread(cfg: Path, monkeypatch) -> None:
         "refused",
         "outage",
         "not_member",
+        "verified",
     ],
 )
-def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) -> None:
+def test_activation_hint_requires_verified_membership(cfg: Path, monkeypatch, case: str) -> None:
     from contextlib import nullcontext
+    from types import SimpleNamespace
 
     from local_operator.providers.auth_store import AuthStore
 
@@ -415,6 +417,13 @@ def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) 
                 dict(tenant_id="t-1", role="member", status="active", plan={"status": "active"})
             ]
 
+    from local_operator.team_bridge import client as bridge
+
+    def discipline(root, base_url):
+        assert (root, base_url) == (cfg, BASE)
+        return SimpleNamespace(team_activated=lambda account: seen.append(("bridge", account)))
+
+    monkeypatch.setattr(bridge, "get_status_discipline", discipline)
     monkeypatch.setattr(el, "person_client", lambda *_: (Client(), "a"))
     monkeypatch.setattr(enrol, "refresh_team_tools", lambda *_, **kw: seen.append("tools"))
     monkeypatch.setattr(enrol, "sync_new_teams", lambda *_: seen.append("sync"))
@@ -437,7 +446,7 @@ def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) 
                 store,
                 base=BASE + "/other" if case == "destination" else BASE,
                 tenants={ORG.tenant_id},
-                boundary="team-trial",
+                boundary="desktop-team" if case == "verified" else "team-trial",
                 account_id="b" if case == "wrong_account" else "a",
                 bearer="synthetic-b" if case == "proxy_rotated" else "synthetic-a",
             )
@@ -447,6 +456,9 @@ def test_activation_hint_cannot_admit_a_team(cfg: Path, monkeypatch, case: str) 
         if thread is not None:
             thread.join(5)
             assert not thread.is_alive()
+        if case == "verified":
+            assert seen == ["GET", ("bridge", "a"), "tools", "sync"]
+            return
         if case in {"proxy_rotated", "wrong_account", "destination", "queued_switch"}:
             assert seen == []
         else:

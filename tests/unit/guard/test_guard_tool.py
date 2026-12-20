@@ -32,6 +32,7 @@ from local_operator.guides.discovery import discover_guides, guides_available
 from local_operator.harness.types import ToolContext
 from local_operator.hub_org.eligibility import OrgRef
 from local_operator.tools import guard_tool
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "ten_acme"
 

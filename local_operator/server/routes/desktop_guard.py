@@ -110,7 +110,12 @@ async def _local(request: Request, work: Any) -> Any:
     """
     async with errors(request):
         try:
-            return await asyncio.to_thread(work)
+            from local_operator.hub_org.team_catalogue import desktop_login
+
+            # Follow the daemon's selected OAuth row, not an anonymous rotation.
+            auth = getattr(request.app.state, "desktop_auth", None)
+            with desktop_login(getattr(auth, "store", None), refresh=False):
+                return await asyncio.to_thread(work)
         except guard.GuardRefusal as refusal:
             raise HTTPException(
                 refusal.status,

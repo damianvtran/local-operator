@@ -27,6 +27,7 @@ from local_operator.guard import consent as C
 from local_operator.guard import install_key
 from local_operator.hub_org import eligibility as el
 from local_operator.hub_org import enrol
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TERMS = "sha256:" + "ab" * 32
 TERMS_2 = "sha256:" + "cd" * 32
@@ -273,6 +274,25 @@ def test_team_member_status_read_queues_one_prompt_without_any_key_write(
     # A status read is never enrolment: no key exists before a person answers.
     assert store.writes == 0
     assert not install_key.key_file(root).exists()
+
+
+def test_pending_offer_does_not_follow_a_second_member_of_the_same_team(
+    boundary_rig: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, fx = boundary_rig
+    fx.memberships = [_membership("active")]
+    fx.status = {"status": "consent_required", "prompt": _offer()}
+    enrol.run_boundary(root, "sign-in", force=True)
+    host = C.GuardConsentHost(root)
+    (original,) = host.pending()
+    monkeypatch.setattr(el, "person_client", lambda _c, base_url=None: (_client(fx), "acct_2"))
+    fx.status = {"status": "org_off"}
+    enrol.run_boundary(root, "sign-in", force=True)
+    assert host.pending() == []
+    assert host.prompt(TENANT, original.collection_rev) is None
+    with pytest.raises(C.GuardConsentRefused):
+        host.decline(TENANT, original.collection_rev, surface="cli")
+    assert host.sticky(TENANT) is None
 
 
 def test_team_status_404_before_a2_is_a_quiet_no_op(boundary_rig: Any) -> None:

@@ -758,6 +758,13 @@ def list_records(
         if isinstance(data, dict) and isinstance(data.get("approval_id"), str):
             if data.get("kind") in exclude_kinds:
                 continue
+            if data.get("kind") == KIND_GUARD_CONSENT:
+                from local_operator.guard import consent_op
+
+                try:
+                    consent_op.require_current(data, root)
+                except MeshRefusal:
+                    continue
             records.append(presented(data, now))
     for path in sorted(approvals_dir(root, enrollment_only=True).glob("apn_*.json")):
         try:
@@ -1477,6 +1484,11 @@ def _record_decision(
                 f"this approval was already decided ({state}); the first decision wins, "
                 "and a retry is a new request",
             )
+        if decision == "approve" and record.get("kind") == KIND_GUARD_CONSENT:
+            # A login can change while the OS confirmation is open.
+            from local_operator.guard import consent_op
+
+            consent_op.require_current(record, root)
         if decision == "deny" and str(record.get("kind")) == KIND_GUARD_CONSENT:
             # THE PER-KIND DENY GUARD: a Guard card is never denied beside a grant that is in
             # flight or landed (L2d S-1). Checked here, under the record lock, so no surface

@@ -41,6 +41,7 @@ from local_operator.guard import work_runtime as WR
 from local_operator.guard import work_scope as WS
 from local_operator.guard.outbox import GuardOutbox
 from local_operator.teams import TeamRegistry
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "ten_acme"
 TERMS = "sha256:" + "ab" * 32

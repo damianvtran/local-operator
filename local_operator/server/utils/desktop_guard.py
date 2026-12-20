@@ -207,6 +207,12 @@ def status(root: Path, *, can_answer: bool, listed: set[int]) -> dict[str, Any]:
             }
         return {**base, "mode": "none"}
 
+    # Recheck after assembling the snapshot; a login can move during local I/O.
+    prompts = [state.prompt for state in states if state.prompt is not None]
+    if prompts:
+        if not all(host._current(row) for row in prompts):
+            return {**base, "mode": "unavailable"}
+        base["prompt_account_bound"] = True
     known = {state.tenant: state.org for state in states}
     reports = [d for d in drafts if d.tenant in known]
     notices = [

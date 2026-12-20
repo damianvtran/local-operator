@@ -292,6 +292,7 @@ class OptionalCardDescriptor:
     era: str = ""
     base_gen: int = 0
     namespace_epoch: int | None = None
+    account_binding: str | None = None
 
     @classmethod
     def from_wire(
@@ -383,6 +384,7 @@ class OptionalCardDescriptor:
             {
                 "card_key": self.card_key,
                 "kind": self.kind,
+                "account_binding": self.account_binding,
                 "item": self.item,
                 "tenant": self.tenant,
                 "collection_rev": self.collection_rev,
@@ -491,6 +493,8 @@ class PromptRow:
     #: Local prompt identity only, not a write precondition or part of the
     #: grant signature. A legacy prompt remains NULL, even after a baseline.
     namespace_epoch: int | None = None
+    # Local-only: never send a login identifier to the approvals or grant API.
+    account_binding: str | None = None
 
     @property
     def widening(self) -> bool:
@@ -514,6 +518,8 @@ class PromptRow:
         """The digest of the queued row: what a typed desktop card binds (§5.2.2)."""
 
         fields = self.immutable()
+        if self.account_binding:
+            fields["account_binding"] = self.account_binding
         if self.namespace_epoch is not None:
             # A restored namespace can repeat the same revision, terms and
             # revocation generation. An answer/card from before the reset must
@@ -525,6 +531,43 @@ class PromptRow:
 # ---------------------------------------------------------------------------
 # The durable store
 # ---------------------------------------------------------------------------
+
+
+def _prompt_account(root: Path, tenant: str) -> str | None:
+    """Join a current Team verdict to its live OAuth login without refreshing it.
+
+    A tenant or display email can be shared by multiple logins. Include the
+    credential generation so removing and re-adding the same account cannot
+    revive a card before an authenticated status read. Token rotation is fine.
+    """
+    from local_operator.hub_org import eligibility as el
+    from local_operator.providers.auth_store import AuthStore
+
+    try:
+        record = el.read_record(root) or {}
+        if not any(org.tenant_id == tenant for org in el.eligible_orgs(root)):
+            return None
+        desktop = el._desktop_store.get()
+        store = desktop if desktop is not None else AuthStore.open_read_only(root / "auth.db")
+        try:
+            if store.db_path != (root / "auth.db").resolve():
+                return None
+            login = el.DesktopLogin.capture(store, el._configured_base_url(root))
+            if (
+                login is None
+                or not login.current()
+                or record.get("account_id") != login.account
+                or record.get("base_url") != login.base
+                or (el.read_record(root) or {}).get("checked_at") != record.get("checked_at")
+            ):
+                return None
+            return _digest([login.base, login.account, login.row_id, login.created_at])
+        finally:
+            if desktop is None:
+                store.close()
+    except Exception:  # noqa: BLE001 - unknown identity is never a match
+        logger.debug("Guard prompt login unavailable", exc_info=True)
+        return None
 
 
 def guard_consent_path(config_dir: Path | str) -> Path:
@@ -587,7 +630,7 @@ _OPTIONAL_DDL: Final = (
     " era TEXT NOT NULL DEFAULT '',"
     " base_gen INTEGER NOT NULL DEFAULT 0,"
     " updated_at REAL NOT NULL,"
-    " PRIMARY KEY (tenant, namespace_epoch, card_key, kind))",
+    " account_binding TEXT, PRIMARY KEY (tenant, namespace_epoch, card_key, kind))",
     "CREATE TABLE IF NOT EXISTS guard_active_grants ("
     " tenant TEXT NOT NULL,"
     " namespace_epoch INTEGER NOT NULL"
@@ -655,11 +698,27 @@ class GuardConsentStore:
                 raise GuardConsentRefused(
                     "consent_store_damaged", "the Guard consent store is not a database"
                 ) from exc
-            if version in (
-                0,
-                1,
-                _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS,
-                _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL,
+
+            # Both the pre-epoch and epoch schemas can hold old prompts. Leave
+            # those NULL (quarantined); only a fresh status can re-offer one.
+            def needs_binding(table: str) -> bool:
+                return not any(
+                    r[1] == "account_binding" for r in conn.execute(f"PRAGMA table_info({table})")
+                )
+
+            if (
+                version
+                in (
+                    0,
+                    1,
+                    _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS,
+                    _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL,
+                )
+                or (
+                    version in (GUARD_CONSENT_SCHEMA_VERSION, _NAMESPACE_SCHEMA_VERSION)
+                    and needs_binding("prompts")
+                )
+                or (version == _NAMESPACE_SCHEMA_VERSION and needs_binding("guard_optional_cards"))
             ):
                 try:
                     conn.execute("BEGIN IMMEDIATE")
@@ -682,6 +741,17 @@ class GuardConsentStore:
                         for statement in _OPTIONAL_DDL:
                             conn.execute(statement)
                         version = _NAMESPACE_SCHEMA_VERSION
+                    if version in (
+                        GUARD_CONSENT_SCHEMA_VERSION,
+                        _NAMESPACE_SCHEMA_VERSION,
+                    ) and needs_binding("prompts"):
+                        conn.execute("ALTER TABLE prompts ADD COLUMN account_binding TEXT")
+                    if version == _NAMESPACE_SCHEMA_VERSION and needs_binding(
+                        "guard_optional_cards"
+                    ):
+                        conn.execute(
+                            "ALTER TABLE guard_optional_cards ADD COLUMN account_binding TEXT"
+                        )
                     if version != before:
                         conn.execute(f"PRAGMA user_version = {version}")
                     conn.execute("COMMIT")
@@ -745,6 +815,7 @@ def _row(row: sqlite3.Row) -> PromptRow:
         approval_id=row["approval_id"],
         mirror_seq=int(row["mirror_seq"]),
         claim=str(row["claim"] or ""),
+        account_binding=row["account_binding"],
         namespace_epoch=row["namespace_epoch"] if "namespace_epoch" in row.keys() else None,
     )
 
@@ -1014,6 +1085,11 @@ class GuardConsentHost:
 
     # -- reads -------------------------------------------------------------
 
+    def _current(self, row: PromptRow | OptionalCardDescriptor) -> bool:
+        return bool(row.account_binding) and row.account_binding == _prompt_account(
+            self._config_dir, row.tenant
+        )
+
     def pending(self) -> list[PromptRow]:
         if not self._store.exists():
             return []
@@ -1026,7 +1102,7 @@ class GuardConsentHost:
             rows = conn.execute(
                 "SELECT * FROM prompts WHERE state = ? ORDER BY created_at", (PROMPT_PENDING,)
             ).fetchall()
-            return [_row(r) for r in rows]
+            return [row for row in map(_row, rows) if self._current(row)]
         finally:
             conn.close()
 
@@ -1043,7 +1119,8 @@ class GuardConsentHost:
                 "SELECT * FROM prompts WHERE tenant = ? AND collection_rev = ?",
                 (tenant, collection_rev),
             ).fetchone()
-            return _row(found) if found is not None else None
+            row = _row(found) if found is not None else None
+            return row if row is not None and self._current(row) else None
         finally:
             conn.close()
 
@@ -1336,7 +1413,11 @@ class GuardConsentHost:
     # -- offer -------------------------------------------------------------
 
     def offer(
-        self, offer: ConsentOffer, *, _namespace: _NamespaceAdmission | None = None
+        self,
+        offer: ConsentOffer,
+        *,
+        _namespace: _NamespaceAdmission | None = None,
+        _binding: str | None = None,
     ) -> OfferOutcome:
         """Queue ``offer`` durably unless the member's sticky answer suppresses it.
 
@@ -1362,6 +1443,9 @@ class GuardConsentHost:
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            binding = _prompt_account(self._config_dir, offer.tenant)
+            if not binding or (_binding is not None and binding != _binding):
+                return OfferOutcome("account_unavailable")
             state = self._store._namespace(conn)
             expected = None if _namespace is None else _NamespaceState(_namespace.epoch, False)
             wrong_store = _namespace is not None and _namespace.store != self._store.path
@@ -1392,7 +1476,9 @@ class GuardConsentHost:
             if existing is not None and existing.state == PROMPT_COMMITTING:
                 # An admitted accept is mid-flight for this rev; never yank it.
                 conn.execute("ROLLBACK")
-                return OfferOutcome("duplicate", existing)
+                return OfferOutcome(
+                    "duplicate", existing if existing.account_binding == binding else None
+                )
             if offer.reason == "widened":
                 declined = {
                     r[0]
@@ -1433,7 +1519,12 @@ class GuardConsentHost:
                     "terms_digest": offer.rendered_terms_digest,
                     "reason": offer.reason,
                 }
-                if existing.state == PROMPT_PENDING and candidate == existing.immutable():
+                if (
+                    existing.state == PROMPT_PENDING
+                    and existing.account_binding == binding
+                    and existing.namespace_epoch == (_namespace.epoch if _namespace else None)
+                    and candidate == existing.immutable()
+                ):
                     conn.execute("ROLLBACK")
                     return OfferOutcome("duplicate", existing)
                 if existing.state == PROMPT_PENDING:
@@ -1450,7 +1541,7 @@ class GuardConsentHost:
             conn.execute(
                 "INSERT INTO prompts (tenant, collection_rev, revocation_gen, org_display_name,"
                 " scopes, asked_scopes, grant_scopes, terms_digest, reason, created_at, state,"
-                " mirror_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " mirror_seq, account_binding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     offer.tenant,
                     offer.collection_rev,
@@ -1464,6 +1555,7 @@ class GuardConsentHost:
                     now,
                     PROMPT_PENDING,
                     mirror_seq,
+                    binding,
                 ),
             )
             if _namespace is not None:
@@ -1483,16 +1575,18 @@ class GuardConsentHost:
             self._withdraw_card(replaced_card)
         self._withdraw_superseded_mirrors(offer.tenant, offer.collection_rev)
         row = self.prompt(offer.tenant, offer.collection_rev)
-        if _namespace is None:
-            assert row is not None
-        elif row is None or row.namespace_epoch != _namespace.epoch:
+        if row is None or row.account_binding != binding:
+            return OfferOutcome("account_unavailable")
+        if _namespace is not None and row.namespace_epoch != _namespace.epoch:
             return OfferOutcome("namespace_unavailable")
         row = self._mirror(row) or row
         return OfferOutcome("queued", row)
 
     # -- decline / later ---------------------------------------------------
 
-    def decline(self, tenant: str, collection_rev: int, *, surface: str) -> PromptRow:
+    def decline(
+        self, tenant: str, collection_rev: int, *, surface: str, expected_digest: str | None = None
+    ) -> PromptRow:
         """The member said no. Ordinary (the safe direction); sticky (§5.2.6, U10).
 
         A first-grant decline is sticky for the whole org and clears any
@@ -1515,6 +1609,13 @@ class GuardConsentHost:
                     "guard_prompt_not_pending", "this Guard prompt is not waiting for an answer"
                 )
             row = _row(found)
+            if not self._current(row) or (
+                expected_digest is not None and row.digest != expected_digest
+            ):
+                raise GuardConsentRefused(
+                    "guard_prompt_changed",
+                    "this Guard prompt changed after it was shown; nothing was shared",
+                )
             if row.widening:
                 conn.executemany(
                     "INSERT OR IGNORE INTO declined_scopes (tenant, scope, at) VALUES (?, ?, ?)",
@@ -1651,6 +1752,8 @@ class GuardConsentHost:
             if pending is None:
                 return None
             pending_row = _row(pending)
+            if not self._current(pending_row):
+                return None
             # An un-epoched legacy row cannot be claimed once a namespace epoch
             # is observed, and an epoch-bound row must match the current clean epoch.
             if state is None:
@@ -1850,7 +1953,7 @@ class GuardConsentHost:
         if not self._matches_row_namespace(row):
             return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         transport = self._resolve_transport()
-        if transport is None:
+        if transport is None or not self._current(row):
             return AcceptOutcome("failed", "guard_signed_out")
         install_id, enrolled = self._install()
         store = self._key_store or install_key.default_store(self._config_dir)
@@ -1880,12 +1983,16 @@ class GuardConsentHost:
         # and is sent on v2 ingest, traces, report actions, and stop headers.
         if created or not enrolled:
             payload["enroll"] = {"public_key": _b64(public)}
+        if not self._current(row):
+            return AcceptOutcome("failed", "guard_signed_out")
         envelope = {
             "payload": payload,
             "alg": "Ed25519",
             "key_id": hashlib.sha256(public).hexdigest()[:32],
             "signature": _b64(key.sign(SIGNING_DOMAIN + canonical_json(payload))),
         }
+        if not self._current(row):
+            return AcceptOutcome("failed", "guard_signed_out")
         if not self._matches_row_namespace(row):
             return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         try:
@@ -2386,6 +2493,7 @@ class GuardConsentHost:
     def _optional_card_from_row(cls, row: sqlite3.Row) -> OptionalCardDescriptor:
         return OptionalCardDescriptor(
             card_key=str(row["card_key"]),
+            account_binding=row["account_binding"],
             kind=str(row["kind"]),
             item=str(row["item"]),
             tenant=str(row["tenant"]),
@@ -2566,6 +2674,7 @@ class GuardConsentHost:
         answer: Mapping[str, Any],
         *,
         namespace_epoch: int,
+        _binding: str | None = None,
     ) -> None:
         """Persist independently keyed optional offers, withdrawals, and active grants."""
 
@@ -2636,6 +2745,9 @@ class GuardConsentHost:
             if state != _NamespaceState(namespace_epoch, False):
                 conn.execute("ROLLBACK")
                 return
+            binding = _prompt_account(self._config_dir, tenant)
+            if _binding is not None and binding != _binding:
+                return
             declined_row = conn.execute(
                 "SELECT state, was_active FROM guard_optional_declined"
                 " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ?",
@@ -2691,8 +2803,9 @@ class GuardConsentHost:
                 conn.execute(
                     "INSERT OR REPLACE INTO guard_optional_cards"
                     " (tenant, namespace_epoch, card_key, kind, item, collection_rev,"
-                    " revocation_gen, scopes, rendered_terms_digest, era, base_gen, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " revocation_gen, scopes, rendered_terms_digest, era, base_gen,"
+                    " updated_at, account_binding)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         card.tenant,
                         namespace_epoch,
@@ -2706,6 +2819,7 @@ class GuardConsentHost:
                         card.era,
                         card.base_gen,
                         now,
+                        binding if card.kind == "offer" else None,
                     ),
                 )
             conn.execute(
@@ -2766,6 +2880,8 @@ class GuardConsentHost:
             if found is None:
                 return None
             card = self._optional_card_from_row(found)
+            if not self._current(card):
+                return None
             if not self._validate_optional_offer_against_local(conn, tenant, state.epoch, card):
                 return None
             declined = conn.execute(
@@ -2876,7 +2992,13 @@ class GuardConsentHost:
         finally:
             conn.close()
 
-    def decline_optional(self, tenant: str, card_key: str = OFFER_WORK_SAFETY_V1) -> bool:
+    def decline_optional(
+        self,
+        tenant: str,
+        card_key: str = OFFER_WORK_SAFETY_V1,
+        *,
+        expected_digest: str | None = None,
+    ) -> bool:
         """Member chose ``Keep current settings`` on an optional card (safe, no network)."""
 
         if not self._store.exists():
@@ -2902,10 +3024,18 @@ class GuardConsentHost:
                 conn.execute("COMMIT")
                 return True
             found = conn.execute(
-                "SELECT era, rendered_terms_digest FROM guard_optional_cards"
+                "SELECT * FROM guard_optional_cards"
                 " WHERE tenant = ? AND namespace_epoch = ? AND card_key = ? AND kind = 'offer'",
                 (tenant, state.epoch, card_key),
             ).fetchone()
+            if found is not None or expected_digest is not None:
+                if found is None:
+                    return False
+                card = self._optional_card_from_row(found)
+                if not self._current(card) or (
+                    expected_digest is not None and expected_digest != card.local_digest
+                ):
+                    return False
             era = str(found["era"] or "") if found is not None else ""
             terms = str(found["rendered_terms_digest"] or "") if found is not None else ""
             conn.execute(
@@ -2928,6 +3058,7 @@ class GuardConsentHost:
     ) -> bool:
         """Refetch ``GET /v1/guard/status?offers=...`` and sync optional cards/grants."""
 
+        binding = _prompt_account(self._config_dir, tenant)
         client = transport or self._resolve_transport()
         if client is None:
             return False
@@ -2949,7 +3080,9 @@ class GuardConsentHost:
         admission = self._observe_namespace(_AuthenticatedNamespaceStatus(raw_epoch))
         if admission is None:
             return False
-        self.sync_optional_status(tenant, answer, namespace_epoch=admission.epoch)
+        if _prompt_account(self._config_dir, tenant) != binding:
+            return False
+        self.sync_optional_status(tenant, answer, namespace_epoch=admission.epoch, _binding=binding)
         return True
 
     def invalidate_stale_optional_grant(
@@ -3039,6 +3172,8 @@ class GuardConsentHost:
             if found is None:
                 return AcceptOutcome("refused", "guard_optional_offer_unavailable")
             candidate = self._optional_card_from_row(found)
+            if not self._current(candidate):
+                return AcceptOutcome("refused", "guard_optional_offer_unavailable")
             if not self._validate_optional_offer_against_local(
                 conn, tenant, state.epoch, candidate
             ):
@@ -3077,7 +3212,7 @@ class GuardConsentHost:
         if not install_id:
             return AcceptOutcome("failed", "guard_install_not_enrolled")
         transport = self._resolve_transport()
-        if transport is None:
+        if transport is None or not self._current(card):
             return AcceptOutcome("failed", "guard_signed_out")
         store = self._key_store or install_key.default_store(self._config_dir)
         try:
@@ -3105,6 +3240,8 @@ class GuardConsentHost:
             "key_id": hashlib.sha256(public).hexdigest()[:32],
             "signature": _b64(key.sign(SIGNING_DOMAIN + canonical_json(payload))),
         }
+        if not self._current(card):
+            return AcceptOutcome("failed", "guard_signed_out")
         try:
             transport.guard_grant(envelope)
         except Exception as exc:  # noqa: BLE001
@@ -3445,36 +3582,24 @@ class GuardConsentHost:
         if not self._mirror_enabled:
             return None
         try:
-            from local_operator.guard import consent_op
-
-            if row.namespace_epoch is not None:
-                return self._mirror_for_namespace(row)
-            if self._store._has_namespace():
-                return None  # Never re-file an old card under a new local namespace.
-            approval_id = consent_op.file_mirror(self._config_dir, row, now=self._clock())
+            return self._file_current_mirror(row)
         except Exception:  # noqa: BLE001 -- the queue row is the source of truth
             logger.debug("guard consent mirror could not be filed", exc_info=True)
             return None
-        if approval_id is None:
-            return None
-        self._exec(
-            "UPDATE prompts SET approval_id = ?, mirror_seq = ? WHERE tenant = ? AND"
-            " collection_rev = ?",
-            (approval_id, row.mirror_seq, row.tenant, row.collection_rev),
-        )
-        return self.prompt(row.tenant, row.collection_rev)
 
-    def _mirror_for_namespace(self, row: PromptRow) -> PromptRow | None:
+    def _file_current_mirror(self, row: PromptRow) -> PromptRow | None:
         from local_operator.guard import consent_op
 
-        assert row.namespace_epoch is not None
         conn = self._store.connect()
         try:
             # Keep a new card and its link on the same side of a reset. Take
             # only a reservation while filing (an approval lock holder may
             # read SQLite); do not write SQLite until the file lock is released.
             conn.execute("BEGIN IMMEDIATE")
-            if self._store._namespace(conn) != _NamespaceState(row.namespace_epoch, False):
+            expected = (
+                None if row.namespace_epoch is None else _NamespaceState(row.namespace_epoch, False)
+            )
+            if self._store._namespace(conn) != expected or not self._current(row):
                 return None
             found = conn.execute(
                 "SELECT * FROM prompts WHERE tenant = ? AND collection_rev = ? AND state = ?",
@@ -3577,7 +3702,12 @@ class GuardConsentHost:
                 from local_operator.guard import consent_op
 
                 if consent_op.mirror_state(self._config_dir, row.approval_id) == "denied":
-                    self.decline(row.tenant, row.collection_rev, surface="desktop")
+                    self.decline(
+                        row.tenant,
+                        row.collection_rev,
+                        surface="desktop",
+                        expected_digest=row.digest,
+                    )
             except Exception:  # noqa: BLE001
                 logger.debug("guard consent desktop fold failed", exc_info=True)
 
@@ -3640,6 +3770,10 @@ def check_point(
                     config_dir, transport=factory, key_store=key_store
                 ).retry_pending_revokes()
             return []
+        root = Path(config_dir)
+        # Pin the login *before* resolving a client. A later /me selection
+        # must not adopt the response of an earlier, still-running GET.
+        bindings = {tenant: _prompt_account(root, tenant) for tenant, _ in tenants}
         transport = factory()
         if transport is None:
             return []
@@ -3650,6 +3784,9 @@ def check_point(
             install_id = host.install_id()
         outcomes: list[OfferOutcome] = []
         for tenant_id, _name in tenants:
+            binding = bindings[tenant_id]
+            if not binding or binding != _prompt_account(root, tenant_id):
+                continue
             if admit is not None and not admit():
                 return outcomes
             try:
@@ -3668,7 +3805,7 @@ def check_point(
             # whole answer before even an epoch observation can touch disk.
             if admit is not None and not admit():
                 return outcomes
-            if not isinstance(answer, Mapping):
+            if not isinstance(answer, Mapping) or binding != _prompt_account(root, tenant_id):
                 continue
             # G6 runtime namespace_epoch observation: read from GET /v1/guard/status
             # whenever the server supplies it, staging durable local reset recovery
@@ -3681,8 +3818,22 @@ def check_point(
                 )
                 if admission is None:
                     continue
-                host.sync_optional_status(tenant_id, answer, namespace_epoch=admission.epoch)
+                host.sync_optional_status(
+                    tenant_id, answer, namespace_epoch=admission.epoch, _binding=binding
+                )
             if answer.get("status") != "consent_required":
+                # A definitive negative supersedes this login's old question,
+                # not a decision, a revoke or a different person's pending row.
+                if (
+                    answer.get("status")
+                    in ("org_off", "membership_ended", "entitlement_lapsed", "sharing")
+                    and host.store.exists()
+                ):
+                    host._exec(
+                        "UPDATE prompts SET account_binding = NULL WHERE tenant = ?"
+                        " AND account_binding = ? AND state = ?",
+                        (tenant_id, binding, PROMPT_PENDING),
+                    )
                 continue
             try:
                 offer = ConsentOffer.from_wire(answer.get("prompt") or {})
@@ -3693,10 +3844,7 @@ def check_point(
                 continue
             if admit is not None and not admit():
                 return outcomes
-            if has_epoch:
-                outcomes.append(host._offer_for_namespace(admission, offer))
-            else:
-                outcomes.append(host.offer(offer))
+            outcomes.append(host.offer(offer, _namespace=admission, _binding=binding))
         if host.store.exists():
             host.reconcile_mirrors()
             host.retry_pending_revokes()
@@ -3738,8 +3886,17 @@ def default_transport(config_dir: Path | str) -> GuardTransport | None:
 
     from local_operator.hub_org import eligibility
 
-    resolved = eligibility.person_client(Path(config_dir))
-    return None if resolved is None else resolved[0]
+    root = Path(config_dir)
+    resolved = eligibility.person_client(root)
+    if resolved is None:
+        return None
+    # A resolver may rotate to a second account. Do not issue person-scoped
+    # writes through that account. A pending stop after lapse may have no
+    # current membership verdict and must keep its existing retry path.
+    record = eligibility.read_record(root) or {}
+    if record.get("account_id") and record["account_id"] != resolved[1]:
+        return None
+    return resolved[0]
 
 
 def iter_scopes(values: Iterable[str]) -> list[str]:

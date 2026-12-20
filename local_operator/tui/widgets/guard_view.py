@@ -1103,7 +1103,7 @@ class GuardScreen(ModalScreen[str]):
         org = row.org_display_name
         host = self._host()
         if not yes:
-            host.decline(row.tenant, row.collection_rev, surface="tui")
+            host.decline(row.tenant, row.collection_rev, surface="tui", expected_digest=row.digest)
             return _t(_keys.screen_declined(org=org))
         # The capability is DERIVED (S-1): False in an agent's shell or console
         # pane, where the engine refuses, records a host refusal and sends nothing.
@@ -1133,7 +1133,10 @@ class GuardScreen(ModalScreen[str]):
             return _t(_keys.screen_failed())
         host = self._host()
         if not yes:
-            await asyncio.to_thread(host.decline_optional, state.tenant)
+            if not await asyncio.to_thread(
+                host.decline_optional, state.tenant, expected_digest=state.safety_offer.local_digest
+            ):
+                return _t(_keys.screen_failed())
             return _t(_keys.safety_declined(org=state.org))
         outcome = await asyncio.to_thread(
             host.accept_optional,
@@ -1142,7 +1145,7 @@ class GuardScreen(ModalScreen[str]):
             capability=self._capable,
             signature=None,
             source="tui",
-            expected_digest=state.safety_offer.rendered_terms_digest,
+            expected_digest=state.safety_offer.local_digest,
         )
         if outcome.status == "granted":
             return (

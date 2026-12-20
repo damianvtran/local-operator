@@ -154,6 +154,40 @@ def _enrolment_writes(hub: Hub) -> list[httpx.Request]:
 # -- the happy path ----------------------------------------------------------
 
 
+async def test_verified_activation_refreshes_only_its_accounts_negative(tmp_path: Path):
+    hub = Hub(eligible=False, version=CONSENT_VERSION_V3, accepted=[CONSENT_VERSION_V3])
+    discipline = _discipline(hub, tmp_path)
+    await discipline.check(Boundary.SIGN_IN)
+    hub.eligible = True
+    discipline.team_activated("another")
+    assert (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert not hub.writes
+    discipline.team_activated("acc_1")
+    assert not (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert (await discipline.check(Boundary.APP_START)).from_cache
+    assert len(_enrolment_writes(hub)) == 1
+
+
+async def test_activation_overtakes_an_inflight_negative(tmp_path: Path, monkeypatch):
+    hub = Hub(eligible=False, version=CONSENT_VERSION_V3, accepted=[CONSENT_VERSION_V3])
+    discipline = _discipline(hub, tmp_path)
+    status = discipline._client.status
+
+    async def read(**kwargs):
+        payload = await status(**kwargs)
+        if not hub.eligible:
+            hub.eligible = True
+            discipline.team_activated("acc_1")
+        return payload
+
+    monkeypatch.setattr(discipline._client, "status", read)
+    await discipline.check(Boundary.SIGN_IN)
+    assert not hub.writes
+    assert not (await discipline.check(Boundary.APP_START)).from_cache
+    assert (await discipline.check(Boundary.WINDOW_FOCUS)).from_cache
+    assert len(_enrolment_writes(hub)) == 1
+
+
 async def test_v2_enrols_once_commits_the_v2_receipt_and_sends_no_consented_via(tmp_path: Path):
     hub = Hub()
     check = await _discipline(hub, tmp_path).check(Boundary.APP_START)

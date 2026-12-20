@@ -35,6 +35,7 @@ from local_operator.hub_org import eligibility as EL
 from local_operator.hub_org.eligibility import OrgRef
 from local_operator.teams import TeamEditFields, TeamRegistry
 from local_operator.tools import guard_tool
+from tests.unit.guard._prompt_login import synthetic_guard_login  # noqa: F401 - autouse
 
 TENANT = "org_friction_test"
 ACCOUNT = "acct_friction_1"
