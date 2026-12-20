@@ -1592,7 +1592,7 @@ async def _call_with_reflex_lease(
             current(oc.controller)
             and _is_auto_direct_input_eligible(oc)
             and oc.controller.direct_lease is None
-            and oc.cursor_scope == "app"
+            and oc.cursor_scope == "desktop"
             and oc.controller.session_id == oc.session_id
             and bool(oc.turn_id)
         )
@@ -1605,7 +1605,7 @@ async def _call_with_reflex_lease(
         oc.client.lease_acquire(
             mode="input",
             target=target,
-            cursor_scope="app",
+            cursor_scope=oc.cursor_scope,
             session_id=oc.session_id,
             turn_id=oc.turn_id,
             worker_id=None,
@@ -1634,8 +1634,40 @@ async def _call_with_reflex_lease(
             return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
         if lease.mode != "input" or lease.target != target or not available():
             return None, _error_result(ErrorCode.POLICY_DENIED.value, "Stale or mismatched lease.")
-        # A policy change while the companion was granting input must win
-        # even if the companion has not reloaded its own policy copy yet.
+        # Approval and lease acquisition both yield. Never trust the earlier
+        # snapshot for the surface about to lose focus, nor a now-revoked grant.
+        from local_operator.computer_use.dual_process import DESKTOP_STATUS_CAP_S
+
+        status = await oc.client.status(
+            session_id=oc.session_id, turn_id=oc.turn_id, timeout_s=DESKTOP_STATUS_CAP_S
+        )
+        live = status.active_lease
+        if live is None or (
+            live.lease_id != lease.lease_id
+            or live.session_id != lease.session_id
+            or live.turn_id != lease.turn_id
+            or live.worker_id is not None
+            or live.mode != "input"
+            or live.target != target
+        ):
+            return None, _error_result(ErrorCode.LEASE_REQUIRED.value, "Input lease changed.")
+        if live.interrupted:
+            return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
+        if not live.expires_at > time.time():
+            return None, _error_result(ErrorCode.LEASE_EXPIRED.value, "Input lease expired.")
+        if (
+            "secure_input" not in status.model_fields_set
+            or not status.frontmost_app_id
+            or status.permissions.accessibility != "granted"
+            or status.permissions.input != "granted"
+            or not available()
+        ):
+            return None, _error_result(ErrorCode.PERMISSION_DENIED.value, "Input unavailable.")
+        foreground = oc.policy.check_target(
+            status.frontmost_app_id, session_id=oc.session_id, is_secure_input=status.secure_input
+        )
+        if not foreground.allowed:
+            return None, _policy_denied_result(foreground, session_id=oc.session_id)
         policy = oc.policy.check_target(
             target, session_id=oc.session_id, allowed_app_ids=oc.effective_allowed_apps
         )
@@ -1643,7 +1675,7 @@ async def _call_with_reflex_lease(
             return None, _policy_denied_result(policy, session_id=oc.session_id)
         # Keep this capability invocation-local: never publish it to a sibling
         # or let an automatic direct-lease retry repeat an uncertain launch.
-        oc.lease = ComputerLease(lease.lease_id, "input", target, "app", oc.turn_id)
+        oc.lease = ComputerLease(lease.lease_id, "input", target, oc.cursor_scope, oc.turn_id)
         return await rpc_fn(), None
     finally:
         # Physical input may already have revoked the lease. Don't let a

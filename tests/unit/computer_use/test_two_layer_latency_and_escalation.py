@@ -524,18 +524,21 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
             return Receipt(action_kind="scroll", observation_id="obs_reflex", ok=True)
 
         async def _acquire(**kw: Any) -> dict[str, Any]:
-            return {
-                "lease_id": "scroll-lease",
-                "lease": {
-                    "lease_id": "scroll-lease",
-                    "mode": kw["mode"],
-                    "target": kw["target"],
-                    "session_id": kw["session_id"],
-                    "turn_id": kw["turn_id"],
-                    "acquired_at": 100,
-                    "expires_at": 160,
-                },
-            }
+            now = time.time()
+            lease = LeaseInfo(
+                lease_id="scroll-lease",
+                mode=kw["mode"],
+                target=kw["target"],
+                session_id=kw["session_id"],
+                turn_id=kw["turn_id"],
+                acquired_at=now,
+                expires_at=now + 60,
+            )
+            status = _make_status(active_lease=lease).model_copy(
+                update={"permissions": Permissions(accessibility="granted", input="granted")}
+            )
+            fake_host.status = AsyncMock(return_value=status)
+            return {"lease_id": lease.lease_id, "lease": lease}
 
         fake_host.lease_acquire = _acquire
         fake_host.lease_release = AsyncMock(return_value={})
@@ -1340,7 +1343,13 @@ async def test_real_path_fake_companion_http_qa(
                 }
             elif path == "/apps":
                 if isinstance(params, dict) and params.get("operation") in {"focus", "launch"}:
-                    activations.append({**body, "cursor": headers.get("x-lop-cursor-intent")})
+                    activations.append(
+                        {
+                            **body,
+                            "cursor": headers.get("x-lop-cursor-intent"),
+                            "scope": headers.get("x-lop-cursor-scope"),
+                        }
+                    )
                 await asyncio.sleep(0.150)
                 payload = {
                     "proto": 1,
@@ -1522,7 +1531,7 @@ async def test_real_path_fake_companion_http_qa(
                 "target": {"app_id": "com.apple.Notes"},
             }
             assert activations[0]["lease_id"] == "lease-qa-01"
-            assert activations[0]["cursor"]
+            assert activations[0]["cursor"] and activations[0]["scope"] == "desktop"
             assert active_lease_state["released"] == ["lease-qa-01"]
             assert active_lease_state["lease"] is None
             active_lease_state["released"].clear()

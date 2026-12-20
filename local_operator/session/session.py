@@ -15735,7 +15735,7 @@ class Session:
             message._guard_direct_input = bool(
                 owner_typed
                 and not machine_input
-                and not mesh_origin
+                and mesh_origin is None
                 and effective_surface in {"desktop", "tui"}
                 and not (images or audio or documents)
             )
@@ -38439,7 +38439,7 @@ class Session:
         self._has_live_user_advice = False
         self._peer_advice = (peer.id, body if local and isinstance(body, str) else "")
 
-    async def _drain_steering(self) -> list[AgentMessage]:
+    async def _drain_steering(self, *, single: bool = False) -> list[AgentMessage]:
         """Consume the steering queue. Steering messages are real injected
         turns, so they are persisted here — the loop never returns them in its
         ``new_messages``.
@@ -38474,7 +38474,10 @@ class Session:
         self._flush_context_journal()
         messages: list[AgentMessage] = []
         advice_inputs: list[AgentMessage] = []
-        while not self._steering_queue.empty():
+        # A native Computer replacement owns just the vetted head. An arrival
+        # during its journal write must get its own admission/dispatch decision.
+        took_head = False
+        while not self._steering_queue.empty() and not (single and took_head):
             if self._body_turn_yields_to_person():
                 # A person's words must never ride a request that carries a
                 # Team Bridge body (the frame goes last, after them). Leave the
@@ -38484,6 +38487,7 @@ class Session:
                 # and a person can steer during it.
                 break
             message = self._steering_queue.get_nowait()
+            took_head = True
             # THE PRODUCERS MAP IS KEYED BY THE QUEUED OBJECT'S IDENTITY, so it
             # is captured before the append below can REPLACE the object with a
             # refreshed ask row (``_append_injected_message``): popping by the
@@ -38558,7 +38562,8 @@ class Session:
         # The drain is the ONLY consumer, so every courtesy message queued
         # before this boundary just left with it; anything queued after is a
         # fresh count.
-        self._courtesy_wake_count = 0
+        if not single or self._steering_queue.empty():
+            self._courtesy_wake_count = 0
         if messages:
             await self._hydrate_deferred_images(messages)
             # After persistence, not before: the receipt says the message is in

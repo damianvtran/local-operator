@@ -1439,7 +1439,9 @@ async def execute_safe_reflex_action(
     app_id = decision.target_app_id or normalized_app_id
     if not app_id or normalize_app_id(app_id) != normalized_app_id:
         return False, None, "missing_target_app_id"
-    args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "app"}
+    # Dedicated Computer reflexes are visible foreground requests. This is a
+    # presentation hint, not permission to act outside the vetted target.
+    args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "desktop"}
     if decision.action_kind in ("focus_app", "open_app"):
         args.update(
             op="apps", operation="focus" if decision.action_kind == "focus_app" else "launch"

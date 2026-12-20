@@ -147,9 +147,11 @@ _COMPUTER_BASE_PREAMBLE = (
     'working, and concise 1-3 line final answers (`state="done"`).\n'
     "- Never narrate internal tool JSON or verbose play-by-play into the HUD.\n\n"
     "## Desktop Workers & Continuous Steering\n"
-    "- For multi-step on-screen GUI interaction, delegate to a fast `ComputerUseWorker` "
-    '(`computer(op="worker_start" | "worker_steer" | "worker_status")`) rather than '
-    "driving slow step-by-step UI loops yourself, while running background tools concurrently.\n"
+    "- Use visible native `computer` actions for GUI requests, never shell substitutes. "
+    'For a single app launch or focus, use `op="apps"` directly with `cursor_scope="desktop"`.\n'
+    "- For visible multi-step interaction delegate to a fast `ComputerUseWorker` with "
+    '`computer(op="worker_start", lease_mode="input", cursor_scope="desktop", ...)`, even '
+    "for one app. Honor explicit background or read-only requests instead.\n"
     "- Check the `[Computer Dual-Process Ledger]` note before acting: if System 1 "
     "already opened/scrolled/focused or started a worker on this turn, steer or "
     "continue from it rather than repeating the action.\n"
@@ -426,7 +428,12 @@ class ComputerSession(Session):
         if not is_mutating:
             return await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
 
+        epoch = self._abort_epoch
         async with self._action_gate:
+            # A worker start can be parked behind an in-flight native action.
+            # Stop must invalidate that plan too, not only already listed jobs.
+            if epoch != self._abort_epoch or self._disposed or getattr(signal, "aborted", False):
+                return ToolResult(tool_call_id=tool_call_id, content=[], is_error=True)
             # System 2 now owns desktop execution; suppress any unstarted Lane 1 action
             # and prevent any late pre-output short-circuit.
             self._system2_computer_active = True
@@ -1185,6 +1192,8 @@ class ComputerSession(Session):
                         generation=generation,
                     )
 
+                if abort.aborted or self._disposed or generation != self._computer_turn_generation:
+                    return
                 active_controller = self._ensure_computer_worker()
                 try:
                     ok, worker_id, err = await execute_safe_reflex_action(
@@ -1397,7 +1406,13 @@ class ComputerSession(Session):
             text = render_resolved(_app_copy.opened())
         elif error in {"user_interrupted", "cancelled"}:
             text = render_resolved(_app_copy.interrupted())
-        elif error in {"frontmost_unverified", "timeout", "host_unavailable", "action_failed"}:
+        elif error in {
+            "frontmost_unverified",
+            "stale_observation",
+            "timeout",
+            "host_unavailable",
+            "action_failed",
+        }:
             text = render_resolved(_app_copy.unverified())
         else:
             text = render_resolved(_app_copy.blocked())
@@ -1443,10 +1458,27 @@ class ComputerSession(Session):
         super().abort(reason)
         self._cancel_reflex_lane(reason)
 
+    async def stop_computer_workers(self) -> None:
+        """Interrupt only this owner's workers, including those outliving a turn."""
+        controller = self._computer_worker
+        if controller is None or controller.session_id != self._session_id:
+            return
+        # Snapshot before yielding: a subsequent request is new work, not part
+        # of this stop. Never look up an executive's or a peer's controllers.
+        workers = [
+            row["worker_id"]
+            for row in controller.list_workers()
+            if row["session_id"] == self._session_id
+            and row["state"] not in {"completed", "failed", "cancelled"}
+        ]
+        for worker_id in workers:
+            await controller.stop(worker_id)
+
     async def _record_reflex_only_turn(
         self,
         *,
         user_text: str,
+        delivered: Message | None = None,
         assistant_text: str = "",
         resolve: Callable[[], Awaitable[Message]] | None = None,
         input_mode: str | None = None,
@@ -1459,7 +1491,9 @@ class ComputerSession(Session):
         extra: dict[str, Any] = {}
         if message_id:
             extra["id"] = message_id
-        user_msg = Message.user(user_text, input_mode=input_mode, input_path=input_path, **extra)
+        user_msg = delivered or Message.user(
+            user_text, input_mode=input_mode, input_path=input_path, **extra
+        )
 
         self._generation += 1
         event_gen = self._generation
@@ -1467,14 +1501,18 @@ class ComputerSession(Session):
         await self._emit(AgentStartEvent(generation=event_gen))
         await self._emit(TurnStartEvent())
         try:
-            await self._transcript.append_message(
-                user_msg,
-                producer_command_id=producer_command_id,
-            )
+            # A replacement went through the sole durable steering drain: its
+            # producer id, spool cleanup and user echo have already landed.
+            if delivered is None:
+                await self._transcript.append_message(
+                    user_msg,
+                    producer_command_id=producer_command_id,
+                )
             self._context.messages.append(user_msg)
             if admitted is not None and not admitted.done():
                 admitted.set_result(None)
-            await self._emit(MessageStartEvent(message=user_msg))
+            if delivered is None:
+                await self._emit(MessageStartEvent(message=user_msg))
             await self._emit(MessageEndEvent(message=user_msg))
 
             assistant_msg = (
@@ -1485,6 +1523,9 @@ class ComputerSession(Session):
             await self._emit(MessageStartEvent(message=assistant_msg))
             await self._emit(MessageEndEvent(message=assistant_msg))
 
+            # The terminal event rebuilds the canonical frontend from this flag.
+            # Clearing it only after publication makes the next idle delta steer.
+            self._is_streaming = False
             await self._emit(TurnEndEvent(message=assistant_msg))
             await self._emit(
                 AgentEndEvent(messages=[user_msg, assistant_msg], generation=event_gen)
@@ -1492,7 +1533,60 @@ class ComputerSession(Session):
         finally:
             self.refresh_frontend_state()
 
-    def _check_base_prompt_admission(self) -> None:
+    async def _drain_app_replacements(self, epoch: int) -> None:
+        """Finish direct app steers under the previous turn's lock, after release.
+
+        Don't re-submit them as prompts: a steer already has an accepted producer
+        and a durable spool entry. Leave other input to the normal wake consumer.
+        """
+        while not (self._disposed or self._leaving_deliveries or self._one_shot_exit):
+            queued = self.queued_steering()
+            if not queued:
+                return
+            head = queued[0]
+            if not isinstance(head, Message) or head.role != "user" or not head._guard_direct_input:
+                return
+            request = parse_app_request(head.text)
+            if request is None:
+                return
+            started = time.monotonic()
+            # If several corrections are already queued, settle older ones as
+            # superseded without ever giving them desktop authority.
+            generation = self._computer_turn_generation if len(queued) == 1 else -1
+            try:
+                app_ids = await asyncio.to_thread(installed_app_ids, request.name)
+            except Exception:  # noqa: BLE001 — malformed matching bundle, as on prompt
+                app_ids = set()
+            else:
+                if not app_ids:
+                    return
+            # A recall or newer steer can arrive while resolving the bundle.
+            if not (current := self.queued_steering()) or current[0] is not head:
+                continue
+            self._check_base_prompt_admission(owns_lock=True)
+            self._is_streaming = True
+            delivered = await self._drain_steering(single=True)
+            if not delivered:
+                return
+            ledger = TurnActionLedger(
+                turn_id=f"ct-{uuid.uuid4().hex[:10]}", generation=generation, utterance=head.text
+            )
+            self._current_turn_id = ledger.turn_id
+            self._active_ledger = ledger
+            try:
+                await self._record_reflex_only_turn(
+                    user_text=head.text,
+                    delivered=head,
+                    resolve=lambda request=request: self._finish_app_request(
+                        request, app_ids, ledger, started=started, epoch=epoch
+                    ),
+                )
+            finally:
+                if self._active_ledger is ledger:
+                    self._active_ledger = None
+                    self._cancel_reflex_lane("turn_complete")
+
+    def _check_base_prompt_admission(self, *, owns_lock: bool = False) -> None:
         """Mirror base ``Session.prompt`` admission guards before any Lane 1 work."""
         if self._disposed:
             raise RuntimeError("session is disposed")
@@ -1504,7 +1598,7 @@ class ComputerSession(Session):
 
             raise AttachmentUnavailable()
         self._require_team_follow_handoff()
-        if self._turn_lock.locked():
+        if not owns_lock and self._turn_lock.locked():
             from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
             raise TurnInFlight(
@@ -1647,9 +1741,12 @@ class ComputerSession(Session):
                                     request, app_ids, ledger, started=started, epoch=epoch
                                 ),
                             )
+                            await self._drain_app_replacements(epoch)
                         finally:
                             self._is_streaming = False
-                    self._ensure_steering_wake()
+                            self.refresh_frontend_state()
+                    if not self._steering_queue.empty():
+                        self._ensure_steering_wake()
                     return
 
             # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
@@ -1683,6 +1780,8 @@ class ComputerSession(Session):
                     companion_available=False,
                 )
 
+            if epoch != self._abort_epoch:
+                raise RuntimeError("Computer prompt interrupted before admission")
             tiers = self.resolve_model_tiers()
 
             track, _ack_step = classify_launch_track(
@@ -1761,6 +1860,8 @@ class ComputerSession(Session):
                         escalation_gate.escalated = True
                 if resolved_alone:
                     return
+                if epoch != self._abort_epoch:
+                    raise RuntimeError("Computer prompt interrupted before admission")
             else:
                 # Default (Fix #5): true parallel t=0 launch — start Lane 1 and
                 # System 2 concurrently with pre-output short-circuit enabled.
@@ -1845,6 +1946,7 @@ class ComputerSession(Session):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        epoch = self._abort_epoch
         for row in controller.list_workers():
             state = str(row.get("state") or "")
             wid = str(row.get("worker_id") or "")
@@ -1852,6 +1954,8 @@ class ComputerSession(Session):
                 continue
 
             async def _steer_one(worker_id: str = wid) -> None:
+                if epoch != self._abort_epoch or self._disposed:
+                    return
                 try:
                     await controller.steer(
                         worker_id,

@@ -12,8 +12,8 @@ from pathlib import Path
 # In particular don't interpret a prefix of a multi-step instruction, a URL,
 # a bundle identifier, a document, or a shell argument as an app name.
 _REQUEST = re.compile(
-    r"(?:please,? )?(?:(?:can|could|would|will) you (?:please )?)?"
-    r"(?P<verb>open|launch|focus(?: on)?|switch to) (?:the )?"
+    r"(?:hey[,!.?]? )?(?:please,? )?(?:(?:can|could|would|will) you (?:please )?)?"
+    r"(?P<verb>open(?: up)?|launch|focus(?: on)?|switch to) (?:the )?"
     r"(?P<name>[^\W_]+(?:[ -][^\W_]+)*?)(?: app)?(?:,? please)?[.!?。！？]*",
     re.IGNORECASE,
 )
@@ -33,7 +33,7 @@ def parse_app_request(text: str) -> AppRequest | None:
         r"\b(?:and|or|then|instead|after|before|unless|if)\b", match["name"], re.IGNORECASE
     ):
         return None
-    return AppRequest(match["name"], match["verb"].lower() not in {"open", "launch"})
+    return AppRequest(match["name"], match["verb"].lower() not in {"open", "open up", "launch"})
 
 
 def _application_dirs() -> tuple[Path, ...]:

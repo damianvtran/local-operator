@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import plistlib
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ class Host(ComputerHostClient):
         self.front = "com.apple.finder"
         self.returned_front = APP_ID
         self.binding: dict[str, Any] = {}
+        self.lease: dict[str, Any] | None = None
         self.error: str | None = None
         self.acquiring = asyncio.Event()
         self.proceed = asyncio.Event()
@@ -54,27 +56,28 @@ class Host(ComputerHostClient):
                 "arch": "arm64",
                 "permissions": {"accessibility": "granted", "input": "granted"},
                 "frontmost_app_id": self.front,
+                "active_lease": self.lease,
                 **self.security,
             }
         if endpoint == "/lease" and params["operation"] == "acquire":
             self.acquiring.set()
             await self.proceed.wait()
-            return {
+            now = time.time()
+            self.lease = {
                 "lease_id": "fixture-lease",
-                "lease": {
-                    "lease_id": "fixture-lease",
-                    "mode": params["mode"],
-                    "session_id": kw["session_id"],
-                    "turn_id": kw["turn_id"],
-                    "target": params["target"],
-                    "acquired_at": 100.0,
-                    "expires_at": 200.0,
-                    **self.binding,
-                },
+                "mode": params["mode"],
+                "session_id": kw["session_id"],
+                "turn_id": kw["turn_id"],
+                "target": params["target"],
+                "acquired_at": now,
+                "expires_at": now + 60,
+                **self.binding,
             }
+            return {"lease_id": "fixture-lease", "lease": self.lease}
         if kw.get("lease_id") != "fixture-lease":
             raise ComputerHostError("lease_required", "missing input lease")
         if endpoint == "/lease" and params["operation"] == "release":
+            self.lease = None
             return {"lease_id": "fixture-lease", "lease": None}
         if endpoint != "/apps":
             raise AssertionError(endpoint)
@@ -131,6 +134,9 @@ async def native(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ("text", "operation"),
     [
         ("Can you open Numbers?", "launch"),
+        ("Hey, open up Numbers!", "launch"),
+        ("Open up Numbers", "launch"),
+        ("Hey. Open up Numbers, please.", "launch"),
         ("Please, focus Test Sheet!", "focus"),
         ("Could you please launch the TEST sheet app, please?", "launch"),
     ],
@@ -166,14 +172,21 @@ async def test_native_turn(native: tuple[ComputerSession, Host], text: str, oper
     assert not any(
         private in json.dumps(evidence) for private in (text, APP_ID, "fixture-lease", "/")
     )
-    assert [p.get("operation") for _, p, _ in host.calls] == [None, "acquire", operation, "release"]
-    _, (_, acquire, binding), (_, app, action), (_, _, release) = host.calls
+    assert [p.get("operation") for _, p, _ in host.calls] == [
+        None,
+        "acquire",
+        None,
+        operation,
+        "release",
+    ]
+    _, (_, acquire, binding), (_, _, check), (_, app, action), (_, _, release) = host.calls
+    assert check["turn_id"] == binding["turn_id"]
     assert acquire["mode"] == "input" and acquire["target"] == app["target"] == {"app_id": APP_ID}
     assert action["turn_id"] == binding["turn_id"] == release["turn_id"]
     assert action["lease_id"] == release["lease_id"] == "fixture-lease"
     assert (
         action["cursor_intent"]
-        and action["cursor_scope"] == "app"
+        and action["cursor_scope"] == binding["cursor_scope"] == "desktop"
         and text not in action["cursor_intent"]
     )
     assert [ev.state for ev in events if isinstance(ev, ComputerHudDisplayEvent)] == [
@@ -258,7 +271,14 @@ async def test_refusal_is_terminal(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
-    ["user_interrupted", "timeout", "lease_expired", "permission_denied", "frontmost_unverified"],
+    [
+        "user_interrupted",
+        "timeout",
+        "lease_expired",
+        "permission_denied",
+        "frontmost_unverified",
+        "stale_observation",
+    ],
 )
 async def test_uncertain_or_refused_launch_never_replays(
     native: tuple[ComputerSession, Host], outcome: str
@@ -272,7 +292,20 @@ async def test_uncertain_or_refused_launch_never_replays(
     answer = session._context.messages[-1]
     assert evidence_for(session)["outcome"] == outcome
     assert "private" not in str(answer)
-    assert [p.get("operation") for _, p, _ in host.calls] == [None, "acquire", "launch", "release"]
+    if outcome == "stale_observation":
+        from local_operator.i18n.keys import wire_computer as _app_copy
+        from local_operator.i18n.messages import render_resolved
+
+        assert isinstance(answer, Message) and answer.text == render_resolved(
+            _app_copy.unverified()
+        )
+    assert [p.get("operation") for _, p, _ in host.calls] == [
+        None,
+        "acquire",
+        None,
+        "launch",
+        "release",
+    ]
 
 
 @pytest.mark.asyncio
@@ -304,7 +337,24 @@ async def test_mismatched_lease_never_acts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["abort", "block"])
+async def test_protected_foreground_during_approval(native: tuple[ComputerSession, Host]) -> None:
+    session, host = native
+
+    async def approve(*args: Any, **kwargs: Any) -> bool:
+        host.front = "com.apple.Passwords"
+        return True
+
+    session._request_approval = approve
+    await session.prompt("Hey, open up Numbers!")
+    assert evidence_for(session)["outcome"] == "hard_denied_surface"
+    assert [p.get("operation") for _, p, _ in host.calls] == [None, "acquire", None, "release"]
+    assert host.lease is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop", ["abort", "block", "front", "secure", "permission", "legacy", "replaced", "expired"]
+)
 async def test_stop_during_acquisition(native: tuple[ComputerSession, Host], stop: str) -> None:
     session, host = native
     host.proceed.clear()
@@ -317,14 +367,41 @@ async def test_stop_during_acquisition(native: tuple[ComputerSession, Host], sto
         assert [m.role for m in session._context.messages if isinstance(m, Message)] == ["user"]
         if stop == "abort":
             session.abort()
-        else:
+        elif stop == "block":
             session._computer_worker.policy_store.block_app(APP_ID)
+        elif stop == "front":
+            session._computer_worker.policy_store.block_app(host.front)
+        elif stop == "secure":
+            host.security["secure_input"] = True
+        elif stop == "permission":
+            host.security["permissions"] = {"accessibility": "granted", "input": "denied"}
+        elif stop == "legacy":
+            host.security.clear()
+        elif stop == "replaced":
+            host.security["active_lease"] = None
+        elif stop == "expired":
+            host.binding["expires_at"] = time.time() - 1
     finally:
         acquiring.cancel()
         host.proceed.set()
         await task
-    assert [p.get("operation") for _, p, _ in host.calls] == [None, "acquire", "release"]
-    assert evidence_for(session)["outcome"] == ("cancelled" if stop == "abort" else "policy_denied")
+    assert [p.get("operation") for _, p, _ in host.calls] == (
+        [None, "acquire", "release"] if stop == "abort" else [None, "acquire", None, "release"]
+    )
+    assert host.lease is None
+    assert (
+        evidence_for(session)["outcome"]
+        == {
+            "abort": "cancelled",
+            "block": "policy_denied",
+            "front": "policy_denied",
+            "secure": "secure_input_active",
+            "permission": "permission_denied",
+            "legacy": "permission_denied",
+            "replaced": "lease_required",
+            "expired": "lease_expired",
+        }[stop]
+    )
 
 
 @pytest.mark.asyncio
@@ -332,6 +409,12 @@ async def test_stop_during_acquisition(native: tuple[ComputerSession, Host], sto
     "text",
     [
         "Open Numbers and send a file",
+        "Hey, open up Numbers and send a file!",
+        "Open up Numbers, then quit",
+        "Hey, open up Numbers; quit",
+        "Hey, open up Numbers.xlsx",
+        "Hey, open up /Applications/Numbers.app",
+        "Hey, do not open up Numbers",
         "How do I open Numbers?",
         "Open Numbers; quit",
         "open ~/Numbers",
@@ -383,6 +466,7 @@ async def test_serving_dictation_without_title_model(
         assert [p.get("operation") for _, p, _ in host.calls] == [
             None,
             "acquire",
+            None,
             "launch",
             "release",
         ]
@@ -393,8 +477,172 @@ async def test_serving_dictation_without_title_model(
             tmp_path / "config" / "sessions" / "computer-fixture" / "transcript.jsonl"
         ).read_text()
         assert "radient_voice_lock_live" in rows and "computer_reflex" in rows
+        # A later idle delta must not resurrect streaming on attached viewers.
+        session.set_model(build_model_spec("anthropic", "claude-sonnet-5-5"), explicit=True)
+        assert not session.is_streaming and not session.frontend_state.streaming
+        assert not handle.frontend_state_seed.streaming
+        await handle.prompt("Hey, open up Numbers!", command_id="another", wait_complete=True)
+        assert len(session._context.messages) == 4
+        assert sum(p.get("operation") == "launch" for _, p, _ in host.calls) == 2
     finally:
         await handle.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_serving_replacement_uses_one_durable_native_turn(
+    native: tuple[ComputerSession, Host], tmp_path: Path, stop: bool
+) -> None:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    session, host = native
+    owner = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=tmp_path / "config",
+        auto_approve=True,
+    )
+    host.proceed.clear()
+    try:
+        await owner.prompt("Open Numbers", command_id="original")
+        await host.acquiring.wait()
+        replacement = "Hey, open up Numbers!"
+        await owner.steer(
+            replacement,
+            command_id="replace",
+            input_surface="desktop",
+            input_mode="dictated",
+            input_path="radient_voice_lock_live",
+        )
+        if stop:
+            await owner.abort()
+        host.proceed.set()
+        assert owner._prompt_drain_task is not None
+        await owner._prompt_drain_task
+        assert await owner.steer(replacement, command_id="replace") == "already admitted"
+        assert not session.queued_steering() and not owner.frontend_state_seed.streaming
+        assert session._transcript.has_entry("replace")
+        first, cancelled, second, answer = session._context.messages
+        assert isinstance(first, Message) and isinstance(second, Message)
+        assert isinstance(cancelled, Message) and isinstance(answer, Message)
+        assert (first.id, second.id, second.text) == ("original", "replace", replacement)
+        assert (second.input_mode, second.input_path) == ("dictated", "radient_voice_lock_live")
+        assert (
+            cancelled.provider_payload
+            and cancelled.provider_payload["computer_reflex"]["outcome"] == "cancelled"
+        )
+        assert evidence_for(session)["outcome"] == ("cancelled" if stop else "succeeded")
+        effects = [p["operation"] for _, p, _ in host.calls if "operation" in p]
+        assert effects == ["acquire", "release"] + (
+            [] if stop else ["acquire", "launch", "release"]
+        )
+    finally:
+        host.proceed.set()
+        await owner.dispose()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_spool_rejects_steer_before_queue(
+    native: tuple[ComputerSession, Host],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    session, host = native
+    owner = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=tmp_path / "config",
+    )
+    spool = owner._spool_for_successor
+
+    async def stop_at_append(*args: Any, **kwargs: Any) -> str:
+        receipt = await spool(*args, **kwargs)
+        await owner.abort()
+        return receipt
+
+    monkeypatch.setattr(owner, "_spool_for_successor", stop_at_append)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted before admission"):
+            await owner.steer("Open Numbers", command_id="stopped-steer", input_surface="desktop")
+        assert not session.queued_steering() and not host.calls
+        assert not session._transcript.has_entry("stopped-steer")
+    finally:
+        await owner.dispose()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_stops_owned_work_after_turn_and_fences_waiting_worker(
+    native: tuple[ComputerSession, Host], tmp_path: Path
+) -> None:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    session, host = native
+    cfg = tmp_path / "config"
+    owner = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=cfg,
+        auto_approve=True,
+    )
+    await owner.prompt("Open Numbers", wait_complete=True)
+    assert not session.is_streaming
+    preamble = session._build_computer_preamble()
+    assert 'lease_mode="input", cursor_scope="desktop"' in preamble
+    assert "never shell substitutes" in preamble
+    started = asyncio.Event()
+    waiting = asyncio.Event()
+    launched: list[str] = []
+
+    async def run(record: Any, tool: Any) -> str:
+        launched.append(record.worker_id)
+        started.set()
+        await asyncio.Event().wait()
+        return ""
+
+    controller = session._computer_worker
+    controller._runner_factory = run
+    other = ComputerUseWorkerController(
+        session_id="peer",
+        config_dir=cfg,
+        session_dir=cfg / "sessions" / "peer",
+        runner_factory=run,
+        client=Host(cfg),
+    )
+    try:
+        mine = await controller.start(goal="active")
+        await started.wait()
+        peer = await other.start(goal="another session")
+        execute = AsyncMock()
+        parked = AsyncMock()
+        job_id = session.jobs.register("task", "pending child", parked, queued=True)
+
+        async def pending() -> Any:
+            waiting.set()
+            return await session._execute_computer_tool_with_dedup(
+                execute, "pending", {"op": "worker_start", "goal": "queued"}
+            )
+
+        async with session._action_gate:
+            blocked = asyncio.create_task(pending())
+            await waiting.wait()
+            await owner.abort()
+        assert (await blocked).is_error
+        execute.assert_not_awaited()
+        job = session.jobs.get(job_id)
+        assert job is not None and job.status == "cancelled" and not job.queued
+        parked.assert_not_awaited()
+        assert mine.state == "cancelled" and mine._custom_task.done()
+        assert peer.state == "running" and launched == [mine.worker_id, peer.worker_id]
+        await owner.prompt("Open Numbers", wait_complete=True)
+        assert evidence_for(session)["outcome"] == "succeeded" and host.lease is None
+    finally:
+        await other.dispose()
+        await owner.dispose()
 
 
 @pytest.mark.asyncio
