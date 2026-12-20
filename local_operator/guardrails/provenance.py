@@ -1942,8 +1942,50 @@ def _first_containing_ref(real: str, commit: str) -> str | None:
     return "" if outside.strip() else _IN_DURABLE_HISTORY
 
 
+#: ``git config --get-regexp`` pattern for every custom merge driver: the
+#: only configured program a ``merge-tree --write-tree`` content merge runs
+#: once filters and lazy fetches are off (see :func:`_reproducible_clean_merge`).
+_MERGE_DRIVER_RE = "^merge[.].+[.]driver$"
+
+
+def _no_merge_driver_configured(real: str) -> bool:
+    """True only when git affirmatively reports no ``merge.<name>.driver`` for ``real``.
+
+    WHY (PR #5539 review MAJOR-1, the PR #4098 m1 defect class): a driver is
+    an arbitrary program. ``merge-tree`` runs it for any path both parents
+    changed whose attributes say ``merge=<name>``, and those attributes can
+    come from the working tree, ``info/attributes``, ``core.attributesFile``
+    or ``attr.tree`` (measured: a driver mapped only from an uncommitted
+    ``.gitattributes`` or only from ``info/attributes`` both ran). So no
+    attribute lookup can prove a driver unmapped, and a custom merge cannot
+    be proven reproducible without running it: ANY configured driver means
+    no fast path. The tree then keeps its normal ranking and review — the
+    pre-PR behaviour — never a hard refusal.
+
+    Read from the same directory and through the same environment as
+    ``merge-tree``, so it sees exactly the config ``merge-tree`` would:
+    system, global (``~/.gitconfig`` and the XDG file), repository,
+    per-worktree ``config.worktree``, and ``include.path``/``includeIf``
+    (``git config`` follows includes when reading all scopes). ``_git_proc``
+    strips ``GIT_CONFIG_*`` and ``-c`` parameters from both alike.
+    ``_git_proc``, not ``_git``: rc 1 means "no such key" and must stay
+    distinct from errors (rc 128 for a malformed config file, ``None`` on a
+    timeout), which fail closed.
+    """
+    proc = _git_proc(["config", "--get-regexp", _MERGE_DRIVER_RE], real)
+    return proc is not None and proc.returncode == 1 and not proc.stdout.strip()
+
+
+def _merge_parent_label(kept: str) -> str:
+    """How a clean-merge fact names what keeps one parent: a ref, or a history."""
+    return "history of a branch/remote/tag" if kept == _IN_DURABLE_HISTORY else kept
+
+
 def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
-    """``"clean merge of <ref1> + <ref2>"`` if ``commit`` is an unmodified 2-parent merge.
+    """``"clean merge of two ref-kept parents (<a>; <b>)"`` for an unmodified 2-parent merge.
+
+    Each of ``<a>``/``<b>`` is the ref name pointing at that parent, or
+    ``history of a branch/remote/tag`` when a ref only reaches it.
 
     WHY (2026-12-19, field sessions 43541 and deb3a984f34f): throwaway
     detached worktrees created to test a pushed branch merged with
@@ -1974,6 +2016,41 @@ def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
     ``merge-tree --write-tree`` writes the merged tree's objects; for a
     match they already exist (``HEAD^{tree}``), otherwise they are
     unreachable loose objects that gc collects.
+
+    NOTHING CONFIGURED RUNS (PR #5539 review MAJOR-1). This runs inside
+    classification, including ``preview_tool_call`` ("Nothing runs"), on any
+    tree's removal — another session's too. Every path by which
+    ``merge-tree --write-tree`` can start a configured program, each
+    measured 2026-12-19 on Git 2.55 with the program writing a marker:
+    - merge drivers (``merge.<name>.driver``): refused up front by
+      :func:`_no_merge_driver_configured`. An attribute naming an undefined
+      driver (``merge=foo``, no ``merge.foo.*`` key) runs nothing: ll-merge's
+      ``find_ll_merge_driver`` falls back to the built-in 3-way text merge
+      (measured: same tree as without the attribute, no marker). A
+      ``merge.foo.name`` or ``merge.foo.recursive`` with no ``driver``
+      dies "custom merge driver foo lacks command line" (rc 128) before
+      running anything; ``merge.default`` and ``.recursive`` can only name
+      drivers the check already covers or built-ins;
+    - clean/smudge/``process`` filters: merge-ort converts blobs only to
+      renormalize, so ``-c merge.renormalize=false`` (command-line config
+      beats every file scope) keeps them off — measured 6 filter runs with
+      ``merge.renormalize=true``, 0 with the override, same tree;
+    - lazy fetches in a partial clone (``~/local-operator`` itself is a
+      ``blob:none`` clone): a missing blob would spawn ``git fetch`` and
+      with it ssh/``core.sshCommand``, ``remote.<name>.uploadpack`` or a
+      credential helper (measured: a planted ``uploadpack`` ran).
+      ``--no-lazy-fetch`` turns a missing object into rc 128 → ``None``
+      instead; the field case never needs it, because the merge that built
+      HEAD already fetched every blob ``merge-tree`` reads. Git older than
+      2.45 rejects the option (rc 129) → ``None``: no fast path, never a
+      fetch. Failing closed on promisor config instead would have disabled
+      the proof for the field repository.
+    Never reached by ``merge-tree --write-tree`` (it writes no commit, ref,
+    index or working tree, and renders no diff), measured with each one
+    configured to write a marker while ``git status`` in the same repo ran
+    the fsmonitor and ``post-index-change`` hooks as a control: hooks,
+    ``core.fsmonitor``, textconv and ``diff.external`` (rename detection
+    compares raw blobs), and the pager (output is captured, never a TTY).
     """
     if not commit or commit.startswith("-"):
         return None
@@ -2000,11 +2077,20 @@ def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
     head_tree, (p1, p2) = trees[0], parents
     if p1 == p2:
         return None
+    if not _no_merge_driver_configured(real):
+        return None  # a driver is an arbitrary program: never run one to classify
     merged = _git(
         [
             "--no-replace-objects",
+            # Never fetch from a promisor remote (ssh, uploadpack, credential
+            # helpers): a missing object fails the proof instead.
+            "--no-lazy-fetch",
             "-c",
             "core.commitGraph=false",
+            # Renormalizing is the only way merge-ort runs clean/smudge/process
+            # filters; command-line config overrides every config file.
+            "-c",
+            "merge.renormalize=false",
             "merge-tree",
             "--write-tree",
             "--no-messages",
@@ -2014,7 +2100,9 @@ def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
         real,
     )
     if merged is None:
-        return None  # conflicts exit 1, unrelated histories 128, old git 129
+        # Conflicts exit 1; unrelated histories and missing objects 128;
+        # git without ``merge-tree --write-tree`` or ``--no-lazy-fetch`` 129.
+        return None
     lines = [line for line in merged.strip().splitlines() if line]
     if len(lines) != 1 or lines[0] != head_tree:
         return None
@@ -2024,7 +2112,8 @@ def _reproducible_clean_merge(real: str, commit: str = "HEAD") -> str | None:
     ref2 = _first_containing_ref(real, p2)
     if not ref2:
         return None
-    return f"clean merge of {ref1} + {ref2}"
+    parents_kept = f"{_merge_parent_label(ref1)}; {_merge_parent_label(ref2)}"
+    return f"clean merge of two ref-kept parents ({parents_kept})"
 
 
 #: Ignored entries a clean-worktree removal may take with it: build and

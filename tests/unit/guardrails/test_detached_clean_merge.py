@@ -20,6 +20,8 @@ content. Every deviation (single-parent commit, stacked commit, evil merge,
 conflict resolution, ``-s ours``, unreferenced parent, octopus merge, unrelated
 histories, git error/timeout) fails closed, and so do parents faked for reads
 by ``refs/replace`` or ``info/grafts`` (the proof reads the raw commit object).
+The proof never runs a configured program: a configured merge driver (or an
+unreadable config) fails closed, and filters and lazy fetches stay off.
 
 Every test builds real repositories in a tmp HOME; nothing touches a live
 session or the operator's ledger.
@@ -281,7 +283,9 @@ def test_positive_parent_no_longer_a_ref_tip_is_kept_by_history(home: Path, repo
     detached = prov.detached_head(str(wt))
     assert detached is not None
     # Parent 1 is still a tip: local ``feat-a`` sorts before ``origin/feat-a``.
-    assert detached[1] == f"clean merge of feat-a + {prov._IN_DURABLE_HISTORY}"
+    assert detached[1] == (
+        "clean merge of two ref-kept parents (feat-a; history of a branch/remote/tag)"
+    )
 
 
 def test_first_containing_ref_answers_tip_history_and_nothing(home: Path, repo: Path) -> None:
@@ -606,3 +610,214 @@ def test_negative_9_foreign_and_non_scratch_location_worktrees_stay_gated(
     rep = _preview(home, f"git worktree remove --force {outside}", sid=S)
     assert rep.builtin_risk == "HIGH", rep.render()
     assert rep.builtin_effect != BUILTIN_PASS
+
+
+# -- Nothing configured runs (PR #5539 review MAJOR-1) -------------------------
+#
+# The proof runs during classification, including ``preview_tool_call``
+# ("Nothing runs"). Each test plants a program that writes a marker, shows
+# with the pre-fix ``merge-tree`` invocation that git WOULD run it here (so an
+# absent marker afterwards is evidence, not a vacuous pass), and then asserts
+# the guard's own proof never runs it.
+
+
+def _unguarded_merge_tree(cwd: Path, p1: str, p2: str) -> subprocess.CompletedProcess[str]:
+    """The proof's ``merge-tree`` call as it was before the fix (the positive control)."""
+    proc = prov._git_proc(
+        [
+            "--no-replace-objects",
+            "-c",
+            "core.commitGraph=false",
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            p1,
+            p2,
+        ],
+        str(cwd),
+    )
+    assert proc is not None
+    return proc
+
+
+def _both_sides_merge(home: Path, repo: Path, name: str) -> tuple[Path, str, str]:
+    """A clean probe merge whose parents BOTH edit ``multi.txt``; ``(wt, p1, p2)``.
+
+    Only a path changed on both sides reaches a content merge, which is where
+    git runs a merge driver or renormalizes; the fixture's branches touch
+    disjoint files. ``.gitattributes`` maps every path to ``merge=probe``,
+    which names no driver until a test configures one.
+    """
+    lines = [f"l{i}\n" for i in range(1, 11)]
+    (repo / "multi.txt").write_text("".join(lines))
+    (repo / ".gitattributes").write_text("* merge=probe\n")
+    _git("add", "multi.txt", ".gitattributes", cwd=repo)
+    _git("commit", "-qm", "multi base", cwd=repo)
+    _git("checkout", "-qb", "feat-m", cwd=repo)
+    (repo / "multi.txt").write_text("".join(["L1 feat\n", *lines[1:]]))
+    _git("commit", "-qam", "feat-m edits line 1", cwd=repo)
+    _git("checkout", "-q", "main", cwd=repo)
+    (repo / "multi.txt").write_text("".join([*lines[:-1], "L10 main\n"]))
+    _git("commit", "-qam", "main edits line 10", cwd=repo)
+    _git("push", "-q", "origin", "main", "feat-m", cwd=repo)
+
+    wt = _add_detached(home, repo, name, target_ref="origin/feat-m")
+    _git("merge", "--no-edit", "origin/main", cwd=wt)
+    p1, p2 = (_git("rev-parse", f"HEAD^{n}", cwd=wt).stdout.strip() for n in (1, 2))
+    assert (wt / "multi.txt").read_text().splitlines()[::9] == ["L1 feat", "L10 main"]
+    return wt, p1, p2
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+def test_configured_merge_driver_never_runs_and_fails_closed(
+    home: Path, repo: Path, scope: str
+) -> None:
+    """Any configured ``merge.<name>.driver`` means no fast path, and it never runs.
+
+    ``global``: ``_git_proc`` strips every ``GIT_*`` variable (the fixture's
+    ``GIT_CONFIG_GLOBAL=/dev/null`` included), so the guard's global scope is
+    ``$HOME/.gitconfig`` — exactly the file planted here.
+    """
+    wt, p1, p2 = _both_sides_merge(home, repo, f"driver-{scope}")
+    marker = home / f"driver-{scope}.ran"
+    # Same result as the built-in merge that built HEAD, so before the fix the
+    # proof matched (LOW) *and* ran the driver.
+    driver = f"echo ran >> {marker}; git merge-file %A %O %B"
+    # ``git config`` quotes the value (``;`` would start a comment in the file).
+    where = [] if scope == "local" else ["--file", str(home / ".gitconfig")]
+    _git("config", *where, "merge.probe.driver", driver, cwd=repo)
+    shown = prov._git_proc(["config", "--show-scope", "--get-regexp", "^merge[.]"], str(wt))
+    assert shown is not None
+    assert shown.stdout.split()[:2] == [scope, "merge.probe.driver"]
+
+    control = _unguarded_merge_tree(wt, p1, p2)
+    head_tree = _git("rev-parse", "HEAD^{tree}", cwd=wt).stdout.strip()
+    assert (control.returncode, control.stdout.strip()) == (0, head_tree)
+    assert marker.read_text() == "ran\n"  # the pre-fix proof ran the driver
+    marker.unlink()
+
+    assert prov._reproducible_clean_merge(str(wt), "HEAD") is None
+    assert not marker.exists()
+    # Same ranking as origin/main for this tree: HIGH on every spelling.
+    _assert_dangling_rejected(home, repo, wt)
+    assert not marker.exists()
+
+
+def test_undefined_driver_attribute_runs_nothing_and_renormalize_filters_stay_off(
+    home: Path, repo: Path
+) -> None:
+    """``merge=probe`` with no driver is the built-in merge; filters never run.
+
+    With ``merge.renormalize=true``, merge-ort runs ``filter.<name>.clean`` on
+    every blob it content-merges; the proof's ``-c merge.renormalize=false``
+    keeps it off while the proof still holds (an identity filter changes no
+    byte, so the tree still matches).
+    """
+    wt, p1, p2 = _both_sides_merge(home, repo, "filter-probe")
+    expected = "clean merge of two ref-kept parents (feat-m; main)"
+    # The attribute alone names an undefined driver: git falls back to the
+    # built-in 3-way merge, so it neither runs anything nor blocks the proof.
+    assert prov._reproducible_clean_merge(str(wt), "HEAD") == expected
+
+    marker = home / "filter.ran"
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("* filter=probe\n")
+    _git("config", "merge.renormalize", "true", cwd=repo)
+    _git("config", "filter.probe.clean", f"sh -c 'echo ran >> {marker}; cat'", cwd=repo)
+
+    control = _unguarded_merge_tree(wt, p1, p2)
+    assert control.returncode == 0
+    assert marker.exists()  # the pre-fix proof ran the clean filter
+    marker.unlink()
+
+    assert prov._reproducible_clean_merge(str(wt), "HEAD") == expected
+    assert not marker.exists()
+
+
+def test_merge_driver_config_read_errors_fail_closed(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only rc 1 ("no such key") clears the driver probe; errors and timeouts do not."""
+    wt = _add_detached(home, repo, "driver-probe-error")
+    _git("merge", "--no-edit", "origin/main", cwd=wt)
+    assert prov._reproducible_clean_merge(str(wt), "HEAD") is not None  # baseline
+
+    real_git_proc = prov._git_proc
+    merge_tree_calls: list[Sequence[str]] = []
+
+    def _config_probe_fails(
+        result: subprocess.CompletedProcess[str] | None,
+    ) -> None:
+        def _fake(
+            args: Sequence[str], cwd: str, *, timeout: float = prov._GIT_TIMEOUT_S
+        ) -> subprocess.CompletedProcess[str] | None:
+            if list(args[:2]) == ["config", "--get-regexp"]:
+                return result
+            if "merge-tree" in args:
+                merge_tree_calls.append(args)
+            return real_git_proc(args, cwd, timeout=timeout)
+
+        monkeypatch.setattr(prov, "_git_proc", _fake)
+
+    for result in (
+        subprocess.CompletedProcess(["git"], 2, "", "error: bad option"),
+        subprocess.CompletedProcess(["git"], 128, "", "fatal: bad config line 3"),
+        subprocess.CompletedProcess(["git"], 1, "merge.x.driver true\n", ""),
+        None,  # timeout / OSError
+    ):
+        _config_probe_fails(result)
+        assert prov._reproducible_clean_merge(str(wt), "HEAD") is None, result
+    assert merge_tree_calls == []  # never reached merge-tree
+
+
+def test_partial_clone_missing_blob_is_never_lazily_fetched(home: Path, repo: Path) -> None:
+    """A blobless clone's missing blob fails the proof; it never fetches.
+
+    ``~/local-operator`` itself is a ``blob:none`` partial clone. A lazy fetch
+    spawns ``git fetch`` and with it ssh/``core.sshCommand``,
+    ``remote.<name>.uploadpack`` or a credential helper — configured
+    programs. Once the blobs are local (as after the merge that built HEAD
+    in the field), the proof works again.
+    """
+    wt, p1, p2 = _both_sides_merge(home, repo, "partial-src")
+    bare = home / "origin.git"
+    _git("config", "uploadpack.allowFilter", "true", cwd=bare)
+    _git("push", "-q", "origin", "HEAD:refs/heads/tmp-merge", cwd=wt)
+    clone = home / "partial"
+    _git(
+        "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{bare}", str(clone), cwd=home
+    )
+    _git("checkout", "-q", "--detach", "origin/tmp-merge", cwd=clone)  # fetches HEAD's blobs only
+    _git("update-ref", "-d", "refs/remotes/origin/tmp-merge", cwd=clone)
+    _git("push", "-q", "origin", "--delete", "tmp-merge", cwd=repo)
+    assert _git("rev-parse", "HEAD^1", "HEAD^2", cwd=clone).stdout.split() == [p1, p2]
+
+    # The blobs the content merge reads; ``rev-parse <commit>:<path>`` reads
+    # only trees, which a blobless clone always has.
+    base = _git("merge-base", p1, p2, cwd=clone).stdout.strip()
+    needed = [_git("rev-parse", f"{c}:multi.txt", cwd=clone).stdout.strip() for c in (base, p1, p2)]
+
+    def _missing() -> int:
+        probes = (
+            _git("--no-lazy-fetch", "cat-file", "-e", oid, cwd=clone, check=False) for oid in needed
+        )
+        return sum(p.returncode != 0 for p in probes)
+
+    assert _missing() == 3  # never fetched: not in HEAD's tree
+    marker = home / "fetch.ran"
+    _git("config", "remote.origin.uploadpack", f"echo ran >> {marker}; git-upload-pack", cwd=clone)
+
+    assert prov._reproducible_clean_merge(str(clone), "HEAD") is None
+    assert not marker.exists()
+    assert _missing() == 3
+
+    control = _unguarded_merge_tree(clone, p1, p2)
+    head_tree = _git("rev-parse", "HEAD^{tree}", cwd=clone).stdout.strip()
+    assert (control.returncode, control.stdout.strip()) == (0, head_tree)
+    assert marker.exists()  # the pre-fix proof ran the configured upload-pack
+    assert _missing() == 0
+    marker.unlink()
+
+    kept = prov._reproducible_clean_merge(str(clone), "HEAD")
+    assert kept is not None and kept.startswith("clean merge of two ref-kept parents (")
+    assert not marker.exists()
