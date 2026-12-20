@@ -1,0 +1,12 @@
+{
+  "wire.sessions_files.approval_pull": {
+    "role": "one-line approval before the sessions tool copies a file from another device",
+    "tone": "short, plain, factual",
+    "note": "Lead with the incoming direction and {peer} (source device), then a middle dot (not colon-space, which lets narrow cards drop the device), then {file} (file name or attachment handle) and {session} (exact source session ID). Keep identifiers verbatim. Narrow cards clip on the right. A successful pull saves a local attachment; an existing different file prevents the extra local scratchpad copy, not the transfer. No overwrite."
+  },
+  "wire.sessions_files.approval_push": {
+    "role": "one-line approval before the sessions tool sends a local file to another device",
+    "tone": "short, plain, factual",
+    "note": "Lead with the outgoing direction and {peer} (destination device), then a middle dot (not colon-space, which lets narrow cards drop the device), then {file} (local file name) and {session} (exact destination session ID). Keep identifiers verbatim. Narrow cards clip on the right. The receiving session's scratchpad gets a copy under a numbered name on conflict. Neither the original nor the existing file is renamed or overwritten."
+  }
+}

@@ -105,7 +105,7 @@ through the model, which corrupts bytes. Pieces already in the code:
      - CLI `--out PATH` uses O_EXCL and refuses an existing file unless `--force`.
      - The agent tool also lands the file at `scratchpad://pulled/<peer>/<basename>`
        through `check_scratchpad_write` (`scratchpad.py:969`). If that is refused (a
-       write-refused suffix, or the budget), it reports the store path instead.
+       write-refused suffix, name conflict or budget), it reports the attachment handle instead.
    - **Push, on the peer.** The file goes into the peer store and also into
      `<session>/scratchpad/received/<basename>`, written only through `_write_scope` and
      `_open_stage`:
@@ -255,6 +255,39 @@ left open):
 - **Not in this slice**: a Windows device cannot push or receive (it answers
   `unsupported_platform`); no audit row for a landed push (the pull's audit covers bytes
   that leave a device).
+
+S3 as built (`tools/builtin.py`, `_sessions_file`; where it differs from, or fixes a point the
+text above left open):
+- **Same verbs, same child.** The tool runs `lop network files pull|push --json -- PEER SESSION
+  PATH` through `_mesh_op`, so the transfer, its caps, its sha256 and every refusal are S1's and
+  S2's. `--` ends option parsing before the operands, because `path` is model-written (an
+  operand `--out=…` would otherwise be an option of the child). The bound is derived from
+  the longer of the two client timeouts + 60 s. Timeout and direct cancellation reap the
+  CLI group; that does not imply rollback of a transfer already accepted by the relay.
+- **Params.** `pull` and `push` take exactly `peer`, `session` and `path`. `session` is the
+  EXACT id: the owner authorises by exact id (`authorizer._session_scope`), so `target`/`pid`
+  are refused before a dial. `path` is refused on every other op. Approval tier is `write` for
+  both, on top of the owner's member grant (pull = view, push = prompt), never instead of it.
+- **Pull landing.** Reopen the local store by digest, not by the path in the reply. Check the
+  size and full SHA-256 even when the pad refuses. A missing or changed blob is an error,
+  not a receipt or an image. A lossy rendition may keep the requested original attachment ID
+  when the raw lossy store descriptor matches the full SHA-256 of the served bytes. Only a
+  recognised image header yields `AttachmentContent`. Without safe directory handles (Windows),
+  report the verified store copy only.
+  The extra `scratchpad://pulled/<peer>/<name>` copy goes through the pad parser, confinement
+  and `check_scratchpad_write`. Stage under no-follow parents and publish by no-replace link.
+  Identical bytes reuse the URL. A different file, including a local edit, a concurrent write
+  or a collision between normalized peer names, stays untouched. On conflict or pad refusal
+  report the finding and the `attachment:<digest>` handle, not a local path or a pad URL
+  claimed as a successful landing.
+- **Push source.** Resolve against the session's cwd, reject a leaf symlink and give the child
+  the canonical path checked by confinement. Check an alias's written spelling for sensitivity
+  as well as the sender's own credential and hard-link checks. No `scratchpad://` source:
+  the sender refuses the whole data folder. The receiving session is not notified.
+- **Presentation.** Approval leads with direction, device, file and session. The shared TUI
+  and phone summary names the op, device, basename or attachment handle, then the session ID.
+- **Not in S3**: a video/audio block (needs `cache_media`'s peaks/duration step) or a carve-out
+  in `stage_source` for the caller's own pad.
 
 **S4 — viewer fetch-on-miss (fix, <2 h; backend + design round, since it is visible).**
 Changes: `server/utils/desktop_sessions.py:8355-8362`, `:8410`, `:8464` → replica store,

@@ -170,6 +170,8 @@ def test_shipped_wire_namespaces_exist() -> None:
         # own namespace so the audited wire.sessions hash stays put; carried by the
         # seven locales, each needing its own passed ledger row.
         "wire.sessions_remote_stop",
+        # Audit pull/push copy separately so the audited wire.sessions hashes stay intact.
+        "wire.sessions_files",
         # Radient Saver's settings row and fail-open notices (own namespace so the
         # audited wire.settings hash is untouched).
         "wire.radient_saver",
@@ -299,6 +301,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     assert catalogues.load_catalogue("en", "wire.console") != {}
     assert catalogues.load_catalogue("en", "wire.computer") != {}
     assert catalogues.load_catalogue("en", "wire.credential_delete") != {}
+    assert catalogues.load_catalogue("en", "wire.sessions_files") != {}
     assert catalogues.load_catalogue("en", "wire.errors.approval") != {}
     assert "tui.welcome" in catalogues.namespaces("en")
     assert catalogues.load_catalogue("en", "tui.welcome") != {}
@@ -313,6 +316,7 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.errors.files",
         "wire.errors.sdk_spec",
         "wire.settings.account_policy",
+        "wire.sessions_files",
         "wire.teams.effective",
     ],
 )

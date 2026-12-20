@@ -698,6 +698,11 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the relay's own sentence for the engage, rendered verbatim as the receipt",
     ),
+    ("local_operator/tools/builtin.py", "_sessions_pull_result", "reason"): (
+        1,
+        "_sessions_pull_landing takes the caller's local _PadRefused message, never the "
+        "peer receipt's reason, to explain why the verified file stayed in the store only",
+    ),
     # The idle-only remote stop: ``detail`` is the OWNER's ``StopOutcome.line``,
     # the English fallback ``_sessions_receipt`` uses only when no keyed receipt
     # matches the owner's ``method``/``reason``; ``reason`` is the owner's closed

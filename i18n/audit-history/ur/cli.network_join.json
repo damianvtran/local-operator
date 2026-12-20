@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.network_join",
-  "history_sha256": "ec1beb1ad52016504f1b9f110925449e31b0a47e00293fb4b7d95334dcdf84ed",
+  "history_sha256": "fbf7a70bd7ec981ce7007a72d58f10dde044255a825991e3363c9f2648cdf01d",
   "entries": [
     {
       "locale": "ur",
@@ -27,6 +27,36 @@
       "head": "b16d31520d1b959afda738d02b5e76acd3c9d71d",
       "keys_reviewed": [
         "cli.network_join.attestation_requires_automated",
+        "cli.network_join.flag_attestation"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.network_join",
+      "source_sha256": "7aad9e6b1ee31ec5ee674019dc7877d1eed08f0490658638f22802537f109439",
+      "target_sha256": "c2ad4b672800c7379c29f3162f8fe005d09f4409e0f10d6fb295a1617f002a1a",
+      "context_sha256": "1f76ad5ac44b1d01f1676db9e5797a4969334040939cd6ffe8385843c5265366",
+      "translator": {
+        "agent": "coder (i18n Translator attestation refusals; session a78f0d59-5153-42b4-874b-944d5146b846)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "reviewer (Independent i18n Auditor attestation refusals; session 8ff63e21-12b4-49ba-bb60-360a669d93c3)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "4/4 new refusal keys audited clean (2 existing keys byte-for-byte unchanged): logical order with zero manual bidi controls, consistent توثیق کی فائل/غیر خالی/فیلڈ/JSON آبجیکٹ/پڑھی نہیں جا سکی, “{field}” quoting, clean ICU placeholders, verbatim JSON, no trailing ۔.",
+      "head": "6cf7cb24a5ef1daad7c3bd615587460bbda2701a",
+      "keys_reviewed": [
+        "cli.network_join.attestation_missing_field",
+        "cli.network_join.attestation_not_json",
+        "cli.network_join.attestation_not_object",
+        "cli.network_join.attestation_requires_automated",
+        "cli.network_join.attestation_unreadable",
         "cli.network_join.flag_attestation"
       ]
     }

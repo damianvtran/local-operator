@@ -1,0 +1,4 @@
+{
+  "wire.sessions_files.approval_pull": "接收自{peer} · {file} · 会话{session} · 在本机存为附件；如有冲突，只跳过复制到暂存区这一步",
+  "wire.sessions_files.approval_push": "发送至{peer} · {file} · 会话{session} · 存入该会话的暂存区；若重名，仅更改新副本的文件名"
+}

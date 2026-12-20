@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.network_join",
-  "history_sha256": "8b8030ac9e89818b2b3fff9eb0e53829e61f55f1f1a1a78fbf392d5a16837958",
+  "history_sha256": "67637a3527c0278c3fb5f9ac5ff0ab5d7cf542ba784318b617fb29902ab3e2f7",
   "entries": [
     {
       "locale": "zh-CN",
@@ -27,6 +27,36 @@
       "head": "b16d31520d1b959afda738d02b5e76acd3c9d71d",
       "keys_reviewed": [
         "cli.network_join.attestation_requires_automated",
+        "cli.network_join.flag_attestation"
+      ]
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.network_join",
+      "source_sha256": "7aad9e6b1ee31ec5ee674019dc7877d1eed08f0490658638f22802537f109439",
+      "target_sha256": "1640c8ad6f39a38a02ed7f254538713ef35c458227b638fa945238048cf693f4",
+      "context_sha256": "1f76ad5ac44b1d01f1676db9e5797a4969334040939cd6ffe8385843c5265366",
+      "translator": {
+        "agent": "coder (i18n Translator attestation refusals; session a78f0d59-5153-42b4-874b-944d5146b846)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18"
+      },
+      "auditor": {
+        "agent": "reviewer (Independent i18n Auditor attestation refusals; session 8ff63e21-12b4-49ba-bb60-360a669d93c3)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-18",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "4/4 new refusal keys audited clean (2 existing keys byte-for-byte unchanged): consistent 证明文件/非空/字段/JSON对象, zero CJK-Latin spacing, full-width “{field}” and （{error}）, clean ICU placeholders, verbatim JSON, no trailing 。.",
+      "head": "6cf7cb24a5ef1daad7c3bd615587460bbda2701a",
+      "keys_reviewed": [
+        "cli.network_join.attestation_missing_field",
+        "cli.network_join.attestation_not_json",
+        "cli.network_join.attestation_not_object",
+        "cli.network_join.attestation_requires_automated",
+        "cli.network_join.attestation_unreadable",
         "cli.network_join.flag_attestation"
       ]
     }

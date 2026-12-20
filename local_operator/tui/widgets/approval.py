@@ -911,6 +911,12 @@ class ApprovalBlock(TranscriptBlock):
         verb stay quiet while the target takes the bright ink and the tail-aware
         truncation; a description with no ``: `` is returned whole as the target.
         """
+        # File approvals are four dot-separated fields, not `verb: target`.
+        # A colon-space inside a device or filename ("Sprint 1: QA.txt") is
+        # data. Treating it as a delimiter drops the direction and device at
+        # narrow widths. Match the shared layout, not a translated verb.
+        if self.tool_name == "sessions" and detail.count(" · ") >= 3:
+            return "", detail
         head, separator, tail = detail.partition(": ")
         if not separator or not tail:
             return "", detail
