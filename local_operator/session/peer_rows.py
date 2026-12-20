@@ -423,6 +423,110 @@ def session_holders(session_id: str, rows: Iterable[SessionRow]) -> list[Session
     return holders
 
 
+class _OneOwnerCatalog:
+    """The ``PeerCatalog`` seam over ONE owner's exact-id answer.
+
+    Exists so :func:`owner_session_row` builds its row through :func:`_read`, the
+    listing's own row construction, rather than a second spelling of a remote
+    row that could drift from what the sidebar and the pilot verbs read.
+    """
+
+    def __init__(self, facts: Any, row: Any) -> None:
+        self._facts = facts
+        self._row = row
+
+    def peers(self) -> list[Any]:
+        return [self._facts]
+
+    def rows(self, device_id: str = "") -> list[Any]:
+        return [self._row] if device_id in ("", self._row.device_id) else []
+
+    def row(self, session_id: str) -> Any:
+        return self._row if self._row.session_id == session_id else None
+
+
+def owner_session_row(
+    session_id: str, owner_device: str, root: Path | None = None
+) -> SessionRow | None:
+    """``owner_device``'s OWN answer about ``session_id``: its row, or ``None``.
+
+    WHY A LISTING IS NOT ENOUGH (2026-12-20, node2 -> the Mac). The federated
+    listing carries every LIVE session a peer holds but only its newest
+    ``CATALOG_SCAN_LIMIT`` (200) STORED ones: that cap bounds the cost of a
+    poll, it is not a statement about what the peer holds. An hourly report to a
+    real, idle session on a 2,070-session Mac missed the capped list and was
+    refused ``session_unknown`` three hours running. So a caller that already
+    knows WHICH device it means asks that device about the one id
+    (``peer_session_facts`` -> ``net_catalog`` carrying ``session_id``), and
+    the owner answers from its own disk with no cap (``RelayServer.
+    _one_session_catalog``), under the same visibility rules as its listing.
+    After that question "not listed" is the owner's word, not the cap's.
+
+    AN ANSWER IS BOUND TO ``owner_device``: the row must name that device and
+    that id, or it is no answer. ``_ctl_peer_facts`` already filters the same
+    way; checking again here keeps an older local relay (or any other answer
+    shape) from ever routing this id to a different device.
+
+    VERSION SKEW STAYS SAFE BY CONSTRUCTION. An owner that predates
+    ``wire.REMOTE_CATALOG_SESSION_ID_V1`` is sent today's frame and answers its
+    capped listing, which the relay filters to this id: a stored row past its
+    cap is still ``None`` there, exactly the answer that owner gives today.
+
+    ``None`` is every non-answer: no relay here (no call is made), an id that is
+    not one path component (never put on the wire), an owner that did not
+    answer, refused, or answered without a row. A caller wanting to tell those
+    apart has the listing's own ``unanswered`` half for silence. Blocking (one
+    loopback control call bounded by the listing's own client budget): call off
+    the loop.
+    """
+    from local_operator.session.catalog import session_directory_name
+
+    if not owner_device or not session_directory_name(session_id):
+        return None
+    if _open_catalog(root, None) is None:
+        # The zero-peer property: a device with no relay issues no call.
+        return None
+    try:
+        from local_operator.network import relay
+        from local_operator.network.projection import (
+            OP_PEER_FACTS,
+            PeerFacts,
+            PeerRow,
+            _relay_call,
+        )
+
+        detail = _relay_call(
+            root,
+            OP_PEER_FACTS,
+            peer=owner_device,
+            session_id=session_id,
+            timeout=relay.LISTING_CLIENT_TIMEOUT_S,
+        )
+    except Exception:  # noqa: BLE001 - a failed ask is no answer, never a raise
+        return None
+    if not isinstance(detail, dict) or detail.get("owned") is not True:
+        return None
+    record = detail.get("record")
+    if not isinstance(record, dict) or record.get("session_id") != session_id:
+        return None
+    block = record.get("peer")
+    if not isinstance(block, dict) or str(block.get("device_id") or "") != owner_device:
+        return None
+    facts = PeerFacts(
+        device_id=owner_device,
+        name=str(block.get("name") or ""),
+        network_id=str(block.get("network_id") or ""),
+        reachable=bool(block.get("reachable")),
+        reason=str(block.get("reason") or ""),
+    )
+    peer_row = PeerRow.from_json(record, device_id=owner_device, device_name=facts.name)
+    rows, _unanswered, _replied = _read(root, _OneOwnerCatalog(facts, peer_row))
+    return next(
+        (row for row in rows if row.id == session_id and row.owner_device == owner_device),
+        None,
+    )
+
+
 def seed_peer_row(root: Path | None, row: SessionRow) -> None:
     """Merge a KNOWINGLY-LIVE peer row into the cache, for resolutions to find.
 

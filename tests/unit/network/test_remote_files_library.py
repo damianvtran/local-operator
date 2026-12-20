@@ -244,7 +244,16 @@ async def test_library_path_reads_only_its_indexed_owner(
         assert (both.status_code, both.content) == (200, expected)
         assert both_calls and {device for device, _ in both_calls} == {a}
         assert {op for _, op in both_calls} == {"net_session_files", "net_file_get"}
-        assert absent.status_code == 404 and not absent_calls
+        # THE ABSENT READ MAY ASK THE INDEXED OWNER, AND ONLY IT (#5557). The
+        # listing carries just A's newest ``CATALOG_SCAN_LIMIT`` stored sessions,
+        # so an owner-bound miss asks A about this one id
+        # (``peer_rows.owner_session_row``): an asset in an old session past A's
+        # cap would otherwise 404 while A holds it. A's journal is gone here, so
+        # A answers "no" and the read is still the ordinary 404. B, which holds
+        # the same bare id, is never asked, and no file op is routed anywhere.
+        assert absent.status_code == 404
+        assert all(device == a for device, _ in absent_calls), absent_calls
+        assert [op for _, op in absent_calls] in ([], ["net_catalog"]), absent_calls
         assert asleep.status_code == 504 and not routed
         assert asleep.json()["detail"]["code"] == "attachment_owner_unreachable"
         assert asleep.json()["detail"]["params"] == {"device": owner_a.identity.name}

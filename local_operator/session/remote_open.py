@@ -295,6 +295,16 @@ def remote_row_and_silence(
         return row, ()
     if owner_device:
         unanswered = tuple(peer for peer in unanswered if peer.device_id == owner_device)
+        if not unanswered:
+            # An owner-bound address may ask that owner directly: the listing
+            # carries only its newest ``CATALOG_SCAN_LIMIT`` stored sessions, so
+            # an older idle one is absent there while the owner holds it. The
+            # answer is bound to ``owner_device`` (``owner_session_row``).
+            from local_operator.session.peer_rows import owner_session_row
+
+            exact = owner_session_row(session_id, owner_device, root)
+            if exact is not None:
+                return exact, ()
     return None, unanswered
 
 

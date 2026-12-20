@@ -10477,10 +10477,18 @@ class RelayServer:
         row in the full listing, so a viewer cannot tell which question it asked
         from the row alone.
 
-        CONSTRAINT: a stored row beyond ``load_catalog``'s recency bound
-        (``CATALOG_SCAN_LIMIT``) is absent from the full listing and so absent
-        here too — the same reach ``_row_for`` has always had. Live rows are
-        never bounded, so a running session is always answerable.
+        NO CATALOGUE CAP HERE, ON PURPOSE (2026-12-20). The full listing stops
+        at ``load_catalog``'s recency bound (``CATALOG_SCAN_LIMIT`` stored rows)
+        to bound a poll's cost; this answer reads the one session from disk
+        (``_single_local_session_row``), so an idle session older than the
+        newest 200 is still answerable. That is what lets a viewer turn "the
+        owner answered and listed no such row" into a true "no" — the sender's
+        exact-id resolution (``peer_rows.owner_session_row``) relies on it, and
+        a node2 -> Mac report to a real idle session was refused
+        ``session_unknown`` for hours before it did. The cap is a cost bound,
+        never an authority: the visibility predicates applied below are the
+        listing's own (archived, temporary, non-user), so this answer can only
+        ever be narrower than an uncapped listing, never wider.
 
         THE AUTHORISER ANSWERS FIRST. A frame carrying ``session_id`` is
         scope-checked like every session op (``authorizer`` ``_session_scope``):
@@ -10555,7 +10563,7 @@ class RelayServer:
     def _unstamped_single_local_session_row(self, session_id: str) -> dict[str, Any] | None:
         """:meth:`_single_local_session_row` before the per-listing receipt pass."""
         from local_operator import resume
-        from local_operator.session import temporary
+        from local_operator.session import side_conversations, temporary
         from local_operator.session.archived import archived_ids
         from local_operator.session.catalog import (
             session_activity_mtime,
@@ -10586,10 +10594,17 @@ class RelayServer:
         if not session_dir.is_dir():
             return None
         # Apply the exact canonical visibility predicates used by load_catalog:
-        # root archived index, temporary chat marker, and origin.json user check.
+        # root archived index, temporary chat marker, origin.json user check,
+        # and the side-conversation mark the store scan also drops
+        # (``resume._scan_sessions_with_unlisted``). This answer is uncapped,
+        # so it may only ever be NARROWER than the listing: an exact-id ask is
+        # how a viewer resolves an id past the catalogue cap
+        # (``peer_rows.owner_session_row``), and it must not become a way to
+        # reach a row the listing would never show that viewer.
         if (
             session_id in archived_ids(self.root)
             or temporary.is_marked_path(session_dir)
+            or side_conversations.is_side(session_dir)
             or not resume.is_user_session(session_dir)
         ):
             return None
@@ -10622,7 +10637,12 @@ class RelayServer:
             }
         return {
             "session_id": session_id,
-            "conversation_name": self._stored_name(session_id),
+            # The STORED half's name, as ``load_catalog`` hydrates it for
+            # ``_stored_row`` (``resume.session_name``: the title, else the
+            # opening message), so an exact-id answer for a session with
+            # history names it as the listing does. ``_stored_name`` (title
+            # only) is the mesh-hosted half's reader, for a row with no turn.
+            "conversation_name": resume.session_name(session_dir),
             "cwd": "",
             "model_label": "",
             "busy": False,
