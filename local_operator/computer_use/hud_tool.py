@@ -21,6 +21,13 @@ from local_operator.harness.types import (
     ToolResult,
 )
 
+#: The tool's wire name. Every :class:`ToolResult` this tool returns carries it
+#: as ``tool_name``: the history row is built from the result, and Gemini's
+#: ``functionResponse.name`` is REQUIRED -- a nameless row is rejected with HTTP
+#: 400 ``REQUIRED_FIELD_MISSING`` on every later request of the session, which
+#: is how one ``computer_hud`` call left Vertex System 2 turns silently empty.
+COMPUTER_HUD_TOOL_NAME = "computer_hud"
+
 #: Maximum character length accepted for HUD card body text.
 HUD_TEXT_MAX_CHARS: int = 2000
 #: Maximum character length accepted for short Skydive progress labels.
@@ -78,6 +85,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         if live_session is None or getattr(live_session, "_disposed", False):
             return ToolResult(
                 tool_call_id=tool_call_id,
+                tool_name=COMPUTER_HUD_TOOL_NAME,
                 content=[
                     TextContent(
                         text=json.dumps({"ok": False, "error": "computer session disposed"})
@@ -90,6 +98,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         except ValidationError as exc:
             return ToolResult(
                 tool_call_id=tool_call_id,
+                tool_name=COMPUTER_HUD_TOOL_NAME,
                 content=[
                     TextContent(
                         text=json.dumps(
@@ -112,6 +121,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         )
         return ToolResult(
             tool_call_id=tool_call_id,
+            tool_name=COMPUTER_HUD_TOOL_NAME,
             content=[
                 TextContent(
                     text=json.dumps(
@@ -126,7 +136,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
         )
 
     return AgentTool(
-        name="computer_hud",
+        name=COMPUTER_HUD_TOOL_NAME,
         label="Computer HUD",
         description=(
             "Update the on-screen Local Operator Computer Skydive HUD card directly. "
@@ -141,6 +151,7 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
 
 
 __all__ = [
+    "COMPUTER_HUD_TOOL_NAME",
     "ComputerHudParams",
     "HUD_STEP_MAX_CHARS",
     "HUD_TEXT_MAX_CHARS",

@@ -57,6 +57,7 @@ from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
+    AgentEvent,
     AgentMessage,
     AgentStartEvent,
     AgentTool,
@@ -88,6 +89,10 @@ logger = logging.getLogger(__name__)
 
 _WORKER_HUD_STEP_MAX_CHARS: int = 40
 _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
+#: HUD states that END a turn's card: once one of these is on screen the user
+#: has an outcome (an answer, a hand-off, or a failure) and the turn-end
+#: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
+_TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
 
 def scrub_computer_text(
@@ -210,6 +215,11 @@ class ComputerSession(Session):
         self._reflex_bench = ReflexRouteBench()
         self._action_gate = asyncio.Lock()
         self._system2_computer_active: bool = False
+        # Per-turn facts for the visible-outcome guarantee: whether a TERMINAL
+        # card reached the HUD this turn, and how System 2's run ended. Reset
+        # at each reflex turn's start; read once when that turn finalizes.
+        self._turn_terminal_hud_shown: bool = False
+        self._turn_s2_end: AgentEndEvent | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._desktop_context_cache: DesktopContextCache | None = DesktopContextCache(
             config_dir=self._config_dir,
@@ -457,6 +467,7 @@ class ComputerSession(Session):
                     ledger.reflex_outcome = "deduplicated_worker"
                     return ToolResult(
                         tool_call_id=tool_call_id,
+                        tool_name="computer",
                         content=[
                             TextContent(
                                 text=json.dumps(
@@ -488,6 +499,7 @@ class ComputerSession(Session):
                         ledger.reflex_outcome = "deduplicated_action"
                         return ToolResult(
                             tool_call_id=tool_call_id,
+                            tool_name="computer",
                             content=[
                                 TextContent(
                                     text=json.dumps(
@@ -564,6 +576,38 @@ class ComputerSession(Session):
         generation: int | None = None,
     ) -> ComputerHudDisplayEvent:
         """Scrub, fence, sequence, and emit one ephemeral ``ComputerHudDisplayEvent``."""
+        event = self._build_hud_display(
+            text=text,
+            state=state,
+            step=step,
+            speak=speak,
+            mode=mode,
+            source=source,
+            turn_id=turn_id,
+            generation=generation,
+        )
+        self._emit_nowait(event)
+        return event
+
+    def _build_hud_display(
+        self,
+        *,
+        text: str = "",
+        state: ComputerHudState = "answering",
+        step: str | None = None,
+        speak: bool = False,
+        mode: ComputerHudMode = "replace",
+        source: ComputerHudSource = "system2",
+        turn_id: str | None = None,
+        generation: int | None = None,
+    ) -> ComputerHudDisplayEvent:
+        """Scrub, fence and sequence one HUD event, recording its turn facts.
+
+        Split from :meth:`emit_hud_display` so the turn finalizer can AWAIT the
+        delivery: the fire-and-forget path lands on a later loop pass, after
+        ``prompt()`` has returned, and the end-of-turn card must reach every
+        subscriber before the turn is reported over.
+        """
         if source == "system2":
             self._turn_visible_output_started = True
         clean_text = self._scrub_hud_value(text, max_chars=HUD_TEXT_MAX_CHARS)
@@ -581,8 +625,97 @@ class ComputerSession(Session):
             hud_seq=self.next_hud_seq(),
             source=source,
         )
-        self._emit_nowait(event)
+        if state in _TERMINAL_HUD_STATES and event.generation == self._computer_turn_generation:
+            self._turn_terminal_hud_shown = True
         return event
+
+    async def _emit(self, event: AgentEvent) -> None:
+        # Remember how System 2's run ended so the turn finalizer can tell a
+        # failed turn (provider error, cut-off) from a clean or stopped one.
+        # Read BEFORE the base choke point re-labels it: ``error``/``aborted``/
+        # ``cut_off_cause`` already carry the verdict the finalizer needs.
+        if isinstance(event, AgentEndEvent):
+            self._turn_s2_end = event
+        await super()._emit(event)
+
+    async def _show_turn_failure_hud(self, generation: int) -> None:
+        """Put the short, localized failure card on the HUD for ``generation``."""
+        if self._disposed or generation != self._computer_turn_generation:
+            return
+        if self._turn_terminal_hud_shown:
+            return
+        from local_operator.i18n.keys import wire_computer_hud as _hud_copy
+        from local_operator.i18n.text import tr
+
+        _t = tr("wire.computer_hud")
+        await self._emit(
+            self._build_hud_display(
+                text=_t(_hud_copy.turn_failed_text()),
+                state="error",
+                step=_t(_hud_copy.turn_failed_step()),
+                mode="replace",
+                source="system2",
+                generation=generation,
+            )
+        )
+
+    async def _ensure_turn_hud_outcome(
+        self,
+        *,
+        generation: int,
+        ledger: TurnActionLedger,
+        messages_before_turn: int,
+    ) -> None:
+        """Guarantee a Computer turn never ends with nothing on the HUD.
+
+        System 2 reaches the HUD only through the ``computer_hud`` tool, so a
+        run that FAILED (a provider error such as Vertex's HTTP 400, a cut-off)
+        or answered in plain text without calling it left the user looking at
+        System 1's "On it…" ack forever -- the turn was over and nothing said
+        so. Measured live on google-vertex/gemini-4-neon: 3 of 3 turns ended
+        that way. This runs once, when the turn finalizes, and adds a card only
+        when no terminal card (done/delegated/error) is already showing:
+
+        * a deliberate stop (``aborted`` without an error) adds nothing -- the
+          user asked for it, and a steer has already moved the generation on;
+        * a clean run whose last assistant row has text mirrors that answer as
+          the ``done`` card (the answer exists; it just never reached the HUD);
+        * a clean run that already put a non-terminal System 2 card up (an
+          ``answering`` card, a ``computer`` action) is left as it is;
+        * anything else -- a failed run, or a clean run with no output at
+          all -- gets the short localized failure card.
+        """
+        if (
+            self._disposed
+            or generation != self._computer_turn_generation
+            or self._turn_terminal_hud_shown
+            or ledger.reflex_completed_alone
+        ):
+            return
+        end = self._turn_s2_end
+        if end is not None and end.aborted and not end.error:
+            return
+        failed = end is not None and bool(end.error or end.cut_off_cause)
+        if not failed:
+            answer = ""
+            for message in reversed(self._context.messages[messages_before_turn:]):
+                if getattr(message, "role", None) == "assistant":
+                    answer = str(getattr(message, "text", "") or "").strip()
+                    break
+            if answer:
+                await self._emit(
+                    self._build_hud_display(
+                        text=answer,
+                        state="done",
+                        mode="replace",
+                        source="system2",
+                        generation=generation,
+                    )
+                )
+                return
+            if self._turn_visible_output_started:
+                return
+        await self._show_turn_failure_hud(generation)
 
     def emit_worker_hud(
         self,
@@ -1268,6 +1401,8 @@ class ComputerSession(Session):
         self._active_ledger = ledger
         escalation_gate = _EscalationGate(escalated=False)
         self._turn_visible_output_started = False
+        self._turn_terminal_hud_shown = False
+        self._turn_s2_end = None
         turn_reflex_abort: AbortSignal | None = None
         self._turn_reflex_abort = None
         messages_before_turn = len(self._context.messages)
@@ -1416,25 +1551,32 @@ class ComputerSession(Session):
                     )
                 )
 
-            await super().prompt(
-                text,
-                images,
-                message_id=message_id,
-                producer_command_id=producer_command_id,
-                admitted=admitted,
-                harness_injected=harness_injected,
-                _loop_iteration=_loop_iteration,
-                input_mode=input_mode,
-                input_path=input_path,
-                audio=audio,
-                documents=documents,
-                owner_typed=owner_typed,
-                machine_input=machine_input,
-                mesh_origin=mesh_origin,
-                _file_capture=_file_capture,
-                input_surface=input_surface,
-                inline_ui=inline_ui,
-            )
+            try:
+                await super().prompt(
+                    text,
+                    images,
+                    message_id=message_id,
+                    producer_command_id=producer_command_id,
+                    admitted=admitted,
+                    harness_injected=harness_injected,
+                    _loop_iteration=_loop_iteration,
+                    input_mode=input_mode,
+                    input_path=input_path,
+                    audio=audio,
+                    documents=documents,
+                    owner_typed=owner_typed,
+                    machine_input=machine_input,
+                    mesh_origin=mesh_origin,
+                    _file_capture=_file_capture,
+                    input_surface=input_surface,
+                    inline_ui=inline_ui,
+                )
+            except Exception:
+                # The turn is over whatever raised: say so on the HUD before
+                # the exception reaches the caller (never for cancellation,
+                # which is a stop or a newer turn taking over).
+                await self._show_turn_failure_hud(generation)
+                raise
 
             # Fallback finalizer if super().prompt() returned after pre-output
             # short-circuit without the loop hook having emitted the assistant row.
@@ -1452,6 +1594,11 @@ class ComputerSession(Session):
                 if not has_assistant_row:
                     ledger.reflex_completed_alone = True
                     await self._finalize_reflex_assistant_message(ledger.reflex_final_text)
+            await self._ensure_turn_hud_outcome(
+                generation=generation,
+                ledger=ledger,
+                messages_before_turn=messages_before_turn,
+            )
         finally:
             if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
