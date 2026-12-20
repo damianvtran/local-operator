@@ -1,0 +1,7 @@
+{
+  "wire.computer.opening": "Открываю приложение…",
+  "wire.computer.opened": "Приложение на переднем плане.",
+  "wire.computer.blocked": "Computer не может открыть это приложение.",
+  "wire.computer.unverified": "Не удалось проверить, вышло ли приложение на передний план.",
+  "wire.computer.interrupted": "Остановлено."
+}

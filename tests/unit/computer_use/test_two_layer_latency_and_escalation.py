@@ -35,6 +35,7 @@ from local_operator.computer_use.protocol import (
     HostStatusResult,
     LeaseInfo,
     Permissions,
+    Receipt,
     Target,
 )
 from local_operator.computer_use.session import ComputerSession, scrub_computer_text
@@ -518,9 +519,29 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
         act_calls: list[Any] = []
         fake_host = MagicMock()
 
-        async def _fake_act(**kw: Any) -> dict[str, Any]:
+        async def _fake_act(**kw: Any) -> Receipt:
             act_calls.append(kw)
-            return {"ok": True}
+            return Receipt(action_kind="scroll", observation_id="obs_reflex", ok=True)
+
+        async def _acquire(**kw: Any) -> dict[str, Any]:
+            now = time.time()
+            lease = LeaseInfo(
+                lease_id="scroll-lease",
+                mode=kw["mode"],
+                target=kw["target"],
+                session_id=kw["session_id"],
+                turn_id=kw["turn_id"],
+                acquired_at=now,
+                expires_at=now + 60,
+            )
+            status = _make_status(active_lease=lease).model_copy(
+                update={"permissions": Permissions(accessibility="granted", input="granted")}
+            )
+            fake_host.status = AsyncMock(return_value=status)
+            return {"lease_id": lease.lease_id, "lease": lease}
+
+        fake_host.lease_acquire = _acquire
+        fake_host.lease_release = AsyncMock(return_value={})
 
         fake_host.act = _fake_act
         fake_host.aclose = AsyncMock()
@@ -531,10 +552,15 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
             parent_session=cs,
             client=fake_host,
         )
+        direct = build_computer_tool(None, controller_override=cs._computer_worker)
+        assert direct is not None
+        cs.refresh_tools([direct])
         cs._desktop_context_cache.seed(live_snap)
         msg_count_before = len(cs._context.messages)
         await cs.prompt("scroll down")
         assert len(act_calls) == 1
+        assert act_calls[0]["lease_id"] == "scroll-lease"
+        fake_host.lease_release.assert_awaited_once()
         assert len(cs._context.messages) == msg_count_before + 2
         last_scroll = cs._context.messages[-1]
         assert isinstance(last_scroll, Message) and last_scroll.text == "Scrolled down."
@@ -1257,9 +1283,12 @@ async def test_dispose_gc(isolated_env: Path) -> None:
 
 
 @pytest.mark.asyncio()
-async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
+async def test_real_path_fake_companion_http_qa(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """End-to-end QA with a real local HTTP companion: /status 2 ms, /apps 150 ms, /lease."""
     active_lease_state: dict[str, Any] = {"lease": None, "released": []}
+    activations: list[dict[str, Any]] = []
     session_key = "a" * 64
 
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1298,7 +1327,11 @@ async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
                         "arch": "arm64",
                         "app_version": "0.129.4-qa",
                         "capabilities": ["ax", "window_screenshot", "lease", "input"],
-                        "permissions": {"accessibility": "granted", "screen_recording": "granted"},
+                        "permissions": {
+                            "accessibility": "granted",
+                            "screen_recording": "granted",
+                            "input": "granted",
+                        },
                         "frontmost_app_id": "com.apple.Notes",
                         "displays": [],
                         "active_lease": active_lease_state["lease"],
@@ -1309,6 +1342,14 @@ async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
                     },
                 }
             elif path == "/apps":
+                if isinstance(params, dict) and params.get("operation") in {"focus", "launch"}:
+                    activations.append(
+                        {
+                            **body,
+                            "cursor": headers.get("x-lop-cursor-intent"),
+                            "scope": headers.get("x-lop-cursor-scope"),
+                        }
+                    )
                 await asyncio.sleep(0.150)
                 payload = {
                     "proto": 1,
@@ -1338,6 +1379,7 @@ async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
                         "mode": params.get("mode", "input"),
                         "target": params.get("target") or {"app_id": "com.apple.Notes"},
                         "session_id": body.get("session_id", "qa"),
+                        "turn_id": body.get("turn_id"),
                         "worker_id": body.get("worker_id"),
                         "acquired_at": now_ts,
                         "expires_at": now_ts + 60.0,
@@ -1468,6 +1510,34 @@ async def test_real_path_fake_companion_http_qa(isolated_env: Path) -> None:
             reflex_reqs = [r for r in seen_reqs if getattr(r, "purpose", "") == "computer_reflex"]
             assert len(reflex_reqs) == 1
             assert reflex_reqs[0].temperature is None and reflex_reqs[0].max_tokens == 384
+
+            # Same real session and client, this time with a dictated explicit
+            # app request. Only discovery/activation are native; no model race.
+            monkeypatch.setattr(
+                "local_operator.computer_use.session.installed_app_ids",
+                lambda name: {"com.apple.Notes"},
+            )
+            tool = build_computer_tool(None)
+            assert tool is not None
+            cs.refresh_tools([tool])
+            seen_reqs.clear()
+            await cs.prompt(
+                "Can you open Notes?", input_mode="dictated", input_path="radient_voice_lock_live"
+            )
+            assert seen_reqs == []
+            assert len(activations) == 1
+            assert activations[0]["params"] == {
+                "operation": "launch",
+                "target": {"app_id": "com.apple.Notes"},
+            }
+            assert activations[0]["lease_id"] == "lease-qa-01"
+            assert activations[0]["cursor"] and activations[0]["scope"] == "desktop"
+            assert active_lease_state["released"] == ["lease-qa-01"]
+            assert active_lease_state["lease"] is None
+            active_lease_state["released"].clear()
+            last_native = cs._context.messages[-1]
+            assert isinstance(last_native, Message) and last_native.provider_payload is not None
+            assert last_native.provider_payload["computer_reflex"]["outcome"] == "succeeded"
         finally:
             await cs.dispose()
 

@@ -77,6 +77,7 @@ from local_operator.computer_use.protocol import (
     ErrorCode,
     Frame,
     FrameGeometry,
+    LeaseInfo,
     LeaseMode,
     LeaseUpdateAction,
     Node,
@@ -1572,6 +1573,129 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     return None
 
 
+# A reflex is one scoped foreground effect, not an interactive direct session.
+# The host-only fence is checked again after the acquire round trip. It cannot
+# be supplied by the model or inherited by concurrent System 2 tool calls.
+REFLEX_FENCE: ContextVar[Callable[[ComputerUseWorkerController], bool] | None] = ContextVar(
+    "computer_reflex_fence", default=None
+)
+
+
+async def _call_with_reflex_lease(
+    oc: _OpContext,
+    target: Target,
+    rpc_fn: Callable[[], Awaitable[_RpcT]],
+    current: Callable[[ComputerUseWorkerController], bool],
+) -> tuple[_RpcT | None, ToolResult | None]:
+    def available() -> bool:
+        return (
+            current(oc.controller)
+            and _is_auto_direct_input_eligible(oc)
+            and oc.controller.direct_lease is None
+            and oc.cursor_scope == "desktop"
+            and oc.controller.session_id == oc.session_id
+            and bool(oc.turn_id)
+        )
+
+    if oc.lease is not None or not available():
+        return None, _error_result(ErrorCode.POLICY_DENIED.value, "Reflex unavailable.")
+    # Don't orphan a granted lease when a steer cancels an in-flight acquire.
+    # Only the acquisition is shielded: cancellation can never start an action.
+    acquire = asyncio.create_task(
+        oc.client.lease_acquire(
+            mode="input",
+            target=target,
+            cursor_scope=oc.cursor_scope,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=None,
+        )
+    )
+    cancelled = False
+    try:
+        result = await asyncio.shield(acquire)
+    except asyncio.CancelledError:
+        cancelled = True
+        result = await acquire
+    lease = LeaseInfo.model_validate(result.get("lease"))
+    owned = (
+        lease.lease_id == result.get("lease_id")
+        and bool(lease.lease_id.strip())
+        and lease.session_id == oc.session_id
+        and lease.turn_id == oc.turn_id
+        and lease.worker_id is None
+    )
+    if not owned:
+        return None, _error_result(ErrorCode.LEASE_REQUIRED.value, "Unbound input lease.")
+    try:
+        if cancelled:
+            raise asyncio.CancelledError
+        if lease.interrupted:
+            return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
+        if lease.mode != "input" or lease.target != target or not available():
+            return None, _error_result(ErrorCode.POLICY_DENIED.value, "Stale or mismatched lease.")
+        # Approval and lease acquisition both yield. Never trust the earlier
+        # snapshot for the surface about to lose focus, nor a now-revoked grant.
+        from local_operator.computer_use.dual_process import DESKTOP_STATUS_CAP_S
+
+        status = await oc.client.status(
+            session_id=oc.session_id, turn_id=oc.turn_id, timeout_s=DESKTOP_STATUS_CAP_S
+        )
+        live = status.active_lease
+        if live is None or (
+            live.lease_id != lease.lease_id
+            or live.session_id != lease.session_id
+            or live.turn_id != lease.turn_id
+            or live.worker_id is not None
+            or live.mode != "input"
+            or live.target != target
+        ):
+            return None, _error_result(ErrorCode.LEASE_REQUIRED.value, "Input lease changed.")
+        if live.interrupted:
+            return None, _error_result(ErrorCode.USER_INTERRUPTED.value, "Interrupted.")
+        if not live.expires_at > time.time():
+            return None, _error_result(ErrorCode.LEASE_EXPIRED.value, "Input lease expired.")
+        if (
+            "secure_input" not in status.model_fields_set
+            or not status.frontmost_app_id
+            or status.permissions.accessibility != "granted"
+            or status.permissions.input != "granted"
+            or not available()
+        ):
+            return None, _error_result(ErrorCode.PERMISSION_DENIED.value, "Input unavailable.")
+        foreground = oc.policy.check_target(
+            status.frontmost_app_id, session_id=oc.session_id, is_secure_input=status.secure_input
+        )
+        if not foreground.allowed:
+            return None, _policy_denied_result(foreground, session_id=oc.session_id)
+        policy = oc.policy.check_target(
+            target, session_id=oc.session_id, allowed_app_ids=oc.effective_allowed_apps
+        )
+        if not policy.allowed:
+            return None, _policy_denied_result(policy, session_id=oc.session_id)
+        # Keep this capability invocation-local: never publish it to a sibling
+        # or let an automatic direct-lease retry repeat an uncertain launch.
+        oc.lease = ComputerLease(lease.lease_id, "input", target, oc.cursor_scope, oc.turn_id)
+        return await rpc_fn(), None
+    finally:
+        # Physical input may already have revoked the lease. Don't let a
+        # secondary cleanup error mask user_interrupted or invite a replay.
+        async def release() -> None:
+            try:
+                await oc.client.lease_release(
+                    lease_id=lease.lease_id, session_id=oc.session_id, turn_id=oc.turn_id
+                )
+            except (ComputerHostError, ComputerHostUnreachable):
+                logger.warning("Computer reflex lease release not confirmed")
+
+        cleanup = asyncio.create_task(release())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
+
 async def _call_with_direct_input_lease_retry(
     oc: _OpContext,
     target: Target,
@@ -1590,6 +1714,8 @@ async def _call_with_direct_input_lease_retry(
     ``background``/``stream`` leases, interrupted sessions, or calls carrying an
     explicit ``lease_id``.
     """
+    if current := REFLEX_FENCE.get():
+        return await _call_with_reflex_lease(oc, target, rpc_fn, current)
     if lease_err := await _ensure_direct_input_lease(oc, target):
         return None, lease_err
     try:

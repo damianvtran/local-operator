@@ -1,0 +1,27 @@
+{
+  "wire.computer.opening": {
+    "role": "Computer HUD and cursor progress label",
+    "tone": "brief, neutral",
+    "note": "One short line while opening or switching to an app. This is not a success claim. Keep it static: no app name, voice transcript or other user input."
+  },
+  "wire.computer.opened": {
+    "role": "Computer voice reply after foreground verification",
+    "tone": "brief, matter-of-fact",
+    "note": "The requested app is now in the foreground. It may already have been running; do not imply a fresh launch."
+  },
+  "wire.computer.blocked": {
+    "role": "Computer voice reply when the action is blocked",
+    "tone": "plain, firm",
+    "note": "Computer is the feature name; keep it in English. Do not name the app, speculate about the reason or suggest a workaround."
+  },
+  "wire.computer.unverified": {
+    "role": "Computer voice reply when foreground verification is inconclusive",
+    "tone": "plain, conversational",
+    "note": "The app may have come to the front. Report only that this could not be confirmed, not that the action failed or succeeded."
+  },
+  "wire.computer.interrupted": {
+    "role": "Computer voice reply to an interrupted action",
+    "tone": "very brief, neutral",
+    "note": "Computer stopped the current action. Do not imply that the app was closed or that any changes were undone."
+  }
+}
