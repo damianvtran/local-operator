@@ -401,10 +401,10 @@ def test_two_observers_reject_lower_status_and_stale_cleanup(tmp_path: Path) -> 
     marker_committed, let_slow_finish = threading.Event(), threading.Event()
     reconcile = slower._reconcile_namespace
 
-    def paused_reconcile(epoch: int) -> bool:
+    def paused_reconcile(status: C._AuthenticatedNamespaceStatus) -> bool:
         marker_committed.set()
         assert let_slow_finish.wait(10)
-        return reconcile(epoch)
+        return reconcile(status)
 
     with patch.object(slower, "_reconcile_namespace", side_effect=paused_reconcile):
         with ThreadPoolExecutor(max_workers=1) as executor:

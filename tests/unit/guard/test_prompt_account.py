@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Never
@@ -181,7 +183,7 @@ def test_switch_during_status_cannot_reassign_offer(root, member):
 
 
 def test_membership_gap_requires_new_offer_but_refresh_keeps_card(root, member, monkeypatch):
-    monkeypatch.setattr(consent_op, "file_mirror", lambda _, row, **kw: f"card-{row.mirror_seq}")
+    monkeypatch.setattr(consent_op, "file_mirror", lambda _, row, **kw: f"ap_card-{row.mirror_seq}")
     monkeypatch.setattr(consent_op, "mirror_state", lambda *_: "requested")
     monkeypatch.setattr(consent_op, "settle_mirror", lambda *_: None)
     first = _queue(root)
@@ -197,10 +199,7 @@ def test_membership_gap_requires_new_offer_but_refresh_keeps_card(root, member, 
     assert new.approval_id != first.approval_id and new.digest != first.digest
 
 
-@pytest.mark.parametrize("transition", ["upgrade", "relogin", "quarantine"])
-@pytest.mark.parametrize("widened", [True, False])
-def test_persisted_refusal_survives_replacement(root, member, monkeypatch, transition, widened):
-    legacy = transition == "upgrade"
+def _inert_mirror(root, *, widened, legacy=False):
     host = consent.GuardConsentHost(root, mirror=False)
     wire = _offer(reason="widened", added_scopes=["task_time"]) if widened else _offer()
     offer = consent.ConsentOffer.from_wire(wire)
@@ -208,7 +207,7 @@ def test_persisted_refusal_survives_replacement(root, member, monkeypatch, trans
     assert row is not None
     # A pre-existing synthetic mirror, no signing, key or decision path.
     row = replace(
-        row, approval_id="old-card", account_binding=None if legacy else row.account_binding
+        row, approval_id="ap_old-card", account_binding=None if legacy else row.account_binding
     )
     with closing(host.store.connect()) as conn:
         conn.execute("UPDATE prompts SET approval_id = ?", (row.approval_id,))
@@ -226,11 +225,18 @@ def test_persisted_refusal_survives_replacement(root, member, monkeypatch, trans
             consent_op.OP: consent_op._payload(row),
         },
     }
+    return host, offer, row, mirror
+
+
+@pytest.mark.parametrize("transition", ["upgrade", "relogin", "quarantine"])
+@pytest.mark.parametrize("widened", [True, False])
+def test_persisted_refusal_survives_replacement(root, member, monkeypatch, transition, widened):
+    host, offer, row, mirror = _inert_mirror(root, widened=widened, legacy=transition == "upgrade")
     if transition == "relogin":
         member("a")
     if transition != "quarantine":
         assert not host.pending()
-    monkeypatch.setattr(approvals, "load_record", lambda *a, **kw: mirror)
+    monkeypatch.setattr(approvals, "_load_raw", lambda *a, **kw: mirror)
     for field, wrong in (
         ("approval_id", "another-card"),
         ("request_id", "another-request"),
@@ -251,7 +257,83 @@ def test_persisted_refusal_survives_replacement(root, member, monkeypatch, trans
     assert not host.pending()
 
 
-@pytest.mark.parametrize("switch_at", ["trace", "optional_get"])
+@pytest.mark.parametrize("transition", ["quarantine", "replace", "supersede"])
+@pytest.mark.parametrize("winner", ["refusal", "retirement", "unreadable", "unrelated"])
+def test_mirror_retirement_precedes_unlink(root, member, monkeypatch, transition, winner):
+    host, offer, row, refused = _inert_mirror(root, widened=transition == "replace")
+    requested = dict(refused, state=approvals.STATE_REQUESTED, audit=[])
+    locked = []
+    record_lock = approvals._record_lock
+
+    @contextmanager
+    def observe(approval_id, root):
+        with record_lock(approval_id, root):
+            # The desktop reader must still see the original link while the
+            # record is arbitrated, not a replacement or a quarantined row.
+            locked.append(host.prompt(TENANT, row.collection_rev))
+            yield
+
+    def snapshot(*args, **kwargs):
+        # Inert before/after snapshots only. No actual answers, keys or routes.
+        if not locked:
+            return requested.copy()
+        if winner == "unreadable":
+            raise OSError("unreadable mirror")
+        if winner == "unrelated":
+            return dict(requested, request_id="unrelated")
+        return refused.copy() if winner == "refusal" else requested.copy()
+
+    written = Mock()
+    monkeypatch.setattr(approvals, "_record_lock", observe)
+    monkeypatch.setattr(approvals, "_load_raw", snapshot)
+    monkeypatch.setattr(approvals, "_write_record", written)
+    monkeypatch.setattr(approvals, "_audit", Mock())
+    assert host.offer(offer).status == "duplicate"
+    assert not locked and host.pending() == [row]
+    replacement = (
+        replace(offer, collection_rev=2)
+        if transition == "supersede"
+        else replace(offer, revocation_gen=1)
+    )
+
+    def apply():
+        if transition == "quarantine":
+            assert row.account_binding
+            host._quarantine_prompt(TENANT, row.account_binding)
+        else:
+            host.offer(replacement)
+
+    if winner in {"unreadable", "unrelated"}:
+        with pytest.raises((OSError, approvals.MeshRefusal)):
+            apply()
+        assert host.pending() == [row]
+        written.assert_not_called()
+        return
+    apply()
+    assert locked == [row]
+    if winner == "refusal":
+        written.assert_not_called()
+        assert host.offer(replacement).status == (
+            "suppressed_declined_scopes" if row.widening else "suppressed_sticky"
+        )
+        assert not host.pending()
+    else:
+        written.assert_called_once()
+        assert written.call_args.args[0]["state"] == approvals.STATE_WITHDRAWN
+        assert not host.sticky(TENANT) and not host.declined_scopes(TENANT)
+        if transition == "quarantine":
+            assert not host.pending()
+        else:
+            (current,) = host.pending()
+            assert (
+                current.digest != row.digest
+                and current.collection_rev == replacement.collection_rev
+            )
+
+
+@pytest.mark.parametrize(
+    "switch_at", ["trace", "optional_get", "namespace_writer", "fallback_writer"]
+)
 @pytest.mark.parametrize("next_login", ["a", "b"])
 def test_optional_recovery_cannot_rebind_or_reset_after_switch(
     root, member, monkeypatch, switch_at, next_login
@@ -286,7 +368,10 @@ def test_optional_recovery_cannot_rebind_or_reset_after_switch(
 
         def guard_status(self, *args, **kwargs):
             self.reads += 1
-            member(next_login)
+            if switch_at == "optional_get":
+                member(next_login)
+            if switch_at == "fallback_writer":
+                raise OSError("offline")
             return {"status": "sharing", "namespace_epoch": 3}
 
     client = Client()
@@ -304,10 +389,33 @@ def test_optional_recovery_cannot_rebind_or_reset_after_switch(
         "envelope": {"payload": {"traces": [trace]}},
     }
     monkeypatch.setattr(uploader, "_prepare_trace_chunk", lambda **kw: chunk)
-    report = uploader.flush_destination("a", TENANT, "fixture")
+    if switch_at.endswith("_writer"):
+        # A second writer (e.g. delayed mirror filing) spans the GET and the
+        # last pre-reservation login check. Switch only when SQLite sees BEGIN.
+        waiting = threading.Event()
+        connect = consent.GuardConsentStore.connect
+
+        def watched(store):
+            conn = connect(store)
+            conn.set_trace_callback(
+                lambda sql: waiting.set() if client.reads and sql == "BEGIN IMMEDIATE" else None
+            )
+            return conn
+
+        with ThreadPoolExecutor(max_workers=1) as pool, closing(host.store.connect()) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            monkeypatch.setattr(consent.GuardConsentStore, "connect", watched)
+            future = pool.submit(uploader.flush_destination, "a", TENANT, "fixture")
+            assert waiting.wait(5)
+            member(next_login)
+            writer.execute("ROLLBACK")
+            report = future.result()
+    else:
+        report = uploader.flush_destination("a", TENANT, "fixture")
     assert report.skipped == "account_mismatch" and client.sends == 1
-    assert client.reads == (1 if switch_at == "optional_get" else 0)
+    assert client.reads == (0 if switch_at == "trace" else 1)
     assert host.observed_namespace_epoch() == 2
+    assert not host.namespace_reset_pending()
     with closing(host.store.connect()) as conn:
         assert conn.execute("SELECT state FROM consents").fetchone()[0] == "live"
         assert conn.execute("SELECT grant_gen FROM guard_active_grants").fetchone()[0] == "original"

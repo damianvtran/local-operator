@@ -70,7 +70,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_bytes
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from local_operator.network import enrollment
 from local_operator.network.identity import network_root
@@ -1737,6 +1737,7 @@ def withdraw(
     *,
     requested_by: Mapping[str, Any],
     root: Path | None = None,
+    _check_record: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """``requested → withdrawn``: the requester settles its OWN un-actioned request.
 
@@ -1759,6 +1760,10 @@ def withdraw(
     _require(isinstance(requested_by, Mapping), "requested_by must be an object")
     with _record_lock(approval_id, root):
         record = _load_raw(approval_id, root)
+        # A linked queue may need to verify the precise outgoing request, not
+        # just the requester. Check its immutable snapshot before any write.
+        if _check_record is not None:
+            _check_record(record)
         moment = time.time()
         # Both arrivals of a lapsed window answer ALIKE (review round 1, NIT-2):
         # the fold this call materializes, and one a prior writer (the filing

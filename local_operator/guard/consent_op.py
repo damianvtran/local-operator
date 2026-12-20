@@ -116,30 +116,47 @@ def settle_mirror(root: Path, approval_id: str) -> None:
     A.withdraw(approval_id, requested_by=dict(_REQUESTED_BY), root=root)
 
 
-def _retire_reset_mirror(root: Path, approval_id: str) -> bool:
-    """Withdraw a linked unanswered card; report an already-written human deny.
+def _matches_mirror(record: Mapping[str, Any], row: PromptRow) -> bool:
+    return (
+        record.get("approval_id") == row.approval_id
+        and record.get("request_id") == _request_id(row)
+        and _intent(record) == _payload(row)
+    )
 
-    Unlike background mirror maintenance, unexpected withdrawal failures must
-    reach the durable reset marker so the cleanup can be retried. The approval
-    lock arbitrates a concurrent deny versus withdrawal; re-read a conflict so
-    a deny that won is not lost when its queue row is removed.
+
+def retire_mirror(root: Path, row: PromptRow, *, reset_pending: bool = False) -> bool:
+    """Retire this exact outgoing link or report the refusal that won its lock.
+
+    Unlike background settlement, any uncertainty must leave the queue link
+    intact for retry. Nonterminal conflicts can still receive a desktop deny.
     """
-
     from local_operator.network import approvals as A
 
+    state = ""
+
+    def check(record: Mapping[str, Any]) -> None:
+        nonlocal state
+        if not _matches_mirror(record, row):
+            raise _refuse("guard_consent_expected_mismatch", "this is not the linked Guard card")
+        # Keep the winner observed under the lock; a second, unlocked read
+        # could lose the evidence to an intervening I/O failure or sweep.
+        state = record["state"]
+
+    approval_id = row.approval_id
     try:
-        try:
-            settle_mirror(root, approval_id)
-        except MeshRefusal as exc:
-            if exc.code != "approval_withdraw_conflict":
-                raise
-            return A.load_record(approval_id, root=root)["state"] == A.STATE_DENIED
+        A.withdraw(approval_id, requested_by=dict(_REQUESTED_BY), root=root, _check_record=check)
     except MeshRefusal as exc:
+        if exc.code == "approval_withdraw_conflict":
+            # Only a durably pending reset already fences further decisions
+            # in prompt(). Otherwise leave a nonterminal conflict linked.
+            if not reset_pending and not A.is_terminal(state):
+                raise
+            return state == A.STATE_DENIED
         if exc.code == "approval_expired":
             return False
         if exc.code == "unknown_approval":
             # The general approvals reader deliberately conflates missing and
-            # unreadable records. Only actual absence settles reset cleanup.
+            # unreadable records. Only actual absence settles cleanup.
             try:
                 A.record_path(approval_id, root).stat()
             except FileNotFoundError:
@@ -173,12 +190,7 @@ def recorded_denial(root: Path, row: PromptRow) -> bool:
         return False
     try:
         record = A.load_record(row.approval_id, root=root)
-        return (
-            record.get("state") == A.STATE_DENIED
-            and record.get("approval_id") == row.approval_id
-            and record.get("request_id") == _request_id(row)
-            and _intent(record) == _payload(row)
-        )
+        return record.get("state") == A.STATE_DENIED and _matches_mirror(record, row)
     except (MeshRefusal, OSError, ValueError):
         return False
 
