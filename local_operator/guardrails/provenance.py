@@ -613,25 +613,37 @@ _RECORD_SELECT = (
 def _read_records(
     conn: sqlite3.Connection, sql: str, params: Sequence[str]
 ) -> list[tuple[str, CreationRecord]]:
-    """Decode at the ledger boundary, without taxing path-only scans with a row factory."""
-    return [
-        (
-            owner,
-            CreationRecord(
-                path,
-                decode_stat(dev),
-                decode_stat(ino),
-                created_at,
-                creator,
-                kind,
-                command,
-                None if stamp is None else decode_stat(stamp),
-            ),
+    """Decode at the ledger boundary, without taxing path-only scans with a row factory.
+
+    A damaged identity costs only its own row: failing the read would void
+    every good row beside it, including other sessions' ownership holds. The
+    row is kept but can match nothing (no live file has inode -1, and a
+    ``None`` stamp never matches). It is not dropped, because a ``.git``
+    companion that does not match is final, while a MISSING one lets the
+    weaker age witness decide (``_gitfile_generation_holds``).
+    """
+    records: list[tuple[str, CreationRecord]] = []
+    for (
+        owner,
+        path,
+        raw_dev,
+        raw_ino,
+        created_at,
+        creator,
+        kind,
+        command,
+        raw_stamp,
+    ) in conn.execute(sql, params):
+        try:
+            dev, ino = decode_stat(raw_dev), decode_stat(raw_ino)
+            stamp = None if raw_stamp is None else decode_stat(raw_stamp)
+        except sqlite3.DataError:
+            logger.debug("guardrail ledger row for %s has a damaged identity", path)
+            dev, ino, stamp = -1, -1, None
+        records.append(
+            (owner, CreationRecord(path, dev, ino, created_at, creator, kind, command, stamp))
         )
-        for owner, path, dev, ino, created_at, creator, kind, command, stamp in conn.execute(
-            sql, params
-        )
-    ]
+    return records
 
 
 _SCHEMA = (

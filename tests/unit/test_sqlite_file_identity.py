@@ -161,6 +161,62 @@ def test_legacy_integer_and_wide_worktree_generations(
         setattr(st, field, original)
 
 
+@pytest.mark.parametrize(
+    "column,field", [("dev", "st_dev"), ("ino", "st_ino"), ("stamp", "st_ctime_ns")]
+)
+def test_damaged_ledger_row_costs_only_itself(
+    home: Path, monkeypatch: pytest.MonkeyPatch, column: str, field: str
+) -> None:
+    tree = home / "tree"
+    tree.mkdir()
+    good = tree / "f.txt"
+    good.write_text("x")
+    st = _identity(str(tree), monkeypatch)
+    # The live value is exactly what the rounded REAL below compares equal to,
+    # so any numeric coercion of the damaged row would show up as a match.
+    setattr(st, field, int(float(VOLUME)))
+    prov.write_records([(str(tree), "mkdir")], owners=[OTHER], creator=OTHER, command="test")
+    prov.write_records([(str(good), "file")], owners=[SID], creator=SID, command="test")
+    with closing(sqlite3.connect(prov.ledger_path())) as conn, conn:
+        conn.execute(f"UPDATE created SET {column} = ? WHERE path = ?", (float(VOLUME), str(tree)))
+        stored = conn.execute(f"SELECT typeof({column}) FROM created WHERE path = ?", (str(tree),))
+        assert stored.fetchone() == ("real",)
+
+    record = prov.owned_record(str(good), SID)
+    assert record is not None and prov.exact_record(str(good), SID) == record
+    # The foreign read sees both rows too: the good one still holds the file.
+    with closing(prov.ForeignCreations("cccccccccccc")) as foreign:
+        hit = foreign.match([str(good)])
+        assert hit is not None and (hit.owner, hit.relation) == (SID, "at")
+    assert prov.owned_record(str(tree), OTHER) is None
+    assert prov.exact_record(str(tree), OTHER) is None
+    assert prov.recorded_creators(str(tree)) == []
+    with closing(prov.ForeignCreations(SID)) as foreign:
+        assert foreign.match([str(tree)]) is None
+
+
+def test_damaged_gitfile_companion_still_vetoes_the_age_witness(home: Path) -> None:
+    tree = home / "tree"
+    tree.mkdir()
+    gitfile = tree / ".git"
+    gitfile.write_text("gitdir: elsewhere\n")
+    entries = [(str(tree), "worktree"), (str(gitfile), prov.WORKTREE_GITFILE_KIND)]
+    prov.write_records(entries, owners=[SID], creator=SID, command="test")
+    with closing(sqlite3.connect(prov.ledger_path())) as conn, conn:
+        # As after a root-level change on Linux: only the ``.git`` file can vouch.
+        conn.execute("UPDATE created SET stamp = stamp - 1 WHERE path = ?", (str(tree),))
+    assert prov.owned_record(str(tree), SID) is not None
+    with closing(sqlite3.connect(prov.ledger_path())) as conn, conn:
+        conn.execute("UPDATE created SET dev = ? WHERE path = ?", (float(VOLUME), str(gitfile)))
+    assert prov.owned_record(str(tree), SID) is None
+    assert prov.exact_record(str(tree), SID) is None
+    assert prov.recorded_creators(str(tree), worktree_generation=True) == []
+    # Reading the damaged companion as absent would have revived the row.
+    with closing(sqlite3.connect(prov.ledger_path())) as conn, conn:
+        conn.execute("DELETE FROM created WHERE path = ?", (str(gitfile),))
+    assert prov.owned_record(str(tree), SID) is not None
+
+
 def test_wide_removal_claims_overlap_only_for_the_same_generation(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

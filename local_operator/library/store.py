@@ -1717,7 +1717,13 @@ class LibraryStore:
     def _session_checkpoint(row: sqlite3.Row) -> dict[str, Any]:
         # The indexer compares the checkpoint directly with the journal stat.
         checkpoint = dict(row)
-        checkpoint["sig_inode"] = decode_stat(checkpoint["sig_inode"])
+        try:
+            checkpoint["sig_inode"] = decode_stat(checkpoint["sig_inode"])
+        except sqlite3.DataError:
+            # The column's "no signature" default, which no journal can equal:
+            # this session is rescanned and its row rewritten, instead of one
+            # damaged checkpoint making the whole index unavailable.
+            checkpoint["sig_inode"] = -1
         return checkpoint
 
     def sessions(self) -> dict[str, dict[str, Any]]:

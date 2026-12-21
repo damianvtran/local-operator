@@ -32,7 +32,8 @@ from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 _Source = tuple[Path, str | None, compression.JournalFileStamp]
 SearchSources = dict[str, _Source]
-_Stamp = tuple[str, str | None, int, int, str]
+#: ``mtime`` is ``None`` only for a damaged stored row, never for a source.
+_Stamp = tuple[str, str | None, int, int | None, str]
 
 
 def _index_path(config_dir: Path) -> Path:
@@ -64,7 +65,14 @@ def _stamp(source: _Source) -> _Stamp:
 def _read_stamp(path: str, codec: str | None, size: int, mtime: object, identity: str) -> _Stamp:
     # Keep the manifest and the writer's transactional recheck in native
     # nanoseconds, including FILETIMEs that predate SQLite's int64 range.
-    return os.path.basename(path), codec, size, decode_stat(mtime), identity
+    try:
+        native = decode_stat(mtime)
+    except sqlite3.DataError:
+        # Equal to no source's stamp (any integer could be a real mtime), so
+        # only this source is reindexed and its row replaced. Raising here
+        # would end every refresh before it could repair the row.
+        native = None
+    return os.path.basename(path), codec, size, native, identity
 
 
 def _manifest(db: sqlite3.Connection) -> dict[str, _Stamp]:
@@ -274,10 +282,10 @@ def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
             if not (observed[1].st_size > size and boundary and boundary == _boundary(raw, size)):
                 db.rollback()
                 return
-        name, codec, size, mtime, identity = stamp
+        name, codec, size, _, identity = stamp
         db.execute(
             "INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?,?,?)",
-            (sid, name, codec, size, encode_stat(mtime), identity, boundary),
+            (sid, name, codec, size, encode_stat(approved[3]), identity, boundary),
         )
 
 

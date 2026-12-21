@@ -185,6 +185,28 @@ def test_wide_mtime_keeps_only_exact_generation_ready(
     assert not deep.deep_matches(tmp_path, changed, "earlier")
 
 
+def test_damaged_mtime_reindexes_only_its_source(tmp_path: Path) -> None:
+    for sid in ("good", "damaged"):
+        _write(tmp_path, sid, _message("lunarpine"))
+    sources = _sources(tmp_path, "good", "damaged")
+    assert set(_warm(tmp_path, sources, "lunarpine")) == {"good", "damaged"}
+    rounded = 1.6582292655021697e19  # what a wide value rounds to in an INTEGER column
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        with db:
+            db.execute("UPDATE sources SET mtime = ? WHERE sid = 'damaged'", (rounded,))
+        known = deep._manifest(db)
+        assert known["good"] == deep._stamp(sources["good"])
+        assert known["damaged"][3] != int(rounded)
+    # The good source answers at once; the damaged one waits for its reindex.
+    assert set(deep.deep_matches(tmp_path, sources, "lunarpine")) == {"good"}
+    deep.drain()
+    assert set(deep.deep_matches(tmp_path, sources, "lunarpine")) == {"good", "damaged"}
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        assert deep._manifest(db)["damaged"] == deep._stamp(sources["damaged"])
+        # Replaced, not indexed a second time beside the stale messages.
+        assert db.execute("SELECT count(*) FROM docs WHERE sid = 'damaged'").fetchone() == (1,)
+
+
 def test_append_reads_only_suffix_and_rotation_replaces_prior_terms(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

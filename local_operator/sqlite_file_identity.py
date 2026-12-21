@@ -20,7 +20,11 @@ def encode_stat(value: int) -> int | bytes:
 
 
 def decode_stat(value: object) -> int:
-    """Restore a native stat integer, never coercing a rounded REAL into a match."""
+    """Restore a native stat integer, never coercing a rounded REAL into a match.
+
+    Raises ``sqlite3.DataError`` on a damaged value. Readers of many rows must
+    confine that to the damaged row: it proves nothing about its neighbours.
+    """
     if isinstance(value, int):
         return value
     if isinstance(value, bytes):
