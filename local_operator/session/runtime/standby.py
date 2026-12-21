@@ -761,12 +761,12 @@ def _fill(root: Path, slot: str) -> None:
                 return
             if _now() < _NEXT_AT[0]:
                 return
+        from local_operator.macos_disclaim import bootstrap_port_dead
         from local_operator.paths import config_dir
 
-        if Path(root) != config_dir():
-            # The same rule ``ensure_warm`` has always had: the child resolves its
-            # root from the environment it inherits, so warming for another store
-            # would warm the wrong one. Park and re-probe.
+        if Path(root) != config_dir() or bootstrap_port_dead():
+            # The child inherits both the store and the bootstrap. Don't
+            # claim a slot or schedule failed forks until both are usable.
             _push_deadline(ROOT_PROBE_S)
             return
         if not _claim_slot(root, slot):
@@ -1895,6 +1895,12 @@ def _refusal(
     The reason is SENT to the console either way, so a retirement appears in that
     host's log as ``config-moved`` rather than as an unexplained EOF.
     """
+    from local_operator.macos_disclaim import bootstrap_port_dead
+
+    # The spare may have lost its own bootstrap since it warmed. Its
+    # requester's services say nothing about the process taking the turn.
+    if bootstrap_port_dead():
+        return "dead-bootstrap", True
     stale = warmth.stale()
     if stale:
         return stale, True

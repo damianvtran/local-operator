@@ -9264,15 +9264,18 @@ class RuntimeServer:
         self._enqueue_client_frame(conn, {"op": "event", "data": event.model_dump(mode="json")})
         conn.attachment_restore_notice = text
 
-    def _other_observers(self, leaving: _ClientConn) -> int:
-        """Attach clients other than the one asking to leave.
+    def _other_observers(self, leaving: _ClientConn | None = None) -> int:
+        """Raw attach clients, excluding the one asking to leave if any.
 
         The residency predicate's term 3 with the leaving viewer excluded:
         its own connection is still registered while its op is dispatched,
         so counting it would make every retirement refuse itself.
         """
+        # Snapshot for the session-loop reaper, as in attach_clients().
         return sum(
-            1 for other in self._clients.values() if other.kind == "attach" and other is not leaving
+            1
+            for other in list(self._clients.values())
+            if other.kind == "attach" and other is not leaving
         )
 
     async def _retire_if_pristine(self, *, leaving: _ClientConn) -> str:

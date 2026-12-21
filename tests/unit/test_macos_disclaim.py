@@ -13,6 +13,7 @@ for about a second on darwin only.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import logging
@@ -34,6 +35,58 @@ from local_operator.macos_disclaim import (
 )
 
 DARWIN_ONLY = pytest.mark.skipif(sys.platform != "darwin", reason="macOS-only mechanism")
+
+
+def test_bootstrap_reads_fresh_and_releases_only_acquired_names(monkeypatch) -> None:
+    # Simulate one process surviving the transition. Neither a borrowed task
+    # right nor the sentinel values represent references this probe may drop.
+    released = []
+    replies = iter([(0, 12), (0, 0xFFFFFFFF), (0, 13), (1, 14), (0, 0), (0, 15), (0, 16)])
+
+    class Mach:
+        def task_get_special_port(self, task, which, out):
+            assert task.value == 77 and which == 4
+            status, out._obj.value = next(replies)
+            return status
+
+        def mach_port_type(self, task, name, out):
+            assert task.value == 77
+            if name.value == 16:
+                raise OSError
+            out._obj.value = 0x10000 if name.value == 12 else 0x100000
+            return int(name.value == 15)
+
+        def mach_port_deallocate(self, task, name):
+            assert task.value == 77
+            released.append(name.value)
+
+    monkeypatch.setattr(macos_disclaim, "_bootstrap_api", lambda: (Mach(), ctypes.c_uint(77)))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert not macos_disclaim.bootstrap_port_dead()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert [macos_disclaim.bootstrap_port_dead() for _ in range(7)] == [
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert released == [12, 13, 15, 16]
+
+    def unavailable():
+        raise ValueError
+
+    monkeypatch.setattr(macos_disclaim, "_bootstrap_api", unavailable)
+    assert not macos_disclaim.bootstrap_port_dead()
+
+
+def test_dead_bootstrap_denies_even_before_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    monkeypatch.setattr(macos_disclaim, "_fallback_reason", lambda: pytest.fail("reached fallback"))
+    with pytest.raises(macos_disclaim.DeadBootstrapError):
+        spawn_disclaimed(["unused"])
 
 
 def _expected_restored_bits() -> int:

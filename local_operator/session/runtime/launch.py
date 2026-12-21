@@ -77,7 +77,7 @@ from local_operator.harness.approval import (
     remember_operator_cap,
 )
 from local_operator.interpreter import SAFE_PATH_FLAG
-from local_operator.macos_disclaim import spawn_disclaimed
+from local_operator.macos_disclaim import DeadBootstrapError, spawn_disclaimed
 from local_operator.session.inline_ui import inline_ui_opt_in
 from local_operator.session.runtime.types import ENGAGED_ENV, RUNTIME_MODULE
 
@@ -1054,6 +1054,11 @@ def _spawn_runtime_local(
             # reading: a console with nothing to present is refused, and the
             # child still holds the only copy that could have been matched.
             remember_operator_cap(pid, operator_cap)
+    except DeadBootstrapError as exc:
+        # Nothing was started. Don't leave an empty capture or turn this into
+        # a retryable disconnect at the attach boundary.
+        capture.unlink(missing_ok=True)
+        raise RuntimeStartupError.dead_bootstrap() from exc
     finally:
         # The child holds its own duplicated descriptor; this one is ours to
         # drop so the file is not kept open for the life of the server. The
@@ -1147,6 +1152,14 @@ class RuntimeStartupError(RuntimeError):
         #: A vetted, user-facing sentence, or "" when the cause was not one of
         #: the known configuration conditions.
         self.actionable = actionable
+
+    @staticmethod
+    def dead_bootstrap() -> "RuntimeStartupError":
+        from local_operator.i18n.keys.wire_errors_desktop import runtime_unreachable
+        from local_operator.i18n.messages import render_resolved
+
+        reason = f"macos_bootstrap_dead: {render_resolved(runtime_unreachable())}"
+        return RuntimeStartupError(reason, actionable=reason)
 
 
 class SessionHostStartupError(RuntimeStartupError):

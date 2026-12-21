@@ -273,6 +273,33 @@ def test_a_host_nobody_answers_never_forks_locally(
     assert time.monotonic() - started < 6.0
 
 
+def test_dead_local_bootstrap_fails_once_without_capture(host_route, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.delenv(session_host.SPAWN_AUTHORITY_ENV)
+    monkeypatch.setattr(launch.tempfile, "tempdir", str(tmp_path))
+    dead = Mock(return_value=True)
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", dead)
+    with pytest.raises(RuntimeStartupError) as raised:
+        _engage(tmp_path)
+    assert raised.value.actionable.startswith("macos_bootstrap_dead: ")
+    dead.assert_called_once()
+    assert not list(tmp_path.glob("lop-runtime-*.log"))
+
+
+def test_dead_host_bootstrap_refuses_without_retry(host_route, monkeypatch, make_host):
+    from unittest.mock import Mock
+
+    rig = make_host()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(rig.root))
+    dead = Mock(return_value=True)
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", dead)
+    with pytest.raises(SessionHostStartupError) as raised:
+        _engage(rig.root)
+    assert raised.value.code == "refused" and rig.host.forks == 0
+    dead.assert_called_once()
+
+
 def test_a_host_that_refuses_the_fork_never_forks_locally(
     host_route: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_host: Any
 ) -> None:

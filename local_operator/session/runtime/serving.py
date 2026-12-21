@@ -4024,7 +4024,7 @@ class ServingSessionHandle(SessionHandle):
             logger.debug("warm-window probe failed; treating as no wake", exc_info=True)
         return ""
 
-    def next_wake_due_at(self) -> int | None:
+    def next_wake_due_at(self, *, strict: bool = False) -> int | None:
         """Epoch-ms of the earliest armed wake, or ``None`` when none is set.
 
         The reaper's WARMTH signal (design §6.1 term 2): a runtime whose own
@@ -4051,6 +4051,8 @@ class ServingSessionHandle(SessionHandle):
             armed = getattr(scheduler, "armed_schedules", None)
             schedules = armed if armed is not None else scheduler.schedules
         except Exception:  # noqa: BLE001 — uncertainty must not pin the runtime
+            if strict:  # An optional early exit needs proof, not a fallback.
+                raise
             return None
         due = [s.next_due_at for s in schedules if isinstance(s.next_due_at, int)]
         # A parked wake is a fired occurrence the pump already retired from the
@@ -4073,7 +4075,7 @@ class ServingSessionHandle(SessionHandle):
             due.append(int(min(quiet_target, cap_target) * 1000))
         return min(due) if due else None
 
-    def next_monitor_due_at(self) -> int | None:
+    def next_monitor_due_at(self, *, strict: bool = False) -> int | None:
         """Epoch-ms of the earliest due monitor, or ``None`` when none can fire.
 
         The pristine probe's monitor leg (§10.5): a session whose scheduler
@@ -4089,7 +4091,9 @@ class ServingSessionHandle(SessionHandle):
             return None
         try:
             return scheduler.next_monitor_due_at()
-        except Exception:  # noqa: BLE001 — uncertainty must not pin the runtime
+        except Exception:  # noqa: BLE001 — see next_wake_due_at
+            if strict:
+                raise
             return None
 
     def request_stop(self) -> None:

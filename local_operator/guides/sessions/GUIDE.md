@@ -230,6 +230,19 @@ and then parks it, so the turn is never cut. It is refused (nothing scheduled)
 while this session has a running subagent, a background job or an open ask.
 Use it when you have nothing left to do until a wake or monitor fires.
 
+**macOS recovery.** `macos_bootstrap_dead` means the launcher lost access to
+system services. No new worker started. If a surviving runtime loses account
+lookup, launchd or DNS, its children can inherit the fault. Let it exit normally,
+then let a healthy supervisor wake the **same session ID**, or use a healthy,
+independent current install to `park` it only when detached and idle. Verify the
+old owner is gone before `resume`: a scheduled self-park helper is not a park,
+and a due wake can still reach the old process. If the loaded generation was
+removed and the helper cannot import, use only that external idle-only park.
+Never force it or override viewers, observers, open asks, jobs or a refusal.
+Check what actually ran, including failures before the first model step, and
+reconcile partial effects before resuming. Verify one owner and working services
+on the same ID; don't replay work blindly.
+
 **Under pressure, the fleet guard parks first.** When the machine memory pass
 reaches its act line, or swap on the data volume outgrows the free space (or
 free space drops under 2 GiB), the wake supervisor parks idle, detached

@@ -213,6 +213,18 @@ def test_the_disable_switch_turns_off_adoption(
     assert standby.adoption_possible() is False
 
 
+def test_dead_bootstrap_retires_an_otherwise_matching_standby(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    warmth = Mock(root=tmp_path, venv=standby._venv_of(sys.executable))
+    warmth.stale.return_value = ""
+    request = {"root": str(tmp_path), "interpreter": sys.executable}
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: False)
+    assert standby._refusal(warmth, standby._warm_sensitive({}), request) == ("", False)
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    assert standby._refusal(warmth, {}, request) == ("dead-bootstrap", True)
+
+
 def test_no_standby_means_the_ordinary_cold_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

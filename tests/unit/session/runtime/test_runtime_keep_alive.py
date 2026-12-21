@@ -56,7 +56,9 @@ import logging
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -378,6 +380,114 @@ def test_the_settings_registry_declares_both_keys() -> None:
 # reason: a drain tick reaches real machinery (the build watch), so a pumped fake clock
 # let the tick's latency decide the cell (review round 1, F2). The window's VALUE is not
 # pinned here at all; it is pinned where it is decided, by the policy cells above.
+
+
+@pytest.fixture
+def dead_owner(monkeypatch, tmp_path, keep_alive):
+    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    monkeypatch.setattr(child_mod.macos_disclaim, "bootstrap_port_dead", lambda: True)
+    runtime: Any = FakeRuntime(detached_at=time.time())
+    runtime.phone_watchers = 0
+    runtime._clients = {}
+    runtime._other_observers = lambda: RuntimeServer._other_observers(runtime)
+    handle: Any = FakeHandle()
+    handle._updating = handle._retiring_cause = ""
+    handle._queued_asks_open = handle._draining = handle._disposing = False
+    handle.live_inbox_drain = True
+    handle._session = SimpleNamespace(
+        transcript=SimpleNamespace(directory=tmp_path),
+        _deferred_job_results={},
+        running_subagents=lambda: 0,
+        jobs=SimpleNamespace(list=lambda: []),
+    )
+    handle._prompt_queue = handle._pending_futures = []
+    handle._mcp_grant_tasks = handle._mcp_reload_tasks = handle._background_tasks = set()
+    handle._goal_loop = handle._prompt_drain_task = None
+    handle.is_busy = ServingSessionHandle.is_busy.__get__(handle)
+    handle.next_wake_due_at = ServingSessionHandle.next_wake_due_at.__get__(handle)
+    handle.next_monitor_due_at = ServingSessionHandle.next_monitor_due_at.__get__(handle)
+    handle.begin_retire = Mock(return_value=True)
+    return handle, runtime
+
+
+def test_dead_bootstrap_requires_positive_detached_idle_evidence(dead_owner, monkeypatch):
+    handle, runtime = dead_owner
+    eligible = child_mod._release_dead_keep_alive
+    assert eligible(handle, runtime)
+    for owner, key, value in (
+        (runtime, "_attaches", 1),
+        (runtime, "_clients", {1: SimpleNamespace(kind="attach")}),
+        (runtime, "phone_watchers", 1),
+        (runtime, "attach_clients", Mock(side_effect=OSError)),
+        (runtime._record, "detached", False),
+        (runtime._record, "pending", "ask"),
+        (handle, "_queued_asks_open", True),
+        (handle, "_updating", "moving"),
+        (handle, "_disposing", True),
+        (handle, "_draining", True),
+        (handle._session, "is_streaming", True),
+        (handle._session.jobs, "list", lambda: [SimpleNamespace(status="running")]),
+        (handle._session.jobs, "list", Mock(side_effect=RuntimeError)),
+        (handle._session, "_holding_job_results", 1),
+        (handle, "is_busy", Mock(side_effect=RuntimeError)),
+        (handle, "begin_retire", None),
+        (handle, "next_wake_due_at", Mock(return_value=1)),
+        (handle, "next_monitor_due_at", Mock(return_value=1)),
+        (handle._session, "_deferred_job_results", {"job": object()}),
+        (handle._session, "wake_scheduler", object()),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, key, value, raising=False)
+            assert not eligible(handle, runtime), key
+    monkeypatch.setattr(child_mod.macos_disclaim, "bootstrap_port_dead", lambda: False)
+    assert not eligible(handle, runtime)
+
+
+@pytest.mark.asyncio
+async def test_dead_bootstrap_preserves_grace_inbox_observers_and_latch(dead_owner, monkeypatch):
+    handle, runtime = dead_owner
+    monkeypatch.setenv("LOP_SESSION_GRACE_S", "0.04")
+    monkeypatch.setattr(child_mod, "REAP_CHECK_S", 0.01)
+    stop = asyncio.Event()
+    passes = []
+
+    async def inbox(owner, *, strict):
+        assert strict
+        passes.append(time.monotonic())
+        if len(passes) == 1:
+            return True  # queued work wins
+        if len(passes) == 2:
+            await asyncio.sleep(0)
+            runtime.phone_watchers = 1
+            asyncio.get_running_loop().call_soon(setattr, runtime, "phone_watchers", 0)
+        return False
+
+    monkeypatch.setattr(child_mod, "_queued_work_arrived", inbox)
+    handle.begin_retire.side_effect = [False, True]
+    started = time.monotonic()
+    assert await asyncio.wait_for(_reaper(handle, runtime, stop), 5)
+    assert passes[0] - started >= 0.04
+    assert len(passes) == 4  # inbox, late viewer, latch refusal, clean departure
+    assert [call.args for call in handle.begin_retire.call_args_list] == [("idle-exit",)] * 2
+    assert stop.is_set() and handle.disposed and runtime.closed and not runtime.retiring
+
+
+@pytest.mark.asyncio
+async def test_dead_bootstrap_keeps_deferred_inbox(dead_owner, monkeypatch, tmp_path):
+    from local_operator.session.runtime.inbox import inbox_path
+
+    handle, _ = dead_owner
+    assert not await child_mod._queued_work_arrived(handle, strict=True)
+    inbox_path(tmp_path).write_bytes(b"pending")
+
+    async def deferred(*args, **kwargs):
+        return 0
+
+    monkeypatch.setattr(child_mod, "_drain_inbox_into", deferred)
+    assert await child_mod._queued_work_arrived(handle, strict=True)
+    assert not await child_mod._queued_work_arrived(handle)
 
 
 @pytest.mark.asyncio
