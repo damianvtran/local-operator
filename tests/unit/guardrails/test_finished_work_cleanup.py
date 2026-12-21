@@ -1486,6 +1486,38 @@ async def test_offline_snapshot_informs_review_without_proving_a_merge(
     assert "match cached" not in await review()
 
 
+def test_offline_shallow_snapshot_only_reports_identical_whole_trees(
+    home: Path, repo: Path
+) -> None:
+    wt = _squashed_tree(home, repo, "shallow")
+    cached = _git("rev-parse", "origin/main", cwd=wt).strip()
+    # Both tips are shallow roots: no common base can be inferred.
+    tip = _git("rev-parse", "HEAD", cwd=wt).strip()
+    (repo / ".git" / "shallow").write_text(f"{tip}\n{cached}\n")
+    _git("remote", "set-url", "origin", str(home / "gone.git"), cwd=repo)
+
+    merged, why = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "already-fetched" in why, why
+    assert f"cached origin/main at {cached[:9]} have identical whole-tree IDs" in why, why
+    assert "shallow history incomplete" in why and "common base" not in why
+    assert "not proof of merge, current PR or remote state, or authorization" in why
+
+    ref = "refs/remotes/origin/fix/shallow"
+    _git("update-ref", ref, cached, cwd=wt)
+    merged, conflict = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "identical whole-tree" not in conflict, conflict
+    _git("update-ref", ref, tip, cwd=wt)
+
+    # The branch's own change still matches, but an unrelated edit on main
+    # defeats literal tree identity. Shallow history cannot support a path claim.
+    (repo / "a.txt").write_text("unrelated change\n")
+    _git("commit", "-qam", "more work", cwd=repo)
+    _git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=repo)
+    merged, why = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "already-fetched" in why, why
+    assert "identical whole-tree" not in why and "common base" not in why
+
+
 def test_offline_snapshot_requires_unambiguous_nonempty_evidence(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
