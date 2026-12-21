@@ -63,6 +63,7 @@ from local_operator.library.metadata import (
     release_keepers,
     schema_sql,
 )
+from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
 
@@ -1712,11 +1713,18 @@ class LibraryStore:
 
     # -- sessions -----------------------------------------------------------
 
+    @staticmethod
+    def _session_checkpoint(row: sqlite3.Row) -> dict[str, Any]:
+        # The indexer compares the checkpoint directly with the journal stat.
+        checkpoint = dict(row)
+        checkpoint["sig_inode"] = decode_stat(checkpoint["sig_inode"])
+        return checkpoint
+
     def sessions(self) -> dict[str, dict[str, Any]]:
         """Every recorded session checkpoint, keyed by id."""
         with self.read() as connection:
             return {
-                str(row["session_id"]): dict(row)
+                str(row["session_id"]): self._session_checkpoint(row)
                 for row in connection.execute("SELECT * FROM idx_sessions")
             }
 
@@ -1725,7 +1733,7 @@ class LibraryStore:
             row = connection.execute(
                 "SELECT * FROM idx_sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
-            return dict(row) if row is not None else None
+            return self._session_checkpoint(row) if row is not None else None
 
     def record_session(
         self,
@@ -1765,7 +1773,7 @@ class LibraryStore:
                 title,
                 int(sig.get("size", -1)),
                 float(sig.get("mtime", -1)),
-                int(sig.get("inode", -1)),
+                encode_stat(int(sig.get("inode", -1))),
                 title_key,
                 roster_key,
                 float(revision),

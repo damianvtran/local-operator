@@ -77,6 +77,28 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[t
         shell_env.reset_policy_cache()
 
 
+def test_creation_ledger_native_file_identity(isolated_home: tuple[Path, Path]) -> None:
+    """A real Windows volume serial or file ID need not fit a SQLite INTEGER."""
+    home, cfg = isolated_home
+    target = home / "created-by-test.txt"
+    target.write_text("x", encoding="utf-8")
+    path = str(target.resolve())
+    session = "aaaaaaaaaaaa"
+    assert provenance.write_records(
+        [(path, "file")], owners=[session], creator=session, command="test", state_root=cfg
+    ) == [path]
+    st = target.stat()
+    record = provenance.owned_record(path, session, state_root=cfg)
+    assert record is not None
+    assert (record.dev, record.ino, record.stamp) == (
+        st.st_dev,
+        st.st_ino,
+        provenance.creation_stamp(st),
+    )
+    assert provenance.exact_record(path, session, state_root=cfg) == record
+    assert provenance.owned_record(path, "bbbbbbbbbbbb", state_root=cfg) is None
+
+
 def test_cli_launcher_smoke(isolated_home: tuple[Path, Path]) -> None:
     home, cfg = isolated_home
     env = {

@@ -28,6 +28,7 @@ from local_operator.session.search_relevance import (
     topic_words,
     word_forms,
 )
+from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 _Source = tuple[Path, str | None, compression.JournalFileStamp]
 SearchSources = dict[str, _Source]
@@ -60,9 +61,15 @@ def _stamp(source: _Source) -> _Stamp:
     return path.name, codec, size, mtime, f"{dev}:{ino}"
 
 
+def _read_stamp(path: str, codec: str | None, size: int, mtime: object, identity: str) -> _Stamp:
+    # Keep the manifest and the writer's transactional recheck in native
+    # nanoseconds, including FILETIMEs that predate SQLite's int64 range.
+    return os.path.basename(path), codec, size, decode_stat(mtime), identity
+
+
 def _manifest(db: sqlite3.Connection) -> dict[str, _Stamp]:
     return {
-        sid: (os.path.basename(path), codec, size, mtime, identity)
+        sid: _read_stamp(path, codec, size, mtime, identity)
         for sid, path, codec, size, mtime, identity in db.execute(
             "SELECT sid, path, codec, size, mtime, identity FROM sources"
         )
@@ -226,7 +233,7 @@ def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
             "SELECT path,codec,size,mtime,identity,boundary FROM sources WHERE sid=?", (sid,)
         ).fetchone()
         if previous:
-            previous = (os.path.basename(previous[0]), *previous[1:])
+            previous = (*_read_stamp(*previous[:5]), previous[5])
         if previous and previous[:5] == stamp:
             return
         offset = 0
@@ -267,9 +274,10 @@ def _index(db: sqlite3.Connection, sid: str, source: _Source) -> None:
             if not (observed[1].st_size > size and boundary and boundary == _boundary(raw, size)):
                 db.rollback()
                 return
+        name, codec, size, mtime, identity = stamp
         db.execute(
             "INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?,?,?)",
-            (sid, *stamp, boundary),
+            (sid, name, codec, size, encode_stat(mtime), identity, boundary),
         )
 
 

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from local_operator.guardrails import provenance as prov
+from local_operator.sqlite_file_identity import encode_stat
 
 if TYPE_CHECKING:
     from local_operator.guardrails.resolve import Target
@@ -328,11 +329,14 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
                 # A zero birth stamp matches only active same-inode claims on
                 # platforms without stable directory birth time.
                 birth = stamp if getattr(current, "st_birthtime", 0) else 0
+                # The active lookup and the new claim must use identical keys,
+                # including on volumes with unsigned serials or wider file IDs.
+                identity = (obs.path, encode_stat(dev), encode_stat(ino), encode_stat(birth))
                 active = conn.execute(
                     "SELECT token, claim_group, pid FROM removal_claims AS active"
                     " WHERE path=? AND dev=? AND ino=? AND birth=? AND NOT EXISTS"
                     " (SELECT 1 FROM removed WHERE claim_group=active.claim_group)",
-                    (obs.path, dev, ino, birth),
+                    identity,
                 ).fetchall()
                 live: list[str] = []
                 for other, group, pid in active:
@@ -349,7 +353,7 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
                     )
                 conn.execute(
                     "INSERT INTO removal_claims VALUES (?,?,?,?,?,?,?,?)",
-                    (token, obs.path, dev, ino, birth, group, bool(live), os.getpid()),
+                    (token, *identity, group, bool(live), os.getpid()),
                 )
         return token
     except (OSError, sqlite3.Error, ValueError):
