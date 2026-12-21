@@ -2530,6 +2530,13 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
     fail closed.
     """
     global _cwd_inventory_cache, _cwd_inventory_error, _cwd_unreadable
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        _cwd_inventory_error = (
+            "process cwd inventory unavailable on this platform (os.getuid missing)"
+        )
+        _cwd_unreadable = {}
+        return None
     now = time.monotonic()
     cached = _cwd_inventory_cache
     if not fresh and cached is not None and now - cached[0] < _CWD_INVENTORY_TTL_S:
@@ -2542,7 +2549,7 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
                 if not entry.name.isdecimal():
                     continue
                 try:
-                    if entry.stat().st_uid != os.getuid():
+                    if entry.stat().st_uid != getuid():
                         continue
                     entries.append((int(entry.name), os.readlink(os.path.join(entry.path, "cwd"))))
                 except (FileNotFoundError, ProcessLookupError):
@@ -2563,7 +2570,7 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
     else:
         try:
             proc = subprocess.run(
-                ["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn", "-w"],
+                ["lsof", "-a", "-u", str(getuid()), "-d", "cwd", "-Fpn", "-w"],
                 capture_output=True,
                 text=True,
                 timeout=_CWD_INVENTORY_TIMEOUT_S,

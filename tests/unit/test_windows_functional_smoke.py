@@ -483,3 +483,49 @@ def test_secrets_store_and_runtime_control_smoke(
         assert control._same_uid(record) is True
     finally:
         registry.unpublish(os.getpid(), root=cfg)
+
+
+def test_guard_path_walk_smoke(isolated_home: tuple[Path, Path]) -> None:
+    """Run the synchronous guard in a disposable process: a regression must not hang pytest."""
+    home, _cfg = isolated_home
+    # No SMB server or share name: the bare double separators are themselves
+    # fixed points on Windows. Exercise the caller too, observing the actual
+    # missing sessions operand, not just the cached protected-root spellings.
+    probe = r"""
+import os
+from pathlib import Path
+from local_operator.guardrails import classify, provenance
+
+home = Path.home()
+case = classify._on_disk_case
+for anchor in ("//", os.sep * 2):
+    assert case(anchor) is None
+    assert isinstance(classify._case_insensitive(anchor), bool)
+if os.name == "nt":
+    assert provenance._cwd_entries(fresh=True) is None
+    assert "unavailable" in provenance._cwd_inventory_error
+    mixed = home / "MixedCase"
+    mixed.mkdir()
+    if (home / "mixedcase").is_dir():
+        cased = case(str(home / "mixedcase" / "missing"))
+        assert cased and Path(cased).parts[-2:] == ("MixedCase", "missing"), cased
+
+seen = []
+def observe(path):
+    seen.append(path)
+    return case(path)
+
+classify._on_disk_case = observe
+verdict = classify.classify_bash(
+    "echo hi > sessions/missing/notes.txt", cwd=str(home), env=os.environ, scratchpad=None
+)
+assert any(path.endswith("notes.txt") for path in seen), seen
+assert not (home / "sessions" / "missing" / "notes.txt").exists()
+assert classify.classify_bash(
+    "echo ok", cwd=str(home), env=os.environ, scratchpad=None
+).risk == classify.Risk.LOW
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stderr
