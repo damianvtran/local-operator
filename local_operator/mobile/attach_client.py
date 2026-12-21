@@ -40,6 +40,7 @@ import logging
 import socket
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Sequence
@@ -367,6 +368,41 @@ class _OversizedFrame(Exception):
     handler cannot confuse it with a ``ValueError`` a frame CALLBACK raised —
     the two mean opposite things (owner sent too much vs. this side refused
     what it sent) and were logged as the same overrun before this existed."""
+
+
+async def _frame_lines(reader: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    """Read one frame per loop turn, even when the socket delivered a burst."""
+    while True:
+        # readline() need not suspend. Give health checks, heartbeats and other
+        # sessions a turn even when the previous frame was rejected with continue.
+        await asyncio.sleep(0)
+        try:
+            line = await reader.readline()
+        except ValueError as exc:
+            # readline consumes an overrun. Never skip a missing state delta;
+            # distinguish this from a ValueError applying a valid frame (#573).
+            raise _OversizedFrame() from exc
+        except (ConnectionResetError, BrokenPipeError):
+            # A reset during a fairness turn overtakes bytes ALREADY received:
+            # every StreamReader read API checks the stored error first. Inspect
+            # the stranded buffer read-only, only on this terminal path. Reading
+            # ahead by a chunk instead would still lose a later buffered chunk.
+            data = getattr(reader, "_buffer", None)
+            if isinstance(data, (bytes, bytearray)):
+                limit = getattr(reader, "_limit", _READ_LIMIT_BYTES)
+                start = 0
+                while (end := data.find(b"\n", start)) != -1:
+                    # As in readline, the separator doesn't count towards limit.
+                    if end - start > limit:
+                        raise _OversizedFrame() from None
+                    yield bytes(data[start : end + 1])
+                    start = end + 1
+                    await asyncio.sleep(0)
+            # A truncated tail is not a frame, even if it parses as JSON.
+            raise
+        if not line:
+            return
+        yield line
 
 
 class OversizedRequest(ValueError):
@@ -1696,45 +1732,7 @@ class AttachClient:
         assert reader is not None
         reason = "owner exited"
         try:
-            while True:
-                try:
-                    line = await reader.readline()
-                except ValueError as exc:
-                    # ``StreamReader.readline`` raises ValueError (via
-                    # LimitOverrunError) when one frame exceeds the connection's
-                    # ``limit``. It is NOT a transport failure, and it is not
-                    # recoverable by SKIPPING: the raise DOES consume the
-                    # offending bytes (``readline`` drains through the
-                    # separator when it found one and clears the buffer when it
-                    # did not — CPython ``asyncio/streams.py``; the runtime's own
-                    # inbound guard relies on exactly that), so later reads would
-                    # continue, but the frame it dropped is one this client
-                    # cannot reconstruct: a projection carries the session's
-                    # identity, a sync its canonical state, and a delta its
-                    # sequence. Continuing on state known to be incomplete is
-                    # drift by this client's own contract, so the overrun is
-                    # reported and the pump ends.
-                    #
-                    # Before this it fell through as an unhandled task exception
-                    # that killed the pump silently, and the host — which only
-                    # ever learns about a dead connection through
-                    # ``on_disconnected`` — kept waiting for a sync that could
-                    # never arrive, timed out after 15 s, and degraded to a
-                    # runtime-less cold session. A hard bug that presented as a
-                    # slow owner. Report it as its own reason so the host can
-                    # say what actually happened instead of blaming the owner's
-                    # liveness.
-                    #
-                    # Caught HERE, around the read alone, and not around the
-                    # whole loop: the frame callbacks below raise ValueError
-                    # too (a follower store refusing an update as "not the next
-                    # state sequence", pydantic validation of a frame), and
-                    # when the outer handler owned every ValueError those were
-                    # logged as "owner sent a frame larger than the limit" — a
-                    # 104 KB frame reported as an overrun (#573's viewer).
-                    raise _OversizedFrame() from exc
-                if not line:
-                    break
+            async for line in _frame_lines(reader):
                 try:
                     frame = json.loads(line.decode("utf-8", "replace"))
                 except ValueError:
@@ -1919,12 +1917,6 @@ class AttachClient:
             )
         except (ConnectionResetError, BrokenPipeError):
             # Keeps a reason a frame already announced; see _ANNOUNCED_REASONS.
-            # This covers a reset that arrives AFTER the frame was read. When
-            # the reset is queued first, ``StreamReader.readuntil`` raises the
-            # stored exception before it looks at its buffer (CPython
-            # asyncio/streams.py), so the frame is lost on this side. The
-            # viewer's recovery covers that case from the owner's exit record
-            # (``attached._lost_owner_retired_for_refresh``).
             reason = _reset_reason(reason)
         except ConnectionError as exc:
             # A frame the owner sent was refused by this side — malformed, a

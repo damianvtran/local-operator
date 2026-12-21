@@ -19765,6 +19765,12 @@ def _dispatch_serve(args: argparse.Namespace, idle_update_control: IdleUpdateCha
         for line in result["lines"]:
             print(line)
         return 0 if result["ok"] else 1
+    if sys.platform == "darwin" and not args.reload:
+        # Only this launch runs the server loop here. The development reloader
+        # starts it in a child; an embedded ASGI app doesn't own its host.
+        from local_operator.server.serve_qos import prioritize_serve_loop
+
+        prioritize_serve_loop()
     # The desktop daemon engages a runtime for every conversation the app
     # opens cold, so it keeps ONE pre-imported standby for its root (see
     # ``session/runtime/standby.py`` for the cost it removes and the
