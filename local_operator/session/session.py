@@ -1166,6 +1166,7 @@ def _run_step225_checks_sync(
             max_files=ARTIFACT_INTEGRITY_GATE_MAX_FILES,
             max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
             max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
+            request_text=request_text,
         )
         # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
         # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
@@ -1182,6 +1183,7 @@ def _run_step225_checks_sync(
         bounded_entries = candidate_entries[:ARTIFACT_INTEGRITY_GATE_MAX_FILES]
         resolved_with_fp: list[tuple[str, Path, Any, str]] = []
         primary_xlsx_keys: set[str] = set()
+        pre_fp_pptx_keys: set[str] = set()
         for raw_path, resolved in bounded_entries:
             pre_fp = (
                 _lookup_pre_mutation_fingerprint(pre_fingerprints, raw_path, resolved, cwd=cwd)
@@ -1193,6 +1195,8 @@ def _run_step225_checks_sync(
             except OSError:
                 real_key = str(resolved)
             resolved_with_fp.append((raw_path, resolved, pre_fp, real_key))
+            if pre_fp is not None and getattr(pre_fp, "kind", "") == "pptx":
+                pre_fp_pptx_keys.add(real_key)
             if resolved.suffix.lower() in (".xlsx", ".xlsm") and (
                 pre_fp is not None
                 or _xlsx_path_mentioned_in_texts(
@@ -1204,6 +1208,23 @@ def _run_step225_checks_sync(
             ):
                 primary_xlsx_keys.add(real_key)
 
+        if pre_fp_pptx_keys and integrity_blocking:
+            # For pre-existing .pptx decks with a baseline fingerprint,
+            # check_structural_preservation is the authoritative differential
+            # PPTX_UNREQUESTED_HIDDEN_SLIDES check (comparing post > pre so
+            # untouched pre-existing hidden slides produce zero FPs).
+            filtered_integrity: list[Any] = []
+            for f in integrity_blocking:
+                if getattr(f, "code", "") == "PPTX_UNREQUESTED_HIDDEN_SLIDES":
+                    try:
+                        f_key = os.path.realpath(str(getattr(f, "path", "")))
+                    except OSError:
+                        f_key = str(getattr(f, "path", ""))
+                    if f_key in pre_fp_pptx_keys:
+                        continue
+                filtered_integrity.append(f)
+            integrity_blocking = filtered_integrity
+
         for _raw_path, resolved, pre_fp, real_key in resolved_with_fp:
             if pre_fp is not None:
                 backup_path = _lookup_pre_mutation_backup(pre_mutation_backups, resolved)
@@ -1212,6 +1233,7 @@ def _run_step225_checks_sync(
                     pre_fp,
                     max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
                     backup_path=backup_path,
+                    request_text=request_text,
                 )
                 for finding in struct_findings:
                     if getattr(finding, "blocking", False):
@@ -6397,6 +6419,10 @@ class Session:
         self._visual_gate_paths: list[str] = []
         self._visual_gate_completed_requests: int = 0
         self._visual_gate_budget_hit: bool = False
+        self._post_mutation_verify_triggered: bool = False
+        self._post_mutation_verify_paths: list[str] = []
+        self._post_mutation_verify_completed_requests: int = 0
+        self._post_mutation_verify_budget_hit: bool = False
         self._skipped_verification_triggered: bool = False
         self._skipped_verification_snippets: list[str] = []
         self._skipped_verification_completed_requests: int = 0
@@ -8031,6 +8057,11 @@ class Session:
         self._turn_visual_gate_budget: Any = None
         self._turn_visual_gate_uninstall: Callable[[], None] | None = None
         self._turn_visual_gate_requests: int = 0
+        self._turn_post_mutation_verify_attempted: bool = False
+        self._turn_in_post_mutation_verify: bool = False
+        self._turn_post_mutation_verify_budget: Any = None
+        self._turn_post_mutation_verify_uninstall: Callable[[], None] | None = None
+        self._turn_post_mutation_verify_requests: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -22602,6 +22633,16 @@ class Session:
             active_visual_gate_requests = max(
                 active_vg_budget_used, self._turn_visual_gate_requests
             )
+        active_post_mutation_verify_requests = 0
+        if self._turn_in_post_mutation_verify:
+            active_pmv_budget_used = (
+                int(getattr(self._turn_post_mutation_verify_budget, "used", 0) or 0)
+                if self._turn_post_mutation_verify_budget is not None
+                else 0
+            )
+            active_post_mutation_verify_requests = max(
+                active_pmv_budget_used, self._turn_post_mutation_verify_requests
+            )
         active_skipped_verification_requests = 0
         if self._turn_in_skipped_verification:
             active_sv_budget_used = (
@@ -22730,6 +22771,15 @@ class Session:
             ),
             "visual_gate_budget_hit": bool(
                 self._visual_gate_budget_hit or _scoped_budget_hit(self._turn_visual_gate_budget)
+            ),
+            "post_mutation_verify_triggered": self._post_mutation_verify_triggered,
+            "post_mutation_verify_paths": list(self._post_mutation_verify_paths),
+            "post_mutation_verify_requests": (
+                self._post_mutation_verify_completed_requests + active_post_mutation_verify_requests
+            ),
+            "post_mutation_verify_budget_hit": bool(
+                self._post_mutation_verify_budget_hit
+                or _scoped_budget_hit(self._turn_post_mutation_verify_budget)
             ),
             "skipped_verification_triggered": self._skipped_verification_triggered,
             "skipped_verification_snippets": list(self._skipped_verification_snippets),
@@ -32516,6 +32566,12 @@ class Session:
                     ):
                         self._turn_visual_gate_requests += 1
                     if (
+                        self._turn_in_post_mutation_verify
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_post_mutation_verify_requests += 1
+                    if (
                         self._turn_in_skipped_verification
                         and isinstance(event.message, Message)
                         and event.message.usage is not None
@@ -39646,6 +39702,12 @@ class Session:
         self._turn_visual_gate_uninstall = None
         self._turn_visual_gate_requests = 0
         self._visual_gate_budget_hit = False
+        self._turn_post_mutation_verify_attempted = False
+        self._turn_in_post_mutation_verify = False
+        self._turn_post_mutation_verify_budget = None
+        self._turn_post_mutation_verify_uninstall = None
+        self._turn_post_mutation_verify_requests = 0
+        self._post_mutation_verify_budget_hit = False
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
         self._turn_skipped_verification_budget = None
@@ -40055,6 +40117,35 @@ class Session:
         self._turn_visual_gate_requests = 0
         return budget_hit
 
+    def _finalize_active_post_mutation_verify_gate(self) -> bool:
+        """Uninstall any active Step 2.35 post-mutation verify budget and fold telemetry once."""
+        budget = self._turn_post_mutation_verify_budget
+        uninstall = self._turn_post_mutation_verify_uninstall
+        self._turn_post_mutation_verify_budget = None
+        self._turn_post_mutation_verify_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("post-mutation verify gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if budget_hit:
+            self._post_mutation_verify_budget_hit = True
+        was_active = bool(
+            self._turn_in_post_mutation_verify
+            or budget is not None
+            or self._turn_post_mutation_verify_requests > 0
+        )
+        if was_active:
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._post_mutation_verify_completed_requests += max(
+                budget_used, self._turn_post_mutation_verify_requests
+            )
+        self._turn_in_post_mutation_verify = False
+        self._turn_post_mutation_verify_requests = 0
+        return budget_hit
+
     def _finalize_active_skipped_verification_gate(self) -> bool:
         """Uninstall any active Step 2.45 skipped-verification budget and fold telemetry once."""
         budget = self._turn_skipped_verification_budget
@@ -40124,6 +40215,7 @@ class Session:
         """Unconditionally clean up any gate/repair/self-fix budgets and fold turn telemetry."""
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
+        self._finalize_active_post_mutation_verify_gate()
         self._finalize_active_skipped_verification_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_warm_verify()
@@ -41131,6 +41223,170 @@ class Session:
             )
         ]
 
+    async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
+        """Step 2.35 of ``_guardrail_continuations``: ledger-gated unverified-deliverable check.
+
+        Fires at most once per turn (``ScopedRequestBudget(4,
+        scope="post-mutation-verify-gate")`` with zero forced second nudge) ONLY
+        on substantive multi-step workspace turns (``executed_tool_calls >= 10``
+        and ``file_mutation_count >= 2``) where no other completion gate fired
+        in this turn, budget headroom remains (``>= 90s`` wall, ``>= $0.15``),
+        and the ledger proves at least one trailing non-scratchpad deliverable
+        was mutated after the most recent post-mutation read/inspection check.
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_post_mutation_verify_attempted:
+            self._finalize_active_post_mutation_verify_gate()
+            return []
+        # Zero gate stacking: never fire when Step 2.25, Step 2.30, Step 3, or
+        # any scoped request budget has already fired or is active this turn.
+        if (
+            self._turn_integrity_gate_attempted
+            or self._turn_visual_gate_attempted
+            or self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+
+        from local_operator.harness.artifact_ledger import VISUAL_DELIVERABLE_EXTENSIONS
+        from local_operator.harness.completion_gate import (
+            POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
+            POST_MUTATION_VERIFY_MAX_PATHS_RENDERED,
+            POST_MUTATION_VERIFY_MIN_MUTATIONS,
+            POST_MUTATION_VERIFY_MIN_TOOL_CALLS,
+            POST_MUTATION_VERIFY_MIN_USD,
+            POST_MUTATION_VERIFY_MIN_WALL_S,
+            build_post_mutation_verify_prompt,
+        )
+
+        if self._turn_executed_tool_calls < POST_MUTATION_VERIFY_MIN_TOOL_CALLS:
+            return []
+        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
+        if file_mutation_count < POST_MUTATION_VERIFY_MIN_MUTATIONS:
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s)
+            or remaining_wall_s < POST_MUTATION_VERIFY_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < POST_MUTATION_VERIFY_MIN_USD
+        ):
+            return []
+
+        raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
+        explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        if not explicit_files:
+            return []
+        raw_seqs = getattr(ledger, "mutated_file_seqs", None)
+        mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
+        raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
+        explicit_write_file_seqs: Mapping[str, int] = (
+            raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
+        last_read_seq = int(getattr(ledger, "last_post_mutation_read_seq", 0) or 0)
+        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+
+        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+        from local_operator.redaction_shapes import scrub_secrets
+
+        request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        scratchpad_dir = self._scratchpad_dir()
+        unverified_paths: list[str] = []
+        seen_real: set[str] = set()
+
+        for raw_path in explicit_files:
+            mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
+            if mutation_seq <= 0 or mutation_seq <= last_read_seq:
+                continue
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=_is_xdg_template_explicitly_requested(raw_path, request_text),
+            )
+            if resolved is None:
+                continue
+            try:
+                st = resolved.stat()
+                if st.st_size <= 0:
+                    continue
+                direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                if self._turn_baseline_stats and direct_write_seq is None:
+                    stat_sig = (st.st_mtime_ns, st.st_size)
+                    baseline_entry = (
+                        self._turn_baseline_stats.get(rel_norm)
+                        or self._turn_baseline_stats.get(raw_path)
+                        or self._turn_baseline_stats.get(str(resolved))
+                    )
+                    if baseline_entry == stat_sig:
+                        continue
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                continue
+            if real_key in seen_real:
+                continue
+            if (
+                resolved.suffix.lower() in VISUAL_DELIVERABLE_EXTENSIONS
+                and mutation_seq <= last_img_seq
+            ):
+                continue
+            seen_real.add(real_key)
+            unverified_paths.append(rel_norm)
+
+        if not unverified_paths:
+            return []
+
+        from local_operator.harness.request_admission import ScopedRequestBudget
+
+        secrets = self._verification_secrets()
+        shown_paths = [
+            scrub_secrets(path_str, secrets)
+            for path_str in unverified_paths[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
+        ]
+
+        # Hard 1/turn latch BEFORE installing the scoped budget so any later
+        # error, abort, or yield never re-enters Step 2.35 in this turn.
+        self._turn_post_mutation_verify_attempted = True
+        self._post_mutation_verify_triggered = True
+        self._post_mutation_verify_paths.extend(shown_paths)
+
+        verify_budget = ScopedRequestBudget(
+            POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
+            scope="post-mutation-verify-gate",
+        )
+        uninstall = self.install_scoped_request_budget(verify_budget)
+        self._turn_post_mutation_verify_budget = verify_budget
+        self._turn_post_mutation_verify_uninstall = uninstall
+        self._turn_in_post_mutation_verify = True
+        self._turn_post_mutation_verify_requests = 0
+
+        prompt_text = build_post_mutation_verify_prompt(shown_paths)
+        return [
+            Message.user(
+                prompt_text,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.45 of ``_guardrail_continuations``: laser-precision skipped-verification gate.
 
@@ -41157,6 +41413,7 @@ class Session:
             or self._turn_in_completion_repair
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
+            or self._post_mutation_verify_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -42198,6 +42455,8 @@ class Session:
             self._finalize_active_integrity_gate()
         if self._turn_in_visual_gate:
             self._finalize_active_visual_gate()
+        if self._turn_in_post_mutation_verify:
+            self._finalize_active_post_mutation_verify_gate()
         if self._turn_in_skipped_verification:
             self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
@@ -42223,6 +42482,9 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
+        post_mutation_verify = await self._post_mutation_verify_continuation()
+        if post_mutation_verify:
+            return post_mutation_verify
         skipped_check = await self._skipped_verification_continuation()
         if skipped_check:
             return skipped_check

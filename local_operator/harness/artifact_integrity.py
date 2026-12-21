@@ -124,6 +124,9 @@ _TEX_TABLE_ENV_NAMES: frozenset[str] = frozenset(
     {"tabular", "tabular*", "tabularx", "tabulary", "longtable"}
 )
 _TEX_LIST_ENV_NAMES: frozenset[str] = frozenset({"itemize", "itemize*", "enumerate", "enumerate*"})
+_TEX_ALL_LIST_ENV_NAMES: frozenset[str] = frozenset(
+    {"itemize", "itemize*", "enumerate", "enumerate*", "description", "description*"}
+)
 
 #: Standalone template-placeholder markers matched strictly on table cells, ``\item``
 #: bodies, or standalone slide/doc placeholder runs (never on prose em-dashes ``---``).
@@ -347,8 +350,9 @@ _MD_UNCHECKED_ITEM_RE = re.compile(r"^\s*[-*+]\s+\[\s\](?:\s+(.*)|$)")
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 #: Natural numeric sort helper for slide/header/footer fallback names.
 _DIGITS_RE = re.compile(r"(\d+)")
-#: Chart member path matcher (`xl/charts/chart*.xml`).
+#: Chart member path matchers (`xl/charts/chart*.xml` and `ppt/charts/chart*.xml`).
 _XLSX_CHART_RE = re.compile(r"^xl/charts/chart[^/]*\.xml$", re.IGNORECASE)
+_PPTX_CHART_RE = re.compile(r"^ppt/charts/chart[^/]*\.xml$", re.IGNORECASE)
 #: RFC 5545 DATE / DATETIME value matcher.
 _ICS_DT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$")
 #: LaTeX verbatim-like environments whose interior is not parsed for braces/envs.
@@ -538,6 +542,13 @@ class StructuralFingerprint:
     image_count: int = 0
     placeholder_count: int = 0
     is_libreoffice_saved: bool = False
+    hidden_slide_count: int = 0
+    transition_count: int = 0
+    chart_numeric_points: int = 0
+    chart_nonzero_points: int = 0
+    total_formula_count: int = 0
+    tex_list_env_count: int = 0
+    tex_tabular_col_specs: tuple[int, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1625,6 +1636,7 @@ def inspect_pptx(
     path: Path,
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    request_text: str = "",
 ) -> PptxInspection:
     """Inspect a ``.pptx`` presentation in true slide order (pure stdlib ``zipfile``+``ET``)."""
     path_str = str(path)
@@ -1731,6 +1743,7 @@ def inspect_pptx(
             advisory_clip_samples: list[str] = []
             severe_overlap_samples: list[str] = []
             advisory_overlap_samples: list[str] = []
+            hidden_slide_indices: list[int] = []
 
             sld_cx = result.slide_width_emu
             sld_cy = result.slide_height_emu
@@ -1753,6 +1766,8 @@ def inspect_pptx(
                     safe_read_zip_member(zf, slide_info, budget=budget),
                     context=slide_member,
                 )
+                if _is_pptx_slide_hidden(slide_root):
+                    hidden_slide_indices.append(slide_idx)
 
                 # Slide relationships: media verification & speaker notes lookup.
                 slide_rels = _parse_rels(zf, member_map, slide_member, budget)
@@ -1988,6 +2003,38 @@ def inspect_pptx(
                             f"{'; '.join(advisory_overlap_samples[:MAX_FINDING_SAMPLES])}."
                         ),
                         blocking=False,
+                    )
+                )
+            if _is_unrequested_hidden_slides(
+                len(slide_members),
+                len(hidden_slide_indices),
+                pre_hidden_slide_count=0,
+                request_text=request_text,
+            ):
+                hidden_loc = ", ".join(
+                    f"Slide {idx}" for idx in hidden_slide_indices[:MAX_FINDING_SAMPLES]
+                )
+                result.findings.append(
+                    IntegrityFinding(
+                        code="PPTX_UNREQUESTED_HIDDEN_SLIDES",
+                        severity="error",
+                        path=path_str,
+                        location=(
+                            hidden_loc
+                            or f"{len(hidden_slide_indices)}/{len(slide_members)} slide(s)"
+                        ),
+                        message=(  # i18n: ignore model-facing prompt
+                            f"Presentation hides {len(hidden_slide_indices)} of "
+                            f"{len(slide_members)} slide(s) via show='0'/'false' "
+                            f"({hidden_loc}) without a request to hide slides."
+                        ),
+                        remediation_hint=(  # i18n: ignore model-facing prompt
+                            "Remove show='0'/'false' from the hidden <p:sld> elements so "
+                            "all requested slides remain visible instead of hiding slides "
+                            "behind workarounds."
+                        ),
+                        blocking=True,
+                        affected_count=len(hidden_slide_indices),
                     )
                 )
     except OoxmlSafetyError as exc:
@@ -2998,6 +3045,7 @@ def check_artifact_integrity(
     path: Path,
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    request_text: str = "",
 ) -> list[IntegrityFinding]:
     """Run deterministic integrity validation for one artifact path on disk."""
     target = Path(path)
@@ -3014,7 +3062,9 @@ def check_artifact_integrity(
             target, max_file_bytes=max_file_bytes, collect_preview_rows=False
         ).findings
     if suffix == ".pptx":
-        return inspect_pptx(target, max_file_bytes=max_file_bytes).findings
+        return inspect_pptx(
+            target, max_file_bytes=max_file_bytes, request_text=request_text
+        ).findings
     if suffix == ".docx":
         return inspect_docx(target, max_file_bytes=max_file_bytes).findings
     if suffix == ".pdf":
@@ -3049,6 +3099,7 @@ def check_artifacts_batch(
     max_files: int = 16,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_wall_ms: float = 250.0,
+    request_text: str = "",
 ) -> list[IntegrityFinding]:
     """Validate up to ``max_files`` artifacts within a wall-clock budget (milliseconds)."""
     findings: list[IntegrityFinding] = []
@@ -3069,7 +3120,9 @@ def check_artifacts_batch(
         if key in seen:
             continue
         seen.add(key)
-        findings.extend(check_artifact_integrity(p, max_file_bytes=max_file_bytes))
+        findings.extend(
+            check_artifact_integrity(p, max_file_bytes=max_file_bytes, request_text=request_text)
+        )
         checked += 1
     return findings
 
@@ -3289,6 +3342,254 @@ _REQUEST_NEW_DELIVERABLE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+#: Request phrasing explicitly mentioning hiding slides (exempts
+#: ``PPTX_UNREQUESTED_HIDDEN_SLIDES``).
+_REQUEST_HIDE_SLIDES_RE = re.compile(r"\b(?:hide|hidden)\b", re.IGNORECASE)
+#: Request phrasing explicitly asking to remove/disable/clear/strip slide transitions
+#: (exempts ``PPTX_TRANSITIONS_WIPED``).
+_REQUEST_REMOVE_TRANSITIONS_RE = re.compile(
+    r"\b(?:"
+    r"(?:remove|disable|clear|strip|delete|drop|turn\s+off|eliminate|no)\s+"
+    r"(?:(?:all|any|the|slide|existing|morph|page)\s+){0,2}"
+    r"transitions?"
+    r"|transitions?\s+(?:removed|disabled|cleared|stripped|deleted|off|none)"
+    r"|without\s+(?:any\s+)?(?:slide\s+)?transitions?"
+    r")\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to remove, filter, drop, or subset chart
+#: series/bars/departments/categories/data points (exempts ``OOXML_CHART_DATA_WIPED``).
+_REQUEST_REDUCE_CHART_DATA_RE = re.compile(
+    r"\b(?:"
+    r"(?:remove|drop|delete|exclude|omit|filter(?:\s+out)?|subset|keep\s+only|show\s+only|"
+    r"only\s+(?:show|include|plot|display|keep)|limit\s+(?:the\s+chart\s+)?to)\s+"
+    r"(?:(?!\b(?:file|files|slide|slides|sheet|sheets|row|rows|paragraph|comment|draft|"
+    r"temp|temporary)\b)[\w'&/-]+\s+){0,4}"
+    r"(?:chart\s+)?(?:series|bars?|departments?|categories|category|data\s*points?|"
+    r"slices?|segments?|top\s+\d+)"
+    r"|(?:show|plot|display|keep|include)\s+only\s+(?:the\s+)?(?:top|bottom|first|last)\s+\d+"
+    r"|filter\s+(?:the\s+)?chart(?:\s+(?:data|series|bars?|to))?"
+    r"|(?:clear|blank(?:\s+out)?|zero(?:\s+out)?)\s+(?:the\s+)?chart\s+"
+    r"(?:data|values|series|bars?)"
+    r")\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to flatten formulas into static/hardcoded values
+#: (exempts ``XLSX_FORMULAS_WIPED``).
+_REQUEST_FLATTEN_FORMULAS_RE = re.compile(
+    r"\b(?:"
+    r"paste\s+(?:as\s+)?values"
+    r"|hard[\s-]?cod(?:e|ed|ing)"
+    r"|static\s+values?"
+    r"|(?:remove|strip|clear|delete|replace|flatten|convert)\s+"
+    r"(?:(?:all|the|existing)\s+)?formulas?"
+    r"|values[\s-]+only"
+    r")\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to convert LaTeX lists/bullets to prose or remove lists
+#: (exempts list-wipe checks in ``TEX_TEMPLATE_STRUCTURE_WIPED`` / ``TEX_STRUCTURE_DROPPED``).
+_REQUEST_REMOVE_TEX_LISTS_RE = re.compile(
+    r"\b(?:"
+    r"(?:convert|turn|change|rewrite|flatten|replace)\s+"
+    r"(?:(?:the|all|any|existing|bullet(?:ed)?|numbered|itemized|description)\s+){0,3}"
+    r"(?:lists?|bullets?|bullet\s+points?|itemize|enumerate|description)\s+"
+    r"(?:in)?to\s+(?:plain\s+)?(?:prose|paragraphs?|sentences?|narrative|running\s+text|text)"
+    r"|(?:remove|delete|drop|eliminate|strip|no)\s+"
+    r"(?:(?:the|all|any|existing|bullet(?:ed)?|numbered|itemized|description)\s+){0,2}"
+    r"(?:lists?|bullets?|bullet\s+points?|itemize|enumerate|description)"
+    r"|without\s+(?:any\s+)?(?:bullet(?:ed)?\s+)?(?:lists?|bullets?|itemize|enumerate|description)"
+    r")\b",
+    re.IGNORECASE,
+)
+#: Request phrasing explicitly asking to add/remove/merge/split table columns
+#: (exempts tabular column-spec checks in ``TEX_TEMPLATE_STRUCTURE_WIPED``).
+_REQUEST_CHANGE_TEX_TABLE_COLS_RE = re.compile(
+    r"\b(?:"
+    r"(?:add|insert|append|remove|delete|drop|merge|combine|split|collapse)\s+"
+    r"(?:(?!\b(?:placeholders?|dash(?:es)?|todos?|tbds?|blanks?|rows?|values?|"
+    r"entries|cells?)\b)[\w'-]+\s+){0,3}"
+    r"columns?"
+    r"|columns?\s+(?:added|removed|deleted|dropped|merged|combined|split)"
+    r")\b",
+    re.IGNORECASE,
+)
+_TEX_TABULAR_BEGIN_RE = re.compile(r"\\begin\{(tabular\*?)\}")
+
+
+def _is_pptx_slide_hidden(slide_root: ET.Element) -> bool:
+    """Return True when a ``<p:sld>`` root declares ``show="0"`` or ``show="false"``."""
+    if _local_name(slide_root.tag) != "sld":
+        return False
+    raw_show = slide_root.attrib.get("show")
+    if raw_show is None:
+        return False
+    return raw_show.strip().lower() in ("0", "false")
+
+
+def _slide_has_transition(slide_root: ET.Element) -> bool:
+    """Return True when a slide carries an active ``<p:transition>`` element."""
+    return any(
+        _local_name(elem.tag) == "transition" for elem in _iter_active_ooxml_descendants(slide_root)
+    )
+
+
+def _is_unrequested_hidden_slides(
+    slide_count: int,
+    hidden_slide_count: int,
+    *,
+    pre_hidden_slide_count: int = 0,
+    request_text: str = "",
+) -> bool:
+    """Return True when hidden slides cross the blocking threshold unrequested."""
+    if hidden_slide_count <= pre_hidden_slide_count:
+        return False
+    if not (
+        hidden_slide_count >= 2 or (slide_count >= 2 and hidden_slide_count * 2 >= slide_count)
+    ):
+        return False
+    if request_text and _REQUEST_HIDE_SLIDES_RE.search(request_text) is not None:
+        return False
+    return True
+
+
+def _count_chart_num_cache_points(chart_root: ET.Element) -> tuple[int, int]:
+    """Return ``(numeric_points, nonzero_points)`` from ``<c:numCache><c:pt><c:v>``."""
+    numeric_points = 0
+    nonzero_points = 0
+    for elem in chart_root.iter():
+        if _local_name(elem.tag) != "numCache":
+            continue
+        for pt in elem:
+            if _local_name(pt.tag) != "pt":
+                continue
+            v_elem = next((c for c in pt if _local_name(c.tag) == "v"), None)
+            if v_elem is None or v_elem.text is None:
+                continue
+            raw = v_elem.text.strip()
+            if not raw:
+                continue
+            try:
+                val = float(raw)
+            except ValueError:
+                continue
+            if not math.isfinite(val):
+                continue
+            numeric_points += 1
+            if abs(val) > 1e-12:
+                nonzero_points += 1
+    return numeric_points, nonzero_points
+
+
+def _consume_tex_group(
+    text: str,
+    pos: int,
+    open_ch: str,
+    close_ch: str,
+) -> tuple[str, int] | None:
+    """Consume a balanced ``open_ch...close_ch`` group starting at/after whitespace at ``pos``."""
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n or text[pos] != open_ch:
+        return None
+    depth = 0
+    start = pos + 1
+    idx = pos
+    while idx < n:
+        ch = text[idx]
+        if ch == open_ch and _count_preceding_backslashes(text, idx) % 2 == 0:
+            depth += 1
+        elif ch == close_ch and _count_preceding_backslashes(text, idx) % 2 == 0:
+            depth -= 1
+            if depth == 0:
+                return text[start:idx], idx + 1
+        idx += 1
+    return None
+
+
+def _count_tex_col_spec(spec: str, *, _depth: int = 0) -> int:
+    """Count tabular columns from a LaTeX column specification string.
+
+    Counts ``l``, ``c``, ``r``, ``p{...}``, ``m{...}``, ``b{...}``, ``X``, and
+    ``S`` (including optional ``S[...]``), ignores ``|``, ``@{...}``,
+    ``>{...}``, ``<{...}``, and ``!{...}``, and expands bounded ``*{N}{...}``
+    repeat groups.
+    """
+    if _depth > 8 or not spec:
+        return 0
+    count = 0
+    i = 0
+    n = len(spec)
+    while i < n:
+        ch = spec[i]
+        if ch.isspace() or ch == "|":
+            i += 1
+            continue
+        if ch in ("@", ">", "<", "!"):
+            grp = _consume_tex_group(spec, i + 1, "{", "}")
+            i = grp[1] if grp is not None else i + 1
+            continue
+        if ch == "*":
+            cnt_grp = _consume_tex_group(spec, i + 1, "{", "}")
+            if cnt_grp is None:
+                i += 1
+                continue
+            sub_grp = _consume_tex_group(spec, cnt_grp[1], "{", "}")
+            if sub_grp is None:
+                i = cnt_grp[1]
+                continue
+            try:
+                repeat_n = int(cnt_grp[0].strip())
+            except ValueError:
+                repeat_n = 0
+            if 0 < repeat_n <= 256:
+                count += repeat_n * _count_tex_col_spec(sub_grp[0], _depth=_depth + 1)
+            i = sub_grp[1]
+            continue
+        if ch in ("p", "m", "b"):
+            count += 1
+            grp = _consume_tex_group(spec, i + 1, "{", "}")
+            i = grp[1] if grp is not None else i + 1
+            continue
+        if ch == "S":
+            count += 1
+            opt = _consume_tex_group(spec, i + 1, "[", "]")
+            i = opt[1] if opt is not None else i + 1
+            continue
+        if ch in ("l", "c", "r", "X"):
+            count += 1
+            i += 1
+            continue
+        if ch == "{":
+            grp = _consume_tex_group(spec, i, "{", "}")
+            i = grp[1] if grp is not None else i + 1
+            continue
+        i += 1
+    return count
+
+
+def _extract_tex_tabular_col_specs(cleaned_tex: str) -> tuple[int, ...]:
+    """Return ordered column counts for ``\\begin{tabular}`` and ``\\begin{tabular*}``."""
+    specs: list[int] = []
+    for match in _TEX_TABULAR_BEGIN_RE.finditer(cleaned_tex):
+        env_name = match.group(1)
+        pos = match.end()
+        if env_name == "tabular*":
+            width_grp = _consume_tex_group(cleaned_tex, pos, "{", "}")
+            if width_grp is None:
+                continue
+            pos = width_grp[1]
+        opt_pos = _consume_tex_group(cleaned_tex, pos, "[", "]")
+        if opt_pos is not None:
+            pos = opt_pos[1]
+        spec_grp = _consume_tex_group(cleaned_tex, pos, "{", "}")
+        if spec_grp is None:
+            continue
+        col_count = _count_tex_col_spec(spec_grp[0])
+        if col_count > 0:
+            specs.append(col_count)
+    return tuple(specs)
 
 
 def _iter_active_ooxml_children(container: ET.Element) -> Iterable[ET.Element]:
@@ -3598,6 +3899,8 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
         metrics: list[tuple[int, int, int, int]] = []
         shape_ids_per_slide: list[tuple[str, ...]] = []
         total_placeholders = 0
+        hidden_slide_count = 0
+        transition_count = 0
         for slide_member in slide_members:
             slide_info = _lookup_member(member_map, slide_member)
             if slide_info is None:
@@ -3608,6 +3911,10 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
                 safe_read_zip_member(zf, slide_info, budget=budget),
                 context=slide_member,
             )
+            if _is_pptx_slide_hidden(slide_root):
+                hidden_slide_count += 1
+            if _slide_has_transition(slide_root):
+                transition_count += 1
             slide_rels = _parse_rels(zf, member_map, slide_member, budget)
             sp_tree = next((e for e in slide_root.iter() if _local_name(e.tag) == "spTree"), None)
             if sp_tree is None:
@@ -3621,6 +3928,24 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
             shape_ids_per_slide.append(_collect_pptx_slide_shape_ids(sp_tree))
             total_placeholders += placeholders
 
+        chart_numeric_points = 0
+        chart_nonzero_points = 0
+        pptx_chart_members = sorted(
+            (name for name in member_map if _PPTX_CHART_RE.match(name)),
+            key=_natural_sort_key,
+        )
+        for chart_name in pptx_chart_members:
+            try:
+                c_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                    context=chart_name,
+                )
+            except ET.ParseError:
+                continue
+            pts, nz = _count_chart_num_cache_points(c_root)
+            chart_numeric_points += pts
+            chart_nonzero_points += nz
+
     return StructuralFingerprint(
         kind="pptx",
         slide_count=len(metrics),
@@ -3631,6 +3956,10 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
         table_count=sum(m[3] for m in metrics),
         placeholder_count=total_placeholders,
         is_libreoffice_saved=is_libreoffice_saved,
+        hidden_slide_count=hidden_slide_count,
+        transition_count=transition_count,
+        chart_numeric_points=chart_numeric_points,
+        chart_nonzero_points=chart_nonzero_points,
     )
 
 
@@ -3668,8 +3997,9 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
                 key=_natural_sort_key,
             )
 
-        # Count <c> cells carrying an <f> formula child without a cached <v> value
-        # (matching ECMA-376 empty-string t="str" handling in inspect_xlsx).
+        # Count <c> cells carrying an <f> formula child (total and missing cached <v>,
+        # matching ECMA-376 empty-string t="str" handling in inspect_xlsx).
+        total_formula_count = 0
         missing_cached_formula_count = 0
         for sheet_member in sheet_members:
             sheet_info = _lookup_member(member_map, sheet_member)
@@ -3699,6 +4029,7 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
                             v_elem = sub
                     if f_elem is None:
                         continue
+                    total_formula_count += 1
                     v_stripped = ((v_elem.text or "") if v_elem is not None else "").strip()
                     if v_elem is None or (v_stripped == "" and cell_type != "str"):
                         missing_cached_formula_count += 1
@@ -3708,11 +4039,16 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
             key=_natural_sort_key,
         )
         chart_types: list[str] = []
+        chart_numeric_points = 0
+        chart_nonzero_points = 0
         for chart_name in chart_members:
             c_root = safe_parse_xml_bytes(
                 safe_read_zip_member(zf, member_map[chart_name], budget=budget),
                 context=chart_name,
             )
+            pts, nz = _count_chart_num_cache_points(c_root)
+            chart_numeric_points += pts
+            chart_nonzero_points += nz
             plot_area = next((e for e in c_root.iter() if _local_name(e.tag) == "plotArea"), None)
             if plot_area is None:
                 continue
@@ -3727,6 +4063,9 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
         total_charts=len(chart_members),
         chart_types=tuple(chart_types),
         missing_cached_formula_count=missing_cached_formula_count,
+        chart_numeric_points=chart_numeric_points,
+        chart_nonzero_points=chart_nonzero_points,
+        total_formula_count=total_formula_count,
     )
 
 
@@ -3789,10 +4128,15 @@ def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprin
     content = path.read_text(encoding="utf-8", errors="replace")
     cleaned = _strip_tex_comments_and_verbatim(content)
     counts: dict[str, int] = {env: 0 for env in _TEX_TRACKED_ENVS}
+    tex_list_env_count = 0
     for match in re.finditer(r"\\begin\{([^{}]+)\}", cleaned):
-        canonical = _TEX_ENV_ALIASES.get(match.group(1).strip())
+        raw_env = match.group(1).strip()
+        canonical = _TEX_ENV_ALIASES.get(raw_env)
         if canonical is not None:
             counts[canonical] += 1
+        if raw_env in _TEX_ALL_LIST_ENV_NAMES:
+            tex_list_env_count += 1
+    tex_tabular_col_specs = _extract_tex_tabular_col_specs(cleaned)
     placeholder_count = _count_tex_placeholders(cleaned)
     return StructuralFingerprint(
         kind="tex",
@@ -3800,6 +4144,8 @@ def _fingerprint_tex(path: Path, *, max_file_bytes: int) -> StructuralFingerprin
         table_count=counts["tabular"],
         image_count=counts["figure"],
         placeholder_count=placeholder_count,
+        tex_list_env_count=tex_list_env_count,
+        tex_tabular_col_specs=tex_tabular_col_specs,
     )
 
 
@@ -4043,6 +4389,7 @@ def check_structural_preservation(
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     backup_path: Path | None = None,
+    request_text: str = "",
 ) -> list[IntegrityFinding]:
     """Diff a mutated artifact against its pre-mutation :class:`StructuralFingerprint`.
 
@@ -4238,14 +4585,133 @@ def check_structural_preservation(
             )
         )
 
-    # 2. TEX_STRUCTURE_DROPPED (blocking): any tracked structural env went >=1 -> 0.
+    # 1c. PPTX_UNREQUESTED_HIDDEN_SLIDES (blocking): unrequested hidden slides
+    #     added relative to baseline (e.g. show="0"/"false" workaround).
+    if pre.kind == "pptx" and _is_unrequested_hidden_slides(
+        post.slide_count,
+        post.hidden_slide_count,
+        pre_hidden_slide_count=pre.hidden_slide_count,
+        request_text=request_text,
+    ):
+        findings.append(
+            IntegrityFinding(
+                code="PPTX_UNREQUESTED_HIDDEN_SLIDES",
+                severity="error",
+                path=path_str,
+                location=(
+                    f"{pre.hidden_slide_count} -> {post.hidden_slide_count} hidden "
+                    f"of {post.slide_count} slide(s)"
+                ),
+                message=(  # i18n: ignore model-facing prompt
+                    f"Presentation hid {post.hidden_slide_count - pre.hidden_slide_count} "
+                    f"additional slide(s) via show='0'/'false' "
+                    f"({pre.hidden_slide_count} -> {post.hidden_slide_count} of "
+                    f"{post.slide_count}) without a request to hide slides."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Remove show='0'/'false' from the unrequested hidden <p:sld> "
+                    "elements so original/requested slides remain visible."
+                    f"{backup_hint_suffix}"
+                ),
+                blocking=True,
+                affected_count=post.hidden_slide_count - pre.hidden_slide_count,
+            )
+        )
+
+    # 1d. PPTX_TRANSITIONS_WIPED (blocking): >=2 existing slide transitions all deleted.
+    if (
+        pre.kind == "pptx"
+        and pre.transition_count >= 2
+        and post.transition_count == 0
+        and not (request_text and _REQUEST_REMOVE_TRANSITIONS_RE.search(request_text))
+    ):
+        findings.append(
+            IntegrityFinding(
+                code="PPTX_TRANSITIONS_WIPED",
+                severity="error",
+                path=path_str,
+                location=f"{pre.transition_count} -> 0 transition(s)",
+                message=(  # i18n: ignore model-facing prompt
+                    f"All {pre.transition_count} existing slide transition(s) were wiped "
+                    "during editing without a request to remove transitions."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Restore the original slide <p:transition> XML elements (including "
+                    "any <mc:AlternateContent> Morph blocks) in place."
+                    f"{backup_hint_suffix}"
+                ),
+                blocking=True,
+                affected_count=pre.transition_count,
+            )
+        )
+
+    # 1e. OOXML_CHART_DATA_WIPED (blocking, PPTX & XLSX): native charts kept,
+    #     but >=40% of cached numeric points or >=50% of non-zero points wiped.
+    if (
+        pre.kind in ("pptx", "xlsx")
+        and pre.total_charts >= 1
+        and post.total_charts >= pre.total_charts
+        and not (request_text and _REQUEST_REDUCE_CHART_DATA_RE.search(request_text))
+    ):
+        lost_points = (
+            pre.chart_numeric_points >= 4
+            and post.chart_numeric_points * 10 <= pre.chart_numeric_points * 6
+        )
+        lost_nonzero = (
+            pre.chart_nonzero_points >= 4
+            and post.chart_nonzero_points * 2 <= pre.chart_nonzero_points
+        )
+        if lost_points or lost_nonzero:
+            details_parts: list[str] = []
+            if lost_points:
+                details_parts.append(
+                    f"numeric points {pre.chart_numeric_points}->{post.chart_numeric_points}"
+                )
+            if lost_nonzero:
+                details_parts.append(
+                    f"non-zero points {pre.chart_nonzero_points}->{post.chart_nonzero_points}"
+                )
+            loc = "; ".join(details_parts)
+            findings.append(
+                IntegrityFinding(
+                    code="OOXML_CHART_DATA_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing native chart numeric data was largely wiped ({loc}) "
+                        "without a request to remove or filter chart series."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the original chart series values and update only the "
+                        "requested figures in place (do not blank or zero out existing "
+                        "categories/bars)."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=max(
+                        pre.chart_numeric_points - post.chart_numeric_points,
+                        pre.chart_nonzero_points - post.chart_nonzero_points,
+                        1,
+                    ),
+                )
+            )
+
+    # 2. TEX_STRUCTURE_DROPPED & TEX_TEMPLATE_STRUCTURE_WIPED (blocking, pre-existing .tex only).
     if pre.kind == "tex":
+        list_removal_requested = bool(
+            request_text and _REQUEST_REMOVE_TEX_LISTS_RE.search(request_text)
+        )
+        col_change_requested = bool(
+            request_text and _REQUEST_CHANGE_TEX_TABLE_COLS_RE.search(request_text)
+        )
         pre_env_map = dict(pre.env_counts)
         post_env_map = dict(post.env_counts)
         dropped_envs = [
             f"\\begin{{{env}}} ({pre_env_map[env]}->0)"
             for env in _TEX_TRACKED_ENVS
             if env in _TEX_REQUIRED_STRUCTURE_ENVS
+            and not (list_removal_requested and env in ("itemize", "enumerate"))
             and pre_env_map.get(env, 0) >= 1
             and post_env_map.get(env, 0) == 0
         ]
@@ -4263,6 +4729,43 @@ def check_structural_preservation(
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the dropped LaTeX environment(s) in place instead of flattening "
                         "structured lists, tables, or figures into plain prose."
+                    ),
+                    blocking=True,
+                )
+            )
+
+        tex_wipe_reasons: list[str] = []
+        if (
+            pre.tex_list_env_count >= 1
+            and post.tex_list_env_count == 0
+            and not list_removal_requested
+        ):
+            tex_wipe_reasons.append(f"list environments ({pre.tex_list_env_count}->0)")
+        if (
+            len(pre.tex_tabular_col_specs) >= 1
+            and len(post.tex_tabular_col_specs) == len(pre.tex_tabular_col_specs)
+            and pre.tex_tabular_col_specs != post.tex_tabular_col_specs
+            and not col_change_requested
+        ):
+            tex_wipe_reasons.append(
+                f"tabular column counts ({list(pre.tex_tabular_col_specs)}->"
+                f"{list(post.tex_tabular_col_specs)})"
+            )
+        if tex_wipe_reasons:
+            loc = "; ".join(tex_wipe_reasons)
+            findings.append(
+                IntegrityFinding(
+                    code="TEX_TEMPLATE_STRUCTURE_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location=loc,
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Existing LaTeX template structure was altered without request: {loc}."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Preserve existing LaTeX list environments "
+                        "(itemize/enumerate/description) and tabular column specifications "
+                        "in place unless list or column restructuring was requested."
                     ),
                     blocking=True,
                 )
@@ -4316,7 +4819,34 @@ def check_structural_preservation(
             )
         )
 
-    # 4b. XLSX_FORMULA_CACHE_STALE (differential, blocking iff soffice/libreoffice on PATH).
+    # 4b. XLSX_FORMULAS_WIPED (blocking): >=50% of workbook formulas replaced with static values.
+    if (
+        pre.kind == "xlsx"
+        and pre.total_formula_count >= 3
+        and post.total_formula_count * 2 <= pre.total_formula_count
+        and not (request_text and _REQUEST_FLATTEN_FORMULAS_RE.search(request_text))
+    ):
+        findings.append(
+            IntegrityFinding(
+                code="XLSX_FORMULAS_WIPED",
+                severity="error",
+                path=path_str,
+                location=f"{pre.total_formula_count} -> {post.total_formula_count} formula(s)",
+                message=(  # i18n: ignore model-facing prompt
+                    f"Workbook formulas were largely replaced with static values "
+                    f"({pre.total_formula_count} -> {post.total_formula_count} formula cell(s))."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    "Restore the workbook's live Excel formulas instead of overwriting "
+                    "calculated cells with hardcoded static values, then recalculate cached values."
+                    f"{backup_hint_suffix}"
+                ),
+                blocking=True,
+                affected_count=pre.total_formula_count - post.total_formula_count,
+            )
+        )
+
+    # 4c. XLSX_FORMULA_CACHE_STALE (differential, blocking iff soffice/libreoffice on PATH).
     if pre.kind == "xlsx":
         findings.extend(
             check_xlsx_formula_cache(

@@ -891,40 +891,39 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             (
                 "- **Native tools & origins:** Prefer direct native file/shell/Python tools "
                 "(`bash`, persistent `eval`, `read`, `edit`) whenever faster or more reliable "
-                "than GUI driving — including reading/parsing data, calling local app HTTP/CDP "
-                "APIs, and running one coarse script per phase (never micro-probing or writing "
-                "`pyautogui` click-loops inside `eval` when DOM/Playwright/APIs work) — while "
-                "keeping interactive web-app submissions and session cookies on the app's "
-                "original browser origin/port (never proxy a local app onto another port)."
+                "than GUI driving — reading/parsing data, calling local app HTTP/CDP APIs, "
+                "and printing concise counts/diffs from one coarse script per phase (never "
+                "raw dumps or `pyautogui` click-loops inside `eval` when APIs/DOM work) — "
+                "keeping web submissions/cookies on the original origin/port (never proxy a "
+                "local app onto another port)."
             ),
             (
-                "- **In-place OOXML & visual checks:** Inspect documents/slides/videos via "
+                "- **In-place OOXML & visual checks:** Inspect docs/slides/videos via "
                 "`read` (`visual=true`) or `eval` `show_image`, and update existing "
                 "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
-                "template layouts, filenames, and exact source precision — edit existing XML "
-                "shapes/text/data directly and never clear slide `spTree` or redraw template "
-                "slides/native charts from scratch."
+                "template layouts, filenames, and exact source precision — keep column "
+                "positions, chart series, template lists/prose, and native transitions "
+                "(never clear slide `spTree`, hide slides, or substitute videos for local "
+                "viewer gaps); inspect native XML schemas before hand-authoring project files."
             ),
             (
-                "- **Spatial UI & completing flows:** For spatial UI selections (venue seating "
-                "maps, grids, itineraries), visually verify physical adjacency on the rendered "
-                "map (never assume consecutive seat numbers are adjacent) and compare all "
-                "in-budget options against every preference; complete requested bookings, "
-                "purchases, and submissions even when a site marks a selected preference "
-                "(such as seat letters) as best-effort (report any unguaranteed detail in your "
-                "summary rather than abandoning checkout), and finish requested GUI "
-                "import/save/submit dialogs rather than stopping on a preview window."
+                "- **Spatial UI & completing flows:** For spatial UI (seating maps, grids, "
+                "itineraries), visually verify physical adjacency on the rendered map (never "
+                "assume consecutive seat numbers are adjacent) and compare in-budget options; "
+                "complete requested bookings, purchases, and submissions even when a site "
+                "marks preferences best-effort (note caveats rather than abandoning checkout), "
+                "and finish requested GUI import/save/submit dialogs rather than stopping on "
+                "a preview window."
             ),
             (
                 "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
-                "concise verification pass (1 script/turn) before your final reply checking "
-                "every clause of the request and every read message/chat/memo update against "
-                "the final saved deliverables and companion reports/decks/tables/project XML "
-                "(`.docx`, `.pptx`, `.tex`, `.mlt`, `.xlsx`) to confirm zero missing sections, "
-                "exact metric match to the final data artifact, and zero residual observed "
-                "visual defects (fix any real defect instead of caveating) — only take "
-                "follow-up steps if that check uncovers a real defect or mismatch, and never "
-                "re-verify items already confirmed clean."
+                "concise verification pass (1 script/turn) checking every request clause and "
+                "read message/memo update against the final saved deliverables (`.docx`, "
+                "`.pptx`, `.tex`, `.mlt`, `.xlsx`, code/pickles/repos) in the target host "
+                "runtime and deliverable directory — confirm zero missing sections, exact "
+                "metric match, and zero observed visual defects (fix real defects, don't "
+                "caveat); act further only on real defects and never re-verify items already "
+                "confirmed clean."
             ),
             (
                 "- **Isolated multi-item checks:** When verifying checklists or multiple "
@@ -1281,6 +1280,7 @@ def _resolve_guest_worker_terminal_outcome(
     skipped_verification_stopped_at_budget: bool,
     warm_verify_stopped_at_budget: bool,
     warm_audit_stopped_at_budget: bool,
+    post_mutation_verify_stopped_at_budget: bool = False,
 ) -> tuple[str, str, str | None]:
     """Resolve terminal ``(status, terminal_reason, error_diagnostic)`` for a run.
 
@@ -1316,6 +1316,8 @@ def _resolve_guest_worker_terminal_outcome(
         budget_reason = "integrity-gate-request-budget"
     elif visual_gate_stopped_at_budget:
         budget_reason = "visual-gate-request-budget"
+    elif post_mutation_verify_stopped_at_budget:
+        budget_reason = "post-mutation-verify-request-budget"
     elif skipped_verification_stopped_at_budget:
         budget_reason = "skipped-verification-request-budget"
     elif warm_verify_stopped_at_budget:
@@ -2344,6 +2346,7 @@ async def run_guest_worker(
             unverified_check_stopped_at_budget = False
             integrity_gate_stopped_at_budget = False
             visual_gate_stopped_at_budget = False
+            post_mutation_verify_stopped_at_budget = False
             skipped_verification_stopped_at_budget = False
             warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
@@ -2704,6 +2707,8 @@ async def run_guest_worker(
                         integrity_gate_stopped_at_budget = True
                     if core_cv_telemetry.get("visual_gate_budget_hit"):
                         visual_gate_stopped_at_budget = True
+                    if core_cv_telemetry.get("post_mutation_verify_budget_hit"):
+                        post_mutation_verify_stopped_at_budget = True
                     if core_cv_telemetry.get("skipped_verification_budget_hit"):
                         skipped_verification_stopped_at_budget = True
                     if core_cv_telemetry.get("warm_verify_budget_hit"):
@@ -2776,6 +2781,7 @@ async def run_guest_worker(
             unverified_check_stopped_at_budget=unverified_check_stopped_at_budget,
             integrity_gate_stopped_at_budget=integrity_gate_stopped_at_budget,
             visual_gate_stopped_at_budget=visual_gate_stopped_at_budget,
+            post_mutation_verify_stopped_at_budget=post_mutation_verify_stopped_at_budget,
             skipped_verification_stopped_at_budget=skipped_verification_stopped_at_budget,
             warm_verify_stopped_at_budget=warm_verify_stopped_at_budget,
             warm_audit_stopped_at_budget=warm_audit_stopped_at_budget,
@@ -3089,6 +3095,25 @@ async def run_guest_worker(
             core_visual_gate_budget_hit = bool(
                 core_cv_telemetry.get("visual_gate_budget_hit", False)
             )
+            core_post_mutation_verify_triggered = bool(
+                core_cv_telemetry.get("post_mutation_verify_triggered", False)
+            )
+            raw_pmv_paths = core_cv_telemetry.get("post_mutation_verify_paths")
+            core_post_mutation_verify_paths = (
+                [str(item) for item in raw_pmv_paths if item]
+                if isinstance(raw_pmv_paths, Sequence)
+                and not isinstance(raw_pmv_paths, (str, bytes))
+                else []
+            )
+            raw_pmv_reqs = core_cv_telemetry.get("post_mutation_verify_requests", 0)
+            core_post_mutation_verify_requests = (
+                int(raw_pmv_reqs)
+                if isinstance(raw_pmv_reqs, int) and not isinstance(raw_pmv_reqs, bool)
+                else 0
+            )
+            core_post_mutation_verify_budget_hit = bool(
+                core_cv_telemetry.get("post_mutation_verify_budget_hit", False)
+            )
             core_skipped_verification_triggered = bool(
                 core_cv_telemetry.get("skipped_verification_triggered", False)
             )
@@ -3209,6 +3234,10 @@ async def run_guest_worker(
                 "visual_gate_paths": core_visual_gate_paths,
                 "visual_gate_requests": core_visual_gate_requests,
                 "visual_gate_budget_hit": core_visual_gate_budget_hit,
+                "post_mutation_verify_triggered": core_post_mutation_verify_triggered,
+                "post_mutation_verify_paths": core_post_mutation_verify_paths,
+                "post_mutation_verify_requests": core_post_mutation_verify_requests,
+                "post_mutation_verify_budget_hit": core_post_mutation_verify_budget_hit,
                 "skipped_verification_triggered": core_skipped_verification_triggered,
                 "skipped_verification_snippets": core_skipped_verification_snippets,
                 "skipped_verification_requests": core_skipped_verification_requests,

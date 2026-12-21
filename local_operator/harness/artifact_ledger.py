@@ -84,12 +84,12 @@ DEFAULT_SCAN_MAX_DENTRIES = 5_000
 DEFAULT_GIT_TIMEOUT_S = 2.0
 #: Default turn-start workspace baseline scan bounds (off-loop, zero-FP clock guard).
 DEFAULT_BASELINE_MAX_ENTRIES = 500
-DEFAULT_BASELINE_MAX_WALL_MS = 25.0
+DEFAULT_BASELINE_MAX_WALL_MS = 75.0
 DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
 #: Root-level subdirectories prioritized at the front of
 #: :func:`capture_workspace_baseline` BFS so noisy sibling folders (e.g.
 #: ``Downloads/`` with hundreds of files) never starve primary deliverable
-#: directories under the 500-entry / 25 ms budget.
+#: directories under the 500-entry / 75 ms budget.
 _BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
 #: Root-level OS stub/system directories skipped during
 #: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
@@ -517,8 +517,11 @@ _PURE_READ_TOOLS: frozenset[str] = frozenset(
         "mcp__catalog_search",
         "mcp__catalog_fetch",
         "mcp__desktop_ui_tree",
+        "desktop_ui_tree",
         "mcp__desktop_inspect_region",
+        "desktop_inspect_region",
         "mcp__desktop_screenshot",
+        "desktop_screenshot",
         "mcp__desktop_ask_user",
     }
 )
@@ -1324,10 +1327,10 @@ def capture_workspace_baseline(
     deadline = scan_start + budget_s
     entry_limit = max(1, int(max_entries))
     fp_limit = max(0, int(max_fingerprints))
-    # Reserve up to 25% (capped at 5 ms) of wall budget for fingerprinting
+    # Reserve up to 25% (capped at 25 ms) of wall budget for fingerprinting
     # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
     # never starves Desktop/Documents fingerprinting under the wall cap.
-    fp_reserve_s = min(0.005, budget_s * 0.25) if fp_limit > 0 else 0.0
+    fp_reserve_s = min(0.025, budget_s * 0.25) if fp_limit > 0 else 0.0
 
     try:
         cwd_path = Path(cwd).expanduser()
@@ -1424,8 +1427,11 @@ def capture_workspace_baseline(
 
     initial_fingerprints: dict[str, StructuralFingerprint] = {}
     fingerprinted_ooxml: list[Path] = []
+    # Guarantee the reserved fingerprint slice even if a single trailing
+    # OS stat/scandir call in a noisy sibling folder overran ``walk_deadline``.
+    fp_deadline = max(deadline, time.monotonic() + fp_reserve_s) if fp_candidates else deadline
     for rel_path, file_path in fp_candidates:
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= fp_deadline:
             break
         fp = capture_structural_fingerprint(file_path)
         if fp is not None:
@@ -3269,8 +3275,9 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
+        self._last_post_mutation_read_seq: int = 0
         # Monotonic tool-execution sequence, last image-inspection timestamp,
-        # and per-path explicit mutation/direct-write sequences for Step 2.30.
+        # and per-path explicit mutation/direct-write sequences for Step 2.30/2.35.
         self._step_seq: int = 0
         self._last_image_inspection_seq: int = 0
         self._last_image_inspection_ns: int = 0
@@ -3342,6 +3349,7 @@ class ExecutionArtifactLedger:
         self._has_gui_app_launch = False
         self._has_localhost_url = False
         self._post_mutation_read_checks = 0
+        self._last_post_mutation_read_seq = 0
         self._step_seq = 0
         self._last_image_inspection_seq = 0
         self._last_image_inspection_ns = 0
@@ -3442,6 +3450,11 @@ class ExecutionArtifactLedger:
     def post_mutation_read_checks(self) -> int:
         """Successful read/inspection checks executed after at least one mutation."""
         return self._post_mutation_read_checks
+
+    @property
+    def last_post_mutation_read_seq(self) -> int:
+        """Step sequence of the most recent non-error read/inspection after a mutation."""
+        return self._last_post_mutation_read_seq
 
     @property
     def step_seq(self) -> int:
@@ -3835,6 +3848,7 @@ class ExecutionArtifactLedger:
     def _note_post_mutation_read_check(self, is_error: bool) -> None:
         if not is_error and self.mutation_count > 0:
             self._post_mutation_read_checks += 1
+            self._last_post_mutation_read_seq = self._step_seq
 
     def record_tool_execution(
         self,

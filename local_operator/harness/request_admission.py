@@ -110,6 +110,12 @@ class ScopedRequestBudget:
                 f"{self.max_requests} requests used): stop calling tools and present your "
                 "concise final summary now."
             )
+        if self.scope.startswith("post-mutation-verify-gate"):
+            return (
+                f"Post-mutation verification request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
         if self.scope.startswith("skipped-verification-gate"):
             return (
                 f"Skipped-verification check request budget reached ({self.used} of "

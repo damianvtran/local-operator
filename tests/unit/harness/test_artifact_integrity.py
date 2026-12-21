@@ -1196,7 +1196,10 @@ def test_tex_structural_preservation_catches_dropped_envs_and_differential_place
     )
     tex_path.write_text(dropped_env_tex, encoding="utf-8")
     env_findings = check_structural_preservation(tex_path, pre)
-    assert [f.code for f in env_findings] == ["TEX_STRUCTURE_DROPPED"]
+    assert [f.code for f in env_findings] == [
+        "TEX_STRUCTURE_DROPPED",
+        "TEX_TEMPLATE_STRUCTURE_WIPED",
+    ]
     assert env_findings[0].blocking is True
 
     # 5. Non-FP differential boundary: pre=1 -> post=1 and pre=0 -> post=0 NEVER fire!
@@ -2522,8 +2525,13 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
     assert pre_tex is not None
     tex.write_text("Plain prose only.", encoding="utf-8")
     tex_findings = check_structural_preservation(tex, pre_tex, backup_path=backup_deck)
-    assert [f.code for f in tex_findings] == ["TEX_STRUCTURE_DROPPED"]
-    assert "Original pre-mutation template copy" not in tex_findings[0].remediation_hint
+    assert [f.code for f in tex_findings] == [
+        "TEX_STRUCTURE_DROPPED",
+        "TEX_TEMPLATE_STRUCTURE_WIPED",
+    ]
+    assert all(
+        "Original pre-mutation template copy" not in f.remediation_hint for f in tex_findings
+    )
 
     # 2. Adaptive Step 2.25 repair budget matrix.
     syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")

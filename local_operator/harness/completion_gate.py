@@ -78,14 +78,33 @@ WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
 #: (clean runs never trigger Step 2.45; real catches have room to inspect,
-#: apply a fix, and re-verify without hitting the cap mid-repair).
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 8
+#: apply a focused fix, and re-verify without burning excessive requests).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 5
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
 
 #: Minimum remaining USD spend budget required to start Step 2.45 when capped.
 SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
+
+#: Scoped model-request ceiling allocated to Step 2.35 ledger-gated
+#: unverified-deliverable check (tight 4-request cap; zero forced second nudge).
+POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 4
+
+#: Minimum executed tool calls in a turn before Step 2.35 is eligible.
+POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 10
+
+#: Minimum file mutations in a turn before Step 2.35 is eligible.
+POST_MUTATION_VERIFY_MIN_MUTATIONS = 2
+
+#: Minimum remaining wall-clock budget (seconds) required to start Step 2.35.
+POST_MUTATION_VERIFY_MIN_WALL_S = 90.0
+
+#: Minimum remaining USD spend budget required to start Step 2.35 when capped.
+POST_MUTATION_VERIFY_MIN_USD = 0.15
+
+#: Maximum unverified deliverable paths rendered in the Step 2.35 prompt.
+POST_MUTATION_VERIFY_MAX_PATHS_RENDERED = 5
 
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
@@ -1590,7 +1609,7 @@ _SKIPPED_VERIFICATION_BASE_VERBS = (
     r"|verify|inspect"
     r"|open" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|view|confirm|look\s+at|test"
     r"|run(?!\s+into\b)"
-    r"|render|preview"
+    r"|render|preview|play|zoom(?:\s+in)?"
     r")"
 )
 _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
@@ -1602,7 +1621,7 @@ _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
     + _SKIPPED_VERIFICATION_OPEN_EXCLUSION
     + r"|view(?:ed)?|confirm(?:ed)?|look(?:ed)?\s+at|test(?:ed)?"
     r"|run(?!\s+into\b)"
-    r"|render(?:ed)?|preview(?:ed)?"
+    r"|render(?:ed)?|preview(?:ed)?|play(?:ed)?|zoom(?:ed)?(?:\s+in)?"
     r")"
 )
 _SKIPPED_VERIFICATION_GERUND_VERBS = (
@@ -1612,9 +1631,27 @@ _SKIPPED_VERIFICATION_GERUND_VERBS = (
     r"|verifying|inspecting"
     r"|opening" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|viewing|confirming|looking\s+at|testing"
     r"|running(?!\s+into\b)"
-    r"|rendering|previewing"
+    r"|rendering|previewing|playing|zooming(?:\s+in)?"
     r")"
 )
+_SKIPPED_VERIFICATION_COULDNT_VERBS = (
+    r"(?:"
+    r"visually\s+(?:inspect|verify|check|confirm|view|review)"
+    r"|scroll(?:\s+(?:through|to|down|up))?"
+    r"|preview|play|zoom(?:\s+in)?"
+    r")"
+)
+
+
+def _coordinated_verb_pattern(verb_pat: str) -> str:
+    """Match one verb or a single coordinated pair (``verb or/and verb``).
+
+    Uses a possessive optional group (``?+``) so a trailing negative lookahead
+    (e.g. ``untouched``/``unchanged``) cannot backtrack out of the second verb
+    to falsely match the first verb alone, and prevents quadratic backtracking.
+    """
+    return rf"(?:{verb_pat})(?:\s+(?:or|and)\s+(?:{verb_pat}))?+"
+
 
 _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # 1. Direct first-person admission of skipping an observable check.
@@ -1627,13 +1664,13 @@ _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bI\s+(?:"
         r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
-        + _SKIPPED_VERIFICATION_BASE_VERBS
+        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_BASE_VERBS)
         + r"|(?:haven't|have\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
-        + _SKIPPED_VERIFICATION_PARTICIPLE_VERBS
-        + r"|(?:couldn't|could\s+not)\s+(?:visually\s+(?:inspect|verify|check|confirm|view|review)"
-        r"|scroll(?:\s+(?:through|to|down|up))?|preview)"
-        r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
-        + _SKIPPED_VERIFICATION_GERUND_VERBS
+        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_PARTICIPLE_VERBS)
+        + r"|(?:couldn't|could\s+not)\s+"
+        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_COULDNT_VERBS)
+        + r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
+        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_GERUND_VERBS)
         + r")\b"
         r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
         re.IGNORECASE,
@@ -1921,7 +1958,8 @@ def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
 
     Quotes the specific skipped-verification or incomplete-action admission(s)
     from the assistant's draft response and directs it to run ONLY that check
-    or complete that unfinished action without disturbing verified work.
+    or complete that unfinished action without disturbing verified work or
+    re-submitting already-completed external actions.
     """
     cleaned = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
     quoted = "; ".join(f'"{s}"' for s in cleaned)
@@ -1932,5 +1970,39 @@ def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
         "specific check or unfinished action now using tools (e.g., verify the "
         "imported calendar/rendered PDF/live state, or complete the requested "
         "dialog/checkout). Fix ONLY concrete defects proven by fresh tool output "
-        "— do NOT make speculative edits or alter/undo already-verified work."
+        "— do NOT make speculative edits or alter/undo already-verified work. "
+        "Never re-submit, duplicate, or cancel an already-completed order, "
+        "booking, payment, or sent message/email; if the admitted gap only "
+        "affects an already-finalized external submission that cannot be safely "
+        "re-checked read-only, stop immediately and report it."
+    )
+
+
+def build_post_mutation_verify_prompt(paths: Sequence[str]) -> str:
+    """Build a neutral, read-only-first, Do-No-Harm continuation prompt for Step 2.35.
+
+    Names the trailing unverified non-scratchpad deliverable path(s) and asks
+    for ONE concise read-only verification command/script against requirements
+    and target-runtime behavior, stopping immediately with zero edits when
+    fresh tool output confirms everything passes.
+    """
+    cleaned = [p.strip() for p in paths if isinstance(p, str) and p.strip()]
+    shown = cleaned[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
+    extra = len(cleaned) - len(shown)
+    if shown:
+        file_list = ", ".join(shown)
+        if extra > 0:
+            file_list = f"{file_list} (+{extra} more)"
+    else:
+        file_list = "your final deliverables"
+    return (  # i18n: ignore model-facing prompt
+        f"You modified {file_list} without a subsequent read-back or runtime check. "
+        "Run ONE concise read-only verification command/script now comparing the final "
+        "saved deliverables against every requirement, any updates in messages/files, "
+        "and target-runtime/native-engine behavior (e.g., formula recalculation, "
+        "project/schema parsing, or target-runtime import). If fresh output confirms "
+        "everything matches cleanly, conclude immediately with zero edits. Edit ONLY "
+        "to fix an objective defect proven by fresh tool output — preserve existing "
+        "template layouts, charts, formulas, column positions, and untouched prose, "
+        "and never repeat completed external actions."
     )
