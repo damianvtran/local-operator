@@ -54,7 +54,8 @@ coordinating a background `ComputerUseWorker`.
   does not grant access. Never use native control to bypass browser restrictions,
   a denied site or an origin approval.
 - **Shell commands, scripts, builds, TUIs, REPLs:** use `bash` or `console`.
-- **Native desktop apps** (Finder, Mail, Calendar, Xcode, native Electron UI,
+- **Native desktop apps** (Finder, Mail, Calendar, System Settings ordinary
+  panes, CapCut, Preview, Numbers, Notes, Xcode, native Electron UI,
   non-security OS dialogs): use `computer`.
 
 ## Choose the lease and cursor separately
@@ -78,13 +79,27 @@ coordinating a background `ComputerUseWorker`.
   covered or uncertain.
 - **Deliberately crossing apps (`cursor_scope="desktop"`):** set
   `cursor_scope="desktop"` on the first foreground step (or lease/worker). In a
-  direct foreground `input` session, calling `apps(focus|launch)`, `act`, or
-  `batch` on another allowed app or window seamlessly releases the previous
+  direct foreground `input` session, calling `apps(focus|launch|move|resize|minimize|zoom|close)`,
+  `act`, or `batch` on another allowed app or window seamlessly releases the previous
   lease and acquires a new `input` lease for the new target while preserving
   `cursor_scope="desktop"` (never bypasses hard deny-list, user block list,
   `app_ids` narrowing, `user_interrupted`, `background`, `stream`, or worker
   scope). Workers and manual lease flows still release and reacquire explicitly.
   Release promptly when done or blocked.
+- **Creative & visual apps (CapCut, Preview, Figma, timelines, canvases):**
+  use `lease_mode="input"` (with `cursor_scope="desktop"` when crossing apps,
+  sheets, or display screenshots). Pass `return_screenshot=True` on `act` /
+  `batch` to get the fresh post-action screenshot inline in 1 turn per step
+  without a separate `observe` round-trip. Use `hover` to reveal tooltips or
+  trim handles, `triple_click` to select lines or clips, `drag` (arbitrary
+  `duration_ms >= 0` for long timeline drags) or `mouse_down`/`mouse_up` for
+  precision drags/scrubbing, `button="right"` for context menus, and `apps`
+  window ops (`move`, `resize`, `minimize`, `zoom`, `close`) to arrange windows.
+- **Two coexisting modes:** use top-level exclusive foreground control
+  (`lease_mode="input"`, `cursor_scope="desktop"` or `"app"`) for hands-off
+  interactive work, and explicit `lease_mode="background"` (`cursor_scope="app"`)
+  for parallel window-scoped AX workers across distinct apps without stealing
+  focus.
 
 ## macOS: when control is denied
 
@@ -111,18 +126,26 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
 ## Fast, least-privilege workflow (3-tier observation ladder)
 
 1. **Tier 0 — Accessibility first (`mode="ax"` / `"ax_diff"`):** Zero Screen
-   Recording required. Start with `mode="ax"`, then pass
+   Recording required. Prefer compact `ax_diff` (~100 tokens vs ~1,500 tokens
+   for an image) on structured native apps: start with `mode="ax"`, then pass
    `base_observation_id` with `mode="ax_diff"` on follow-up steps. Prefer
    semantic `ax_action` using refs `e1`, `e2`, ... (no `@` prefix).
    `focus`, `show_menu` and `raise` require foreground control.
-2. **Batch safe sequential steps (`op="batch"`):** Group deterministic actions
-   targeting the same app and observation into one `batch` call. Every action
-   in `batch` is individually validated against policy (hard security deny-list
-   and optional user block list) and Guardrails before dispatch; execution stops
-   at the first failure with a truthful partial receipt.
-3. **Event-driven waits (`wait_until`):** Prefer `wait_until`
+2. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
+   sequences targeting the same app and observation into one `batch` call to
+   save turns and tokens. Every action in `batch` is individually validated
+   against policy (hard security deny-list and optional user block list) and
+   Guardrails before dispatch; execution stops at the first failure with a
+   truthful partial receipt.
+3. **1-turn-per-step visual loop (`return_screenshot=True`):** On visual or
+   sparse-AX apps (such as CapCut, timelines, canvases, or custom Electron UI),
+   pass `return_screenshot=True` on `op="act"` or `op="batch"` to receive the
+   fresh post-action screenshot inline without a separate `observe` round-trip.
+   Unchanged frames are deduplicated automatically (`screenshot_unchanged=True`
+   with the reusable `frame_id`) to avoid paying redundant vision tokens.
+4. **Event-driven waits (`wait_until`):** Prefer `wait_until`
    (`ax_change`, `window_title`, `element_present`) over blind `wait` sleeps.
-4. **Tier 1 — On-device Vision OCR (`mode="ocr"` / `include_ocr=True`), single-shot window screenshot (`mode="window_screenshot"`), & visual grounding (`op="ground"`):**
+5. **Tier 1 — On-device Vision OCR (`mode="ocr"` / `include_ocr=True`), single-shot window screenshot (`mode="window_screenshot"`), & visual grounding (`op="ground"`):**
    - Use `mode="ocr"` when you need visible text and clickable bounding boxes
      with zero base64 screenshot payload (returns `frame_id` + `ocr_blocks` ready
      for `ClickAction`), or pass `include_ocr=True` with `mode="window_screenshot"`
@@ -136,7 +159,7 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    - Never starts a persistent screen recording stream. Screenshots return as
      bounded inline images (`ImageContent`), never raw base64 text. Secure Input
      fails closed for both screenshots and OCR text.
-5. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
+6. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
    (default 60 s, max 300 s), auto-released on turn end, cancel, pause, or
    human input.
 
@@ -145,19 +168,25 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
 Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (`actions=[...]`):
 
 - `ax_action`: `{"kind":"ax_action","observation_id":"...","ref":"e1","ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}`
-- `click`: `{"kind":"click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}`
+- `click`: `{"kind":"click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"|"right"|"middle"}`
 - `double_click`: `{"kind":"double_click","observation_id":"...","frame_id":"...","x":400,"y":150}`
+- `triple_click`: `{"kind":"triple_click","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}`
+- `hover`: `{"kind":"hover","observation_id":"...","frame_id":"...","x":400,"y":150}` (defaults to `settle="none"` when omitted)
+- `mouse_down` / `mouse_up`: `{"kind":"mouse_down"|"mouse_up","observation_id":"...","frame_id":"...","x":400,"y":150,"button":"left"}` (defaults to `settle="none"` when omitted)
 - `type`: `{"kind":"type","observation_id":"...","text":"Hello"}`
 - `key`: `{"kind":"key","observation_id":"...","keys":["meta","k"]}` (shorthands `"key":"enter"` / `"keys":"meta+k"`, `"return"`→`"enter"`, `"escape"`→`"esc"` are normalized; never send `cmd`/`command`)
 - `scroll`: `{"kind":"scroll","observation_id":"...","frame_id":"...","x":400,"y":250,"delta_x":0,"delta_y":-3}`
-- `drag`: `{"kind":"drag","observation_id":"...","frame_id":"...","start_x":100,"start_y":100,"end_x":300,"end_y":220}`
+- `drag`: `{"kind":"drag","observation_id":"...","frame_id":"...","start_x":100,"start_y":100,"end_x":300,"end_y":220,"duration_ms":500}` (any `duration_ms >= 0`, optional `waypoints`)
 - `wait`: `{"kind":"wait","observation_id":"...","duration_ms":250}`
 - `wait_until`: `{"kind":"wait_until","observation_id":"...","until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop","match":"...","timeout_ms":5000}`
+- **Inline post-action screenshot (`return_screenshot=True`):** pass on `op="act"` or `op="batch"` to receive the updated screenshot + `observation_id` / `frame_id` inline in one turn without a separate `observe` call.
+- **Window management (`op="apps"`):** `operation="list"|"focus"|"launch"|"move"|"resize"|"minimize"|"zoom"|"close"` (`move` requires `x`, `y`; `resize` requires positive `width`, `height`).
 
 - **Coordinates & auto-fill:** Every action carries `observation_id` (auto-filled
   from the latest cached observation for the target app on `type`/`key`/`wait`/
   `wait_until`, or from a matching `frame_id` on pointer actions); pointer
-  actions (`click`, `double_click`, `drag`, `scroll`) carry `frame_id`
+  actions (`click`, `double_click`, `triple_click`, `hover`, `mouse_down`,
+  `mouse_up`, `drag`, `scroll`) carry `frame_id`
   (auto-filled when `observation_id` resolves unambiguously to one frame) with
   integer coordinates in `0..model_visible.width-1` and `0..model_visible.height-1`
   (finite floats are rounded to `int`).
@@ -238,11 +267,12 @@ step-by-step UI turns from the executive session:
 
 - `op="worker_start"`: give a `goal`, `app_id`, optional `window_id`, narrowing
   `app_ids`, `max_steps`, and optional `executive_session_id` (defaults to the
-  calling session). A single-app worker defaults to `background` and can
-  discover its window before acquiring. For foreground work choose
-  `lease_mode="input"` explicitly. For multi-app work specify the relevant
-  `app_ids` and `cursor_scope="desktop"` at start. A worker cannot widen its
-  assignment by releasing or replacing a lease.
+  calling session). Workers default to `lease_mode="input"` (`cursor_scope="desktop"`
+  when multi-app or desktop-wide, or `"app"` for single-app unless `"desktop"` is
+  requested) so interactive and creative apps immediately have pointer, keyboard,
+  drag, and scroll control. Pass `lease_mode="background"` explicitly for parallel
+  non-activating single-window AX control. A worker cannot widen its assignment by
+  releasing or replacing a lease.
 - `op="worker_status"`: peer live state (`running`, `paused`,
   `waiting_executive`, `interrupted`, `completed`, ...) and redacted trajectory
   events (`from_step`, `to_step`, `tail`, `after_seq`), plus any pending
@@ -270,12 +300,20 @@ step-by-step UI turns from the executive session:
   (stored in `<config_dir>/computer-use-policy.json`). Passing `app_ids` narrows
   scope for a call or worker — it never overrides the user block list or hard
   deny-list.
-- **Non-overridable security deny-list:** macOS SecurityAgent,
-  LocalAuthentication, Keychain, System Settings, Passwords, TCC/consent sheets,
-  password managers (1Password, Bitwarden, KeePassXC, LastPass, Dashlane),
-  Windows UAC/Secure Desktop, Linux polkit/pinentry,
-  `com.local-operator.computer`'s own controls, and password / Secure Input
-  fields are always refused and cannot be unblocked.
+- **Non-overridable security deny-list & System Settings pane guard:** macOS
+  SecurityAgent, LocalAuthentication, Keychain, Passwords, TCC/consent sheets,
+  password managers (1Password, Bitwarden, KeePassXC, LastPass, Dashlane,
+  NordPass, Proton Pass, Authy, Yubico), Windows UAC/Secure Desktop, Linux
+  polkit/pinentry, `com.local-operator.computer`'s own controls, and password /
+  Secure Input fields are always refused and cannot be unblocked. Ordinary macOS
+  System Settings panes (Desktop & Dock, Appearance, Displays, Sound, Wi-Fi,
+  Bluetooth, Keyboard, Trackpad, Notifications, Wallpaper, Battery, Focus,
+  General, Date & Time, Language & Region, etc.) are allowed through normal
+  computer control (and users can still add `com.apple.systempreferences` to
+  their block list), while security/TCC/credential panes (Privacy & Security,
+  Accessibility, Screen Recording, Input Monitoring, Full Disk Access, Touch ID
+  & Password, Passwords, FileVault, Lock Screen, Login Password, Users & Groups)
+  remain strictly denied.
 - **Visible actions, quiet setup:** On supported hosts a click-through agent
   cursor shows actions and observations without moving the user's pointer or
   taking focus. Use `i` for a short public goal, never typed text, credentials,

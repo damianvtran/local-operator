@@ -43,18 +43,21 @@ from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
     is_hard_denied_app,
+    is_hard_denied_window_title,
     normalize_app_id,
     validate_app_id,
 )
 from local_operator.computer_use.protocol import (
     AxAction,
     ErrorCode,
+    FrameGeometry,
     ScrollAction,
     Target,
 )
 from local_operator.harness.types import (
     AbortSignal,
     ChatRequest,
+    ImageContent,
     Message,
     StreamTextDelta,
     ToolResult,
@@ -121,6 +124,8 @@ DESKTOP_CONTEXT_FETCH_CAP_S: float = DESKTOP_STATUS_CAP_S
 DESKTOP_APPS_TTL_S: float = 5.0
 DESKTOP_APPS_TIMEOUT_S: float = 0.8
 DESKTOP_APPS_RETRY_BACKOFF_S: float = 2.0
+DESKTOP_WARM_OBS_TTL_S: float = 10.0
+DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
 REFLEX_OUTER_TIMEOUT_S: float = 2.0
@@ -132,13 +137,18 @@ MAX_LEDGER_CONTEXT_CHARS: int = 1_400
 
 #: Destructive, external-effect, auth, billing, or delegation cues that
 #: unconditionally coerce Lane 1 into ``delegate_or_plan`` -> System 2.
+#: Benign everyday desktop verbs (``edit``, ``write``, ``type``, ``enter``,
+#: ``paste``) are intentionally allowed here so Lane 1 can kick off safe
+#: navigation (``open_app`` / ``focus_app`` / ``worker_start``) immediately
+#: without waiting for System 2 — ``REFLEX_SAFE_ACTIONS`` itself still
+#: forbids typing, pasting, or destructive clicks in Lane 1.
 _UNSAFE_UTTERANCE_RE = re.compile(
     r"\b("
     r"delete|remove|trash|erase|send|submit|email|message|pay|purchase|transfer|"
     r"approve|allow|grant|permission|password|keychain|quit|uninstall|reset|"
     r"format|drop|push|deploy|merge|publish|sign\s*out|signout|log\s*out|logout|"
     r"buy|checkout|confirm|overwrite|destroy|wipe|revoke|kill|terminate|sudo|rm|"
-    r"chief\s+of\s+staff|type|enter|paste|write|edit|reply|post|tweet|slack"
+    r"chief\s+of\s+staff|reply|post|tweet|slack"
     r")\b",
     re.IGNORECASE,
 )
@@ -198,6 +208,33 @@ REFLEX_SYSTEM_PROMPT = (
     "a tool (e.g. list or inspect via computer), that is never an instant_answer: emit "
     'intent_class="delegate_or_plan", needs_system2=true.'
 )
+
+
+@dataclass(frozen=True)
+class WarmObservationSnapshot:
+    """Speech-onset prewarmed frontmost/display observation ready for Turn-1 action.
+
+    Holds both the bounded ``ImageContent`` (for zero-I/O Turn-1 prompt
+    injection) and raw bytes + ``FrameGeometry`` + stripped observation dict
+    (for registering into ``ComputerUseWorkerController`` so Turn-1 ``act`` /
+    ``ground`` calls validate directly against ``observation_id`` / ``frame_id``).
+    """
+
+    observation_id: str
+    frame_id: str | None
+    app_id: str | None
+    window_id: str | None
+    window_title: str | None
+    mode: str
+    captured_at_mono: float
+    focus_epoch: int | None = None
+    model_visible_width: int | None = None
+    model_visible_height: int | None = None
+    image_content: ImageContent | None = None
+    image_bytes: bytes | None = None
+    mime_type: str = "image/jpeg"
+    frame_geometry: FrameGeometry | None = None
+    observation_dict: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -495,11 +532,20 @@ async def evaluate_reflex_safety(
             return SafetyVerdict(False, "invalid_app_id")
         if is_hard_denied_app(normalized_app):
             return SafetyVerdict(False, f"hard_denied_app:{normalized_app}")
+        # Attribute snapshot.window_title to target ONLY when target IS the
+        # frontmost app (or frontmost was unknown) so another app's title (e.g.
+        # a browser tab mentioning "Privacy & Security") cannot misclassify an
+        # open_app target like System Settings.
+        target_window_title = (
+            snapshot.window_title
+            if (not frontmost_raw or normalize_app_id(frontmost_raw) == normalized_app)
+            else None
+        )
         try:
             verdict = policy_store.evaluate_target(
                 normalized_app,
                 is_secure_input=snapshot.secure_input,
-                window_title=snapshot.window_title,
+                window_title=target_window_title,
             )
         except PolicyError:
             # Fail-closed on corrupt/unreadable policy store.
@@ -603,13 +649,21 @@ class DesktopContextCache:
         self._status_snapshot: FrontmostContextSnapshot | None = None
         self._status_mono: float = 0.0
         self._status_secure_input: bool = False
+        self._screen_recording_granted: bool = False
         self._apps_snapshot: _AppsSnapshot | None = None
         self._apps_mono: float = 0.0
         self._apps_task: asyncio.Task[None] | None = None
         self._apps_backoff_until: float = 0.0
+        self._warm_observation: WarmObservationSnapshot | None = None
+        self._warm_obs_task: asyncio.Task[None] | None = None
         # Single-flight prewarm so the first turn can join the probe (and roster
         # refresh) that session construction already started instead of racing it.
         self._prewarm_task: asyncio.Task[None] | None = None
+        # Latched upgrade flags so a speech-onset prewarm(include_observation=True)
+        # arriving while a status-only prewarm is awaiting status() still captures
+        # the warm observation once status lands.
+        self._prewarm_want_observation: bool = False
+        self._prewarm_force_apps: bool = False
         # Single-flight live ``status()`` probe shared by prewarm and turns: a turn
         # joins a probe already in flight rather than issuing a second one.
         self._status_task: asyncio.Task[Any] | None = None
@@ -649,8 +703,11 @@ class DesktopContextCache:
 
     async def aclose(self) -> None:
         self._closed = True
-        # Prewarm first: it may spawn the status/apps tasks read just after it.
-        for attr in ("_prewarm_task", "_status_task", "_apps_task"):
+        self._warm_observation = None
+        self._prewarm_want_observation = False
+        self._prewarm_force_apps = False
+        # Prewarm first: it may spawn the status/apps/obs tasks read just after it.
+        for attr in ("_prewarm_task", "_status_task", "_apps_task", "_warm_obs_task"):
             task = getattr(self, attr)
             if task is not None and not task.done():
                 task.cancel()
@@ -757,16 +814,17 @@ class DesktopContextCache:
             apps_age_ms=apps_age_ms,
         )
 
-    def _maybe_schedule_apps_refresh(self, now_mono: float) -> None:
+    def _maybe_schedule_apps_refresh(self, now_mono: float, *, force: bool = False) -> None:
         """Fire-and-forget single-flight refresh of ``client.apps(list)`` when stale."""
         if self._closed:
             return
         if self._apps_task is not None and not self._apps_task.done():
             return
-        if now_mono < self._apps_backoff_until:
-            return
-        if self._apps_snapshot is not None and (now_mono - self._apps_mono) <= self._apps_ttl_s:
-            return
+        if not force:
+            if now_mono < self._apps_backoff_until:
+                return
+            if self._apps_snapshot is not None and (now_mono - self._apps_mono) <= self._apps_ttl_s:
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -852,8 +910,171 @@ class DesktopContextCache:
             secure_input=secure_input,
         )
 
+    def peek_warm_observation(
+        self, *, max_age_s: float = DESKTOP_WARM_OBS_TTL_S
+    ) -> WarmObservationSnapshot | None:
+        """Return a fresh speech-onset prewarmed observation without I/O, or ``None``."""
+        obs = self._warm_observation
+        if obs is None or self._closed or self._status_secure_input:
+            return None
+        if (time.monotonic() - obs.captured_at_mono) > max_age_s:
+            return None
+        snap = self._status_snapshot
+        if snap is not None:
+            if snap.secure_input or not snap.companion_available:
+                return None
+            if (
+                obs.app_id
+                and snap.app_id
+                and normalize_app_id(obs.app_id) != normalize_app_id(snap.app_id)
+            ):
+                return None
+            if (
+                obs.focus_epoch is not None
+                and snap.focus_epoch is not None
+                and snap.focus_epoch != obs.focus_epoch
+            ):
+                return None
+        return obs
+
+    def seed_warm_observation(self, obs: WarmObservationSnapshot | None) -> None:
+        """Seed or clear the cached warm observation (used by tests and prewarm hooks)."""
+        self._warm_observation = obs
+
+    def _maybe_schedule_warm_observation(self, *, force: bool = False) -> None:
+        """Fire-and-forget single-flight capture of one frontmost screenshot on speech onset."""
+        if self._closed or self._status_secure_input or not self._screen_recording_granted:
+            return
+        if self._warm_obs_task is not None and not self._warm_obs_task.done():
+            return
+        if not force and self.peek_warm_observation(max_age_s=DESKTOP_CONTEXT_TTL_S) is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._warm_obs_task = loop.create_task(self._refresh_warm_observation())
+
+    async def _refresh_warm_observation(self) -> None:
+        """Best-effort fail-closed capture of one bounded frontmost screenshot during speech."""
+        try:
+            if self._closed or self._status_secure_input or not self._screen_recording_granted:
+                return
+            cached = self._status_snapshot
+            if cached is None or not cached.companion_available or cached.secure_input:
+                return
+            frontmost_id = (cached.app_id or "").strip()
+            if not frontmost_id:
+                return
+            policy_store = ComputerPolicyStore(self._config_dir)
+            pre_decision = policy_store.evaluate_target(
+                frontmost_id,
+                is_secure_input=cached.secure_input,
+                window_title=cached.window_title,
+            )
+            if not pre_decision.allowed:
+                self._warm_observation = None
+                return
+
+            client = self._get_client()
+            observe_fn = getattr(client, "observe", None)
+            if not callable(observe_fn):
+                return
+
+            obs = None
+            try:
+                # Never fall back to an unsolicited full-display screenshot on
+                # WINDOW_NOT_FOUND / WINDOW_OFF_SPACE: only capture window-scoped
+                # frames of an allowed, non-sensitive frontmost target.
+                observe_coro: Any = observe_fn(
+                    target=Target(app_id=frontmost_id),
+                    mode="window_screenshot",
+                    session_id=self._session_id,
+                    format="jpeg",
+                    max_edge=1024,
+                    auto_start=False,
+                    timeout_s=DESKTOP_WARM_OBS_TIMEOUT_S,
+                )
+                obs = await asyncio.wait_for(
+                    observe_coro,
+                    timeout=DESKTOP_WARM_OBS_TIMEOUT_S,
+                )
+            except ComputerHostError:
+                return
+            if obs is None or self._closed:
+                return
+            if getattr(obs, "mode", None) == "screenshot":
+                self._warm_observation = None
+                return
+            obs_window_title = getattr(obs, "window_title", None)
+            if obs.secure_input or is_hard_denied_window_title(obs_window_title):
+                self._warm_observation = None
+                return
+            obs_target = getattr(obs, "target", None)
+            obs_app_id = (
+                obs_target.app_id
+                if obs_target is not None and getattr(obs_target, "app_id", None)
+                else frontmost_id
+            )
+            post_decision = policy_store.evaluate_target(
+                obs_app_id,
+                is_secure_input=obs.secure_input,
+                window_title=obs_window_title,
+            )
+            if not post_decision.allowed:
+                self._warm_observation = None
+                return
+            frame = obs.frame
+            if frame is None:
+                return
+
+            from local_operator.computer_use.tool import (
+                _decode_frame_raw_bytes,
+                _decode_frame_to_image_content,
+                _strip_frame_b64,
+            )
+
+            raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
+            img_block, _caption, synced_geo, _artifact = await asyncio.to_thread(
+                _decode_frame_to_image_content,
+                frame,
+                observation_id=obs.observation_id,
+                raw_bytes=raw_bytes,
+            )
+            if synced_geo is not None and synced_geo != frame.geometry:
+                frame = frame.model_copy(update={"geometry": synced_geo})
+                obs = obs.model_copy(update={"frame": frame})
+            if self._closed or self._status_secure_input:
+                return
+            obs_clean = _strip_frame_b64(obs.model_dump(mode="json"))
+            self._warm_observation = WarmObservationSnapshot(
+                observation_id=obs.observation_id,
+                frame_id=frame.frame_id,
+                app_id=obs_app_id,
+                window_id=obs_target.window_id if obs_target is not None else None,
+                window_title=obs_window_title,
+                mode=obs.mode,
+                captured_at_mono=time.monotonic(),
+                focus_epoch=cached.focus_epoch,
+                model_visible_width=frame.geometry.model_visible.width,
+                model_visible_height=frame.geometry.model_visible.height,
+                image_content=img_block,
+                image_bytes=raw_bytes,
+                mime_type=frame.mime_type or "image/jpeg",
+                frame_geometry=frame.geometry,
+                observation_dict=obs_clean,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - best-effort prewarm never breaks live turns
+            logger.debug("DesktopContextCache warm observation capture skipped", exc_info=True)
+
     def start_prewarm(
-        self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S
+        self,
+        *,
+        status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S,
+        force: bool = False,
+        include_observation: bool = False,
     ) -> asyncio.Task[None] | None:
         """Start, or return the in-flight, single-flight prewarm task (needs a running loop).
 
@@ -866,42 +1087,89 @@ class DesktopContextCache:
             return None
         task = self._prewarm_task
         if task is None or task.done():
+            self._prewarm_want_observation = bool(include_observation)
+            self._prewarm_force_apps = bool(force)
             task = asyncio.get_running_loop().create_task(self._prewarm_once(status_cap_s))
             self._prewarm_task = task
+        else:
+            if include_observation:
+                self._prewarm_want_observation = True
+            if force:
+                self._prewarm_force_apps = True
+            if include_observation and self._status_snapshot is not None:
+                # Status already landed while this prewarm task is finishing apps;
+                # kick off the warm observation immediately as well.
+                self._maybe_schedule_warm_observation(force=self._prewarm_force_apps)
         return task
 
-    async def prewarm(self, *, status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S) -> None:
+    async def prewarm(
+        self,
+        *,
+        status_cap_s: float = DESKTOP_PREWARM_STATUS_CAP_S,
+        force: bool = False,
+        include_observation: bool = False,
+    ) -> None:
         """Warm ``status()`` (generous cap) and then ``apps(list)``, single-flight.
 
         Concurrent callers share one in-flight prewarm. ``asyncio.wait`` (not a
         bare ``await``) keeps a cancelled caller from cancelling the shared task
         that :meth:`snapshot` may be joining.
         """
-        task = self.start_prewarm(status_cap_s=status_cap_s)
+        task = self.start_prewarm(
+            status_cap_s=status_cap_s,
+            force=force,
+            include_observation=include_observation,
+        )
         if task is not None:
             await asyncio.wait({task})
 
     async def _prewarm_once(self, status_cap_s: float) -> None:
-        aida_name = self._read_aida_name()
-        cap = max(self._fetch_cap_s, float(status_cap_s))
         try:
-            await self._fetch_status_live(
-                focus_epoch=None,
-                active_worker_id=None,
-                active_worker_goal=None,
-                aida_name=aida_name,
-                timeout_s=cap,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 — prewarm is best-effort
-            pass
-        self._maybe_schedule_apps_refresh(time.monotonic())
-        # Await the roster refresh (bounded by ``apps_timeout_s``) so a first-turn
-        # join in ``snapshot()`` can return the roster, not just the frontmost id.
-        apps_task = self._apps_task
-        if apps_task is not None and not apps_task.done():
-            await asyncio.wait({apps_task})
+            aida_name = self._read_aida_name()
+            cap = max(self._fetch_cap_s, float(status_cap_s))
+            try:
+                await self._fetch_status_live(
+                    focus_epoch=None,
+                    active_worker_id=None,
+                    active_worker_goal=None,
+                    aida_name=aida_name,
+                    timeout_s=cap,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — prewarm is best-effort
+                pass
+            # Re-read latched flags after status() AND after awaiting apps() so an
+            # in-flight upgrade start_prewarm(include_observation=True) never drops
+            # the warm observation capture.
+            for _ in range(2):
+                force_apps = self._prewarm_force_apps
+                want_obs = self._prewarm_want_observation
+                self._maybe_schedule_apps_refresh(time.monotonic(), force=force_apps)
+                if want_obs:
+                    self._maybe_schedule_warm_observation(force=force_apps)
+                # Await the roster refresh (and warm screenshot when requested) so a
+                # first-turn join or prewarm() caller sees both ready.
+                pending_tasks = [
+                    t
+                    for t in (
+                        self._apps_task,
+                        self._warm_obs_task if want_obs else None,
+                    )
+                    if t is not None and not t.done()
+                ]
+                if not pending_tasks:
+                    break
+                await asyncio.wait(set(pending_tasks))
+                upgraded_mid_wait = self._prewarm_want_observation and (
+                    not want_obs
+                    or (self._warm_obs_task is not None and not self._warm_obs_task.done())
+                )
+                if not upgraded_mid_wait:
+                    break
+        finally:
+            self._prewarm_want_observation = False
+            self._prewarm_force_apps = False
 
     async def _join_first_prewarm(self) -> bool:
         """Join an in-flight prewarm while the cache has never been grounded.
@@ -1082,7 +1350,25 @@ class DesktopContextCache:
         frontmost_id = getattr(status_res, "frontmost_app_id", None)
         status_secure_input = bool(getattr(status_res, "secure_input", False))
         status_epoch = getattr(status_res, "focus_epoch", None)
+        perms = getattr(status_res, "permissions", None)
+        self._screen_recording_granted = (
+            getattr(perms, "screen_recording", None) == "granted" if perms is not None else False
+        )
         effective_epoch = focus_epoch if focus_epoch is not None else status_epoch
+        if status_secure_input:
+            self._warm_observation = None
+        elif self._warm_observation is not None:
+            warm = self._warm_observation
+            if (
+                warm.app_id
+                and frontmost_id
+                and normalize_app_id(warm.app_id) != normalize_app_id(frontmost_id)
+            ) or (
+                warm.focus_epoch is not None
+                and effective_epoch is not None
+                and warm.focus_epoch != effective_epoch
+            ):
+                self._warm_observation = None
 
         now_mono = time.monotonic()
         self._status_secure_input = status_secure_input
@@ -1130,6 +1416,7 @@ class TurnActionLedger:
         self.generation = generation
         self.utterance = utterance
         self.receipts: list[ReflexActionReceipt] = []
+        self.steered_worker_ids: list[str] = []
         self.reflex_outcome: str = ""
         self.reflex_completed_alone: bool = False
         self.reflex_final_text: str = ""
@@ -1177,7 +1464,12 @@ class TurnActionLedger:
                 if isinstance(item, str) and item.strip():
                     requested_apps.add(normalize_app_id(item))
 
-        for wid in reversed(self.active_reflex_worker_ids()):
+        candidate_wids: list[str] = list(self.active_reflex_worker_ids())
+        for wid in self.steered_worker_ids:
+            if wid and wid not in candidate_wids:
+                candidate_wids.append(wid)
+
+        for wid in reversed(candidate_wids):
             try:
                 snap = controller.status(wid, tail=1)
             except Exception:  # noqa: BLE001
@@ -1233,6 +1525,27 @@ class TurnActionLedger:
     def render_context_note(self, controller: Any = None) -> str | None:
         """Render a compact transient summary (<=400 tokens) for System-2 context injection."""
         lines: list[str] = []
+        if self.steered_worker_ids:
+            live_steered: list[str] = []
+            for wid in self.steered_worker_ids:
+                if not wid:
+                    continue
+                if controller is not None:
+                    try:
+                        detail = controller.status(wid, tail=1)
+                        if str(detail.get("state") or "") in ("completed", "failed", "cancelled"):
+                            continue
+                    except Exception:  # noqa: BLE001
+                        continue
+                if wid not in live_steered:
+                    live_steered.append(wid)
+            if live_steered:
+                ids_str = ", ".join(live_steered)
+                lines.append(
+                    f"[Active computer worker(s) {ids_str} already steered in-flight with this "
+                    "instruction — do NOT stop them or spawn duplicate workers; coordinate or "
+                    "summarize as they progress]"
+                )
         if self.receipts:
             lines.append(
                 f"[Computer Dual-Process Ledger · turn={self.turn_id} gen={self.generation}]"
@@ -1503,6 +1816,8 @@ __all__ = [
     "DESKTOP_CONTEXT_TTL_S",
     "DESKTOP_PREWARM_STATUS_CAP_S",
     "DESKTOP_STATUS_CAP_S",
+    "DESKTOP_WARM_OBS_TIMEOUT_S",
+    "DESKTOP_WARM_OBS_TTL_S",
     "DesktopContextCache",
     "FrontmostContextSnapshot",
     "HEAD_START_CAP_S",
@@ -1523,6 +1838,7 @@ __all__ = [
     "SafetyVerdict",
     "SnapshotGrounding",
     "TurnActionLedger",
+    "WarmObservationSnapshot",
     "build_reflex_user_prompt",
     "classify_launch_track",
     "deterministic_ack_step",

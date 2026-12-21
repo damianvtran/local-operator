@@ -522,7 +522,23 @@ def test_key_phases_f21_f24_macos_refusal_and_drag_waypoints_receipt() -> None:
     with pytest.raises(ValueError):
         validate_action_for_observation(da_oob, obs)
 
-    # >32 waypoints rejected by schema.
+    # Long timeline drags (arbitrary duration_ms >= 0) and high waypoint counts succeed;
+    # only parsing-safety ceiling (MAX_DRAG_WAYPOINTS + 1) is rejected.
+    from local_operator.computer_use.protocol import MAX_DRAG_WAYPOINTS
+
+    long_drag = DragAction(
+        observation_id="obs1",
+        frame_id="fr1",
+        start_x=1,
+        start_y=1,
+        end_x=10,
+        end_y=10,
+        duration_ms=60_000,
+        waypoints=[Point(x=i % 200, y=i % 200) for i in range(200)],
+    )
+    assert long_drag.duration_ms == 60_000
+    assert long_drag.waypoints is not None and len(long_drag.waypoints) == 200
+
     with pytest.raises(ValidationError):
         DragAction(
             observation_id="obs1",
@@ -531,7 +547,7 @@ def test_key_phases_f21_f24_macos_refusal_and_drag_waypoints_receipt() -> None:
             start_y=1,
             end_x=10,
             end_y=10,
-            waypoints=[Point(x=i, y=i) for i in range(33)],
+            waypoints=[Point(x=i % 200, y=i % 200) for i in range(MAX_DRAG_WAYPOINTS + 1)],
         )
 
     receipt = Receipt(

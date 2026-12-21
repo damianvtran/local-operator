@@ -1586,12 +1586,22 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="status", blurb="Host status, permissions, displays, lease."),
             ToolDocOp(
                 op="apps",
-                blurb="List apps/windows or focus/launch.",
-                fields=("operation", "app_id", "window_id", "app_ids", "cursor_scope"),
+                blurb="List/focus/launch/move/resize/minimize/zoom/close.",
+                fields=(
+                    "operation",
+                    "app_id",
+                    "window_id",
+                    "x",
+                    "y",
+                    "width",
+                    "height",
+                    "app_ids",
+                    "cursor_scope",
+                ),
             ),
             ToolDocOp(
                 op="observe",
-                blurb="AX (ax, ax_diff), Vision OCR (ocr), or screenshot (include_ocr=True).",
+                blurb="AX (ax, ax_diff), OCR, or screenshot.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1607,7 +1617,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="ground",
-                blurb="Locate target (Vision OCR, fallback Jev/VLM); emits click_action.",
+                blurb="Locate target (OCR, fallback VLM); emits click_action.",
                 fields=(
                     "target_description",
                     "observation_id",
@@ -1623,12 +1633,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="act",
-                blurb="One action (auto-acquires input lease).",
+                blurb="One action (auto input lease; inline return_screenshot).",
                 fields=(
                     "app_id",
                     "window_id",
                     "action",
                     "settle",
+                    "return_diff",
+                    "return_screenshot",
                     "lease_id",
                     "app_ids",
                     "cursor_scope",
@@ -1642,6 +1654,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "window_id",
                     "actions",
                     "settle",
+                    "return_diff",
+                    "return_screenshot",
                     "lease_id",
                     "app_ids",
                     "cursor_scope",
@@ -1673,11 +1687,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                     "app_ids",
                 ),
             ),
-            ToolDocOp(op="record_stop", blurb="Stop and finalize MP4.", fields=("recording_id",)),
-            ToolDocOp(op="record_status", blurb="Recording stats/receipt."),
+            ToolDocOp(op="record_stop", blurb="Stop/finalize MP4.", fields=("recording_id",)),
+            ToolDocOp(op="record_status", blurb="Recording stats."),
             ToolDocOp(
                 op="worker_start",
-                blurb="Start worker (default background; lease_mode='input' for foreground).",
+                blurb="Start worker (default input; background=AX-only).",
                 fields=(
                     "goal",
                     "app_id",
@@ -1700,11 +1714,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 fields=("worker_id", "command", "instruction", "escalation_id"),
             ),
             ToolDocOp(
-                op="worker_stop", blurb="Cancel worker and release lease.", fields=("worker_id",)
+                op="worker_stop", blurb="Cancel worker/release lease.", fields=("worker_id",)
             ),
             ToolDocOp(
                 op="ask_executive",
-                blurb="Worker-only: release lease and pause for Executive answer.",
+                blurb="Worker-only: pause for Executive answer.",
                 fields=("question", "context_summary"),
             ),
         ),
@@ -1712,26 +1726,22 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "Actions:\n"
             '- ax_action: {"kind":"ax_action","observation_id":"...","ref":"e1",'
             '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}\n'
-            '- click/double_click: {"kind":"click"|"double_click","observation_id":"...",'
-            '"frame_id":"...","x":int,"y":int}\n'
-            '- type: {"kind":"type","observation_id":"...","text":"..."}\n'
-            '- key: {"kind":"key","observation_id":"...","keys":["meta","k"]} (never cmd)\n'
-            '- scroll: {"kind":"scroll","observation_id":"...","frame_id":"...",'
-            '"x":int,"y":int,"delta_x":0,"delta_y":-3}\n'
-            '- drag: {"kind":"drag","observation_id":"...","frame_id":"...",'
-            '"start_x":0,"start_y":0,"end_x":10,"end_y":10}\n'
-            '- wait: {"kind":"wait","observation_id":"...","duration_ms":250}\n'
-            '- wait_until: {"kind":"wait_until","observation_id":"...",'
-            '"until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop",'
-            '"match":"..."}\n'
+            "- click|double_click|triple_click|hover|mouse_down|mouse_up: "
+            '{"kind":"...","observation_id":"...","frame_id":"...","x":0,"y":0}\n'
+            '- type/key: {"kind":"type","text":"..."} | '
+            '{"kind":"key","keys":["meta","k"]} (no cmd)\n'
+            '- scroll/drag: {"kind":"scroll","x":0,"y":0,"delta_x":0,"delta_y":-3} | '
+            '{"kind":"drag","start_x":0,"start_y":0,"end_x":10,"end_y":10,"duration_ms":500}\n'
+            '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
+            '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
+            '|"visual_change"|"motion_stop"}\n'
             "Rules: Never bypass browser denials. Foreground calls auto-acquire input lease; "
-            "cursor_scope='desktop' switches apps seamlessly. Background needs background_ax "
-            "(AX press/set_value & waits only; app-only). Multi-app recording: "
-            "record_start(scope='display', record_events=True) -> drive with "
-            "cursor_scope='desktop' -> record_stop(). On window_off_space, focus app or "
-            "record_start(scope='display'). User blocklist (`Settings -> Computer` / "
-            "`lop computer blocklist`) and hard deny-list (SecurityAgent, Keychain, "
-            "System Settings, Passwords, TCC/UAC/polkit, secure fields) apply; `app_ids` narrows."
+            "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame "
+            "(deduped if unchanged). hover/mouse_down/mouse_up default settle='none'. "
+            "Background needs background_ax (AX press/set_value & waits only). Ordinary System "
+            "Settings panes allowed; Privacy/TCC/Passwords/Touch ID/FileVault/Users & Groups, "
+            "SecurityAgent, Keychain, password vaults, UAC/polkit, secure fields, and user "
+            "blocklist are denied; `app_ids` narrows."
         ),
     ),
     # -- overview -----------------------------------------------------------

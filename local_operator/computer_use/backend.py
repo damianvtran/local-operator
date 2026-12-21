@@ -49,6 +49,8 @@ from local_operator.computer_use.protocol import (
     HEADER_SESSION_KEY,
     MAX_LEASE_TTL_S,
     PROTO_VERSION,
+    AppsOperation,
+    AppsParams,
     CaptureStreamConfig,
     ComputerAction,
     CursorMode,
@@ -62,6 +64,8 @@ from local_operator.computer_use.protocol import (
     LeaseInfo,
     LeaseMode,
     LeaseUpdateAction,
+    MouseDownAction,
+    MouseUpAction,
     Observation,
     ObserveFormat,
     ObserveMode,
@@ -76,6 +80,9 @@ from local_operator.computer_use.protocol import (
     RpcSuccessResponse,
     SettleMode,
     Target,
+    TripleClickAction,
+    WaitAction,
+    WaitUntilAction,
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
@@ -101,7 +108,34 @@ HEALTH_RETRY_TIMEOUT_S = 5.0
 HEALTH_RETRY_BACKOFF_S = 0.5
 HEALTH_CACHE_TTL_S = 5.0
 DEFAULT_CALL_TIMEOUT_S = 30.0
+DEFAULT_BATCH_TIMEOUT_S = 60.0
+ACTION_TIMEOUT_HEADROOM_S = 15.0
 LAUNCH_READY_TIMEOUT_S = 8.0
+
+
+def compute_actions_rpc_timeout_s(
+    actions: Sequence[ComputerAction],
+    *,
+    base_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+) -> float:
+    """Scale ``/act`` / ``/batch`` RPC timeout above declared blocking/wait durations.
+
+    Adds :data:`ACTION_TIMEOUT_HEADROOM_S` (15 s) headroom over the sum of
+    declared ``DragAction.duration_ms``, ``WaitAction.duration_ms``, and
+    ``WaitUntilAction.timeout_ms`` so long drags, waits, and large batches do
+    not trip the default 30 s / 60 s HTTP client timeout.
+    """
+    total_ms = 0
+    for act in actions:
+        if isinstance(act, DragAction):
+            total_ms += max(0, int(act.duration_ms))
+        elif isinstance(act, WaitAction):
+            total_ms += max(0, int(act.duration_ms))
+        elif isinstance(act, WaitUntilAction):
+            total_ms += max(0, int(act.timeout_ms))
+    return max(float(base_timeout_s), (total_ms / 1000.0) + ACTION_TIMEOUT_HEADROOM_S)
+
+
 PROBE_CLI_FLAG = "--lo-computer-probe"
 PROBE_MARKER = "LOCAL_OPERATOR_COMPUTER_PROBE "
 
@@ -787,17 +821,23 @@ def _record_identity(record: ComputerHostState) -> tuple[int, int, str, str]:
     return (record.pid, record.port, record.instance_id, record.session_key)
 
 
+#: Mutating ``/apps`` operations that change desktop focus or window state.
+_WINDOW_MUTATING_APPS_OPS: frozenset[str] = frozenset(
+    {"focus", "launch", "move", "resize", "minimize", "zoom", "close"}
+)
+
+
 def _is_mutating(endpoint: str, params: Mapping[str, Any]) -> bool:
     if endpoint in _MUTATING_ENDPOINTS:
         return True
-    if endpoint == "/apps" and params.get("operation") in ("focus", "launch"):
+    if endpoint == "/apps" and params.get("operation") in _WINDOW_MUTATING_APPS_OPS:
         return True
     return False
 
 
 def _shows_cursor(endpoint: str, params: Mapping[str, Any]) -> bool:
     return endpoint in ("/act", "/batch", "/observe") or (
-        endpoint == "/apps" and params.get("operation") in ("launch", "focus")
+        endpoint == "/apps" and params.get("operation") in _WINDOW_MUTATING_APPS_OPS
     )
 
 
@@ -835,6 +875,10 @@ def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
         payload.pop("simultaneous", None)
     if isinstance(action, DragAction) and payload.get("cancel") is False:
         payload.pop("cancel", None)
+    if isinstance(action, (TripleClickAction, MouseDownAction, MouseUpAction)) and not payload.get(
+        "modifiers"
+    ):
+        payload.pop("modifiers", None)
     return payload
 
 
@@ -1520,20 +1564,30 @@ class ComputerHostClient:
     async def apps(
         self,
         *,
-        operation: str,
+        operation: AppsOperation | str,
         session_id: str,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         target: Target | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"operation": operation}
-        if target is not None:
-            params["target"] = target.model_dump(mode="json", exclude_none=True)
+        validated = AppsParams(
+            operation=operation,  # type: ignore[arg-type]
+            target=target,
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+        )
+        params: dict[str, Any] = validated.model_dump(mode="json", exclude_none=True)
         return await self.call(
             "/apps",
             params,
@@ -1626,15 +1680,21 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        return_screenshot: bool = False,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
-        timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+        timeout_s: float | None = None,
     ) -> Receipt:
         self._validate_actions_for_host([action])
+        effective_timeout_s = (
+            compute_actions_rpc_timeout_s([action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S)
+            if timeout_s is None
+            else timeout_s
+        )
         params: dict[str, Any] = {
             "action": _serialize_action_for_host(action),
             "settle": settle,
@@ -1643,6 +1703,8 @@ class ComputerHostClient:
             params["target"] = target.model_dump(mode="json", exclude_none=True)
         if return_diff:
             params["return_diff"] = True
+        if return_screenshot:
+            params["return_screenshot"] = True
         raw = await self.call(
             "/act",
             params,
@@ -1653,7 +1715,7 @@ class ComputerHostClient:
             worker_id=worker_id,
             lease_id=lease_id,
             auto_start=auto_start,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout_s,
         )
         return Receipt.model_validate(raw)
 
@@ -1665,15 +1727,21 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        return_screenshot: bool = False,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         self._validate_actions_for_host(actions)
+        effective_timeout_s = (
+            compute_actions_rpc_timeout_s(actions, base_timeout_s=DEFAULT_BATCH_TIMEOUT_S)
+            if timeout_s is None
+            else timeout_s
+        )
         params: dict[str, Any] = {
             "actions": [_serialize_action_for_host(a) for a in actions],
             "settle": settle,
@@ -1682,6 +1750,8 @@ class ComputerHostClient:
             params["target"] = target.model_dump(mode="json", exclude_none=True)
         if return_diff:
             params["return_diff"] = True
+        if return_screenshot:
+            params["return_screenshot"] = True
         return await self.call(
             "/batch",
             params,
@@ -1692,7 +1762,7 @@ class ComputerHostClient:
             worker_id=worker_id,
             lease_id=lease_id,
             auto_start=auto_start,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout_s,
         )
 
     async def lease_acquire(

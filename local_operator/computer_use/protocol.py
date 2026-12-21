@@ -41,17 +41,25 @@ from pydantic import (
 
 from local_operator.evaluation import protocol as eval_protocol
 from local_operator.evaluation.protocol import (
-    MAX_BATCH_SIZE,
     MAX_COORDINATE,
-    MAX_DRAG_MS,
     MAX_ENVELOPE_BYTES,
     MAX_SCROLL_DELTA,
     MAX_TEXT_LENGTH,
-    MAX_WAIT_MS,
     Coordinate,
     Identifier,
     MouseButton,
 )
+
+#: Live desktop drag duration is unbounded above (``duration_ms >= 0``),
+#: bounded naturally by active leases and user/turn cancellation rather than an
+#: artificial wall. Kept separate from ``evaluation.protocol.MAX_DRAG_MS`` (5 s)
+#: so sealed OSWorld benchmark adapters stay unchanged.
+MAX_DRAG_MS: int | None = None
+#: Live desktop batch ceiling (DoS safety without blocking long multi-step runs).
+MAX_BATCH_SIZE = 1024
+#: Live desktop wait ceiling reference (``WaitAction`` / ``WaitUntilAction``
+#: accept any ``>= 0`` ms, bounded naturally by lease/cancellation/RPC timeout).
+MAX_WAIT_MS = 3_600_000
 
 PROTO_VERSION = 1
 
@@ -80,6 +88,17 @@ ObserveMode: TypeAlias = Literal[
 ]
 ObserveFormat: TypeAlias = Literal["png", "jpeg"]
 KeyPhase: TypeAlias = Literal["press", "down", "up"]
+ModifierKey: TypeAlias = Literal["ctrl", "alt", "shift", "meta"]
+AppsOperation: TypeAlias = Literal[
+    "list",
+    "focus",
+    "launch",
+    "move",
+    "resize",
+    "minimize",
+    "zoom",
+    "close",
+]
 LeaseUpdateAction: TypeAlias = Literal["renew", "pause_stream", "resume_stream"]
 AxOp: TypeAlias = Literal["press", "set_value", "focus", "show_menu", "raise"]
 WaitUntilKind: TypeAlias = Literal[
@@ -97,7 +116,8 @@ RecordingStatus: TypeAlias = Literal[
 
 #: Function keys ``f21``–``f24`` have no CGKeyCode on macOS (darwin) hosts.
 MACOS_UNSUPPORTED_KEYS: frozenset[str] = frozenset({"f21", "f22", "f23", "f24"})
-MAX_DRAG_WAYPOINTS = 32
+#: Generous OOM/DoS parsing bound for curved/freehand drag paths.
+MAX_DRAG_WAYPOINTS = 4096
 MAX_LEASE_TTL_S = 300
 CursorScope: TypeAlias = Literal["app", "desktop"]
 CursorMode: TypeAlias = Literal[
@@ -512,6 +532,34 @@ class CaptureStreamConfig(_WireModel):
     display_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class AppsParams(_WireModel):
+    """Validated parameters for ``POST /apps`` including window management ops."""
+
+    operation: AppsOperation = "list"
+    target: Target | None = None
+    x: int | None = None
+    y: int | None = None
+    width: int | None = Field(default=None, gt=0)
+    height: int | None = Field(default=None, gt=0)
+
+    @field_validator("x", "y", "width", "height", mode="before")
+    @classmethod
+    def _reject_bool_window_ints(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("window geometry coordinate/dimension must be an integer, not a bool")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_window_op_requirements(self) -> Self:
+        if self.operation != "list" and self.target is None:
+            raise ValueError(f"apps operation={self.operation!r} requires target")
+        if self.operation == "move" and (self.x is None or self.y is None):
+            raise ValueError("apps operation='move' requires x and y")
+        if self.operation == "resize" and (self.width is None or self.height is None):
+            raise ValueError("apps operation='resize' requires positive width and height")
+        return self
+
+
 class ObserveParams(_WireModel):
     """Validated parameters for ``POST /observe`` including display/crop/JPEG/HFR bursts."""
 
@@ -519,7 +567,7 @@ class ObserveParams(_WireModel):
     mode: ObserveMode = "ax"
     base_observation_id: str | None = None
     max_depth: int | None = Field(default=None, ge=1, le=64)
-    line_budget: int | None = Field(default=None, ge=1, le=4000)
+    line_budget: int | None = Field(default=None, ge=1, le=16_000)
     scale: float | None = Field(default=None, gt=0.0, le=4.0)
     display_id: str | None = Field(default=None, min_length=1, max_length=128)
     crop: Rect | None = None
@@ -635,6 +683,13 @@ class Receipt(_WireModel):
     details: dict[str, Any] = Field(default_factory=dict)
     drag_path_receipt: DragPathReceipt | None = None
     post_observation: Observation | None = None
+    screenshot: Frame | None = None
+    frame_id: str | None = None
+    screenshot_unchanged: bool = False
+
+
+#: Descriptive alias for :class:`Receipt` used by callers inspecting ``/act`` results.
+ActionReceipt = Receipt
 
 
 class BatchResult(_WireModel):
@@ -643,6 +698,10 @@ class BatchResult(_WireModel):
     failed_index: int | None = Field(default=None, ge=0)
     remaining: int = Field(ge=0)
     post_observation: Observation | None = None
+    observation_id: str | None = None
+    screenshot: Frame | None = None
+    frame_id: str | None = None
+    screenshot_unchanged: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +808,7 @@ class DragAction(eval_protocol.DragAction):
 
     waypoints: list[Point] | None = Field(default=None, max_length=MAX_DRAG_WAYPOINTS)
     cancel: bool = False
+    duration_ms: int = Field(default=500, ge=0)
 
     @field_validator("waypoints", mode="before")
     @classmethod
@@ -848,9 +908,9 @@ class PasteTextAction(eval_protocol.PasteTextAction):
 
 
 class WaitAction(eval_protocol.WaitAction):
-    """Bounded sleep (0..60000 ms) extending :class:`evaluation.protocol.WaitAction`."""
+    """Sleep (``>= 0`` ms, bounded naturally by lease/cancellation) extending ``WaitAction``."""
 
-    duration_ms: int = Field(ge=0, le=MAX_WAIT_MS)
+    duration_ms: int = Field(ge=0)
 
 
 class AxAction(_WireModel):
@@ -878,12 +938,111 @@ class WaitUntilAction(_WireModel):
     match: str | None = Field(default=None, max_length=1024)
     region: Rect | None = None
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
-    timeout_ms: int = Field(default=5_000, ge=50, le=MAX_WAIT_MS)
+    timeout_ms: int = Field(default=5_000, ge=0)
+
+    @field_validator("timeout_ms", mode="before")
+    @classmethod
+    def _reject_bool_timeout_ms(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("timeout_ms must be a non-negative integer, not bool")
+        return value
+
+
+def _validate_strict_coord(value: Any) -> Any:
+    """Reject booleans and non-integer floats on live pointer coordinates."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"coordinate must be an integer, got {type(value).__name__}")
+    return value
+
+
+class HoverAction(_WireModel):
+    """Move the pointer over ``(x, y)`` without clicking (reveals tooltips/handles)."""
+
+    kind: Literal["hover"] = "hover"
+    observation_id: Identifier
+    frame_id: Identifier
+    x: Coordinate
+    y: Coordinate
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _strict_int_coords(cls, value: Any) -> Any:
+        return _validate_strict_coord(value)
+
+
+class TripleClickAction(_WireModel):
+    """Triple-click pointer action (e.g. select line/paragraph or timeline clip)."""
+
+    kind: Literal["triple_click"] = "triple_click"
+    observation_id: Identifier
+    frame_id: Identifier
+    x: Coordinate
+    y: Coordinate
+    button: MouseButton = "left"
+    modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _strict_int_coords(cls, value: Any) -> Any:
+        return _validate_strict_coord(value)
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> list[str]:
+        return list(_normalize_modifiers(value))
+
+
+class MouseDownAction(_WireModel):
+    """Press and hold a mouse button at ``(x, y)`` until a matching ``mouse_up``."""
+
+    kind: Literal["mouse_down"] = "mouse_down"
+    observation_id: Identifier
+    frame_id: Identifier
+    x: Coordinate
+    y: Coordinate
+    button: MouseButton = "left"
+    modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _strict_int_coords(cls, value: Any) -> Any:
+        return _validate_strict_coord(value)
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> list[str]:
+        return list(_normalize_modifiers(value))
+
+
+class MouseUpAction(_WireModel):
+    """Release a mouse button at ``(x, y)`` after a ``mouse_down``."""
+
+    kind: Literal["mouse_up"] = "mouse_up"
+    observation_id: Identifier
+    frame_id: Identifier
+    x: Coordinate
+    y: Coordinate
+    button: MouseButton = "left"
+    modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _strict_int_coords(cls, value: Any) -> Any:
+        return _validate_strict_coord(value)
+
+    @field_validator("modifiers", mode="before")
+    @classmethod
+    def _validate_computer_modifiers(cls, value: Any) -> list[str]:
+        return list(_normalize_modifiers(value))
 
 
 ComputerAction: TypeAlias = Annotated[
     ClickAction
     | DoubleClickAction
+    | TripleClickAction
+    | HoverAction
+    | MouseDownAction
+    | MouseUpAction
     | DragAction
     | ScrollAction
     | TypeAction
@@ -896,6 +1055,26 @@ ComputerAction: TypeAlias = Annotated[
 ]
 
 ACTION_ADAPTER: TypeAdapter[ComputerAction] = TypeAdapter(ComputerAction)
+
+
+class ActParams(_WireModel):
+    """Validated parameters for ``POST /act``."""
+
+    action: ComputerAction
+    target: Target | None = None
+    settle: SettleMode = "change"
+    return_diff: bool = False
+    return_screenshot: bool = False
+
+
+class BatchParams(_WireModel):
+    """Validated parameters for ``POST /batch``."""
+
+    actions: tuple[ComputerAction, ...] = Field(min_length=1, max_length=MAX_BATCH_SIZE)
+    target: Target | None = None
+    settle: SettleMode = "change"
+    return_diff: bool = False
+    return_screenshot: bool = False
 
 
 def validate_action(data: Any) -> ComputerAction:
@@ -916,7 +1095,19 @@ def validate_action_for_observation(
             f"action observation_id {action.observation_id!r} does not match "
             f"current observation {observation.observation_id!r}"
         )
-    if isinstance(action, (ClickAction, DoubleClickAction, DragAction, ScrollAction)):
+    if isinstance(
+        action,
+        (
+            ClickAction,
+            DoubleClickAction,
+            TripleClickAction,
+            HoverAction,
+            MouseDownAction,
+            MouseUpAction,
+            DragAction,
+            ScrollAction,
+        ),
+    ):
         candidate_frames = ([observation.frame] if observation.frame is not None else []) + [
             unwrap_stream_frame(item) for item in (observation.frames or ())
         ]
@@ -1168,9 +1359,14 @@ __all__ = [
     "MAX_WAIT_MS",
     "PROTO_VERSION",
     "REF_PATTERN",
+    "ActParams",
+    "ActionReceipt",
     "App",
+    "AppsOperation",
+    "AppsParams",
     "AxAction",
     "AxOp",
+    "BatchParams",
     "BatchResult",
     "CaptureStreamConfig",
     "ClickAction",
@@ -1193,6 +1389,7 @@ __all__ = [
     "FrameGeometry",
     "HealthResponse",
     "HostStatusResult",
+    "HoverAction",
     "Identifier",
     "InvocationSource",
     "KeyAction",
@@ -1202,7 +1399,10 @@ __all__ = [
     "LeaseParams",
     "LeaseUpdateAction",
     "LeaseUpdateParams",
+    "ModifierKey",
     "MouseButton",
+    "MouseDownAction",
+    "MouseUpAction",
     "Node",
     "ObserveFormat",
     "ObserveParams",
@@ -1234,6 +1434,7 @@ __all__ = [
     "SettleMode",
     "Target",
     "Tree",
+    "TripleClickAction",
     "TypeAction",
     "VoiceLatencyMetrics",
     "WaitAction",

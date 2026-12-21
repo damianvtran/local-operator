@@ -68,8 +68,6 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.apple.ctkahp",  # CryptoTokenKit "Smartcard Agent" (token PIN prompt)
         "com.apple.tcc",
         "com.apple.usernotificationcenter",
-        "com.apple.systempreferences",
-        "com.apple.systemsettings",
         "com.apple.localauthentication.uiagent",
         "com.apple.localauthenticationremoteservice",
         "com.apple.coreauthui",
@@ -84,6 +82,9 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "com.dashlane.dashlane",
         "com.dashlane.dashlanephonefinal",
         "org.keepassxc.keepassxc",
+        "com.nordpass.macos",
+        "ch.protonmail.pass",
+        "me.proton.pass",
         # --- All platforms: the companion's own permission/approval controls ---
         "com.local-operator.computer",
         "com.local-operator.computer.hotkey-helper",
@@ -109,6 +110,12 @@ HARD_DENIED_APP_IDS: frozenset[str] = frozenset(
         "lastpass.exe",
         "dashlane",
         "dashlane.exe",
+        "nordpass",
+        "nordpass.exe",
+        "protonpass",
+        "protonpass.exe",
+        "proton pass",
+        "proton pass.exe",
         "authy",
         "authy.exe",
         "yubico authenticator",
@@ -175,8 +182,13 @@ HARD_DENIED_APP_PREFIXES: tuple[str, ...] = (
     "org.keepassxc.",
     "com.lastpass.",
     "com.dashlane.",
+    "com.nordpass.",
+    "ch.protonmail.pass.",
+    "me.proton.pass.",
     "com.authy.",
     "com.yubico.",
+    # Companion self-protection (main app plus any bundled helpers)
+    "com.local-operator.computer.",
     # Linux polkit / pinentry
     "org.freedesktop.policykit.",
     "pinentry-",
@@ -192,6 +204,45 @@ HARD_DENIED_ROLES: frozenset[str] = frozenset(
         "password_text",
         "passwordbox",
     }
+)
+
+#: macOS System Settings / System Preferences bundle identifiers (lowercased).
+#:
+#: Ordinary System Settings panes (Appearance, Displays, Desktop & Dock, Sound,
+#: Wi-Fi, Bluetooth, Keyboard, Trackpad, Notifications, Wallpaper, Battery,
+#: Focus, General, Date & Time, Language & Region, etc.) are allowed through
+#: normal computer control. Only security/TCC/credential panes listed in
+#: :data:`SENSITIVE_SYSTEM_SETTINGS_PANES` remain hard-denied, and operators
+#: can still voluntarily block System Settings via the user block list.
+SYSTEM_SETTINGS_APP_IDS: frozenset[str] = frozenset(
+    {
+        "com.apple.systempreferences",
+        "com.apple.systemsettings",
+    }
+)
+
+#: Case-insensitive window/pane title substrings for security, TCC, and
+#: credential panes inside macOS System Settings that remain non-overridable.
+SENSITIVE_SYSTEM_SETTINGS_PANES: tuple[str, ...] = (
+    "privacy & security",
+    "privacy and security",
+    "security & privacy",
+    "security and privacy",
+    "accessibility",
+    "screen & system audio recording",
+    "screen and system audio recording",
+    "screen recording",
+    "input monitoring",
+    "full disk access",
+    "touch id & password",
+    "touch id and password",
+    "touch id",
+    "passwords",
+    "filevault",
+    "lock screen",
+    "login password",
+    "users & groups",
+    "users and groups",
 )
 
 #: Window titles indicating OS consent / credential sheets that must never be
@@ -412,6 +463,27 @@ def is_hard_denied_window_title(window_title: str | None) -> bool:
     if not window_title:
         return False
     return _HARD_DENIED_TITLE_RE.search(window_title) is not None
+
+
+def is_sensitive_system_settings_pane(app_id: str, window_title: str | None) -> bool:
+    """Return True if ``app_id`` is System Settings showing a security/TCC/credential pane.
+
+    Ordinary panes (Desktop & Dock, Appearance, Displays, Sound, Wi-Fi,
+    Bluetooth, Keyboard, Trackpad, Notifications, Wallpaper, Battery, Focus,
+    General, Date & Time, Language & Region, etc.) return ``False`` so models
+    can automate them normally without task-specific overrides.
+    """
+    if not isinstance(app_id, str) or not window_title:
+        return False
+    if has_forbidden_app_id_chars(app_id) or len(app_id) > MAX_APP_ID_LENGTH:
+        return False
+    forms = _app_id_match_forms(app_id)
+    if not any(form in SYSTEM_SETTINGS_APP_IDS for form in forms):
+        return False
+    normalized_title = " ".join(window_title.strip().lower().split())
+    if not normalized_title:
+        return False
+    return any(pane in normalized_title for pane in SENSITIVE_SYSTEM_SETTINGS_PANES)
 
 
 class PolicyFile(BaseModel):
@@ -728,6 +800,17 @@ class ComputerPolicyStore:
                 app_id=norm_app,
             )
 
+        if is_sensitive_system_settings_pane(norm_app, window_title):
+            return PolicyDecision(
+                allowed=False,
+                code=ErrorCode.HARD_DENIED_SURFACE,
+                reason=(
+                    f"target System Settings pane {window_title!r} is a protected "
+                    "security, privacy, or credential surface and cannot be automated."
+                ),
+                app_id=norm_app,
+            )
+
         if is_hard_denied_node(node):
             return PolicyDecision(
                 allowed=False,
@@ -795,6 +878,8 @@ class ComputerPolicyStore:
     # Concise aliases shared across CLI, Desktop API routes, and tool callers.
     evaluate = evaluate_target
     check_target = evaluate_target
+    evaluate_observation = evaluate_target
+    evaluate_input = evaluate_target
 
 
 __all__ = [
@@ -803,6 +888,8 @@ __all__ = [
     "HARD_DENIED_ROLES",
     "MAX_APP_ID_LENGTH",
     "POLICY_FILENAME",
+    "SENSITIVE_SYSTEM_SETTINGS_PANES",
+    "SYSTEM_SETTINGS_APP_IDS",
     "ComputerPolicyStore",
     "PolicyDecision",
     "PolicyError",
@@ -812,6 +899,7 @@ __all__ = [
     "is_hard_denied_app",
     "is_hard_denied_node",
     "is_hard_denied_window_title",
+    "is_sensitive_system_settings_pane",
     "normalize_app_id",
     "validate_app_id",
 ]

@@ -51,9 +51,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
+    DEFAULT_BATCH_TIMEOUT_S,
+    DEFAULT_CALL_TIMEOUT_S,
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
+    compute_actions_rpc_timeout_s,
 )
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
@@ -69,11 +72,14 @@ from local_operator.computer_use.policy import (
     normalize_app_id,
 )
 from local_operator.computer_use.protocol import (
+    MAX_BATCH_SIZE,
+    AppsOperation,
     AxAction,
     CaptureStreamConfig,
     ComputerAction,
     CoordinateSpace,
     CursorScope,
+    DragAction,
     ErrorCode,
     Frame,
     FrameGeometry,
@@ -89,6 +95,7 @@ from local_operator.computer_use.protocol import (
     StreamFrameItem,
     Target,
     Tree,
+    WaitAction,
     apply_tree_diff,
     has_forbidden_app_id_chars,
     unwrap_stream_frame,
@@ -117,6 +124,7 @@ from local_operator.computer_use.recording import (
 from local_operator.computer_use.system1 import VisualGroundingResult
 from local_operator.computer_use.worker import (
     DEFAULT_WORKER_MAX_STEPS,
+    MAX_WORKER_MAX_STEPS,
     WORKER_ALLOWED_COMPUTER_OPS,
     CachedFrame,
     ComputerLease,
@@ -171,6 +179,11 @@ READ_ONLY_OPS: frozenset[str] = frozenset(
     }
 )
 
+#: Mutating ``apps`` operations that change desktop focus or window state.
+_WINDOW_MUTATING_APPS_OPS: frozenset[str] = frozenset(
+    {"focus", "launch", "move", "resize", "minimize", "zoom", "close"}
+)
+
 #: Default TTL (seconds) for auto-acquired / auto-switched direct foreground
 #: ``input`` leases when ``params.ttl_s`` is omitted. Swift's 30s default
 #: expires during ordinary LLM turns or browser loads; 120s stays well inside
@@ -192,14 +205,19 @@ class ComputerParams(BaseModel):
 
     op: ComputerOp = Field(description="Operation to perform.")
     # Target / apps fields
-    operation: Literal["list", "focus", "launch"] | None = Field(
-        default=None, description="apps: list, focus, or launch."
+    operation: AppsOperation | None = Field(
+        default=None,
+        description="apps: list, focus, launch, move, resize, minimize, zoom, or close.",
     )
     app_id: str | None = Field(
         default=None,
         description="Target app bundle/process id.",
     )
     window_id: str | None = Field(default=None, description="Window id within app_id.")
+    x: int | None = Field(default=None, description="Window x coordinate (apps move).")
+    y: int | None = Field(default=None, description="Window y coordinate (apps move).")
+    width: int | None = Field(default=None, gt=0, description="Window width px (apps resize).")
+    height: int | None = Field(default=None, gt=0, description="Window height px (apps resize).")
     # Observe / lease fields
     mode: str | None = Field(
         default=None,
@@ -209,7 +227,7 @@ class ComputerParams(BaseModel):
         default=None, description="Base observation_id for ax_diff."
     )
     max_depth: int | None = Field(default=None, ge=1, le=64, description="AX traversal depth.")
-    line_budget: int | None = Field(default=None, ge=1, le=4000, description="AX line budget.")
+    line_budget: int | None = Field(default=None, ge=1, le=16_000, description="AX line budget.")
     scale: float | None = Field(default=None, gt=0.0, le=4.0, description="Screenshot scale.")
     display_id: str | None = Field(
         default=None, min_length=1, max_length=128, description="Target display id (observe)."
@@ -263,6 +281,10 @@ class ComputerParams(BaseModel):
         default=False,
         description="Include post-action AX diff (act/batch).",
     )
+    return_screenshot: bool = Field(
+        default=False,
+        description="Include post-action screenshot inline (act/batch).",
+    )
     # Permissions guide
     permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
         default=None, description="Permission name (permissions_guide)."
@@ -274,7 +296,7 @@ class ComputerParams(BaseModel):
         description="Narrowing-only app_id scope.",
     )
     max_steps: int | None = Field(
-        default=None, ge=1, le=200, description="Step cap (worker_start)."
+        default=None, ge=1, le=MAX_WORKER_MAX_STEPS, description="Step cap (worker_start)."
     )
     worker_id: str | None = Field(default=None, description="Target worker id.")
     from_step: int | None = Field(default=None, ge=0, description="Trajectory start step.")
@@ -365,7 +387,9 @@ class ComputerParams(BaseModel):
         description="Active recording id (record_stop).",
     )
 
-    @field_validator("fps", "max_width", "timeout_s", "max_bytes", mode="before")
+    @field_validator(
+        "fps", "max_width", "timeout_s", "max_bytes", "x", "y", "width", "height", mode="before"
+    )
     @classmethod
     def _reject_bool_recording_ints(cls, value: Any) -> Any:
         # Pydantic v2 coerces bool to int (True -> 1) on non-strict int fields;
@@ -626,11 +650,15 @@ def _decode_frame_to_image_content(
 def _strip_frame_b64(payload: dict[str, Any]) -> dict[str, Any]:
     """Never return raw base64 screenshot strings in tool text or details."""
     cleaned = dict(payload)
-    frame = cleaned.get("frame")
-    if isinstance(frame, Mapping) and "data_b64" in frame:
-        fcopy = dict(frame)
-        fcopy.pop("data_b64", None)
-        cleaned["frame"] = fcopy
+    for key in ("frame", "screenshot"):
+        frame = cleaned.get(key)
+        if isinstance(frame, Mapping) and "data_b64" in frame:
+            fcopy = dict(frame)
+            fcopy.pop("data_b64", None)
+            cleaned[key] = fcopy
+    post_obs = cleaned.get("post_observation")
+    if isinstance(post_obs, Mapping):
+        cleaned["post_observation"] = _strip_frame_b64(dict(post_obs))
     frames = cleaned.get("frames")
     if isinstance(frames, list):
         cleaned_frames: list[Any] = []
@@ -696,26 +724,64 @@ def _cache_merged_observation(
     *,
     fallback_base_id: str | None = None,
 ) -> Observation:
-    """Merge ``ax_diff`` trees onto their cached base tree before caching.
+    """Merge ``ax_diff`` trees and preserve existing same-ID metadata before caching.
 
     Preserves surviving element refs AND unchanged ``AXSecureTextField`` /
-    ``redacted=True`` nodes across incremental diff observations.
+    ``redacted=True`` nodes across incremental diff observations as well as
+    companion ``return_diff=True`` + ``return_screenshot=True`` combinations
+    that cache a screenshot payload under the same ``observation_id``.
     """
     merged = observation
+    existing_obs: Observation | None = None
+    existing_raw = controller.get_cached_observation(observation.observation_id)
+    if existing_raw is not None:
+        try:
+            existing_obs = Observation.model_validate(existing_raw)
+        except ValidationError:
+            existing_obs = None
+
     if observation.tree is not None and observation.tree.kind == "diff":
         base_id = observation.tree.base_observation_id or fallback_base_id
         base_raw = controller.get_cached_observation(base_id) if base_id else None
+        base_obs: Observation | None = None
         if base_raw is not None:
             try:
                 base_obs = Observation.model_validate(base_raw)
             except ValidationError:
                 base_obs = None
-            if base_obs is not None and base_obs.tree is not None:
-                merged_tree = apply_tree_diff(base_obs.tree, observation.tree)
-                updates: dict[str, Any] = {"tree": merged_tree}
-                if observation.target is None and base_obs.target is not None:
-                    updates["target"] = base_obs.target
-                merged = observation.model_copy(update=updates)
+        if base_obs is not None and base_obs.tree is not None:
+            merged_tree = apply_tree_diff(base_obs.tree, observation.tree)
+            updates: dict[str, Any] = {"tree": merged_tree}
+            if observation.target is None and base_obs.target is not None:
+                updates["target"] = base_obs.target
+            merged = observation.model_copy(update=updates)
+        elif (
+            existing_obs is not None
+            and existing_obs.tree is not None
+            and existing_obs.tree.kind == "full"
+        ):
+            merged = observation.model_copy(update={"tree": existing_obs.tree})
+
+    if existing_obs is not None:
+        preserve: dict[str, Any] = {}
+        if merged.tree is None and existing_obs.tree is not None:
+            preserve["tree"] = existing_obs.tree
+        if merged.target is None and existing_obs.target is not None:
+            preserve["target"] = existing_obs.target
+        if merged.frame is None and existing_obs.frame is not None:
+            preserve["frame"] = existing_obs.frame
+        if not merged.frames and existing_obs.frames:
+            preserve["frames"] = existing_obs.frames
+        if merged.ocr_blocks is None and existing_obs.ocr_blocks is not None:
+            preserve["ocr_blocks"] = existing_obs.ocr_blocks
+            if merged.ocr_latency_ms is None and existing_obs.ocr_latency_ms is not None:
+                preserve["ocr_latency_ms"] = existing_obs.ocr_latency_ms
+        if not merged.window_title and existing_obs.window_title:
+            preserve["window_title"] = existing_obs.window_title
+        if existing_obs.secure_input and not merged.secure_input:
+            preserve["secure_input"] = True
+        if preserve:
+            merged = merged.model_copy(update=preserve)
 
     merged_clean = _strip_frame_b64(merged.model_dump(mode="json"))
     controller.remember_observation(merged_clean)
@@ -1055,7 +1121,7 @@ class _OpContext:
         if lease.cursor_scope != "desktop" or self.cursor_scope != "desktop":
             return False
         is_foreground_op = params.op in ("act", "batch") or (
-            params.op == "apps" and (params.operation or "list") in ("focus", "launch")
+            params.op == "apps" and (params.operation or "list") in _WINDOW_MUTATING_APPS_OPS
         )
         if not is_foreground_op:
             return False
@@ -1105,8 +1171,12 @@ class _OpContext:
         # never a sibling's replacement or the worker assignment.
         if self.worker_record is not None:
             if _same_lease(self.worker_record.lease, self.lease):
+                if self.lease is not None:
+                    self.controller.stop_cursor_heartbeat(self.lease.lease_id)
                 self.worker_record.lease = None
         elif _same_lease(self.controller.direct_lease, self.lease):
+            if self.lease is not None:
+                self.controller.stop_cursor_heartbeat(self.lease.lease_id)
             self.controller.direct_lease = None
 
     def handle_lease_error(self, code: str) -> None:
@@ -1124,6 +1194,8 @@ class _OpContext:
                 self.clear_bound_lease()
         elif code == ErrorCode.USER_INTERRUPTED.value:
             # Physical input is a stop signal, not permission to reacquire.
+            if self.lease is not None:
+                self.controller.stop_cursor_heartbeat(self.lease.lease_id)
             if self.worker_record is not None:
                 self.worker_record.state = "interrupted"
                 self.worker_record.last_error = code
@@ -1192,15 +1264,16 @@ class _OpContext:
                     ErrorCode.POLICY_DENIED.value,
                     "mode='stream' is strictly read-only; acquire mode='input' to act.",
                 )
-            if params.op == "apps" and params.operation in ("launch", "focus"):
+            if params.op == "apps" and params.operation in _WINDOW_MUTATING_APPS_OPS:
                 return _error_result(
                     ErrorCode.POLICY_DENIED.value,
-                    "mode='stream' is strictly read-only; no focus or launch.",
+                    "mode='stream' is strictly read-only; no focus, launch, or window changes.",
                 )
         if self.background:
-            if params.op == "apps" and params.operation in ("launch", "focus"):
+            if params.op == "apps" and params.operation in _WINDOW_MUTATING_APPS_OPS:
                 return _error_result(
-                    ErrorCode.POLICY_DENIED.value, "No background focus or launch."
+                    ErrorCode.POLICY_DENIED.value,
+                    "No background focus, launch, or window changes.",
                 )
             if params.op == "observe" and params.mode == "screenshot":
                 return _error_result(ErrorCode.POLICY_DENIED.value, "Use AX or window_screenshot.")
@@ -1462,6 +1535,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
         oc.lease = new_lease
         oc.controller.direct_lease = new_lease
         oc.controller.pending_direct_cursor_scope = None
+        oc.controller.ensure_cursor_heartbeat(new_lease, worker_record=None)
         oc.record_event(
             "lease_acquired",
             target_app=target.app_id,
@@ -1559,6 +1633,7 @@ async def _ensure_direct_input_lease(oc: _OpContext, target: Target) -> ToolResu
     oc.lease = switched
     oc.controller.direct_lease = switched
     oc.controller.pending_direct_cursor_scope = None
+    oc.controller.ensure_cursor_heartbeat(switched, worker_record=None)
     oc.record_event(
         "lease_acquired",
         target_app=target.app_id,
@@ -1832,6 +1907,21 @@ _ACTION_SCHEMA_HINTS: dict[str, str] = {
         'double_click expects: {"kind":"double_click","observation_id":"...",'
         '"frame_id":"...","x":int,"y":int}'
     ),
+    "triple_click": (
+        'triple_click expects: {"kind":"triple_click","observation_id":"...",'
+        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+    ),
+    "hover": (
+        'hover expects: {"kind":"hover","observation_id":"...",' '"frame_id":"...","x":int,"y":int}'
+    ),
+    "mouse_down": (
+        'mouse_down expects: {"kind":"mouse_down","observation_id":"...",'
+        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+    ),
+    "mouse_up": (
+        'mouse_up expects: {"kind":"mouse_up","observation_id":"...",'
+        '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
+    ),
     "drag": (
         'drag expects: {"kind":"drag","observation_id":"...","frame_id":"...",'
         '"start_x":int,"start_y":int,"end_x":int,"end_y":int}'
@@ -1862,7 +1952,9 @@ _KEY_ALIASES: dict[str, str] = {
     "escape": "esc",
 }
 
-_POINTER_ACTION_KINDS: frozenset[str] = frozenset({"click", "double_click", "drag", "scroll"})
+_POINTER_ACTION_KINDS: frozenset[str] = frozenset(
+    {"click", "double_click", "triple_click", "hover", "mouse_down", "mouse_up", "drag", "scroll"}
+)
 _AUTO_OBS_ID_KINDS: frozenset[str] = frozenset({"type", "key", "paste_text", "wait", "wait_until"})
 
 
@@ -2250,16 +2342,26 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
     params = oc.params
     operation = params.operation or "list"
     target: Target | None = None
-    if operation in ("focus", "launch"):
+    if operation in _WINDOW_MUTATING_APPS_OPS:
         if params.lease_mode == "stream" or (oc.lease is not None and oc.lease.mode == "stream"):
             return _error_result(
                 ErrorCode.POLICY_DENIED.value,
-                "mode='stream' is strictly read-only; no focus or launch.",
+                "mode='stream' is strictly read-only; no focus, launch, or window changes.",
             )
         if not params.app_id:
             return _error_result(
                 ErrorCode.INVALID_REQUEST.value,
                 f"op='apps' operation={operation!r} requires app_id.",
+            )
+        if operation == "move" and (params.x is None or params.y is None):
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "op='apps' operation='move' requires integer x and y.",
+            )
+        if operation == "resize" and (params.width is None or params.height is None):
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "op='apps' operation='resize' requires positive width and height.",
             )
         target = Target(app_id=params.app_id, window_id=params.window_id)
         decision = oc.policy.check_target(
@@ -2278,6 +2380,10 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
                 operation=operation,
                 cursor_intent=cursor_intent,
                 target=target_for_rpc,
+                x=params.x,
+                y=params.y,
+                width=params.width,
+                height=params.height,
                 session_id=oc.session_id,
                 turn_id=oc.turn_id,
                 worker_id=oc.worker_id,
@@ -2288,6 +2394,8 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
         if lease_err is not None:
             return lease_err
         assert result is not None
+        if oc.lease is not None and oc.lease.mode == "input":
+            oc.controller.note_cursor_activity(oc.lease.lease_id)
     else:
         # Read-only app discovery still validates ComputerPolicyStore fail-closed
         # so corrupt/symlinked policy files fail before hitting the host, and
@@ -2539,6 +2647,15 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     base_id = params.base_observation_id
     base_obs = oc.controller.get_cached_observation(base_id) if base_id else None
     observe_lease_id = _observe_lease_id_for_target(oc, target)
+    if oc.lease is not None and oc.lease.mode == "input":
+        # Non-blocking cursor keepalive if the lease has been idle during LLM planning.
+        oc.controller.send_cursor_heartbeat_nowait(
+            lease=oc.lease,
+            mode="thinking",
+            worker_record=oc.worker_record,
+            turn_id=oc.turn_id,
+            force=False,
+        )
     observation: Observation = await _observe_with_expired_direct_lease_fallback(
         oc,
         initial_lease_id=observe_lease_id,
@@ -2574,6 +2691,8 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     )
     if post_err is not None:
         return post_err
+    if oc.lease is not None and oc.lease.mode == "input":
+        oc.controller.ensure_cursor_heartbeat(oc.lease, worker_record=oc.worker_record)
 
     obs_app_id = observation.target.app_id if observation.target is not None else requested_app_id
     obs_window_id = (
@@ -2645,6 +2764,15 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                     app_id=obs_app_id,
                     window_id=obs_window_id,
                 )
+                oc.controller.record_emitted_frame_digest(
+                    _screenshot_dedup_scope_key(
+                        oc,
+                        Target(app_id=obs_app_id, window_id=obs_window_id) if obs_app_id else None,
+                    ),
+                    image_bytes=raw_bytes,
+                    observation_id=observation.observation_id,
+                    frame_id=eff_frame.frame_id,
+                )
             if artifact_ref:
                 artifact_refs.append(artifact_ref)
             seq_tag = f" seq={seq_val} pts_ns={pts_val}" if seq_val is not None else ""
@@ -2695,6 +2823,15 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                 geometry=obs_frame.geometry,
                 app_id=obs_app_id,
                 window_id=obs_window_id,
+            )
+            oc.controller.record_emitted_frame_digest(
+                _screenshot_dedup_scope_key(
+                    oc,
+                    Target(app_id=obs_app_id, window_id=obs_window_id) if obs_app_id else None,
+                ),
+                image_bytes=raw_frame_bytes,
+                observation_id=observation.observation_id,
+                frame_id=obs_frame.frame_id,
             )
         if artifact_ref:
             artifact_refs.append(artifact_ref)
@@ -2817,6 +2954,321 @@ async def _resolve_post_diff(
     return "\n".join(lines), post_clean, None
 
 
+def _screenshot_dedup_scope_key(oc: _OpContext, target: Target | None) -> str:
+    """Scope key for per-lease/target unchanged-frame screenshot deduplication."""
+    norm_app = normalize_app_id(target.app_id) if target is not None else "display"
+    win = (target.window_id or "") if target is not None else ""
+    lease_id = oc.effective_lease_id
+    if lease_id:
+        return f"lease:{lease_id}:{norm_app}:{win}"
+    return f"target:{norm_app}:{win}"
+
+
+def _long_step_duration_ms(actions: Sequence[ComputerAction]) -> int:
+    """Return the longest declared blocking duration (ms) across ``actions``.
+
+    Only ``DragAction`` and ``WaitAction`` carry guaranteed blocking durations;
+    ``WaitUntilAction.timeout_ms`` is merely an upper bound (often resolving in
+    milliseconds) and must not trigger unsolicited cursor RPCs.
+    """
+    longest = 0
+    for act in actions:
+        if isinstance(act, DragAction):
+            longest = max(longest, int(act.duration_ms))
+        elif isinstance(act, WaitAction):
+            longest = max(longest, int(act.duration_ms))
+    return longest
+
+
+async def _resolve_post_screenshot(
+    oc: _OpContext,
+    *,
+    inline_obs: Observation | None,
+    inline_frame: Frame | None,
+    inline_obs_id: str | None,
+    inline_frame_id: str | None = None,
+    companion_unchanged: bool = False,
+    rpc_target: Target,
+    cursor_intent: str | None,
+    base_observation_id: str | None = None,
+) -> tuple[
+    str | None,
+    ImageContent | None,
+    dict[str, Any] | None,
+    str | None,
+    str | None,
+    bool,
+    str | None,
+]:
+    """Resolve optional post-action screenshot inline for 1-turn-per-step visual loops.
+
+    Returns ``(caption, image_block, obs_clean, obs_id, frame_id, unchanged, post_error)``.
+    Reuses any screenshot frame returned directly by ``/act`` or ``/batch``,
+    deduplicates unchanged frames (both companion-reported ``screenshot_unchanged``
+    and client-side SHA-256 pixel digest match within the same lease/target) to
+    avoid redundant vision tokens, preserves cached AX trees / OCR / metadata on
+    shared ``observation_id``s, and falls back seamlessly to one
+    ``window_screenshot`` capture on older companions or when no prior cached
+    frame exists.
+    """
+    scope_key = _screenshot_dedup_scope_key(oc, rpc_target)
+
+    def _load_existing_obs(obs_id: str) -> Observation | None:
+        raw = oc.controller.get_cached_observation(obs_id)
+        if raw is None:
+            return None
+        try:
+            return Observation.model_validate(raw)
+        except ValidationError:
+            return None
+
+    def _build_obs_preserving_metadata(
+        obs_id: str,
+        frame_obj: Frame,
+    ) -> Observation:
+        same_inline = (
+            inline_obs if (inline_obs is not None and inline_obs.observation_id == obs_id) else None
+        )
+        existing = _load_existing_obs(obs_id)
+        base_meta = same_inline or existing
+        if base_meta is None:
+            return Observation(
+                observation_id=obs_id,
+                target=rpc_target,
+                mode="window_screenshot",
+                frame=frame_obj,
+                window_title=inline_obs.window_title if inline_obs is not None else None,
+                secure_input=inline_obs.secure_input if inline_obs is not None else False,
+            )
+        meta_updates: dict[str, Any] = {
+            "observation_id": obs_id,
+            "frame": frame_obj,
+            "target": base_meta.target or rpc_target,
+            "window_title": (
+                (same_inline.window_title if same_inline is not None else None)
+                or (existing.window_title if existing is not None else None)
+                or (inline_obs.window_title if inline_obs is not None else None)
+            ),
+            "secure_input": bool(
+                (same_inline.secure_input if same_inline is not None else False)
+                or (existing.secure_input if existing is not None else False)
+                or (inline_obs.secure_input if inline_obs is not None else False)
+            ),
+        }
+        if (
+            (base_meta.tree is None or base_meta.tree.kind == "diff")
+            and existing is not None
+            and existing.tree is not None
+            and existing.tree.kind == "full"
+        ):
+            meta_updates["tree"] = existing.tree
+        elif base_meta.tree is None and existing is not None and existing.tree is not None:
+            meta_updates["tree"] = existing.tree
+        if (
+            base_meta.ocr_blocks is None
+            and existing is not None
+            and existing.ocr_blocks is not None
+        ):
+            meta_updates["ocr_blocks"] = existing.ocr_blocks
+            if base_meta.ocr_latency_ms is None and existing.ocr_latency_ms is not None:
+                meta_updates["ocr_latency_ms"] = existing.ocr_latency_ms
+        return base_meta.model_copy(update=meta_updates)
+
+    shot_obs: Observation | None = None
+    if inline_obs is not None and inline_obs.frame is not None:
+        shot_obs = _build_obs_preserving_metadata(inline_obs.observation_id, inline_obs.frame)
+    elif inline_frame is not None:
+        obs_id = (
+            (inline_obs_id or "").strip()
+            or (inline_obs.observation_id if inline_obs is not None else "")
+            or f"obs_shot_{inline_frame.frame_id}"
+        )
+        shot_obs = _build_obs_preserving_metadata(obs_id, inline_frame)
+
+    prior = oc.controller.get_last_emitted_frame(scope_key)
+    prior_obs_id, prior_frame_id = prior if prior is not None else (None, None)
+    prior_cached_frame: CachedFrame | None = (
+        oc.controller.get_cached_frame(prior_obs_id) if prior_obs_id else None
+    )
+    if prior_cached_frame is None and prior is None:
+        prior_cached_frame = oc.controller.get_latest_cached_frame(
+            app_id=rpc_target.app_id,
+            window_id=rpc_target.window_id,
+        )
+
+    # Fast path: companion explicitly signaled pixels did not change and omitted bytes.
+    # Require an actual cached prior frame so subsequent ground/act calls never fail
+    # on uncached/dangling IDs and first-time callers still receive a live frame.
+    if companion_unchanged and shot_obs is None and prior_cached_frame is not None:
+        resolved_obs_id = (
+            (inline_obs_id or "").strip()
+            or (inline_obs.observation_id if inline_obs is not None else "")
+            or prior_obs_id
+            or prior_cached_frame.observation_id
+        )
+        resolved_frame_id = (
+            (inline_frame_id or "").strip() or prior_frame_id or prior_cached_frame.frame_id
+        )
+        aliased_frame = Frame(
+            frame_id=resolved_frame_id,
+            mime_type=prior_cached_frame.mime_type or "image/jpeg",
+            geometry=prior_cached_frame.geometry,
+        )
+        aliased_obs = _build_obs_preserving_metadata(resolved_obs_id, aliased_frame)
+        if (
+            _check_returned_observation_policy(oc, aliased_obs, requested_app_id=rpc_target.app_id)
+            is not None
+        ):
+            return None, None, None, None, None, False, None
+
+        oc.controller.remember_frame(
+            observation_id=resolved_obs_id,
+            frame_id=resolved_frame_id,
+            image_bytes=prior_cached_frame.image_bytes,
+            mime_type=prior_cached_frame.mime_type or "image/jpeg",
+            geometry=prior_cached_frame.geometry,
+            app_id=prior_cached_frame.app_id or rpc_target.app_id,
+            window_id=prior_cached_frame.window_id or rpc_target.window_id,
+        )
+        oc.controller.record_emitted_frame_digest(
+            scope_key,
+            image_bytes=prior_cached_frame.image_bytes,
+            observation_id=resolved_obs_id,
+            frame_id=resolved_frame_id,
+        )
+        _cache_merged_observation(
+            oc.controller,
+            aliased_obs,
+            fallback_base_id=base_observation_id,
+        )
+        meta_parts = [f"observation_id={resolved_obs_id}", f"frame_id={resolved_frame_id}"]
+        suffix = f" · {' '.join(meta_parts)}"
+        return (
+            f"[screenshot unchanged{suffix} — reuse prior frame]",
+            None,
+            None,
+            resolved_obs_id,
+            resolved_frame_id,
+            True,
+            None,
+        )
+
+    if shot_obs is None:
+        from local_operator.imaging import (
+            IMAGE_INGEST_MAX_EDGE,
+            IMAGE_MAX_EDGE,
+            IMAGE_SCREEN_MAX_EDGE,
+        )
+
+        effective_max_edge = oc.params.max_edge or min(
+            IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE
+        )
+        effective_format: ObserveFormat = oc.params.format or "jpeg"
+        try:
+            shot_obs = await oc.client.observe(
+                target=rpc_target,
+                cursor_intent=_cursor_intent(oc, rpc_target) if cursor_intent else None,
+                mode="window_screenshot",
+                session_id=oc.session_id,
+                scale=oc.params.scale,
+                format=effective_format,
+                jpeg_quality=oc.params.jpeg_quality,
+                max_edge=effective_max_edge,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+                lease_id=oc.effective_lease_id,
+                cursor_scope=oc.cursor_scope,
+            )
+        except Exception as exc:  # noqa: BLE001 - screenshot is optional, lease signals aren't
+            if isinstance(exc, ComputerHostError) and exc.code in (
+                ErrorCode.USER_INTERRUPTED.value,
+                ErrorCode.LEASE_EXPIRED.value,
+            ):
+                oc.handle_lease_error(exc.code)
+                return None, None, None, None, None, False, exc.code
+            logger.debug("post-action screenshot observe skipped/failed", exc_info=True)
+            return None, None, None, None, None, False, None
+
+    if (
+        _check_returned_observation_policy(oc, shot_obs, requested_app_id=rpc_target.app_id)
+        is not None
+    ):
+        return None, None, None, None, None, False, None
+
+    frame = shot_obs.frame
+    if frame is None:
+        return None, None, None, shot_obs.observation_id, None, False, None
+
+    raw_bytes = await asyncio.to_thread(_decode_frame_raw_bytes, frame)
+    digest_matched = False
+    if raw_bytes:
+        digest_matched, _prev_obs_id, _prev_frame_id = oc.controller.record_emitted_frame_digest(
+            scope_key,
+            image_bytes=raw_bytes,
+            observation_id=shot_obs.observation_id,
+            frame_id=frame.frame_id,
+        )
+    # Only honor companion_unchanged when a prior cached frame actually existed;
+    # otherwise emit the freshly captured screenshot so the caller sees the screen.
+    is_unchanged = bool(digest_matched or (companion_unchanged and prior_cached_frame is not None))
+
+    if is_unchanged:
+        if raw_bytes:
+            oc.controller.remember_frame(
+                observation_id=shot_obs.observation_id,
+                frame_id=frame.frame_id,
+                image_bytes=raw_bytes,
+                mime_type=frame.mime_type or "image/jpeg",
+                geometry=frame.geometry,
+                app_id=rpc_target.app_id,
+                window_id=rpc_target.window_id,
+            )
+        merged_shot = _cache_merged_observation(
+            oc.controller,
+            shot_obs,
+            fallback_base_id=base_observation_id,
+        )
+        obs_clean = _strip_frame_b64(merged_shot.model_dump(mode="json"))
+        text_line = (
+            f"[screenshot unchanged · observation_id={merged_shot.observation_id} "
+            f"frame_id={frame.frame_id} — image omitted to save tokens]"
+        )
+        return text_line, None, obs_clean, merged_shot.observation_id, frame.frame_id, True, None
+
+    img_block, caption, synced_geo, _artifact = await asyncio.to_thread(
+        _decode_frame_to_image_content,
+        frame,
+        worker_record=oc.worker_record,
+        observation_id=shot_obs.observation_id,
+        raw_bytes=raw_bytes,
+    )
+    if synced_geo is not None and synced_geo != frame.geometry:
+        frame = frame.model_copy(update={"geometry": synced_geo})
+        shot_obs = shot_obs.model_copy(update={"frame": frame})
+    if raw_bytes:
+        oc.controller.remember_frame(
+            observation_id=shot_obs.observation_id,
+            frame_id=frame.frame_id,
+            image_bytes=raw_bytes,
+            mime_type=frame.mime_type or "image/jpeg",
+            geometry=frame.geometry,
+            app_id=rpc_target.app_id,
+            window_id=rpc_target.window_id,
+        )
+    merged_shot = _cache_merged_observation(
+        oc.controller,
+        shot_obs,
+        fallback_base_id=base_observation_id,
+    )
+    obs_clean = _strip_frame_b64(merged_shot.model_dump(mode="json"))
+    text_line = caption or (
+        f"[screenshot observation_id={merged_shot.observation_id} frame_id={frame.frame_id}]"
+    )
+    if merged_shot.observation_id not in text_line:
+        text_line = f"Post-action observation {merged_shot.observation_id}: {text_line}"
+    return text_line, img_block, obs_clean, merged_shot.observation_id, frame.frame_id, False, None
+
+
 def _mutation_result(
     oc: _OpContext,
     text_parts: list[str],
@@ -2824,6 +3276,7 @@ def _mutation_result(
     post_error: str | None,
     *,
     is_error: bool = False,
+    extra_blocks: Sequence[Content] = (),
 ) -> ToolResult:
     # Log the read failure *after* the mutation step. A top-level failure here
     # would hide the receipt and invite a duplicate action on resume.
@@ -2839,9 +3292,8 @@ def _mutation_result(
             summary=message,
             data={"code": post_error, "operation": "post_observation"},
         )
-    return _ok_result(
-        content=[TextContent(text="\n".join(text_parts))], details=receipt, is_error=is_error
-    )
+    content: list[Content] = [TextContent(text="\n".join(text_parts)), *extra_blocks]
+    return _ok_result(content=content, details=receipt, is_error=is_error)
 
 
 #: Hard upper bound on cached screenshot artifact bytes read from disk (32 MiB).
@@ -3275,6 +3727,15 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
         ground_app_id = cached_frame.app_id or resolved_app
         vet_image_bytes = cached_frame.image_bytes
         vet_mime_type = cached_frame.mime_type
+        if oc.lease is not None and oc.lease.mode == "input":
+            # Keep the visible cursor alive while remote System-1 / VLM grounding runs.
+            oc.controller.send_cursor_heartbeat_nowait(
+                lease=oc.lease,
+                mode="thinking",
+                worker_record=oc.worker_record,
+                turn_id=oc.turn_id,
+                force=True,
+            )
         grounding = await oc.controller.system1_adapter.ground_target(
             cached_frame.image_bytes,
             cached_frame.mime_type,
@@ -3504,7 +3965,31 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     if guard_refusal is not None:
         return _error_result(ErrorCode.POLICY_DENIED.value, guard_refusal)
 
+    effective_settle = params.settle
+    if "settle" not in params.model_fields_set and parsed_action.kind in (
+        "hover",
+        "mouse_down",
+        "mouse_up",
+    ):
+        # Never stall waiting for an AX tree change on hover or mouse press/release
+        # unless the caller explicitly requested change/idle settle.
+        effective_settle = "none"
+
+    long_ms = _long_step_duration_ms([parsed_action])
+    if long_ms >= 2_000 and oc.lease is not None and oc.lease.mode == "input":
+        oc.controller.send_cursor_heartbeat_nowait(
+            lease=oc.lease,
+            mode="thinking",
+            worker_record=oc.worker_record,
+            turn_id=oc.turn_id,
+            ttl_ms=min(60_000, max(15_000, long_ms + 5_000)),
+            force=True,
+        )
+
     cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
+    rpc_timeout_s = compute_actions_rpc_timeout_s(
+        [parsed_action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S
+    )
     receipt, lease_err = await _call_with_direct_input_lease_retry(
         oc,
         rpc_target,
@@ -3512,19 +3997,23 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             action=parsed_action,
             cursor_intent=cursor_intent,
             target=rpc_target,
-            settle=params.settle,
+            settle=effective_settle,
             return_diff=params.return_diff,
+            return_screenshot=params.return_screenshot,
             session_id=oc.session_id,
             turn_id=oc.turn_id,
             worker_id=oc.worker_id,
             lease_id=oc.effective_lease_id,
             cursor_scope=oc.cursor_scope,
+            timeout_s=rpc_timeout_s,
         ),
     )
     if lease_err is not None:
         return lease_err
     assert receipt is not None
-    receipt_dump = receipt.model_dump(mode="json")
+    if oc.lease is not None and oc.lease.mode == "input":
+        oc.controller.note_cursor_activity(oc.lease.lease_id)
+    receipt_dump = _strip_frame_b64(receipt.model_dump(mode="json"))
     detail_suffix = (
         f": {json.dumps(receipt.details, ensure_ascii=False)}" if receipt.details else ""
     )
@@ -3535,6 +4024,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
     ]
 
     post_error = None
+    extra_blocks: list[Content] = []
     if params.return_diff and receipt.ok:
         diff_text, post_clean, post_error = await _resolve_post_diff(
             oc,
@@ -3546,11 +4036,45 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         if diff_text:
             text_parts.append(diff_text)
         receipt_dump["post_observation"] = post_clean
-    elif receipt.post_observation is not None:
-        # Strip any inline frame b64 from receipt dump even if return_diff=False.
-        receipt_dump["post_observation"] = _strip_frame_b64(
-            receipt.post_observation.model_dump(mode="json")
+    if params.return_screenshot and receipt.ok and post_error is None:
+        (
+            shot_text,
+            img_block,
+            shot_clean,
+            shot_obs_id,
+            shot_frame_id,
+            shot_unchanged,
+            shot_err,
+        ) = await _resolve_post_screenshot(
+            oc,
+            inline_obs=receipt.post_observation,
+            inline_frame=receipt.screenshot,
+            inline_obs_id=receipt.new_observation_id,
+            inline_frame_id=receipt.frame_id,
+            companion_unchanged=bool(receipt.screenshot_unchanged),
+            rpc_target=rpc_target,
+            cursor_intent=cursor_intent,
+            base_observation_id=parsed_action.observation_id,
         )
+        if shot_err is not None:
+            post_error = shot_err
+        if shot_text:
+            text_parts.append(shot_text)
+        if img_block is not None:
+            extra_blocks.append(img_block)
+        if shot_obs_id:
+            receipt_dump["new_observation_id"] = shot_obs_id
+            receipt_dump["post_observation_id"] = shot_obs_id
+        if shot_frame_id:
+            receipt_dump["frame_id"] = shot_frame_id
+        if shot_unchanged:
+            receipt_dump["screenshot_unchanged"] = True
+        elif receipt_dump.get("screenshot_unchanged"):
+            receipt_dump["screenshot_unchanged"] = False
+        if shot_clean is not None and not params.return_diff:
+            receipt_dump["post_observation"] = shot_clean
+        if shot_clean is not None and isinstance(shot_clean.get("frame"), Mapping):
+            receipt_dump["screenshot"] = dict(shot_clean["frame"])
 
     oc.record_event(
         "act",
@@ -3562,7 +4086,14 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             "receipt": receipt_dump,
         },
     )
-    return _mutation_result(oc, text_parts, receipt_dump, post_error, is_error=not receipt.ok)
+    return _mutation_result(
+        oc,
+        text_parts,
+        receipt_dump,
+        post_error,
+        is_error=not receipt.ok,
+        extra_blocks=extra_blocks,
+    )
 
 
 async def _op_batch(oc: _OpContext) -> ToolResult:
@@ -3571,6 +4102,11 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         return _error_result(
             ErrorCode.INVALID_REQUEST.value,
             "op='batch' requires a non-empty actions list.",
+        )
+    if len(params.actions) > MAX_BATCH_SIZE:
+        return _error_result(
+            ErrorCode.INVALID_REQUEST.value,
+            f"op='batch' exceeds maximum of {MAX_BATCH_SIZE} actions.",
         )
 
     if params.lease_mode == "stream" or (oc.lease is not None and oc.lease.mode == "stream"):
@@ -3682,8 +4218,21 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             )
 
     assert rpc_target is not None
+    long_ms = _long_step_duration_ms(parsed_actions)
+    if long_ms >= 2_000 and oc.lease is not None and oc.lease.mode == "input":
+        oc.controller.send_cursor_heartbeat_nowait(
+            lease=oc.lease,
+            mode="thinking",
+            worker_record=oc.worker_record,
+            turn_id=oc.turn_id,
+            ttl_ms=min(60_000, max(15_000, long_ms + 5_000)),
+            force=True,
+        )
     cursor_intent = _cursor_intent(oc, rpc_target, parsed_actions, cached_obs)
     batch_target = rpc_target
+    rpc_timeout_s = compute_actions_rpc_timeout_s(
+        parsed_actions, base_timeout_s=DEFAULT_BATCH_TIMEOUT_S
+    )
     result, lease_err = await _call_with_direct_input_lease_retry(
         oc,
         batch_target,
@@ -3693,28 +4242,42 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             target=batch_target,
             settle=params.settle,
             return_diff=params.return_diff,
+            return_screenshot=params.return_screenshot,
             session_id=oc.session_id,
             turn_id=oc.turn_id,
             worker_id=oc.worker_id,
             lease_id=oc.effective_lease_id,
             cursor_scope=oc.cursor_scope,
+            timeout_s=rpc_timeout_s,
         ),
     )
     if lease_err is not None:
         return lease_err
     assert result is not None
+    if oc.lease is not None and oc.lease.mode == "input":
+        oc.controller.note_cursor_activity(oc.lease.lease_id)
     completed = int(result.get("completed", len(parsed_actions)))
     text_parts = [f"Batch completed {completed}/{len(parsed_actions)} action(s)."]
 
+    raw_post = result.get("post_observation")
+    inline_post: Observation | None = None
+    if isinstance(raw_post, Mapping):
+        try:
+            inline_post = Observation.model_validate(raw_post)
+        except ValidationError:
+            inline_post = None
+    raw_shot = result.get("screenshot")
+    inline_shot: Frame | None = None
+    if isinstance(raw_shot, Mapping):
+        try:
+            inline_shot = Frame.model_validate(raw_shot)
+        except ValidationError:
+            inline_shot = None
+
+    result = _strip_frame_b64(result)
     post_error = None
+    extra_blocks: list[Content] = []
     if params.return_diff and result.get("failed_index") is None and batch_obs_id:
-        raw_post = result.get("post_observation")
-        inline_post: Observation | None = None
-        if isinstance(raw_post, Mapping):
-            try:
-                inline_post = Observation.model_validate(raw_post)
-            except ValidationError:
-                inline_post = None
         diff_text, post_clean, post_error = await _resolve_post_diff(
             oc,
             inline_obs=inline_post,
@@ -3725,6 +4288,50 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         if diff_text:
             text_parts.append(diff_text)
         result = {**result, "post_observation": post_clean}
+    if params.return_screenshot and result.get("failed_index") is None and post_error is None:
+        raw_obs_id = result.get("observation_id")
+        raw_frame_id = result.get("frame_id")
+        (
+            shot_text,
+            img_block,
+            shot_clean,
+            shot_obs_id,
+            shot_frame_id,
+            shot_unchanged,
+            shot_err,
+        ) = await _resolve_post_screenshot(
+            oc,
+            inline_obs=inline_post,
+            inline_frame=inline_shot,
+            inline_obs_id=raw_obs_id if isinstance(raw_obs_id, str) else None,
+            inline_frame_id=raw_frame_id if isinstance(raw_frame_id, str) else None,
+            companion_unchanged=bool(result.get("screenshot_unchanged", False)),
+            rpc_target=rpc_target,
+            cursor_intent=cursor_intent,
+            base_observation_id=batch_obs_id,
+        )
+        if shot_err is not None:
+            post_error = shot_err
+        if shot_text:
+            text_parts.append(shot_text)
+        if img_block is not None:
+            extra_blocks.append(img_block)
+        updates: dict[str, Any] = {}
+        if shot_obs_id:
+            updates["observation_id"] = shot_obs_id
+            updates["post_observation_id"] = shot_obs_id
+        if shot_frame_id:
+            updates["frame_id"] = shot_frame_id
+        if shot_unchanged:
+            updates["screenshot_unchanged"] = True
+        elif result.get("screenshot_unchanged"):
+            updates["screenshot_unchanged"] = False
+        if shot_clean is not None and not params.return_diff:
+            updates["post_observation"] = shot_clean
+        if shot_clean is not None and isinstance(shot_clean.get("frame"), Mapping):
+            updates["screenshot"] = dict(shot_clean["frame"])
+        if updates:
+            result = {**result, **updates}
 
     oc.record_event(
         "batch",
@@ -3738,7 +4345,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             "remaining": result.get("remaining", 0),
         },
     )
-    return _mutation_result(oc, text_parts, result, post_error)
+    return _mutation_result(oc, text_parts, result, post_error, extra_blocks=extra_blocks)
 
 
 async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
@@ -3807,6 +4414,8 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     else:
         oc.controller.direct_lease = lease
         oc.controller.pending_direct_cursor_scope = None
+    if lease.mode == "input":
+        oc.controller.ensure_cursor_heartbeat(lease, worker_record=oc.worker_record)
     oc.record_event(
         "lease_acquired",
         target_app=target.app_id,
@@ -4008,7 +4617,7 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
                 [target.app_id] if target and params.app_ids is None else oc.effective_allowed_apps
             ),
             lease_mode=params.lease_mode,
-            cursor_scope=params.cursor_scope or "app",
+            cursor_scope=params.cursor_scope,
             max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
             executive_session_id=params.executive_session_id,
         )

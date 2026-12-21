@@ -663,7 +663,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # 2072 -> 2067 (-5 deferred tokens after documenting ask_executive,
     # executive_session_id, escalation_id, question, context_summary and trimming
     # redundant parameter/note prose to stay comfortably under the 8,192-char cap).
-    "computer": 2067,
+    # RE-MEASURED 2026-12-21 via this ledger (Skydive-parity computer primitives):
+    # 2067 -> 2130 (+63 deferred tokens for hover/triple_click/mouse_down/mouse_up,
+    # apps window ops x/y/width/height, inline return_screenshot, and System Settings
+    # sensitive-pane rules while staying comfortably under the 8,192-char cap; no
+    # other tool moved).
+    "computer": 2130,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

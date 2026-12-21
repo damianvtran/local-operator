@@ -376,7 +376,7 @@ async def test_late_expiry_with_explicit_lease_id_does_not_clear_replacement_lea
 @pytest.mark.asyncio
 async def test_expired_worker_retains_its_assignment(rig):
     host, controller, _ = rig
-    _, worker, child = await _start_worker(controller)
+    _, worker, child = await _start_worker(controller, lease_mode="background")
     await _call(child, "lease_acquire", **WINDOW)
     host.expire()
     await _call(child, "observe", **WINDOW, error="lease_expired")
@@ -450,7 +450,7 @@ async def test_waiting_worker_can_only_release_its_own_lease(rig, mode):
 @pytest.mark.asyncio
 async def test_single_window_worker_cannot_escape_on_release_pause_or_interrupt(rig):
     host, controller, tool = rig
-    start, _, child = await _start_worker(controller)
+    start, _, child = await _start_worker(controller, lease_mode="background")
     assert start["app_ids"] == [APP.lower()] and start["required_mode"] == "background"
     await _call(child, "lease_acquire", **WINDOW, lease_mode="input", error="policy_denied")
     await _call(child, "lease_acquire", **WINDOW, mode="stream", error="policy_denied")

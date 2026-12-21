@@ -47,7 +47,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from local_operator.computer_use import session_registry
@@ -145,6 +145,20 @@ class WorkerSteerBody(BaseModel):
 
     command: SteerCommand
     instruction: str | None = Field(default=None, max_length=4096)
+    steer_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ComputerPrewarmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    binding: str = Field(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=session_registry.BINDING_PATTERN,
+    )
+    include_observation: bool = True
 
 
 class PermissionGuideBody(BaseModel):
@@ -831,6 +845,122 @@ def _resolve_companion_control_key(request: Request, root: Path) -> str | None:
     return env_key or None
 
 
+@router.post("/v1/desktop/computer/prewarm", response_model=CRUDResponse[dict[str, Any]])
+async def prewarm_computer_context(
+    request: Request,
+    body: ComputerPrewarmBody | None = Body(default=None),
+    session_id: str | None = Query(default=None),
+    binding: str = Query(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=session_registry.BINDING_PATTERN,
+    ),
+    include_observation: bool = Query(default=True),
+) -> CRUDResponse[dict[str, Any]]:
+    """Non-blocking speech-onset prewarm of status, running apps, and warm screenshot cache."""
+    from local_operator.session.session import find_live_session
+
+    root = _config_root(request)
+    canonical_root = session_registry.canonical_root(root)
+    body_session_id = (
+        body.session_id.strip()
+        if body is not None and isinstance(body.session_id, str) and body.session_id.strip()
+        else None
+    )
+    query_session_id = (
+        session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    )
+    effective_session_id = body_session_id or query_session_id
+    effective_binding = (
+        body.binding if (body is not None and "binding" in body.model_fields_set) else binding
+    )
+    effective_include_obs = (
+        body.include_observation
+        if (body is not None and "include_observation" in body.model_fields_set)
+        else include_observation
+    )
+
+    def _matches_root(sess: Any) -> bool:
+        sess_cfg = getattr(sess, "_config_dir", None)
+        if sess_cfg is None:
+            return False
+        try:
+            return session_registry.canonical_root(Path(sess_cfg)) == canonical_root
+        except OSError:
+            return False
+
+    target_session: Any = None
+    resolved_session_id = effective_session_id
+
+    if resolved_session_id is not None:
+        candidate = find_live_session(resolved_session_id)
+        if candidate is not None and _matches_root(candidate):
+            target_session = candidate
+        if target_session is None:
+            for ctrl in list_live_controllers(config_dir=root):
+                if ctrl.session_id != resolved_session_id:
+                    continue
+                parent_fn = getattr(ctrl, "_parent_session", None)
+                parent = parent_fn() if callable(parent_fn) else None
+                if (
+                    parent is not None
+                    and _matches_root(parent)
+                    and callable(getattr(parent, "trigger_context_prewarm", None))
+                ):
+                    target_session = parent
+                    break
+    else:
+        try:
+            record = await asyncio.to_thread(session_registry.read_record, root, effective_binding)
+        except Exception:  # noqa: BLE001 — speech-onset prewarm is strictly best-effort
+            record = None
+        if record is not None and record.session_id:
+            resolved_session_id = record.session_id
+            candidate = find_live_session(record.session_id)
+            if candidate is not None and _matches_root(candidate):
+                target_session = candidate
+
+        if target_session is None:
+            for ctrl in list_live_controllers(config_dir=root):
+                parent_fn = getattr(ctrl, "_parent_session", None)
+                parent = parent_fn() if callable(parent_fn) else None
+                if (
+                    parent is not None
+                    and _matches_root(parent)
+                    and callable(getattr(parent, "trigger_context_prewarm", None))
+                ):
+                    target_session = parent
+                    resolved_session_id = getattr(parent, "session_id", None) or ctrl.session_id
+                    break
+
+    prewarmed = False
+    if target_session is not None:
+        trigger = getattr(target_session, "trigger_context_prewarm", None)
+        if callable(trigger):
+            prewarmed = bool(trigger(force=True, include_observation=effective_include_obs))
+        else:
+            cache = getattr(target_session, "_desktop_context_cache", None)
+            start_fn = getattr(cache, "start_prewarm", None) if cache is not None else None
+            if callable(start_fn):
+                prewarmed = (
+                    start_fn(force=True, include_observation=effective_include_obs) is not None
+                )
+
+    return CRUDResponse[dict[str, Any]](
+        status=200,
+        message=(
+            "Computer desktop context prewarm triggered"
+            if prewarmed
+            else "No active Computer session to prewarm"
+        ),
+        result={
+            "prewarmed": prewarmed,
+            "session_id": resolved_session_id,
+        },
+    )
+
+
 @router.get("/v1/desktop/computer/status", response_model=CRUDResponse[dict[str, Any]])
 async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     """Strictly read-only status of the native Local Operator Computer host."""
@@ -1251,6 +1381,7 @@ async def steer_computer_worker(
             worker_id,
             command=body.command,
             instruction=body.instruction,
+            steer_id=body.steer_id,
         )
     except ValueError as exc:
         raise HTTPException(

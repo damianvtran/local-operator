@@ -117,7 +117,8 @@ def test_blocklist_routes_crud_v7_and_hard_denied_protection(
         # 7. Hard-denied apps cannot be added via POST OR removed via DELETE (HTTP 403)
         for denied_app in (
             "com.1password.1password",
-            "com.apple.systempreferences",
+            "com.apple.passwords",
+            "com.nordpass.macos",
             "com.apple.keychainaccess",
             "com.apple.SecurityAgent",
         ):
@@ -131,6 +132,17 @@ def test_blocklist_routes_crud_v7_and_hard_denied_protection(
             r_hard = client.delete(f"/v1/desktop/computer/blocklist/{denied_app}")
             assert r_hard.status_code == 403
             assert r_hard.json()["detail"]["code"] == "hard_denied_surface"
+
+        # 7a. Users can voluntarily block and unblock System Settings via the blocklist API
+        r_block_sys = client.post(
+            "/v1/desktop/computer/blocklist",
+            json={"app_id": "com.apple.systempreferences"},
+        )
+        assert r_block_sys.status_code == 200
+        assert "com.apple.systempreferences" in r_block_sys.json()["result"]["blocked_apps"]
+        r_unblock_sys = client.delete("/v1/desktop/computer/blocklist/com.apple.systempreferences")
+        assert r_unblock_sys.status_code == 200
+        assert r_unblock_sys.json()["result"]["removed"] is True
 
         # 7b. DELETE enforces V7 voice 403 and non-operator_ui 400 parity with POST (MINOR-1)
         for voice_auth in ("voice", "voice_copilot"):
@@ -240,7 +252,7 @@ def test_permissions_guide_returns_ready_true_when_permissions_already_granted(
     "denied_app",
     [
         "com.1password.1password",
-        "com.apple.systempreferences",
+        "com.apple.passwords",
         "com.apple.keychainaccess",
         "com.apple.SecurityAgent",
     ],
