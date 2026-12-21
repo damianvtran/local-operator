@@ -514,38 +514,44 @@ def _clock_ticked_screen_image(*, clock_shade: int, dialog: bool = False) -> lis
 @pytest.mark.asyncio
 async def test_clock_masked_visual_stagnation_nudges_cleanly_and_masks_clock_in_cycle_guard():
     """Perceptual visual stagnation fires at 6 stagnant image turns (spaced at
-    6 and 12, capped at 2) even when click coordinates vary and the top-bar
-    clock ticks every turn; resets when the screen genuinely changes; and
-    clock ticks no longer disguise an identical-action loop in _result_digest."""
+    6, 12, and 18, capped at 3, escalating on nudges #2/#3) even when click
+    coordinates vary and the top-bar clock ticks every turn; resets when the
+    screen genuinely changes; and clock ticks no longer disguise an
+    identical-action loop in _result_digest."""
     from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
     from local_operator.harness.loop import (
         MAX_VISUAL_STAGNATION_NUDGES,
         SLEEP_POLL_PIVOT_PROMPT,
+        VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT,
         VISUAL_STAGNATION_PIVOT_PROMPT,
         VISUAL_STAGNATION_WARNING,
     )
+
+    stagnation_prompts = {
+        VISUAL_STAGNATION_PIVOT_PROMPT,
+        VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT,
+    }
 
     # 1. Below boundary (5 stagnant turns with varying coords + ticking clock) -> 0 nudges.
     calls_5 = [("click", {"x": 100 + i, "y": 200}) for i in range(VISUAL_STAGNATION_WARNING - 1)]
     imgs_5 = [_clock_ticked_screen_image(clock_shade=120 + i * 20) for i in range(len(calls_5))]
     _, _, _, end_5 = await run_calls(calls_5, results=imgs_5)
     assert end_5.error is None
-    assert not any(
-        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT for m in end_5.messages
-    )
+    assert not any(isinstance(m, Message) and m.text in stagnation_prompts for m in end_5.messages)
 
-    # 2. 18 stagnant turns with varying click coords and ticking clock -> exactly 2 nudges
-    #    (at turns 6 and 12, zero spam on 7..11 or 13..18), conservative abort does NOT fire.
+    # 2. 18 stagnant turns with varying click coords and ticking clock -> 3 nudges
+    #    (at turns 6, 12, and 18, with escalation copy on nudges #2/#3),
+    #    conservative abort does NOT fire.
     calls_18 = [("click", {"x": 100 + i, "y": 200}) for i in range(18)]
     imgs_18 = [_clock_ticked_screen_image(clock_shade=50 + i * 10) for i in range(18)]
     stream_18, _, _, end_18 = await run_calls(calls_18, results=imgs_18)
     assert end_18.error is None
     pivot_msgs = [
-        m
-        for m in end_18.messages
-        if isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
+        m for m in end_18.messages if isinstance(m, Message) and m.text in stagnation_prompts
     ]
     assert len(pivot_msgs) == MAX_VISUAL_STAGNATION_NUDGES
+    assert pivot_msgs[0].text == VISUAL_STAGNATION_PIVOT_PROMPT
+    assert all(m.text == VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT for m in pivot_msgs[1:])
     assert all((m.provider_payload or {}).get(RENDERED_INJECTION_KEY) is True for m in pivot_msgs)
     assert not any(
         isinstance(m, Message) and m.text == SLEEP_POLL_PIVOT_PROMPT for m in end_18.messages
@@ -565,8 +571,7 @@ async def test_clock_masked_visual_stagnation_nudges_cleanly_and_masks_clock_in_
     _, _, _, end_prog = await run_calls(calls_prog, results=imgs_prog)
     assert end_prog.error is None
     assert not any(
-        isinstance(m, Message) and m.text == VISUAL_STAGNATION_PIVOT_PROMPT
-        for m in end_prog.messages
+        isinstance(m, Message) and m.text in stagnation_prompts for m in end_prog.messages
     )
 
     # 4. Identical action + ticking clock PNGs: perceptual digest masks the clock
