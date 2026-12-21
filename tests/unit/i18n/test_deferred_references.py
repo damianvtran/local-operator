@@ -184,6 +184,34 @@ def test_sdk_spec_refusals_render_without_the_eager_bundle() -> None:
     assert sdk.SessionSpecError is SessionSpecError
 
 
+def test_session_host_refusals_render_without_the_eager_bundle(monkeypatch) -> None:
+    """The host status is diagnostic; clients receive finished actionable text."""
+    from local_operator.i18n import resolve
+    from local_operator.session.runtime.launch import (
+        RuntimeStartupError,
+        SessionHostStartupError,
+    )
+
+    namespace = "wire.errors.session_host"
+    assert namespace in catalogues.DEFERRED_NAMESPACES
+    for locale in resolve.shipped_locales():
+        monkeypatch.setenv("LOP_LANG", locale)
+        bundle = catalogues.wire_bundle(locale)
+        assert namespace not in bundle["namespaces"]
+        assert namespace in {entry["namespace"] for entry in bundle["deferred"]}
+        messages = catalogues.load_catalogue(locale, namespace)
+        assert messages.keys().isdisjoint(bundle["messages"])
+
+        bootstrap = RuntimeStartupError.dead_bootstrap()
+        expected = "macos_bootstrap_dead: " + messages[f"{namespace}.dead_bootstrap"]
+        assert str(bootstrap) == bootstrap.actionable == expected
+        for code in ("unsupported", "refused", "unavailable"):
+            refusal = SessionHostStartupError("synthetic", code, "diagnostic only")
+            assert refusal.code == code
+            assert "diagnostic only" in str(refusal)
+            assert refusal.actionable == messages[f"{namespace}.{code}"]
+
+
 def test_team_integration_consent_renders_without_the_eager_bundle() -> None:
     """Consent cards carry finished strings, not deferred keys a client needs.
 

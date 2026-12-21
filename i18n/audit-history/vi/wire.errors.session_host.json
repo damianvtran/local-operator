@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.errors.session_host",
+  "history_sha256": "0d12eee0f7365ec903f8ad4ff5c2b50f6af45574f17de9d63386596f06395e2b",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.errors.session_host",
+      "source_sha256": "b3a13ca669eb5fe7a80457eef57f44bfdd4c19e673224635c718a066cff09190",
+      "target_sha256": "54061b2c37f977b62a2cc570c83701b51a53a1fe3c935aa48af0089ea181fce3",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "dead_bootstrap: worker and terminal match CLI usage; NFC. Process lost macOS services; no worker this attempt; check prior work on resume, retry from another working terminal or app. 3 keys unchanged. Parity, CLI (260 cells), 40/60/80/120 wrap, pseudo, fallback OK."
+    }
+  ]
+}

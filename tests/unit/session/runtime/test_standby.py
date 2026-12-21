@@ -213,6 +213,18 @@ def test_the_disable_switch_turns_off_adoption(
     assert standby.adoption_possible() is False
 
 
+def test_dead_bootstrap_retires_an_otherwise_matching_standby(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    warmth = Mock(root=tmp_path, venv=standby._venv_of(sys.executable))
+    warmth.stale.return_value = ""
+    request = {"root": str(tmp_path), "interpreter": sys.executable}
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: False)
+    assert standby._refusal(warmth, standby._warm_sensitive({}), request) == ("", False)
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    assert standby._refusal(warmth, {}, request) == ("dead-bootstrap", True)
+
+
 def test_no_standby_means_the_ordinary_cold_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1740,6 +1752,22 @@ def test_a_gone_root_parks_instead_of_fork_storming(
     h.supervise()
     assert h.forked() == []
     assert standby._NEXT_AT[0] == pytest.approx(h.clock + standby.ROOT_PROBE_S)
+
+
+def test_dead_launcher_yields_slot_only_after_last_adoption(supervisor_harness: Any) -> None:
+    from local_operator import macos_disclaim
+
+    h = supervisor_harness(role=standby.SLOT_DAEMON)
+    assert standby._take_slot(h.root, standby.SLOT_DAEMON)
+    slot = (str(h.root), standby.SLOT_DAEMON)
+    h.monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    spares = [h.place(standby._READY + _framed({"ok": True})) for _ in range(2)]
+    for index, (_, proc, _) in enumerate(spares):
+        adopted = standby.try_adopt(h.root, sys.executable, {}, h.root / "capture.log", None)
+        assert isinstance(adopted, standby.AdoptedRuntime) and adopted.pid == proc.pid
+        h.supervise()
+        assert (slot in standby._SLOTS) == (index == 0)
+        assert not proc.signals and not h.forked()
 
 
 def test_post_adoption_trio(supervisor_harness: Any) -> None:

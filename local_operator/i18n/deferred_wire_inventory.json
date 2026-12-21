@@ -714,6 +714,24 @@
         "session/spec.py": 28
       }
     },
+    "wire.errors.session_host": {
+      "reason": "Session host and bootstrap refusals rendered in-process by session/runtime/launch.py; actionable carries finished text, never a catalogue key",
+      "render_points": [
+        {
+          "path": "local_operator/session/runtime/launch.py",
+          "symbol": "RuntimeStartupError.dead_bootstrap",
+          "note": "render_resolved finishes the guidance before the macos_bootstrap_dead prefix is added to both the exception and actionable text"
+        },
+        {
+          "path": "local_operator/session/runtime/launch.py",
+          "symbol": "SessionHostStartupError.__init__",
+          "note": "render resolves the refusal into actionable text in the configured language; code is the host status, not a catalogue key, and detail stays diagnostic"
+        }
+      ],
+      "references": {
+        "session/runtime/launch.py": 2
+      }
+    },
     "wire.team_integrations": {
       "reason": "Team Integrations consent-card copy rendered in-process by team_bridge/integrations.py::ask_question; the integrations tool files the finished question and option labels as plain strings, never a catalogue key",
       "render_points": [

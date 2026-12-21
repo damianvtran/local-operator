@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "wire.errors.session_host",
+  "history_sha256": "811b71d2fa7ee1d27eb0e4e049c0f6084e546be5cba331255c1529e9b9409a10",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "wire.errors.session_host",
+      "source_sha256": "b3a13ca669eb5fe7a80457eef57f44bfdd4c19e673224635c718a066cff09190",
+      "target_sha256": "878d9ceb9df821da1bd130715ad6ca1a45613d7a612d2382c3e11d6f4e1fe90b",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "dead_bootstrap: tú; worker and terminal match CLI usage. Process lost macOS services; no worker this attempt; check prior work on resume, retry from another working terminal or app. 3 keys unchanged. Parity, CLI (284 cells), 40/60/80/120 wrap, pseudo, fallback OK."
+    }
+  ]
+}

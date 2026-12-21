@@ -1060,6 +1060,31 @@ def _redirect_logs_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return root / "logs"
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_dead_bootstrap_refuses_background_without_job_or_log(monkeypatch, tmp_path, capsys, late):
+    from local_operator import macos_disclaim
+
+    monkeypatch.setenv("LOP_LANG", "en")
+    logs = _redirect_logs_dir(monkeypatch, tmp_path)
+    preflight = MagicMock(return_value=("test", "m"))
+    monkeypatch.setattr(exec_mode, "resolve_hosting_model_dry", preflight)
+    probe = MagicMock(side_effect=[False, True] if late else [True])
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", probe)
+    args = ExecArgs(background=True, json_mode=True, yolo=True, hosting="openai")
+    assert exec_mode.run_exec("synthetic", args) == 1
+    streams = capsys.readouterr()
+    assert not streams.out
+    assert streams.err.startswith(
+        "exec failed: macos_bootstrap_dead: This process lost access to macOS system services. "
+        "No worker started."
+    )
+    assert "check what ran first" in streams.err.split("Try again")[0]
+    assert "Try again from a separate, working terminal or app." in streams.err
+    assert "Background job" not in streams.err and "Traceback" not in streams.err
+    assert preflight.call_count == int(late)
+    assert not list(logs.glob("exec-*"))
+
+
 def test_run_exec_background_spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:
     logs_dir = _redirect_logs_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(exec_mode, "resolve_hosting_model_dry", lambda args: ("test", "m"))

@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "wire.errors.session_host",
+  "history_sha256": "465ca982ca47d3eb143bca3a667e0a86f2902f20eb3b3ed7d046ef955ec54843",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "wire.errors.session_host",
+      "source_sha256": "b3a13ca669eb5fe7a80457eef57f44bfdd4c19e673224635c718a066cff09190",
+      "target_sha256": "677322b16f476bcbe3b4e5cec5918575c14686a9df3a262e8b011eaeff62f61d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "dead_bootstrap: vous; processus de travail; services système. Process lost macOS services; no worker this attempt; check prior work on resume, retry from another working terminal or app. 3 keys unchanged. Parity, CLI (275 cells), 40/60/80/120 wrap, pseudo, fallback OK."
+    }
+  ]
+}

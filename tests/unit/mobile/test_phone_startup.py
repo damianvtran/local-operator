@@ -378,6 +378,24 @@ async def test_abandoned_browser_handoff_releases_child(tmp_path, fixture_childr
 
 
 @pytest.mark.asyncio
+async def test_dead_bootstrap_does_not_acknowledge_a_phone_start(tmp_path, monkeypatch):
+    from local_operator import macos_disclaim
+    from local_operator.session.runtime.launch import RuntimeStartupError
+
+    monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    daemon = MobileDaemon(password="pw")
+    spawned = []
+    try:
+        with pytest.raises(RuntimeStartupError, match="macos_bootstrap_dead"):
+            await daemon.spawn_session(
+                str(tmp_path), resume="failed123456", on_spawned=spawned.append
+            )
+        assert not spawned and not daemon._phone_attaches and not daemon._phone_handoffs
+    finally:
+        await stop_fixture(daemon, [])
+
+
+@pytest.mark.asyncio
 async def test_child_exit_before_registration_is_not_acknowledged(tmp_path, monkeypatch):
     from local_operator import macos_disclaim
     from local_operator.mobile import daemon as daemon_mod

@@ -339,6 +339,12 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "one-string SessionSpecError; the exception carries finished text, never "
         "a catalogue key"
     ),
+    # Host status codes are diagnostics, not message identities. Keep the
+    # launcher guidance out of the eager budget without changing its locale.
+    "wire.errors.session_host": (
+        "Session host and bootstrap refusals rendered in-process by "
+        "session/runtime/launch.py; actionable carries finished text, never a catalogue key"
+    ),
     # Deferred rather than raising the eager total ceiling (PR #4297, merge gate
     # run 44928980132): this namespace's 22 keys took hi's eager total to
     # 78,277 B against EAGER_TOTAL_MAX_BYTES (77,824 B); it is 3,805 B in hi.

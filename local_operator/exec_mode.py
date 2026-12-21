@@ -34,7 +34,7 @@ from uuid import uuid4
 from local_operator.i18n.keys import wire_exec as _wd
 from local_operator.i18n.text import tr
 from local_operator.interpreter import session_python_argv
-from local_operator.macos_disclaim import spawn_disclaimed
+from local_operator.macos_disclaim import DeadBootstrapError, spawn_disclaimed
 from local_operator.procstate import O_BINARY
 
 #: The render-point resolver for this module's copy (RFC §3.1): ``_t(msg)``
@@ -780,13 +780,18 @@ def _spawn_background(command: str, exec_args: ExecArgs) -> int:
             f"# local-operator exec background job\n# prompt: {command}\n".encode("utf-8")
         )
         log_handle.flush()
-        process = spawn_disclaimed(
-            argv,
-            executable=executable,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            process = spawn_disclaimed(
+                argv,
+                executable=executable,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+        except DeadBootstrapError:
+            # The port died during preflight. No worker owns this job log.
+            log_path.unlink(missing_ok=True)
+            raise
 
     _append_job_record(log_path, command, process.pid, job_id=job_id, requested_team=exec_args.team)
     # --json and --background are independent flags, so these notices must not
@@ -1237,7 +1242,23 @@ def run_exec(command: str | None, args: ExecArgs) -> int:
             )
         return 1
     if args.background:
-        return _spawn_background(command, args)
+        from local_operator.macos_disclaim import bootstrap_port_dead
+
+        try:
+            # Refuse before model preflight or creating a prompt-bearing log.
+            # The actual spawn checks again in case the port dies in between.
+            if not bootstrap_port_dead():
+                return _spawn_background(command, args)
+        except DeadBootstrapError:
+            pass
+        from local_operator.session.runtime.launch import RuntimeStartupError
+
+        print(
+            # i18n: ignore stable prefix + dynamic payload
+            f"exec failed: {RuntimeStartupError.dead_bootstrap()}",
+            file=sys.stderr,
+        )
+        return 1
 
     # Foreground, non-tty only: say what will happen before it does. The
     # background half prints inside its launch receipt (see

@@ -313,6 +313,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Unlinks the mkstemp lop-runtime-*.log capture this call created, on its two failure arms.",
         2,
     ),
+    (
+        "local_operator/session/runtime/launch.py::_spawn_runtime_local",
+        "<path>.unlink",
+        "Unlinks only this call's mkstemp lop-runtime-*.log file on a refused local spawn, "
+        "never a session directory or transcript.",
+    ),
+    (
+        "local_operator/exec_mode.py::_spawn_background",
+        "<path>.unlink",
+        "Removes only this job's new exec-*.log file in the logs directory when no worker "
+        "started; unlink refuses directories and the path never targets a transcript.",
+    ),
     # THE LINK-PREVIEW ARTIFACT CACHE. Its root is ``<config_dir>/link_preview_artifacts``
     # (``store.STORE_DIRNAME``) and nothing else: ``PreviewStore`` is constructed
     # either by ``PreviewStore.from_config`` (which joins that fixed name to the

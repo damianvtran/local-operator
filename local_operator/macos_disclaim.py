@@ -95,6 +95,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import json
 import logging
 import os
@@ -801,6 +802,56 @@ def _spawn_via_posix_spawn(
             libc.posix_spawnattr_destroy(ctypes.byref(attr))
 
 
+# <mach/task_special_ports.h> and <mach/port.h>. A fresh child inherits
+# the task's bootstrap port even across exec; disclaiming does not repair it.
+_TASK_BOOTSTRAP_PORT = 4
+_MACH_PORT_DEAD = 0xFFFFFFFF
+_MACH_PORT_TYPE_DEAD_NAME = 0x00100000
+
+
+class DeadBootstrapError(OSError):
+    """The local fork would inherit a dead Mach bootstrap port."""
+
+
+@functools.cache
+def _bootstrap_api() -> tuple[ctypes.CDLL, ctypes.c_uint]:
+    """Bind separately from the optional spawn attributes, including on fallback."""
+    lib = ctypes.CDLL(None)
+    port, integer = ctypes.c_uint, ctypes.c_int
+    lib.task_get_special_port.argtypes = [port, integer, ctypes.POINTER(port)]
+    lib.task_get_special_port.restype = integer
+    lib.mach_port_type.argtypes = [port, port, ctypes.POINTER(port)]
+    lib.mach_port_type.restype = integer
+    lib.mach_port_deallocate.argtypes = [port, port]
+    lib.mach_port_deallocate.restype = integer
+    # Borrow the live libSystem variable, not a new send right or a snapshot.
+    return lib, port.in_dll(lib, "mach_task_self_")
+
+
+def bootstrap_port_dead() -> bool:
+    """Positive evidence only. Cache the bindings, never the bootstrap right."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        lib, task = _bootstrap_api()
+        name = ctypes.c_uint()
+        if lib.task_get_special_port(task, _TASK_BOOTSTRAP_PORT, ctypes.byref(name)):
+            return False
+        if name.value in (0, _MACH_PORT_DEAD):
+            return name.value == _MACH_PORT_DEAD
+        # A successful lookup of a real name gave us one user reference,
+        # even if the port dies before the type check or that check fails.
+        try:
+            kind = ctypes.c_uint()
+            if lib.mach_port_type(task, name, ctypes.byref(kind)):
+                return False
+            return bool(kind.value & _MACH_PORT_TYPE_DEAD_NAME)
+        finally:
+            lib.mach_port_deallocate(task, name)
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        return False
+
+
 #: Errnos where the kernel refused the ATTRIBUTES (not the program): an OS
 #: change. These degrade to the fallback instead of surfacing, because the
 #: caller's error handling is written for "the child could not start", not for
@@ -848,6 +899,10 @@ def spawn_disclaimed(
     ``procstate.detached_popen_kwargs()``) whenever the platform lacks the
     lever, and it is logged (see :func:`_log_fallback`). Never silent.
     """
+    # Neither local launch path can heal this. Keep the check at the fork,
+    # not at engage: a healthy host or standby can still serve the request.
+    if bootstrap_port_dead():
+        raise DeadBootstrapError(errno.ENOTCONN, "TASK_BOOTSTRAP_PORT: MACH_PORT_DEAD")
     # TWO SPELLINGS OF "THE IMAGE", AND THE DIFFERENCE IS A CONTRACT. posix_spawn
     # has no "default image" and needs a concrete path, so it gets ``argv[0]``
     # when the caller named none. ``Popen`` DOES have one: ``executable=None``

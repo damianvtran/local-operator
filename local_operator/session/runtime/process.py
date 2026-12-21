@@ -72,7 +72,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from local_operator import buildwatch as _buildwatch
-from local_operator import procstate, siginfo
+from local_operator import macos_disclaim, procstate, siginfo
 from local_operator.procstate import install_loop_signal_handlers
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.types import (
@@ -1229,6 +1229,49 @@ def _monitor_holds(handle: object) -> bool:
     return _monitor_within_window(handle)
 
 
+def _release_dead_keep_alive(handle: Any, runtime: Any) -> bool:
+    """May we give up *only* the extra warmth for a broken local runtime?
+
+    Normal residency can ignore expired desktop leases, phone observers and
+    unreadable probes. An early departure must instead prove detached idleness;
+    the existing begin_retire latch still owns the final admission decision.
+    """
+    if not macos_disclaim.bootstrap_port_dead():
+        return False
+    try:
+        record = runtime._record
+        if (
+            record.detached is not True
+            or record.watching is not False
+            or record.pending is not None
+            or record.updating
+            or handle._updating
+            or handle._disposing
+            or handle._draining
+            or handle._retiring_cause
+            or handle._queued_asks_open is not False
+            or handle._session._deferred_job_results
+            or not callable(handle.begin_retire)
+            or not callable(runtime._try_retire_unobserved)
+            or handle.is_busy() is not False
+        ):
+            return False
+        # The ordinary wake/monitor wrappers intentionally swallow errors.
+        # Read the same windows without losing the unknown case here.
+        for due, window in (
+            (handle.next_wake_due_at(strict=True), WARM_WINDOW_S),
+            (handle.next_monitor_due_at(strict=True), _buildwatch.MONITOR_WARM_WINDOW_S),
+        ):
+            if due is not None and (
+                type(due) is not int or due <= int(time.time() * 1000) + window * 1000
+            ):
+                return False
+        counts = runtime.attach_clients(), runtime._other_observers(), runtime.phone_watchers
+        return all(type(count) is int and count == 0 for count in counts)
+    except Exception:  # noqa: BLE001 — unknown state keeps the normal window
+        return False
+
+
 def _should_exit(handle: object, runtime: object) -> bool:
     """The residency predicate (design §6.1): exit when ALL three hold.
 
@@ -2102,6 +2145,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
         next_lru_check = time.monotonic() + KEEP_ALIVE_SCAN_S if lru_cap > 0 else None
         drained = False
         preempted = False
+        dead_bootstrap = False
         requested = False
         idle_since = time.monotonic()
         #: The CLAIM this window was drawn from — the same value
@@ -2178,11 +2222,34 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
                     )
                     preempted = True
                     break
+            # Only give up EXTRA warmth. Keep the ordinary absolute deadline
+            # on uncertainty, an undeliverable row or a refused early latch:
+            # unlike delivered work none of those starts another idle window.
+            now = time.monotonic()
+            if idle_since + grace_s <= now < deadline and _release_dead_keep_alive(handle, runtime):
+                queued = await _queued_work_arrived(handle, strict=True)
+                if queued or stop.is_set() or not _should_exit(handle, runtime):
+                    break
+                stamp = _warm_claim_at(runtime)
+                if stamp is not None and stamp != drawn_from:
+                    break  # a viewer came and went during inbox delivery
+                if queued is None:
+                    continue
+                # The inbox pass can yield, and admission runs on a separate
+                # loop. Recheck under the server's reservation before latching.
+                reserve = getattr(runtime, "_try_retire_unobserved")
+                dead_bootstrap = reserve(
+                    lambda: drawn_from == _warm_claim_at(runtime)
+                    and _release_dead_keep_alive(handle, runtime)
+                    and getattr(handle, "begin_retire")("idle-exit")
+                )
+                if dead_bootstrap:
+                    break
         else:
             drained = True
-        if not (drained or preempted or requested):
+        if not (drained or preempted or requested or dead_bootstrap):
             continue
-        if not requested and await _queued_work_arrived(handle):
+        if not (requested or dead_bootstrap) and await _queued_work_arrived(handle):
             # A QUEUED MESSAGE IS WORK (PR #3447 QA Q1). An owner whose idle
             # clock ran out while it was stopped (SIGSTOP, a long system sleep)
             # wakes straight into this exit before its 1 s inbox watcher ticks,
@@ -2218,7 +2285,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
         # last turn row is 09:57:24 and whose ``error`` row was published at
         # 09:59:31 against the run that had already ended. The retirement is
         # still latched — the refusal and the log line need it.
-        if callable(begin_retire) and not begin_retire("idle-exit"):
+        if not dead_bootstrap and callable(begin_retire) and not begin_retire("idle-exit"):
             logger.info("session runtime: work arrived as the idle drain closed; keeping")
             continue
         # THE REASON NAMES THE TERM THAT ACTUALLY HELD; see ``_idle_exit_reason``.
@@ -5939,26 +6006,35 @@ LIVE_INBOX_POLL_S = 1.0
 LIVE_INBOX_RECHECK_S = 30.0
 
 
-async def _queued_work_arrived(handle: object) -> bool:
-    """One live inbox pass before an idle retire; True when it delivered a row."""
+async def _queued_work_arrived(handle: object, *, strict: bool = False) -> bool | None:
+    """True for delivery, False for no work, None to defer only an early exit."""
+    deferred = None if strict else False
     if not getattr(handle, "live_inbox_drain", False):
-        return False
+        return deferred
     session = getattr(handle, "_session", None)
     directory = getattr(getattr(session, "transcript", None), "directory", None)
     if directory is None:
-        return False
+        return deferred
     from local_operator.session.runtime.inbox import inbox_path
 
     try:
-        if inbox_path(Path(directory)).stat().st_size == 0:
+        path = inbox_path(Path(directory))
+        if path.stat().st_size == 0:
             return False
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return deferred
     try:
-        return await _drain_inbox_into(handle, live=True) > 0
+        if await _drain_inbox_into(handle, live=True) > 0:
+            return True
+        # A deferred batch can report zero without consuming the rows.
+        return None if strict and path.stat().st_size > 0 else False
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — a failed pass must not keep a runtime resident
+        if strict:
+            return None
         logger.warning("pre-retire inbox pass failed; retiring anyway", exc_info=True)
         return False
 
