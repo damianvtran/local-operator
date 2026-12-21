@@ -24,7 +24,7 @@ from local_operator.guard import session_scope
 from local_operator.guard import work_friction_consent as purpose
 from local_operator.guard import work_friction_evidence as evidence
 from local_operator.guard import work_friction_wire as wire
-from local_operator.guard.local_checker import MAX_MESSAGES
+from local_operator.guard.local_checker import MAX_MESSAGES, _contains_credit_card
 from local_operator.guard.work_friction_wire import require
 from local_operator.guard.work_runtime import resolve_auto_work_destination
 from local_operator.guard.work_scope import WorkScopeStore
@@ -276,7 +276,7 @@ class Family:
 
     def check(self) -> tuple[int, bytes]:
         require(not self.excluded and asyncio.get_running_loop() is self.loop)
-        coverage = evidence.Coverage()
+        coverage = evidence.Coverage(team=self.pin.team)
         revision = self.generation
         for node in self.nodes.values():
             session = node.verify()
@@ -310,7 +310,7 @@ class Family:
             coverage.begin_history()
             for entry in writer.iter_entries():
                 if entry.type == "message":
-                    coverage.message(entry.payload, launch=admission(entry.id))
+                    coverage.message(entry.payload, launch=admission(entry.id), entry_id=entry.id)
                 else:
                     require(entry.type == "custom" and not entry.payload.get("attachments"))
                     coverage.journal_metadata(entry.payload)
@@ -468,7 +468,12 @@ def _owner(context: Any) -> Node:
 
 def capture(context: Any, item: Any, outcome: Any) -> str:
     """The selector is unconditional; no organization or eligibility oracle."""
+    # The selector becomes ordinary text in both the block and the next tool
+    # call. Sample uniformly from scan-safe hex *before* publishing it; never
+    # exempt even an exact selector from inspection of messages or arguments.
     selector = secrets.token_hex(16)
+    while _contains_credit_card(selector):
+        selector = secrets.token_hex(16)
     try:
         if context is None or context._work_friction is None:
             return selector

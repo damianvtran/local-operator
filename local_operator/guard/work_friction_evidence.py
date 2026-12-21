@@ -166,7 +166,8 @@ def _follow_up(text: str) -> bool:
 class Coverage:
     """Bounded, in-memory-only revision witness; never log or persist even its digest."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, team: str = "") -> None:
+        self._team = team
         self._hash = hashlib.sha256()
         self._count = self._chars = self.users = 0
         self.begin_history()
@@ -187,26 +188,47 @@ class Coverage:
         self._inspect(data)
 
     def journal_metadata(self, row: dict[str, Any]) -> None:
-        # Only the host's typed attention ledger owns these UUIDs. Their
-        # hyphenated digit runs can pass Luhn by chance. Keep them in the
-        # revision, not the text view. This does NOT apply to any message,
-        # tool argument, arbitrary token field or malformed identifier.
+        # Keep all identity bytes in the revision. Only exact journal paths
+        # below distinguish host UUIDs from content; None denotes a list item.
         self.stamp(row)
-        paths = {
-            "attention_started": ("details", "token"),
-            "completion_attention": ("details", "token"),
-            "frontend_state_checkpoint_v1": (
+        kind = row.get("custom_type")
+        self._inspect(row, (kind,) if isinstance(kind, str) else ())
+
+    def _identity(self, path: tuple[str | None, ...], value: str) -> bool:
+        # A completion references the preceding assistant entry; a roster
+        # repeats the live, verified team. UUID shape alone proves neither.
+        if path == ("completion_attention", "details", "anchor"):
+            if value != self._anchor or not re.fullmatch(r"[a-f0-9]{32}", value):
+                return False
+            return UUID(value).version == 4
+        if path == ("subagent_roster", "details", "records", None, "team_lineage", None):
+            if value != self._team:
+                return False
+            # Imported teams may have ordinary non-UUID IDs. Inspect those
+            # normally rather than rejecting all their delegated work.
+            try:
+                uid = UUID(value)
+            except ValueError:
+                return False
+            return uid.version == 4 and str(uid) == value
+        if path not in {
+            ("attention_started", "details", "token"),
+            ("completion_attention", "details", "token"),
+            (
+                "frontend_state_checkpoint_v1",
                 "details",
                 "state",
                 "attention",
                 "human_unread",
                 "completion_token",
             ),
-        }
-        kind = row.get("custom_type")
-        self._inspect(row, paths.get(kind, ()) if isinstance(kind, str) else ())
+        }:
+            return False
+        uid = UUID(value)
+        require(uid.version == 4 and str(uid) == value)
+        return True
 
-    def _inspect(self, data: Any, identity_path: tuple[str, ...] = ()) -> None:
+    def _inspect(self, data: Any, path: tuple[str | None, ...] = ()) -> None:
         if isinstance(data, dict):
             require(data.get("type") not in {"image", "audio", "document", "attachment", "file"})
             for key, value in data.items():
@@ -220,18 +242,13 @@ class Coverage:
                     "inline_data",
                 }:
                     require(not value)
-                if identity_path and key == identity_path[0]:
-                    if len(identity_path) == 1 and isinstance(value, str):
-                        uid = UUID(value)
-                        require(uid.version == 4 and str(uid) == value)
-                    else:
-                        self._inspect(value, identity_path[1:])
-                else:
-                    self._inspect(value)
+                self._inspect(value, (*path, key) if path else ())
         elif isinstance(data, (list, tuple)):
             for value in data:
-                self._inspect(value)
+                self._inspect(value, (*path, None) if path else ())
         elif isinstance(data, str):
+            if path and self._identity(path, data):
+                return
             require(not _MIXED.search(data) and checker._scan_text_deterministic(data) is None)
             require(not re.search(r"data:[^;]+;base64,", data, re.I))
 
@@ -239,8 +256,9 @@ class Coverage:
         # Root, child, journal and live views must each start with affirmative
         # work. A correction in one cannot borrow an opener from another.
         self._has_work = False
+        self._anchor = ""
 
-    def message(self, row: dict[str, Any], *, launch: Any = None) -> None:
+    def message(self, row: dict[str, Any], *, launch: Any = None, entry_id: str = "") -> None:
         self._count += 1
         require(self._count <= checker.MAX_MESSAGES)
         require(row.get("role") in ("user", "assistant", "tool"))
@@ -280,7 +298,8 @@ class Coverage:
             self.users += 1
         # Stable message identity belongs to the revision, not the detector's
         # text view. App-generated UUIDs can contain a Luhn-valid digit run.
-        self.stamp(row.get("id"))
+        self._anchor = entry_id if row["role"] == "assistant" else ""
+        self.stamp((entry_id, row.get("id")))
         self.include({k: v for k, v in row.items() if k != "id"})
 
     def revision(self) -> bytes:
