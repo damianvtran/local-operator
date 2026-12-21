@@ -2463,7 +2463,8 @@ def _format_insight_view(
     advisories = _format_advisory_sections(data)
     full_lines = [*lead]
     for section in breakdowns:
-        full_lines.extend([section.heading, *section.rows])
+        # The row cap can hide supplied data even when every rendered byte fits.
+        full_lines.extend(section.render(section.rows))
     if health:
         full_lines.extend(health)
     if events:
@@ -3394,10 +3395,10 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
 
 
 def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
-    lines = [f"Guard traces for {_org_label(org_name)}:"]
+    lead = [f"Guard traces for {_org_label(org_name)}:"]
     traces = data.get("traces")
     if isinstance(traces, list) and traces:
-        lines.append(f"Traces ({len(traces)}):")
+        rows: list[str] = []
         for tr in traces[:_MAX_DISPLAY_ROWS]:
             if not isinstance(tr, Mapping):
                 continue
@@ -3470,10 +3471,11 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
             # Append the missing-price marker without splitting legacy trace counters.
             if est is None and not is_local:
                 parts.append("est_cost=unknown")
-            lines.append(f"- {day} | " + ", ".join(parts))
-    else:
-        lines.append("Traces: none in this window.")
-    return "\n".join(lines)
+            rows.append(f"- {day} | " + ", ".join(parts))
+        # Keep each trace and its counters together; only project trace fields.
+        section = _InsightRows(f"Traces ({len(traces)}):", rows, len(traces))
+        return _format_insight_view({}, lead, section)
+    return "\n".join([*lead, "Traces: none in this window."])
 
 
 async def execute_guard(
