@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import py_compile
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +52,11 @@ from local_operator.guardrails.classify import (
     classify_bash,
 )
 from local_operator.guardrails.preview import BUILTIN_PASS, preview_tool_call
-from local_operator.guardrails.review import System1ReviewRequest, render_system1_state
+from local_operator.guardrails.review import (
+    System1ReviewRequest,
+    System1ReviewResult,
+    render_system1_state,
+)
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
@@ -1546,7 +1552,8 @@ def test_helm_chart_cache_field_case_allows_plain_worktree_remove(
     )
 
 
-def test_helm_empty_auxiliary_tree_is_review_evidence_only(
+@pytest.mark.asyncio
+async def test_helm_empty_auxiliary_tree_is_review_evidence_only(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, wt = _merged_helm_wt(home, monkeypatch, "helm-advisory", "charts/\n*.pem\n")
@@ -1578,6 +1585,29 @@ def test_helm_empty_auxiliary_tree_is_review_evidence_only(
         assert "configSecret.yaml" not in facts and "kind: Secret" not in facts
         assert "sensitive file" not in facts
 
+        # The reviewer decides, even when its category is the same for both verdicts.
+        allowed = cwd == repo
+        requests: list[System1ReviewRequest] = []
+
+        class Recorder:
+            async def review(
+                self, request: System1ReviewRequest, *, timeout_s: float
+            ) -> System1ReviewResult:
+                requests.append(request)
+                return System1ReviewResult(allowed, "test", "safe_cleanup", "test", "stub", 0.01)
+
+        fallback = _Judge("BLOCK: unexpected fallback")
+        outcome = await check_tool_call(
+            "bash",
+            {"command": cmd},
+            ctx,
+            settings=GuardSettings(),
+            judge=fallback,
+            system1=Recorder(),
+        )
+        assert len(requests) == 1 and "likely Helm" in render_system1_state(requests[0])
+        assert not fallback.prompts and outcome is not None and outcome.blocked is not allowed
+
         force = preview_tool_call("bash", {"command": f"git worktree remove --force {target}"}, ctx)
         assert force.builtin_risk == "HIGH" and "likely Helm" not in "\n".join(force.builtin_facts)
 
@@ -1601,6 +1631,7 @@ def test_helm_empty_auxiliary_tree_is_review_evidence_only(
         "grafana/templates/secret.key",
         "grafana/templates/ca.pem",
         "grafana/templates/secret.txt",
+        "grafana/templates/file-ſecret.txt",  # long s folds to s on the exact disk walk
         "grafana/nested/.git",
         "grafana/link",
         ".aux/empty/data",
@@ -1622,6 +1653,64 @@ def test_helm_name_evidence_rejects_mixed_or_unknown_layouts(home: Path, extra: 
     else:
         path.touch()
     assert prov.helm_template_name_roots(str(wt)) == 0
+
+
+def test_helm_advisory_rejects_successful_partial_git_inventory(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, wt = _classified_ignored_wt(home, "partial", "charts/\n*.pem")
+    charts = wt / "charts"
+    _populate_verified_helm_charts(charts)
+    (charts / ".aux").mkdir()
+    (wt / "unreadable").mkdir()
+    (wt / "unreadable" / "local.pem").touch()
+    original = prov._git_proc
+
+    def partial(args: Any, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str] | None:
+        proc = original(args, cwd, **kwargs)
+        if "--ignored=matching" in args:
+            assert proc and proc.returncode == 0 and "!! unreadable/local.pem\0" in proc.stdout
+            proc.stdout = proc.stdout.replace("!! unreadable/local.pem\0", "")
+            proc.stderr = "warning: could not open directory 'unreadable/': Permission denied\n"
+        return proc
+
+    monkeypatch.setattr(prov, "_git_proc", partial)
+    # Existing eligibility checks still consume the same successful stdout.
+    assert prov._strict_cleanup_status(str(wt)) == "!! charts/\0"
+    assert prov.helm_template_name_roots(str(wt)) == 0
+
+
+def test_helm_advisory_shares_one_listing_budget_including_nested_markers(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, wt = _classified_ignored_wt(home, "bounded", "charts/")
+    charts = wt / "overlay" / "charts"
+    chart = charts / "widget"
+    nested = chart / "charts" / "unpacked"
+    nested.mkdir(parents=True)
+    (charts / ".helper").mkdir()
+    (chart / "Chart.yaml").touch()
+    (chart / "secret.yaml").touch()
+    for i in range(80):
+        (nested / f"ordinary-{i}").touch()
+    original = os.scandir
+    visits: list[str] = []
+
+    @contextmanager
+    def counted(path: str) -> Iterator[Iterator[os.DirEntry[str]]]:
+        def record(entry: os.DirEntry[str]) -> os.DirEntry[str]:
+            visits.append(path)
+            return entry
+
+        with original(path) as entries:
+            yield map(record, entries)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(prov, "_PYCACHE_SCAN_LIMIT", 32)
+        mp.setattr(os, "scandir", counted)
+        assert prov.helm_template_name_roots(str(wt)) == 0
+    assert str(wt) in visits and str(nested) in visits
+    assert len(visits) <= 32
 
 
 @pytest.mark.parametrize(
