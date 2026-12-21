@@ -190,7 +190,12 @@ _EXEC_OUTPUT_ONLY_RE = re.compile(
     + r"))*+[ \t]*+(?=[;|\n]|&(?!>)|\Z)"
 )
 #: A shell, ``eval``/``source``, or ``.`` in command position ...
-_SHELL_WORD_RE = re.compile(r"\b(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b")
+#: A name like ``demo-source`` is not a consumer of a later substitution.
+#: Exclude only an embedded hyphen, not a leading one or a parameter default
+#: (``${name-source}``). The possessive name scan cannot cross another ``${``.
+_SHELL_WORD_RE = re.compile(
+    r"(?:\b(?<!\w-)|\$\{!?\w++-)(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b"
+)
 _DOT_CMD_RE = re.compile(r"(?m)(?:^|[;&|({!]|\b(?:then|do|else|time)[ \t])[ \t]*\.[ \t]")
 #: ... and generated text it may read (process substitution, here-string,
 #: a descriptor, or a substitution).

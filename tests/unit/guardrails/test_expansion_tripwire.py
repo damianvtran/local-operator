@@ -164,6 +164,46 @@ def test_benign_rows_stay_low(tw_home: Path, command: str) -> None:
     assert _rank(tw_home, command) is Risk.LOW
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'w=.worktrees/demo-core-source; id=$(git rev-parse HEAD); find "$w" -print',
+        "git branch -vv --list feature/demo-source; id=$(git rev-parse HEAD); find . -type d",
+        'printf "%s" "build-sh"; id=$(pwd); find . -print',
+    ],
+)
+def test_hyphenated_name_is_not_a_shell_fed_generated_text(tw_home: Path, command: str) -> None:
+    scan = expansion_tripwire.scan(command)
+    assert scan.delete_word  # find still counts; only the spurious consumer goes away.
+    assert not scan.constructs
+    assert _rank(tw_home, command) is Risk.LOW
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        ";source",
+        " && eval",
+        " || .",
+        " | /bin/sh",
+        "\nbash",
+        "; -source",
+        "; --sh",
+        "; ${name-source}",
+        "; ${!name-eval}",
+    ],
+)
+def test_possible_shell_consumer_after_a_name_still_counts(consumer: str) -> None:
+    command = f"echo demo-source{consumer} $(echo find)"
+    scan = expansion_tripwire.scan(command)
+    assert "shell_fed" in scan.constructs and scan.fires
+
+
+def test_hyphenated_name_does_not_lower_a_real_find_delete(tw_home: Path) -> None:
+    command = "w=demo-source; id=$(git rev-parse HEAD); find . -delete"
+    assert _rank(tw_home, command) >= Risk.HIGH
+
+
 def test_quoted_heredoc_boundary_is_structural() -> None:
     """The body is located by the shared lexer, even nested in a substitution."""
     command = "x=\"$(cat <<'EOF'\nrm `x`\nEOF\n)\"; echo ok"
@@ -687,6 +727,7 @@ def test_long_input_classifies_in_under_twice_the_base(tw_home: Path, command: s
     [
         "<",
         "sh ",
+        "demo-source ",
         "(( ",
         "a[",
         "git ",
