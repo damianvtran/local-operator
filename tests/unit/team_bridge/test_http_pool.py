@@ -11,6 +11,7 @@ the lifespan's close.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import ssl
 
@@ -52,7 +53,7 @@ def _client(transport: httpx.AsyncBaseTransport | None, store=None, base="https:
 @pytest.fixture
 def bundled_ca(tmp_path, monkeypatch):
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
-        monkeypatch.delenv(key, raising=False)
+        assert key not in os.environ, f"isolate_environment must scrub {key}"
     bundle = tmp_path / "cacert.pem"
     shutil.copyfile(certifi.where(), bundle)
     monkeypatch.setattr(certifi, "where", lambda: str(bundle))
