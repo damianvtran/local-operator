@@ -62,6 +62,7 @@ from local_operator.guardrails.classify import (
     _safe_realpath,
     classify_bash,
     format_move_facts,
+    is_analysis_anchor,
     link_entry,
 )
 from local_operator.guardrails.git_secrets import (
@@ -453,6 +454,16 @@ def _credential_var_label(command: str) -> str:
     return ", ".join(f"${name}" for name in names) or "a credential-named variable"
 
 
+def _review_path(ranked: RankedTarget) -> str:
+    """Label lookup hints for display without changing the paths used for proof."""
+    if ranked.target.credential_derived:
+        return "<credential-derived>"
+    if is_analysis_anchor(ranked.target):
+        role = "move source" if ranked.target.op == "move" else "target"
+        return f"unresolved {role}; analysis anchor only: {ranked.path}"
+    return ranked.path
+
+
 def _targets_text(
     verdict: Verdict,
     *,
@@ -488,7 +499,7 @@ def _targets_text(
                 "variable; value masked)"
             )
         else:
-            parts.append(f"{t.shown or t.path} ({t.reason})")
+            parts.append(f"{t.shown or _review_path(t)} ({t.reason})")
     if len(flagged) > 6:
         parts.append(f"… and {len(flagged) - 6} more")
     return ("; ".join(parts) or "an unresolvable target") + _cleared_text(verdict)
@@ -2568,7 +2579,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             or t.credential_derived
         ):
             unverifiable.append(ranked.path)
-            truly_unverifiable.append(ranked.path)
+            truly_unverifiable.append(_review_path(ranked))
             continue
         if t.op == "touch":
             unverifiable.append(ranked.path)
@@ -2639,10 +2650,13 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     evidence = ev_mod.gather(
         paths, session_id=ctx.session_id, env=ctx.env, stop=stop, messages=ctx.messages
     )
+    # An opaque operand can share a lookup anchor with a separately named
+    # target. Its reason must not replace that target's own facts in either order.
     reasons = {
         real: r.reason
         for r in verdict.flagged_targets
         if r.target.path is not None
+        and not is_analysis_anchor(r.target)
         and not r.target.pattern
         and (real := _safe_realpath(r.target.path)) is not None
     }

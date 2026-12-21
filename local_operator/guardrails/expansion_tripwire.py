@@ -79,16 +79,17 @@ from local_operator.tools.search_guard import lex
 
 #: The judge-facing reason's fixed part. Generic on purpose: it names the
 #: construct KINDS (:data:`KINDS`), never a spelling from the command.
-REASON = "contains a shell expansion the guard cannot examine"
+REASON = "potential unexamined shell expansion"
 
 #: Generic description of each construct kind, for the judge prompt and the
-#: preview. No command text is ever echoed.
+#: preview. No command text is ever echoed. The arithmetic and shell checks
+#: compare offsets across the whole call, not nesting or data flow.
 KINDS: dict[str, str] = {
     "backtick": "a backtick command substitution",
-    "arithmetic": "a command substitution inside arithmetic",
+    "arithmetic": "an arithmetic opener before a substitution",
     "redirect_word": "a substitution in a redirect target word",
     "exec_redirect": "exec re-pointing a descriptor for reading",
-    "shell_fed": "a shell, eval, source or . fed generated text",
+    "shell_fed": "a possible shell name or builtin (eval, source, .) before generated text",
     "subscript": "a substitution inside an array subscript",
     "case_in_substitution": "a case arm inside a substitution",
 }
@@ -190,7 +191,12 @@ _EXEC_OUTPUT_ONLY_RE = re.compile(
     + r"))*+[ \t]*+(?=[;|\n]|&(?!>)|\Z)"
 )
 #: A shell, ``eval``/``source``, or ``.`` in command position ...
-_SHELL_WORD_RE = re.compile(r"\b(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b")
+#: A name like ``demo-source`` is not a consumer of a later substitution.
+#: Exclude only an embedded hyphen, not a leading one or a parameter default
+#: (``${name-source}``). The possessive name scan cannot cross another ``${``.
+_SHELL_WORD_RE = re.compile(
+    r"(?:\b(?<!\w-)|\$\{!?\w++-)(?:bash|sh|zsh|dash|ksh|mksh|eval|source)\b"
+)
 _DOT_CMD_RE = re.compile(r"(?m)(?:^|[;&|({!]|\b(?:then|do|else|time)[ \t])[ \t]*\.[ \t]")
 #: ... and generated text it may read (process substitution, here-string,
 #: a descriptor, or a substitution).
@@ -268,7 +274,10 @@ class Scan:
     def reason(self) -> str:
         """The judge-facing reason: the fixed text plus the construct kinds."""
         kinds = "; ".join(KINDS[c] for c in self.constructs)
-        return f"{REASON} ({kinds}) and a delete-capable command; review the whole command"
+        return (
+            f"{REASON} ({kinds}) and a delete-capable token "
+            "(not proof of deletion); review the whole command"
+        )
 
 
 def _shell_consumes(text: str) -> bool:
