@@ -361,16 +361,22 @@ async def test_malformed_answers_fail_over_without_poisoning_question(
 
     def transport(req):
         hosts.append(req.url.host)
-        if len(hosts) == 1:
+        if req.url.host == STUDIO and hosts.count(STUDIO) == 1:
             body = bad if isinstance(bad, str) else json.dumps(bad)
             return httpx.Response(200, content='{"answers":' + body + "}")
         return answered(action=YES)
 
     subject = service(bare_manager, auth, transport)
     try:
-        for state in ("one", "two"):
-            answer = await subject.decide(state=state, question=CHECK)
-            assert answer and answer.value == 0.98
+        # Exercise malformed responses, not deadline expiry: a slow preflight on
+        # a busy worker must not consume Studio's share before its first POST.
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "time", lambda: now)
+            for state in ("one", "two"):
+                answer = await subject.decide(state=state, question=CHECK)
+                assert answer and answer.value == 0.98
         assert hosts == [STUDIO, TYPESAFE, STUDIO]
     finally:
         await subject.aclose()

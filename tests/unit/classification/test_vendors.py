@@ -166,12 +166,13 @@ async def test_the_model_override_replaces_the_vendors_own_id(manager) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_a_noul_answer_is_a_probability_with_no_distribution(manager) -> None:
+@pytest.mark.parametrize("probability", [0, 0.59, 1])
+async def test_a_noul_answer_is_a_probability_with_no_distribution(manager, probability) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return json_response(
             {
                 "model": "jev-1.13-20260917",
-                "answers": {"needs_skill": {"type": "noul", "noul": 0.59}},
+                "answers": {"needs_skill": {"type": "noul", "noul": probability}},
                 "usage": {"input_tokens": 380, "output_tokens": 60, "cost": 0.00001596},
             }
         )
@@ -183,9 +184,38 @@ async def test_a_noul_answer_is_a_probability_with_no_distribution(manager) -> N
         request_of(question), timeout_s=5.0
     )
     answer = response.answers["needs_skill"]
-    assert (answer.kind, answer.value) == ("noul", 0.59)
+    assert (answer.kind, answer.value) == ("noul", probability)
+    assert isinstance(answer.value, float)
     assert answer.probabilities == {}
     assert answer.confidence is None
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        True,
+        False,
+        -1,
+        1.01,
+        pytest.param(10**400, id="oversized-int"),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "0",
+        None,
+    ],
+)
+async def test_invalid_noul_is_a_response_error(manager, invalid) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        # httpx's json= encoder rejects non-finite numbers before the decoder sees them.
+        body = {"answers": {"action": {"type": "noul", "noul": invalid}}}
+        return httpx.Response(200, content=json.dumps(body))
+
+    question = Question("action", "noul", "Change?", {"true": "Modify it", "false": "Just look"})
+    async with client_for(handler) as client:
+        with pytest.raises(DecisionVendorError) as exc:
+            await TypeSafeVendor(manager, client=client).decide(request_of(question), timeout_s=5.0)
+    assert exc.value.kind == "response"
 
 
 async def test_a_score_answer_is_the_float_the_vendor_reported(manager) -> None:
