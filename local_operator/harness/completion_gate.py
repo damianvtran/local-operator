@@ -1609,7 +1609,9 @@ _SKIPPED_VERIFICATION_BASE_VERBS = (
     r"|verify|inspect"
     r"|open" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|view|confirm|look\s+at|test"
     r"|run(?!\s+into\b)"
-    r"|render|preview|play|zoom(?:\s+in)?"
+    r"|render|preview"
+    r"|play(?!\s+(?:around|with|along)\b)"
+    r"|zoom\s+in(?:to)?"
     r")"
 )
 _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
@@ -1621,7 +1623,9 @@ _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
     + _SKIPPED_VERIFICATION_OPEN_EXCLUSION
     + r"|view(?:ed)?|confirm(?:ed)?|look(?:ed)?\s+at|test(?:ed)?"
     r"|run(?!\s+into\b)"
-    r"|render(?:ed)?|preview(?:ed)?|play(?:ed)?|zoom(?:ed)?(?:\s+in)?"
+    r"|render(?:ed)?|preview(?:ed)?"
+    r"|play(?:ed)?(?!\s+(?:around|with|along)\b)"
+    r"|zoom(?:ed)?\s+in(?:to)?"
     r")"
 )
 _SKIPPED_VERIFICATION_GERUND_VERBS = (
@@ -1631,14 +1635,18 @@ _SKIPPED_VERIFICATION_GERUND_VERBS = (
     r"|verifying|inspecting"
     r"|opening" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|viewing|confirming|looking\s+at|testing"
     r"|running(?!\s+into\b)"
-    r"|rendering|previewing|playing|zooming(?:\s+in)?"
+    r"|rendering|previewing"
+    r"|playing(?!\s+(?:around|with|along)\b)"
+    r"|zooming\s+in(?:to)?"
     r")"
 )
 _SKIPPED_VERIFICATION_COULDNT_VERBS = (
     r"(?:"
     r"visually\s+(?:inspect|verify|check|confirm|view|review)"
     r"|scroll(?:\s+(?:through|to|down|up))?"
-    r"|preview|play|zoom(?:\s+in)?"
+    r"|preview"
+    r"|play(?!\s+(?:around|with|along)\b)"
+    r"|zoom\s+in(?:to)?"
     r")"
 )
 
@@ -1646,11 +1654,13 @@ _SKIPPED_VERIFICATION_COULDNT_VERBS = (
 def _coordinated_verb_pattern(verb_pat: str) -> str:
     """Match one verb or a single coordinated pair (``verb or/and verb``).
 
-    Uses a possessive optional group (``?+``) so a trailing negative lookahead
-    (e.g. ``untouched``/``unchanged``) cannot backtrack out of the second verb
-    to falsely match the first verb alone, and prevents quadratic backtracking.
+    Enforces word boundaries on both verbs and uses a possessive optional group
+    (``?+``) so a trailing negative lookahead (e.g. ``untouched``/``unchanged``)
+    cannot backtrack out of the second verb to falsely match the first verb
+    alone, while preventing prefix locks on non-verb words (e.g. ``"didn't
+    check or playbacks"``) and eliminating quadratic backtracking.
     """
-    return rf"(?:{verb_pat})(?:\s+(?:or|and)\s+(?:{verb_pat}))?+"
+    return rf"(?:{verb_pat})\b(?:\s+(?:or|and)\s+(?:{verb_pat})\b)?+"
 
 
 _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1659,8 +1669,8 @@ _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # errors/issues/dialog" and "haven't seen any regressions" are negative
     # observations after checking, not skipped checks (Pattern 2 still catches
     # "so I haven't seen ..."). Negative lookaheads exclude phrasal idioms
-    # ("run into", "check out", "open a PR/issue/ticket/bug") and intentional
-    # restraint on untouched/optional/unrelated items.
+    # ("run into", "check out", "open a PR/issue/ticket/bug", "play around/with")
+    # and intentional restraint on untouched/optional/unrelated items.
     re.compile(
         r"\bI\s+(?:"
         r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
@@ -1671,7 +1681,7 @@ _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
         + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_COULDNT_VERBS)
         + r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
         + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_GERUND_VERBS)
-        + r")\b"
+        + r")"
         r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
         re.IGNORECASE,
     ),

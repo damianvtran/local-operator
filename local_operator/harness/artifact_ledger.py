@@ -628,6 +628,103 @@ _READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
     }
 )
 _SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+#: Shell builtins that only adjust process context without mutating workspace files.
+_SHELL_NEUTRAL_SETUP_BINS: frozenset[str] = frozenset(
+    {"cd", "pushd", "popd", "export", "unset", "set"}
+)
+#: Read-only test, lint, typecheck, and media/document inspection binaries that
+#: satisfy post-mutation verification checks when exit status is 0 and no
+#: workspace deliverable is modified during execution.
+_VERIFICATION_SHELL_BINS: frozenset[str] = frozenset(
+    {
+        "pytest",
+        "py.test",
+        "flake8",
+        "mypy",
+        "pyright",
+        "basedpyright",
+        "pylint",
+        "bandit",
+        "pyflakes",
+        "pycodestyle",
+        "pydocstyle",
+        "vulture",
+        "nosetests",
+        "unittest",
+        "vitest",
+        "jest",
+        "mocha",
+        "ava",
+        "tap",
+        "oxlint",
+        "svelte-check",
+        "ffprobe",
+        "mediainfo",
+        "pdffonts",
+        "pdfimages",
+        "shellcheck",
+        "hadolint",
+        "yamllint",
+        "jsonlint",
+        "htmlhint",
+        "markdownlint",
+        "vale",
+        "chktex",
+        "lacheck",
+    }
+)
+_PYTHON_VERIFY_MODULES: frozenset[str] = frozenset(
+    {
+        "pytest",
+        "unittest",
+        "py_compile",
+        "compileall",
+        "doctest",
+        "mypy",
+        "pyright",
+        "basedpyright",
+        "flake8",
+        "pylint",
+        "bandit",
+        "pyflakes",
+        "pycodestyle",
+        "pydocstyle",
+        "vulture",
+        "json.tool",
+        "ast",
+        "tabnanny",
+    }
+)
+_PYTHON_BIN_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)?)?$")
+_PYTHON_VERIFY_SCRIPT_RE = re.compile(
+    r"^(?:test_.*|.*_test|tests|verify.*|.*_verify|check.*|.*_check|"
+    r"validate.*|.*_validate|inspect.*|.*_inspect|audit.*|.*_audit|lint.*|.*_lint)\.py$"
+)
+_CARGO_VERIFY_SUBS: frozenset[str] = frozenset(
+    {"test", "check", "clippy", "bench", "nextest", "audit", "deny", "verify-project", "tree"}
+)
+_GO_VERIFY_SUBS: frozenset[str] = frozenset({"test", "vet", "list", "version", "doc"})
+_DENO_VERIFY_SUBS: frozenset[str] = frozenset({"test", "check", "lint"})
+_JS_PM_BINS: frozenset[str] = frozenset({"npm", "pnpm", "yarn", "bun"})
+_JS_VERIFY_SCRIPTS: frozenset[str] = frozenset(
+    {
+        "test",
+        "tests",
+        "lint",
+        "typecheck",
+        "type-check",
+        "check",
+        "verify",
+        "vitest",
+        "jest",
+        "tsc",
+        "pyright",
+        "pytest",
+    }
+)
+_MAKE_VERIFY_TARGETS: frozenset[str] = frozenset(
+    {"test", "tests", "check", "lint", "typecheck", "type-check", "verify"}
+)
 _FIND_MUTATING_FLAGS: frozenset[str] = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 _GIT_REMOTE_MUTATING_SUBS: frozenset[str] = frozenset(
     {"add", "remove", "rm", "rename", "set-url", "prune", "set-head", "set-branches", "update"}
@@ -1327,10 +1424,10 @@ def capture_workspace_baseline(
     deadline = scan_start + budget_s
     entry_limit = max(1, int(max_entries))
     fp_limit = max(0, int(max_fingerprints))
-    # Reserve up to 25% (capped at 25 ms) of wall budget for fingerprinting
+    # Reserve up to 25% (capped at 100 ms) of wall budget for fingerprinting
     # discovered deliverables so a slow trailing sibling (e.g. Downloads/)
     # never starves Desktop/Documents fingerprinting under the wall cap.
-    fp_reserve_s = min(0.025, budget_s * 0.25) if fp_limit > 0 else 0.0
+    fp_reserve_s = min(0.100, budget_s * 0.25) if fp_limit > 0 else 0.0
 
     try:
         cwd_path = Path(cwd).expanduser()
@@ -2066,6 +2163,32 @@ def _is_mutating_curl_invocation(args: Sequence[str]) -> bool:
     return False
 
 
+def _is_read_only_shell_segment_words(cmd: str, rest: Sequence[str]) -> bool:
+    """Return True when ``(cmd, rest)`` is a strictly read-only shell command."""
+    if cmd in _READ_ONLY_SHELL_BINS:
+        return True
+    if cmd == "curl":
+        return not _is_mutating_curl_invocation(rest)
+    if cmd in _AWK_BINS:
+        return not _is_mutating_awk_invocation(rest)
+    if cmd == "find":
+        return not any(tok in _FIND_MUTATING_FLAGS for tok in rest)
+    if cmd == "sed":
+        return not any(tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in rest)
+    if cmd == "git":
+        sub, sub_args = _git_subcommand_and_args(rest)
+        if sub not in _READ_ONLY_GIT_SUBCOMMANDS:
+            return False
+        if sub == "branch" and _is_mutating_git_branch(sub_args):
+            return False
+        if sub == "tag" and _is_mutating_git_tag(sub_args):
+            return False
+        if sub == "remote" and any(tok in _GIT_REMOTE_MUTATING_SUBS for tok in sub_args):
+            return False
+        return True
+    return False
+
+
 def _is_mutating_shell_command(command: str) -> bool:
     """Conservatively classify whether a shell command may mutate state."""
     stripped = command.strip()
@@ -2091,37 +2214,465 @@ def _is_mutating_shell_command(command: str) -> bool:
             continue
         cmd = os.path.basename(words[idx]).lower()
         rest = words[idx + 1 :]
-        if cmd in _READ_ONLY_SHELL_BINS:
-            continue
-        if cmd == "curl":
-            if _is_mutating_curl_invocation(rest):
-                return True
-            continue
-        if cmd in _AWK_BINS:
-            if _is_mutating_awk_invocation(rest):
-                return True
-            continue
-        if cmd == "find":
-            if any(tok in _FIND_MUTATING_FLAGS for tok in rest):
-                return True
-            continue
-        if cmd == "sed":
-            if any(tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in rest):
-                return True
-            continue
-        if cmd == "git":
-            sub, sub_args = _git_subcommand_and_args(rest)
-            if sub not in _READ_ONLY_GIT_SUBCOMMANDS:
-                return True
-            if sub == "branch" and _is_mutating_git_branch(sub_args):
-                return True
-            if sub == "tag" and _is_mutating_git_tag(sub_args):
-                return True
-            if sub == "remote" and any(tok in _GIT_REMOTE_MUTATING_SUBS for tok in sub_args):
-                return True
+        if _is_read_only_shell_segment_words(cmd, rest):
             continue
         return True
     return False
+
+
+def _resolve_lexical_path(raw_path: str, cwd: Path | None) -> Path:
+    """Resolve ``raw_path`` against ``cwd`` and normalize symlinks where possible."""
+    expanded = Path(raw_path).expanduser()
+    candidate = (
+        expanded if expanded.is_absolute() else ((cwd / expanded) if cwd is not None else expanded)
+    )
+    try:
+        return candidate.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(candidate)))
+
+
+def _is_temp_or_scratchpad_path(
+    raw_path: str,
+    *,
+    cwd: Path | None = None,
+    scratchpad_dir: Path | None = None,
+) -> bool:
+    """Return True when ``raw_path`` points inside the scratchpad or OS temp dir.
+
+    A path inside ``cwd`` (other than ``scratchpad_dir``) is treated as a
+    workspace path even when ``cwd`` itself lives under the OS temp directory
+    (e.g. sandboxes or ``pytest`` ``tmp_path`` workspaces).
+    """
+    raw = (raw_path or "").strip()
+    if not raw:
+        return False
+    resolved = _resolve_lexical_path(raw, cwd)
+    if scratchpad_dir is not None:
+        try:
+            scratch_root = scratchpad_dir.expanduser().resolve()
+        except OSError:
+            scratch_root = scratchpad_dir.expanduser()
+        try:
+            if resolved == scratch_root or resolved.is_relative_to(scratch_root):
+                return True
+        except ValueError:
+            pass
+    if cwd is not None:
+        try:
+            cwd_root = cwd.expanduser().resolve()
+        except OSError:
+            cwd_root = Path(os.path.abspath(str(cwd.expanduser())))
+        try:
+            if resolved == cwd_root or resolved.is_relative_to(cwd_root):
+                return False
+        except ValueError:
+            pass
+    for root_raw in (tempfile.gettempdir(), "/tmp", "/private/tmp"):
+        try:
+            root = Path(root_raw).resolve()
+        except OSError:
+            root = Path(root_raw)
+        try:
+            if resolved == root or resolved.is_relative_to(root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _strip_exe_suffix(cmd_name: str) -> str:
+    return cmd_name[:-4] if cmd_name.endswith(".exe") else cmd_name
+
+
+def _unwrap_shell_verify_command(words: Sequence[str]) -> tuple[str, list[str]] | None:
+    """Skip leading env assignments and benign runner wrappers (``env``, ``uv run``, ``npx``)."""
+    idx = 0
+    n = len(words)
+    # Cap wrapper unwrapping to avoid pathological loops on crafted input.
+    for _ in range(8):
+        while idx < n and _SHELL_ENV_ASSIGN_RE.match(words[idx]):
+            idx += 1
+        if idx >= n:
+            return None
+        cmd = _strip_exe_suffix(os.path.basename(words[idx]).lower())
+        if cmd in {"command", "time"}:
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                idx += 1
+            continue
+        if cmd == "env":
+            idx += 1
+            while idx < n:
+                tok = words[idx]
+                if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                    idx += 2
+                    continue
+                if tok.startswith("-") or _SHELL_ENV_ASSIGN_RE.match(tok):
+                    idx += 1
+                    continue
+                break
+            continue
+        if cmd == "nice":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in {"-n", "--adjustment"}:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if cmd in {"timeout", "gtimeout"}:
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in {"-k", "--kill-after", "-s", "--signal"}:
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n:
+                # Skip duration argument.
+                idx += 1
+            continue
+        if cmd == "uv" and idx + 1 < n and words[idx + 1].lower() == "run":
+            idx += 2
+            while idx < n and words[idx].startswith("-"):
+                tok = words[idx]
+                if tok in {
+                    "--python",
+                    "-p",
+                    "--with",
+                    "--with-editable",
+                    "--with-requirements",
+                    "--project",
+                    "--directory",
+                    "--package",
+                    "--extra",
+                    "--group",
+                    "--env-file",
+                }:
+                    idx += 2
+                elif tok == "--":
+                    idx += 1
+                    break
+                else:
+                    idx += 1
+            continue
+        if cmd == "uvx":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                tok = words[idx]
+                if tok in {"--from", "--with", "--python", "-p", "--index", "--index-url"}:
+                    idx += 2
+                elif tok == "--":
+                    idx += 1
+                    break
+                else:
+                    idx += 1
+            continue
+        if cmd in {"poetry", "pipenv", "pdm", "hatch"} and idx + 1 < n and words[idx + 1] == "run":
+            idx += 2
+            continue
+        if cmd == "bundle" and idx + 1 < n and words[idx + 1] == "exec":
+            idx += 2
+            continue
+        if cmd in {"npx", "pnpx", "bunx"}:
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                tok = words[idx]
+                if tok in {"-p", "--package", "-c", "--call"}:
+                    idx += 2
+                elif tok == "--":
+                    idx += 1
+                    break
+                else:
+                    idx += 1
+            continue
+        return cmd, list(words[idx + 1 :])
+    return None
+
+
+def _is_ruff_verify_args(args: Sequence[str]) -> bool:
+    """Return True for read-only ``ruff check`` or ``ruff format --check/--diff``."""
+    if not args:
+        return False
+    sub = args[0].lower()
+    sub_args = args[1:]
+    if sub == "check":
+        return not any(
+            tok in {"--fix", "--fix-only", "--unsafe-fixes"} or tok.startswith("--output-file")
+            for tok in sub_args
+        )
+    if sub == "format":
+        return any(tok in {"--check", "--diff"} for tok in sub_args)
+    return False
+
+
+def _is_python_verify_invocation(args: Sequence[str]) -> bool:
+    """Return True for non-mutating Python verification/test/lint invocations."""
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-m":
+            if idx + 1 >= n:
+                return False
+            mod = args[idx + 1].lower()
+            mod_args = args[idx + 2 :]
+            if mod in _PYTHON_VERIFY_MODULES:
+                return True
+            if mod == "ruff":
+                return _is_ruff_verify_args(mod_args)
+            if mod in {"black", "isort"}:
+                return any(t in {"--check", "--diff"} for t in mod_args)
+            if mod in {"zipfile", "tarfile"}:
+                has_read = any(t in {"-l", "--list", "-t", "--test"} for t in mod_args)
+                has_write = any(
+                    t in {"-c", "--create", "-e", "--extract"} or t.startswith(("-c", "-e"))
+                    for t in mod_args
+                )
+                return has_read and not has_write
+            return False
+        if tok.startswith("-m") and len(tok) > 2:
+            mod = tok[2:].lower()
+            return mod in _PYTHON_VERIFY_MODULES
+        if tok == "-c":
+            if idx + 1 >= n:
+                return False
+            return not _is_mutating_eval_code(args[idx + 1])
+        if tok.startswith("-c") and len(tok) > 2:
+            return not _is_mutating_eval_code(tok[2:])
+        if tok in {"-W", "-X"}:
+            idx += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            idx += 1
+            continue
+        # Positional script path: accept explicit test/verify/check/lint scripts.
+        if tok == "-":
+            return False
+        script_path = Path(tok)
+        script_name = script_path.name.lower()
+        if not script_name.endswith(".py"):
+            return False
+        if _PYTHON_VERIFY_SCRIPT_RE.match(script_name):
+            return True
+        if any(part.lower() in {"tests", "test"} for part in script_path.parts[:-1]):
+            return True
+        return False
+    return False
+
+
+def _is_libreoffice_temp_convert(
+    args: Sequence[str],
+    *,
+    cwd: Path | None,
+    scratchpad_dir: Path | None,
+) -> bool:
+    """Return True for headless ``libreoffice/soffice --convert-to`` writing to tmp/scratchpad."""
+    has_headless = False
+    has_convert = False
+    outdir: str | None = None
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        low = tok.lower()
+        if low == "--headless":
+            has_headless = True
+        elif low == "--convert-to" and idx + 1 < n:
+            has_convert = True
+            idx += 2
+            continue
+        elif low.startswith("--convert-to="):
+            has_convert = True
+        elif low == "--outdir" and idx + 1 < n:
+            outdir = args[idx + 1]
+            idx += 2
+            continue
+        elif low.startswith("--outdir="):
+            outdir = tok.split("=", 1)[1]
+        idx += 1
+    if not (has_headless and has_convert and outdir):
+        return False
+    return _is_temp_or_scratchpad_path(outdir, cwd=cwd, scratchpad_dir=scratchpad_dir)
+
+
+def _is_js_pm_verify_invocation(args: Sequence[str]) -> bool:
+    """Return True for read-only test/lint/typecheck npm/pnpm/yarn/bun invocations."""
+    if not args:
+        return False
+    pm_value_flags = {
+        "--prefix",
+        "-C",
+        "--dir",
+        "--filter",
+        "-F",
+        "--workspace",
+        "-w",
+        "--cwd",
+    }
+    idx = 0
+    n = len(args)
+    while idx < n and args[idx].startswith("-"):
+        if args[idx] in pm_value_flags:
+            idx += 2
+        else:
+            idx += 1
+    if idx >= n:
+        return False
+    sub = args[idx].lower()
+    rest = args[idx + 1 :]
+    if sub in {"run", "run-script"}:
+        if not rest:
+            return False
+        sub = rest[0].lower()
+        rest = rest[1:]
+    if sub in {"t", "tst"}:
+        sub = "test"
+    if any(tok in {"--fix", "--write"} for tok in rest):
+        return False
+    if sub.endswith(":fix") or sub.endswith("-fix"):
+        return False
+    if sub in _JS_VERIFY_SCRIPTS:
+        return True
+    return any(
+        sub.startswith(prefix) or sub.endswith(suffix)
+        for prefix, suffix in (
+            ("test:", ":test"),
+            ("tests:", ":tests"),
+            ("lint:", ":lint"),
+            ("check:", ":check"),
+            ("typecheck:", ":typecheck"),
+            ("type-check:", ":type-check"),
+        )
+    )
+
+
+def _is_verification_segment_words(
+    cmd: str,
+    rest: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    scratchpad_dir: Path | None = None,
+) -> bool:
+    """Return True when ``(cmd, rest)`` is a recognized verification/test/lint/inspect command."""
+    if cmd in _VERIFICATION_SHELL_BINS:
+        return True
+    if cmd == "xmllint":
+        return not any(tok in {"-o", "--output"} or tok.startswith("--output=") for tok in rest)
+    if cmd == "eslint":
+        return not any(
+            tok in {"--fix", "--fix-type", "-o", "--output-file"}
+            or tok.startswith(("--fix-type=", "--output-file="))
+            for tok in rest
+        )
+    if cmd == "biome":
+        return (
+            bool(rest)
+            and rest[0].lower() in {"check", "lint"}
+            and not any(tok in {"--write", "--apply", "--apply-unsafe"} for tok in rest[1:])
+        )
+    if cmd == "qpdf":
+        return "--check" in rest
+    if cmd == "mutool":
+        return bool(rest) and rest[0].lower() in {"info", "show"}
+    if cmd == "ruff":
+        return _is_ruff_verify_args(rest)
+    if cmd in {"black", "isort", "prettier", "rustfmt"}:
+        return any(tok in {"--check", "--diff"} for tok in rest)
+    if cmd == "gofmt":
+        return any(tok in {"-l", "-d"} for tok in rest) and "-w" not in rest
+    if cmd == "tsc":
+        return any(tok.lower() == "--noemit" for tok in rest)
+    if cmd == "cargo":
+        sub = next((tok.lower() for tok in rest if not tok.startswith("-")), "")
+        return sub in _CARGO_VERIFY_SUBS and "--fix" not in rest
+    if cmd == "go":
+        sub = next((tok.lower() for tok in rest if not tok.startswith("-")), "")
+        return sub in _GO_VERIFY_SUBS
+    if cmd == "deno":
+        sub = next((tok.lower() for tok in rest if not tok.startswith("-")), "")
+        if sub in _DENO_VERIFY_SUBS:
+            return True
+        if sub == "fmt":
+            return "--check" in rest
+        return False
+    if cmd in _JS_PM_BINS:
+        return _is_js_pm_verify_invocation(rest)
+    if cmd in {"node", "tsx"}:
+        return any(tok in {"--test", "-c", "--check"} for tok in rest)
+    if cmd in {"playwright", "cypress"}:
+        sub = next((tok.lower() for tok in rest if not tok.startswith("-")), "")
+        return sub in {"test", "run"}
+    if cmd in {"make", "just"}:
+        targets: list[str] = []
+        skip_next = False
+        for tok in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in {"-f", "-C", "--file", "--directory", "-j"}:
+                skip_next = True
+                continue
+            if tok.startswith("-") or _SHELL_ENV_ASSIGN_RE.match(tok):
+                continue
+            targets.append(tok.lower())
+        return bool(targets) and all(t in _MAKE_VERIFY_TARGETS for t in targets)
+    if cmd in {"libreoffice", "soffice"}:
+        return _is_libreoffice_temp_convert(rest, cwd=cwd, scratchpad_dir=scratchpad_dir)
+    if _PYTHON_BIN_RE.match(cmd):
+        return _is_python_verify_invocation(rest)
+    return False
+
+
+def _is_verification_shell_command(
+    command: str,
+    *,
+    cwd: Path | None = None,
+    scratchpad_dir: Path | None = None,
+) -> bool:
+    """Return True when ``command`` is redirect-free, substitution-free verification/inspection.
+
+    Every segment must be either neutral shell setup (``cd``/``export``),
+    strictly read-only, or a recognized test/lint/typecheck/inspection command,
+    with at least one read-only or verification segment present. Keeps
+    :func:`_is_mutating_shell_command` conservative for ``mutation_count`` while
+    allowing clean post-edit test/lint runs to advance
+    ``last_post_mutation_read_seq`` in Step 2.35.
+    """
+    stripped = command.strip()
+    if not stripped or _has_command_substitution(stripped):
+        return False
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return False
+    segments = _split_shell_segments(tokens)
+    if not segments:
+        return False
+    saw_check_segment = False
+    for segment in segments:
+        words, has_mutating_redirect = _extract_segment_words_and_check_redirects(segment)
+        if has_mutating_redirect:
+            return False
+        unwrapped = _unwrap_shell_verify_command(words)
+        if unwrapped is None:
+            continue
+        cmd, rest = unwrapped
+        if cmd in _SHELL_NEUTRAL_SETUP_BINS:
+            continue
+        if _is_read_only_shell_segment_words(cmd, rest) or _is_verification_segment_words(
+            cmd,
+            rest,
+            cwd=cwd,
+            scratchpad_dir=scratchpad_dir,
+        ):
+            saw_check_segment = True
+            continue
+        return False
+    return saw_check_segment
 
 
 def _detect_git_write_activity(command: str) -> bool:
@@ -3257,9 +3808,14 @@ class ExecutionArtifactLedger:
         self._pre_mutation_fingerprints: dict[str, StructuralFingerprint] = (
             dict(initial_fingerprints) if initial_fingerprints else {}
         )
-        self._backup_dir: Path | None = (
-            Path(scratchpad_dir).expanduser() / PRE_MUTATION_BACKUP_DIRNAME
+        self._scratchpad_dir: Path | None = (
+            Path(scratchpad_dir).expanduser()
             if scratchpad_dir is not None and str(scratchpad_dir).strip()
+            else None
+        )
+        self._backup_dir: Path | None = (
+            self._scratchpad_dir / PRE_MUTATION_BACKUP_DIRNAME
+            if self._scratchpad_dir is not None
             else None
         )
         self._pre_mutation_backups: dict[str, Path] = {}
@@ -3850,6 +4406,37 @@ class ExecutionArtifactLedger:
             self._post_mutation_read_checks += 1
             self._last_post_mutation_read_seq = self._step_seq
 
+    def _check_tracked_deliverable_mtimes_advanced(
+        self, pre_step_mtimes: Mapping[str, int]
+    ) -> bool:
+        """Return True if any non-scratchpad tracked deliverable's on-disk mtime advanced.
+
+        Also refreshes ``_mutated_file_mtimes`` and bumps ``_mutated_file_seqs``
+        to ``self._step_seq`` for any deliverable that changed on disk during a
+        verification command so Step 2.35 treats that deliverable as newly mutated.
+        """
+        advanced = False
+        for rel_path, prev_mtime in pre_step_mtimes.items():
+            if _is_temp_or_scratchpad_path(
+                rel_path, cwd=self._cwd, scratchpad_dir=self._scratchpad_dir
+            ):
+                continue
+            try:
+                expanded = Path(rel_path).expanduser()
+                disk_path = (
+                    expanded
+                    if expanded.is_absolute()
+                    else ((self._cwd / expanded) if self._cwd is not None else expanded)
+                )
+                st = disk_path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime_ns > prev_mtime:
+                self._mutated_file_mtimes[rel_path] = st.st_mtime_ns
+                self._mutated_file_seqs[rel_path] = self._step_seq
+                advanced = True
+        return advanced
+
     def record_tool_execution(
         self,
         tool_name: str,
@@ -3931,8 +4518,24 @@ class ExecutionArtifactLedger:
                     self._has_gui_app_launch = True
                 for url in _extract_urls_from_text(command):
                     self._add_url(url)
+            had_prior_mutation = self.mutation_count > 0
             is_mutating_cmd = _is_mutating_shell_command(command)
+            is_verification_cmd = is_mutating_cmd and _is_verification_shell_command(
+                command,
+                cwd=self._cwd,
+                scratchpad_dir=self._scratchpad_dir,
+            )
+            pre_step_mtimes = dict(self._mutated_file_mtimes) if is_verification_cmd else {}
+            step_mutated_deliverable = False
             for candidate, is_write_target in _extract_bash_path_candidates(command):
+                if (
+                    is_verification_cmd
+                    and is_write_target
+                    and not _is_temp_or_scratchpad_path(
+                        candidate, cwd=self._cwd, scratchpad_dir=self._scratchpad_dir
+                    )
+                ):
+                    step_mutated_deliverable = True
                 self._record_extracted_path(
                     candidate,
                     is_write_target=(is_write_target and is_mutating_cmd),
@@ -3940,6 +4543,11 @@ class ExecutionArtifactLedger:
                     from_eval=False,
                     is_mutating_call=is_mutating_cmd,
                 )
+            if is_verification_cmd and self._check_tracked_deliverable_mtimes_advanced(
+                pre_step_mtimes
+            ):
+                step_mutated_deliverable = True
+            exit_status = _extract_exit_status(result_text, is_error)
             if is_mutating_cmd:
                 self._file_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(command), self._secrets)[
@@ -3949,9 +4557,17 @@ class ExecutionArtifactLedger:
                     _StoredCommandEntry(
                         tool="bash",
                         raw_summary=stored,
-                        exit_status=_extract_exit_status(result_text, is_error),
+                        exit_status=exit_status,
                     )
                 )
+                if (
+                    is_verification_cmd
+                    and had_prior_mutation
+                    and not is_error
+                    and exit_status == "0"
+                    and not step_mutated_deliverable
+                ):
+                    self._note_post_mutation_read_check(is_error)
             else:
                 self._note_post_mutation_read_check(is_error)
             return

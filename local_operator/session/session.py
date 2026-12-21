@@ -41243,16 +41243,22 @@ class Session:
         if self._turn_post_mutation_verify_attempted:
             self._finalize_active_post_mutation_verify_gate()
             return []
-        # Zero gate stacking: never fire when Step 2.25, Step 2.30, Step 3, or
-        # any scoped request budget has already fired or is active this turn.
+        # Zero gate stacking: never fire when Step 2.25, Step 2.30, Step 2.45,
+        # Step 2.5, Step 2.75, Step 3, or any scoped request budget has already
+        # fired or is active this turn.
         if (
             self._turn_integrity_gate_attempted
             or self._turn_visual_gate_attempted
+            or self._turn_skipped_verification_attempted
+            or self._turn_self_confession_fix_attempted
+            or self._turn_warm_verify_ran
             or self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
+            or self._skipped_verification_budget_hit
+            or self._warm_verify_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []

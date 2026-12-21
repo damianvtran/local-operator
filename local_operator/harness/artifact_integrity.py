@@ -546,7 +546,9 @@ class StructuralFingerprint:
     transition_count: int = 0
     chart_numeric_points: int = 0
     chart_nonzero_points: int = 0
+    chart_uncached_numref_count: int = 0
     total_formula_count: int = 0
+    sheet_formula_counts: tuple[tuple[str, int], ...] = ()
     tex_list_env_count: int = 0
     tex_tabular_col_specs: tuple[int, ...] = ()
 
@@ -3414,7 +3416,7 @@ _REQUEST_CHANGE_TEX_TABLE_COLS_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_TEX_TABULAR_BEGIN_RE = re.compile(r"\\begin\{(tabular\*?)\}")
+_TEX_TABULAR_BEGIN_RE = re.compile(r"\\begin\{(tabular\*?|tabularx|tabulary|longtable)\}")
 
 
 def _is_pptx_slide_hidden(slide_root: ET.Element) -> bool:
@@ -3441,24 +3443,49 @@ def _is_unrequested_hidden_slides(
     pre_hidden_slide_count: int = 0,
     request_text: str = "",
 ) -> bool:
-    """Return True when hidden slides cross the blocking threshold unrequested."""
-    if hidden_slide_count <= pre_hidden_slide_count:
+    """Return True when newly hidden slides cross the blocking threshold unrequested.
+
+    Requires at least one newly hidden slide relative to ``pre_hidden_slide_count``,
+    and either ``>= 2`` newly hidden slides or at least half of all slides hidden
+    (which also catches hiding the sole slide of a 1-slide deck).
+    """
+    newly_hidden = hidden_slide_count - pre_hidden_slide_count
+    if slide_count <= 0 or newly_hidden <= 0:
         return False
-    if not (
-        hidden_slide_count >= 2 or (slide_count >= 2 and hidden_slide_count * 2 >= slide_count)
-    ):
+    if not (newly_hidden >= 2 or hidden_slide_count * 2 >= slide_count):
         return False
     if request_text and _REQUEST_HIDE_SLIDES_RE.search(request_text) is not None:
         return False
     return True
 
 
-def _count_chart_num_cache_points(chart_root: ET.Element) -> tuple[int, int]:
-    """Return ``(numeric_points, nonzero_points)`` from ``<c:numCache><c:pt><c:v>``."""
+def _count_chart_num_cache_points(chart_root: ET.Element) -> tuple[int, int, int]:
+    """Return ``(numeric_points, nonzero_points, uncached_numref_count)`` for a chart.
+
+    Counts finite numeric ``<c:pt><c:v>`` values inside BOTH ``<c:numCache>``
+    and ``<c:numLit>`` (ECMA-376 §21.2.2.122), and tracks ``<c:numRef>``
+    elements carrying a non-empty formula reference ``<c:f>`` without an
+    embedded ``<c:numCache>`` child (standard ``openpyxl`` ``Reference(...)``
+    output).
+    """
     numeric_points = 0
     nonzero_points = 0
+    uncached_numref_count = 0
     for elem in chart_root.iter():
-        if _local_name(elem.tag) != "numCache":
+        local = _local_name(elem.tag)
+        if local == "numRef":
+            has_cache = False
+            has_formula = False
+            for child in elem:
+                clocal = _local_name(child.tag)
+                if clocal == "numCache":
+                    has_cache = True
+                elif clocal == "f" and (child.text or "").strip():
+                    has_formula = True
+            if has_formula and not has_cache:
+                uncached_numref_count += 1
+            continue
+        if local not in ("numCache", "numLit"):
             continue
         for pt in elem:
             if _local_name(pt.tag) != "pt":
@@ -3478,7 +3505,7 @@ def _count_chart_num_cache_points(chart_root: ET.Element) -> tuple[int, int]:
             numeric_points += 1
             if abs(val) > 1e-12:
                 nonzero_points += 1
-    return numeric_points, nonzero_points
+    return numeric_points, nonzero_points, uncached_numref_count
 
 
 def _consume_tex_group(
@@ -3508,13 +3535,18 @@ def _consume_tex_group(
     return None
 
 
-def _count_tex_col_spec(spec: str, *, _depth: int = 0) -> int:
+def _count_tex_col_spec(
+    spec: str,
+    *,
+    allow_tabulary_cols: bool = False,
+    _depth: int = 0,
+) -> int:
     """Count tabular columns from a LaTeX column specification string.
 
     Counts ``l``, ``c``, ``r``, ``p{...}``, ``m{...}``, ``b{...}``, ``X``, and
-    ``S`` (including optional ``S[...]``), ignores ``|``, ``@{...}``,
-    ``>{...}``, ``<{...}``, and ``!{...}``, and expands bounded ``*{N}{...}``
-    repeat groups.
+    ``S`` (including optional ``S[...]``), plus ``L``/``C``/``R``/``J`` when
+    ``allow_tabulary_cols=True``, ignores ``|``, ``@{...}``, ``>{...}``,
+    ``<{...}``, and ``!{...}``, and expands bounded ``*{N}{...}`` repeat groups.
     """
     if _depth > 8 or not spec:
         return 0
@@ -3544,7 +3576,11 @@ def _count_tex_col_spec(spec: str, *, _depth: int = 0) -> int:
             except ValueError:
                 repeat_n = 0
             if 0 < repeat_n <= 256:
-                count += repeat_n * _count_tex_col_spec(sub_grp[0], _depth=_depth + 1)
+                count += repeat_n * _count_tex_col_spec(
+                    sub_grp[0],
+                    allow_tabulary_cols=allow_tabulary_cols,
+                    _depth=_depth + 1,
+                )
             i = sub_grp[1]
             continue
         if ch in ("p", "m", "b"):
@@ -3557,7 +3593,7 @@ def _count_tex_col_spec(spec: str, *, _depth: int = 0) -> int:
             opt = _consume_tex_group(spec, i + 1, "[", "]")
             i = opt[1] if opt is not None else i + 1
             continue
-        if ch in ("l", "c", "r", "X"):
+        if ch in ("l", "c", "r", "X") or (allow_tabulary_cols and ch in ("L", "C", "R", "J")):
             count += 1
             i += 1
             continue
@@ -3570,12 +3606,12 @@ def _count_tex_col_spec(spec: str, *, _depth: int = 0) -> int:
 
 
 def _extract_tex_tabular_col_specs(cleaned_tex: str) -> tuple[int, ...]:
-    """Return ordered column counts for ``\\begin{tabular}`` and ``\\begin{tabular*}``."""
+    """Return ordered column counts for LaTeX tabular/tabular*/tabularx/tabulary/longtable."""
     specs: list[int] = []
     for match in _TEX_TABULAR_BEGIN_RE.finditer(cleaned_tex):
         env_name = match.group(1)
         pos = match.end()
-        if env_name == "tabular*":
+        if env_name in ("tabular*", "tabularx", "tabulary"):
             width_grp = _consume_tex_group(cleaned_tex, pos, "{", "}")
             if width_grp is None:
                 continue
@@ -3586,7 +3622,10 @@ def _extract_tex_tabular_col_specs(cleaned_tex: str) -> tuple[int, ...]:
         spec_grp = _consume_tex_group(cleaned_tex, pos, "{", "}")
         if spec_grp is None:
             continue
-        col_count = _count_tex_col_spec(spec_grp[0])
+        col_count = _count_tex_col_spec(
+            spec_grp[0],
+            allow_tabulary_cols=(env_name == "tabulary"),
+        )
         if col_count > 0:
             specs.append(col_count)
     return tuple(specs)
@@ -3745,6 +3784,8 @@ def _collect_pptx_slide_shape_ids(sp_tree: ET.Element) -> tuple[str, ...]:
 def _count_pptx_slide_metrics(
     sp_tree: ET.Element,
     slide_rels: Sequence[_OoxmlRel],
+    *,
+    chart_targets_out: list[str] | None = None,
 ) -> tuple[int, int, int, int, int]:
     """Return ``(shape_count, chart_count, image_count, table_count, placeholder_count)``.
 
@@ -3753,7 +3794,9 @@ def _count_pptx_slide_metrics(
     NOT take ``max(xml_count, rel_count)`` against ``slide_rels``, because
     deleting a chart or picture in ``python-pptx`` via ``el.getparent().remove(el)``
     removes the XML shape from ``slideN.xml`` while leaving an orphaned
-    relationship entry in ``slideN.xml.rels``.
+    relationship entry in ``slideN.xml.rels``. When ``chart_targets_out`` is
+    provided, appends each resolved active chart target path for exact active
+    chart scoping.
     """
     shape_count = 0
     active_charts = 0
@@ -3761,13 +3804,14 @@ def _count_pptx_slide_metrics(
     table_count = 0
     placeholder_count = 0
 
-    chart_rel_ids: set[str] = {
-        rel.rel_id
+    chart_rel_by_id: dict[str, str] = {
+        rel.rel_id: rel.resolved_target
         for rel in slide_rels
         if not rel.external
         and rel.rel_id
         and (rel.rel_type.lower().endswith("/chart") or rel.rel_type.lower().endswith("/chartex"))
     }
+    chart_rel_ids: set[str] = set(chart_rel_by_id)
     all_rel_ids: set[str] = {rel.rel_id for rel in slide_rels if rel.rel_id}
     image_rel_ids: set[str] = {
         rel.rel_id
@@ -3817,6 +3861,8 @@ def _count_pptx_slide_metrics(
                             or rid not in all_rel_ids
                         ):
                             frame_charts += 1
+                            if chart_targets_out is not None and rid in chart_rel_by_id:
+                                chart_targets_out.append(chart_rel_by_id[rid])
                     elif slocal == "graphicData":
                         graphic_data_nodes.append(sub)
                     elif slocal == "tbl":
@@ -3833,6 +3879,8 @@ def _count_pptx_slide_metrics(
                             if rid and rid in chart_rel_ids and rid not in matched_rids:
                                 matched_rids.add(rid)
                                 frame_charts += 1
+                                if chart_targets_out is not None:
+                                    chart_targets_out.append(chart_rel_by_id[rid])
                 active_charts += frame_charts
             elif local == "grpSp":
                 _walk(child)
@@ -3898,6 +3946,7 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
 
         metrics: list[tuple[int, int, int, int]] = []
         shape_ids_per_slide: list[tuple[str, ...]] = []
+        active_chart_targets: list[str] = []
         total_placeholders = 0
         hidden_slide_count = 0
         transition_count = 0
@@ -3922,18 +3971,40 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
                 shape_ids_per_slide.append(())
                 continue
             shapes, charts, images, tables, placeholders = _count_pptx_slide_metrics(
-                sp_tree, slide_rels
+                sp_tree,
+                slide_rels,
+                chart_targets_out=active_chart_targets,
             )
             metrics.append((shapes, charts, images, tables))
             shape_ids_per_slide.append(_collect_pptx_slide_shape_ids(sp_tree))
             total_placeholders += placeholders
 
+        total_charts = sum(m[1] for m in metrics)
         chart_numeric_points = 0
         chart_nonzero_points = 0
-        pptx_chart_members = sorted(
-            (name for name in member_map if _PPTX_CHART_RE.match(name)),
-            key=_natural_sort_key,
-        )
+        chart_uncached_numref_count = 0
+        resolved_pptx_charts: list[str] = []
+        seen_pptx_charts: set[str] = set()
+        for target in active_chart_targets:
+            c_info = _lookup_member(member_map, target)
+            if c_info is None:
+                continue
+            c_key = posixpath.normpath(c_info.filename.lstrip("/"))
+            if c_key not in seen_pptx_charts:
+                seen_pptx_charts.add(c_key)
+                resolved_pptx_charts.append(c_key)
+        # Only fall back to scanning unreferenced ppt/charts/chart*.xml archive
+        # members when active slides declare charts without resolvable slide rels
+        # (prevents orphan chart XML pruned on save from firing OOXML_CHART_DATA_WIPED).
+        if resolved_pptx_charts:
+            pptx_chart_members = resolved_pptx_charts
+        elif total_charts > 0:
+            pptx_chart_members = sorted(
+                (name for name in member_map if _PPTX_CHART_RE.match(name)),
+                key=_natural_sort_key,
+            )
+        else:
+            pptx_chart_members = []
         for chart_name in pptx_chart_members:
             try:
                 c_root = safe_parse_xml_bytes(
@@ -3942,16 +4013,17 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
                 )
             except ET.ParseError:
                 continue
-            pts, nz = _count_chart_num_cache_points(c_root)
+            pts, nz, uncached = _count_chart_num_cache_points(c_root)
             chart_numeric_points += pts
             chart_nonzero_points += nz
+            chart_uncached_numref_count += uncached
 
     return StructuralFingerprint(
         kind="pptx",
         slide_count=len(metrics),
         slide_metrics=tuple(metrics),
         slide_shape_ids=tuple(shape_ids_per_slide),
-        total_charts=sum(m[1] for m in metrics),
+        total_charts=total_charts,
         image_count=sum(m[2] for m in metrics),
         table_count=sum(m[3] for m in metrics),
         placeholder_count=total_placeholders,
@@ -3960,6 +4032,7 @@ def _fingerprint_pptx(path: Path) -> StructuralFingerprint | None:
         transition_count=transition_count,
         chart_numeric_points=chart_numeric_points,
         chart_nonzero_points=chart_nonzero_points,
+        chart_uncached_numref_count=chart_uncached_numref_count,
     )
 
 
@@ -3978,17 +4051,18 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
         rel_by_id = {r.rel_id: r for r in wb_rels if not r.external}
 
         sheet_names_list: list[str] = []
-        sheet_members: list[str] = []
+        sheet_entries: list[tuple[str, str]] = []
         for elem in wb_root.iter():
             if _local_name(elem.tag) != "sheet":
                 continue
-            sheet_names_list.append(elem.attrib.get("name", "Sheet"))
+            s_name = elem.attrib.get("name", "Sheet")
+            sheet_names_list.append(s_name)
             rel = rel_by_id.get(_rel_id_attr(elem))
             if rel is not None:
-                sheet_members.append(rel.resolved_target)
+                sheet_entries.append((s_name, rel.resolved_target))
         sheet_names = tuple(sheet_names_list)
-        if not sheet_members:
-            sheet_members = sorted(
+        if not sheet_entries:
+            fallback_members = sorted(
                 (
                     name
                     for name in member_map
@@ -3996,12 +4070,24 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
                 ),
                 key=_natural_sort_key,
             )
+            sheet_entries = [
+                (
+                    sheet_names_list[idx] if idx < len(sheet_names_list) else f"Sheet{idx + 1}",
+                    member,
+                )
+                for idx, member in enumerate(fallback_members)
+            ]
 
-        # Count <c> cells carrying an <f> formula child (total and missing cached <v>,
-        # matching ECMA-376 empty-string t="str" handling in inspect_xlsx).
+        # Count <c> cells carrying an <f> formula child (total, per-sheet, and
+        # missing cached <v>, matching ECMA-376 empty-string t="str" handling),
+        # while collecting active drawing targets referenced by sheets/chartsheets.
         total_formula_count = 0
         missing_cached_formula_count = 0
-        for sheet_member in sheet_members:
+        sheet_formula_counts_list: list[tuple[str, int]] = []
+        active_drawing_targets: list[str] = []
+        seen_drawings: set[str] = set()
+        has_drawing_rels = False
+        for sheet_name, sheet_member in sheet_entries:
             sheet_info = _lookup_member(member_map, sheet_member)
             if sheet_info is None:
                 continue
@@ -4009,46 +4095,129 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
                 safe_read_zip_member(zf, sheet_info, budget=budget),
                 context=sheet_member,
             )
-            sheet_data = next((c for c in sheet_root if _local_name(c.tag) == "sheetData"), None)
-            if sheet_data is None:
-                continue
-            for row_elem in sheet_data:
-                if _local_name(row_elem.tag) != "row":
-                    continue
-                for c_elem in row_elem:
-                    if _local_name(c_elem.tag) != "c":
+            sheet_rels = _parse_rels(zf, member_map, sheet_member, budget)
+            drawing_rel_by_id = {
+                rel.rel_id: rel.resolved_target
+                for rel in sheet_rels
+                if not rel.external
+                and rel.rel_id
+                and (
+                    rel.rel_type.lower().endswith("/drawing")
+                    or "/drawings/" in f"/{rel.resolved_target.lower()}"
+                )
+            }
+            if drawing_rel_by_id:
+                has_drawing_rels = True
+                for child in _iter_active_ooxml_children(sheet_root):
+                    if _local_name(child.tag) != "drawing":
                         continue
-                    cell_type = c_elem.attrib.get("t", "")
-                    f_elem: ET.Element | None = None
-                    v_elem: ET.Element | None = None
-                    for sub in c_elem:
-                        slocal = _local_name(sub.tag)
-                        if slocal == "f":
-                            f_elem = sub
-                        elif slocal == "v":
-                            v_elem = sub
-                    if f_elem is None:
+                    d_target = drawing_rel_by_id.get(_rel_id_attr(child))
+                    if not d_target:
                         continue
-                    total_formula_count += 1
-                    v_stripped = ((v_elem.text or "") if v_elem is not None else "").strip()
-                    if v_elem is None or (v_stripped == "" and cell_type != "str"):
-                        missing_cached_formula_count += 1
+                    d_info = _lookup_member(member_map, d_target)
+                    if d_info is None:
+                        continue
+                    d_key = posixpath.normpath(d_info.filename.lstrip("/"))
+                    if d_key not in seen_drawings:
+                        seen_drawings.add(d_key)
+                        active_drawing_targets.append(d_key)
 
-        chart_members = sorted(
-            (name for name in member_map if _XLSX_CHART_RE.match(name)),
-            key=_natural_sort_key,
+            sheet_data = next((c for c in sheet_root if _local_name(c.tag) == "sheetData"), None)
+            sheet_formulas = 0
+            if sheet_data is not None:
+                for row_elem in sheet_data:
+                    if _local_name(row_elem.tag) != "row":
+                        continue
+                    for c_elem in row_elem:
+                        if _local_name(c_elem.tag) != "c":
+                            continue
+                        cell_type = c_elem.attrib.get("t", "")
+                        f_elem: ET.Element | None = None
+                        v_elem: ET.Element | None = None
+                        for sub in c_elem:
+                            slocal = _local_name(sub.tag)
+                            if slocal == "f":
+                                f_elem = sub
+                            elif slocal == "v":
+                                v_elem = sub
+                        if f_elem is None:
+                            continue
+                        total_formula_count += 1
+                        sheet_formulas += 1
+                        v_stripped = ((v_elem.text or "") if v_elem is not None else "").strip()
+                        if v_elem is None or (v_stripped == "" and cell_type != "str"):
+                            missing_cached_formula_count += 1
+            sheet_formula_counts_list.append((sheet_name, sheet_formulas))
+
+        # Scope XLSX chart scanning to active sheet->drawing->chart relationships
+        # whenever drawing parts exist, falling back to xl/charts/chart*.xml only
+        # for minimal archives that omit drawing XML/rels.
+        has_any_drawing_part = has_drawing_rels or any(
+            name.lower().startswith("xl/drawings/") for name in member_map
         )
+        active_chart_members: list[str] = []
+        seen_xlsx_charts: set[str] = set()
+        for drawing_member in active_drawing_targets:
+            d_info = _lookup_member(member_map, drawing_member)
+            if d_info is None:
+                continue
+            try:
+                d_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, d_info, budget=budget),
+                    context=drawing_member,
+                )
+            except ET.ParseError:
+                continue
+            d_rels = _parse_rels(zf, member_map, drawing_member, budget)
+            chart_rel_by_id = {
+                rel.rel_id: rel.resolved_target
+                for rel in d_rels
+                if not rel.external
+                and rel.rel_id
+                and (
+                    rel.rel_type.lower().endswith("/chart")
+                    or rel.rel_type.lower().endswith("/chartex")
+                )
+            }
+            if not chart_rel_by_id:
+                continue
+            for elem in _iter_active_ooxml_descendants(d_root):
+                if _local_name(elem.tag) != "chart":
+                    continue
+                c_target = chart_rel_by_id.get(_rel_id_attr(elem))
+                if not c_target:
+                    continue
+                c_info = _lookup_member(member_map, c_target)
+                if c_info is None:
+                    continue
+                c_key = posixpath.normpath(c_info.filename.lstrip("/"))
+                if c_key not in seen_xlsx_charts:
+                    seen_xlsx_charts.add(c_key)
+                    active_chart_members.append(c_key)
+
+        if has_any_drawing_part:
+            chart_members = active_chart_members
+        else:
+            chart_members = sorted(
+                (name for name in member_map if _XLSX_CHART_RE.match(name)),
+                key=_natural_sort_key,
+            )
         chart_types: list[str] = []
         chart_numeric_points = 0
         chart_nonzero_points = 0
+        chart_uncached_numref_count = 0
         for chart_name in chart_members:
-            c_root = safe_parse_xml_bytes(
-                safe_read_zip_member(zf, member_map[chart_name], budget=budget),
-                context=chart_name,
-            )
-            pts, nz = _count_chart_num_cache_points(c_root)
+            try:
+                c_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, member_map[chart_name], budget=budget),
+                    context=chart_name,
+                )
+            except ET.ParseError:
+                continue
+            pts, nz, uncached = _count_chart_num_cache_points(c_root)
             chart_numeric_points += pts
             chart_nonzero_points += nz
+            chart_uncached_numref_count += uncached
             plot_area = next((e for e in c_root.iter() if _local_name(e.tag) == "plotArea"), None)
             if plot_area is None:
                 continue
@@ -4065,7 +4234,9 @@ def _fingerprint_xlsx(path: Path) -> StructuralFingerprint | None:
         missing_cached_formula_count=missing_cached_formula_count,
         chart_numeric_points=chart_numeric_points,
         chart_nonzero_points=chart_nonzero_points,
+        chart_uncached_numref_count=chart_uncached_numref_count,
         total_formula_count=total_formula_count,
+        sheet_formula_counts=tuple(sheet_formula_counts_list),
     )
 
 
@@ -4646,11 +4817,16 @@ def check_structural_preservation(
         )
 
     # 1e. OOXML_CHART_DATA_WIPED (blocking, PPTX & XLSX): native charts kept,
-    #     but >=40% of cached numeric points or >=50% of non-zero points wiped.
+    #     but >=40% of cached/literal numeric points or >=50% of non-zero points
+    #     wiped. Exempts cacheless live formula refs (<c:numRef><c:f>...</c:f>
+    #     without <c:numCache>, e.g. openpyxl Reference(...)) when uncached ref
+    #     count increased, while still blocking empty/zeroed/text <c:numCache>
+    #     wipes and stripped <c:f> formulas.
     if (
         pre.kind in ("pptx", "xlsx")
         and pre.total_charts >= 1
         and post.total_charts >= pre.total_charts
+        and post.chart_uncached_numref_count <= pre.chart_uncached_numref_count
         and not (request_text and _REQUEST_REDUCE_CHART_DATA_RE.search(request_text))
     ):
         lost_points = (
@@ -4707,14 +4883,15 @@ def check_structural_preservation(
         )
         pre_env_map = dict(pre.env_counts)
         post_env_map = dict(post.env_counts)
-        dropped_envs = [
-            f"\\begin{{{env}}} ({pre_env_map[env]}->0)"
+        dropped_env_names = [
+            env
             for env in _TEX_TRACKED_ENVS
             if env in _TEX_REQUIRED_STRUCTURE_ENVS
             and not (list_removal_requested and env in ("itemize", "enumerate"))
             and pre_env_map.get(env, 0) >= 1
             and post_env_map.get(env, 0) == 0
         ]
+        dropped_envs = [f"\\begin{{{env}}} ({pre_env_map[env]}->0)" for env in dropped_env_names]
         if dropped_envs:
             findings.append(
                 IntegrityFinding(
@@ -4734,11 +4911,15 @@ def check_structural_preservation(
                 )
             )
 
+        already_reported_list_drop = any(
+            env in ("itemize", "enumerate") for env in dropped_env_names
+        )
         tex_wipe_reasons: list[str] = []
         if (
             pre.tex_list_env_count >= 1
             and post.tex_list_env_count == 0
             and not list_removal_requested
+            and not already_reported_list_drop
         ):
             tex_wipe_reasons.append(f"list environments ({pre.tex_list_env_count}->0)")
         if (
@@ -4820,31 +5001,44 @@ def check_structural_preservation(
         )
 
     # 4b. XLSX_FORMULAS_WIPED (blocking): >=50% of workbook formulas replaced with static values.
-    if (
-        pre.kind == "xlsx"
-        and pre.total_formula_count >= 3
-        and post.total_formula_count * 2 <= pre.total_formula_count
-        and not (request_text and _REQUEST_FLATTEN_FORMULAS_RE.search(request_text))
+    #     When entire sheets were removed (len(post.sheet_names) < len(pre.sheet_names)),
+    #     compare formulas strictly on retained sheets so sheet deletion does not
+    #     masquerade as formula-to-static flattening while still catching flattening
+    #     on sheets that remained.
+    if pre.kind == "xlsx" and not (
+        request_text and _REQUEST_FLATTEN_FORMULAS_RE.search(request_text)
     ):
-        findings.append(
-            IntegrityFinding(
-                code="XLSX_FORMULAS_WIPED",
-                severity="error",
-                path=path_str,
-                location=f"{pre.total_formula_count} -> {post.total_formula_count} formula(s)",
-                message=(  # i18n: ignore model-facing prompt
-                    f"Workbook formulas were largely replaced with static values "
-                    f"({pre.total_formula_count} -> {post.total_formula_count} formula cell(s))."
-                ),
-                remediation_hint=(  # i18n: ignore model-facing prompt
-                    "Restore the workbook's live Excel formulas instead of overwriting "
-                    "calculated cells with hardcoded static values, then recalculate cached values."
-                    f"{backup_hint_suffix}"
-                ),
-                blocking=True,
-                affected_count=pre.total_formula_count - post.total_formula_count,
+        sheets_shrank = bool(pre.sheet_names) and len(post.sheet_names) < len(pre.sheet_names)
+        if sheets_shrank:
+            pre_sheet_f = dict(pre.sheet_formula_counts)
+            post_sheet_f = dict(post.sheet_formula_counts)
+            retained = [s for s in pre_sheet_f if s in post_sheet_f]
+            pre_f_cmp = sum(pre_sheet_f[s] for s in retained)
+            post_f_cmp = sum(post_sheet_f[s] for s in retained)
+        else:
+            pre_f_cmp = pre.total_formula_count
+            post_f_cmp = post.total_formula_count
+        if pre_f_cmp >= 3 and post_f_cmp * 2 <= pre_f_cmp:
+            findings.append(
+                IntegrityFinding(
+                    code="XLSX_FORMULAS_WIPED",
+                    severity="error",
+                    path=path_str,
+                    location=f"{pre_f_cmp} -> {post_f_cmp} formula(s)",
+                    message=(  # i18n: ignore model-facing prompt
+                        f"Workbook formulas were largely replaced with static values "
+                        f"({pre_f_cmp} -> {post_f_cmp} formula cell(s))."
+                    ),
+                    remediation_hint=(  # i18n: ignore model-facing prompt
+                        "Restore the workbook's live Excel formulas instead of overwriting "
+                        "calculated cells with hardcoded static values, then recalculate "
+                        "cached values."
+                        f"{backup_hint_suffix}"
+                    ),
+                    blocking=True,
+                    affected_count=pre_f_cmp - post_f_cmp,
+                )
             )
-        )
 
     # 4c. XLSX_FORMULA_CACHE_STALE (differential, blocking iff soffice/libreoffice on PATH).
     if pre.kind == "xlsx":
