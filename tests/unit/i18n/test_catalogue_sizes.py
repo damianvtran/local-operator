@@ -160,6 +160,7 @@ def test_the_deferred_set_is_exactly_the_reviewed_one() -> None:
         "wire.providers.connect",
         "wire.providers.reauth",
         "wire.errors.sdk_spec",
+        "wire.errors.session_host",
         "wire.team_integrations",
         "wire.credential_delete",
         "wire.errors.approval",
