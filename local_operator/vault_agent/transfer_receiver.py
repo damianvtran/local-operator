@@ -25,7 +25,8 @@ from local_operator.team_bridge.types import OwnerSnapshot
 
 from . import crypto, inbox, wire
 from .transfer_client import Device, TransferClient
-from .transfer_wire import Delivery, Party, Route, Verifier, digest, require
+from .transfer_screen import binding, route_for
+from .transfer_wire import Delivery, Party, Verifier, digest, require
 
 #: ``enqueue``'s answer: the lane outcome plus the stored ``inbox.<hex>`` name.
 #: ``deleted`` means the copy was saved once and the operator has since removed
@@ -106,27 +107,39 @@ class Receiver:
         actor, verifier = self.actor, self.verifier
         registration = self.host.registration
         relay = TransferClient(self.client, self.host.device, self.allow_guard)
+        transfer = hint.transfer.id
+        receipt = bytes.fromhex(hint.transfer.receipt_digest)
+        index = inbox.binding_for(
+            verifier.deployment, actor.team, actor.principal, transfer, bytes(32)
+        )
+        ready = await asyncio.to_thread(inbox.preflight, self.base, registration, index.recipient)
+        require(ready.state is ReceiptState.READY)
+        message = digest(index.recipient + wire.s(hint.message_id))
+
+        def screen() -> bytes:
+            store, _ = access._inbox_store(self.base, registration)
+            witness = self.host.device.witness
+            if witness is None:
+                raise ValueError("screen_unavailable")
+            return witness.confirm(relay, verifier, actor, hint, store)
+
+        bound = await asyncio.to_thread(screen)
+        relay.check()
         delivery = await relay.delivery(actor, hint)
         relay.check()
         # The recipient projection deliberately has no client_ref or revision.
         # Those are the signed reservation's fields, NOT the feed sequence.
         # Independently pin every other route field to the live admitted DM.
         commit = verifier._verify("commit", delivery.commit)
-        route = Route(
-            actor.team,
-            hint.sender_account_id,
-            hint.sender_endpoint_id,
-            actor.team,
-            actor.account,
-            actor.bep,
-            "dm",
-            hint.conversation_id,
-            hint.message_id,
-            commit["client_ref"],
-        )
-        transfer = hint.transfer.id
-        receipt = bytes.fromhex(hint.transfer.receipt_digest)
+        route = route_for(actor, hint, commit["client_ref"])
         operation, revision = commit["operation_id"], commit["revision"]
+        require(revision == 1)
+        require(
+            bound
+            == binding(
+                relay, hint, delivery.ticket, delivery.pending, delivery.commit, delivery.published
+            )
+        )
 
         def verify(current: Delivery) -> None:
             relay.check()
@@ -140,13 +153,6 @@ class Receiver:
             )
 
         verify(delivery)
-        # Derive local indices only from verified identities. The release digest
-        # is not known until Authority returns the signed response.
-        index = inbox.binding_for(
-            verifier.deployment, actor.team, actor.principal, transfer, bytes(32)
-        )
-        ready = await asyncio.to_thread(inbox.preflight, self.base, registration, index.recipient)
-        require(ready.state is ReceiptState.READY)
 
         def reserve() -> journal._Claim | ReceiptBinding:
             store, sink = access._inbox_store(self.base, registration)
@@ -154,19 +160,9 @@ class Receiver:
             key, _ = crypto.generate_ephemeral_p256_keypair()
             # A refreshed allow may have a later timestamp. Reverify it above,
             # but retry only the *original* admitted bytes and request digest.
-            bound = digest(
-                bytes.fromhex(hint.binding())
-                + digest(self.host.device.activated)
-                + wire.n(hint.owner.credential_id)
-                + wire.n(hint.owner.enrollment_generation)
-                + digest(delivery.ticket)
-                + digest(delivery.pending)
-                + digest(delivery.commit)
-                + digest(delivery.published)
-            )
             candidate = journal._Claim(
                 *index.key,
-                digest(index.recipient + wire.s(hint.message_id)),
+                message,
                 bound,
                 os.urandom(16),
                 key.private_numbers().private_value.to_bytes(32, "big"),

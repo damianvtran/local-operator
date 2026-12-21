@@ -21,6 +21,7 @@ from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.team_bridge.types import OwnerSnapshot
 from local_operator.vault_agent import eligibility, keys, transfer_wire, trust, wire
 from local_operator.vault_agent.transfer_client import Device
+from local_operator.vault_agent.transfer_screen import Witness
 from local_operator.vault_agent.transfer_wire import (
     Verifier,
     digest,
@@ -612,5 +613,12 @@ class _Activated:
 
         checked()
         return Device(
-            owner, self.raw, self.login, self.pending_id, self.key.pk, check_current, sign
+            owner,
+            self.raw,
+            self.login,
+            self.pending_id,
+            self.key.pk,
+            check_current,
+            sign,
+            Witness(checked),
         )

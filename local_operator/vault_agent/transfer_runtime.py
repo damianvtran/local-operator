@@ -53,6 +53,7 @@ from local_operator.vault_agent import (
 )
 from local_operator.vault_agent.client import unique_object
 from local_operator.vault_agent.transfer_client import Device
+from local_operator.vault_agent.transfer_screen import Witness
 from local_operator.vault_agent.transfer_signin import (
     NATIVE_CLIENT,
     LiveRoute,
@@ -2009,6 +2010,9 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
                 for kind in ("ask", "proof")
             )
         )
+        return checked(message)
+
+    def checked(message: bytes) -> bytes:
         _verify_live_binding()
         signature = team_key.check_and_sign(message)
         _verify_live_binding()
@@ -2035,6 +2039,7 @@ def load_transfer_device(config_dir: Path, owner: OwnerSnapshot) -> Device | Non
         public_key=public_key,
         check_current=check_current,
         sign=sign,
+        witness=Witness(checked),
     )
 
 

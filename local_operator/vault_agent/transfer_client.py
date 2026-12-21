@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from local_operator.team_bridge.client import RosterReadBinding, TeamBridgeClient
 from local_operator.team_bridge.types import OwnerSnapshot
@@ -32,6 +32,9 @@ from .transfer_wire import (
     scalar,
     signing_message,
 )
+
+if TYPE_CHECKING:
+    from .transfer_screen import Witness
 
 _PREFIX = "/vaults/transfers/v1/"  # TeamBridgeClient's pinned API base already includes /v1.
 _BRIDGE = {
@@ -63,6 +66,7 @@ class Device:
     public_key: bytes
     check_current: Callable[[], None]
     sign: Callable[[bytes], bytes]
+    witness: Witness | None = None
 
 
 def _json(row: Mapping[str, Any]) -> bytes:
@@ -136,8 +140,11 @@ class TransferClient:
         )
         require(response.status_code == 200)
         verifier = Verifier(_object(response.content), base)
+        return verifier, self.activated(verifier)
+
+    def activated(self, verifier: Verifier) -> Party:
         d = self.device
-        actor = verifier.verify_activated(
+        return verifier.verify_activated(
             d.activated,
             login_digest=d.login_digest,
             pending_id=d.pending_id,
@@ -146,7 +153,6 @@ class TransferClient:
             bep=d.owner.endpoint_id,
             pk=d.public_key,
         )
-        return verifier, actor
 
     async def _post(
         self,

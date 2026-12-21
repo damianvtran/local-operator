@@ -151,6 +151,10 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
 # A claim can be irrevocable before its HTTP reply is received. Keep only the
 # retry material here, never in the Bridge DB or in a retrievable secret row.
 # A separately domain-separated seal lets the receipt format stay unchanged.
+# A pending screen occupies the same sealed, rotation-safe slot, before there
+# is a claim key. Preserve the seven-field format: old readers will fail
+# closed on a missing key, but can still re-seal the journal during rekey.
+_SCREEN = b"inbox-screen-v1\0"
 _CLAIMS = "inbox_claims_v1"
 _CLAIM_DOMAIN = b"local-operator/secret-store/inbox-claims/v1"
 _LAST_CLAIM_ANCHOR = "SELECT hash FROM audit WHERE event='inbox_claims' ORDER BY rowid DESC LIMIT 1"
@@ -169,6 +173,13 @@ class _Claim:
     @property
     def index(self) -> tuple[bytes, bytes]:
         return self.recipient, self.transfer
+
+    @property
+    def witness(self) -> bytes | None:
+        if not self.key and not self.nonce and self.admit.startswith(_SCREEN):
+            # Empty payload means the exact return was acknowledged.
+            return self.admit[len(_SCREEN) :]
+        return None
 
 
 _Claims = dict[tuple[bytes, bytes], _Claim]
@@ -216,6 +227,48 @@ def _write_claims(db: sqlite3.Connection, master: bytes, claims: _Claims) -> Non
     _write_meta_blob(db, _CLAIMS, nonce + sealed)
 
 
+def _screen_entry(store: SecretStore, index: tuple[bytes, bytes]) -> _Claim | None:
+    with store._write_transaction() as db:
+        return _claims(db, store._master_key).get(index)
+
+
+def _stage_screen(
+    store: SecretStore,
+    index: tuple[bytes, bytes],
+    message: bytes,
+    binding: bytes,
+    witness: bytes,
+    guard: Callable[[], None],
+) -> _Claim:
+    """Durably bind the exact signed return before its first network attempt."""
+    if not witness:
+        raise ValueError("missing_witness")
+    candidate = _Claim(*index, message, binding, b"", b"", _SCREEN + witness)
+    with store._write_transaction() as db:
+        master = store._master_key
+        claims = _claims(db, master)
+        if candidate == claims.get(index):
+            return candidate
+        ledger = _read(db, master)
+        if index in claims or index in ledger or any(c.message == message for c in claims.values()):
+            raise SecretExists("inbox_route_conflict")
+        _recover(db, store, ledger, ReceiptBinding(*index, bytes(32)))
+        claims[index] = candidate
+        _write_claims(db, master, claims)
+        guard()
+        return candidate
+
+
+def _ack_screen(store: SecretStore, pending: _Claim, guard: Callable[[], None]) -> None:
+    with store._write_transaction() as db:
+        claims = _claims(db, store._master_key)
+        if not pending.witness or claims.get(pending.index) != pending:
+            raise SecretExists("inbox_route_conflict")
+        claims[pending.index] = replace(pending, admit=_SCREEN)
+        _write_claims(db, store._master_key, claims)
+        guard()
+
+
 def _enqueue(
     store: SecretStore, candidate: _Claim, *, guard: Callable[[], None]
 ) -> _Claim | ReceiptBinding:
@@ -234,6 +287,13 @@ def _enqueue(
                 raise SecretExists("inbox_route_conflict")
             if entry := ledger.get(candidate.index):
                 return entry.binding
+            if previous.witness == b"":
+                # Only the acknowledged stage may transition to a claim. The
+                # receiver has reverified the admission against its binding.
+                claims[candidate.index] = candidate
+                _write_claims(db, master, claims)
+                guard()
+                return candidate
             if not previous.key:
                 raise SecretCorrupt("missing_inbox_receipt")
             return previous

@@ -666,6 +666,10 @@ async def test_full_http_wire_contract_login_publish_and_cold_reload(
         live_a = transfer_runtime.load_transfer_device(config_dir, owner_a)
         assert live_a is not None
         live_a.check_current()
+        assert live_a.witness is not None
+        for kind in ("device-enroll", "device-tls", "screen"):
+            with pytest.raises(transfer_wire.TransferError):
+                live_a.sign(transfer_wire.signing_message(kind, secrets.token_bytes(32)))
 
         with transfer_runtime._REGISTRY_LOCK:
             transfer_runtime._LIVE_DEVICES.clear()
@@ -678,7 +682,18 @@ async def test_full_http_wire_contract_login_publish_and_cold_reload(
                 msg = transfer_wire.signing_message(kind, secrets.token_bytes(32))
                 sig = reloaded.sign(msg)
                 Ed25519PublicKey.from_public_bytes(reloaded.public_key).verify(sig, msg)
-            for forbidden in ("activate", "install", "login", "child", "deliver", "paired"):
+            assert reloaded.witness is not None
+            for forbidden in (
+                "activate",
+                "install",
+                "login",
+                "child",
+                "deliver",
+                "paired",
+                "device-enroll",
+                "device-tls",
+                "screen",
+            ):
                 with pytest.raises(transfer_wire.TransferError):
                     reloaded.sign(transfer_wire.signing_message(forbidden, secrets.token_bytes(32)))
     finally:
