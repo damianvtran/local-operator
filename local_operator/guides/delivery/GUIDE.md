@@ -13,7 +13,7 @@ Follow the target project's policy; `AGENTS.md` governs setup, isolation, securi
 - When the operator widens a product or policy boundary, replace the obsolete blanket restriction cleanly at the real security boundary instead of poking narrow pinholes.
 - Treat latency, round-trips, and token cost as first-class quality criteria: drop extra round-trips, dead waits, bloated tool/`eval` dumps, and ceremony that doesn't earn its cost.
 - Most tasks need **one** clean review pass (never more than two waves); skip multi-agent review ceremony on trivial/mechanical edits.
-- Reuse one PR worktree across coupled slices, defer i18n/audit passes until core design and English copy settle, and prefer a different model family for review when available (not a rigid blocker).
+- Reuse one PR worktree across coupled slices, defer i18n/audit passes until core design and English copy settle, and prefer a different model provider for review when available (not a rigid blocker).
 
 ## Allocate once, inspect narrowly
 

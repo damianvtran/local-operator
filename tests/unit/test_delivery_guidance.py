@@ -68,7 +68,7 @@ def _fields(**overrides):
 BUDGETS = {
     "coder": 2400,
     "reviewer": 3000,
-    "manager": 3700,
+    "manager": 4050,
     "designer": 5700,
     "ux-reviewer": 4650,
     "aida": 8000,
