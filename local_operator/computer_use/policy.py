@@ -226,6 +226,8 @@ SYSTEM_SETTINGS_APP_IDS: frozenset[str] = frozenset(
 SENSITIVE_SYSTEM_SETTINGS_PANES: tuple[str, ...] = (
     "privacy & security",
     "privacy and security",
+    "security & privacy",
+    "security and privacy",
     "accessibility",
     "screen & system audio recording",
     "screen and system audio recording",

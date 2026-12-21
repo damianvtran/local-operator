@@ -29,6 +29,7 @@ import asyncio
 import base64
 import time
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -37,6 +38,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from local_operator.computer_use.backend import ComputerHostClient, ComputerHostError
 from local_operator.computer_use.dual_process import (
     DesktopContextCache,
     FrontmostContextSnapshot,
@@ -53,14 +55,23 @@ from local_operator.computer_use.protocol import (
     BatchResult,
     CoordinateSpace,
     DragAction,
+    ErrorCode,
+    Frame,
     FrameGeometry,
+    HostStatusResult,
     HoverAction,
     MouseDownAction,
     MouseUpAction,
+    Node,
+    Observation,
+    Permissions,
     Point,
     Receipt,
     Target,
+    Tree,
     TripleClickAction,
+    WaitAction,
+    WaitUntilAction,
     validate_action,
 )
 from local_operator.computer_use.session import ComputerSession
@@ -812,6 +823,18 @@ async def test_worker_steer_dedup_and_non_stopping_instruct(
         assert s4["state"] == "running"
         assert rec.lease is not None and rec.lease.lease_id == "lease-keep-alive"
 
+        # Same instruction text within 2.0 s carrying a NEW distinct explicit steer_id
+        # must NOT be dropped by the text-signature fallback (e.g. intentional repeat).
+        s5 = await controller.steer(
+            wid,
+            command="instruct",
+            instruction="Also add a fade-out at the end",
+            steer_id="steer-ghi",
+        )
+        assert s5.get("deduplicated") is not True
+        assert s5["generation"] == 3
+        assert s5["state"] == "running"
+
         # Route-level POST /v1/desktop/computer/workers/{id}/steer forwards steer_id cleanly.
         app = _make_desktop_app(
             mock_computer_host.config_root, control_key=mock_computer_host.control_key
@@ -827,7 +850,7 @@ async def test_worker_steer_dedup_and_non_stopping_instruct(
             )
             assert r_dup.status_code == 200
             assert r_dup.json()["result"]["deduplicated"] is True
-            assert r_dup.json()["result"]["generation"] == 2
+            assert r_dup.json()["result"]["generation"] == 3
     finally:
         release_runner.set()
         await controller.dispose()
@@ -907,7 +930,7 @@ async def test_prewarm_endpoint_and_warm_observation_capture(
         client=client_rpc,
     )
     try:
-        await cache.prewarm(force=True, include_observation=True)
+        await cache.prewarm(status_cap_s=2.0, force=True, include_observation=True)
         warm = cache.peek_warm_observation()
         assert warm is not None
         assert warm.observation_id.startswith("obs-")
@@ -956,9 +979,22 @@ async def test_prewarm_endpoint_and_warm_observation_capture(
             r_live = tc_live.post(
                 "/v1/desktop/computer/prewarm", json={"session_id": "sess-live-1"}
             )
+            r_ws_fallback = tc_live.post(
+                "/v1/desktop/computer/prewarm?session_id=sess-live-1",
+                json={"session_id": "   "},
+            )
+            r_ws_only = tc_live.post(
+                "/v1/desktop/computer/prewarm",
+                json={"session_id": "   "},
+            )
         assert r_live.status_code == 200
         assert r_live.json()["result"] == {"prewarmed": True, "session_id": "sess-live-1"}
-        assert fake_session.prewarm_calls == [(True, True)]
+        assert r_ws_fallback.status_code == 200
+        assert r_ws_fallback.json()["result"] == {"prewarmed": True, "session_id": "sess-live-1"}
+        assert r_ws_only.status_code == 200
+        # Whitespace-only body.session_id strips to None and falls back to the live controller!
+        assert r_ws_only.json()["result"] == {"prewarmed": True, "session_id": "sess-live-1"}
+        assert fake_session.prewarm_calls == [(True, True), (True, True), (True, True)]
     finally:
         await ctrl.dispose()
 
@@ -1013,6 +1049,7 @@ def test_turn1_warm_context_is_ephemeral_and_prefix_stable(tmp_path: Path) -> No
     assert "CapCut(com.lemon.lvoverseas)" in blocks_a[0].text
     assert isinstance(blocks_a[1], ImageContent)
     # Deterministic byte-identical rendering (zero volatile timestamps!).
+    assert isinstance(blocks_b[0], TextContent)
     assert blocks_a[0].text == blocks_b[0].text
     # Controller caches are seeded so Turn-1 act/ground validates without observe.
     assert ctrl.get_cached_observation(warm.observation_id) is not None
@@ -1029,7 +1066,7 @@ def test_turn1_warm_context_is_ephemeral_and_prefix_stable(tmp_path: Path) -> No
     assert "captured_at" not in joined
 
     # Steered-worker fallback notice tells System 2 not to stop or duplicate live steered workers.
-    cs._steered_workers_context = (1, ["cw-99"])
+    cs._steered_workers_context = (1, ("cw-99",))
     note = cs._render_steered_workers_fallback_note(None)
     assert note is not None
     assert "cw-99" in note
@@ -1095,11 +1132,7 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
     shaped_4, count_4 = compact_worker_observations(short_msgs)
     assert count_4 == 2
     live_images_4 = [
-        b
-        for m in shaped_4
-        if m.role == "tool"
-        for b in m.content
-        if isinstance(b, ImageContent)
+        b for m in shaped_4 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
     ]
     assert len(live_images_4) == 2
     by_id_4 = {m.id: m for m in shaped_4}
@@ -1114,19 +1147,13 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
     shaped_20, count_20 = compact_worker_observations(long_msgs)
     assert count_20 == 18
     live_images_20 = [
-        b
-        for m in shaped_20
-        if m.role == "tool"
-        for b in m.content
-        if isinstance(b, ImageContent)
+        b for m in shaped_20 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
     ]
     assert len(live_images_20) == 2
     # Deterministic on repeated calls & original messages never mutated.
     shaped_20_again, _ = compact_worker_observations(long_msgs)
     assert [m.model_dump() for m in shaped_20] == [m.model_dump() for m in shaped_20_again]
-    orig_imgs = sum(
-        1 for m in long_msgs if any(isinstance(b, ImageContent) for b in m.content)
-    )
+    orig_imgs = sum(1 for m in long_msgs if any(isinstance(b, ImageContent) for b in m.content))
     assert orig_imgs == 20
 
     # 3) Signed-thinking prefix boundary is never mutated.
@@ -1171,6 +1198,7 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
 
     # Everyday creative/editing requests allow safe Lane-1 open_app / worker_start!
     for utterance, action, app_id in (
+        ("Open CapCut and edit my clip", "open_app", "com.lemon.lvoverseas"),
         ("Open CapCut and edit my video", "open_app", "com.lemon.lvoverseas"),
         ("Open Notes and write a quick outline", "open_app", "com.apple.Notes"),
         ("Open CapCut and edit my timeline", "worker_start", "com.lemon.lvoverseas"),
@@ -1194,12 +1222,13 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         )
         assert verdict.allowed is True, f"{utterance!r} should be allowed, got {verdict}"
 
-    # Destructive / external-send / auth cues remain strictly refused!
+    # Destructive / external-send / auth / financial cues remain strictly refused!
     for bad_utterance in (
         "Delete the video project in CapCut",
         "Send an email to the client",
         "Enter my password in Safari",
         "Approve the payment checkout",
+        "Transfer $500 to Bob",
     ):
         decision = ReflexDecision(
             intent_class="safe_immediate_action",
@@ -1219,3 +1248,868 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         )
         assert verdict.allowed is False
         assert verdict.reason == "unsafe_utterance_token"
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 1 Remediation Regressions (Security, Timeouts, Aliasing, Prewarm)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio()
+async def test_warm_observation_never_falls_back_to_full_display_screenshot(
+    tmp_path: Path,
+) -> None:
+    """WINDOW_NOT_FOUND / WINDOW_OFF_SPACE must NEVER trigger target=None display capture."""
+    for err_code in (ErrorCode.WINDOW_NOT_FOUND.value, ErrorCode.WINDOW_OFF_SPACE.value):
+        observe_calls: list[dict[str, Any]] = []
+
+        class _FakeClient:
+            async def status(self, **_kwargs: Any) -> HostStatusResult:
+                return HostStatusResult(
+                    platform="darwin",
+                    arch="arm64",
+                    permissions=Permissions(
+                        accessibility="granted",
+                        screen_recording="granted",
+                    ),
+                    frontmost_app_id="com.example.Notes",
+                    secure_input=False,
+                )
+
+            async def apps(self, **_kwargs: Any) -> dict[str, Any]:
+                return {
+                    "apps": [
+                        {
+                            "app_id": "com.example.Notes",
+                            "name": "Notes",
+                            "window_title": "Draft",
+                            "frontmost": True,
+                        }
+                    ]
+                }
+
+            async def observe(self, **kwargs: Any) -> Observation:
+                observe_calls.append(kwargs)
+                raise ComputerHostError(err_code, "window unavailable")
+
+            async def aclose(self) -> None:
+                return None
+
+        cache = DesktopContextCache(
+            config_dir=tmp_path,
+            session_id=f"no-display-fallback-{err_code}",
+            client=cast(Any, _FakeClient()),
+        )
+        try:
+            await cache.prewarm(status_cap_s=2.0, force=True, include_observation=True)
+            assert len(observe_calls) == 1
+            assert observe_calls[0]["mode"] == "window_screenshot"
+            assert observe_calls[0]["target"] == Target(app_id="com.example.Notes")
+            assert cache.peek_warm_observation() is None
+        finally:
+            await cache.aclose()
+
+
+def test_turn1_and_worker_warm_context_filter_policy_and_untargeted_snapshots(
+    tmp_path: Path,
+) -> None:
+    """ComputerPolicyStore fail-closed filtering on Turn-1 context and narrowed workers."""
+    store = ComputerPolicyStore(tmp_path)
+    store.block_app("com.user.BlockedApp")
+
+    cache = DesktopContextCache(config_dir=tmp_path, session_id="policy-filter-test")
+    cache.seed(
+        FrontmostContextSnapshot(
+            captured_at_ms=1_700_000_000_000,
+            focus_epoch=1,
+            app_id="com.lemon.lvoverseas",
+            app_name="CapCut",
+            window_title="CapCut Project",
+            secure_input=False,
+            running_apps=(
+                ("com.1password.1password", "1Password"),
+                ("com.user.BlockedApp", "BlockedApp"),
+                ("com.lemon.lvoverseas", "CapCut"),
+            ),
+            active_worker_id=None,
+            active_worker_goal=None,
+            aida_name=None,
+            companion_available=True,
+        )
+    )
+    ctrl = ComputerUseWorkerController(session_id="policy-filter-test", config_dir=tmp_path)
+    cs = object.__new__(ComputerSession)
+    cs._disposed = False
+    cs._system2_computer_active = False
+    cs._desktop_context_cache = cache
+    cs._computer_worker = ctrl
+    cs._config_dir = tmp_path
+    cs._model = ModelSpec(
+        model_id="claude-sonnet-4",
+        provider="anthropic",
+        supports_images=True,
+    )
+    cs._active_ledger = None
+    cs._computer_turn_generation = 1
+    cs._steered_workers_context = None
+    ctrl._parent_session_ref = weakref.ref(cs)
+    user_msg = Message.user("Help me with CapCut")
+
+    # 1) Blocked / hard-denied / sensitive-pane / untargeted warm obs are NEVER synced or injected.
+    for idx, (bad_app, bad_title) in enumerate(
+        (
+            ("com.user.BlockedApp", "Secret Doc"),
+            ("com.1password.1password", "Vault"),
+            ("com.apple.systemsettings", "Security & Privacy"),
+            (None, "Desktop"),
+        ),
+        start=1,
+    ):
+        bad_warm = _make_warm_obs(
+            obs_id=f"obs-bad-{idx}",
+            frame_id=f"frame-bad-{idx}",
+            app_id="com.lemon.lvoverseas",
+            window_title=bad_title,
+        )
+        bad_warm = WarmObservationSnapshot(
+            **{**bad_warm.__dict__, "app_id": bad_app},
+        )
+        cache.seed_warm_observation(bad_warm)
+        assert cs._build_turn1_warm_context_blocks([user_msg]) == []
+        assert ctrl.get_cached_observation(bad_warm.observation_id) is None
+        assert ctrl.get_cached_frame(bad_warm.observation_id) is None
+        # Narrowed worker also rejects untargeted / blocked / disallowed warm obs.
+        worker_lines = ctrl._format_preseeded_desktop_context(
+            allowed_app_ids=("com.lemon.lvoverseas",)
+        )
+        assert "warm_observation:" not in "\n".join(worker_lines)
+        assert ctrl.get_cached_frame(bad_warm.observation_id) is None
+
+    # 2) Allowed warm obs injects Turn-1 context while filtering 1Password and user-blocked apps!
+    good_warm = _make_warm_obs(
+        obs_id="obs-good-1",
+        frame_id="frame-good-1",
+        app_id="com.lemon.lvoverseas",
+        window_title="CapCut Project",
+    )
+    cache.seed_warm_observation(good_warm)
+    blocks = cs._build_turn1_warm_context_blocks([user_msg])
+    assert len(blocks) == 2
+    assert isinstance(blocks[0], TextContent)
+    assert "CapCut(com.lemon.lvoverseas)" in blocks[0].text
+    assert "1Password" not in blocks[0].text
+    assert "com.1password" not in blocks[0].text
+    assert "BlockedApp" not in blocks[0].text
+    assert "com.user.BlockedApp" not in blocks[0].text
+
+    # 3) Narrowed worker targeting a DIFFERENT allowed app never gets CapCut's warm obs.
+    other_lines = ctrl._format_preseeded_desktop_context(allowed_app_ids=("com.apple.finder",))
+    assert "warm_observation:" not in "\n".join(other_lines)
+
+
+@pytest.mark.asyncio()
+async def test_return_diff_and_return_screenshot_preserves_ax_secure_text_field_policy(
+    tmp_path: Path,
+) -> None:
+    """act/batch with return_diff=True and return_screenshot=True preserve redacted AX nodes."""
+    png_b64 = make_tiny_png_b64(16, 10, color=(20, 120, 220))
+    geo = _make_geometry()
+    app_id = "com.example.Notes"
+    target = Target(app_id=app_id, window_id="w1")
+    pw_node = Node(ref="e2", role="AXSecureTextField", name="Password", redacted=True)
+    btn_node = Node(ref="e1", role="AXButton", name="Continue", actions=("AXPress",))
+
+    act_calls: list[Any] = []
+
+    class _FakeSecureClient:
+        async def lease_acquire(self, **kwargs: Any) -> dict[str, Any]:
+            now = time.time()
+            return {
+                "lease_id": "lease-sec-1",
+                "mode": kwargs["mode"],
+                "session_id": kwargs["session_id"],
+                "acquired_at": now,
+                "expires_at": now + 120.0,
+            }
+
+        async def lease_release(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"released": True}
+
+        async def observe(self, **_kwargs: Any) -> Observation:
+            return Observation(
+                observation_id="obs-ax-1",
+                target=target,
+                mode="ax",
+                tree=Tree(kind="full", nodes=(btn_node, pw_node)),
+                window_title="Sign In",
+            )
+
+        async def act(self, **kwargs: Any) -> Receipt:
+            act_calls.append(kwargs["action"])
+            return Receipt(
+                action_kind=kwargs["action"].kind,
+                observation_id=kwargs["action"].observation_id,
+                ok=True,
+                elapsed_ms=2.0,
+                new_observation_id="obs-ax-2",
+                frame_id="frame-sec-2",
+                post_observation=Observation(
+                    observation_id="obs-ax-2",
+                    target=target,
+                    mode="ax_diff",
+                    tree=Tree(kind="diff", base_observation_id="obs-ax-1", nodes=(btn_node,)),
+                    window_title="Sign In",
+                ),
+                screenshot=Frame(
+                    frame_id="frame-sec-2",
+                    mime_type="image/png",
+                    data_b64=png_b64,
+                    geometry=geo,
+                ),
+            )
+
+        async def batch(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "receipts": [
+                    {
+                        "action_kind": "ax_action",
+                        "observation_id": "obs-ax-2",
+                        "ok": True,
+                        "elapsed_ms": 2.0,
+                    }
+                ],
+                "completed": 1,
+                "remaining": 0,
+                "observation_id": "obs-ax-3",
+                "frame_id": "frame-sec-3",
+                "post_observation": Observation(
+                    observation_id="obs-ax-3",
+                    target=target,
+                    mode="ax_diff",
+                    tree=Tree(kind="diff", base_observation_id="obs-ax-2", nodes=(btn_node,)),
+                    window_title="Sign In",
+                ).model_dump(mode="json"),
+                "screenshot": Frame(
+                    frame_id="frame-sec-3",
+                    mime_type="image/png",
+                    data_b64=png_b64,
+                    geometry=geo,
+                ).model_dump(mode="json"),
+            }
+
+        async def aclose(self) -> None:
+            return None
+
+    controller = ComputerUseWorkerController(
+        session_id="sec-tree-preserve",
+        config_dir=tmp_path,
+        client=cast(Any, _FakeSecureClient()),
+    )
+    ctx = ToolContext(session_id="sec-tree-preserve", memory_config_dir=str(tmp_path))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    try:
+        r_obs = await tool.execute(
+            "sec-obs",
+            {"op": "observe", "app_id": app_id, "window_id": "w1", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert not r_obs.is_error
+
+        # act with BOTH return_diff=True and return_screenshot=True
+        r_act = await tool.execute(
+            "sec-act",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "return_diff": True,
+                "return_screenshot": True,
+                "action": {
+                    "kind": "ax_action",
+                    "observation_id": "obs-ax-1",
+                    "ref": "e1",
+                    "ax_op": "press",
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_act.is_error
+        cached_obs_2 = controller.get_cached_observation("obs-ax-2")
+        assert cached_obs_2 is not None and cached_obs_2.get("tree") is not None
+        assert any(n.get("ref") == "e2" for n in cached_obs_2["tree"]["nodes"])
+
+        # Follow-up ax_action(set_value) on redacted AXSecureTextField MUST be rejected!
+        calls_before = len(act_calls)
+        r_deny_1 = await tool.execute(
+            "sec-deny-1",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "action": {
+                    "kind": "ax_action",
+                    "observation_id": "obs-ax-2",
+                    "ref": "e2",
+                    "ax_op": "set_value",
+                    "value": "hunter2",
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_deny_1.is_error and r_deny_1.details is not None
+        assert r_deny_1.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+        assert len(act_calls) == calls_before
+
+        # batch with BOTH return_diff=True and return_screenshot=True also preserves e2!
+        r_batch = await tool.execute(
+            "sec-batch",
+            {
+                "op": "batch",
+                "app_id": app_id,
+                "window_id": "w1",
+                "return_diff": True,
+                "return_screenshot": True,
+                "actions": [
+                    {
+                        "kind": "ax_action",
+                        "observation_id": "obs-ax-2",
+                        "ref": "e1",
+                        "ax_op": "press",
+                    }
+                ],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_batch.is_error
+        cached_obs_3 = controller.get_cached_observation("obs-ax-3")
+        assert cached_obs_3 is not None and cached_obs_3.get("tree") is not None
+        assert any(n.get("ref") == "e2" for n in cached_obs_3["tree"]["nodes"])
+
+        r_deny_2 = await tool.execute(
+            "sec-deny-2",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "action": {
+                    "kind": "ax_action",
+                    "observation_id": "obs-ax-3",
+                    "ref": "e2",
+                    "ax_op": "set_value",
+                    "value": "hunter2",
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert r_deny_2.is_error and r_deny_2.details is not None
+        assert r_deny_2.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+        assert len(act_calls) == calls_before
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_long_drag_and_wait_scale_rpc_timeouts_on_act_and_batch(
+    tmp_path: Path,
+) -> None:
+    """60 s drag scales /act timeout >= 75 s; 2 x 45 s drag batch scales /batch >= 105 s."""
+    recorded: list[tuple[str, float]] = []
+    geo = _make_geometry()
+    app_id = "com.example.Notes"
+    target = Target(app_id=app_id, window_id="w1")
+
+    class _RecordingClient(ComputerHostClient):
+        async def lease_acquire(self, **kwargs: Any) -> dict[str, Any]:
+            now = time.time()
+            return {
+                "lease_id": "lease-timeout-1",
+                "mode": kwargs["mode"],
+                "session_id": kwargs["session_id"],
+                "acquired_at": now,
+                "expires_at": now + 300.0,
+            }
+
+        async def lease_release(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"released": True}
+
+        async def call(
+            self,
+            endpoint: str,
+            params: Mapping[str, Any],
+            *,
+            timeout_s: float = 30.0,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            recorded.append((endpoint, timeout_s))
+            if endpoint == "/act":
+                action_payload = params.get("action")
+                action_kind = (
+                    str(action_payload.get("kind", "drag"))
+                    if isinstance(action_payload, Mapping)
+                    else "drag"
+                )
+                return {
+                    "action_kind": action_kind,
+                    "observation_id": "obs-t-1",
+                    "ok": True,
+                    "elapsed_ms": 1.0,
+                }
+            if endpoint == "/batch":
+                acts = list(params.get("actions") or ())
+                return {
+                    "receipts": [
+                        {
+                            "action_kind": (
+                                str(a.get("kind", "drag")) if isinstance(a, Mapping) else "drag"
+                            ),
+                            "observation_id": "obs-t-1",
+                            "ok": True,
+                            "elapsed_ms": 1.0,
+                        }
+                        for a in acts
+                    ],
+                    "completed": len(acts),
+                    "remaining": 0,
+                }
+            return {}
+
+    client = _RecordingClient(tmp_path)
+    controller = ComputerUseWorkerController(
+        session_id="timeout-scale-test",
+        config_dir=tmp_path,
+        client=client,
+    )
+    controller.remember_observation(
+        Observation(
+            observation_id="obs-t-1",
+            target=target,
+            mode="window_screenshot",
+            frame=Frame(frame_id="frame-t-1", mime_type="image/png", geometry=geo),
+        ).model_dump(mode="json")
+    )
+    ctx = ToolContext(session_id="timeout-scale-test", memory_config_dir=str(tmp_path))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+
+    try:
+        # 1) 60 s drag via tool op="act" -> /act timeout_s >= 75.0
+        r_drag = await tool.execute(
+            "t-drag-60s",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "action": {
+                    "kind": "drag",
+                    "observation_id": "obs-t-1",
+                    "frame_id": "frame-t-1",
+                    "start_x": 10,
+                    "start_y": 10,
+                    "end_x": 500,
+                    "end_y": 10,
+                    "duration_ms": 60_000,
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_drag.is_error
+        assert recorded[-1][0] == "/act"
+        assert recorded[-1][1] >= 75.0
+
+        # 2) 2 x 45 s drag batch via tool op="batch" -> /batch timeout_s >= 105.0
+        r_batch = await tool.execute(
+            "t-batch-90s",
+            {
+                "op": "batch",
+                "app_id": app_id,
+                "window_id": "w1",
+                "actions": [
+                    {
+                        "kind": "drag",
+                        "observation_id": "obs-t-1",
+                        "frame_id": "frame-t-1",
+                        "start_x": 10,
+                        "start_y": 10,
+                        "end_x": 200,
+                        "end_y": 10,
+                        "duration_ms": 45_000,
+                    },
+                    {
+                        "kind": "drag",
+                        "observation_id": "obs-t-1",
+                        "frame_id": "frame-t-1",
+                        "start_x": 200,
+                        "start_y": 10,
+                        "end_x": 400,
+                        "end_y": 10,
+                        "duration_ms": 45_000,
+                    },
+                ],
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_batch.is_error
+        assert recorded[-1][0] == "/batch"
+        assert recorded[-1][1] >= 105.0
+
+        # 3) Direct client.batch with WaitAction + WaitUntilAction also scales default timeout_s.
+        await client.batch(
+            actions=[
+                WaitAction(observation_id="obs-t-1", duration_ms=40_000),
+                WaitUntilAction(observation_id="obs-t-1", until="ax_change", timeout_ms=30_000),
+            ],
+            session_id="timeout-scale-test",
+            target=target,
+        )
+        assert recorded[-1][0] == "/batch"
+        assert recorded[-1][1] >= 85.0
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_companion_unchanged_aliases_new_ids_and_falls_back_when_uncached(
+    tmp_path: Path,
+) -> None:
+    """screenshot_unchanged=True aliases new obs/frame IDs and falls back if no prior frame."""
+    png_b64 = make_tiny_png_b64(16, 10, color=(90, 140, 200))
+    geo = _make_geometry()
+    app_id = "com.example.Notes"
+    target = Target(app_id=app_id, window_id="w1")
+    observe_count = 0
+
+    class _StubSystem1:
+        async def route_status(self) -> dict[str, Any]:
+            return {"system1_available": True, "preferred_system1_route": "stub"}
+
+        async def ground_target(self, *_args: Any, **_kwargs: Any) -> VisualGroundingResult:
+            return VisualGroundingResult(
+                found=True,
+                present_confidence=0.96,
+                frame_point=(12, 8),
+                screen_point=(12, 8),
+                vendor="stub",
+                model="stub-v1",
+                mode="fast_vision_fallback",
+                latency_ms=5,
+                cost_usd=0.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    class _AliasClient:
+        def __init__(self) -> None:
+            self.next_obs_id: str | None = None
+            self.next_frame_id: str | None = None
+
+        async def lease_acquire(self, **kwargs: Any) -> dict[str, Any]:
+            now = time.time()
+            return {
+                "lease_id": "lease-alias-1",
+                "mode": kwargs["mode"],
+                "session_id": kwargs["session_id"],
+                "acquired_at": now,
+                "expires_at": now + 120.0,
+            }
+
+        async def lease_release(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"released": True}
+
+        async def observe(self, **kwargs: Any) -> Observation:
+            nonlocal observe_count
+            observe_count += 1
+            mode = kwargs.get("mode", "window_screenshot")
+            if mode == "ax":
+                return Observation(
+                    observation_id="obs-ax-only",
+                    target=target,
+                    mode="ax",
+                    tree=Tree(
+                        kind="full",
+                        nodes=(Node(ref="e1", role="AXButton", name="OK", actions=("AXPress",)),),
+                    ),
+                )
+            return Observation(
+                observation_id=f"obs-fresh-{observe_count}",
+                target=target,
+                mode="window_screenshot",
+                frame=Frame(
+                    frame_id=f"frame-fresh-{observe_count}",
+                    mime_type="image/png",
+                    data_b64=png_b64,
+                    geometry=geo,
+                ),
+            )
+
+        async def act(self, **kwargs: Any) -> Receipt:
+            return Receipt(
+                action_kind=kwargs["action"].kind,
+                observation_id=kwargs["action"].observation_id,
+                ok=True,
+                elapsed_ms=2.0,
+                new_observation_id=self.next_obs_id,
+                frame_id=self.next_frame_id,
+                screenshot_unchanged=True,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    fake_client = _AliasClient()
+    controller = ComputerUseWorkerController(
+        session_id="alias-unchanged-test",
+        config_dir=tmp_path,
+        client=cast(Any, fake_client),
+        system1_adapter=cast(Any, _StubSystem1()),
+    )
+    ctx = ToolContext(session_id="alias-unchanged-test", memory_config_dir=str(tmp_path))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+
+    try:
+        # 1) No prior cached frame exists (only AX observe): companion screenshot_unchanged=True
+        #    MUST fall back to fresh window_screenshot observe and emit ImageContent!
+        r_ax = await tool.execute(
+            "a-ax",
+            {"op": "observe", "app_id": app_id, "window_id": "w1", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert not r_ax.is_error
+        obs_before = observe_count
+        r_first = await tool.execute(
+            "a-first-unchanged",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "return_screenshot": True,
+                "action": {
+                    "kind": "ax_action",
+                    "observation_id": "obs-ax-only",
+                    "ref": "e1",
+                    "ax_op": "press",
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_first.is_error and r_first.details is not None
+        assert observe_count == obs_before + 1
+        assert any(isinstance(b, ImageContent) for b in r_first.content)
+        assert not r_first.details.get("screenshot_unchanged")
+        first_obs_id = r_first.details["new_observation_id"]
+        first_frame_id = r_first.details["frame_id"]
+
+        # 2) Now a prior cached frame exists: companion returns screenshot_unchanged=True with
+        #    NEW observation_id + NEW frame_id -> fast path skips observe AND aliases both IDs!
+        fake_client.next_obs_id = "obs-aliased-2"
+        fake_client.next_frame_id = "frame-aliased-2"
+        obs_before_2 = observe_count
+        r_second = await tool.execute(
+            "a-second-unchanged",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "return_screenshot": True,
+                "action": {
+                    "kind": "hover",
+                    "observation_id": first_obs_id,
+                    "frame_id": first_frame_id,
+                    "x": 10,
+                    "y": 5,
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_second.is_error and r_second.details is not None
+        assert observe_count == obs_before_2
+        assert r_second.details["screenshot_unchanged"] is True
+        assert r_second.details["new_observation_id"] == "obs-aliased-2"
+        assert r_second.details["frame_id"] == "frame-aliased-2"
+        assert controller.get_cached_frame("obs-aliased-2") is not None
+        assert controller.get_cached_observation("obs-aliased-2") is not None
+
+        # Follow-up ground(auto_observe=False) on the aliased IDs succeeds!
+        r_ground = await tool.execute(
+            "a-ground-aliased",
+            {
+                "op": "ground",
+                "app_id": app_id,
+                "window_id": "w1",
+                "observation_id": "obs-aliased-2",
+                "target_description": "Playhead",
+                "auto_observe": False,
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_ground.is_error and r_ground.details is not None
+        assert r_ground.details["observation_id"] == "obs-aliased-2"
+        assert r_ground.details["frame_id"] == "frame-aliased-2"
+        assert r_ground.details["found"] is True
+
+        # Follow-up pointer act on the aliased IDs also succeeds!
+        r_click = await tool.execute(
+            "a-click-aliased",
+            {
+                "op": "act",
+                "app_id": app_id,
+                "window_id": "w1",
+                "action": {
+                    "kind": "click",
+                    "observation_id": "obs-aliased-2",
+                    "frame_id": "frame-aliased-2",
+                    "x": 12,
+                    "y": 8,
+                },
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not r_click.is_error
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_prewarm_upgrades_in_flight_status_only_task_with_warm_observation(
+    tmp_path: Path,
+) -> None:
+    """Upgrading an in-flight status-only prewarm with include_observation=True captures obs."""
+    status_entered = asyncio.Event()
+    release_status = asyncio.Event()
+    png_b64 = make_tiny_png_b64(16, 10, color=(40, 200, 120))
+    geo = _make_geometry()
+
+    class _SlowStatusClient:
+        async def status(self, **_kwargs: Any) -> HostStatusResult:
+            status_entered.set()
+            await release_status.wait()
+            return HostStatusResult(
+                platform="darwin",
+                arch="arm64",
+                permissions=Permissions(
+                    accessibility="granted",
+                    screen_recording="granted",
+                ),
+                frontmost_app_id="com.example.Notes",
+                secure_input=False,
+            )
+
+        async def apps(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "apps": [
+                    {
+                        "app_id": "com.example.Notes",
+                        "name": "Notes",
+                        "window_title": "Draft",
+                        "frontmost": True,
+                    }
+                ]
+            }
+
+        async def observe(self, **kwargs: Any) -> Observation:
+            return Observation(
+                observation_id="obs-upgraded-1",
+                target=kwargs["target"],
+                mode="window_screenshot",
+                window_title="Draft",
+                frame=Frame(
+                    frame_id="frame-upgraded-1",
+                    mime_type="image/png",
+                    data_b64=png_b64,
+                    geometry=geo,
+                ),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    cache = DesktopContextCache(
+        config_dir=tmp_path,
+        session_id="prewarm-upgrade-test",
+        client=cast(Any, _SlowStatusClient()),
+    )
+    try:
+        t1 = cache.start_prewarm(status_cap_s=2.0, include_observation=False)
+        assert t1 is not None
+        await asyncio.wait_for(status_entered.wait(), timeout=2.0)
+
+        # Upgrade while status() is still in flight -> shares task & latches include_observation!
+        t2 = cache.start_prewarm(status_cap_s=2.0, force=True, include_observation=True)
+        assert t2 is t1
+
+        release_status.set()
+        await asyncio.wait_for(t1, timeout=2.0)
+
+        warm = cache.peek_warm_observation()
+        assert warm is not None
+        assert warm.observation_id == "obs-upgraded-1"
+        assert warm.frame_id == "frame-upgraded-1"
+    finally:
+        await cache.aclose()
+
+
+def test_wait_until_rejects_bool_timeout_ms_and_unpaired_action_compaction() -> None:
+    """WaitUntilAction rejects bool timeout_ms; unpaired Action/Batch screenshots compact O(1)."""
+    for bad_bool in (True, False):
+        with pytest.raises(ValidationError):
+            WaitUntilAction(
+                observation_id="obs-1",
+                until="ax_change",
+                timeout_ms=cast(Any, bad_bool),
+            )
+
+    img_b64 = make_tiny_png_b64(8, 8)
+    unpaired_msgs: list[Message] = [Message.user("Edit timeline")]
+    for i in range(1, 5):
+        header = (
+            f"Action click succeeded in 3.0ms\n[screenshot observation_id=obs_{i} frame_id=f_{i}]"
+            if i % 2 == 1
+            else f"Batch completed 2/2 action(s).\n"
+            f"[screenshot observation_id=obs_{i} frame_id=f_{i}]"
+        )
+        unpaired_msgs.append(
+            Message(
+                id=f"unpaired-t-{i}",
+                role="tool",
+                tool_call_id=f"orphan-call-{i}",
+                content=[
+                    TextContent(text=header),
+                    ImageContent(data=img_b64, mime_type="image/png"),
+                ],
+            )
+        )
+    shaped, count = compact_worker_observations(unpaired_msgs)
+    assert count == 2
+    live_imgs = [
+        b for m in shaped if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
+    ]
+    assert len(live_imgs) == 2
+    by_id = {m.id: m for m in shaped}
+    assert "[earlier screenshot frame_id=f_1 omitted to save tokens]" in by_id["unpaired-t-1"].text
+    assert "[earlier screenshot frame_id=f_2 omitted to save tokens]" in by_id["unpaired-t-2"].text

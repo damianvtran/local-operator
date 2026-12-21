@@ -1726,7 +1726,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "Actions:\n"
             '- ax_action: {"kind":"ax_action","observation_id":"...","ref":"e1",'
             '"ax_op":"press"|"set_value"|"focus"|"show_menu"|"raise","value":"..."}\n'
-            '- click|double_click|triple_click|hover|mouse_down|mouse_up: '
+            "- click|double_click|triple_click|hover|mouse_down|mouse_up: "
             '{"kind":"...","observation_id":"...","frame_id":"...","x":0,"y":0}\n'
             '- type/key: {"kind":"type","text":"..."} | '
             '{"kind":"key","keys":["meta","k"]} (no cmd)\n'

@@ -940,6 +940,13 @@ class WaitUntilAction(_WireModel):
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     timeout_ms: int = Field(default=5_000, ge=0)
 
+    @field_validator("timeout_ms", mode="before")
+    @classmethod
+    def _reject_bool_timeout_ms(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("timeout_ms must be a non-negative integer, not bool")
+        return value
+
 
 def _validate_strict_coord(value: Any) -> Any:
     """Reject booleans and non-integer floats on live pointer coordinates."""

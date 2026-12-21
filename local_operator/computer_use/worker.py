@@ -122,9 +122,7 @@ _COMPACT_OBS_MAX_SCREENSHOTS: int = 2
 _COMPACT_OBS_MIN_TOTAL: int = 5
 _COMPACT_OBS_MAX_LINE: int = 240
 _OBS_ID_RE = re.compile(r"\bobservation_id=([A-Za-z0-9._:-]+)|\b(obs_[A-Za-z0-9_-]+)")
-_FRAME_ID_RE = re.compile(
-    r'\bframe_id=([A-Za-z0-9._:-]+)|"frame_id"\s*:\s*"([A-Za-z0-9._:-]+)"'
-)
+_FRAME_ID_RE = re.compile(r'\bframe_id=([A-Za-z0-9._:-]+)|"frame_id"\s*:\s*"([A-Za-z0-9._:-]+)"')
 _APP_ID_RE = re.compile(r"\bapp_id=([A-Za-z0-9._-]+)")
 _MODE_RE = re.compile(r"\bmode=([a-z_]+)")
 
@@ -452,16 +450,21 @@ def compact_worker_observations(
         if paired_name == "computer":
             computer_indices.append(idx)
         elif paired_name is None:
-            # Unpaired fallback: check if text starts with a computer observation header.
+            # Unpaired fallback: check if text starts with a computer observation header
+            # or an inline-screenshot Action/Batch result.
+            content_blocks = getattr(msg, "content", ()) or ()
             first_text = ""
-            for block in getattr(msg, "content", ()) or ():
-                t = getattr(block, "text", None)
-                if isinstance(t, str) and t.strip():
-                    first_text = t.strip()
-                    break
+            has_image = False
+            for block in content_blocks:
+                if _is_image_block(block):
+                    has_image = True
+                if not first_text:
+                    t = getattr(block, "text", None)
+                    if isinstance(t, str) and t.strip():
+                        first_text = t.strip()
             if first_text.startswith(
                 ("Observation ", "Post-action observation ", "AX tree", '{"observation_id"')
-            ):
+            ) or (has_image and first_text.startswith(("Action ", "Batch completed "))):
                 computer_indices.append(idx)
 
     fold_set: set[int] = (
@@ -739,6 +742,7 @@ class ComputerUseWorkerRecord:
     _applied_steer_ids: set[str] = field(default_factory=set, repr=False)
     _applied_steer_id_order: list[str] = field(default_factory=list, repr=False)
     _last_steer_signature: tuple[str, str] | None = field(default=None, repr=False)
+    _last_steer_id: str | None = field(default=None, repr=False)
     _last_steer_mono: float = field(default=0.0, repr=False)
 
     def __post_init__(self) -> None:
@@ -1030,15 +1034,17 @@ class ComputerUseWorkerController:
     def _current_host_instance_id(self) -> str | None:
         read_state = getattr(self._client, "_read_state", None)
         cached = getattr(self._client, "_cached_live_state", None)
-        if cached is not None and isinstance(getattr(cached, "instance_id", None), str):
-            return cached.instance_id
+        cached_inst = getattr(cached, "instance_id", None) if cached is not None else None
+        if isinstance(cached_inst, str):
+            return cached_inst
         if callable(read_state):
             try:
                 st = read_state()
             except Exception:  # noqa: BLE001
                 st = None
-            if st is not None and isinstance(getattr(st, "instance_id", None), str):
-                return st.instance_id
+            st_inst = getattr(st, "instance_id", None) if st is not None else None
+            if isinstance(st_inst, str):
+                return st_inst
         return None
 
     def record_emitted_frame_digest(
@@ -1129,7 +1135,7 @@ class ComputerUseWorkerController:
         if not callable(set_cursor):
             return False
         try:
-            res = await set_cursor(
+            cursor_coro: Any = set_cursor(
                 mode=mode,
                 session_id=(
                     (worker_record.session_id if worker_record is not None else None)
@@ -1142,6 +1148,7 @@ class ComputerUseWorkerController:
                 ttl_ms=ttl_ms,
                 timeout_s=1.5,
             )
+            res = await cursor_coro
             if isinstance(res, Mapping) and res.get("supported") is False:
                 if inst is not None:
                     self._cursor_state_unsupported_instance = inst
@@ -1389,13 +1396,16 @@ class ComputerUseWorkerController:
         if isinstance(warm_obs, WarmObservationSnapshot):
             warm_app = getattr(warm_obs, "app_id", None)
             warm_title = getattr(warm_obs, "window_title", None)
+            warm_mode = getattr(warm_obs, "mode", None)
+            # Never pass an untargeted (warm_app is None) or full-display snapshot into
+            # a worker; require an explicit, policy-visible app_id.
             warm_ok = (
-                (warm_app is None or (isinstance(warm_app, str) and _app_visible(warm_app)))
+                warm_mode != "screenshot"
+                and isinstance(warm_app, str)
+                and bool(warm_app.strip())
+                and _app_visible(warm_app)
                 and not is_hard_denied_window_title(warm_title)
-                and not (
-                    isinstance(warm_app, str)
-                    and is_sensitive_system_settings_pane(warm_app, warm_title)
-                )
+                and not is_sensitive_system_settings_pane(warm_app, warm_title)
             )
             if warm_ok and self.register_warm_observation(warm_obs):
                 w_parts = [f"observation_id={warm_obs.observation_id}"]
@@ -2382,9 +2392,7 @@ class ComputerUseWorkerController:
             "These settings are inherited. Do not override them."
         )
         prompt_lines.append(f"Step budget: {bounded_steps} steps.")
-        prompt_lines.extend(
-            self._format_preseeded_desktop_context(allowed_app_ids=normalized_apps)
-        )
+        prompt_lines.extend(self._format_preseeded_desktop_context(allowed_app_ids=normalized_apps))
 
         job_id = run_subagent(
             f"computer:{worker_id}",
@@ -2638,14 +2646,24 @@ class ComputerUseWorkerController:
                         oldest_id = record._applied_steer_id_order.pop(0)
                         record._applied_steer_ids.discard(oldest_id)
             record._last_steer_signature = steer_sig
+            record._last_steer_id = clean_steer_id
             record._last_steer_mono = time.monotonic()
 
         async with self._lock:
             now_mono = time.monotonic()
             if clean_steer_id is not None and clean_steer_id in record._applied_steer_ids:
                 return {**record.snapshot(), "deduplicated": True}
+            # Only apply the 2.0 s text-signature fallback when at least one side
+            # lacks an explicit steer_id; two distinct non-empty steer_ids are
+            # intentional distinct commands even if the text matches.
+            distinct_explicit_steer_ids = (
+                clean_steer_id is not None
+                and record._last_steer_id is not None
+                and clean_steer_id != record._last_steer_id
+            )
             if (
                 escalation_id is None
+                and not distinct_explicit_steer_ids
                 and record._last_steer_signature == steer_sig
                 and (now_mono - record._last_steer_mono) <= STEER_DEDUP_WINDOW_S
             ):

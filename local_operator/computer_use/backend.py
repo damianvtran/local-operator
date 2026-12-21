@@ -81,6 +81,8 @@ from local_operator.computer_use.protocol import (
     SettleMode,
     Target,
     TripleClickAction,
+    WaitAction,
+    WaitUntilAction,
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
@@ -106,7 +108,34 @@ HEALTH_RETRY_TIMEOUT_S = 5.0
 HEALTH_RETRY_BACKOFF_S = 0.5
 HEALTH_CACHE_TTL_S = 5.0
 DEFAULT_CALL_TIMEOUT_S = 30.0
+DEFAULT_BATCH_TIMEOUT_S = 60.0
+ACTION_TIMEOUT_HEADROOM_S = 15.0
 LAUNCH_READY_TIMEOUT_S = 8.0
+
+
+def compute_actions_rpc_timeout_s(
+    actions: Sequence[ComputerAction],
+    *,
+    base_timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+) -> float:
+    """Scale ``/act`` / ``/batch`` RPC timeout above declared blocking/wait durations.
+
+    Adds :data:`ACTION_TIMEOUT_HEADROOM_S` (15 s) headroom over the sum of
+    declared ``DragAction.duration_ms``, ``WaitAction.duration_ms``, and
+    ``WaitUntilAction.timeout_ms`` so long drags, waits, and large batches do
+    not trip the default 30 s / 60 s HTTP client timeout.
+    """
+    total_ms = 0
+    for act in actions:
+        if isinstance(act, DragAction):
+            total_ms += max(0, int(act.duration_ms))
+        elif isinstance(act, WaitAction):
+            total_ms += max(0, int(act.duration_ms))
+        elif isinstance(act, WaitUntilAction):
+            total_ms += max(0, int(act.timeout_ms))
+    return max(float(base_timeout_s), (total_ms / 1000.0) + ACTION_TIMEOUT_HEADROOM_S)
+
+
 PROBE_CLI_FLAG = "--lo-computer-probe"
 PROBE_MARKER = "LOCAL_OPERATOR_COMPUTER_PROBE "
 
@@ -846,9 +875,8 @@ def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
         payload.pop("simultaneous", None)
     if isinstance(action, DragAction) and payload.get("cancel") is False:
         payload.pop("cancel", None)
-    if (
-        isinstance(action, (TripleClickAction, MouseDownAction, MouseUpAction))
-        and not payload.get("modifiers")
+    if isinstance(action, (TripleClickAction, MouseDownAction, MouseUpAction)) and not payload.get(
+        "modifiers"
     ):
         payload.pop("modifiers", None)
     return payload
@@ -1659,9 +1687,14 @@ class ComputerHostClient:
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
-        timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
+        timeout_s: float | None = None,
     ) -> Receipt:
         self._validate_actions_for_host([action])
+        effective_timeout_s = (
+            compute_actions_rpc_timeout_s([action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S)
+            if timeout_s is None
+            else timeout_s
+        )
         params: dict[str, Any] = {
             "action": _serialize_action_for_host(action),
             "settle": settle,
@@ -1682,7 +1715,7 @@ class ComputerHostClient:
             worker_id=worker_id,
             lease_id=lease_id,
             auto_start=auto_start,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout_s,
         )
         return Receipt.model_validate(raw)
 
@@ -1701,9 +1734,14 @@ class ComputerHostClient:
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         self._validate_actions_for_host(actions)
+        effective_timeout_s = (
+            compute_actions_rpc_timeout_s(actions, base_timeout_s=DEFAULT_BATCH_TIMEOUT_S)
+            if timeout_s is None
+            else timeout_s
+        )
         params: dict[str, Any] = {
             "actions": [_serialize_action_for_host(a) for a in actions],
             "settle": settle,
@@ -1724,7 +1762,7 @@ class ComputerHostClient:
             worker_id=worker_id,
             lease_id=lease_id,
             auto_start=auto_start,
-            timeout_s=timeout_s,
+            timeout_s=effective_timeout_s,
         )
 
     async def lease_acquire(

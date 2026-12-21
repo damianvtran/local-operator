@@ -76,6 +76,9 @@ def test_ordinary_system_settings_panes_are_allowed(
     [
         "Privacy & Security",
         "Privacy and Security",
+        "Security & Privacy",
+        "Security and Privacy",
+        "System Preferences — Security & Privacy",
         "System Settings — Privacy & Security",
         "Accessibility",
         "Screen & System Audio Recording",

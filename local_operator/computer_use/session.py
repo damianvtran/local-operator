@@ -63,11 +63,7 @@ from local_operator.computer_use.hud_tool import (
     build_computer_hud_tool,
     plain_hud_text,
 )
-from local_operator.computer_use.policy import (
-    ComputerPolicyStore,
-    is_hard_denied_window_title,
-    is_sensitive_system_settings_pane,
-)
+from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
@@ -425,8 +421,20 @@ class ComputerSession(Session):
         task = cache.start_prewarm(force=force, include_observation=include_observation)
         return task is not None
 
-    def _sync_warm_observation_to_controller(self) -> Any:
-        """Register any fresh speech-onset warm observation on the session's worker controller."""
+    def _computer_policy_store(self) -> ComputerPolicyStore:
+        """Resolve this session's :class:`ComputerPolicyStore` (fail-closed on disk)."""
+        controller = getattr(self, "_computer_worker", None)
+        ctrl_store = getattr(controller, "policy_store", None) if controller is not None else None
+        if isinstance(ctrl_store, ComputerPolicyStore):
+            return ctrl_store
+        cfg_dir = getattr(self, "_config_dir", None)
+        if cfg_dir is None:
+            cache = getattr(self, "_desktop_context_cache", None)
+            cfg_dir = getattr(cache, "_config_dir", None) if cache is not None else None
+        return ComputerPolicyStore(cfg_dir)
+
+    def _sync_warm_observation_to_controller(self) -> WarmObservationSnapshot | None:
+        """Register any fresh, policy-allowed warm observation on the worker controller."""
         cache = self._desktop_context_cache
         if cache is None or self._disposed:
             return None
@@ -435,6 +443,17 @@ class ComputerSession(Session):
             return None
         warm_obs = peek_warm()
         if not isinstance(warm_obs, WarmObservationSnapshot):
+            return None
+        if getattr(warm_obs, "mode", None) == "screenshot":
+            return None
+        warm_app = warm_obs.app_id.strip() if isinstance(warm_obs.app_id, str) else ""
+        if not warm_app:
+            return None
+        decision = self._computer_policy_store().evaluate_target(
+            warm_app,
+            window_title=warm_obs.window_title,
+        )
+        if not decision.allowed:
             return None
         controller = getattr(self, "_computer_worker", None)
         if controller is not None and callable(
@@ -1138,12 +1157,6 @@ class ComputerSession(Session):
         warm_obs = self._sync_warm_observation_to_controller()
         if warm_obs is None:
             return []
-        if is_hard_denied_window_title(warm_obs.window_title):
-            return []
-        if warm_obs.app_id and is_sensitive_system_settings_pane(
-            warm_obs.app_id, warm_obs.window_title
-        ):
-            return []
 
         parts = [f"observation_id={warm_obs.observation_id}"]
         if warm_obs.frame_id:
@@ -1167,8 +1180,19 @@ class ComputerSession(Session):
             and snap.companion_available
             and snap.running_apps
         ):
-            running = ", ".join(f"{name}({aid})" for aid, name in snap.running_apps[:10])
-            lines.append(f"Running apps: {running}")
+            policy_store = self._computer_policy_store()
+            visible_running: list[str] = []
+            for aid, name in snap.running_apps:
+                if not isinstance(aid, str) or not aid.strip():
+                    continue
+                if not policy_store.evaluate_target(aid).allowed:
+                    continue
+                label = name.strip() if isinstance(name, str) and name.strip() else aid.strip()
+                visible_running.append(f"{label}({aid.strip()})")
+                if len(visible_running) >= 10:
+                    break
+            if visible_running:
+                lines.append(f"Running apps: {', '.join(visible_running)}")
 
         blocks: list[TextContent | ImageContent] = [TextContent(text="\n".join(lines))]
         model = getattr(self, "_model", None)

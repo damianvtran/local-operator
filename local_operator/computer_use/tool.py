@@ -51,9 +51,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
+    DEFAULT_BATCH_TIMEOUT_S,
+    DEFAULT_CALL_TIMEOUT_S,
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
+    compute_actions_rpc_timeout_s,
 )
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
@@ -721,26 +724,64 @@ def _cache_merged_observation(
     *,
     fallback_base_id: str | None = None,
 ) -> Observation:
-    """Merge ``ax_diff`` trees onto their cached base tree before caching.
+    """Merge ``ax_diff`` trees and preserve existing same-ID metadata before caching.
 
     Preserves surviving element refs AND unchanged ``AXSecureTextField`` /
-    ``redacted=True`` nodes across incremental diff observations.
+    ``redacted=True`` nodes across incremental diff observations as well as
+    companion ``return_diff=True`` + ``return_screenshot=True`` combinations
+    that cache a screenshot payload under the same ``observation_id``.
     """
     merged = observation
+    existing_obs: Observation | None = None
+    existing_raw = controller.get_cached_observation(observation.observation_id)
+    if existing_raw is not None:
+        try:
+            existing_obs = Observation.model_validate(existing_raw)
+        except ValidationError:
+            existing_obs = None
+
     if observation.tree is not None and observation.tree.kind == "diff":
         base_id = observation.tree.base_observation_id or fallback_base_id
         base_raw = controller.get_cached_observation(base_id) if base_id else None
+        base_obs: Observation | None = None
         if base_raw is not None:
             try:
                 base_obs = Observation.model_validate(base_raw)
             except ValidationError:
                 base_obs = None
-            if base_obs is not None and base_obs.tree is not None:
-                merged_tree = apply_tree_diff(base_obs.tree, observation.tree)
-                updates: dict[str, Any] = {"tree": merged_tree}
-                if observation.target is None and base_obs.target is not None:
-                    updates["target"] = base_obs.target
-                merged = observation.model_copy(update=updates)
+        if base_obs is not None and base_obs.tree is not None:
+            merged_tree = apply_tree_diff(base_obs.tree, observation.tree)
+            updates: dict[str, Any] = {"tree": merged_tree}
+            if observation.target is None and base_obs.target is not None:
+                updates["target"] = base_obs.target
+            merged = observation.model_copy(update=updates)
+        elif (
+            existing_obs is not None
+            and existing_obs.tree is not None
+            and existing_obs.tree.kind == "full"
+        ):
+            merged = observation.model_copy(update={"tree": existing_obs.tree})
+
+    if existing_obs is not None:
+        preserve: dict[str, Any] = {}
+        if merged.tree is None and existing_obs.tree is not None:
+            preserve["tree"] = existing_obs.tree
+        if merged.target is None and existing_obs.target is not None:
+            preserve["target"] = existing_obs.target
+        if merged.frame is None and existing_obs.frame is not None:
+            preserve["frame"] = existing_obs.frame
+        if not merged.frames and existing_obs.frames:
+            preserve["frames"] = existing_obs.frames
+        if merged.ocr_blocks is None and existing_obs.ocr_blocks is not None:
+            preserve["ocr_blocks"] = existing_obs.ocr_blocks
+            if merged.ocr_latency_ms is None and existing_obs.ocr_latency_ms is not None:
+                preserve["ocr_latency_ms"] = existing_obs.ocr_latency_ms
+        if not merged.window_title and existing_obs.window_title:
+            preserve["window_title"] = existing_obs.window_title
+        if existing_obs.secure_input and not merged.secure_input:
+            preserve["secure_input"] = True
+        if preserve:
+            merged = merged.model_copy(update=preserve)
 
     merged_clean = _strip_frame_b64(merged.model_dump(mode="json"))
     controller.remember_observation(merged_clean)
@@ -1871,8 +1912,7 @@ _ACTION_SCHEMA_HINTS: dict[str, str] = {
         '"frame_id":"...","x":int,"y":int,"button":"left"|"right"|"middle"(opt)}'
     ),
     "hover": (
-        'hover expects: {"kind":"hover","observation_id":"...",'
-        '"frame_id":"...","x":int,"y":int}'
+        'hover expects: {"kind":"hover","observation_id":"...",' '"frame_id":"...","x":int,"y":int}'
     ),
     "mouse_down": (
         'mouse_down expects: {"kind":"mouse_down","observation_id":"...",'
@@ -2727,9 +2767,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
                 oc.controller.record_emitted_frame_digest(
                     _screenshot_dedup_scope_key(
                         oc,
-                        Target(app_id=obs_app_id, window_id=obs_window_id)
-                        if obs_app_id
-                        else None,
+                        Target(app_id=obs_app_id, window_id=obs_window_id) if obs_app_id else None,
                     ),
                     image_bytes=raw_bytes,
                     observation_id=observation.observation_id,
@@ -2952,6 +2990,7 @@ async def _resolve_post_screenshot(
     companion_unchanged: bool = False,
     rpc_target: Target,
     cursor_intent: str | None,
+    base_observation_id: str | None = None,
 ) -> tuple[
     str | None,
     ImageContent | None,
@@ -2967,44 +3006,143 @@ async def _resolve_post_screenshot(
     Reuses any screenshot frame returned directly by ``/act`` or ``/batch``,
     deduplicates unchanged frames (both companion-reported ``screenshot_unchanged``
     and client-side SHA-256 pixel digest match within the same lease/target) to
-    avoid redundant vision tokens, and falls back seamlessly to one
-    ``window_screenshot`` capture on older companions.
+    avoid redundant vision tokens, preserves cached AX trees / OCR / metadata on
+    shared ``observation_id``s, and falls back seamlessly to one
+    ``window_screenshot`` capture on older companions or when no prior cached
+    frame exists.
     """
     scope_key = _screenshot_dedup_scope_key(oc, rpc_target)
+
+    def _load_existing_obs(obs_id: str) -> Observation | None:
+        raw = oc.controller.get_cached_observation(obs_id)
+        if raw is None:
+            return None
+        try:
+            return Observation.model_validate(raw)
+        except ValidationError:
+            return None
+
+    def _build_obs_preserving_metadata(
+        obs_id: str,
+        frame_obj: Frame,
+    ) -> Observation:
+        same_inline = (
+            inline_obs if (inline_obs is not None and inline_obs.observation_id == obs_id) else None
+        )
+        existing = _load_existing_obs(obs_id)
+        base_meta = same_inline or existing
+        if base_meta is None:
+            return Observation(
+                observation_id=obs_id,
+                target=rpc_target,
+                mode="window_screenshot",
+                frame=frame_obj,
+                window_title=inline_obs.window_title if inline_obs is not None else None,
+                secure_input=inline_obs.secure_input if inline_obs is not None else False,
+            )
+        meta_updates: dict[str, Any] = {
+            "observation_id": obs_id,
+            "frame": frame_obj,
+            "target": base_meta.target or rpc_target,
+            "window_title": (
+                (same_inline.window_title if same_inline is not None else None)
+                or (existing.window_title if existing is not None else None)
+                or (inline_obs.window_title if inline_obs is not None else None)
+            ),
+            "secure_input": bool(
+                (same_inline.secure_input if same_inline is not None else False)
+                or (existing.secure_input if existing is not None else False)
+                or (inline_obs.secure_input if inline_obs is not None else False)
+            ),
+        }
+        if (
+            (base_meta.tree is None or base_meta.tree.kind == "diff")
+            and existing is not None
+            and existing.tree is not None
+            and existing.tree.kind == "full"
+        ):
+            meta_updates["tree"] = existing.tree
+        elif base_meta.tree is None and existing is not None and existing.tree is not None:
+            meta_updates["tree"] = existing.tree
+        if (
+            base_meta.ocr_blocks is None
+            and existing is not None
+            and existing.ocr_blocks is not None
+        ):
+            meta_updates["ocr_blocks"] = existing.ocr_blocks
+            if base_meta.ocr_latency_ms is None and existing.ocr_latency_ms is not None:
+                meta_updates["ocr_latency_ms"] = existing.ocr_latency_ms
+        return base_meta.model_copy(update=meta_updates)
+
     shot_obs: Observation | None = None
     if inline_obs is not None and inline_obs.frame is not None:
-        shot_obs = inline_obs
+        shot_obs = _build_obs_preserving_metadata(inline_obs.observation_id, inline_obs.frame)
     elif inline_frame is not None:
         obs_id = (
             (inline_obs_id or "").strip()
             or (inline_obs.observation_id if inline_obs is not None else "")
             or f"obs_shot_{inline_frame.frame_id}"
         )
-        shot_obs = Observation(
-            observation_id=obs_id,
-            target=rpc_target,
-            mode="window_screenshot",
-            frame=inline_frame,
-            window_title=inline_obs.window_title if inline_obs is not None else None,
-            secure_input=inline_obs.secure_input if inline_obs is not None else False,
+        shot_obs = _build_obs_preserving_metadata(obs_id, inline_frame)
+
+    prior = oc.controller.get_last_emitted_frame(scope_key)
+    prior_obs_id, prior_frame_id = prior if prior is not None else (None, None)
+    prior_cached_frame: CachedFrame | None = (
+        oc.controller.get_cached_frame(prior_obs_id) if prior_obs_id else None
+    )
+    if prior_cached_frame is None and prior is None:
+        prior_cached_frame = oc.controller.get_latest_cached_frame(
+            app_id=rpc_target.app_id,
+            window_id=rpc_target.window_id,
         )
 
     # Fast path: companion explicitly signaled pixels did not change and omitted bytes.
-    if companion_unchanged and shot_obs is None:
-        prior = oc.controller.get_last_emitted_frame(scope_key)
-        prior_obs_id, prior_frame_id = prior if prior is not None else (None, None)
+    # Require an actual cached prior frame so subsequent ground/act calls never fail
+    # on uncached/dangling IDs and first-time callers still receive a live frame.
+    if companion_unchanged and shot_obs is None and prior_cached_frame is not None:
         resolved_obs_id = (
             (inline_obs_id or "").strip()
-            or (inline_obs.observation_id if inline_obs is not None else None)
+            or (inline_obs.observation_id if inline_obs is not None else "")
             or prior_obs_id
+            or prior_cached_frame.observation_id
         )
-        resolved_frame_id = (inline_frame_id or "").strip() or prior_frame_id
-        meta_parts: list[str] = []
-        if resolved_obs_id:
-            meta_parts.append(f"observation_id={resolved_obs_id}")
-        if resolved_frame_id:
-            meta_parts.append(f"frame_id={resolved_frame_id}")
-        suffix = f" · {' '.join(meta_parts)}" if meta_parts else ""
+        resolved_frame_id = (
+            (inline_frame_id or "").strip() or prior_frame_id or prior_cached_frame.frame_id
+        )
+        aliased_frame = Frame(
+            frame_id=resolved_frame_id,
+            mime_type=prior_cached_frame.mime_type or "image/jpeg",
+            geometry=prior_cached_frame.geometry,
+        )
+        aliased_obs = _build_obs_preserving_metadata(resolved_obs_id, aliased_frame)
+        if (
+            _check_returned_observation_policy(oc, aliased_obs, requested_app_id=rpc_target.app_id)
+            is not None
+        ):
+            return None, None, None, None, None, False, None
+
+        oc.controller.remember_frame(
+            observation_id=resolved_obs_id,
+            frame_id=resolved_frame_id,
+            image_bytes=prior_cached_frame.image_bytes,
+            mime_type=prior_cached_frame.mime_type or "image/jpeg",
+            geometry=prior_cached_frame.geometry,
+            app_id=prior_cached_frame.app_id or rpc_target.app_id,
+            window_id=prior_cached_frame.window_id or rpc_target.window_id,
+        )
+        oc.controller.record_emitted_frame_digest(
+            scope_key,
+            image_bytes=prior_cached_frame.image_bytes,
+            observation_id=resolved_obs_id,
+            frame_id=resolved_frame_id,
+        )
+        _cache_merged_observation(
+            oc.controller,
+            aliased_obs,
+            fallback_base_id=base_observation_id,
+        )
+        meta_parts = [f"observation_id={resolved_obs_id}", f"frame_id={resolved_frame_id}"]
+        suffix = f" · {' '.join(meta_parts)}"
         return (
             f"[screenshot unchanged{suffix} — reuse prior frame]",
             None,
@@ -3070,7 +3208,9 @@ async def _resolve_post_screenshot(
             observation_id=shot_obs.observation_id,
             frame_id=frame.frame_id,
         )
-    is_unchanged = bool(companion_unchanged or digest_matched)
+    # Only honor companion_unchanged when a prior cached frame actually existed;
+    # otherwise emit the freshly captured screenshot so the caller sees the screen.
+    is_unchanged = bool(digest_matched or (companion_unchanged and prior_cached_frame is not None))
 
     if is_unchanged:
         if raw_bytes:
@@ -3083,13 +3223,17 @@ async def _resolve_post_screenshot(
                 app_id=rpc_target.app_id,
                 window_id=rpc_target.window_id,
             )
-        _cache_merged_observation(oc.controller, shot_obs)
-        obs_clean = _strip_frame_b64(shot_obs.model_dump(mode="json"))
+        merged_shot = _cache_merged_observation(
+            oc.controller,
+            shot_obs,
+            fallback_base_id=base_observation_id,
+        )
+        obs_clean = _strip_frame_b64(merged_shot.model_dump(mode="json"))
         text_line = (
-            f"[screenshot unchanged · observation_id={shot_obs.observation_id} "
+            f"[screenshot unchanged · observation_id={merged_shot.observation_id} "
             f"frame_id={frame.frame_id} — image omitted to save tokens]"
         )
-        return text_line, None, obs_clean, shot_obs.observation_id, frame.frame_id, True, None
+        return text_line, None, obs_clean, merged_shot.observation_id, frame.frame_id, True, None
 
     img_block, caption, synced_geo, _artifact = await asyncio.to_thread(
         _decode_frame_to_image_content,
@@ -3111,14 +3255,18 @@ async def _resolve_post_screenshot(
             app_id=rpc_target.app_id,
             window_id=rpc_target.window_id,
         )
-    _cache_merged_observation(oc.controller, shot_obs)
-    obs_clean = _strip_frame_b64(shot_obs.model_dump(mode="json"))
-    text_line = caption or (
-        f"[screenshot observation_id={shot_obs.observation_id} frame_id={frame.frame_id}]"
+    merged_shot = _cache_merged_observation(
+        oc.controller,
+        shot_obs,
+        fallback_base_id=base_observation_id,
     )
-    if shot_obs.observation_id not in text_line:
-        text_line = f"Post-action observation {shot_obs.observation_id}: {text_line}"
-    return text_line, img_block, obs_clean, shot_obs.observation_id, frame.frame_id, False, None
+    obs_clean = _strip_frame_b64(merged_shot.model_dump(mode="json"))
+    text_line = caption or (
+        f"[screenshot observation_id={merged_shot.observation_id} frame_id={frame.frame_id}]"
+    )
+    if merged_shot.observation_id not in text_line:
+        text_line = f"Post-action observation {merged_shot.observation_id}: {text_line}"
+    return text_line, img_block, obs_clean, merged_shot.observation_id, frame.frame_id, False, None
 
 
 def _mutation_result(
@@ -3839,6 +3987,9 @@ async def _op_act(oc: _OpContext) -> ToolResult:
         )
 
     cursor_intent = _cursor_intent(oc, rpc_target, [parsed_action], cached_obs)
+    rpc_timeout_s = compute_actions_rpc_timeout_s(
+        [parsed_action], base_timeout_s=DEFAULT_CALL_TIMEOUT_S
+    )
     receipt, lease_err = await _call_with_direct_input_lease_retry(
         oc,
         rpc_target,
@@ -3854,6 +4005,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             worker_id=oc.worker_id,
             lease_id=oc.effective_lease_id,
             cursor_scope=oc.cursor_scope,
+            timeout_s=rpc_timeout_s,
         ),
     )
     if lease_err is not None:
@@ -3902,6 +4054,7 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             companion_unchanged=bool(receipt.screenshot_unchanged),
             rpc_target=rpc_target,
             cursor_intent=cursor_intent,
+            base_observation_id=parsed_action.observation_id,
         )
         if shot_err is not None:
             post_error = shot_err
@@ -3916,6 +4069,8 @@ async def _op_act(oc: _OpContext) -> ToolResult:
             receipt_dump["frame_id"] = shot_frame_id
         if shot_unchanged:
             receipt_dump["screenshot_unchanged"] = True
+        elif receipt_dump.get("screenshot_unchanged"):
+            receipt_dump["screenshot_unchanged"] = False
         if shot_clean is not None and not params.return_diff:
             receipt_dump["post_observation"] = shot_clean
         if shot_clean is not None and isinstance(shot_clean.get("frame"), Mapping):
@@ -4075,6 +4230,9 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
         )
     cursor_intent = _cursor_intent(oc, rpc_target, parsed_actions, cached_obs)
     batch_target = rpc_target
+    rpc_timeout_s = compute_actions_rpc_timeout_s(
+        parsed_actions, base_timeout_s=DEFAULT_BATCH_TIMEOUT_S
+    )
     result, lease_err = await _call_with_direct_input_lease_retry(
         oc,
         batch_target,
@@ -4090,6 +4248,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             worker_id=oc.worker_id,
             lease_id=oc.effective_lease_id,
             cursor_scope=oc.cursor_scope,
+            timeout_s=rpc_timeout_s,
         ),
     )
     if lease_err is not None:
@@ -4149,6 +4308,7 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             companion_unchanged=bool(result.get("screenshot_unchanged", False)),
             rpc_target=rpc_target,
             cursor_intent=cursor_intent,
+            base_observation_id=batch_obs_id,
         )
         if shot_err is not None:
             post_error = shot_err
@@ -4164,6 +4324,8 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
             updates["frame_id"] = shot_frame_id
         if shot_unchanged:
             updates["screenshot_unchanged"] = True
+        elif result.get("screenshot_unchanged"):
+            updates["screenshot_unchanged"] = False
         if shot_clean is not None and not params.return_diff:
             updates["post_observation"] = shot_clean
         if shot_clean is not None and isinstance(shot_clean.get("frame"), Mapping):

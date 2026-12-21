@@ -863,14 +863,17 @@ async def prewarm_computer_context(
 
     root = _config_root(request)
     canonical_root = session_registry.canonical_root(root)
-    effective_session_id = (
-        (body.session_id if body is not None and body.session_id else None)
-        or (session_id.strip() if isinstance(session_id, str) and session_id.strip() else None)
+    body_session_id = (
+        body.session_id.strip()
+        if body is not None and isinstance(body.session_id, str) and body.session_id.strip()
+        else None
     )
+    query_session_id = (
+        session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    )
+    effective_session_id = body_session_id or query_session_id
     effective_binding = (
-        body.binding
-        if (body is not None and "binding" in body.model_fields_set)
-        else binding
+        body.binding if (body is not None and "binding" in body.model_fields_set) else binding
     )
     effective_include_obs = (
         body.include_observation
@@ -909,9 +912,7 @@ async def prewarm_computer_context(
                     break
     else:
         try:
-            record = await asyncio.to_thread(
-                session_registry.read_record, root, effective_binding
-            )
+            record = await asyncio.to_thread(session_registry.read_record, root, effective_binding)
         except Exception:  # noqa: BLE001 — speech-onset prewarm is strictly best-effort
             record = None
         if record is not None and record.session_id:
@@ -937,9 +938,7 @@ async def prewarm_computer_context(
     if target_session is not None:
         trigger = getattr(target_session, "trigger_context_prewarm", None)
         if callable(trigger):
-            prewarmed = bool(
-                trigger(force=True, include_observation=effective_include_obs)
-            )
+            prewarmed = bool(trigger(force=True, include_observation=effective_include_obs))
         else:
             cache = getattr(target_session, "_desktop_context_cache", None)
             start_fn = getattr(cache, "start_prewarm", None) if cache is not None else None
