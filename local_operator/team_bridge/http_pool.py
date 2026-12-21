@@ -48,8 +48,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import ssl
 import weakref
 from collections.abc import AsyncIterator
+from functools import lru_cache
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
@@ -83,6 +86,14 @@ def _cookieless_jar() -> CookieJar:
     return CookieJar(policy=_RefuseAllCookies())
 
 
+@lru_cache(maxsize=1)
+def _bundled_ssl_context() -> ssl.SSLContext:
+    # A worker can outlive its immutable install generation. Keep its verified
+    # roots in memory, not a path to certifi that the next update may remove.
+    # Never capture a caller's environment override in the process-wide default.
+    return httpx.create_ssl_context(trust_env=False)
+
+
 def build_hub_client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
     """The one client shape every hub request uses, pooled or per request.
 
@@ -98,6 +109,8 @@ def build_hub_client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncC
         kwargs["transport"] = transport
     else:
         kwargs["limits"] = httpx.Limits(keepalive_expiry=KEEPALIVE_EXPIRY_S)
+        if not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+            kwargs["verify"] = _bundled_ssl_context()
     return httpx.AsyncClient(**kwargs)
 
 
