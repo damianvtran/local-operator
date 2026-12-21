@@ -5938,11 +5938,16 @@ class WorktreeActivity:
     #: for a tree whose HEAD equals a head merged into origin's default branch.
     merged_heads: tuple[tuple[str, str], ...] = ()
 
-    def facts(self) -> str:
-        branch = self.branch or "(detached HEAD)"
+    def facts(self, *, inconclusive_inventory: bool = False) -> str:
+        # On an inconclusive hold we only have best-effort activity. A failed
+        # symbolic-ref probe looks like detachment and skips the forge lookup;
+        # an incomplete registry can name an owner but cannot establish idle.
+        branch = self.branch or ("unknown" if inconclusive_inventory else "(detached HEAD)")
         noun = "PR" if self.pr_label == "PR #" else "MR"
         if self.pr_state == "open":
             pr = f"open {self.pr_ref}"
+        elif inconclusive_inventory and not self.branch and self.pr_state == "none":
+            pr = f"{noun} state unknown"
         elif self.pr_state == "none" and self.git_merged:
             pr = f"{noun} state from git ({self.pr_detail}): {self.git_merged}"
         elif self.pr_state == "none":
@@ -5960,11 +5965,12 @@ class WorktreeActivity:
             pr = f"PR state unknown ({self.pr_detail})"
             if self.git_unproven:
                 pr += f"; git did not prove it merged: {self.git_unproven}"
-        owner = (
-            "owning session running: " + ", ".join(self.owners_running)
-            if self.owners_running
-            else "no other running session owns it"
-        )
+        if self.owners_running:
+            owner = "owning session running: " + ", ".join(self.owners_running)
+        elif inconclusive_inventory:
+            owner = "no other running owner observed (best-effort scan; idleness unverified)"
+        else:
+            owner = "no other running session owns it"
         return f"branch {branch}; {pr}; {owner}"
 
     @property

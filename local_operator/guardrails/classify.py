@@ -3414,9 +3414,12 @@ def _rank_target(
             # running owner or an unknown PR state only withholds the LOW, so
             # the judge sees those facts. ``worktree_activity`` explains both.
             activity = plain_activity or worktree_activity(path, session_id)
-            facts = _with_scan_note(activity.facts(), path)
+            # Keep the observed suffix separate so a failed inventory can
+            # qualify activity without rereading the scan or creator ledger.
+            facts_suffix = _with_scan_note("", path)
             if own is None:
-                facts = _with_recorded_creators(facts, path)
+                facts_suffix = _with_recorded_creators(facts_suffix, path)
+            facts = activity.facts() + facts_suffix
             if activity.pr_state == "open":
                 return RankedTarget(
                     target,
@@ -3554,23 +3557,27 @@ def _rank_target(
                                 state_text = state_phrase(
                                     path, state, session_id, hidden_blocks=target.forced
                                 )
-                if inventory is None:
-                    return RankedTarget(
-                        target,
-                        Risk.HIGH,
-                        "linked worktree state: could not verify ignored files",
-                        cleanup_hold=True,
-                        hold_conditions=(HOLD_IGNORED_UNREADABLE,),
-                    )
-                if inventory.unverified_ignored:
+                if inventory is None or inventory.unverified_ignored:
+                    # A failed inventory still needs the observed activity for
+                    # review, but an earlier clean reading cannot clear the hold.
                     detail_parts: list[str] = []
                     if own is not None:
                         detail_parts.append(own[0])
                     if state not in ("clean", "dirty"):
                         detail_parts.append(state_text)
+                    if inventory is None:
+                        facts = activity.facts(inconclusive_inventory=True) + facts_suffix
                     if facts:
                         detail_parts.append(facts)
                     detail = "".join(f"; {part}" for part in detail_parts)
+                    if inventory is None:
+                        return RankedTarget(
+                            target,
+                            Risk.HIGH,
+                            f"linked worktree state: could not verify ignored files{detail}",
+                            cleanup_hold=True,
+                            hold_conditions=(HOLD_IGNORED_UNREADABLE,),
+                        )
                     # Route remaining sensitive/nested-repo ignored entries to
                     # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
                     # judge/operator can review them normally; keep
@@ -4628,13 +4635,13 @@ def _exact_plain_cleanup(
     state, activity = prov.registered_plain_worktree(
         path, root, session_id, own=lambda: owned() is not None
     )
-    facts = _with_scan_note(activity.facts(), path) if activity is not None else ""
+    facts_suffix = _with_scan_note("", path) if activity is not None else ""
     if activity is not None and activity.pr_state == "open":
         return RankedTarget(
             target,
             Risk.CRITICAL,
             f"branch {activity.branch} has open {activity.pr_ref}; "
-            f"finish or close it first ({facts})",
+            f"finish or close it first ({activity.facts()}{facts_suffix})",
             registered_open_worktree=path if single_literal_cleanup else None,
         )
     if state == "open PR/MR could not be ruled out":
@@ -4647,7 +4654,8 @@ def _exact_plain_cleanup(
         )
     ownership = owned() or _owned_by_session(target, path, prot, session_id, kin=True)
     if ownership is None and activity is not None:
-        facts = _with_recorded_creators(facts, path)
+        facts_suffix = _with_recorded_creators(facts_suffix, path)
+    facts = activity.facts() + facts_suffix if activity is not None else ""
     if state == "clean":
         lineage = f"; {ownership[0]}" if ownership is not None else ""
         return RankedTarget(target, Risk.LOW, f"a clean linked git worktree ({facts}{lineage})")
@@ -4658,11 +4666,14 @@ def _exact_plain_cleanup(
         # approval must not erase a separate ignored-payload hold. Inventory
         # only the already-rejected dirty path, never the direct clean LOW.
         inventory = prov.plain_cleanup_ignored_inventory(path, own_regenerable=owned() is not None)
+        if activity is not None and (inventory is None or not inventory.changes):
+            detail = f"; {activity.facts(inconclusive_inventory=True)}{facts_suffix}"
+        hold_detail = (f"; {ownership[0]}" if ownership is not None else "") + detail
         if inventory is None:
             return RankedTarget(
                 target,
                 Risk.HIGH,
-                "linked worktree state: could not verify ignored files",
+                f"linked worktree state: could not verify ignored files{hold_detail}",
                 cleanup_hold=True,
                 hold_conditions=(HOLD_IGNORED_UNREADABLE,),
             )
@@ -4670,7 +4681,7 @@ def _exact_plain_cleanup(
             return RankedTarget(
                 target,
                 Risk.HIGH,
-                "linked worktree state: Git cleanliness changed during verification",
+                f"linked worktree state: Git cleanliness changed during verification{hold_detail}",
                 cleanup_hold=True,
             )
         if inventory.unverified_ignored:
@@ -4678,7 +4689,7 @@ def _exact_plain_cleanup(
                 target,
                 inventory.unverified_ignored,
                 inventory.changes,
-                detail=(f"; {ownership[0]}" if ownership is not None else "") + detail,
+                detail=hold_detail,
                 sensitive=inventory.sensitive_ignored,
                 nested_repo=inventory.nested_repo_ignored,
                 unreadable=inventory.unreadable_ignored,
