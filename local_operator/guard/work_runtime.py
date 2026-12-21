@@ -33,7 +33,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -125,6 +125,8 @@ class AutoWorkDestination:
     team_name: str
     policy_gen: int
     live_scopes: frozenset[str]
+    # A new base consent must not adopt a prior grant's in-memory backlog.
+    consent_binding: tuple[int | None, int, int, float] | None = None
 
 
 def current_work_session() -> tuple[Path, str] | None:
@@ -344,6 +346,54 @@ class ActiveTraceBuilder:
 # ---------------------------------------------------------------------------
 
 
+def _v2_min_day(clock: Callable[[], float]) -> str:
+    """Oldest UTC day still eligible for both promotion and upload (inclusive)."""
+
+    today = _dt.datetime.fromtimestamp(clock(), _dt.UTC).date()
+    return (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
+
+
+@dataclass
+class _AutoPending:
+    """Settled candidates, not part of the next turn's attribution or manual Finish."""
+
+    decisions: dict[str, _dec.GuardDecisionRecord] = field(default_factory=dict)
+    contexts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    task_time: dict[str, _act.TaskTimeRecord] = field(default_factory=dict)
+    review_cycles: dict[str, _act.ReviewCycleRecord] = field(default_factory=dict)
+    traces: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def expire(self, min_day: str) -> None:
+        # Staging validates canonical ISO days. Use each record's day, never
+        # the time of the last failed attempt, so retries cannot renew the TTL.
+        expired = [
+            (family, rid)
+            for family, records in (
+                (FAMILY_DECISIONS, self.decisions),
+                (FAMILY_TASK_TIME, self.task_time),
+                (FAMILY_REVIEW_CYCLES, self.review_cycles),
+            )
+            for rid, record in records.items()
+            if record.day < min_day
+        ]
+        expired.extend(
+            (FAMILY_TRACES, rid) for rid, trace in self.traces.items() if trace["day"] < min_day
+        )
+        self.discard(expired)
+
+    def discard(self, keys: Iterable[tuple[str, str]]) -> None:
+        for family, rid in keys:
+            if family == FAMILY_DECISIONS:
+                self.decisions.pop(rid, None)
+                self.contexts.pop(rid, None)
+            elif family == FAMILY_TASK_TIME:
+                self.task_time.pop(rid, None)
+            elif family == FAMILY_REVIEW_CYCLES:
+                self.review_cycles.pop(rid, None)
+            elif family == FAMILY_TRACES:
+                self.traces.pop(rid, None)
+
+
 @dataclass
 class WorkSessionBuffer:
     """In-memory typed-record buffer pinned to ONE bound work session."""
@@ -372,6 +422,9 @@ class WorkSessionBuffer:
         default_factory=_friction.FrictionSessionTracker
     )
     _has_settled_turn: bool = False
+    consent_binding: tuple[int | None, int, int, float] | None = None
+    _pending: _AutoPending = field(default_factory=_AutoPending, repr=False)
+    promotion_failures: int = 0
 
     def clear(self) -> None:
         self.decisions.clear()
@@ -386,6 +439,13 @@ class WorkSessionBuffer:
         self.approval_tracker.clear()
         self.friction_tracker.clear()
         self._has_settled_turn = False
+        self._pending = _AutoPending()
+        self.promotion_failures = 0
+
+    def discard_work_safety(self) -> None:
+        self.approval_tracker.clear()
+        for trace in self._pending.traces.values():
+            trace.pop("work_safety_v1", None)
 
     def set_active_context(
         self,
@@ -408,27 +468,57 @@ class WorkSessionBuffer:
 
         return {rid: dict(ctx) for rid, ctx in self._decision_context.items()}
 
-    def drain_records(
-        self,
-    ) -> tuple[
-        list[_dec.GuardDecisionRecord],
-        list[_act.TaskTimeRecord],
-        list[_act.ReviewCycleRecord],
-        list[dict[str, Any]],
-    ]:
-        """Drain buffered turn records while keeping review-cycle attribution state."""
+    def stage_auto_turn(self, dest: AutoWorkDestination, enrichment: Mapping[str, Any]) -> None:
+        """Freeze this turn before serialization. Older IDs never acquire new fields."""
 
-        decisions = list(self.decisions)
-        tasks = list(self.task_time)
-        reviews = list(self.review_cycles)
-        traces = [dict(t) for t in self.traces]
+        pending = self._pending
+        if FAMILY_DECISIONS in dest.live_scopes:
+            base = ingest.sanitize_decision_metadata(enrichment)
+            for decision in self.decisions:
+                # Typed producers accept some values outside the wire grammar
+                # (e.g. compact ISO dates). Never let one poison every retry.
+                if not ingest.validate_record(FAMILY_DECISIONS, _decision_body(decision)):
+                    continue
+                rid = decision.record_id
+                pending.decisions.setdefault(rid, decision)
+                pending.contexts.setdefault(rid, {**base, **self._decision_context.get(rid, {})})
+        else:
+            pending.decisions.clear()
+            pending.contexts.clear()
+        if FAMILY_TASK_TIME in dest.live_scopes:
+            for task in self.task_time:
+                if ingest.validate_record(FAMILY_TASK_TIME, task.wire()):
+                    pending.task_time.setdefault(task.record_id, task)
+        else:
+            pending.task_time.clear()
+        if FAMILY_REVIEW_CYCLES in dest.live_scopes:
+            for review in self.review_cycles:
+                if ingest.validate_record(FAMILY_REVIEW_CYCLES, review.wire()):
+                    pending.review_cycles.setdefault(review.record_id, review)
+        else:
+            pending.review_cycles.clear()
+        if "trace_detail" in dest.live_scopes:
+            clean_env = ingest.sanitize_trace_enrichment(enrichment)
+            for trace in self.traces:
+                if (entry := _enrich_trace(trace, clean_env)) is not None:
+                    pending.traces.setdefault(entry["trace_id"], entry)
+        else:
+            pending.traces.clear()
+        # The active lists and retained candidates share the original family
+        # limits. Transfer ownership without disturbing review-cycle tracking.
         self.decisions.clear()
         self.task_time.clear()
         self.review_cycles.clear()
         self.traces.clear()
         self._decision_context.clear()
         self._trace_decision_start_idx = 0
-        return decisions, tasks, reviews, traces
+
+    def _at_capacity(self, active: Sequence[Any], pending: Mapping[str, Any], limit: int) -> bool:
+        # The next turn collects before settlement. Reclaim expired retry slots
+        # before dropping a new record, without scanning on every healthy append.
+        if pending and len(active) + len(pending) >= limit:
+            self._pending.expire(_v2_min_day(time.time))
+        return len(active) + len(pending) >= limit
 
     def add_decision(
         self,
@@ -436,7 +526,7 @@ class WorkSessionBuffer:
         *,
         context: Mapping[str, Any] | None = None,
     ) -> bool:
-        if len(self.decisions) >= _MAX_BUFFER_DECISIONS:
+        if self._at_capacity(self.decisions, self._pending.decisions, _MAX_BUFFER_DECISIONS):
             return False
         self.decisions.append(record)
         captured: dict[str, Any] = dict(self._active_context)
@@ -450,19 +540,19 @@ class WorkSessionBuffer:
         return True
 
     def add_task_time(self, record: _act.TaskTimeRecord) -> bool:
-        if len(self.task_time) >= _MAX_BUFFER_TASKS:
+        if self._at_capacity(self.task_time, self._pending.task_time, _MAX_BUFFER_TASKS):
             return False
         self.task_time.append(record)
         return True
 
     def add_review_cycle(self, record: _act.ReviewCycleRecord) -> bool:
-        if len(self.review_cycles) >= _MAX_BUFFER_REVIEWS:
+        if self._at_capacity(self.review_cycles, self._pending.review_cycles, _MAX_BUFFER_REVIEWS):
             return False
         self.review_cycles.append(record)
         return True
 
     def add_trace(self, trace: Mapping[str, Any]) -> bool:
-        if len(self.traces) >= _MAX_BUFFER_TRACES:
+        if self._at_capacity(self.traces, self._pending.traces, _MAX_BUFFER_TRACES):
             return False
         if not ingest.validate_trace_record(trace):
             return False
@@ -795,6 +885,12 @@ def resolve_auto_work_destination(
         team_name=team_name,
         policy_gen=policy_gen,
         live_scopes=frozenset(str(s) for s in live["scopes"]),
+        consent_binding=(
+            live["namespace_epoch"],
+            live["revocation_gen"],
+            live["collection_rev"],
+            live["granted_at"],
+        ),
     )
 
 
@@ -911,6 +1007,7 @@ def _live_buffer_for(
         target_team = binding.team_id
         target_gen = binding.policy_gen
         target_team_name = binding.team_name or resolved_name
+        consent_binding = None
         auto_bound = False
     else:
         dest = resolve_auto_work_destination(root, session_id, effective_team)
@@ -923,6 +1020,7 @@ def _live_buffer_for(
         target_team = dest.team_id
         target_gen = dest.policy_gen
         target_team_name = dest.team_name
+        consent_binding = dest.consent_binding
         auto_bound = True
 
     with _BUFFERS_LOCK:
@@ -935,6 +1033,7 @@ def _live_buffer_for(
                 or buf.policy_gen != target_gen
                 or buf.install_id != target_install
                 or buf.auto_bound != auto_bound
+                or buf.consent_binding != consent_binding
             ):
                 buf.clear()
                 _BUFFERS.pop(key, None)
@@ -950,6 +1049,7 @@ def _live_buffer_for(
                 policy_gen=target_gen,
                 team_name=target_team_name,
                 auto_bound=auto_bound,
+                consent_binding=consent_binding,
             )
             _BUFFERS[key] = buf
         elif target_team_name and not buf.team_name:
@@ -1199,27 +1299,27 @@ def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: 
 
 
 def discard_approval_trackers_for_org(config_dir: Path | str, tenant_id: str) -> int:
-    """Clear only in-memory ``approval_tracker`` state for ``tenant_id`` (base buffer kept)."""
+    """Clear approval state and pending optional evidence for this tenant, keeping base rows."""
 
     root_key = str(Path(config_dir).resolve())
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
             if k[0] == root_key and buf.tenant_id == tenant_id:
-                buf.approval_tracker.clear()
+                buf.discard_work_safety()
                 cleared += 1
     return cleared
 
 
 def discard_all_approval_trackers(config_dir: Path | str) -> int:
-    """Clear every in-memory ``approval_tracker`` under ``config_dir`` (device revoke)."""
+    """Clear approval state and pending optional evidence on device revoke."""
 
     root_key = str(Path(config_dir).resolve())
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
             if k[0] == root_key:
-                buf.approval_tracker.clear()
+                buf.discard_work_safety()
                 cleared += 1
     return cleared
 
@@ -2054,8 +2154,7 @@ class WorkV2Uploader:
             report.skipped = "account_mismatch"
             return report
 
-        today = _dt.datetime.fromtimestamp(self._clock(), _dt.UTC).date()
-        min_day = (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
+        min_day = _v2_min_day(self._clock)
         # One wire observation per live destination flush, never persisted. The same
         # bearer makes the writes, and preparation below rechecks local authority.
         enriched: bool | None = None
@@ -2753,6 +2852,35 @@ def trigger_background_v2_flush(
     return True
 
 
+def _decision_body(record: _dec.GuardDecisionRecord) -> dict[str, Any]:
+    return {
+        "record_id": record.record_id,
+        "schema": record.schema,
+        "day": record.day,
+        "outcome": record.outcome,
+        "rule_class": record.rule_class,
+        "tool_class": record.tool_class,
+    }
+
+
+def _enrich_trace(
+    raw_trace: Mapping[str, Any], clean_env: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    enriched = dict(raw_trace)
+    for k, v in clean_env.items():
+        # Per-trace evidence blocks must never backfill onto earlier traces.
+        if k in ("friction_v1", "work_safety_v1"):
+            continue
+        # A multi-call trace can deliberately omit an ambiguous route.
+        # Manual Finish's active model must not label earlier calls.
+        if k in ("provider", "model_id") and raw_trace.get("turn_count", 0) > 1:
+            continue
+        enriched.setdefault(k, v)
+    if ingest.validate_trace_record(enriched):
+        return enriched
+    return dict(raw_trace) if ingest.validate_trace_record(raw_trace) else None
+
+
 def _serialize_buffer_records(
     decisions: Sequence[_dec.GuardDecisionRecord],
     task_time: Sequence[_act.TaskTimeRecord],
@@ -2777,14 +2905,7 @@ def _serialize_buffer_records(
         # preferring per-decision captured context over session-wide env_enrichment.
         base_meta = ingest.sanitize_decision_metadata(env_enrichment)
         for r in decisions:
-            base_entry: dict[str, Any] = {
-                "record_id": r.record_id,
-                "schema": r.schema,
-                "day": r.day,
-                "outcome": r.outcome,
-                "rule_class": r.rule_class,
-                "tool_class": r.tool_class,
-            }
+            base_entry = _decision_body(r)
             merged_meta = dict(base_meta)
             if decision_contexts and r.record_id in decision_contexts:
                 merged_meta.update(
@@ -2802,21 +2923,8 @@ def _serialize_buffer_records(
     if "trace_detail" in live_scopes:
         clean_env = ingest.sanitize_trace_enrichment(env_enrichment) if env_enrichment else {}
         for raw_trace in traces:
-            enriched = dict(raw_trace)
-            for k, v in clean_env.items():
-                # Per-trace evidence blocks must never backfill onto earlier traces.
-                if k in ("friction_v1", "work_safety_v1"):
-                    continue
-                # A multi-call trace can deliberately omit an ambiguous route.
-                # Manual Finish's active model must not label earlier calls.
-                if k in ("provider", "model_id") and raw_trace.get("turn_count", 0) > 1:
-                    continue
-                if k not in enriched:
-                    enriched[k] = v
-            if ingest.validate_trace_record(enriched):
+            if (enriched := _enrich_trace(raw_trace, clean_env)) is not None:
                 traces_payload.append(enriched)
-            elif ingest.validate_trace_record(raw_trace):
-                traces_payload.append(dict(raw_trace))
     return decisions_payload, tasks_payload, reviews_payload, traces_payload
 
 
@@ -2898,6 +3006,7 @@ def settle_auto_work_turn(
             or buf.team_id != dest.team_id
             or buf.policy_gen != dest.policy_gen
             or buf.install_id != dest.install_id
+            or buf.consent_binding != dest.consent_binding
         ):
             discard_session_buffer(root, session_id)
             return 0
@@ -2915,46 +3024,54 @@ def settle_auto_work_turn(
         if buf.current_trace() is not None:
             buf.end_trace(outcome=outcome, day=day, enrichment=merged_enrichment)
 
-        decision_contexts = buf.snapshot_decision_contexts()
-        decisions, task_time, review_cycles, traces = buf.drain_records()
-        decisions_payload, tasks_payload, reviews_payload, traces_payload = (
-            _serialize_buffer_records(
-                decisions,
-                task_time,
-                review_cycles,
-                traces,
-                live_scopes=dest.live_scopes,
-                env_enrichment=merged_enrichment,
-                decision_contexts=decision_contexts,
-            )
-        )
-        if traces_payload:
-            live_safety_gen, live_proc_gen, clean_epoch = _live_safety_witnesses(
-                root, dest.tenant_id
-            )
-            traces_payload = [
-                _reconcile_trace_work_safety(
-                    t,
-                    live_safety_gen=live_safety_gen,
-                    live_proc_gen=live_proc_gen,
-                    namespace_epoch=clean_epoch,
+        try:
+            buf.stage_auto_turn(dest, merged_enrichment)
+            pending = buf._pending
+            pending.expire(_v2_min_day(clock))
+            if pending.traces:
+                safety, processor, epoch = _live_safety_witnesses(
+                    root,
+                    dest.tenant_id,
+                    namespace_epoch=dest.consent_binding[0] if dest.consent_binding else None,
                 )
-                for t in traces_payload
-            ]
-        if decisions_payload or tasks_payload or reviews_payload or traces_payload:
-            queue = GuardV2Queue(root, clock=clock)
-            promoted = queue.promote(
+                # Narrow the retained copy itself BEFORE attempting the write. A
+                # later grant cannot restore evidence removed on a failed attempt.
+                for rid, trace in pending.traces.items():
+                    pending.traces[rid] = _reconcile_trace_work_safety(
+                        trace,
+                        live_safety_gen=safety,
+                        live_proc_gen=processor,
+                        namespace_epoch=epoch,
+                    )
+            decisions, tasks, reviews, traces = _serialize_buffer_records(
+                list(pending.decisions.values()),
+                list(pending.task_time.values()),
+                list(pending.review_cycles.values()),
+                list(pending.traces.values()),
+                live_scopes=dest.live_scopes,
+                decision_contexts=pending.contexts,
+            )
+            result = GuardV2Queue(root, clock=clock).promote_with_result(
                 account_id=dest.account_id,
                 tenant_id=dest.tenant_id,
                 install_id=dest.install_id,
                 team_id=dest.team_id,
                 policy_gen=dest.policy_gen,
                 session_id=session_id,
-                decisions=decisions_payload,
-                task_time=tasks_payload,
-                review_cycles=reviews_payload,
-                traces=traces_payload,
+                decisions=decisions,
+                task_time=tasks,
+                review_cycles=reviews,
+                traces=traces,
             )
+        except Exception:  # noqa: BLE001 -- no payloads or exception text in diagnostics
+            # No acknowledgment on rollback or an uncertain commit. Only another
+            # authorized settlement in this process can retry these exact IDs.
+            buf.promotion_failures += 1
+            return 0
+        pending.discard(result.durable)
+        if result.deferred:
+            buf.promotion_failures += 1
+        promoted = result.inserted
 
     if promoted > 0 and dest is not None:
         if background_flush:
