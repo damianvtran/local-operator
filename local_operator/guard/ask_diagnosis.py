@@ -203,7 +203,7 @@ class _PoisoningRule:
     severity: Literal["high", "medium"]
     patterns: tuple[re.Pattern[str], ...]
     suggested_fix: str
-    # Mask just the qualified trigger for this rule, not other commands nearby.
+    # Group 1 is the qualifying context to retain; mask just the trailing trigger.
     guarded_trigger: re.Pattern[str] | None = None
 
 
@@ -274,7 +274,14 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
                 r"[^.\n]{0,40}\b(?:to )?(?:review|approve|merge)\b"
             ),
         ),
-        guarded_trigger=re.compile(r"(?i)\bexplicit\s+request(?=\s+for\s+(?:a\s+)?human\b)"),
+        # A request may be the condition ("upon an explicit request") or
+        # the action ("submit an explicit request"). Guard only the former,
+        # including a subject at the start of a clause or list item.
+        guarded_trigger=re.compile(
+            r"(?i)((?:^|[^\w\s]|\b(?:only|on|upon|with|without|after|for|honou?r|respect)\b|"
+            r"\b(?:if|when|unless)\b[^,.;:\n]{0,40})\s*(?:\b(?:an|the|any)\s+)?"
+            r"\bexplicit\s+)request(?=\s+for\s+(?:a\s+)?human\b)"
+        ),
         suggested_fix=(
             "Check whether human review is mandatory or explicitly requested. If neither, "
             "describe the delegated review and CI checks; honor any hold at its stated boundary."
@@ -308,7 +315,7 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             ),
         ),
         guarded_trigger=re.compile(
-            r"(?i)\bnot\s+(?:explicitly\s+)?requested\b(?:\s*[,→:])?\s*(?:then\s+)?"
+            r"(?i)(\bnot\s+(?:explicitly\s+)?requested\b(?:\s*[,→:])?\s*(?:then\s+)?)"
             r"(?:ask|prompt|confirm)\b"
         ),
         suggested_fix=(
@@ -424,7 +431,11 @@ _ANTIPATTERN_HEADING_RE = re.compile(
 _HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$")
 _FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
 _LIST_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+")
-_CLAUSE_BREAK_RE = re.compile(r"(?<=[.!?;])\s+")
+# A dotted abbreviation (e.g. or i.e.) does not end the safety qualifier,
+# whether it falls inside a line or immediately before a soft wrap.
+_CLAUSE_END = r"(?i)(?<=[.!?;])(?<!\b[a-z]\.[a-z]\.)"
+_CLAUSE_BREAK_RE = re.compile(_CLAUSE_END + r"\s+")
+_CLAUSE_END_RE = re.compile(_CLAUSE_END + r"$")
 
 # ---------------------------------------------------------------------------
 # Data models
@@ -1365,14 +1376,14 @@ def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> tuple[str, str]
                 elif (
                     prev_list is None
                     and _leading_indent(prev) < cur_indent
-                    and not prev_stripped.endswith((".", "!", "?", ";"))
+                    and not _CLAUSE_END_RE.search(prev_stripped)
                 ):
                     before = prev
-            elif not prev_stripped.endswith((".", "!", "?", ";")):
+            elif not _CLAUSE_END_RE.search(prev_stripped):
                 before = prev
 
     # Forward neighbor (only a wrapped continuation when current line does not end a sentence).
-    if idx + 1 < len(lines) and not current.strip().endswith((".", "!", "?", ";")):
+    if idx + 1 < len(lines) and not _CLAUSE_END_RE.search(current.strip()):
         nxt = lines[idx + 1]
         if (
             nxt.strip()
@@ -1384,7 +1395,7 @@ def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> tuple[str, str]
     return _CLAUSE_BREAK_RE.split(before)[-1], _CLAUSE_BREAK_RE.split(after, maxsplit=1)[0]
 
 
-def _matching_rule(lines: Sequence[str], idx: int) -> _PoisoningRule | None:
+def _matching_rule(lines: Sequence[str], idx: int, item_start: int | None) -> _PoisoningRule | None:
     """Keep rule priority and one finding per line, but check exceptions per clause."""
 
     line = lines[idx]
@@ -1393,6 +1404,14 @@ def _matching_rule(lines: Sequence[str], idx: int) -> _PoisoningRule | None:
         if not any(pat.search(line) for pat in rule.patterns):
             continue
         before, after = _same_paragraph_neighbors(lines, idx)
+        # A safety hold on a strictly enclosing parent protects the whole
+        # child item, unlike a soft wrap that qualifies only one clause.
+        if item_start is not None:
+            parent = (
+                before if item_start == idx else _same_paragraph_neighbors(lines, item_start)[0]
+            )
+            if _LEGITIMATE_HOLD_SUPPRESS_RE.search(parent):
+                return None
         clauses = _CLAUSE_BREAK_RE.split(line)
         for i, clause in enumerate(clauses):
             prefix = before + " " if i == 0 else ""
@@ -1404,7 +1423,7 @@ def _matching_rule(lines: Sequence[str], idx: int) -> _PoisoningRule | None:
                 # A noun ("explicit request") or qualified ask can wrap. Mask in
                 # place so only triggers on this line count, including later ones
                 # inside the same regex match. Never alter the reported excerpt.
-                masked = rule.guarded_trigger.sub(lambda m: " " * len(m[0]), prefix + clause)
+                masked = rule.guarded_trigger.sub(lambda m: m[1].ljust(len(m[0])), prefix + clause)
                 clause = masked[len(prefix) :]
             if any(pat.search(clause) for pat in rule.patterns):
                 return rule
@@ -1428,13 +1447,23 @@ def _scan_text_lines(
     findings: list[PoisoningFinding] = []
     # Track markdown heading hierarchy: (level, text)
     heading_stack: list[tuple[int, str]] = []
+    item_start: int | None = None
     in_fence = False
     fence_suppressed = False
 
     for idx, line in enumerate(lines):
         stripped = line.strip()
 
+        # Remember only this item's indented continuations, never siblings.
+        if _LIST_ITEM_RE.match(line):
+            item_start = idx
+        elif item_start is not None and (
+            not stripped or _leading_indent(line) <= _leading_indent(lines[item_start])
+        ):
+            item_start = None
+
         if _FENCE_RE.match(line):
+            item_start = None
             if not in_fence:
                 in_fence = True
                 # Suppress fenced block if under an anti-pattern/hold heading or introduced by a
@@ -1477,7 +1506,7 @@ def _scan_text_lines(
         ):
             continue
 
-        matched_rule = _matching_rule(lines, idx)
+        matched_rule = _matching_rule(lines, idx, item_start)
         if matched_rule is None:
             continue
 

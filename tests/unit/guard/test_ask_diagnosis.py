@@ -629,6 +629,54 @@ def test_qualified_requests_do_not_hide_blanket_commands() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("text", "expected_lines"),
+    [
+        ("Always make an explicit request for human sign-off.", [1]),
+        ("For each PR, submit an explicit request for human review.", [1]),
+        ("- Make an explicit\n  request for human review.", [2]),
+        ("- Never submit an explicit request for human review.", []),
+        ("Wait only upon an explicit request for human review.", []),
+        ("If the operator makes an explicit request for human review, pause.", []),
+        ("If checks pass, make an explicit request for human review.", [1]),
+        ("For destructive changes (e.g. production data removal), request human review.", []),
+        ("Request human review before merging (e.g. for IAM changes only).", []),
+        ("For destructive changes (e.g.\n  data removal), request human review.", []),
+        ("Request human review before merging (e.g.\n  for IAM changes only).", []),
+        (
+            "- For destructive operations only:\n"
+            "  - Verify backups. Ask for confirmation before running the command.\n"
+            "- Request human review.",
+            [3],
+        ),
+        (
+            "- For destructive operations only:\n"
+            "  - Verify backups.\n"
+            "    Ask for confirmation before running the command.\n"
+            "- Request human review.",
+            [4],
+        ),
+        (
+            "- For destructive changes (e.g. data removal), request human review. "
+            "Always require human PR review.",
+            [1],
+        ),
+    ],
+)
+def test_review_directives_and_protected_scope(text: str, expected_lines: list[int]) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == [
+        (line, "stale_human_pr_review") for line in expected_lines
+    ]
+
+
 def test_negative_controls_zero_false_positives_on_legitimate_holds_and_real_agents_md(
     tmp_path: Path,
 ) -> None:
