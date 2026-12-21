@@ -3813,8 +3813,12 @@ def _rank_target(
             # The risk rule excludes regular files, but that doesn't prove a directory.
             # Qualify only the displayed reason, after all decisions using the rule.
             path_reason = "a top-level path in the home directory"
+            # A bare move acts on the link even if its referent is missing.
+            # Normalization strips the trailing / or /. that implies traversal.
+            leaf = os.path.basename(target.raw_path or "")
+            move_entry = target.op == "move" and leaf not in ("", ".", "..")
             try:
-                mode = os.stat(reasons[0][0]).st_mode
+                mode = os.stat(reasons[0][0], follow_symlinks=not move_entry).st_mode
             except FileNotFoundError:
                 reason = f"{path_reason}; target not found at inspection time"
             except (OSError, ValueError):

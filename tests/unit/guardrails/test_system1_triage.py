@@ -633,6 +633,66 @@ async def test_missing_home_child_stays_high_with_inspection_facts(tmp_path: Pat
         assert "a top-level directory" not in text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [True, False], ids=["dangling-link", "absent"])
+@pytest.mark.parametrize("existing", [False, True], ids=["free", "clobber"])
+async def test_home_move_inspects_the_source_entry_not_its_referent(
+    tmp_path: Path, dangling: bool, existing: bool
+) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    source, destination = home / "detached", home / "spare"
+    if dangling:
+        source.symlink_to("missing")
+    if existing:
+        destination.write_text("preserved", encoding="utf-8")
+
+    ctx = CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid)
+    args = {"command": "mv detached spare"}
+    settings = GuardSettings(enabled=False)
+    preview = preview_tool_call("bash", args, ctx, settings=settings)
+    s1 = _RecordingSystem1(return_none=True)
+    judge = _RecordingJudge()
+    outcome = await check_tool_call("bash", args, ctx, judge=judge, system1=s1, settings=settings)
+    assert outcome is not None and outcome.blocked
+    assert preview.builtin_risk == "HIGH"
+    assert len(s1.calls) == len(judge.calls) == 1
+    assert "Severity: HIGH" in s1.calls[0].facts
+    flag = str(existing).lower()
+    for text in (preview.render(), "\n".join(s1.calls[0].facts), judge.calls[0][1], outcome.text):
+        assert f"Action: move (source={source}, destination={destination}," in text
+        assert f"destination_exists={flag}, clobber={flag}" in text
+        assert "a top-level path in the home directory" in text
+        assert "a top-level directory" not in text
+        assert ("target not found at inspection time" in text) == (not dangling)
+
+    assert source.is_symlink() is dangling
+    assert not source.exists()
+    if existing:
+        assert destination.read_text(encoding="utf-8") == "preserved"
+    else:
+        assert not os.path.lexists(destination)
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/."])
+def test_home_move_distinguishes_a_link_from_directory_traversal(
+    tmp_path: Path, suffix: str
+) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    (home / "folder").mkdir()
+    (home / "alias").symlink_to("folder", target_is_directory=True)
+    verdict = classify_bash(
+        f"mv alias{suffix} spare", cwd=str(home), env=env, scratchpad=str(pad), session_id=sid
+    )
+    assert verdict.risk is Risk.HIGH
+    move = next(t for t in verdict.targets if t.target.op == "move")
+    if suffix:
+        assert "a top-level directory of the home directory" in move.reason
+    else:
+        assert "a top-level path in the home directory" in move.reason
+
+
 def test_uninspectable_home_child_is_neither_assumed_missing_nor_a_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
