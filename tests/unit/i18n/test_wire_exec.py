@@ -15,15 +15,16 @@ What this file pins, and why each pin exists:
    catalogue suffix, failure tail included) and both consumers' regexes are
    run against it: `session/bulk_resume._JOB_LINE_RE` and the sessions tool's
    twin. This is the pin that makes the boundary real rather than nominal.
-3. **The dynamic-payload refusals are pragma'd, not converted.** The three
-   `exec failed: {exc}`-style sites carry the in-tree pragma with its reason;
-   converting one would put an OS exception into the catalogue.
+3. **Dynamic refusals keep the pragma on the payload it exempts.** The
+   `exec failed: ` prefix stays in code whether it introduces a refusal, an
+   exception, the typed bootstrap error or the session's failure reason.
 4. **Renders resolve.** A smoke render of every key through `tr("wire.exec")`
    equals the catalogue value byte-for-byte under the default locale.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import local_operator
@@ -89,11 +90,29 @@ def test_the_sessions_tool_regex_agrees() -> None:
 
 
 def test_dynamic_payload_refusals_carry_the_pragma() -> None:
-    mode = _read("local_operator/exec_mode.py")
-    assert mode.count("# i18n: ignore stable prefix + dynamic payload") == 3
-    assert "# i18n: ignore stable prefix + dynamic payload" in _read(
-        "local_operator/exec_session.py"
-    )
+    pragma = "# i18n: ignore stable prefix + dynamic payload"
+    expected = {
+        "local_operator/exec_mode.py": [
+            'f"exec failed: {refusal}",',
+            'f"exec failed: {exc}",',
+            'f"exec failed: {RuntimeStartupError.dead_bootstrap()}",',
+            'f"exec failed: {exc}",',
+        ],
+        "local_operator/exec_session.py": ['f"exec failed: {reason}",'],
+    }
+    for rel, refusals in expected.items():
+        source = _read(rel)
+        assert source.count(pragma) == len(refusals), rel
+        lines = source.splitlines()
+        # Start from the payload, not the pragma: an unmarked addition must fail
+        # too. Catalogue-owned `_t(...)` suffixes need no exemption. Keep both
+        # `{exc}` sites in source order, on either side of the bootstrap check.
+        actual = [
+            (lines[i - 1].strip(), line.strip())
+            for i, line in enumerate(lines)
+            if re.search(r"""f["']exec failed: (?!\{_t\()""", line)
+        ]
+        assert actual == [(pragma, refusal) for refusal in refusals], rel
 
 
 def test_every_key_renders_under_the_default_locale() -> None:
