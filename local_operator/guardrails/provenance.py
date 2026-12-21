@@ -616,11 +616,16 @@ def _read_records(
     """Decode at the ledger boundary, without taxing path-only scans with a row factory.
 
     A damaged identity costs only its own row: failing the read would void
-    every good row beside it, including other sessions' ownership holds. The
-    row is kept but can match nothing (no live file has inode -1, and a
-    ``None`` stamp never matches). It is not dropped, because a ``.git``
-    companion that does not match is final, while a MISSING one lets the
-    weaker age witness decide (``_gitfile_generation_holds``).
+    every good row beside it, including other sessions' ownership holds.
+
+    * Damaged ``dev``/``ino``: the row can match nothing (no live file has
+      inode -1). It is kept, not dropped, because a ``.git`` companion that
+      does not match is final, while a MISSING one lets the weaker age
+      witness decide (``_gitfile_generation_holds``).
+    * Damaged ``stamp`` only: ``None``, as on a row from before the column.
+      That never matches by itself, but the good ``dev``/``ino`` must survive
+      so a worktree's ``.git`` witness is still asked. Voiding them dropped
+      another session's hold on its live worktree (review M1, PR #5604).
     """
     records: list[tuple[str, CreationRecord]] = []
     for (
@@ -636,10 +641,14 @@ def _read_records(
     ) in conn.execute(sql, params):
         try:
             dev, ino = decode_stat(raw_dev), decode_stat(raw_ino)
-            stamp = None if raw_stamp is None else decode_stat(raw_stamp)
         except sqlite3.DataError:
             logger.debug("guardrail ledger row for %s has a damaged identity", path)
-            dev, ino, stamp = -1, -1, None
+            dev, ino = -1, -1
+        try:
+            stamp = None if raw_stamp is None else decode_stat(raw_stamp)
+        except sqlite3.DataError:
+            logger.debug("guardrail ledger row for %s has a damaged stamp", path)
+            stamp = None
         records.append(
             (owner, CreationRecord(path, dev, ino, created_at, creator, kind, command, stamp))
         )
