@@ -29,6 +29,26 @@ def no_posix_flags(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(module, "os", portable)
 
 
+def test_cwd_inventory_without_getuid_fails_closed_without_lsof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    portable_os = SimpleNamespace(
+        **{key: value for key, value in vars(os).items() if key != "getuid"}
+    )
+    monkeypatch.setattr(provenance, "os", portable_os)
+    monkeypatch.setattr(provenance, "_PROC_ROOT", str(tmp_path / "absent-proc"))
+    monkeypatch.setattr(provenance, "_cwd_inventory_cache", None)
+    monkeypatch.setattr(provenance, "_cwd_inventory_error", "")
+    monkeypatch.setattr(provenance, "_cwd_unreadable", {})
+
+    def no_lsof(*_args, **_kwargs):
+        raise AssertionError("lsof must not run without a uid")
+
+    monkeypatch.setattr(provenance, "subprocess", SimpleNamespace(run=no_lsof))
+    assert provenance._cwd_entries(fresh=True) is None
+    assert "unavailable" in provenance._cwd_inventory_error
+
+
 def test_operator_brief_requires_real_operator_origin(tmp_path: Path, no_posix_flags: None) -> None:
     session = tmp_path / "sessions" / "child"
     session.mkdir(parents=True)

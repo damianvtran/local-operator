@@ -241,35 +241,49 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
     _fcntl = None  # type: ignore[assignment]
 
 
+def _split_below_root(path: str) -> tuple[str, str] | None:
+    """Split off one component, stopping at *any* host filesystem anchor.
+
+    A missing drive or UNC share (even just ``//``) can be its own parent.
+    Existence isn't a termination condition: repeated SMB probes can stall
+    the session thread, and even a purely lexical walk would spin forever.
+    """
+    parent, tail = os.path.split(path)
+    return (parent, tail) if parent != path else None
+
+
 def _on_disk_case(path: str) -> str | None:
     """``path`` with its EXISTING prefix in on-disk case; ``None`` if unchanged.
 
     R2-4: walking the components with ``os.listdir`` cost 10-300 ms per call on
     a real state root (``sessions/`` holds thousands of entries). macOS can
     report a directory's canonical path from an open descriptor
-    (``F_GETPATH``) in one syscall; other platforms are case-sensitive in
-    practice and keep the listing walk, which runs only where a cased name
-    exists but is not spelled that way.
+    (``F_GETPATH``) in one syscall; Windows realpath uses the final path
+    of a handle. Other platforms keep the listing walk.
     """
     if _has_null(path):
         return None
     prefix = path
     rest: list[str] = []
-    while prefix not in ("", "/") and not os.path.lexists(prefix):
-        prefix, tail = os.path.split(prefix)
+    while (parts := _split_below_root(prefix)) is not None:
+        if os.path.lexists(prefix):
+            break
+        prefix, tail = parts
         rest.append(tail)
-    if prefix in ("", "/"):
-        return None
-    canonical = _canonical_dir(prefix if os.path.isdir(prefix) else os.path.dirname(prefix))
+    else:
+        return None  # no existing name below the anchor to re-case
+    is_dir = os.path.isdir(prefix)
+    canonical = _canonical_dir(prefix if is_dir else parts[0])
     if canonical is None:
         return None
-    if not os.path.isdir(prefix):
+    if not is_dir:
         leaf = os.path.basename(prefix)
         try:
-            names = os.listdir(canonical) if leaf not in os.listdir(canonical) else [leaf]
+            names = os.listdir(canonical)
         except (OSError, ValueError):
             return None
-        leaf = next((n for n in names if n.casefold() == leaf.casefold()), leaf)
+        if leaf not in names:
+            leaf = next((n for n in names if n.casefold() == leaf.casefold()), leaf)
         canonical = os.path.join(canonical, leaf)
     out = os.path.join(canonical, *reversed(rest)) if rest else canonical
     return out if out != path else None
@@ -278,6 +292,10 @@ def _on_disk_case(path: str) -> str | None:
 def _canonical_dir(directory: str) -> str | None:
     flag = getattr(_fcntl, "F_GETPATH", None) if _fcntl is not None else None
     if _fcntl is None or flag is None:
+        if os.name == "nt":
+            # Keep the drive/share anchor and avoid a directory listing per
+            # component over SMB. The POSIX fallback starts at a literal '/'.
+            return _safe_realpath(directory)
         return _canonical_dir_by_listing(directory)
     try:
         fd = os.open(directory, os.O_RDONLY)
@@ -323,7 +341,10 @@ def _case_insensitive(probe: str) -> bool:
         flipped = path.swapcase()
         if flipped != path and os.path.lexists(path):
             return os.path.lexists(flipped)
-        path = os.path.dirname(path)
+        parts = _split_below_root(path)
+        if parts is None:
+            break
+        path = parts[0]
     return sys.platform == "darwin"
 
 
@@ -5549,13 +5570,18 @@ def _hide_credential_path(ranked: RankedTarget, prot: _Protected) -> None:
     for spelling in _credential_spellings(ranked.target.credential_value or ""):
         masks[spelling] = label
         parent = os.path.dirname(spelling)
-        while parent not in ("", "/"):
-            if parent in prot.homes or any(h.startswith(parent + "/") for h in prot.homes):
+        while (parts := _split_below_root(parent)) is not None:
+            if parent in prot.homes or any(h.startswith(parent + os.sep) for h in prot.homes):
                 break
             masks.setdefault(parent, f"a directory holding {label}")
-            parent = os.path.dirname(parent)
+            parent = parts[0]
+    # A native separator starts a descendant suffix, not a field boundary:
+    # consume the suffix too, without treating POSIX backslashes as separators.
+    separators = re.escape(os.sep + (os.altsep or ""))
     for spelling in sorted(masks, key=len, reverse=True):
-        pattern = re.compile(re.escape(spelling) + f"(?=$|[/{_PATH_END}])[^{_PATH_END}]*")
+        pattern = re.compile(
+            re.escape(spelling) + f"(?=$|[{separators}{_PATH_END}])[^{_PATH_END}]*"
+        )
         ranked.reason = pattern.sub(lambda _m, lab=masks[spelling]: lab, ranked.reason)
         ranked.shown = pattern.sub(lambda _m, lab=masks[spelling]: lab, ranked.shown)
 
