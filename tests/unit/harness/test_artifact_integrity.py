@@ -2523,7 +2523,9 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
     tex.write_text("Plain prose only.", encoding="utf-8")
     tex_findings = check_structural_preservation(tex, pre_tex, backup_path=backup_deck)
     assert [f.code for f in tex_findings] == ["TEX_STRUCTURE_DROPPED"]
-    assert "Original pre-mutation template copy" not in tex_findings[0].remediation_hint
+    assert all(
+        "Original pre-mutation template copy" not in f.remediation_hint for f in tex_findings
+    )
 
     # 2. Adaptive Step 2.25 repair budget matrix.
     syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")

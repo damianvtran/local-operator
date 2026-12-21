@@ -1214,7 +1214,7 @@ class TestSkippedVerificationAdmissions:
             detect_skipped_verification_admissions,
         )
 
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 8
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
 
         # 1. t002 Sonnet: skipped scrolling calendar + deferred check
         t002_son = (

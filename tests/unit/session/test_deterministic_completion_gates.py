@@ -3904,6 +3904,9 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
                 {"path": f"file_{step1}.txt", "content": f"val={step1}\n"},
                 call_id=f"d{step1}",
             )
+        if step1 == 13:
+            # Post-mutation read-back satisfies Step 2.35 so we isolate Step 2.5 & 2.75.
+            return _usage_tool_turn("read", {"path": "file_12.txt"}, call_id="d-read")
         return _usage_text_turn(
             "Done, though the chart bars still look slightly off and one item is borderline."
         )
@@ -3922,9 +3925,10 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     finally:
         await s_det.dispose()
 
-    assert step1 == 13
+    assert step1 == 14
     tel1 = s_det.completion_verification_telemetry
     assert tel1["strategy"] == "deterministic"
+    assert tel1["post_mutation_verify_triggered"] is False
     assert tel1["self_confession_fix_triggered"] is False
     assert tel1["self_confession_fix_requests"] == 0
     assert tel1["warm_verify_triggered"] is False
