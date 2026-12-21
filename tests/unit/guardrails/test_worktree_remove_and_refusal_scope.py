@@ -362,6 +362,12 @@ def test_strict_ignored_status_uses_worktree_budget_or_holds(
     if timeout:
         assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold
         assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
+        reason = verdict.targets[0].reason
+        assert reason.startswith("linked worktree state: could not verify ignored files")
+        assert "created by this session" in reason
+        assert "branch slow-sibling; no open PR" in reason
+        assert "no other running session owns it" in reason
+        assert "clean" not in reason
     else:
         assert verdict.risk is Risk.LOW, verdict.reasons
     assert seen == [prov._WORKTREE_STATUS_TIMEOUT_S]
@@ -672,19 +678,38 @@ def test_no_remote_clean_worktree_is_proven_local(
     assert verdict.risk is Risk.LOW, verdict.reasons
 
 
-def test_dirty_exact_cleanup_holds_when_ignored_inventory_is_unreadable(
-    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("status", [None, ""], ids=["unreadable", "changed"])
+def test_dirty_exact_cleanup_holds_when_ignored_inventory_is_inconclusive(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, status: str | None
 ) -> None:
     from local_operator.guardrails.classify import HOLD_IGNORED_UNREADABLE
 
     wt = _add(repo, repo / ".worktrees" / "dirty", "dirty")
     (wt / "wip").write_text("keep")
     (wt / ".env").write_text("also keep")
-    monkeypatch.setattr(prov, "_strict_cleanup_status", lambda _: None)
+    # Even the creator's unknown-forge exception cannot settle a failed or
+    # inconsistent second inventory. Preserve both facts for review.
+    prov.write_records(
+        [(str(wt), "worktree")], owners=[SID], creator=SID, command="git worktree add"
+    )
+    monkeypatch.setattr(prov, "_gh_prs", lambda r, b: None)
+    monkeypatch.setattr(prov, "_strict_cleanup_status", lambda _: status)
     verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
     assert verdict.risk is Risk.HIGH, verdict.reasons
     assert verdict.targets[0].cleanup_hold
-    assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
+    reason = verdict.targets[0].reason
+    if status is None:
+        assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
+        assert reason.startswith("linked worktree state: could not verify ignored files")
+    else:
+        assert verdict.targets[0].hold_conditions == ()
+        assert reason.startswith(
+            "linked worktree state: Git cleanliness changed during verification"
+        )
+    assert "created by this session" in reason
+    assert "branch dirty; PR state unknown (gh lookup on o/r failed or timed out)" in reason
+    assert "no other running session owns it" in reason
+    assert str(wt) not in reason and "wip" not in reason and ".env" not in reason
 
 
 def test_running_owner_session_goes_to_the_judge(

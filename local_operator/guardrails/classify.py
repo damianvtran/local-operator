@@ -3554,15 +3554,9 @@ def _rank_target(
                                 state_text = state_phrase(
                                     path, state, session_id, hidden_blocks=target.forced
                                 )
-                if inventory is None:
-                    return RankedTarget(
-                        target,
-                        Risk.HIGH,
-                        "linked worktree state: could not verify ignored files",
-                        cleanup_hold=True,
-                        hold_conditions=(HOLD_IGNORED_UNREADABLE,),
-                    )
-                if inventory.unverified_ignored:
+                if inventory is None or inventory.unverified_ignored:
+                    # A failed inventory still needs the observed activity for
+                    # review, but an earlier clean reading cannot clear the hold.
                     detail_parts: list[str] = []
                     if own is not None:
                         detail_parts.append(own[0])
@@ -3571,6 +3565,14 @@ def _rank_target(
                     if facts:
                         detail_parts.append(facts)
                     detail = "".join(f"; {part}" for part in detail_parts)
+                    if inventory is None:
+                        return RankedTarget(
+                            target,
+                            Risk.HIGH,
+                            f"linked worktree state: could not verify ignored files{detail}",
+                            cleanup_hold=True,
+                            hold_conditions=(HOLD_IGNORED_UNREADABLE,),
+                        )
                     # Route remaining sensitive/nested-repo ignored entries to
                     # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
                     # judge/operator can review them normally; keep
@@ -4658,11 +4660,12 @@ def _exact_plain_cleanup(
         # approval must not erase a separate ignored-payload hold. Inventory
         # only the already-rejected dirty path, never the direct clean LOW.
         inventory = prov.plain_cleanup_ignored_inventory(path, own_regenerable=owned() is not None)
+        hold_detail = (f"; {ownership[0]}" if ownership is not None else "") + detail
         if inventory is None:
             return RankedTarget(
                 target,
                 Risk.HIGH,
-                "linked worktree state: could not verify ignored files",
+                f"linked worktree state: could not verify ignored files{hold_detail}",
                 cleanup_hold=True,
                 hold_conditions=(HOLD_IGNORED_UNREADABLE,),
             )
@@ -4670,7 +4673,7 @@ def _exact_plain_cleanup(
             return RankedTarget(
                 target,
                 Risk.HIGH,
-                "linked worktree state: Git cleanliness changed during verification",
+                f"linked worktree state: Git cleanliness changed during verification{hold_detail}",
                 cleanup_hold=True,
             )
         if inventory.unverified_ignored:
@@ -4678,7 +4681,7 @@ def _exact_plain_cleanup(
                 target,
                 inventory.unverified_ignored,
                 inventory.changes,
-                detail=(f"; {ownership[0]}" if ownership is not None else "") + detail,
+                detail=hold_detail,
                 sensitive=inventory.sensitive_ignored,
                 nested_repo=inventory.nested_repo_ignored,
                 unreadable=inventory.unreadable_ignored,
