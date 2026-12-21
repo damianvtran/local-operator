@@ -7185,9 +7185,9 @@ class TestMatchedEvaluationHooks:
             ),
             (
                 "skipped_verification",
-                5,
+                7,
                 "skipped-verification-request-budget",
-                "Skipped-verification check request budget reached (4 of 5 requests used)",
+                "Skipped-verification check request budget reached (6 of 7 requests used)",
                 "skipped_verification_budget_hit",
                 "skipped_verification_requests",
             ),
@@ -7354,7 +7354,7 @@ class TestMatchedEvaluationHooks:
         [
             ("integrity", 12, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
-            ("skipped_verification", 5, "skipped_verification_budget_hit"),
+            ("skipped_verification", 7, "skipped_verification_budget_hit"),
         ],
     )
     async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(

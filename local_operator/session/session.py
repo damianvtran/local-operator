@@ -22895,6 +22895,28 @@ class Session:
                 return str(refusal)
         return None
 
+    def _consume_scoped_budget_wrapup_notice(self) -> str | None:
+        """Poll active scoped request budgets for a one-shot wrap-up notice.
+
+        Called by ``AgentLoop`` at the post-tool-batch boundary when another
+        model call is about to run. O(1) no-op on unbounded turns.
+        """
+        stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
+        if not stream_budgets and not self._scoped_request_budgets:
+            return None
+        seen: set[int] = set()
+        for budget in (*stream_budgets, *self._scoped_request_budgets):
+            ident = id(budget)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            notice_fn = getattr(budget, "consume_wrapup_notice", None)
+            if callable(notice_fn):
+                notice = notice_fn()
+                if isinstance(notice, str) and notice:
+                    return notice
+        return None
+
     def materialize_declared_tools(self) -> tuple[str, ...]:
         """Grant the SCHEMAS of this session's declared tools that are lazy.
 
@@ -32115,6 +32137,7 @@ class Session:
                 has_pending_fork=self.has_pending_fork,
                 get_aside_messages=self._drain_asides,
                 tool_gate=self._active_scoped_tool_gate,
+                consume_budget_wrapup_notice=self._consume_scoped_budget_wrapup_notice,
                 ungated_tools=self._loop_ungated_tools,
                 stop_when=self._loop_stop_when,
                 # ONE follow-up hook for BOTH continuation guardrails (todos and
@@ -41026,6 +41049,7 @@ class Session:
             self._git_secret_leak_defects += len(git_blocking)
 
         from local_operator.harness.artifact_integrity import (
+            INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
             compute_step225_repair_budget,
         )
         from local_operator.harness.request_admission import ScopedRequestBudget
@@ -41043,6 +41067,7 @@ class Session:
         gate_max_requests = compute_step225_repair_budget(
             blocking_findings,
             base_requests=ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
+            max_requests=INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
         )
         gate_budget = ScopedRequestBudget(
             gate_max_requests,
@@ -41238,15 +41263,17 @@ class Session:
         ]
 
     async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: ledger-gated unverified-deliverable check.
+        """Step 2.35 of ``_guardrail_continuations``: neutral requirement & deliverable audit.
 
-        Fires at most once per turn (``ScopedRequestBudget(4,
-        scope="post-mutation-verify-gate")`` with zero forced second nudge) ONLY
-        on substantive multi-step workspace turns (``executed_tool_calls >= 10``
-        and ``file_mutation_count >= 2``) where no other completion gate fired
-        in this turn, budget headroom remains (``>= 90s`` wall, ``>= $0.15``),
-        and the ledger proves at least one trailing non-scratchpad deliverable
-        was mutated after the most recent post-mutation read/inspection check.
+        Runs AFTER Step 2.45 (so explicit skipped-verification confessions get
+        Step 2.45's laser-specific prompt first without stacking) and fires at
+        most once per turn (``ScopedRequestBudget(6,
+        scope="post-mutation-verify-gate")`` with zero forced tool calls and
+        zero second nudge) ONLY on substantive multi-step workspace turns:
+        * ``(executed_tool_calls >= 12 and file_mutation_count >= 1)`` OR
+          ``executed_tool_calls >= 20`` (substantive pure-GUI/web workflows),
+        * no other completion gate fired or hit budget in this turn, and
+        * budget headroom remains (``>= 180s`` wall, ``>= $0.25``).
         """
         if self._completion_verification_mode == "off":
             return []
@@ -41282,7 +41309,6 @@ class Session:
         if ledger is None:
             return []
 
-        from local_operator.harness.artifact_ledger import VISUAL_DELIVERABLE_EXTENSIONS
         from local_operator.harness.completion_gate import (
             POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
             POST_MUTATION_VERIFY_MAX_PATHS_RENDERED,
@@ -41290,13 +41316,19 @@ class Session:
             POST_MUTATION_VERIFY_MIN_TOOL_CALLS,
             POST_MUTATION_VERIFY_MIN_USD,
             POST_MUTATION_VERIFY_MIN_WALL_S,
+            POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,
             build_post_mutation_verify_prompt,
         )
 
-        if self._turn_executed_tool_calls < POST_MUTATION_VERIFY_MIN_TOOL_CALLS:
-            return []
         file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
-        if file_mutation_count < POST_MUTATION_VERIFY_MIN_MUTATIONS:
+        is_substantive_mutating = (
+            self._turn_executed_tool_calls >= POST_MUTATION_VERIFY_MIN_TOOL_CALLS
+            and file_mutation_count >= POST_MUTATION_VERIFY_MIN_MUTATIONS
+        )
+        is_substantive_gui = (
+            self._turn_executed_tool_calls >= POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS
+        )
+        if not (is_substantive_mutating or is_substantive_gui):
             return []
 
         remaining_wall_s = self._remaining_wall_s()
@@ -41313,74 +41345,59 @@ class Session:
 
         raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
         explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
-        if not explicit_files:
-            return []
-        raw_seqs = getattr(ledger, "mutated_file_seqs", None)
-        mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
         raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
         explicit_write_file_seqs: Mapping[str, int] = (
             raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
         )
-        last_read_seq = int(getattr(ledger, "last_post_mutation_read_seq", 0) or 0)
-        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
 
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
         from local_operator.redaction_shapes import scrub_secrets
 
-        request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
-        scratchpad_dir = self._scratchpad_dir()
-        unverified_paths: list[str] = []
-        seen_real: set[str] = set()
-
-        for raw_path in explicit_files:
-            mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
-            if mutation_seq <= 0 or mutation_seq <= last_read_seq:
-                continue
-            resolved = _resolve_deterministic_gate_path(
-                raw_path,
-                cwd=self._cwd or None,
-                scratchpad_dir=scratchpad_dir,
-                allow_xdg_templates=_is_xdg_template_explicitly_requested(raw_path, request_text),
-            )
-            if resolved is None:
-                continue
-            try:
-                st = resolved.stat()
-                if st.st_size <= 0:
+        deliverable_paths: list[str] = []
+        if explicit_files:
+            request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+            scratchpad_dir = self._scratchpad_dir()
+            seen_real: set[str] = set()
+            for raw_path in explicit_files:
+                resolved = _resolve_deterministic_gate_path(
+                    raw_path,
+                    cwd=self._cwd or None,
+                    scratchpad_dir=scratchpad_dir,
+                    allow_xdg_templates=_is_xdg_template_explicitly_requested(
+                        raw_path, request_text
+                    ),
+                )
+                if resolved is None:
                     continue
-                direct_write_seq = explicit_write_file_seqs.get(raw_path)
-                rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
-                if self._turn_baseline_stats and direct_write_seq is None:
-                    stat_sig = (st.st_mtime_ns, st.st_size)
-                    baseline_entry = (
-                        self._turn_baseline_stats.get(rel_norm)
-                        or self._turn_baseline_stats.get(raw_path)
-                        or self._turn_baseline_stats.get(str(resolved))
-                    )
-                    if baseline_entry == stat_sig:
+                try:
+                    st = resolved.stat()
+                    if st.st_size <= 0:
                         continue
-                real_key = os.path.realpath(str(resolved))
-            except OSError:
-                continue
-            if real_key in seen_real:
-                continue
-            if (
-                resolved.suffix.lower() in VISUAL_DELIVERABLE_EXTENSIONS
-                and mutation_seq <= last_img_seq
-            ):
-                continue
-            seen_real.add(real_key)
-            unverified_paths.append(rel_norm)
-
-        if not unverified_paths:
-            return []
+                    direct_write_seq = explicit_write_file_seqs.get(raw_path)
+                    rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+                    if self._turn_baseline_stats and direct_write_seq is None:
+                        stat_sig = (st.st_mtime_ns, st.st_size)
+                        baseline_entry = (
+                            self._turn_baseline_stats.get(rel_norm)
+                            or self._turn_baseline_stats.get(raw_path)
+                            or self._turn_baseline_stats.get(str(resolved))
+                        )
+                        if baseline_entry == stat_sig:
+                            continue
+                    real_key = os.path.realpath(str(resolved))
+                except OSError:
+                    continue
+                if real_key in seen_real:
+                    continue
+                seen_real.add(real_key)
+                deliverable_paths.append(rel_norm)
 
         from local_operator.harness.request_admission import ScopedRequestBudget
 
         secrets = self._verification_secrets()
         shown_paths = [
             scrub_secrets(path_str, secrets)
-            for path_str in unverified_paths[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
+            for path_str in deliverable_paths[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
         ]
 
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
@@ -41431,6 +41448,7 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._turn_post_mutation_verify_attempted
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit
@@ -42502,12 +42520,12 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
-        post_mutation_verify = await self._post_mutation_verify_continuation()
-        if post_mutation_verify:
-            return post_mutation_verify
         skipped_check = await self._skipped_verification_continuation()
         if skipped_check:
             return skipped_check
+        post_mutation_verify = await self._post_mutation_verify_continuation()
+        if post_mutation_verify:
+            return post_mutation_verify
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix
