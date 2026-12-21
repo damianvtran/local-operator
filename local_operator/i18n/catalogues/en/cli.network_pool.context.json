@@ -1,0 +1,132 @@
+{
+  "cli.network_pool.attestation_key_add_usage": {
+    "role": "CLI usage error when `lop network attestation-key add` is given both positional args and `--from-file`, or neither",
+    "tone": "factual and terse",
+    "note": "Keep `<key_id>`, `<public_key>`, `--from-file`, and `<path>` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_added": {
+    "role": "CLI confirmation line after pinning control-plane attestation keys on a network",
+    "tone": "factual and terse",
+    "note": "Preserve `{network}`, `{added}`, `{updated}`, `{unchanged}`, and `{count}` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_file_not_json": {
+    "role": "CLI refusal sentence when `--from-file` points to a file that is not valid JSON",
+    "tone": "factual and terse",
+    "note": "Preserve `{path}` and `JSON` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_file_too_large": {
+    "role": "CLI refusal sentence when `--from-file` points to a file larger than the safety cap",
+    "tone": "factual and terse",
+    "note": "Preserve `{path}` and `{limit}` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_file_unreadable": {
+    "role": "CLI refusal sentence when `--from-file` cannot be read from disk",
+    "tone": "factual and terse",
+    "note": "Preserve `{path}` and `{error}` (Python exception class name) verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_ls_empty": {
+    "role": "CLI output line when a network has zero pinned attestation keys",
+    "tone": "factual and terse",
+    "note": "Preserve `{network}` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_ls_header": {
+    "role": "CLI header line listing pinned attestation keys for a network",
+    "tone": "factual and terse",
+    "note": "Preserve `{network}`, `{network_id}`, and the ICU plural `{count, plural, ...}` structure verbatim with all required plural categories for the target locale. No final period."
+  },
+  "cli.network_pool.attestation_key_relay_no_answer": {
+    "role": "CLI refusal on stderr when the registered relay does not answer an attestation-key mutation",
+    "tone": "factual and terse",
+    "note": "Keep `` `lop network status` `` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_relay_predates": {
+    "role": "CLI refusal on stderr when the running relay is an older build without attestation-key control ops",
+    "tone": "factual and terse",
+    "note": "Keep `` `lop network serve` `` and `launchd` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_removed": {
+    "role": "CLI confirmation line after removing a pinned attestation key from a network",
+    "tone": "factual and terse",
+    "note": "Preserve `{key_id}`, `{network}`, and `{count}` verbatim. No final period."
+  },
+  "cli.network_pool.attestation_key_subcommand_usage": {
+    "role": "CLI usage line printed when `lop network attestation-key` is called without a valid subcommand",
+    "tone": "factual and terse",
+    "note": "Keep `lop network attestation-key <ls|add|rm> ...` verbatim."
+  },
+  "cli.network_pool.cmd_attestation_key_add_help": {
+    "role": "Argparse subcommand help for `lop network attestation-key add`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "Keep `Ed25519` and `JSON` verbatim. No final period."
+  },
+  "cli.network_pool.cmd_attestation_key_help": {
+    "role": "Argparse subcommand help for `lop network attestation-key`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "No final period."
+  },
+  "cli.network_pool.cmd_attestation_key_ls_help": {
+    "role": "Argparse subcommand help for `lop network attestation-key ls`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "No final period."
+  },
+  "cli.network_pool.cmd_attestation_key_rm_help": {
+    "role": "Argparse subcommand help for `lop network attestation-key rm`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "No final period."
+  },
+  "cli.network_pool.flag_attestation_key_from_file": {
+    "role": "Argparse flag help for `--from-file` on `lop network attestation-key add`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "Keep `JSON` and `GET /v1/remote-compute/attestation-keys` verbatim. No final period."
+  },
+  "cli.network_pool.flag_attestation_key_replace": {
+    "role": "Argparse flag help for `--replace` on `lop network attestation-key add`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "Keep `key_id` verbatim. No final period."
+  },
+  "cli.network_pool.flag_invite_pool": {
+    "role": "Argparse flag help for `--pool` on `lop network invite`",
+    "tone": "factual and terse; standard CLI help",
+    "note": "Keep `member_kind=pool`, `SAS`, `read`, and `drive` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_join_hint": {
+    "role": "CLI next-step hint printed after minting a pool invite",
+    "tone": "factual and terse",
+    "note": "Keep `lop network join @<token-file> --automated --attestation <attestation-file>` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_no_keys_warning": {
+    "role": "CLI warning line printed when a pool invite is minted for a network that has zero pinned attestation keys",
+    "tone": "factual and terse",
+    "note": "Keep `` `lop network attestation-key add` `` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_relay_no_answer": {
+    "role": "CLI refusal on stderr when the registered relay does not answer a `--pool` invite request",
+    "tone": "factual and terse",
+    "note": "Keep `` `lop network status` `` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_relay_predates": {
+    "role": "CLI refusal on stderr when the running relay predates `--pool` invite minting",
+    "tone": "factual and terse",
+    "note": "Keep `--pool`, `` `lop network serve` ``, and `launchd` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_relay_unconfirmed": {
+    "role": "CLI refusal on stderr if a relay reply to `net_invite_pool` did not confirm `member_kind == pool`",
+    "tone": "factual and terse",
+    "note": "Preserve `{invite_id}` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_role_refused": {
+    "role": "CLI refusal on stderr when `lop network invite --pool` is called with a disallowed role such as `admin`",
+    "tone": "factual and terse",
+    "note": "Preserve `{role}`, `--pool`, `--role`, `--role read`, and `--role drive` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_summary": {
+    "role": "CLI summary line printed after minting a pool invite",
+    "tone": "factual and terse",
+    "note": "Preserve `{invite_id}`, `{role}`, and `{seconds}` verbatim. No final period."
+  },
+  "cli.network_pool.invite_pool_summary_no_offers": {
+    "role": "CLI summary line printed after minting a pool invite with `--no-credential-offers`",
+    "tone": "factual and terse",
+    "note": "Preserve `{invite_id}`, `{role}`, and `{seconds}` verbatim. No final period."
+  }
+}

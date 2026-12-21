@@ -624,6 +624,14 @@ LOCAL_OPS: tuple[str, ...] = (
     # predates the policy refuses it unserved instead of ignoring the field and
     # minting a credential-offering invite (PR #4233 review round 1, S2).
     "net_invite_policy",
+    # The pool-grant mint (``lop network invite --pool``). A SEPARATE NAME for
+    # the same reason as ``net_invite_policy``: a relay built before ``--pool``
+    # ignores an unknown ``member_kind`` field and mints a ``device`` invite.
+    "net_invite_pool",
+    # Pinned control-plane attestation keys (``lop network attestation-key add/rm``).
+    # Local acts on this device's ``NetworkRecord.attestation_keys``, never wire ops.
+    "net_attestation_key_add",
+    "net_attestation_key_rm",
     "net_join",
     "net_member_rm",
     "net_peer_ls",

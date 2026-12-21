@@ -49,6 +49,8 @@ ACTIONS = (
     # ask one peer to move to this device's build.
     "update",
     "identity",
+    # Pinned control-plane Ed25519 attestation keys for pool admission (A8.1).
+    "attestation-key",
     "install",
     "uninstall",
     # The inviter's half of the pairing human step (mesh-transport-identity §5.3).
@@ -313,6 +315,7 @@ def test_every_leaf_action_accepts_json() -> None:
         if name in (
             "member",
             "identity",
+            "attestation-key",
             "definitions",
             "credential",
             "mcp",

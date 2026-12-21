@@ -151,6 +151,7 @@ from local_operator.network.types import (
     Granted,
     LinkContext,
     LinkPhase,
+    MemberKind,
     MemberRecord,
     MeshRefusal,
     NetworkRecord,
@@ -17436,6 +17437,9 @@ class RelayServer:
             "net_peer_ls": lambda frame: self.peer_status(),
             "net_invite": self._ctl_invite,
             "net_invite_policy": self._ctl_invite_policy,
+            "net_invite_pool": self._ctl_invite_pool,
+            "net_attestation_key_add": self._ctl_attestation_key_add,
+            "net_attestation_key_rm": self._ctl_attestation_key_rm,
             "net_member_rm": self._ctl_member_rm,
             "net_trust_local": self._ctl_trust,
             "net_panic_local": self._ctl_panic,
@@ -17510,7 +17514,58 @@ class RelayServer:
             )
         return self._ctl_invite(frame)
 
-    def _ctl_invite(self, frame: dict[str, Any]) -> dict[str, Any]:
+    def _ctl_invite_pool(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_invite_pool``: mint an A8.1 pool grant (``member_kind="pool"``).
+
+        A SEPARATE OP for the same version-skew reason as ``net_invite_policy``:
+        an older relay ignores an unknown ``member_kind`` field on ``net_invite``
+        or ``net_invite_policy`` and mints a ``device`` invite. Refusing an
+        unserved op before any write guarantees nothing is created on an older
+        relay.
+        """
+        from local_operator.network.types import CREDENTIAL_OFFER_POLICIES
+
+        raw_role = frame.get("role")
+        if raw_role is None or raw_role == "":
+            role = "read"
+        elif isinstance(raw_role, str):
+            role = raw_role
+        else:
+            raise PairingRefusal(
+                "bad_role",
+                f"a pool member may only be minted as {' or '.join(POOL_MEMBER_ROLES)}: "
+                f"got non-string role {raw_role!r}",
+            )
+        if role not in POOL_MEMBER_ROLES:
+            raise PairingRefusal(
+                "bad_role",
+                f"a pool member may only be minted as {' or '.join(POOL_MEMBER_ROLES)}: it has no "
+                "person at its end to hold membership authority, so an admin grant is refused "
+                "rather than narrowed",
+            )
+        raw_policy = frame.get("credential_offers")
+        if raw_policy is None:
+            policy = ""
+        elif isinstance(raw_policy, str):
+            policy = raw_policy
+        else:
+            raise MeshRefusal(
+                "bad_offer_policy",
+                f"net_invite_pool received a non-string credential-offer policy {raw_policy!r}; "
+                "nothing was minted.",
+            )
+        if policy and policy not in CREDENTIAL_OFFER_POLICIES:
+            raise MeshRefusal(
+                "bad_offer_policy",
+                f"net_invite_pool received an unknown credential-offer policy {policy!r}; "
+                "nothing was minted.",
+            )
+        normalized = {**frame, "role": role, "credential_offers": policy}
+        return self._ctl_invite(normalized, member_kind="pool")
+
+    def _ctl_invite(
+        self, frame: dict[str, Any], *, member_kind: MemberKind = "device"
+    ) -> dict[str, Any]:
         # ``_require_network`` resolves a name to an id and answers the refusal;
         # the record it returns is not the one this WRITES. Minting appends an
         # invite row to a record the heartbeat, the membership loop and a peer's
@@ -17540,6 +17595,7 @@ class RelayServer:
                 or None,
                 device_id=str(frame.get("device_id") or ""),
                 credential_offers=str(frame.get("credential_offers") or ""),
+                member_kind=member_kind,
             )
             # MINTING IS WHERE THE LIST GROWS, so it is where the dead entries go:
             # the same locked write that adds a row drops the ones past their own
@@ -17551,6 +17607,7 @@ class RelayServer:
             record.invites.append(minted.record)
             store.save(record, self.root)
             path = store.save_invite_token(minted.record.invite_id, minted.token, self.root)
+            pinned_count = len(record.attestation_keys)
         store.forget_invite_tokens(expired, self.root)
         self.audit.record(
             AuditEvent(
@@ -17564,6 +17621,7 @@ class RelayServer:
                     "expires_at": minted.record.expires_at,
                     "bound_device": minted.record.device_id,
                     "credential_offers": minted.record.credential_offers,
+                    "member_kind": minted.record.member_kind,
                 },
             )
         )
@@ -17575,10 +17633,81 @@ class RelayServer:
             "expires_at": minted.record.expires_at,
             "expires_in_s": minted.record.ttl_s,
             "role": minted.record.role,
+            "member_kind": minted.record.member_kind,
+            "attestation_keys_pinned": pinned_count,
             "hosts": list(minted.record.hosts),
             "network_id": record.network_id,
             "network_name": record.name,
             "credential_offers": minted.record.credential_offers,
+        }
+
+    def _ctl_attestation_key_add(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_attestation_key_add``: pin one or more control-plane Ed25519 keys."""
+        from local_operator.remote_compute import attestation as attestation_mod
+
+        resolved = self._require_network(str(frame.get("network") or ""))
+        raw_keys = frame.get("keys")
+        if not isinstance(raw_keys, Mapping):
+            raise MeshRefusal(
+                attestation_mod.CODE_MALFORMED_KEY_SET,
+                "keys must be a mapping of key_id to unpadded URL-safe base64 Ed25519 public key",
+            )
+        raw_replace = frame.get("replace", False)
+        if not isinstance(raw_replace, bool):
+            raise MeshRefusal("bad_replace_flag", "replace must be a boolean")
+        replace = raw_replace
+        with store.mutate(resolved.network_id, self.root) as record:
+            receipt = apply_attestation_keys(record, raw_keys, replace=replace)
+            if receipt["added"] or receipt["updated"]:
+                store.save(record, self.root)
+                self.audit.record(
+                    AuditEvent(
+                        event="attestation_keys_changed",
+                        actor=record.self_device_id,
+                        subject=record.network_id,
+                        network_id=record.network_id,
+                        epoch=record.epoch,
+                        detail={
+                            "added": list(receipt["added"]),
+                            "updated": list(receipt["updated"]),
+                            "removed": [],
+                            "count": receipt["count"],
+                        },
+                    )
+                )
+        return {
+            "network_id": record.network_id,
+            "network": record.name,
+            **receipt,
+        }
+
+    def _ctl_attestation_key_rm(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``net_attestation_key_rm``: remove one pinned control-plane Ed25519 key."""
+        resolved = self._require_network(str(frame.get("network") or ""))
+        key_id = str(frame.get("key_id") or "")
+        with store.mutate(resolved.network_id, self.root) as record:
+            remaining = remove_attestation_key(record, key_id)
+            store.save(record, self.root)
+            self.audit.record(
+                AuditEvent(
+                    event="attestation_keys_changed",
+                    actor=record.self_device_id,
+                    subject=record.network_id,
+                    network_id=record.network_id,
+                    epoch=record.epoch,
+                    detail={
+                        "added": [],
+                        "updated": [],
+                        "removed": [key_id],
+                        "count": remaining,
+                    },
+                )
+            )
+        return {
+            "network_id": record.network_id,
+            "network": record.name,
+            "removed": key_id,
+            "count": remaining,
         }
 
     def _ctl_member_rm(self, frame: dict[str, Any]) -> dict[str, Any]:
@@ -20882,6 +21011,88 @@ def _verified_pool_attestation(
         expect_device_key=device_key,
         now=_attestation_now() if now is None else int(now),
     )
+
+
+def apply_attestation_keys(
+    record: NetworkRecord,
+    updates: Mapping[str, object],
+    *,
+    replace: bool = False,
+) -> dict[str, Any]:
+    """Validate and merge control-plane Ed25519 attestation keys into ``record``.
+
+    Pure mutation on ``record.attestation_keys`` shared by the live relay
+    control handler and the offline no-relay CLI fallback so both enforce the
+    identical validation rules:
+
+    * every entry passes :func:`parse_pinned_keys` (key-id grammar, exact
+      43-character unpadded URL-safe base64 of a 32-byte Ed25519 public key);
+    * an existing ``key_id`` with identical key material is an idempotent no-op;
+      a different key for the same ``key_id`` is refused unless ``replace=True``;
+    * two distinct ``key_id`` entries in the resulting set may never decode to
+      the same 32-byte public key (SV3 aliasing rule).
+    """
+    from local_operator.remote_compute import attestation as attestation_mod
+
+    try:
+        attestation_mod.parse_pinned_keys(updates)
+    except attestation_mod.AttestationRefusal as exc:
+        raise MeshRefusal(exc.code, exc.sentence) from exc
+
+    added: list[str] = []
+    updated: list[str] = []
+    unchanged: list[str] = []
+    merged: dict[str, str] = dict(record.attestation_keys)
+    for key_id, raw_pub in updates.items():
+        pub = str(raw_pub)
+        existing = merged.get(key_id)
+        if existing is None:
+            added.append(key_id)
+            merged[key_id] = pub
+        elif existing == pub:
+            unchanged.append(key_id)
+        elif replace:
+            updated.append(key_id)
+            merged[key_id] = pub
+        else:
+            raise MeshRefusal(
+                "attestation_key_exists",
+                f"key id {key_id!r} is already pinned with a different public key; "
+                "pass --replace to overwrite it",
+            )
+    try:
+        decoded_all = attestation_mod.parse_pinned_keys(merged)
+    except attestation_mod.AttestationRefusal as exc:
+        raise MeshRefusal(exc.code, exc.sentence) from exc
+    by_bytes: dict[bytes, str] = {}
+    for key_id, key_bytes in decoded_all.items():
+        prior = by_bytes.get(key_bytes)
+        if prior is not None:
+            raise MeshRefusal(
+                attestation_mod.CODE_DUPLICATE_KEY_ID,
+                f"key ids {prior!r} and {key_id!r} carry the same public key bytes; "
+                "two ids must not name one key",
+            )
+        by_bytes[key_bytes] = key_id
+    record.attestation_keys = merged
+    return {
+        "added": sorted(added),
+        "updated": sorted(updated),
+        "unchanged": sorted(unchanged),
+        "count": len(merged),
+        "keys": [{"key_id": k, "public_key": merged[k]} for k in sorted(merged)],
+    }
+
+
+def remove_attestation_key(record: NetworkRecord, key_id: str) -> int:
+    """Remove ``key_id`` from ``record.attestation_keys`` or refuse if absent."""
+    if not isinstance(key_id, str) or not key_id or key_id not in record.attestation_keys:
+        raise MeshRefusal(
+            "attestation_key_not_found",
+            f"key id {key_id!r} is not pinned on network {record.network_id}",
+        )
+    del record.attestation_keys[key_id]
+    return len(record.attestation_keys)
 
 
 def _pool_offer_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

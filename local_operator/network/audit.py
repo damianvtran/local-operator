@@ -209,6 +209,9 @@ EVENT_KINDS: frozenset[str] = frozenset(
         # changed. A membership-class event: an incident review asking "how could
         # that device move a session here" is answered by exactly this record.
         "member_capabilities_changed",
+        # `lop network attestation-key add/rm`: the network's pinned control-plane
+        # signing keys changed. Key ids and count only (never key bytes).
+        "attestation_keys_changed",
         # THE POOL'S PRE-SPINDOWN DRAIN (``mesh-compute-pool.md`` §3.4, §6.2; emitted
         # by ``pool_drain``). A member that is about to power off is a membership fact
         # and a data-loss fact at once: ``drain_started`` names the sessions the drain
@@ -610,7 +613,7 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
         }
     ),
     "pairing_confirmed": frozenset({"subject", "role", "answered_by", "shares", "workload_id"}),
-    "invite_minted": frozenset({"role", "expires_at", "bound_device"}),
+    "invite_minted": frozenset({"role", "expires_at", "bound_device", "member_kind"}),
     "member_admitted": frozenset({"role", "member_kind", "epoch", "grants", "capabilities"}),
     # A device learns about a member it did not know about, from a peer that does.
     # This is a MEMBERSHIP change and it is how a newcomer becomes visible to the
@@ -619,6 +622,7 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     "membership_learned": frozenset({"source", "added", "members", "members_digest"}),
     "member_removed": frozenset({"initiated_by", "rekeyed", "epoch_after"}),
     "member_capabilities_changed": frozenset({"added", "removed", "capabilities", "initiated_by"}),
+    "attestation_keys_changed": frozenset({"added", "updated", "removed", "count"}),
     # The pool member's lifecycle and the drain's outcome (``pool_drain``). Session
     # ids, counts and the bound that was hit — never a byte count from a copy that
     # did not finish, because a number a reader might sum is worse than no number.
@@ -1103,6 +1107,9 @@ DURABLE_EVENTS: frozenset[str] = frozenset(
         # A widened authority lost to a power cut would leave a device able to
         # move or delete sessions here with no record of who allowed it.
         "member_capabilities_changed",
+        # Changing the control-plane trust root for pool admission is a membership
+        # authority decision on the same footing as capability changes.
+        "attestation_keys_changed",
         # Learning a membership change is the same class as being told one: an
         # operator investigating who could reach this device needs the moment a
         # newcomer became visible here, and a lost record would leave the mesh
