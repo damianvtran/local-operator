@@ -587,7 +587,7 @@ def test_exec_reason_names_the_kind_and_no_command_text(tw_home: Path) -> None:
     reasons = _tripwire_reasons(_verdict(tw_home, "exec 2>/dev/null 3<in; echo rm"))
     assert reasons == [
         f"{expansion_tripwire.REASON} ({expansion_tripwire.KINDS['exec_redirect']}) "
-        "and a delete-capable command; review the whole command"
+        "and a delete-capable token (not proof of deletion); review the whole command"
     ]
     assert "/dev/null" not in reasons[0] and "in;" not in reasons[0]
 
@@ -602,10 +602,41 @@ def test_reason_names_the_construct_kind_and_no_command_text(tw_home: Path) -> N
     reasons = _tripwire_reasons(_verdict(tw_home, _RAISED))
     assert len(reasons) == 1
     assert reasons[0] == (
-        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable command; "
-        "review the whole command"
+        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable token "
+        "(not proof of deletion); review the whole command"
     )
     assert "marker" not in reasons[0] and "touch" not in reasons[0]
+
+
+@pytest.mark.parametrize(
+    ("command", "signals"),
+    [
+        (
+            "bash -c 'free=$(df -k .); (( free > 20 )); true'; "
+            "id=$(git rev-parse HEAD); find . -type f -print",
+            ["arithmetic", "shell_fed"],
+        ),
+        ("ls scripts/test_task.sh; id=$(git rev-parse HEAD); find . -type d -print", ["shell_fed"]),
+        # Actual nesting still needs review; the raw scan proves only ordering.
+        ("echo $(( $(echo find) + 1 ))", ["arithmetic"]),
+    ],
+)
+def test_expansion_signals_do_not_claim_nesting_or_execution(
+    tw_home: Path, command: str, signals: list[str]
+) -> None:
+    scan = expansion_tripwire.scan(command)
+    assert scan.fires and scan.constructs == signals
+    verdict = _verdict(tw_home, command)
+    assert verdict.risk is Risk.HIGH
+    assert _tripwire_reasons(verdict) == [scan.reason]
+    assert scan.reason.startswith("potential unexamined shell expansion")
+    if "arithmetic" in signals:
+        assert "arithmetic opener before a substitution" in scan.reason
+    if "shell_fed" in signals:
+        assert "possible shell name" in scan.reason and "before generated text" in scan.reason
+    assert "delete-capable token (not proof of deletion)" in scan.reason
+    assert scan.reason.endswith("review the whole command")
+    assert all(word not in scan.reason for word in ("free", "test_task", "rev-parse", "find"))
 
 
 @pytest.fixture
@@ -662,8 +693,8 @@ def test_preview_shows_the_tripwire_reason(guard_env: Path) -> None:
     assert report.builtin_risk.upper() == "HIGH"
     facts = [f for f in report.builtin_facts if expansion_tripwire.REASON in f]
     reason = (
-        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable command; "
-        "review the whole command"
+        f"{expansion_tripwire.REASON} ({_KIND}) and a delete-capable token "
+        "(not proof of deletion); review the whole command"
     )
     # Since #5162 main also names a call-level review cause on the targets
     # line (``check._targets_text``), so the reason reaches the reviewer
