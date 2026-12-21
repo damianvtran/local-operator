@@ -161,7 +161,7 @@ def _verify_fetch(
     actor: Party,
     hint: TransferDelivery,
     session_expiry: int,
-) -> tuple[bytes, bytes, dict[str, str]]:
+) -> tuple[bytes, bytes, dict[str, str], int]:
     row = _response(raw, "ticket pending commit published nonce fetched_at expires_at")
     ticket, pending, commit, published = (
         crypto.b64url_decode_strict(row[key])
@@ -209,6 +209,7 @@ def _verify_fetch(
         binding(relay, hint, ticket, pending, commit, published),
         signing_message("screen", body),
         request,
+        expires,
     )
 
 
@@ -256,6 +257,11 @@ class Witness:
                 scope = entry.screen_context
                 require(admitted if scope is None else scope == context)
                 check()
+                # Read the clock last, after journal and live-authority checks.
+                # Only confirmed history needs no new time-limited allow POST.
+                if not admitted:
+                    deadline = entry.screen_expires_at
+                    require(deadline is not None and time.time() < deadline)
                 return True
 
             prior = journal._screen_entry(store, index)
@@ -276,11 +282,11 @@ class Witness:
             else:
                 raw = sealed[64:]
 
-            def verified() -> tuple[bytes, bytes, dict[str, str]]:
+            def verified() -> tuple[bytes, bytes, dict[str, str], int]:
                 check()
                 return _verify_fetch(raw, relay, verifier, actor, hint, channel.expires_at)
 
-            bound, transcript, request = verified()
+            bound, transcript, request, expires = verified()
             if prior is None:
                 check()
                 signature = self.__sign(transcript)
@@ -298,9 +304,9 @@ class Witness:
 
             def dispatch() -> None:
                 # Re-read trust after signing, local writer waits and TLS setup.
-                require(verified() == (bound, transcript, request))
+                require(verified() == (bound, transcript, request, expires))
 
             result = channel.post("return", _json({**request, "signature": signature}), dispatch)
             require(result == b'{"ok":true}')
-            journal._ack_screen(store, prior, context, check)
+            journal._ack_screen(store, prior, context, expires, check)
             return TransferWitness(hint, acknowledged)

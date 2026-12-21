@@ -156,6 +156,7 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
 # closed on a missing key, but can still re-seal the journal during rekey.
 _SCREEN = b"inbox-screen-v1\0"
 _SCREEN_ACK = b"inbox-screen-ack-v1\0"
+_SCREEN_ACK_FIELDS = struct.Struct(">32sQ")  # context digest, exclusive Unix deadline
 _CLAIMS = "inbox_claims_v1"
 _CLAIM_DOMAIN = b"local-operator/secret-store/inbox-claims/v1"
 _LAST_CLAIM_ANCHOR = "SELECT hash FROM audit WHERE event='inbox_claims' ORDER BY rowid DESC LIMIT 1"
@@ -181,8 +182,22 @@ class _Claim:
         # recomputed until delivery. Keep a separate digest of the local route
         # and activation so a retry can check them BEFORE another allow POST.
         if not self.key and not self.nonce and self.admit.startswith(_SCREEN_ACK):
-            return self.admit[len(_SCREEN_ACK) :]
+            payload = self.admit[len(_SCREEN_ACK) :]
+            if len(payload) not in (32, _SCREEN_ACK_FIELDS.size):
+                raise SecretCorrupt("invalid_screen_ack")
+            return payload[:32]
         return None
+
+    @property
+    def screen_expires_at(self) -> int | None:
+        # A legacy context-only ACK may recover an already admitted delivery,
+        # but cannot establish freshness for another write. Never reset its TTL.
+        if self.screen_context is None:
+            return None
+        payload = self.admit[len(_SCREEN_ACK) :]
+        if len(payload) == 32:
+            return None
+        return _SCREEN_ACK_FIELDS.unpack(payload)[1]
 
     @property
     def witness(self) -> bytes | None:
@@ -272,13 +287,20 @@ def _stage_screen(
 
 
 def _ack_screen(
-    store: SecretStore, pending: _Claim, context: bytes, guard: Callable[[], None]
+    store: SecretStore,
+    pending: _Claim,
+    context: bytes,
+    expires_at: int,
+    guard: Callable[[], None],
 ) -> None:
+    if len(context) != 32 or type(expires_at) is not int or not 0 < expires_at < 2**53:
+        raise ValueError("invalid_screen_ack")
+    ack = _SCREEN_ACK + _SCREEN_ACK_FIELDS.pack(context, expires_at)
     with store._write_transaction() as db:
         claims = _claims(db, store._master_key)
-        if len(context) != 32 or not pending.witness or claims.get(pending.index) != pending:
+        if not pending.witness or claims.get(pending.index) != pending:
             raise SecretExists("inbox_route_conflict")
-        claims[pending.index] = replace(pending, admit=_SCREEN_ACK + context)
+        claims[pending.index] = replace(pending, admit=ack)
         _write_claims(db, store._master_key, claims)
         guard()
 

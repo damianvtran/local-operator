@@ -69,8 +69,9 @@ class Endpoint:
         clock = time.time
         r = self.r = Relay(monkeypatch, root / "sender")
         monkeypatch.setattr(time, "time", clock)
+        self.now = NOW
         for module in (transfer_client, transfer_wire, transfer_screen, trust):
-            monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: NOW))
+            monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: self.now))
         self.hub = projection.Hub()
         r.source = replace(r.source, team=owner.tenant_id, account="acc_sender", bep="bep_source")
         r.target = replace(
@@ -307,15 +308,17 @@ class Endpoint:
         if verb == "challenge":
             self.request = RAW(data["request_digest"])
             fields = [data["verb"], actor.team, actor.device_id, r.op, self.request]
-            ask = _body("ask", "synthetic", *fields, NOW)
+            ask = _body("ask", "synthetic", *fields, self.now)
             r.recipient.public_key().verify(RAW(data["sig"]), D("sign/ask") + Y(H(ask)))
             self.challenge = _signed(
                 r.resolve,
                 "challenge",
-                *r.resolve_trust,
+                *r.resolve_trust[:-2],
+                self.now,
+                r.resolve_trust[-1],
                 *fields,
                 "vin_" + secrets.token_hex(16),
-                NOW + 60,
+                self.now + 60,
             )
             if self.fault == "suppressed":
                 self.suppressed = True
@@ -589,6 +592,7 @@ async def test_witness_precedes_allow_and_survives_admit_failure(lane, rig, sign
     with store._write_transaction() as db:
         [entry] = journal._claims(db, store._master_key).values()
         assert entry.witness == b"" and entry.screen_context and not entry.key
+        assert entry.screen_expires_at == NOW + 120
     if signed:
         intent = bridge.owner_release_admission(
             owner, projection.CONV, projection.MESSAGE, projection.EMPTY
@@ -600,10 +604,109 @@ async def test_witness_precedes_allow_and_survives_admit_failure(lane, rig, sign
     )
     endpoint.hub.admit_status = 200
     endpoint.hub.lost_response = False
+    if failure == "lost_response":
+        # The admitted projection, not a new allow, recovers an attached proof.
+        endpoint.now = NOW + 120
     assert (await run(retry=True))["action"] == "delivered"
     assert endpoint.runner.calls == endpoint.signed == len(set(endpoint.returns)) == 1
     assert len(endpoint.hub.admits) == (1 if failure == "lost_response" else 2)
     assert len(store.list()) == len(endpoint.attempts) == endpoint.saves == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("boundary", ["first", "refresh", "resend", "restart"])
+@pytest.mark.parametrize("offset", [119, 120])
+async def test_witness_deadline_at_allow_dispatch(lane, rig, monkeypatch, signed, boundary, offset):
+    from local_operator.team_bridge import screening_observation as obs
+
+    endpoint, store, _, run = lane
+    root, _, owner = rig
+    if signed:
+        endpoint.runner.reply = releases.NEW_WORK
+        assert (await run())["action"] == "hold"
+        releases._decide(root, owner, "deliver", body="")
+
+    # Let the real client initiate each attempt. A rejected stale POST is
+    # already too late, so count attempts at the transport, not only successes.
+    offsets = []
+    http, refresh, ack = (
+        endpoint.http,
+        endpoint.auth.ensure_oauth_fresh_or_raise,
+        journal._ack_screen,
+    )
+
+    def after_ack(*args, **kwargs):
+        ack(*args, **kwargs)
+        if boundary == "first":
+            endpoint.now += offset
+
+    async def after_refresh(*args, **kwargs):
+        result = await refresh(*args, **kwargs)
+        if kwargs["force"]:
+            endpoint.now += offset
+        return result
+
+    async def transport(req):
+        if req.url.path.endswith("/admit"):
+            offsets.append(endpoint.now - NOW)
+            if len(offsets) == 1:
+                if boundary == "refresh":
+                    return httpx.Response(401)
+                if boundary == "resend":
+                    assert obs.WIRE_KEY in json.loads(req.content)
+                    endpoint.now += offset
+                    return httpx.Response(400, json={"msg": "unsupported"})
+                if boundary == "restart":
+                    return httpx.Response(404, json={"msg": "unavailable"})
+        return await http(req)
+
+    if boundary == "resend":
+        monkeypatch.setattr(obs, "hub_accepts", lambda _: True)
+        monkeypatch.setattr(obs, "_REFUSED_UNTIL", {})
+    monkeypatch.setattr(endpoint, "http", transport)
+    monkeypatch.setattr(endpoint.auth, "ensure_oauth_fresh_or_raise", after_refresh)
+    monkeypatch.setattr(journal, "_ack_screen", after_ack)
+    result = await run(retry=signed)
+    if boundary == "restart":
+        assert result["action"] == "hold" and offsets == [0]
+        new = secrets.token_bytes(32)
+        keys.stage_master_key(root, new)
+        store.rotate(new)
+        keys.replace_master_key(root, new)
+        store = SecretStore(keys.load_master_key(root), root)
+        device = replace(endpoint.device, witness=transfer_screen.Witness(endpoint.sign))
+        endpoint.host = TransferHost(device, endpoint.host.registration)
+        endpoint.now += offset
+        result = await run(retry=True)
+    assert endpoint.now == NOW + offset
+    assert offsets == ([] if boundary == "first" else [0]) + ([offset] if offset < 120 else [])
+    assert endpoint.signed == len(endpoint.returns) == 1
+    assert result["action"] == ("delivered" if offset < 120 else "hold")
+    assert len(endpoint.attempts) == endpoint.saves == len(store.list()) == int(offset < 120)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_legacy_ack_without_deadline_never_authorizes_a_new_post(lane, admitted):
+    endpoint, store, _, run = lane
+    endpoint.hub.admit_status = 200 if admitted else 404
+    endpoint.hub.lost_response = admitted
+    assert (await run())["action"] == "hold"
+    # Re-seal the old context-only format under the real audit anchor. It is
+    # evidence for recovery only, not a reason to fetch or sign a replacement.
+    with store._write_transaction() as db:
+        claims = journal._claims(db, store._master_key)
+        [claim] = claims.values()
+        assert claim.screen_context and claim.screen_expires_at == NOW + 120
+        claims[claim.index] = replace(claim, admit=journal._SCREEN_ACK + claim.screen_context)
+        journal._write_claims(db, store._master_key, claims)
+    endpoint.hub.admit_status = 200
+    endpoint.hub.lost_response = False
+    assert (await run(retry=True))["action"] == ("delivered" if admitted else "hold")
+    assert len(endpoint.hub.admits) == endpoint.signed == len(endpoint.returns) == 1
+    assert len(endpoint.attempts) == endpoint.saves == len(store.list()) == int(admitted)
+    assert store.verify_audit()[0]
 
 
 @pytest.mark.asyncio
