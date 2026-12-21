@@ -4076,6 +4076,10 @@ class RuntimeServer:
         # ATTACH_MAX_CLIENTS attach clients. A single _writer could not carry
         # the phone bridge and a follower terminal at once.
         self._clients: dict[int, _ClientConn] = {}
+        # Only the optional early idle exit needs to exclude *raw* observers.
+        # Its decision runs on the session thread, registration on this one.
+        self._observer_lock = threading.Lock()
+        self._idle_exit_fence = False
         #: WHEN A DESKTOP ATTACHMENT WAS LAST HEARD FROM, across sockets.
         #:
         #: THE SESSION-SCOPED HALF OF THE ATTACH FACT (docs/design/
@@ -6511,7 +6515,13 @@ class RuntimeServer:
             relay_salt=relay_salt,
             device_certificate=device_certificate,
         )
-        self._clients[id(writer)] = conn
+        with self._observer_lock:
+            refused = kind == "attach" and self._idle_exit_fence
+            if not refused:
+                self._clients[id(writer)] = conn
+        if refused:
+            writer.close()
+            return
         # A terminal arriving flips ``detached`` (round 1, U2: it was computed
         # only inside a pending transition, so every session claimed a viewer
         # it might never have had). Cheap and de-duplicated — see
@@ -8657,8 +8667,15 @@ class RuntimeServer:
                 if conn.kind != "daemon" or id(conn.writer) not in self._clients:
                     pass
                 elif op == "watch":
-                    was_unwatched = self.phone_watchers == 0
-                    self.phone_watchers += 1
+                    with self._observer_lock:
+                        retiring = self._idle_exit_fence
+                        was_unwatched = self.phone_watchers == 0
+                        if not retiring:
+                            self.phone_watchers += 1
+                    if retiring:
+                        from local_operator.session.errors import RuntimeRetiring
+
+                        raise RuntimeRetiring()
                     if was_unwatched and conn.watch_gated_projections:
                         # Transition 0 -> 1: immediately push a fresh projection
                         # snapshot (op="projection", NOT "welcome", so daemon
@@ -9263,6 +9280,26 @@ class RuntimeServer:
         event = NoticeEvent(text=text, code=copy.code, params=dict(copy.params), kind="warning")
         self._enqueue_client_frame(conn, {"op": "event", "data": event.model_dump(mode="json")})
         conn.attachment_restore_notice = text
+
+    def _try_retire_unobserved(self, commit: Callable[[], bool]) -> bool:
+        """Reserve an observer-free exit across the session-loop latch.
+
+        Attach registration and a daemon's watch increment take the same lock.
+        Drops and unwatch can only remove observers. Never hold the lock across
+        a probe, the latch or an await: the serving loop must stay responsive.
+        """
+        with self._observer_lock:
+            if self._idle_exit_fence or self.phone_watchers or self._other_observers():
+                return False
+            self._idle_exit_fence = True
+        committed = False
+        try:
+            committed = commit()
+            return committed
+        finally:
+            if not committed:
+                with self._observer_lock:
+                    self._idle_exit_fence = False
 
     def _other_observers(self, leaving: _ClientConn | None = None) -> int:
         """Raw attach clients, excluding the one asking to leave if any.

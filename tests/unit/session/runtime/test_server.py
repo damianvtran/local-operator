@@ -1430,6 +1430,55 @@ async def test_dead_socket_leaves_the_registry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_unobserved_retirement_fences_attach_and_phone_until_refusal() -> None:
+    """Pause at the session-thread latch while the real serving loop admits clients."""
+    from local_operator.mobile.attach_client import AttachClient
+
+    runtime = RuntimeServer(FakeHandle(), kind="tui")
+    runtime.start()
+    desktop = AttachClient(lambda _: None, lambda _: None, surface="desktop")
+    entered, release = threading.Event(), threading.Event()
+
+    def refuse() -> bool:
+        entered.set()
+        assert release.wait(10), "serving loop blocked on the retirement latch"
+        return False
+
+    try:
+        record = await _wait_record()
+        reader, writer = await _dial(record)
+        retiring = asyncio.create_task(asyncio.to_thread(runtime._try_retire_unobserved, refuse))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            with pytest.raises(ConnectionError):
+                await desktop.connect(record, "s1")
+            assert runtime._other_observers() == 0
+            writer.write(b'{"op":"watch","req":1}\n')
+            await writer.drain()
+            await _until(reader, "error", 1)
+            assert runtime.phone_watchers == 0
+        finally:
+            release.set()
+            assert not await retiring
+
+        writer.write(b'{"op":"watch","req":2}\n')
+        await writer.drain()
+        await _until(reader, "ack", 2)
+        assert runtime.phone_watchers == 1
+        assert not runtime._try_retire_unobserved(lambda: True)
+        writer.write(b'{"op":"unwatch","req":3}\n')
+        await writer.drain()
+        await _until(reader, "ack", 3)
+        await desktop.connect(record, "s1")
+        assert runtime.attach_clients() == 0 and runtime._other_observers() == 1
+        assert not runtime._try_retire_unobserved(lambda: True)
+        writer.close()
+    finally:
+        await desktop.detach()
+        runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_watch_unwatch_accounting_and_floor() -> None:
     handle = FakeHandle()
     runtime = RuntimeServer(handle, kind="tui")

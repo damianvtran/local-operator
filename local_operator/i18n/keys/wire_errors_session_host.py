@@ -9,6 +9,10 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def dead_bootstrap() -> Msg:
+    return Msg("wire.errors.session_host.dead_bootstrap", {})
+
+
 def refused() -> Msg:
     return Msg("wire.errors.session_host.refused", {})
 

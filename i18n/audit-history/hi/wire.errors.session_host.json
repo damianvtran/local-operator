@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "wire.errors.session_host",
+  "history_sha256": "ab75658a5b091fac9665f0b65712dfa25bfd2fbdc70bcd2ec4a207ef3a15840b",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "wire.errors.session_host",
+      "source_sha256": "b3a13ca669eb5fe7a80457eef57f44bfdd4c19e673224635c718a066cff09190",
+      "target_sha256": "c4e70cd4f5b9ff2045bff0b43f7f4e793822937c5b8a66e772946d3692641f6a",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "dead_bootstrap: आप; वर्कर; danda and native shaping verified. Process lost macOS services; no worker this attempt; check prior work on resume, retry from another working terminal or app. 3 keys unchanged. Parity, CLI (196 cells), 40/60/80/120 wrap, pseudo, fallback OK."
+    }
+  ]
+}

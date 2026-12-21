@@ -283,6 +283,7 @@ def test_dead_local_bootstrap_fails_once_without_capture(host_route, monkeypatch
     with pytest.raises(RuntimeStartupError) as raised:
         _engage(tmp_path)
     assert raised.value.actionable.startswith("macos_bootstrap_dead: ")
+    assert "No worker started." in raised.value.actionable
     dead.assert_called_once()
     assert not list(tmp_path.glob("lop-runtime-*.log"))
 

@@ -1252,6 +1252,7 @@ def _release_dead_keep_alive(handle: Any, runtime: Any) -> bool:
             or handle._queued_asks_open is not False
             or handle._session._deferred_job_results
             or not callable(handle.begin_retire)
+            or not callable(runtime._try_retire_unobserved)
             or handle.is_busy() is not False
         ):
             return False
@@ -2206,16 +2207,6 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
                 deadline = time.monotonic() + window_s
                 idle_since = time.monotonic()
                 next_lru_check = time.monotonic() + KEEP_ALIVE_SCAN_S if lru_cap > 0 else None
-            # A fresh engage from elsewhere can restore service; another fork
-            # here cannot. Never trim the normal startup/job-delivery grace,
-            # including the grace after a viewer came and went between ticks.
-            if (
-                window_s > grace_s
-                and time.monotonic() - idle_since >= grace_s
-                and _release_dead_keep_alive(handle, runtime)
-            ):
-                dead_bootstrap = True
-                break
             if next_lru_check is not None and time.monotonic() >= next_lru_check:
                 next_lru_check = time.monotonic() + KEEP_ALIVE_SCAN_S
                 if _keep_alive_victim(runtime, lru_cap):
@@ -2231,11 +2222,34 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
                     )
                     preempted = True
                     break
+            # Only give up EXTRA warmth. Keep the ordinary absolute deadline
+            # on uncertainty, an undeliverable row or a refused early latch:
+            # unlike delivered work none of those starts another idle window.
+            now = time.monotonic()
+            if idle_since + grace_s <= now < deadline and _release_dead_keep_alive(handle, runtime):
+                queued = await _queued_work_arrived(handle, strict=True)
+                if queued or stop.is_set() or not _should_exit(handle, runtime):
+                    break
+                stamp = _warm_claim_at(runtime)
+                if stamp is not None and stamp != drawn_from:
+                    break  # a viewer came and went during inbox delivery
+                if queued is None:
+                    continue
+                # The inbox pass can yield, and admission runs on a separate
+                # loop. Recheck under the server's reservation before latching.
+                reserve = getattr(runtime, "_try_retire_unobserved")
+                dead_bootstrap = reserve(
+                    lambda: drawn_from == _warm_claim_at(runtime)
+                    and _release_dead_keep_alive(handle, runtime)
+                    and getattr(handle, "begin_retire")("idle-exit")
+                )
+                if dead_bootstrap:
+                    break
         else:
             drained = True
         if not (drained or preempted or requested or dead_bootstrap):
             continue
-        if not requested and await _queued_work_arrived(handle, strict=dead_bootstrap):
+        if not (requested or dead_bootstrap) and await _queued_work_arrived(handle):
             # A QUEUED MESSAGE IS WORK (PR #3447 QA Q1). An owner whose idle
             # clock ran out while it was stopped (SIGSTOP, a long system sleep)
             # wakes straight into this exit before its 1 s inbox watcher ticks,
@@ -2271,15 +2285,7 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
         # last turn row is 09:57:24 and whose ``error`` row was published at
         # 09:59:31 against the run that had already ended. The retirement is
         # still latched — the refusal and the log line need it.
-        # An inbox pass can yield. Recheck even the predicates the latch does
-        # not own (e.g. observers and a new claim) in the same step as it.
-        if dead_bootstrap and (
-            stop.is_set()
-            or drawn_from != _warm_claim_at(runtime)
-            or not _release_dead_keep_alive(handle, runtime)
-        ):
-            continue
-        if callable(begin_retire) and not begin_retire("idle-exit"):
+        if not dead_bootstrap and callable(begin_retire) and not begin_retire("idle-exit"):
             logger.info("session runtime: work arrived as the idle drain closed; keeping")
             continue
         # THE REASON NAMES THE TERM THAT ACTUALLY HELD; see ``_idle_exit_reason``.
@@ -6000,14 +6006,15 @@ LIVE_INBOX_POLL_S = 1.0
 LIVE_INBOX_RECHECK_S = 30.0
 
 
-async def _queued_work_arrived(handle: object, *, strict: bool = False) -> bool:
-    """One live inbox pass; only an optional early exit also defers on uncertainty."""
+async def _queued_work_arrived(handle: object, *, strict: bool = False) -> bool | None:
+    """True for delivery, False for no work, None to defer only an early exit."""
+    deferred = None if strict else False
     if not getattr(handle, "live_inbox_drain", False):
-        return strict
+        return deferred
     session = getattr(handle, "_session", None)
     directory = getattr(getattr(session, "transcript", None), "directory", None)
     if directory is None:
-        return strict
+        return deferred
     from local_operator.session.runtime.inbox import inbox_path
 
     try:
@@ -6017,17 +6024,17 @@ async def _queued_work_arrived(handle: object, *, strict: bool = False) -> bool:
     except FileNotFoundError:
         return False
     except OSError:
-        return strict
+        return deferred
     try:
         if await _drain_inbox_into(handle, live=True) > 0:
             return True
         # A deferred batch can report zero without consuming the rows.
-        return strict and path.stat().st_size > 0
+        return None if strict and path.stat().st_size > 0 else False
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — a failed pass must not keep a runtime resident
         if strict:
-            return True
+            return None
         logger.warning("pre-retire inbox pass failed; retiring anyway", exc_info=True)
         return False
 

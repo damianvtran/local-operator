@@ -1754,6 +1754,22 @@ def test_a_gone_root_parks_instead_of_fork_storming(
     assert standby._NEXT_AT[0] == pytest.approx(h.clock + standby.ROOT_PROBE_S)
 
 
+def test_dead_launcher_yields_slot_only_after_last_adoption(supervisor_harness: Any) -> None:
+    from local_operator import macos_disclaim
+
+    h = supervisor_harness(role=standby.SLOT_DAEMON)
+    assert standby._take_slot(h.root, standby.SLOT_DAEMON)
+    slot = (str(h.root), standby.SLOT_DAEMON)
+    h.monkeypatch.setattr(macos_disclaim, "bootstrap_port_dead", lambda: True)
+    spares = [h.place(standby._READY + _framed({"ok": True})) for _ in range(2)]
+    for index, (_, proc, _) in enumerate(spares):
+        adopted = standby.try_adopt(h.root, sys.executable, {}, h.root / "capture.log", None)
+        assert isinstance(adopted, standby.AdoptedRuntime) and adopted.pid == proc.pid
+        h.supervise()
+        assert (slot in standby._SLOTS) == (index == 0)
+        assert not proc.signals and not h.forked()
+
+
 def test_post_adoption_trio(supervisor_harness: Any) -> None:
     """D1: tracking cleared, replacement scheduled, adopted pid never signalled."""
     h = supervisor_harness()

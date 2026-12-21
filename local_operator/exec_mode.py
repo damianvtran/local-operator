@@ -1253,7 +1253,11 @@ def run_exec(command: str | None, args: ExecArgs) -> int:
             pass
         from local_operator.session.runtime.launch import RuntimeStartupError
 
-        print(f"exec failed: {RuntimeStartupError.dead_bootstrap()}", file=sys.stderr)
+        print(
+            # i18n: ignore stable prefix + dynamic payload
+            f"exec failed: {RuntimeStartupError.dead_bootstrap()}",
+            file=sys.stderr,
+        )
         return 1
 
     # Foreground, non-tty only: say what will happen before it does. The

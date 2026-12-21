@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "wire.errors.session_host",
+  "history_sha256": "0acfe0769ecf0e01b8d9e2c5c70731290a333dc178dfc16f3adc82363475b366",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "wire.errors.session_host",
+      "source_sha256": "b3a13ca669eb5fe7a80457eef57f44bfdd4c19e673224635c718a066cff09190",
+      "target_sha256": "66d55967bf4dc2c6dbca3d68dfe7d0f32e0c45867bc5322301270b6be68a36c6",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openai/gpt-6.3-astra",
+        "date": "2026-12-21",
+        "fallback": "none",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "dead_bootstrap: آپ; ورکر; RTL and macOS island verified. Process lost macOS services; no worker this attempt; check prior work on resume, retry from another working terminal or app. 3 keys unchanged. Parity, CLI (239 cells), 40/60/80/120 wrap, pseudo, fallback OK."
+    }
+  ]
+}

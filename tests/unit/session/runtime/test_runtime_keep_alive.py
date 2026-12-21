@@ -54,6 +54,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -392,6 +393,9 @@ def dead_owner(monkeypatch, tmp_path, keep_alive):
     runtime.phone_watchers = 0
     runtime._clients = {}
     runtime._other_observers = lambda: RuntimeServer._other_observers(runtime)
+    runtime._observer_lock = threading.Lock()
+    runtime._idle_exit_fence = False
+    runtime._try_retire_unobserved = RuntimeServer._try_retire_unobserved.__get__(runtime)
     handle: Any = FakeHandle()
     handle._updating = handle._retiring_cause = ""
     handle._queued_asks_open = handle._draining = handle._disposing = False
@@ -471,6 +475,7 @@ async def test_dead_bootstrap_preserves_grace_inbox_observers_and_latch(dead_own
     assert passes[0] - started >= 0.04
     assert len(passes) == 4  # inbox, late viewer, latch refusal, clean departure
     assert [call.args for call in handle.begin_retire.call_args_list] == [("idle-exit",)] * 2
+    assert runtime._idle_exit_fence  # a refusal released it; the successful retry held it
     assert stop.is_set() and handle.disposed and runtime.closed and not runtime.retiring
 
 
@@ -479,15 +484,61 @@ async def test_dead_bootstrap_keeps_deferred_inbox(dead_owner, monkeypatch, tmp_
     from local_operator.session.runtime.inbox import inbox_path
 
     handle, _ = dead_owner
-    assert not await child_mod._queued_work_arrived(handle, strict=True)
+    assert await child_mod._queued_work_arrived(handle, strict=True) is False
     inbox_path(tmp_path).write_bytes(b"pending")
 
     async def deferred(*args, **kwargs):
         return 0
 
     monkeypatch.setattr(child_mod, "_drain_inbox_into", deferred)
-    assert await child_mod._queued_work_arrived(handle, strict=True)
+    assert await child_mod._queued_work_arrived(handle, strict=True) is None
     assert not await child_mod._queued_work_arrived(handle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", ["peer", "unknown", "refusal"])
+async def test_dead_bootstrap_deferrals_keep_the_original_expiry(
+    dead_owner, monkeypatch, tmp_path, defer
+):
+    from local_operator.session.runtime.inbox import (
+        SOURCE_PEER,
+        InboxLine,
+        append_inbox,
+        peek_inbox,
+    )
+
+    handle, runtime = dead_owner
+    # One outer tick, then four ticks of warmth. Only the reaper's sleep
+    # advances this clock; inbox I/O and the event loop keep their real time.
+    ticks = 0
+
+    async def tick(_delay):
+        nonlocal ticks
+        ticks += 1
+        assert ticks <= 5, "an optional early exit redrew the ordinary window"
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(child_mod, "asyncio", Mock(wraps=asyncio, sleep=tick))
+    monkeypatch.setattr(child_mod, "time", Mock(wraps=time, monotonic=lambda: ticks))
+    monkeypatch.setenv("LOP_SESSION_GRACE_S", "1")
+    monkeypatch.setattr(child_mod, "_keep_alive_seconds", lambda: 4)
+    monkeypatch.setattr(child_mod, "_keep_alive_max", lambda: 0)
+    if defer == "peer":
+        # A pristine session cannot deliver this quiet row until the first turn.
+        row = InboxLine(text="quiet note", sender={"session_id": "peer"}, source=SOURCE_PEER)
+        assert append_inbox(tmp_path, row)
+    elif defer == "unknown":
+        handle.live_inbox_drain = False
+    else:
+        handle.begin_retire.side_effect = lambda cause: not runtime._idle_exit_fence
+
+    stop = asyncio.Event()
+    assert await _reaper(handle, runtime, stop)
+    assert ticks == 5 and stop.is_set() and runtime.closed
+    assert not runtime._idle_exit_fence
+    assert handle.begin_retire.call_count == (4 if defer == "refusal" else 1)
+    if defer == "peer":
+        assert [line.text for line in peek_inbox(tmp_path)] == ["quiet note"]
 
 
 @pytest.mark.asyncio

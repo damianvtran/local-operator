@@ -13,5 +13,10 @@
     "role": "error",
     "tone": "clear, factual and actionable",
     "note": "Shown to the person through AttachedSession._ensure_bound and other startup-error surfaces. No runtime was started: never imply reconnecting or an automatic retry. Preserve the literal path logs/session-host.log and product name Local Operator. Unsupported is permanent on this platform; unavailable may be temporary; refused requires inspecting the host log. No dynamic host detail is echoed."
+  },
+  "wire.errors.session_host.dead_bootstrap": {
+    "role": "error",
+    "tone": "clear, factual and actionable",
+    "note": "Shown when a macOS launcher cannot start a new worker, for fresh starts and resumes. No worker started on this attempt; earlier work may have run. Keep the instruction to check what ran before retrying a resume. Retry from a separate working terminal or app, not the affected process. Do not imply an existing session, automatic retry or a need to restart the computer. No placeholders or fixed width."
   }
 }

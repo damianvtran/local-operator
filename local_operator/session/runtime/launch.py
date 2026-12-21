@@ -1155,10 +1155,10 @@ class RuntimeStartupError(RuntimeError):
 
     @staticmethod
     def dead_bootstrap() -> "RuntimeStartupError":
-        from local_operator.i18n.keys.wire_errors_desktop import runtime_unreachable
+        from local_operator.i18n.keys import wire_errors_session_host as copy
         from local_operator.i18n.messages import render_resolved
 
-        reason = f"macos_bootstrap_dead: {render_resolved(runtime_unreachable())}"
+        reason = f"macos_bootstrap_dead: {render_resolved(copy.dead_bootstrap())}"
         return RuntimeStartupError(reason, actionable=reason)
 
 

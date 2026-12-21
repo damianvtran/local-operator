@@ -764,7 +764,15 @@ def _fill(root: Path, slot: str) -> None:
         from local_operator.macos_disclaim import bootstrap_port_dead
         from local_operator.paths import config_dir
 
-        if Path(root) != config_dir() or bootstrap_port_dead():
+        dead = bootstrap_port_dead()
+        if dead:
+            # An adoption may have consumed the last healthy spare. As on a
+            # failed spawn, yield the flock only when no other spare needs it.
+            with _LOCK:
+                empty = not _POOL
+            if empty:
+                _release_slot(root, slot)
+        if dead or Path(root) != config_dir():
             # The child inherits both the store and the bootstrap. Don't
             # claim a slot or schedule failed forks until both are usable.
             _push_deadline(ROOT_PROBE_S)
@@ -1042,7 +1050,7 @@ def _take_slot(root: Path, slot: str) -> bool:
 def _release_slot(root: Path, slot: str) -> None:
     """Give up this root's slot — a claim that produced no spare is a wasted slot.
 
-    Called when the spawn itself fails (round 3, m3-2) AND the pool is empty —
+    Called when a spawn fails or is impossible AND the pool is empty —
     the empty pool is where the rationale holds: a console that claims the root's
     slot and then cannot warm would hold it with nothing to offer, for the life
     of the process, since ``_SLOTS`` is per process and nothing else ever releases
