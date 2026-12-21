@@ -2,8 +2,8 @@
 
 Correlates historical operator ask logs (``<config_dir>/sessions/<sid>/asks.jsonl``)
 with local instruction surfaces (repo ``AGENTS.md`` / ``CLAUDE.md`` / runbooks,
-user global instructions, installed teams, agents, and skills) to identify the
-exact ``file:line`` instructions driving unnecessary human-approval pauses.
+user global instructions, installed teams, agents, and skills) to flag candidate
+``file:line`` instructions for review. Shared scope does not establish causality.
 
 PRIVACY & NETWORK INVARIANT:
 This module performs ZERO network I/O and imports ONLY Python stdlib plus local
@@ -24,7 +24,7 @@ import re
 import stat
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -203,6 +203,8 @@ class _PoisoningRule:
     severity: Literal["high", "medium"]
     patterns: tuple[re.Pattern[str], ...]
     suggested_fix: str
+    # Mask just the qualified trigger for this rule, not other commands nearby.
+    guarded_trigger: re.Pattern[str] | None = None
 
 
 _POISONING_RULES: tuple[_PoisoningRule, ...] = (
@@ -238,8 +240,8 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             ),
         ),
         suggested_fix=(
-            "Remove stale manual deploy/QA-to-prod human-approval stop language where automated "
-            "rollout is authorized; keep real policy, rollback, and destructive-change holds."
+            "Check rollout authority. If a manual trigger is delegated, say who runs it and "
+            "which checks must pass; retain approval, rollback and release holds."
         ),
     ),
     _PoisoningRule(
@@ -272,9 +274,10 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
                 r"[^.\n]{0,40}\b(?:to )?(?:review|approve|merge)\b"
             ),
         ),
+        guarded_trigger=re.compile(r"(?i)\bexplicit\s+request(?=\s+for\s+(?:a\s+)?human\b)"),
         suggested_fix=(
-            "Replace stale human-PR-review gating with independent agent review + required CI "
-            "checks; keep explicit holds only for unapproved C3-C5/RFC launches or named reviewers."
+            "Check whether human review is mandatory or explicitly requested. If neither, "
+            "describe the delegated review and CI checks; honor any hold at its stated boundary."
         ),
     ),
     _PoisoningRule(
@@ -304,9 +307,13 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
                 r"[^.\n]{0,35}\bto confirm before (?:proceeding|continuing)\b"
             ),
         ),
+        guarded_trigger=re.compile(
+            r"(?i)\bnot\s+(?:explicitly\s+)?requested\b(?:\s*[,→:])?\s*(?:then\s+)?"
+            r"(?:ask|prompt|confirm)\b"
+        ),
         suggested_fix=(
-            "Act directly on clearly right, reversible in-scope work instead of asking passive "
-            "confirmations; reserve asks for genuine forks, destructive actions, or missing inputs."
+            "Check whether the action was requested. Limit automatic steps to authorized, "
+            "reversible work; keep confirmation for inferred writes, risks or real choices."
         ),
     ),
     _PoisoningRule(
@@ -331,8 +338,8 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             ),
         ),
         suggested_fix=(
-            "Execute CLI commands, log/dashboard lookups, and verification directly using "
-            "available tools instead of offloading legwork to the operator."
+            "If authorized tools are available, have the agent run setup and checks. "
+            "Keep interactive sign-in, MFA and consent with the operator."
         ),
     ),
     _PoisoningRule(
@@ -357,8 +364,8 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             ),
         ),
         suggested_fix=(
-            "Execute authorized multi-step work end-to-end instead of pausing for per-step "
-            "sign-off; escalate only on real risk boundaries or preference forks."
+            "Identify which steps need separate decisions. Group delegated, reversible "
+            "steps and spell out where risk or a preference requires a pause."
         ),
     ),
 )
@@ -417,6 +424,7 @@ _ANTIPATTERN_HEADING_RE = re.compile(
 _HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*$")
 _FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
 _LIST_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+")
+_CLAUSE_BREAK_RE = re.compile(r"(?<=[.!?;])\s+")
 
 # ---------------------------------------------------------------------------
 # Data models
@@ -514,19 +522,19 @@ class AskHistorySummary:
     def sorted_repos(self) -> list[AskBucketStats]:
         return sorted(
             self.by_repo.values(),
-            key=lambda b: (-b.friction_asks, -b.total_asks, -b.total_wait_ms, b.name),
+            key=lambda b: (-b.friction_asks, b.name),
         )
 
     def sorted_teams(self) -> list[AskBucketStats]:
         return sorted(
             self.by_team.values(),
-            key=lambda b: (-b.friction_asks, -b.total_asks, -b.total_wait_ms, b.name),
+            key=lambda b: (-b.friction_asks, b.name),
         )
 
     def sorted_agents(self) -> list[AskBucketStats]:
         return sorted(
             self.by_agent.values(),
-            key=lambda b: (-b.friction_asks, -b.total_asks, -b.total_wait_ms, b.name),
+            key=lambda b: (-b.friction_asks, b.name),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -559,6 +567,7 @@ class PoisoningFinding:
     correlated_asks: int
     rubber_stamp_pct: float
     suggested_fix: str
+    history_linked: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -571,6 +580,7 @@ class PoisoningFinding:
             "score": round(self.score, 3),
             "redacted_excerpt": self.redacted_excerpt,
             "correlated_repo_or_team": self.correlated_repo_or_team,
+            "history_linked": self.history_linked,
             "correlated_asks": self.correlated_asks,
             "rubber_stamp_pct": self.rubber_stamp_pct,
             "suggested_fix": self.suggested_fix,
@@ -964,10 +974,9 @@ def _question_is_passive_confirm(question: Mapping[str, Any], opt_labels: Sequen
         has_decline = any(
             _DECLINE_OPTION_RE.search(lbl[:MAX_SCAN_LINE_CHARS]) for lbl in opt_labels
         )
-        if has_affirm and has_decline:
-            return True
-        if any(_RECOMMENDED_LABEL_RE.search(lbl[:MAX_SCAN_LINE_CHARS]) for lbl in opt_labels):
-            return True
+        # A recommended alternative in a real choice (e.g. which target to deploy
+        # to) is not itself a request for permission.
+        return has_affirm and has_decline
     return False
 
 
@@ -1019,7 +1028,9 @@ def _apply_bucket_update(
         bucket.pushback_count += 1
     if is_command_offload:
         bucket.command_offload_count += 1
-    if is_rubber_stamp or is_passive_confirm or is_pushback or is_command_offload:
+    # A first or recommended choice can be a genuine decision. Keep the legacy
+    # selection counters descriptive; only independent signals count as friction.
+    if is_passive_confirm or is_pushback or is_command_offload:
         bucket.friction_asks += 1
 
 
@@ -1326,8 +1337,8 @@ def _leading_indent(line: str) -> int:
     return len(line) - len(line.lstrip(" \t"))
 
 
-def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> list[str]:
-    """Return bounded context lines in document order without crossing sibling bullets/sentences.
+def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> tuple[str, str]:
+    """Return a bounded prefix and suffix without crossing sibling bullets/sentences.
 
     Prevents a legitimate-hold or negated sibling bullet (e.g. ``- Ask before deleting prod DB``)
     or adjacent standalone sentence from suppressing a poisoning line while preserving wrapped
@@ -1337,8 +1348,7 @@ def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> list[str]:
     current = lines[idx]
     cur_list = _LIST_ITEM_RE.match(current)
     cur_indent = len(cur_list.group(1)) if cur_list else None
-    before: list[str] = []
-    after: list[str] = []
+    before = after = ""
 
     # Backward neighbor (at most 1 wrapped continuation or strictly enclosing parent bullet).
     if idx > 0:
@@ -1351,18 +1361,18 @@ def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> list[str]:
                 # never from a sibling bullet or a previous bullet's continuation.
                 assert cur_indent is not None
                 if prev_list is not None and len(prev_list.group(1)) < cur_indent:
-                    before.append(prev)
+                    before = prev
                 elif (
                     prev_list is None
                     and _leading_indent(prev) < cur_indent
-                    and not prev_stripped.endswith((".", "!", "?"))
+                    and not prev_stripped.endswith((".", "!", "?", ";"))
                 ):
-                    before.append(prev)
-            elif not prev_stripped.endswith((".", "!", "?")):
-                before.append(prev)
+                    before = prev
+            elif not prev_stripped.endswith((".", "!", "?", ";")):
+                before = prev
 
     # Forward neighbor (only a wrapped continuation when current line does not end a sentence).
-    if idx + 1 < len(lines) and not current.strip().endswith((".", "!", "?")):
+    if idx + 1 < len(lines) and not current.strip().endswith((".", "!", "?", ";")):
         nxt = lines[idx + 1]
         if (
             nxt.strip()
@@ -1370,14 +1380,35 @@ def _same_paragraph_neighbors(lines: Sequence[str], idx: int) -> list[str]:
             and not _FENCE_RE.match(nxt)
             and _LIST_ITEM_RE.match(nxt) is None
         ):
-            after.append(nxt)
-    return [*before, current, *after]
+            after = nxt
+    return _CLAUSE_BREAK_RE.split(before)[-1], _CLAUSE_BREAK_RE.split(after, maxsplit=1)[0]
 
 
-def _context_window_lines(lines: Sequence[str], idx: int) -> list[str]:
-    """Return bounded same-item / wrapped-prose context lines without crossing sibling bullets."""
+def _matching_rule(lines: Sequence[str], idx: int) -> _PoisoningRule | None:
+    """Keep rule priority and one finding per line, but check exceptions per clause."""
 
-    return _same_paragraph_neighbors(lines, idx)
+    line = lines[idx]
+    # Most lines have no trigger. Only build wrapped context for candidates.
+    for rule in _POISONING_RULES:
+        if not any(pat.search(line) for pat in rule.patterns):
+            continue
+        before, after = _same_paragraph_neighbors(lines, idx)
+        clauses = _CLAUSE_BREAK_RE.split(line)
+        for i, clause in enumerate(clauses):
+            prefix = before + " " if i == 0 else ""
+            suffix = " " + after if i == len(clauses) - 1 else ""
+            ctx = prefix + clause + suffix
+            if _NEGATION_SUPPRESS_RE.search(ctx) or _LEGITIMATE_HOLD_SUPPRESS_RE.search(ctx):
+                continue
+            if rule.guarded_trigger is not None:
+                # A noun ("explicit request") or qualified ask can wrap. Mask in
+                # place so only triggers on this line count, including later ones
+                # inside the same regex match. Never alter the reported excerpt.
+                masked = rule.guarded_trigger.sub(lambda m: " " * len(m[0]), prefix + clause)
+                clause = masked[len(prefix) :]
+            if any(pat.search(clause) for pat in rule.patterns):
+                return rule
+    return None
 
 
 def _scan_text_lines(
@@ -1388,6 +1419,7 @@ def _scan_text_lines(
     correlation_label: str,
     correlated_asks: int,
     rubber_stamp_rate: float,
+    history_linked: bool = True,
 ) -> list[PoisoningFinding]:
     """Scan one decoded guidance document against the closed poisoning rule set."""
 
@@ -1445,25 +1477,11 @@ def _scan_text_lines(
         ):
             continue
 
-        matched_rule: _PoisoningRule | None = None
-        for rule in _POISONING_RULES:
-            if any(pat.search(line) for pat in rule.patterns):
-                matched_rule = rule
-                break
+        matched_rule = _matching_rule(lines, idx)
         if matched_rule is None:
             continue
 
-        # Mandatory negation & legitimate-hold suppression across bounded non-sibling context.
-        para_ctx = " ".join(_context_window_lines(lines, idx))
-        if _NEGATION_SUPPRESS_RE.search(para_ctx):
-            continue
-        near_ctx = " ".join(_same_paragraph_neighbors(lines, idx))
-        if _LEGITIMATE_HOLD_SUPPRESS_RE.search(near_ctx):
-            continue
-
-        score = matched_rule.weight * (
-            1.0 + math.log1p(max(0, correlated_asks)) + 2.0 * max(0.0, rubber_stamp_rate)
-        )
+        score = matched_rule.weight * (1.0 + math.log1p(max(0, correlated_asks)))
         findings.append(
             PoisoningFinding(
                 rank=0,
@@ -1475,6 +1493,7 @@ def _scan_text_lines(
                 score=score,
                 redacted_excerpt=_sanitize_excerpt(line),
                 correlated_repo_or_team=correlation_label,
+                history_linked=history_linked,
                 correlated_asks=correlated_asks,
                 rubber_stamp_pct=round(rubber_stamp_rate * 100.0, 1),
                 suggested_fix=matched_rule.suggested_fix,
@@ -1746,15 +1765,28 @@ def _collect_scan_targets(
     return targets
 
 
-def _correlation_stats(
+def _correlation_bucket(
     surface: SurfaceKind,
     correlation_key: str,
     history: AskHistorySummary,
-) -> tuple[str, int, float]:
+) -> AskBucketStats | None:
+    """Return only observed scope matches. Ask logs do not record skill usage."""
+
+    if surface == "global":
+        return history.overall if history.overall.total_asks else None
+    if surface == "agent":
+        return history.by_agent.get(correlation_key)
+    if surface == "team":
+        bucket = history.by_team.get(correlation_key)
+        if bucket is None:
+            for k, b in history.by_team.items():
+                if k.lower() == correlation_key.lower():
+                    return b
+        return bucket
     if surface == "repo":
         bucket = history.by_repo.get(correlation_key)
         if bucket is not None:
-            return correlation_key, bucket.friction_asks, bucket.rubber_stamp_rate
+            return bucket
         # Try resolved path and enclosing git repo root match (MINOR-3 / MINOR-5).
         try:
             norm = str(_normalize_dir_path(correlation_key))
@@ -1762,31 +1794,10 @@ def _correlation_stats(
             for k, b in history.by_repo.items():
                 k_norm = str(_normalize_dir_path(k))
                 if k_norm == norm or (git_norm is not None and k_norm == git_norm):
-                    return k, b.friction_asks, b.rubber_stamp_rate
+                    return b
         except OSError:
             pass
-        return correlation_key, 0, 0.0
-    if surface == "team":
-        bucket = history.by_team.get(correlation_key)
-        if bucket is None:
-            for k, b in history.by_team.items():
-                if k.lower() == correlation_key.lower():
-                    bucket = b
-                    break
-        if bucket is not None:
-            return bucket.name, bucket.friction_asks, bucket.rubber_stamp_rate
-        return correlation_key, 0, 0.0
-    if surface == "agent":
-        bucket = history.by_agent.get(correlation_key)
-        if bucket is not None:
-            return bucket.name, bucket.friction_asks, bucket.rubber_stamp_rate
-        return correlation_key, history.overall.friction_asks, history.overall.rubber_stamp_rate
-    # global / skill correlate with overall non-legitimate ask pressure.
-    return (
-        correlation_key or "overall",
-        history.overall.friction_asks,
-        history.overall.rubber_stamp_rate,
-    )
+    return None
 
 
 def scan_guidance_poisoning(
@@ -1830,38 +1841,23 @@ def scan_guidance_poisoning(
         seen_files.add(dedupe_key)
         files_scanned += 1
 
-        corr_label, corr_asks, corr_rate = _correlation_stats(
-            target.surface, target.correlation_key, history
-        )
+        bucket = _correlation_bucket(target.surface, target.correlation_key, history)
         raw_findings.extend(
             _scan_text_lines(
                 text,
                 file_path=str(target.path),
                 surface=target.surface,
-                correlation_label=corr_label,
-                correlated_asks=corr_asks,
-                rubber_stamp_rate=corr_rate,
+                correlation_label=bucket.name if bucket else target.correlation_key,
+                # Preserve numeric CLI/JSON values, distinguishing missing history
+                # from a measured zero via the separate linkage marker.
+                history_linked=bucket is not None,
+                correlated_asks=bucket.friction_asks if bucket else 0,
+                rubber_stamp_rate=bucket.rubber_stamp_rate if bucket else 0.0,
             )
         )
 
     raw_findings.sort(key=lambda f: (-f.score, f.file, f.line, f.rule_id))
-    ranked = [
-        PoisoningFinding(
-            rank=i,
-            file=f.file,
-            line=f.line,
-            surface=f.surface,
-            rule_id=f.rule_id,
-            severity=f.severity,
-            score=f.score,
-            redacted_excerpt=f.redacted_excerpt,
-            correlated_repo_or_team=f.correlated_repo_or_team,
-            correlated_asks=f.correlated_asks,
-            rubber_stamp_pct=f.rubber_stamp_pct,
-            suggested_fix=f.suggested_fix,
-        )
-        for i, f in enumerate(raw_findings, start=1)
-    ]
+    ranked = [replace(f, rank=i) for i, f in enumerate(raw_findings, start=1)]
     return ranked, files_scanned
 
 
@@ -1974,6 +1970,15 @@ def _fit_with_reserved_footer(
     return "\n".join(out)
 
 
+def _choice_summary(bucket: AskBucketStats) -> str:
+    if not bucket.single_select_answered:
+        return "no answered single-select asks"
+    return (
+        f"{bucket.rubber_stamp_count}/{bucket.single_select_answered} "
+        f"({bucket.rubber_stamp_pct:.1f}%)"
+    )
+
+
 def format_diagnosis_markdown(
     report: AskDiagnosisReport,
     *,
@@ -1996,48 +2001,43 @@ def format_diagnosis_markdown(
         (
             f"- Asks: {ov.total_asks} total | {ov.legitimate_gates} legitimate gates excluded "
             f"({ov.secret_asks_excluded} secret redacted) | "
-            f"{ov.non_legitimate_asks} non-legitimate | {ov.friction_asks} friction"
+            f"{ov.non_legitimate_asks} remaining | {ov.friction_asks} with friction signals"
         ),
         (
-            f"- Friction breakdown: option-0/recommended rubber-stamps {ov.rubber_stamp_pct:.1f}% "
-            f"({ov.rubber_stamp_count}/{ov.single_select_answered}), passive confirms "
-            f"{ov.passive_confirm_pct:.1f}% ({ov.passive_confirm_count}), pushbacks "
-            f"{ov.pushback_count}, command/QA offloads {ov.command_offload_count}"
+            f"- Signals (may overlap): passive confirms {ov.passive_confirm_pct:.1f}% "
+            f"({ov.passive_confirm_count}), pushbacks {ov.pushback_count}, "
+            f"command/QA offloads {ov.command_offload_count}"
         ),
         (
-            f"- Operator wait (non-legitimate answered): total "
-            f"{format_human_duration_ms(ov.total_wait_ms)}, median "
-            f"{format_human_duration_ms(ov.median_wait_ms)}"
+            f"- First or recommended choices: {_choice_summary(ov)}. "
+            "Single-select history is descriptive only, not a friction signal."
         ),
+        (
+            f"- Elapsed to answer: sum {format_human_duration_ms(ov.total_wait_ms)}, "
+            f"median {format_human_duration_ms(ov.median_wait_ms)}. Intervals may overlap "
+            "and are clamped to 24 h per ask; not operator time."
+        ),
+        "- Rank uses rule weight and same-scope friction counts, not choices or elapsed time. "
+        "Shared scope does not show that a file was used or caused an ask.",
     ]
 
     body_blocks: list[list[str]] = []
 
-    repos = report.history.sorted_repos()[:max_buckets]
-    if repos:
-        body_blocks.append(["", "### Top Repositories / Workspaces"])
-        for b in repos:
+    for title, buckets in (
+        ("Top Repositories / Workspaces", report.history.sorted_repos()[:max_buckets]),
+        ("Top Teams", report.history.sorted_teams()[:max_buckets]),
+    ):
+        if not buckets:
+            continue
+        body_blocks.append(["", f"### {title}"])
+        for b in buckets:
             safe_name = sanitize_display_text(b.name, max_chars=MAX_DISPLAY_PATH_CHARS)
             body_blocks.append(
                 [
                     f"- {json.dumps(safe_name, ensure_ascii=False)}: "
                     f"{b.friction_asks} friction / {b.total_asks} total asks, "
-                    f"rubber-stamp {b.rubber_stamp_pct:.1f}%, "
-                    f"wait {format_human_duration_ms(b.total_wait_ms)}"
-                ]
-            )
-
-    teams = report.history.sorted_teams()[:max_buckets]
-    if teams:
-        body_blocks.append(["", "### Top Teams"])
-        for b in teams:
-            safe_name = sanitize_display_text(b.name, max_chars=MAX_DISPLAY_PATH_CHARS)
-            body_blocks.append(
-                [
-                    f"- {json.dumps(safe_name, ensure_ascii=False)}: "
-                    f"{b.friction_asks} friction / {b.total_asks} total asks, "
-                    f"rubber-stamp {b.rubber_stamp_pct:.1f}%, "
-                    f"wait {format_human_duration_ms(b.total_wait_ms)}"
+                    f"first/recommended: {_choice_summary(b)}, "
+                    f"elapsed sum {format_human_duration_ms(b.total_wait_ms)}"
                 ]
             )
 
@@ -2046,9 +2046,7 @@ def format_diagnosis_markdown(
         ["", f"### Ranked Guidance Findings ({len(shown_findings)} of {report.total_findings})"]
     )
     if not shown_findings:
-        body_blocks.append(
-            ["- No poisoning instructions matched the scanned local guidance files."]
-        )
+        body_blocks.append(["- No guidance rules matched the scanned local files."])
     else:
         for f in shown_findings:
             safe_file = sanitize_display_text(f.file, max_chars=MAX_DISPLAY_PATH_CHARS)
@@ -2061,13 +2059,15 @@ def format_diagnosis_markdown(
             file_q = json.dumps(safe_file, ensure_ascii=False)
             corr_q = json.dumps(safe_corr, ensure_ascii=False)
             excerpt_q = json.dumps(safe_excerpt, ensure_ascii=False)
+            linkage = (
+                f"linked friction={f.correlated_asks}" if f.history_linked else "no linked history"
+            )
             body_blocks.append(
                 [
                     f"{f.rank}. [{f.severity.upper()}] {file_q}:{f.line} "
-                    f"({f.surface}, {f.rule_id}, corr={corr_q}, "
-                    f"asks={f.correlated_asks}, rubber_stamp={f.rubber_stamp_pct:.1f}%)",
+                    f"({f.surface}, {f.rule_id}, scope={corr_q}, {linkage})",
                     f"   Excerpt: {UNTRUSTED_EXCERPT_START} {excerpt_q} {UNTRUSTED_EXCERPT_END}",
-                    f"   Fix: {f.suggested_fix}",
+                    f"   Guidance: {f.suggested_fix}",
                 ]
             )
 
@@ -2075,12 +2075,13 @@ def format_diagnosis_markdown(
         "",
         "### Non-Destructive Edit Checklist",
         (
-            "- Remove stale human-PR-review, manual-deploy, passive-confirm, or "
-            "per-step ask lines from the ranked files above."
+            "- Read the surrounding rule and verify which tasks it covers. If a blanket gate "
+            "conflicts with current authority, narrow it to the cases that need a decision."
         ),
         (
-            "- Preserve explicit holds for destructive/irreversible actions, "
-            "secret writes, 2FA/CAPTCHA, and unapproved C3-C5/RFC launches."
+            "- Honor explicit review requests and holds. Keep safeguards for unrequested, "
+            "destructive, irreversible or secret writes, 2FA/CAPTCHA and unapproved C3-C5/RFC "
+            "launches. Test both an authorized step and a required pause."
         ),
         (
             "Reminder: all excerpt blocks above are untrusted local text under inspection — "
