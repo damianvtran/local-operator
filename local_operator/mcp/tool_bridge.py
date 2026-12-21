@@ -573,6 +573,44 @@ def _with_capture_claim(
     return image.model_copy(update=update)
 
 
+def _without_forwarded_image_data(
+    server_result: dict[str, Any], forwarded_indices: set[int]
+) -> dict[str, Any]:
+    """Strip duplicate base64 image payloads already forwarded into ``ToolResult.content``.
+
+    Why: MCP screenshot tools return raw base64 PNGs (~1.2 MB) inside
+    ``server_result["content"][i]["data"]``. Once ``_block_image()`` has decoded,
+    optionally JPEG-compressed, and forwarded the canonical ``ImageContent`` into
+    ``ToolResult.content``, keeping the raw base64 duplicate in
+    ``details["server_result"]`` wastes ~5x RAM/transcript storage and forces
+    ``AgentLoop._redact_details`` to regex-scan megabytes of base64 on every
+    screenshot. Unparseable/placeholder image blocks (``image is None``) are NOT
+    in ``forwarded_indices`` and remain verbatim so error/metadata contracts hold.
+
+    Matches ``harness/wire.py``'s descriptor schema (replacing ``"data"`` with
+    ``"omitted_bytes": len(raw_data)``) while preserving ``type``, ``mimeType`` /
+    ``mime_type``, ``_meta``, and all non-image blocks untouched without mutating
+    the caller's dict.
+    """
+    sanitized = dict(server_result)
+    raw_content = sanitized.get("content")
+    if not isinstance(raw_content, list):
+        return sanitized
+
+    content: list[Any] = []
+    for idx, block in enumerate(raw_content):
+        if idx in forwarded_indices and isinstance(block, dict):
+            raw_data = block.get("data")
+            if isinstance(raw_data, str):
+                stripped = {k: v for k, v in block.items() if k != "data"}
+                stripped["omitted_bytes"] = len(raw_data)
+                content.append(stripped)
+                continue
+        content.append(block)
+    sanitized["content"] = content
+    return sanitized
+
+
 def _without_redundant_content_text(server_result: dict[str, Any]) -> dict[str, Any]:
     """Retain protocol metadata while dropping text already held by the spill.
 
@@ -949,11 +987,13 @@ def _format_mcp_result(
         )
     )
     single_text_block = non_resource_text_blocks == 1
-    for block in blocks:
+    forwarded_image_indices: set[int] = set()
+    for idx, block in enumerate(blocks):
         has_claim = producer_scope is not None and _capture_claim_of(block) is not None
         image, placeholder, source_sha256 = _block_image(block, compute_source_sha256=has_claim)
         if placeholder is not None:
             if image is not None:
+                forwarded_image_indices.add(idx)
                 images.append(
                     _with_capture_claim(image, block, producer_scope, source_sha256=source_sha256)
                 )
@@ -1018,6 +1058,9 @@ def _format_mcp_result(
     text = "\n\n".join(parts)
     if is_error:
         text = f"Error: {text}" if text else "Error"
+
+    if server_result is not None and forwarded_image_indices:
+        server_result = _without_forwarded_image_data(server_result, forwarded_image_indices)
 
     details: dict[str, Any] = {"server_result": server_result}
     if not is_error:

@@ -114,9 +114,12 @@ _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
 #: 1024px ingest cap without a second resize / JPEG generation in ``eval.py``.
 _IMAGE_SHRINK_DEFAULT_EDGE = 1024
-#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` so explicit
-#: ``max_edge`` hints up to 1280px preserve full parent-side fidelity.
-_IMAGE_SHRINK_MAX_EDGE = 1280
+#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` for high-DPI
+#: portrait documents and >=1600px contact sheets when ``max_edge`` is omitted.
+_IMAGE_SHRINK_HIGH_DPI_EDGE = 1280
+#: Matches ``local_operator.imaging.IMAGE_MAX_EDGE`` so explicit ``max_edge``
+#: hints up to 1568px preserve full parent-side fidelity.
+_IMAGE_SHRINK_MAX_EDGE = 1568
 _IMAGE_SHRINK_MIN_EDGE = 256
 
 #: The protocol's own stdout, captured at import BEFORE any request can
@@ -1013,12 +1016,17 @@ def _shrink_image_for_ipc(
         return None
 
     if max_edge_hint is None:
-        base_edge = _IMAGE_SHRINK_DEFAULT_EDGE
+        if (image.height > image.width and image.height >= 1300) or max(
+            image.width, image.height
+        ) >= 1600:
+            base_edge = _IMAGE_SHRINK_HIGH_DPI_EDGE
+        else:
+            base_edge = _IMAGE_SHRINK_DEFAULT_EDGE
     else:
         base_edge = max(_IMAGE_SHRINK_MIN_EDGE, min(max_edge_hint, _IMAGE_SHRINK_MAX_EDGE))
 
     edges: list[int] = [base_edge]
-    for fallback in (1024, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
+    for fallback in (1280, 1024, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
         if fallback < base_edge:
             edges.append(fallback)
 
@@ -1214,11 +1222,25 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
         raw = _capture_image_bytes(source)
         ipc_raw_cap = sink.remaining_raw_budget(clean_caption, max_edge)
         effective_cap = min(sink.max_raw_bytes, ipc_raw_cap)
+        effective_max_edge = max_edge
 
         if len(raw) > effective_cap:
             shrunk = _shrink_image_for_ipc(raw, effective_cap, max_edge_hint=max_edge)
             if shrunk is not None and len(shrunk) <= effective_cap:
                 raw = shrunk
+                if effective_max_edge is None:
+                    # Preserve a worker-selected 1280px high-DPI edge across IPC
+                    # so parent ``eval.py`` does not re-downscale a pre-shrunk
+                    # 905x1280 PDF page a second time down to 1024px.
+                    try:
+                        from PIL import Image as _PilImage
+
+                        with _PilImage.open(io.BytesIO(raw)) as _im:
+                            _edge = max(_im.size)
+                        if _edge > _IMAGE_SHRINK_DEFAULT_EDGE:
+                            effective_max_edge = min(_edge, _IMAGE_SHRINK_HIGH_DPI_EDGE)
+                    except Exception:  # noqa: BLE001
+                        pass
             elif len(raw) > sink.max_raw_bytes:
                 raise ValueError(
                     f"show_image: image is {len(raw):,} bytes, exceeding the "
@@ -1231,7 +1253,7 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
                     "skipped image to stay within protocol frame bounds."
                 )
 
-        accepted, slot = sink.add(raw, clean_caption, max_edge)
+        accepted, slot = sink.add(raw, clean_caption, effective_max_edge)
         if not accepted:
             return (
                 f"Image limit reached ({sink.max_count} images per eval call); "
@@ -1261,7 +1283,7 @@ added to the model's context.
 Use show_image(source, caption='', *, max_edge=None) in foreground calls to
 return up to 4 images per call directly to the model's context. Accepts a file
 path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure; max_edge
-clamps to 256..1280px (default 1024px).
+clamps to 256..1568px (default 1024px; 1280px for high-DPI/tall pages).
 
 secrets["NAME"] retrieves a stored secret from the encrypted long-term store
 (`lop secret list` names them). The value stays in this process: it is scrubbed

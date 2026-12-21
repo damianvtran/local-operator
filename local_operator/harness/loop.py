@@ -29,6 +29,7 @@ import logging
 import os
 import posixpath
 import re
+import struct
 import sys
 import time
 import unicodedata
@@ -173,7 +174,7 @@ from local_operator.incidents import (
     REASONING_ECHO_MARKERS,
 )
 from local_operator.model.effort import real_rungs
-from local_operator.redaction_shapes import redaction_scope
+from local_operator.redaction_shapes import credential_forms, redaction_scope
 from local_operator.tools import diff_archive
 from local_operator.tools.diff_archive import DIFF_FULL_KEY
 from local_operator.tools.diff_limits import DIFF_WITHHELD_TEXT
@@ -421,6 +422,141 @@ def _is_content_string(value: str) -> bool:
     return "=" in value or ":" in value or any(char.isspace() for char in value)
 
 
+#: Minimum base64 payload length for skipping text-secret regex scanning on a
+#: verified image block inside ``details`` (e.g. legacy/third-party MCP
+#: ``server_result`` payloads). Mirrors ``_redact_content``, which already
+#: excludes ``ImageContent`` from secret-shape regexes, while keeping short
+#: strings and spoofed payloads under full secret scanning.
+_IMAGE_DATA_REDACTION_SKIP_MIN_CHARS = 4096
+#: Strict single-line base64 body bytes (NO whitespace, NO ``\r``/``\n``, NO ``=``).
+_BASE64_STRICT_BODY_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+#: Exact 12-byte PNG ``IEND`` trailer chunk (length 0 + ``IEND`` + CRC32).
+_PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+#: Valid BMP DIB header sizes (BITMAPCOREHEADER..BITMAPV5HEADER).
+_BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 108, 124})
+#: Fast C-level prefilter prefixes for every shape in ``redaction_shapes.CREDENTIAL_SHAPES``
+#: that can match inside pure single-line base64 (``[A-Za-z0-9+/]+={0,2}``).
+_BASE64_SHAPE_PREFIXES = ("AKIA", "ASIA", "AIza", "whsec", "shpat", "shpss", "githubpat")
+#: Boundary-anchored check for base64-alphabet credential shapes (AWS access key IDs,
+#: Google API keys, underscore-free vendor tokens, separator-free GitHub PATs).
+_BASE64_SHAPE_RE = re.compile(
+    r"\b(?:A(?:KIA|SIA)[0-9A-Z]+\b"
+    r"|AIza[0-9A-Za-z]{20,}\b"
+    r"|(?:whsec|shpat|shpss)[A-Za-z0-9+/=]{8,}(?![A-Za-z0-9.])"
+    r"|githubpat[A-Za-z0-9]{19,}\b)"
+)
+#: Pure base64 character set (including trailing ``=``) used to pre-filter
+#: exact-value ``credential_forms`` that could possibly appear inside a verified
+#: single-line base64 image string.
+_BASE64_CHAR_BYTES = _BASE64_STRICT_BODY_BYTES + b"="
+
+
+def _is_image_block_dict(value: Mapping[str, Any]) -> bool:
+    """Return True when ``value`` is an MCP/wire image content dict."""
+    if value.get("type") != "image":
+        return False
+    mime = str(value.get("mimeType") or value.get("mime_type") or "").strip().lower()
+    return mime.startswith("image/")
+
+
+def _is_magic_verified_base64_image(data: str) -> bool:
+    """Return True iff ``data`` is >=4 KiB strict single-line base64 with verified image framing.
+
+    Enforces ``len(data) % 4 == 0`` and strict single-line ASCII base64 (no embedded
+    ``\\r``/``\\n``/whitespace/mid-body ``=``) matching ``tool_bridge._block_image()``,
+    verifies BOTH header magic AND container trailer/declared byte length in O(1)
+    (PNG ``IEND`` chunk, JPEG ``EOI``, GIF trailer, WEBP RIFF size, BMP ``bfSize`` +
+    DIB header size), and fails closed if any base64-alphabet credential shape
+    (``AKIA``/``ASIA``/``AIza``/``whsec``/``shpat``/``shpss``/``githubpat``) appears
+    at a word boundary inside ``data``.
+    """
+    if len(data) < _IMAGE_DATA_REDACTION_SKIP_MIN_CHARS or len(data) % 4 != 0:
+        return False
+    if data.endswith("=="):
+        pad_len = 2
+    elif data.endswith("="):
+        pad_len = 1
+    else:
+        pad_len = 0
+    # Fast O(1) prefix + tail decode so spoofed or truncated payloads reject in microseconds.
+    try:
+        header = base64.b64decode(data[:64], validate=True)
+        tail = base64.b64decode(data[-64:], validate=True)
+    except (ValueError, TypeError):
+        return False
+    decoded_len = (len(data) // 4) * 3 - pad_len
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        if not tail.endswith(_PNG_IEND_CHUNK):
+            return False
+    elif header.startswith(b"\xff\xd8\xff"):
+        if not tail.endswith(b"\xff\xd9"):
+            return False
+    elif header.startswith((b"GIF87a", b"GIF89a")):
+        if not tail.endswith(b"\x3b"):
+            return False
+    elif len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        if struct.unpack("<I", header[4:8])[0] + 8 != decoded_len:
+            return False
+    elif len(header) >= 18 and header[:2] == b"BM":
+        if (
+            struct.unpack("<I", header[2:6])[0] != decoded_len
+            or struct.unpack("<I", header[14:18])[0] not in _BMP_DIB_HEADER_SIZES
+        ):
+            return False
+    else:
+        return False
+    body = data[:-pad_len] if pad_len else data
+    if not body or not body.isascii():
+        return False
+    # Pure-C single-pass strict charset check (~2.5 ms on 1.5 MB): forbids embedded
+    # newlines, spaces, '=', '-', '_', ':' anywhere in the payload.
+    if body.encode("ascii").translate(None, _BASE64_STRICT_BODY_BYTES):
+        return False
+    # Fail closed if any base64-alphabet credential shape appears inside the payload
+    # so the full shape redactor still scrubs it.
+    if any(pfx in data for pfx in _BASE64_SHAPE_PREFIXES) and _BASE64_SHAPE_RE.search(data):
+        return False
+    return True
+
+
+def _extract_registered_redaction_values(
+    redact: Callable[[str], str],
+) -> tuple[str, ...] | None:
+    """Extract registered exact-value secrets when ``redact`` is store-backed, else ``None``.
+
+    Supports ``VariableStore.redact`` directly and ``Session._redact_tool_result_text``
+    (via ``owner._variables``). Returns ``None`` for opaque callables so callers fail
+    closed into ``redaction_scope("values")`` rather than skipping unknown secret sets.
+    """
+    owner = getattr(redact, "__self__", None)
+    if owner is None:
+        return None
+    getter = getattr(owner, "redaction_values", None)
+    if not callable(getter):
+        store = getattr(owner, "_variables", None)
+        getter = getattr(store, "redaction_values", None) if store is not None else None
+    if not callable(getter):
+        return None
+    raw_values = getter()
+    if not isinstance(raw_values, Iterable):
+        return None
+    return tuple(val for val in raw_values if isinstance(val, str) and val)
+
+
+def _base64_compatible_secret_forms(values: Sequence[str]) -> tuple[str, ...]:
+    """Return ``credential_forms`` entries that can occur inside pure ``[A-Za-z0-9+/=]``."""
+    forms: list[str] = []
+    seen: set[str] = set()
+    for secret in values:
+        for form in credential_forms(secret):
+            if form in seen or not form.isascii():
+                continue
+            if not form.encode("ascii").translate(None, _BASE64_CHAR_BYTES):
+                seen.add(form)
+                forms.append(form)
+    return tuple(forms)
+
+
 def _redact_nested_strings(
     value: Any, redact: Callable[[str], str], *, content_only: bool = False
 ) -> Any:
@@ -441,25 +577,58 @@ def _redact_nested_strings(
     command output, URLs and ``KEY=value`` lines (where a credential actually
     travels in details: ``rows``, ``text``, ``prompt``) get the full pass.
     """
-    if isinstance(value, str):
-        if not value:
-            return value
-        if content_only and not _is_content_string(value):
+    registered_values = _extract_registered_redaction_values(redact)
+    b64_secret_forms: tuple[str, ...] | None = (
+        _base64_compatible_secret_forms(registered_values)
+        if registered_values is not None
+        else None
+    )
+
+    def _redact_verified_image_data(item: str) -> str:
+        # Store-backed redactor: check every base64-compatible form of every
+        # registered secret in C (~0-10 ms on 1.5 MB) and skip ``redact()``
+        # ONLY when none is present. If any form appears, fall through to
+        # ``redact()`` so the exact-value mask runs. For opaque custom
+        # redactors (``b64_secret_forms is None``), fail closed via
+        # ``redaction_scope("values")`` so registered secrets never bypass.
+        if b64_secret_forms is not None:
+            if not any(form in item for form in b64_secret_forms):
+                return item
             with redaction_scope("values"):
-                return redact(value)
-        return redact(value)
-    if isinstance(value, dict):
-        return {
-            key: _redact_nested_strings(item, redact, content_only=content_only)
-            for key, item in value.items()
-        }
-    if isinstance(value, tuple):
-        return tuple(
-            _redact_nested_strings(item, redact, content_only=content_only) for item in value
-        )
-    if isinstance(value, list):
-        return [_redact_nested_strings(item, redact, content_only=content_only) for item in value]
-    return value
+                return redact(item)
+        with redaction_scope("values"):
+            return redact(item)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            if not node:
+                return node
+            if content_only and not _is_content_string(node):
+                with redaction_scope("values"):
+                    return redact(node)
+            return redact(node)
+        if isinstance(node, dict):
+            skip_image_data = _is_image_block_dict(node)
+            return {
+                key: (
+                    _redact_verified_image_data(item)
+                    if (
+                        skip_image_data
+                        and key == "data"
+                        and isinstance(item, str)
+                        and _is_magic_verified_base64_image(item)
+                    )
+                    else _walk(item)
+                )
+                for key, item in node.items()
+            }
+        if isinstance(node, tuple):
+            return tuple(_walk(item) for item in node)
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        return node
+
+    return _walk(value)
 
 
 #: Shortest string that can carry anything the redactor masks (a registered
@@ -926,11 +1095,15 @@ NO_PROGRESS_MAX_PERIOD = 3
 # non-destructive appended user injections (zero prefix wipe) and capped per
 # run while leaving hard-abort limits conservative.
 VISUAL_STAGNATION_WARNING = 6
-MAX_VISUAL_STAGNATION_NUDGES = 2
+MAX_VISUAL_STAGNATION_NUDGES = 3
 VISUAL_OSCILLATION_WINDOW = 10
 VISUAL_OSCILLATION_MAX_STATES = 2
 VISUAL_OSCILLATION_MIN_TRANSITIONS = 5
 MAX_VISUAL_OSCILLATION_NUDGES = 2
+#: Consecutive single-action GUI turns before emitting a concise batching nudge
+#: (at most once per run/turn, zero prefix wipe via ``RENDERED_INJECTION_KEY``).
+GUI_SINGLE_ACTION_BATCH_WARNING = 12
+MAX_GUI_BATCHING_NUDGES = 1
 SLEEP_POLL_WARNING = 4
 #: Threshold (seconds) above which consecutive compound ``sleep`` polling turns
 #: trigger an earlier pivot nudge (at :data:`LONG_SLEEP_POLL_WARNING` turns).
@@ -1072,6 +1245,19 @@ VISUAL_STAGNATION_PIVOT_PROMPT = (
     "Stop repeating this GUI sequence; inspect the root blocker via "
     "shell/accessibility tree, try a different mechanism, or switch "
     "to a direct programmatic approach."
+)
+VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT = (
+    f"{VISUAL_STAGNATION_PIVOT_PROMPT} "
+    "Verify exact coordinates via `ui_tree`/`inspect_region`, try "
+    "keyboard/menu shortcuts, or inspect the underlying app/DOM/file "
+    "directly rather than repeating the same failed drag/click or giving up."
+)
+GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT = (
+    "Efficiency note: you ran 12+ consecutive single-action GUI steps. "
+    "Batch predictable UI sequences (scroll+click, drag, typing, multi-key "
+    "or pan steps) into a single multi-action call where your GUI tool "
+    "supports it (e.g. one `actions` call or parallel tool calls), or run "
+    "batch logic via shell/eval where applicable, to cut turns and latency."
 )
 VISUAL_OSCILLATION_PIVOT_PROMPT = (
     f"Screen state is oscillating between the same 2 views across the last "
@@ -2367,6 +2553,53 @@ class _BatchProgress:
     visual_stagnation_warn: bool = False
     visual_oscillation_warn: bool = False
     sleep_poll_warn: bool = False
+    gui_single_action_batch_warn: bool = False
+
+
+def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Return True when a GUI step batched >=2 actions or >=2 GUI calls."""
+    gui_calls: list[ToolCall] = []
+    call_by_id = {call.id: call for call in calls}
+    seen_ids: set[str] = set()
+    for call in calls:
+        if _is_gui_tool_name(call.name):
+            gui_calls.append(call)
+            seen_ids.add(call.id)
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        call = call_by_id.get(result.tool_call_id) or (calls[index] if index < len(calls) else None)
+        if call is None or call.id in seen_ids:
+            continue
+        if _is_gui_driving_visual_call(call.name):
+            gui_calls.append(call)
+            seen_ids.add(call.id)
+    if len(gui_calls) >= 2:
+        return True
+    for call in gui_calls:
+        args = call.arguments
+        if isinstance(args, Mapping):
+            actions = args.get("actions")
+            if isinstance(actions, (list, tuple)) and len(actions) >= 2:
+                return True
+    return False
+
+
+def _has_single_action_gui_call(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
+    """Return True when a batch contains a single-action GUI-driving call."""
+    if _is_multi_action_gui_batch(calls, results):
+        return False
+    call_by_id = {call.id: call for call in calls}
+    for call in calls:
+        if _is_gui_tool_name(call.name):
+            return True
+    for index, result in enumerate(results):
+        if not any(isinstance(block, ImageContent) for block in result.content):
+            continue
+        call = call_by_id.get(result.tool_call_id) or (calls[index] if index < len(calls) else None)
+        if call is not None and _is_gui_driving_visual_call(call.name):
+            return True
+    return False
 
 
 @dataclass
@@ -2398,6 +2631,7 @@ class _NoProgressGuard:
     last_sleep_poll_sig: str | None = None
     sleep_poll_streak: int = 0
     long_sleep_poll_streak: int = 0
+    consecutive_single_action_gui_steps: int = 0
 
     def observe_batch(
         self,
@@ -2587,6 +2821,19 @@ class _NoProgressGuard:
             else:
                 self.last_sleep_poll_sig = None
                 self.sleep_poll_streak = 0
+            # Track consecutive single-action GUI turns: reset on any multi-action
+            # GUI batch (`len(actions) >= 2`), non-GUI workspace progress, or
+            # non-GUI turn; increment on single-action GUI driving steps.
+            if (
+                not had_non_gui_work_call
+                and not has_errors
+                and _has_single_action_gui_call(calls, results)
+            ):
+                self.consecutive_single_action_gui_steps += 1
+                if self.consecutive_single_action_gui_steps >= GUI_SINGLE_ACTION_BATCH_WARNING:
+                    batch.gui_single_action_batch_warn = True
+            else:
+                self.consecutive_single_action_gui_steps = 0
         batch.error_fingerprint = errors.hexdigest() if errors is not None else None
         return batch
 
@@ -2671,6 +2918,7 @@ class _NoProgressGuard:
         self.last_sleep_poll_sig = None
         self.sleep_poll_streak = 0
         self.long_sleep_poll_streak = 0
+        self.consecutive_single_action_gui_steps = 0
 
 
 # ``AgentLoop._model_turn`` sits at pyright's code-flow complexity ceiling
@@ -3731,6 +3979,7 @@ class AgentLoop:
         visual_stagnation_nudges = 0
         visual_oscillation_nudges = 0
         sleep_poll_nudges = 0
+        gui_batching_nudges = 0
         tool_steps = 0
         gui_tool_steps = 0
         checkpoint_steps_fired: set[int] = set()
@@ -5371,8 +5620,13 @@ class AgentLoop:
                         )
 
                         visual_stagnation_nudges += 1
+                        stagnation_prompt = (
+                            VISUAL_STAGNATION_PIVOT_PROMPT
+                            if visual_stagnation_nudges == 1
+                            else VISUAL_STAGNATION_ESCALATION_PIVOT_PROMPT
+                        )
                         recovery = Message.user(
-                            VISUAL_STAGNATION_PIVOT_PROMPT,
+                            stagnation_prompt,
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(recovery)
@@ -5404,6 +5658,23 @@ class AgentLoop:
                         sleep_poll_nudges += 1
                         recovery = Message.user(
                             SLEEP_POLL_PIVOT_PROMPT,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(recovery)
+                        new_messages.append(recovery)
+                        yield MessageStartEvent(message=recovery)
+                        yield MessageEndEvent(message=recovery)
+                    elif (
+                        progress.gui_single_action_batch_warn
+                        and gui_batching_nudges < MAX_GUI_BATCHING_NUDGES
+                    ):
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        gui_batching_nudges += 1
+                        recovery = Message.user(
+                            GUI_SINGLE_ACTION_BATCH_NUDGE_PROMPT,
                             provider_payload={RENDERED_INJECTION_KEY: True},
                         )
                         context.messages.append(recovery)

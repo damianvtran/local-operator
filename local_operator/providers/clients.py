@@ -3690,6 +3690,14 @@ _OPENAI_RESPONSE_ERROR_STATUS = {
     "rate_limit_exceeded": 429,
     "server_error": 500,
     "context_length_exceeded": 400,
+    # OpenRouter/Azure and OpenAI Responses send HTTP 200 SSE `response.failed`
+    # events with these client-request codes (e.g. `invalid_prompt: Expected a
+    # maximum of 50 images (inclusive)`). Map them to 400 so they classify as
+    # non-retryable `kind="request"` and route straight to session recovery
+    # instead of futile transport retries or failover cache wipes.
+    "invalid_prompt": 400,
+    "invalid_request_error": 400,
+    "bad_request": 400,
 }
 
 

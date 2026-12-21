@@ -2261,6 +2261,7 @@ async def run_guest_worker(
                     last_agent_end = None
                     compaction_after_error = False
                     wire_budget_before = getattr(session, "_wire_budget_override", None)
+                    images_budget_before = getattr(session, "_request_images_budget_override", None)
                     images_rejected_before = bool(getattr(session, "_images_rejected", False))
                     await _await_bounded_prompt(
                         current_text,
@@ -2280,13 +2281,18 @@ async def run_guest_worker(
                     if _is_permanent_error(last_agent_end):
                         return
                     wire_budget_after = getattr(session, "_wire_budget_override", None)
+                    images_budget_after = getattr(session, "_request_images_budget_override", None)
                     images_rejected_after = bool(getattr(session, "_images_rejected", False))
                     wire_budget_tightened = wire_budget_after is not None and (
                         wire_budget_before is None or wire_budget_after < wire_budget_before
                     )
+                    images_budget_tightened = images_budget_after is not None and (
+                        images_budget_before is None or images_budget_after < images_budget_before
+                    )
                     context_recovered = _is_context_recoverable_error(last_agent_end) and (
                         compaction_after_error
                         or wire_budget_tightened
+                        or images_budget_tightened
                         or (images_rejected_after and not images_rejected_before)
                     )
                     transient_upstream = not context_recovered and _is_transient_upstream_error(
