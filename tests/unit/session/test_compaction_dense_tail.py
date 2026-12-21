@@ -23,6 +23,8 @@ history is synthetic.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from local_operator.compaction import api, snapcompact
@@ -31,6 +33,7 @@ from local_operator.compaction.api import CompactionSettings
 from local_operator.compaction.cutpoint import is_rendered_injection
 from local_operator.compaction.tokens import estimate_tokens
 from local_operator.harness.types import (
+    CompactionEndEvent,
     CustomMessage,
     Message,
     ModelSpec,
@@ -609,10 +612,11 @@ async def test_snapcompact_failure_on_dense_byte_triggered_pass_keeps_live_task_
 
     Screenshots sit in the middle of the live task, so the whole request is
     over the byte trigger. The dense plan cuts at or past plain recency.
-    A fallback that merely restored the floor's wide cut would keep every
-    screenshot and land back over the byte trigger; a re-plan advances the
-    wide cut only until the kept window fits the landing band — so steps
-    past that advance stay raw, and the pass lands inside the band.
+    The floor's wide cut alone keeps the last few screenshots, which is
+    still too many bytes for the landing band; the re-plan advances that cut
+    only until the kept window fits. So the oldest steps of the span may be
+    summarized, the steps past the advance stay raw, and the pass lands
+    inside the band.
     """
     from local_operator.compaction import api, snapcompact
     from local_operator.compaction.api import estimate_wire_bytes
@@ -705,22 +709,56 @@ async def test_snapcompact_failure_disables_dense_carry_for_later_passes(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_detached_dense_pass_that_cannot_archive_parks_nothing(tmp_path, monkeypatch):
-    """A detached failure drops the pass and latches dense carry off."""
+@pytest.mark.parametrize("trigger", ["manual", "post-turn"])
+async def test_a_dense_only_archive_failure_is_logged_and_archived_on_the_replan(
+    tmp_path, monkeypatch, caplog, trigger
+):
+    """The pass succeeds, so the log is the only sign dense carry was lost."""
+    real_archive = snapcompact.compact_to_archive
+
+    def raise_on_dense(*args, **kwargs):
+        if kwargs["protected_tail_messages"] > 0:
+            raise RuntimeError("dense render failed")
+        return real_archive(*args, **kwargs)
+
+    monkeypatch.setattr(snapcompact, "compact_to_archive", raise_on_dense)
+    # The fixture's history is over this line, so the automatic gate fires.
+    settings = CompactionSettings(keep_recent_tokens=KEEP_RECENT, threshold_tokens=100_000)
+    session = _make_session(tmp_path, settings=settings)
+    await _grow(session)
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
+
+    with caplog.at_level(logging.WARNING, logger="local_operator.session.session"):
+        if trigger == "manual":
+            assert (await session.compact_now()).ran
+        else:
+            await session._maybe_compact()
+
+    assert [(end.success, end.strategy) for end in ends] == [(True, "snapcompact")]
+    assert _archive(session).text, "the re-plan's archive landed"
+    assert session._dense_carry_disabled
+    [record] = [r for r in caplog.records if "dense carry off" in r.getMessage()]
+    assert record.exc_info and "dense render failed" in str(record.exc_info[1])
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_replan_that_also_fails_ends_the_pass_once(tmp_path, monkeypatch):
+    """The inner finish reports the failure; the outer one must not repeat it."""
+
+    async def raise_on_summary(*_args, **_kwargs):
+        raise RuntimeError("summary failed")
+
     monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    monkeypatch.setattr(api, "summarize_messages", raise_on_summary)
     session = _make_session(tmp_path)
     await _grow(session)
-    plan = await session._plan_compaction(respect_threshold=False)
-    assert isinstance(plan, _CompactionPlan)
-    assert plan.dense_tail_from is not None and plan.dense_tail_from > 0
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
 
-    await session._run_compaction_async(plan, reason="test")
-    assert session._pending_compaction is None
-    assert session._dense_carry_disabled
-
-    replanned = await session._plan_compaction(respect_threshold=False)
-    assert isinstance(replanned, _CompactionPlan)
-    assert replanned.dense_tail_from is None
+    assert (await session.compact_now()).reason == "failed"
+    assert [end.success for end in ends] == [False]
     await session.dispose()
 
 
@@ -743,10 +781,13 @@ async def test_refused_replan_after_dense_failure_commits_nothing(tmp_path, monk
     await _grow(session)
     history, wide, narrow = _cuts(session)
     before = _live_texts(session)
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
 
     outcome = await session.compact_now()
     assert calls == 2, "the pass must re-plan after the archive failure"
     assert not outcome.ran and outcome.reason == "nothing_to_compact"
+    assert [end.success for end in ends] == [False]
     assert _live_texts(session) == before
     assert history[wide], "fixture: there was a dense span to protect"
     await session.dispose()
