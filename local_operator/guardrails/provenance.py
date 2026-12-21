@@ -4614,6 +4614,111 @@ def _only_secret_name_match(key: str) -> bool:
     )
 
 
+def helm_template_name_roots(real: str) -> int:
+    """Explain a sensitive-name hold, NEVER witness that a tree is disposable.
+
+    Only after a plain removal is already held, check the Git-collapsed roots
+    together: the exact disk walk may have stopped at the first match. A mixed
+    inventory, another sensitive pattern or an incomplete walk must not be
+    explained away by an earlier chart. No file contents enter this probe.
+    """
+    status = _strict_cleanup_status(real)
+    if not status:
+        return 0
+    roots: list[list[str]] = []
+    for row in status.split("\0"):
+        if not row:
+            continue
+        entry = _cleanup_status_path(row)
+        if not row.startswith("!! ") or not entry or os.path.basename(entry) != _HELM_CHARTS_DIR:
+            return 0
+        parts = entry.split("/")
+        if _sensitive_ignored_parts(parts) or len(roots) >= _HELM_CHARTS_MAX_TOP_ENTRIES:
+            return 0
+        roots.append(parts)
+
+    # Share one bounded walk across all roots, including strict-cache siblings.
+    # Only a hidden directory tree containing *no files* may sit beside charts.
+    seen = matches = 0
+    bare = {marker.casefold() for marker in _BARE_REPO_MARKERS}
+    try:
+        for parts in roots:
+            if not (
+                _has_exact_non_symlink_ancestors(real, parts)
+                and _has_no_tracked_files_below(real, parts)
+            ):
+                return 0
+            auxiliary = hit = False
+            stack = [(os.path.join(real, *parts), "root")]
+            while stack:
+                path, kind = stack.pop()
+                if not stat.S_ISDIR(os.lstat(path).st_mode):
+                    return 0
+                entries: list[os.DirEntry[str]] = []
+                with os.scandir(path) as children:
+                    for child in children:
+                        seen += 1
+                        if seen > _PYCACHE_SCAN_LIMIT or child.is_symlink():
+                            return 0
+                        entries.append(child)
+                names = {child.name.casefold() for child in entries}
+                if ".git" in names or bare <= names:
+                    return 0
+                if kind == "root" and not 0 < len(entries) <= _HELM_CHARTS_MAX_TOP_ENTRIES:
+                    return 0
+                if kind in ("wrapper", "chart"):
+                    # Same exact, regular marker as _is_helm_chart_dir, from
+                    # this bounded listing rather than a second directory read.
+                    if any(
+                        c.name == "Chart.yaml" and c.is_file(follow_symlinks=False) for c in entries
+                    ):
+                        kind = "content"
+                    elif kind == "chart" or not (
+                        0 < len(entries) <= _HELM_CHARTS_MAX_WRAPPER_ENTRIES
+                    ):
+                        return 0
+                in_chart = kind in ("content", "subcharts")
+                for child in entries:
+                    regular = child.is_file(follow_symlinks=False)
+                    if _is_sensitive_ignored_name(child.name):
+                        if not (
+                            in_chart
+                            and regular
+                            and _only_secret_name_match(child.name)
+                            and child.name.endswith((".yaml", ".yml"))
+                        ):
+                            return 0
+                        hit |= kind == "content"
+                    if regular:
+                        if kind == "aux" or (
+                            not in_chart and not _is_helm_archive_name(child.name)
+                        ):
+                            return 0
+                    elif not child.is_dir(follow_symlinks=False):
+                        return 0
+                    elif kind == "root" and child.name.startswith("."):
+                        auxiliary = True
+                        stack.append((child.path, "aux"))
+                    elif kind == "root":
+                        stack.append((child.path, "wrapper"))
+                    elif kind == "wrapper":
+                        stack.append((child.path, "chart"))
+                    elif kind == "content" and child.name == _HELM_CHARTS_DIR:
+                        # A nested strict cache already suppresses *secret*;
+                        # scan for other hazards, but don't count it as a hit.
+                        if not _is_helm_chart_cache_dir(child.path):
+                            return 0
+                        stack.append((child.path, "subcharts"))
+                    else:
+                        stack.append((child.path, kind))
+            # Strict caches already suppress *secret* and are not hits.
+            if auxiliary and hit:
+                matches += 1
+    except OSError:
+        return 0
+    return matches
+
+
 def _tracked_python_cache(key: str, sources: set[str]) -> bool:
     """Recognize only a conventional CPython cache next to its tracked source."""
     parts = key.split("/")
