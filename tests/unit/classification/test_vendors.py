@@ -8,9 +8,12 @@ hermetic. The one live call lives in ``test_live_openrouter.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -1085,6 +1088,67 @@ def _answers_choice() -> httpx.Response:
     return json_response(
         {"answers": {"recommend_skill": {"type": "choice", "choice": "minerva-deploy"}}}
     )
+
+
+async def test_cancellation_during_store_acquisition_never_reads_borrows_or_posts(
+    bare_manager, monkeypatch
+) -> None:
+    from local_operator.network import credentials
+    from local_operator.providers import auth_store
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    returned = asyncio.Event()
+    reads = []
+    posts = []
+
+    class Store:
+        async def get_api_key(self, provider, *, read_only, offload_static_key):
+            reads.append((asyncio.get_running_loop(), provider, read_only, offload_static_key))
+            return KEY
+
+    def acquire(db_path, *, config_dir):
+        loop.call_soon_threadsafe(entered.set)
+        # Don't deadlock the negative control: an on-loop acquisition returns
+        # before the caller can observe entry, failing the ordering check below.
+        if threading.get_ident() != loop_thread:
+            release.wait(30)
+        loop.call_soon_threadsafe(returned.set)
+        return Store()
+
+    borrow = AsyncMock(return_value=None)
+    monkeypatch.setattr(auth_store, "shared_auth_store", acquire)
+    monkeypatch.setattr(credentials, "borrowed_provider_key", borrow)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request.method)
+        return _answers_choice()
+
+    async with client_for(handler) as client, asyncio.timeout(30):
+        vendor = RadientVendor(bare_manager, client=client)
+        request = request_of(choice_question())
+        pending = asyncio.create_task(vendor.decide(request, timeout_s=5.0))
+        try:
+            await entered.wait()
+            assert not returned.is_set(), "store acquisition blocked the event loop"
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert not returned.is_set()
+        finally:
+            release.set()
+        await returned.wait()
+        assert reads == []
+        assert posts == []
+        borrow.assert_not_called()
+
+        # The same leg can still resolve normally, on the original event loop.
+        await vendor.decide(request, timeout_s=5.0)
+        assert reads == [(loop, "radient", True, True)]
+        assert posts == ["POST"]
+        borrow.assert_not_called()
 
 
 async def test_the_radient_leg_prefers_the_login_session_over_the_static_key(
