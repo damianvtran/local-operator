@@ -1232,7 +1232,91 @@ async def test_buffered_frames_take_turns_with_other_loop_work() -> None:
 
 
 @pytest.mark.asyncio
-async def test_close_during_buffered_burst_stops_delivery_and_settles_waiters() -> None:
+@pytest.mark.parametrize(
+    "announcement, expected",
+    [
+        ("retiring", RETIRING_REASON),
+        ("stopping", attach_client.STOPPED_REASON),
+        (None, "owner connection reset"),
+    ],
+)
+async def test_reset_during_buffered_burst_preserves_complete_frames(
+    announcement: str | None, expected: str
+) -> None:
+    """A RST in the fairness turn must not overtake already received replies."""
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    seen: list[str] = []
+
+    def event(data: dict[str, Any]) -> None:
+        seen.append(data["name"])
+        if data["name"] == "first":
+            loop.call_soon(reader.set_exception, ConnectionResetError("peer reset"))
+        else:
+            # Keep sharing the loop even while draining the reset stream.
+            loop.call_soon(seen.append, "ready")
+
+    client = AttachClient(
+        lambda p: None, seen.append, on_event=event, on_retiring=lambda f: seen.append(f["op"])
+    )
+    client._reader = reader
+    reply = client._pending[7] = loop.create_future()
+    partial = client._pending[8] = loop.create_future()
+    _feed(reader, {"op": "event", "data": {"name": "first"}})
+    _feed(reader, {"op": "event", "data": {"name": "second"}})
+    if announcement == "stopping":  # request_stop: announcement before receipt
+        _feed(reader, {"op": "stopping"})
+    _feed(reader, {"op": "ack", "req": 7})
+    if announcement == "retiring":
+        _feed(reader, {"op": "retiring"})
+    # Even valid JSON isn't a complete wire frame without the newline on RST.
+    reader.feed_data(b'{"op":"ack","req":8}')
+
+    await client._pump()
+    with pytest.raises(ConnectionError) as lost:
+        await partial
+    assert await reply == {"op": "ack", "req": 7}
+    assert str(lost.value) == expected
+    callbacks = ["retiring"] if announcement == "retiring" else []
+    assert seen == ["first", "second", "ready", *callbacks, expected]
+    assert not client._pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True])
+async def test_buffered_line_limit_excludes_only_the_newline(reset: bool) -> None:
+    """Exactly at the limit is allowed; a byte over is terminal even on RST."""
+    seen: list[str] = []
+    client = AttachClient(lambda p: None, seen.append, on_event=lambda _: seen.append("event"))
+    event = b'{"op":"event"}'
+    reader = client._reader = asyncio.StreamReader(limit=len(event))
+    reader.feed_data(event + b"\n" + event + b" \n" + event + b"\n")
+    if reset:
+        reader.set_exception(ConnectionResetError("peer reset"))
+    else:
+        reader.feed_eof()
+
+    await client._pump()
+    assert seen == ["event", attach_client.OVERSIZED_FRAME_REASON]
+
+
+@pytest.mark.asyncio
+async def test_buffered_frontend_gap_still_ends_delivery_before_reset() -> None:
+    seen: list[str] = []
+    client = AttachClient(lambda p: None, seen.append)
+    reader = client._reader = asyncio.StreamReader()
+    _feed(reader, {"op": "frontend_sync", "data": {"epoch": "e", "sequence": 0}})
+    _feed(reader, {"op": "frontend_update", "data": {"epoch": "e", "sequence": 2}})
+    _feed(reader, {"op": "stopping"})
+    reader.set_exception(BrokenPipeError("peer closed"))
+
+    await client._pump()
+    assert seen == ["frontend state gap: expected e/1, got e/2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True])
+async def test_close_during_buffered_burst_stops_delivery_and_settles_waiters(reset: bool) -> None:
     loop = asyncio.get_running_loop()
     seen: list[int] = []
     disconnected: list[str] = []
@@ -1246,7 +1330,10 @@ async def test_close_during_buffered_burst_stops_delivery_and_settles_waiters() 
     pending = client._pending[8] = loop.create_future()
     for index in range(3):
         _feed(reader, {"op": "event", "data": {"index": index}})
-    reader.feed_eof()
+    if reset:
+        reader.set_exception(ConnectionResetError("peer reset"))
+    else:
+        reader.feed_eof()
     task = client._reader_task = asyncio.create_task(client._pump())
     with pytest.raises(asyncio.CancelledError):
         await task
