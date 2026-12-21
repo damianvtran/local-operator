@@ -1715,6 +1715,7 @@ def test_guard_tool_member_my_insights_and_admin_action_refusal(
         "update_advisory",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
     ]
     for hidden_field in (
         "model",
