@@ -29,6 +29,7 @@ import datetime as _dt
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -39,10 +40,9 @@ RETENTION_DAYS: Final = 30
 #: Distinct model labels kept per UTC day; more fold into ``other``.
 MAX_MODELS_PER_DAY: Final = 16
 _MODEL_CAP: Final = 96
-#: How long a write waits on a held lock before it gives up (the count is
-#: dropped; ``judge._emit`` swallows the error and the decision never reads
-#: it). The write is awaited on the judged call's path, so this is added wall
-#: time. Measured (round-1 QA, 2026-12-10): uncontended ``record()`` median
+#: Both the SQLite lock timeout and the total time ``judge._emit`` will
+#: await a count (queue included). The decision never reads it. Measured
+#: (round-1 QA, 2026-12-10): uncontended ``record()`` median
 #: 5.8 ms, p90 8.9 ms, max 10.8 ms (n=50); 0.25 s is ~23x that max, and a
 #: 5 s wait (the previous value) added 5.0 s to a call when the lock was held.
 _BUSY_TIMEOUT_S: Final = 0.25
@@ -150,9 +150,13 @@ def model_label(raw: object) -> str:
 
 
 def record(
-    config_dir: Path | str, attempts: Sequence[Any], *, today: _dt.date | None = None
+    config_dir: Path | str,
+    attempts: Sequence[Any],
+    *,
+    today: _dt.date | None = None,
+    deadline: float | None = None,
 ) -> None:
-    """Count each ``judge.JudgeAttempt`` in ``attempts`` (one judge call's attempts)."""
+    """Count one judge call's attempts, dropping writes past a monotonic deadline."""
     rows = []
     for item in attempts:
         outcome = str(getattr(item, "outcome", ""))
@@ -178,6 +182,13 @@ def record(
     oldest = (today or _utc_today()) - _dt.timedelta(days=RETENTION_DAYS)
     conn = _open(store_path(config_dir))
     try:
+        if deadline is not None:
+            # Opening the file or waiting for a writer can outlive the async
+            # caller. Don't restart the full busy wait at BEGIN or COMMIT.
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                return
+            conn.execute(f"PRAGMA busy_timeout = {remaining_ms}")
         conn.execute("BEGIN IMMEDIATE")
         known = {
             r[0]
@@ -196,6 +207,13 @@ def record(
                 (day, model, path, attempt, outcome, shape, band, ms, ms),
             )
         conn.execute("DELETE FROM judge_calls WHERE day < ?", (oldest.isoformat(),))
+        if deadline is not None:
+            if time.monotonic() >= deadline:
+                conn.execute("ROLLBACK")
+                return
+            # A reader may still prevent the lock upgrade at COMMIT. Never
+            # park a finished transaction there to land after the deadline.
+            conn.execute("PRAGMA busy_timeout = 0")
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:

@@ -502,11 +502,11 @@ def note_judge_error() -> None:
         holder.append(True)
 
 
-def _store_sink(attempts: Sequence[JudgeAttempt]) -> None:
+def _store_sink(attempts: Sequence[JudgeAttempt], *, deadline: float | None = None) -> None:
     from local_operator.guardrails import judge_outcomes
     from local_operator.paths import config_dir
 
-    judge_outcomes.record(config_dir(), attempts)
+    judge_outcomes.record(config_dir(), attempts, deadline=deadline)
 
 
 _OUTCOME_SINK: Callable[[Sequence[JudgeAttempt]], None] = _store_sink
@@ -527,7 +527,21 @@ async def _emit(attempts: list[JudgeAttempt]) -> None:
     # is not logged (a sink could be holding anything). Off the event loop: the
     # store is SQLite shared by every session on the host.
     try:
-        await asyncio.to_thread(_OUTCOME_SINK, tuple(attempts))
+        from local_operator.guardrails import judge_outcomes
+
+        # The existing lock allowance bounds the whole write, including the
+        # executor queue. It is independent of the model budget: even a timeout
+        # should count when the store is healthy. Don't shield or detach the
+        # work: cancellation discards a queued write, but can't stop a running
+        # thread, so the store also checks the deadline before committing.
+        budget = judge_outcomes._BUSY_TIMEOUT_S
+        deadline = time.monotonic() + budget
+        sink = _OUTCOME_SINK
+        async with asyncio.timeout(budget):
+            if sink is _store_sink:
+                await asyncio.to_thread(_store_sink, tuple(attempts), deadline=deadline)
+            else:
+                await asyncio.to_thread(sink, tuple(attempts))
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001
