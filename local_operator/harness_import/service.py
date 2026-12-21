@@ -20,12 +20,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
+import secrets
 import shutil
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -43,12 +47,16 @@ from local_operator.harness_import.sources.base import (
 from local_operator.harness_import.sources.chatgpt import ChatGPTAdapter
 from local_operator.harness_import.sources.children import acyclic, linked_ids
 from local_operator.harness_import.sources.claude import ClaudeAdapter
+from local_operator.harness_import.sources.claude import resolve_root as claude_root
 from local_operator.harness_import.sources.codex import CodexAdapter
+from local_operator.harness_import.sources.codex import resolve_root as codex_root
 from local_operator.harness_import.sources.grokbot import GrokBotAdapter, snapshot_label
 from local_operator.harness_import.sources.omp import PiFamilyAdapter
 from local_operator.harness_import.sources.registry import build_adapters
 from local_operator.harness_import.types import (
     IMAGE_BLOB_MISSING,
+    PREVIEW_TOKENS_MAX,
+    PREVIEW_TTL_SECONDS,
     ImportDiagnostic,
     ImportPreview,
     ImportProgress,
@@ -56,9 +64,9 @@ from local_operator.harness_import.types import (
     ImportResult,
     ImportWarning,
     MemoryRecord,
+    SessionKey,
     SessionPage,
     SessionResult,
-    SnapshotIdentity,
     SourceInfo,
     SourceSession,
 )
@@ -140,6 +148,9 @@ class HarnessImportService:
         self._lock = store.ImportLock(self.config)
         self._sources_cache: tuple[float, list[SourceInfo]] | None = None
         self._sources_lock = threading.Lock()
+        # Desktop previews belong to this app/config, never to a global ID map.
+        # Like the agent registry they retain no transcript bodies and expire on restart.
+        self._previews: OrderedDict[str, tuple[float, ImportRequest]] = OrderedDict()
 
     # -- discovery ----------------------------------------------------------
 
@@ -305,13 +316,9 @@ class HarnessImportService:
             # Journals and sidecars can expose a cheap, source-local link index.
             # Resolve just that closure, not every transcript body in the store.
             lookup = getattr(adapter, "child_links", None)
-            # An exact worker must not enumerate sidecars twice. Only the
-            # direct Antigravity resolver needs the external ancestry index
-            # to annotate a pinned cohort (its journals contain no parent ID).
-            need_index = expand or (
-                request.exact_session_ids and isinstance(adapter, AntigravityAdapter)
-            )
-            links = acyclic(lookup()) if request.include_subagents and need_index and lookup else {}
+            # Exact resolvers verify current ancestry themselves. Never expand
+            # from a pinned ID, or scan all its sidecars a second time.
+            links = acyclic(lookup()) if expand and lookup else {}
             candidates = linked_ids(wanted, links) if expand else wanted
             if isinstance(adapter, SnapshotSourceAdapter):
                 if (
@@ -373,7 +380,10 @@ class HarnessImportService:
                 ):
                     sessions = resolve_fn(
                         candidates,
-                        include_subagents=request.include_subagents,
+                        # Antigravity journals have no parent field. During
+                        # expansion the external index above annotates them.
+                        include_subagents=request.include_subagents
+                        and not (expand and isinstance(adapter, AntigravityAdapter)),
                         full_validation=True,
                     )
                 else:
@@ -500,6 +510,43 @@ class HarnessImportService:
     async def preview(self, request: ImportRequest) -> ImportPreview:
         return await asyncio.to_thread(self._preview_sync, request)
 
+    def remember_preview(self, request: ImportRequest, preview: ImportPreview) -> str:
+        token = secrets.token_urlsafe()
+        worker = preview.worker_request(request)
+        self._previews[token] = (time.monotonic() + PREVIEW_TTL_SECONDS, worker)
+        while len(self._previews) > PREVIEW_TOKENS_MAX:
+            self._previews.popitem(last=False)
+        return token
+
+    def prepared_import(self, token: str, request: ImportRequest) -> ImportRequest | None:
+        """Match the desktop wire selection; use only server-held worker state."""
+        record = self._previews.get(token)
+        if record is None or record[0] <= time.monotonic():
+            return None
+        worker = record[1]
+
+        def scope(selection: ImportRequest) -> ImportRequest:
+            # Ignore only order and the private pins; a new option participates
+            # in equality by default. Duplicate or omitted IDs cannot match.
+            return replace(
+                selection,
+                sources=sorted(
+                    selection.session_ids if selection.sources is None else selection.sources
+                ),
+                session_ids={k: sorted(v) for k, v in selection.session_ids.items()},
+                exact_session_ids=False,
+                claude_project_pins=None,
+                snapshot_identities=(),
+                approved_sessions=None,
+            )
+
+        return worker if worker.session_ids and scope(request) == scope(worker) else None
+
+    def consume_preview(self, token: str) -> None:
+        # Admission and consumption run together on the app event loop; a busy
+        # registry has not accepted a writer and must not burn the approval.
+        del self._previews[token]
+
     def _preview_sync(self, request: ImportRequest) -> ImportPreview:
         preview = ImportPreview()
         discovered: dict[str, SourceInfo] = {}
@@ -624,7 +671,7 @@ class HarnessImportService:
 
         try:
             selected = await asyncio.to_thread(self._select, request, warnings=result.warnings)
-            expected_snapshots = dict(request.snapshot_identities)
+            approved = self._approved_cohort(request, selected)
             # Import and memory must agree on the approved inputs. In particular,
             # an unsupported preview row must never be promoted by re-staging it
             # with readable text while the approval prompt is up.
@@ -647,20 +694,20 @@ class HarnessImportService:
                     completed=index,
                     total=len(selected),
                 )
-                if self._matches_approved_snapshot(adapter, session, expected_snapshots):
+                if (adapter.source, session.source_id) in approved:
                     outcome = await asyncio.to_thread(
                         self._import_one, adapter, session, request, result
                     )
-                    # A staged range can also fail its read-time identity check.
-                    # Do not hand that failed snapshot to a memory reader later.
-                    # Legacy journal memory selection is unchanged.
-                    if outcome.outcome != "failed" or session.snapshot_digest is None:
+                    # A staged range or linked journal can also fail its read-time
+                    # identity check. Never send those failures to a memory reader.
+                    if outcome.outcome != "failed" or (
+                        session.snapshot_digest is None and not request.include_subagents
+                    ):
                         memory_eligible.append((adapter, session))
                 else:
-                    # Only the agent's approval path supplies these identities.
                     # Full paths, internal digests and staged text stay private.
                     message = ImportDiagnostic(
-                        "Staged conversation changed since preview; preview it again.",
+                        "Conversation or ancestry changed since preview; preview it again.",
                         partial(
                             _import_details.chatgpt_archive_changed,
                             file=(
@@ -765,13 +812,38 @@ class HarnessImportService:
     # -- per-session --------------------------------------------------------
 
     @staticmethod
-    def _matches_approved_snapshot(
-        adapter: SourceAdapter,
-        session: SourceSession,
-        expected: dict[tuple[str, str], SnapshotIdentity],
-    ) -> bool:
-        identity = expected.get((adapter.source, session.source_id))
-        return identity is None or identity == (session.availability, session.snapshot_digest)
+    def _approved_cohort(
+        request: ImportRequest, selected: list[tuple[SourceAdapter, SourceSession]]
+    ) -> set[SessionKey]:
+        # Validate the whole resolved graph *before* any writes, independent of
+        # timestamps. A missing, reparented or changed slot invalidates all its
+        # implicit descendants, but cannot veto an independent explicit pick.
+        snapshots = dict(request.snapshot_identities)
+        pins = request.approved_sessions
+        roots: set[SessionKey] = set()
+        links: dict[SessionKey, SessionKey] = {}
+        for adapter, row in selected:
+            key = (adapter.source, row.source_id)
+            identity = snapshots.get(key)
+            if identity is not None and identity != (row.availability, row.snapshot_digest):
+                continue
+            if pins is None:
+                roots.add(key)
+                continue
+            pin = pins.get(key)
+            if (
+                pin is None
+                or not pin.matches(row)
+                or (identity is None and row.snapshot_digest is not None)
+            ):
+                continue
+            if pin.explicit:
+                roots.add(key)
+            elif pin.kind == "subagent" and pin.parent and pin.availability == "full":
+                parent = (adapter.source, pin.parent)
+                if parent in pins and pins[parent].availability == "full":
+                    links[key] = parent
+        return set(linked_ids(roots, links)) if links else roots
 
     def _import_one(
         self,
@@ -791,6 +863,8 @@ class HarnessImportService:
             # not fall through to either the archive or generic file path.
             if isinstance(adapter, AntigravityAdapter):
                 return self._import_antigravity(adapter, session, outcome)
+            manifests = self._existing_manifests(session, adapter.source)
+            latest = manifests[0] if manifests else None
             # A snapshot adapter can fingerprint the selected conversation rather
             # than its shared container. It owns validation at read time; never
             # fall back to the container's prefix or append semantics.
@@ -800,12 +874,11 @@ class HarnessImportService:
                 isinstance(adapter, PiFamilyAdapter) and session.snapshot_digest is not None
             ):
                 is_snapshot = True
+                grew = False
                 fingerprint = adapter.snapshot_fingerprint(session)
             else:
                 is_snapshot = False
-                fingerprint = store.fingerprint(self._primary_path(session))
-            manifests = self._existing_manifests(session, adapter.source)
-            latest = manifests[0] if manifests else None
+                fingerprint, grew = self._journal_identity(adapter, session, latest)
             if latest is not None:
                 directory = Path(str(latest["target_session_dir"]))
                 prefix_ok = manifest_store.prefix_sha256(directory) == latest.get(
@@ -849,7 +922,7 @@ class HarnessImportService:
                     outcome.target_session_id = str(latest.get("target_session_id") or "")
                     self._carry_missing_blob_warning(latest, outcome.warnings)
                     return outcome
-                if prefix_ok and not is_snapshot and self._source_grew(latest, session):
+                if prefix_ok and grew:
                     mapped = self._map(adapter, session)
                     # SOURCE-GENERIC rewrite check: a linear append keeps every
                     # already-committed row id in the new mapping. A Claude
@@ -920,13 +993,45 @@ class HarnessImportService:
             default_created_ts=session.created_ts,
         )
 
-    def _primary_path(self, session: SourceSession) -> Path:
-        if session.path.exists():
-            return session.path
-        for path in session.alternate_paths:
-            if path.exists():
-                return path
-        return session.path
+    @staticmethod
+    def _journal_identity(
+        adapter: SourceAdapter, session: SourceSession, latest: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], bool]:
+        # A path checked during selection can rotate before this session's
+        # turn. Stat and both prefix hashes must use one no-follow descriptor,
+        # never an unchecked Path.open even when mapping itself is confined.
+        if isinstance(adapter, PiFamilyAdapter):
+            root = adapter._agent_dir()
+        elif isinstance(adapter, ClaudeAdapter):
+            root = claude_root()
+        elif isinstance(adapter, CodexAdapter):
+            root = codex_root()
+        else:
+            root = adapter.probe().root
+        if root is None:
+            raise ValueError("journal_root_unavailable")
+        previous = (latest or {}).get("source_fingerprint") or {}
+        previous_size = int(previous.get("size") or 0)
+        for path in (session.path, *session.alternate_paths):
+            try:
+                with store.open_source_file(
+                    root, *path.parent.relative_to(root).parts, name=path.name
+                ) as handle:
+                    info = os.fstat(handle.fileno())
+                    prefix = store.sha256_stream_prefix(handle, store.FINGERPRINT_PREFIX)
+                    head = prefix
+                    if latest and previous_size < min(info.st_size, store.FINGERPRINT_PREFIX):
+                        handle.seek(0)
+                        head = store.sha256_stream_prefix(handle, previous_size)
+                    grew = info.st_size >= previous_size and head == previous.get("sha256_prefix")
+                    return {
+                        "size": info.st_size,
+                        "mtime_ns": info.st_mtime_ns,
+                        "sha256_prefix": prefix,
+                    }, grew
+            except FileNotFoundError:
+                continue  # Claude may have an alternate job copy.
+        raise ValueError("journal_unavailable")
 
     def _import_antigravity(
         self, adapter: AntigravityAdapter, session: SourceSession, outcome: SessionResult
@@ -1050,15 +1155,6 @@ class HarnessImportService:
     def _check_read_cancelled(self) -> None:
         if self._cancel.is_set():
             raise _ImportCancelled("import cancelled while reading source")
-
-    def _source_grew(self, manifest: dict[str, Any], session: SourceSession) -> bool:
-        previous = manifest.get("source_fingerprint") or {}
-        previous_size = int(previous.get("size") or 0)
-        head_length = min(previous_size, store.FINGERPRINT_PREFIX)
-        path = self._primary_path(session)
-        return path.stat().st_size >= previous_size and (
-            store.sha256_prefix(path, head_length) == previous.get("sha256_prefix")
-        )
 
     def _create(
         self,

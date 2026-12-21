@@ -910,7 +910,6 @@ class AntigravityAdapter:
         status: store.BrowseStatus | None = None,
         full_validation: bool = True,
     ) -> list[SourceSession]:
-        del include_subagents
         by_variant: dict[str, list[str]] = {}
         for sid in dict.fromkeys(session_ids):
             variant, sep, name = sid.partition(":")
@@ -918,6 +917,8 @@ class AntigravityAdapter:
                 by_variant.setdefault(variant, []).append(name)
         if not by_variant:
             return []
+        # This is annotation, not expansion: resolve only the requested IDs.
+        parents = self.child_links() if include_subagents and full_validation else {}
         home = Path.home()
         rows: list[SourceSession] = []
         with ExitStack() as stack:
@@ -932,7 +933,18 @@ class AntigravityAdapter:
                     if status is not None:
                         status.complete = False
                     continue
-                titles = self._titles.for_root(variant, root)
+                index = self._titles.index_for_root(variant, root)
+                titles = index.titles
+                if include_subagents and not full_validation:
+                    # A check mirrors the list, including metadata-only roles.
+                    # Only full imports require journals at both ends of an edge.
+                    try:
+                        links = product_links(brain, conversation_names(brain, status), index)
+                    except OSError:
+                        if status is not None:
+                            status.complete = False
+                        continue
+                    parents.update({f"{variant}:{k}": f"{variant}:{v}" for k, v in links.items()})
                 for name in names:
                     try:
                         dir_stat = os.stat(name, dir_fd=brain, follow_symlinks=False)
@@ -976,6 +988,9 @@ class AntigravityAdapter:
                         )
                     if found is not None:
                         found.sidebar_title = titles.get(name)
+                        if parent := parents.get(found.source_id):
+                            found.kind = "subagent"
+                            found.parent_source_id = parent
                         rows.append(found)
         rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return rows

@@ -232,8 +232,10 @@ Pass `include_subagents=true` in **both** preview and import to include linked
 children recursively, or in `op="sessions"` to browse child transcripts. For
 example, preview `session_ids={"claude": ["parent-id"]}` with the flag, check
 the expanded count and warnings, then reuse that selection and flag with the
-preview token. The job admits only IDs seen in the preview. Children arriving
-later need a new preview. Selecting a child does not select its ancestors;
+preview token. The job admits only IDs seen in the preview. It rechecks the
+approved parent chain and embedded result identity before writing. A missing
+or changed link cannot authorize its descendants. Preview again to retry or
+include new children. Selecting a child does not select its ancestors;
 overlapping selections count once. The default never expands a selection.
 A child imports as a separate session with source ancestry in its manifest,
 not a running agent or a set of instructions. Message counts are estimates.
@@ -244,8 +246,9 @@ not a running agent or a set of instructions. Message counts are estimates.
   embedded paths. Missing journals are not recovered from summary text.
 - **Claude Code:** reads verified `subagents/**/agent-<id>.jsonl` sidecars under
   the parent session directory, including nested SDK agents linked by
-  `parentAgentId`. Inline sidechains without a separate verified journal are
-  skipped. No agent profile or instructions are restored.
+  `parentAgentId` within one unambiguous project tree. Conflicting parent
+  claims and inline sidechains without a verified journal are skipped. No
+  agent profile or instructions are restored.
 - **Codex:** uses `session_meta.source.subagent.thread_spawn.parent_thread_id`
   in local rollouts. A fork alone is not a spawn. The child excludes inherited
   history when the [rollout boundary](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs#L3722-L3727)

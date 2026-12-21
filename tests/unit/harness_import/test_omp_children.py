@@ -14,10 +14,9 @@ from local_operator.harness_import.types import ImportRequest
 from local_operator.session.transcript import Transcript
 
 
-def _session(path: Path, sid: str, parent: Path | None = None) -> Path:
+def _session(path: Path, sid: str, parent: Path | None = None, *, pi: bool = False) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     entries = [
-        {"type": "title", "v": 1, "title": f"Synthetic {sid}"},
         {
             "type": "session",
             "id": sid,
@@ -26,6 +25,8 @@ def _session(path: Path, sid: str, parent: Path | None = None) -> Path:
         },
         {"type": "message", "id": "a", "message": {"role": "user", "content": f"Only {sid}"}},
     ]
+    if not pi:
+        entries.insert(0, {"type": "title", "v": 1, "title": f"Synthetic {sid}"})
     path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
     return path
 
@@ -69,6 +70,98 @@ async def test_omp_only_verified_descendants_follow_the_parent(isolated):
         assert f"Only {row.source_id}" in Transcript(directory).path.read_text()
     retry = await service.import_sessions(request)
     assert [s.outcome for s in retry.sessions] == ["skipped_already_imported"] * 3
+
+
+@pytest.mark.asyncio
+async def test_omp_requires_the_launcher_at_each_artifact_stem(isolated):
+    home, config = isolated
+    sessions = home / ".omp/agent/sessions"
+    a, b = sessions / "--a--", sessions / "--b--"
+    alpha = _session(a / "alpha.jsonl", "alpha")
+    beta = _session(b / "beta.jsonl", "beta")
+    helper = _session(a / "alpha/helper.jsonl", "helper", alpha)
+    _session(a / "alpha/helper/task.jsonl", "task", helper)
+    _session(b / "beta/helper.jsonl", "other-helper", beta)
+    _session(b / "beta/unrelated.jsonl", "cross-project", alpha)
+    _session(b / "beta/helper/task.jsonl", "nested-cross-project", helper)
+    _session(a / "alpha/helper/skip.jsonl", "skips-launcher", alpha)
+    _session(a / "missing/false.jsonl", "missing-launcher", alpha)
+
+    adapter = OmpAdapter()
+    assert adapter.child_links() == {"helper": "alpha", "task": "helper", "other-helper": "beta"}
+    assert not adapter.resolve_sessions(
+        ["cross-project", "nested-cross-project", "skips-launcher", "missing-launcher"],
+        include_subagents=True,
+    )
+    request = ImportRequest(sources=["omp"], session_ids={"omp": ["alpha"]}, include_subagents=True)
+    result = await HarnessImportService(config).import_sessions(request)
+    assert {r.source_id for r in result.sessions if r.outcome == "imported"} == {
+        "alpha",
+        "helper",
+        "task",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["omp", "pi"])
+@pytest.mark.parametrize("change", ["id", "parent", "launcher", "second_header", "append"])
+async def test_file_backed_child_revalidates_identity_at_mapping(isolated, source, change):
+    home, config = isolated
+    root = home / f".{source}/agent/sessions/--cwd--"
+    pi = source == "pi"
+    parent = _session(root / "launcher.jsonl", "launcher", pi=pi)
+    path = root / ("launcher/job/run-0/session.jsonl" if pi else "launcher/job.jsonl")
+    _session(path, "worker", parent, pi=pi)
+    changed = False
+
+    def rotate(progress):
+        nonlocal changed
+        if changed or progress.phase != "session" or progress.session_id != "worker":
+            return
+        changed = True
+        if change == "launcher":
+            _session(home / "rotated.jsonl", "new-launcher", pi=pi).replace(parent)
+        if change in {"id", "parent"}:
+            # Replace the directory entry after selection, before the first mapped record.
+            replacement = _session(
+                home / "replacement.jsonl",
+                "different" if change == "id" else "worker",
+                parent if change == "id" else root / "other.jsonl",
+                pi=pi,
+            )
+            replacement.replace(path)
+        with path.open("a") as stream:
+            if change == "second_header":
+                stream.write(
+                    json.dumps({"type": "session", "id": "different", "version": 3}) + "\n"
+                )
+            entry = {
+                "type": "message",
+                "id": "b",
+                "parentId": "a",
+                "message": {"role": "user", "content": "later text"},
+            }
+            stream.write(json.dumps(entry) + "\n")
+
+    request = ImportRequest(
+        sources=[source], session_ids={source: ["launcher"]}, include_subagents=True
+    )
+    result = await HarnessImportService(config).import_sessions(request, progress=rotate)
+    assert changed
+    rows = {row.source_id: row for row in result.sessions}
+    assert rows["launcher"].outcome == "imported"
+    worker = rows["worker"]
+    sessions = config / "sessions"
+    if change == "append":
+        assert worker.outcome == "imported"
+        body = Transcript(sessions / worker.target_session_id).path.read_text()
+        assert "Only worker" in body and "later text" in body
+    else:
+        assert worker.outcome == "failed" and worker.warnings
+        # The service may allocate a prospective target ID before mapping,
+        # but a rejected journal must leave no materialized session.
+        assert not worker.target_session_id or not (sessions / worker.target_session_id).exists()
+        assert not any("later text" in path.read_text() for path in sessions.rglob("*.jsonl"))
 
 
 def test_omp_never_links_duplicates_cycles_or_symlinks(isolated):

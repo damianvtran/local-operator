@@ -262,24 +262,37 @@ def test_desktop_exact_pi_job_retries_only_previewed_slots(isolated, monkeypatch
     body = {"sources": ["pi"], "session_ids": {"pi": ["primary"]}, "include_subagents": True}
     headers = {"Host": "127.0.0.1:1111", "Authorization": "Bearer token"}
     with TestClient(app, headers=headers) as client:
-        preview = client.post(f"{base}/preview", json=body)
-        assert preview.status_code == 200
-        rows = preview.json()["result"]["sessions"]
-        assert len(rows) == 2
-        (child,) = [row["source_id"] for row in rows if row["kind"] == "subagent"]
-        assert "snapshot_digest" not in preview.text and "snapshot_identities" not in preview.text
-        body["session_ids"] = {"pi": [r["source_id"] for r in rows]}
-        # A child discovered between preview and the desktop job is *not* a
-        # member of the approved set. Retry must be a no-op for both targets.
-        _write(agent, "primary", [entry, _embed("new", "dispatch", _result("too late"))])
+
+        def approve():
+            preview = client.post(f"{base}/preview", json=body)
+            assert preview.status_code == 200
+            result = preview.json()["result"]
+            rows = result["sessions"]
+            assert len(rows) == 2
+            (child,) = [row["source_id"] for row in rows if row["kind"] == "subagent"]
+            private = any(key in preview.text for key in ("snapshot_digest", "snapshot_identities"))
+            assert not private
+            return child, {
+                **body,
+                "session_ids": {"pi": [r["source_id"] for r in rows]},
+                "preview_token": result["preview_token"],
+            }
+
+        # Each job consumes one approval. Both previews must precede the late
+        # arrival or the retry would legitimately include another child.
+        approvals = (approve(), approve())
+        entry["message"]["details"]["results"].append(_result("too late"))
+        _write(agent, "primary", [entry])
 
         async def finish(job_id: str):
             job = jobs.get(job_id)
             assert job is not None and job.task is not None
             await job.task
 
-        for expected in ("imported", "skipped_already_imported"):
-            started = client.post(f"{base}/jobs", json=body)
+        for (child, approval), expected in zip(
+            approvals, ("imported", "skipped_already_imported"), strict=True
+        ):
+            started = client.post(f"{base}/jobs", json=approval)
             assert started.status_code == 200 and client.portal is not None
             job_id = started.json()["result"]["job_id"]
             client.portal.call(finish, job_id)
@@ -290,3 +303,8 @@ def test_desktop_exact_pi_job_retries_only_previewed_slots(isolated, monkeypatch
                 "primary": expected,
                 child: expected,
             }
+            (slot,) = [r for r in imported if r["source_id"] == child]
+            transcript = Transcript(
+                config / "sessions" / slot["target_session_id"]
+            ).path.read_text()
+            assert "prompt approved" in transcript and "prompt too late" not in transcript

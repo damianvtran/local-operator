@@ -21,7 +21,7 @@ import re
 import secrets
 import time
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -36,10 +36,10 @@ from local_operator.harness.types import (
 from local_operator.harness_import.jobs import JOBS, ImportJob, ImportJobBusy
 from local_operator.harness_import.service import HarnessImportService, normalise_title
 from local_operator.harness_import.types import (
-    ClaudeProjectPin,
+    PREVIEW_TOKENS_MAX,
+    PREVIEW_TTL_SECONDS,
     ImportPreview,
     ImportRequest,
-    SnapshotIdentity,
     SourceInfo,
     SourceSession,
 )
@@ -49,8 +49,6 @@ from local_operator.paths import config_dir
 from local_operator.tools.builtin import _error, _guard, _text, _validation_error
 
 TOOL_NAME = "harness_import"
-PREVIEW_TTL_SECONDS = 15 * 60
-PREVIEW_TOKENS_MAX = 64
 
 #: Foreign source paths are never part of the tool's contract. These keys are
 #: stripped recursively from anything a service object hands back.
@@ -100,23 +98,7 @@ class _PreparedImport:
     source_labels: tuple[str, ...]
     summary: str
     warnings: tuple[str, ...]
-    claude_project_pins: dict[str, ClaudeProjectPin]
-    snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...]
-
-    def worker_request(self) -> ImportRequest:
-        ids_by_source: dict[str, list[str]] = {}
-        for source, sid in self.cohort:
-            ids_by_source.setdefault(source, []).append(sid)
-        # Keep every option, but drop the ability to enumerate *new* IDs. Even
-        # if the whole cohort disappears, an explicit request cannot widen.
-        return replace(
-            self.request,
-            all=False,
-            session_ids=ids_by_source,
-            exact_session_ids=True,
-            claude_project_pins=self.claude_project_pins,
-            snapshot_identities=self.snapshot_identities,
-        )
+    worker_request: ImportRequest
 
 
 # Process-local and bounded; a restart simply requires another preview.
@@ -161,8 +143,7 @@ def _remember_preview(
         ),
         summary,
         tuple(_warning_line(row) for row in _report_warnings(public)),
-        dict(preview.claude_project_pins),
-        tuple(preview.snapshot_identities.items()),
+        preview.worker_request(request),
     )
     while len(_PREVIEWS) > PREVIEW_TOKENS_MAX:
         _PREVIEWS.popitem(last=False)
@@ -593,7 +574,7 @@ def _start_previewed_import(
     if not stored.cohort:
         return _error(tool_call_id, TOOL_NAME, "import refused: the preview matched no sessions.")
     try:
-        job = JOBS.start(service, stored.worker_request(), session_key=key)
+        job = JOBS.start(service, stored.worker_request, session_key=key)
     except ImportJobBusy as exc:
         return _error(tool_call_id, TOOL_NAME, f"import refused: {exc}")
     del _PREVIEWS[token]

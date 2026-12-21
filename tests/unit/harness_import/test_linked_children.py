@@ -3,20 +3,35 @@
 from __future__ import annotations
 
 import json
-import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from local_operator.harness_import import manifest
+from local_operator.harness_import.jobs import JOBS
 from local_operator.harness_import.service import (
     HarnessImportService,
     target_session_id,
 )
 from local_operator.harness_import.sources import codex
 from local_operator.harness_import.types import ImportRequest
+from local_operator.server.routes import desktop_imports
 from local_operator.session.transcript import Transcript
-from tests.unit.harness_import.test_api import _client
+from tests.unit.harness_import.test_antigravity_links import (
+    _CHILD,
+    _MISSING,
+    _OTHER,
+    _PARENT,
+)
+from tests.unit.harness_import.test_antigravity_links import _journal as _ag_journal
+from tests.unit.harness_import.test_antigravity_links import _sidecar
+from tests.unit.harness_import.test_omp_children import _session
 from tests.unit.harness_import.test_pagination import _write_codex_db
+from tests.unit.harness_import.test_pi import _message, _write
+from tests.unit.harness_import.test_pi_children import _embed, _result, _run
 from tests.unit.tools.test_harness_import_tool import _call, _details, _wait_for_job
 
 
@@ -50,8 +65,8 @@ def _rollout(home, sid, parent=None, **meta):
     )
 
 
-def _agent(home, agent, *, owner=None, parent="root", record_id=None):
-    folder = home / ".claude/projects/project" / parent / "subagents"
+def _agent(home, agent, *, owner=None, parent="root", record_id=None, project="project"):
+    folder = home / ".claude/projects" / project / parent / "subagents"
     if owner:
         folder = folder / "workflows/run-one"
     ids = {"sessionId": parent, "agentId": record_id or agent, "isSidechain": True}
@@ -145,6 +160,52 @@ async def test_claude_sidecar_not_canonical_and_imports_only_verified_branch(iso
     again = await service.import_sessions(selection)
     assert len(again.sessions) == 3
     assert all(s.outcome == "skipped_already_imported" for s in again.sessions)
+
+
+@pytest.mark.asyncio
+async def test_claude_large_first_record_and_conflicting_sdk_keys(isolated):
+    home, config = isolated
+    parent = _parent(home)
+    parent.write_text(parent.read_text().replace("parent request", "x" * 70_000))
+    _agent(home, "one")
+    _agent(home, "two")
+    _agent(home, "verified", owner="one")
+    meta = _agent(home, "conflict", owner="one").with_suffix(".meta.json")
+    service = HarnessImportService(config)
+    request = ImportRequest(session_ids={"claude": ["root"]}, include_subagents=True)
+    for first, last in (("one", "two"), ("two", "one")):
+        meta.write_text(f'{{"parentAgentId":"{first}","parentAgentId":"{last}"}}')
+        preview = await service.preview(request)
+        assert {s["source_id"] for s in preview.sessions} == {
+            "root",
+            "claude-agent:root:one",
+            "claude-agent:root:two",
+            "claude-agent:root:verified",
+        }
+    result = await service.import_sessions(preview.worker_request(request))
+    assert len(result.sessions) == 4 and all(s.outcome == "imported" for s in result.sessions)
+
+
+@pytest.mark.asyncio
+async def test_claude_sdk_parent_cannot_cross_project_or_shadow_canonical(isolated):
+    home, config = isolated
+    parent = _parent(home)
+    _agent(home, "one")
+    other = parent.parent.with_name("second")
+    other.mkdir()
+    # Even before B has a canonical journal it cannot borrow A's parent.
+    _agent(home, "three", owner="one", project=other.name)
+    service = HarnessImportService(config)
+    request = ImportRequest(
+        session_ids={"claude": ["claude-agent:root:one"]}, include_subagents=True
+    )
+    assert [s["source_id"] for s in (await service.preview(request)).sessions] == [
+        "claude-agent:root:one"
+    ]
+    (other / parent.name).write_text(parent.read_text().replace("parent request", "second project"))
+    assert not (await service.preview(request)).sessions
+    request.session_ids = {"claude": ["root"]}
+    assert [s["source_id"] for s in (await service.preview(request)).sessions] == ["root"]
 
 
 @pytest.mark.asyncio
@@ -271,6 +332,117 @@ async def test_agent_import_cannot_reexpand_after_preview(isolated):
     ).exists()
 
 
+def _client(monkeypatch, config):
+    # Use the production router without global startup creating unrelated
+    # built-in sessions in the synthetic directory under inspection.
+    app = FastAPI()
+    app.include_router(desktop_imports.router)
+    app.state.config_manager = SimpleNamespace(config_dir=config)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", "token")
+    JOBS.jobs.clear()
+    return TestClient(app, headers={"Host": "127.0.0.1:1111", "Authorization": "Bearer token"})
+
+
+def _desktop_job(client, body):
+    base = "/v1/desktop/imports/jobs"
+    started = client.post(base, json=body)
+    assert started.status_code == 200
+    job_id = started.json()["result"]["job_id"]
+
+    async def finish():
+        job = JOBS.get(job_id)
+        assert job is not None and job.task is not None
+        await job.task
+
+    client.portal.call(finish)
+    payload = client.get(f"{base}/{job_id}").json()["result"]
+    assert payload["state"] == "done"
+    return payload["result"]
+
+
+def _drift_case(home):
+    # The grandchild's own edge stays valid, but its path back to the
+    # selected root does not. A separate explicit child is independent.
+    _rollout(home, "root")
+    _rollout(home, "other")
+    _rollout(home, "child", "root")
+    _rollout(home, "grandchild", "child")
+    _rollout(home, "explicit", "other")
+    ag = home / ".gemini/antigravity"
+    for uid in (_PARENT, _CHILD, _OTHER):
+        _ag_journal(ag, uid, "Verified body")
+    _sidecar(ag, _PARENT, _CHILD)
+    return {
+        "session_ids": {"antigravity": [f"app:{_PARENT}"], "codex": ["root", "explicit"]},
+        "include_subagents": True,
+        "include_memory": False,
+    }
+
+
+def _drift(home):
+    _sidecar(home / ".gemini/antigravity", _OTHER, _CHILD)
+    _rollout(home, "child", "other")
+
+
+def _assert_drift_rejected(result, config):
+    rejected = {("antigravity", f"app:{_CHILD}"), ("codex", "child"), ("codex", "grandchild")}
+    accepted = {("antigravity", f"app:{_PARENT}"), ("codex", "root"), ("codex", "explicit")}
+    assert {(r["source"], r["source_id"]): r["outcome"] for r in result["sessions"]} == {
+        **dict.fromkeys(accepted, "imported"),
+        **dict.fromkeys(rejected, "failed"),
+    }
+    assert {(w["source"], w["session_id"]) for w in result["warnings"]} == rejected
+    assert {p.name for p in (config / "sessions").iterdir()} == {
+        target_session_id(source, sid) for source, sid in accepted
+    }
+
+
+@pytest.mark.asyncio
+async def test_agent_rechecks_parent_chain_before_writes(isolated):
+    home, config = isolated
+    body = _drift_case(home)
+    preview = _details(await _call({"op": "preview", **body}))
+    assert preview["total_sessions"] == 6
+    _drift(home)
+    job_id = await _wait_for_job(
+        await _call(
+            {"op": "import", **body, "confirm": True, "preview_token": preview["preview_token"]}
+        )
+    )
+    result = _details(await _call({"op": "status", "job_id": job_id}))["result"]
+    _assert_drift_rejected(result, config)
+
+
+def test_desktop_rechecks_parent_chain_and_direct_check_does_not_expand(isolated, monkeypatch):
+    home, config = isolated
+    body = _drift_case(home)
+    base = "/v1/desktop/imports"
+    with _client(monkeypatch, config) as client:
+        check = {
+            "source": "antigravity",
+            "session_ids": [f"app:{_CHILD}"],
+            "include_subagents": True,
+        }
+        (child,) = client.post(f"{base}/sessions/check", json=check).json()["result"]["sessions"]
+        assert child["kind"] == "subagent" and child["parent_source_id"] == f"app:{_PARENT}"
+        root = home / ".gemini/antigravity"
+        (root / "brain" / _MISSING).mkdir()
+        _sidecar(root, _PARENT, _MISSING)
+        check["session_ids"] = [f"app:{_MISSING}"]
+        (missing,) = client.post(f"{base}/sessions/check", json=check).json()["result"]["sessions"]
+        assert missing["availability"] == "metadata_only" and missing["kind"] == "subagent"
+        preview = client.post(f"{base}/preview", json=body).json()["result"]
+        assert preview["total_sessions"] == 6
+        _drift(home)
+        ids = {}
+        for row in preview["sessions"]:
+            ids.setdefault(row["source"], []).append(row["source_id"])
+        result = _desktop_job(
+            client, {**body, "session_ids": ids, "preview_token": preview["preview_token"]}
+        )
+        _assert_drift_rejected(result, config)
+
+
 def test_desktop_requires_explicit_preview_cohort_and_never_reexpands(isolated, monkeypatch):
     home, config = isolated
     _rollout(home, "root")
@@ -278,7 +450,6 @@ def test_desktop_requires_explicit_preview_cohort_and_never_reexpands(isolated, 
     base = "/v1/desktop/imports"
     body = {"sources": ["codex"], "all": True, "include_subagents": True, "include_memory": False}
     with _client(monkeypatch, config) as client:
-        client.headers["Authorization"] = "Bearer token"
         sources = client.get(f"{base}/sources?presence_only=true").json()["result"]["sources"]
         assert {s["source"] for s in sources if s.get("supports_subagent_expansion")} == {
             "claude",
@@ -288,19 +459,151 @@ def test_desktop_requires_explicit_preview_cohort_and_never_reexpands(isolated, 
             "pi",
             "antigravity",
         }
+        ordinary = client.post(f"{base}/preview", json={**body, "include_subagents": False})
+        assert "preview_token" not in ordinary.json()["result"]
         preview = client.post(f"{base}/preview", json=body).json()["result"]
         assert preview["total_sessions"] == 2
         _rollout(home, "late", "first")
         assert client.post(f"{base}/jobs", json=body).status_code == 422
         ids = [s["source_id"] for s in preview["sessions"]]
         body.update(all=False, session_ids={"codex": ids})
-        job = client.post(f"{base}/jobs", json=body).json()["result"]["job_id"]
-        payload = {}
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            payload = client.get(f"{base}/jobs/{job}").json()["result"]
-            if payload["state"] in ("done", "cancelled", "failed"):
-                break
-            time.sleep(0.02)
-        assert payload["state"] == "done"
-        assert {row["source_id"] for row in payload["result"]["sessions"]} == {"root", "first"}
+        assert client.post(f"{base}/jobs", json=body).status_code == 422
+        body["preview_token"] = preview["preview_token"]
+        for changed in (
+            {"all": True},
+            {"session_ids": {"codex": ["first"]}},
+            {"session_ids": {"codex": [*ids, "late"]}},
+            {"session_ids": {"codex": [*ids, "first"]}},
+            {"sources": ["codex", "pi"]},
+            {"sources": []},
+            {"include_subagents": False},
+            {"include_instructions": False},
+            {"include_memory": True},
+            {"include_cleared_segments": True},
+            {"memory_status": "candidate"},
+            {"max_sessions": 1},
+            {"preview_token": "wrong"},
+        ):
+            refused = client.post(f"{base}/jobs", json={**body, **changed})
+            assert refused.status_code == 422
+        assert not JOBS.jobs
+        with monkeypatch.context() as occupied:
+            occupied.setattr(JOBS, "running", lambda: object())
+            assert client.post(f"{base}/jobs", json=body).status_code == 409
+        body["session_ids"] = {"codex": list(reversed(ids))}
+        result = _desktop_job(client, body)
+        assert {row["source_id"] for row in result["sessions"]} == {"root", "first"}
+        assert client.post(f"{base}/jobs", json=body).status_code == 422
+
+
+@pytest.mark.parametrize("current", [("right", "left"), ("new", "right"), ("left", "new")])
+def test_desktop_pi_slot_requires_own_snapshot_not_sibling(isolated, monkeypatch, current):
+    home, config = isolated
+    agent = home / ".pi/agent"
+    base = "/v1/desktop/imports"
+
+    def write_results(names):
+        _write(agent, "launcher", [_embed("dispatch", None, *map(_result, names))])
+
+    write_results(("left", "right"))
+    with _client(monkeypatch, config) as client:
+        rows = client.get(f"{base}/sessions?source=pi&include_subagents=true").json()["result"]
+        child = next(row["source_id"] for row in rows["sessions"] if row["title"] == "left")
+        body = {"session_ids": {"pi": [child]}, "include_subagents": True, "include_memory": False}
+
+        def prepare():
+            response = client.post(f"{base}/preview", json=body)
+            assert response.status_code == 200
+            public = response.json()["result"]
+            assert [s["source_id"] for s in public["sessions"]] == [child]
+            assert (
+                not {"snapshot_identities", "approved_sessions", "claude_project_pins"}
+                & public.keys()
+            )
+            return {**body, "preview_token": public["preview_token"]}
+
+        approved = prepare()
+        write_results(current)
+        result = _desktop_job(client, approved)
+        (row,) = result["sessions"]
+        if current[0] != "left":
+            assert row["outcome"] == "failed" and not (config / "sessions").exists()
+            assert [w["code"] for w in result["warnings"]] == ["snapshot_changed_since_preview"]
+            (row,) = _desktop_job(client, prepare())["sessions"]
+        assert row["outcome"] == "imported"
+        transcript = Transcript(config / "sessions" / row["target_session_id"]).path.read_text()
+        assert f"prompt {current[0]}" in transcript and f"prompt {current[1]}" not in transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["claude", "codex", "pi", "omp"])
+async def test_rotated_descendant_never_uses_path_fingerprint(isolated, monkeypatch, source):
+    home, config = isolated
+    sid = "child"
+    if source == "claude":
+        _parent(home)
+        child = _agent(home, sid)
+        sid = "claude-agent:root:child"
+    elif source == "codex":
+        _rollout(home, "parent")
+        child = _rollout(home, sid, "parent")
+    elif source == "pi":
+        parent = _write(home / ".pi/agent", "parent", [_message("m", None, "user", "root")])
+        child = _run(
+            parent.with_suffix("") / "run-id/run-0/session.jsonl",
+            sid,
+            parent,
+            _message("a", None, "user", "child"),
+        )
+    else:
+        parent = _session(home / ".omp/agent/sessions/--a--/root.jsonl", "parent")
+        child = _session(parent.with_suffix("") / "worker.jsonl", sid, parent)
+
+    request = ImportRequest(
+        session_ids={source: [sid]}, include_subagents=True, include_memory=False
+    )
+    service = HarnessImportService(config)
+    preview = await service.preview(request)
+    assert preview.total_sessions == 1
+    rotated = False
+    unsafe = []
+    original_open = Path.open
+
+    def observe(path, *args, **kwargs):
+        if rotated and path == child:
+            unsafe.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe)
+
+    def rotate(state):
+        nonlocal rotated
+        if not rotated and state.phase == "session" and state.session_id == sid:
+            # Move the verified original outside the trusted directory. Even
+            # hashing it through the swapped link would be an unapproved read.
+            outside = child.rename(home / "outside.jsonl")
+            child.symlink_to(outside)
+            rotated = True
+
+    result = await service.import_sessions(preview.worker_request(request), rotate)
+    assert rotated and not unsafe
+    assert [r.outcome for r in result.sessions] == ["failed"]
+    assert not (config / "sessions" / target_session_id(source, sid)).exists()
+
+
+@pytest.mark.asyncio
+async def test_preview_authority_is_bounded_and_local_to_service(isolated, monkeypatch):
+    home, config = isolated
+    _parent(home)
+    service = HarnessImportService(config)
+    request = ImportRequest(session_ids={"claude": ["root"]}, include_subagents=True)
+    preview = await service.preview(request)
+    monkeypatch.setattr("local_operator.harness_import.service.PREVIEW_TOKENS_MAX", 1)
+    old = service.remember_preview(request, preview)
+    current = service.remember_preview(request, preview)
+    assert service.prepared_import(old, request) is None
+    assert HarnessImportService(config).prepared_import(current, request) is None
+    assert service.prepared_import(current, request) is not None
+    monkeypatch.setattr("local_operator.harness_import.service.PREVIEW_TTL_SECONDS", 0)
+    expired = service.remember_preview(request, preview)
+    assert service.prepared_import(expired, request) is None

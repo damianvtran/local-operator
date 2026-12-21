@@ -25,7 +25,7 @@ import threading
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -162,9 +162,19 @@ def _may_embed(handle: BinaryIO, size: int) -> bool:
 
 
 def _read_header(
-    path: Path, *, pi: bool, prefer_pi: bool = False, stream: TextIOWrapper | None = None
+    path: Path,
+    *,
+    pi: bool,
+    prefer_pi: bool = False,
+    stream: TextIOWrapper | None = None,
+    prefix: list[dict[str, Any]] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
-    records = store.iter_jsonl_stream(stream) if stream is not None else store.iter_jsonl(path)
+    records = (
+        store.iter_jsonl_stream(stream, stats=stats)
+        if stream is not None
+        else store.iter_jsonl(path)
+    )
     for number, record in records:
         header = record.get("type") == "session"
         pi_v3 = number == 1 and header and record.get("version") == 3 and bool(_entry_id(record))
@@ -175,7 +185,17 @@ def _read_header(
         # omp's fixed-width title slot can precede the session header.
         if number > 64:
             return None
+        if prefix is not None:
+            prefix.append(record)
     return None
+
+
+@dataclass(slots=True, kw_only=True)
+class _JournalSession(SourceSession):
+    """Keep the enumerated link private; never open a path supplied by a header."""
+
+    header_parent: str | None = field(repr=False)
+    launcher: _JournalSession | None = field(default=None, repr=False, compare=False)
 
 
 def _entry_id(record: dict[str, Any]) -> str:
@@ -854,7 +874,7 @@ class PiFamilyAdapter:
         meta: dict[str, Any],
         *,
         known_ids: dict[str, str],
-    ) -> tuple[SourceSession, str | None]:
+    ) -> tuple[_JournalSession, str | None]:
         parent = meta.get("parent")
         nested = _is_nested(path, root)
         fork_parent: str | None = None
@@ -862,9 +882,10 @@ class PiFamilyAdapter:
         if not nested and isinstance(parent, str) and Path(parent).is_absolute():
             fork_parent_path = os.path.normpath(parent)
             fork_parent = known_ids.get(fork_parent_path)
-        row = SourceSession(
+        row = _JournalSession(
             source=self.source,
             source_id=str(meta["id"]),
+            header_parent=parent,
             path=path,
             fork_parent_source_id=fork_parent,
             title=meta.get("title"),
@@ -910,8 +931,15 @@ class PiFamilyAdapter:
             if not header or not (sid := _entry_id(header)):
                 return None
             parent = header.get("parentSession")
-            if pi and _is_nested(path, root) and parent != str(run_parent(path)):
-                return None
+            if _is_nested(path, root) and (pi or parent is not None):
+                # A launcher is a sibling of the artifact directory at *each*
+                # level, not just any known session named by parentSession.
+                # Preserve dotted stems and never resolve a supplied path.
+                launcher = (
+                    run_parent(path) if pi else path.parent.with_name(path.parent.name + ".jsonl")
+                )
+                if launcher is None or parent != os.path.abspath(launcher):
+                    return None
             selected = wanted is None or sid in wanted
             if not pi and not selected:
                 if _file_stamp(os.fstat(stream.fileno())) != stamp:
@@ -960,8 +988,7 @@ class PiFamilyAdapter:
             root / "sessions", pi=pi, include_subagents=True, status=status
         )
         rows: list[SourceSession] = []
-        paths: dict[str, str] = {}
-        parents: dict[str, str] = {}
+        paths: dict[str, _JournalSession] = {}
         for _, _, parts, path, stamp in sorted(files, key=lambda item: item[1]):
             try:
                 meta = self._family_meta(
@@ -978,12 +1005,9 @@ class PiFamilyAdapter:
                 continue
             if meta is None:
                 continue
-            row, _ = self._row_from_meta(path, root, meta, known_ids={})
-            paths[os.path.abspath(path)] = row.source_id
-            parent = meta.get("parent")
-            if isinstance(parent, str) and parent:
-                parents[row.source_id] = parent
-            rows.append(row)
+            journal, _ = self._row_from_meta(path, root, meta, known_ids={})
+            paths[os.path.abspath(path)] = journal
+            rows.append(journal)
             # Per-request objects: neither service mutations nor caller changes
             # to public rows may alter a cached slot's identity or ancestry.
             rows.extend(
@@ -996,9 +1020,15 @@ class PiFamilyAdapter:
         links: dict[str, str] = {}
         for row in rows:
             sid = row.source_id
-            parent_id = row.parent_source_id or paths.get(parents.get(sid, ""))
             if counts[sid] != 1:
                 continue
+            parent_id = row.parent_source_id
+            if isinstance(row, _JournalSession) and isinstance(row.header_parent, str):
+                launcher = paths.get(row.header_parent)
+                if launcher is not None:
+                    parent_id = launcher.source_id
+                    if row.kind == "subagent":
+                        row.launcher = launcher
             if row.kind == "conversation":
                 roots.append(sid)
                 row.fork_parent_source_id = parent_id
@@ -1012,7 +1042,13 @@ class PiFamilyAdapter:
             sid = row.source_id
             if sid in verified:
                 row.parent_source_id = links.get(sid)
-            elif pi or shared or sid in parents or counts[sid] != 1:
+            elif (
+                pi
+                or shared
+                or counts[sid] != 1
+                or not isinstance(row, _JournalSession)
+                or row.header_parent is not None
+            ):
                 continue
             # Historical standalone omp artifacts are still individually
             # browseable, but without a verified edge never follow a selection.
@@ -1355,9 +1391,10 @@ class PiFamilyAdapter:
                     )
                 return
             parent = header.get("parentSession")
-            row = SourceSession(
+            row = _JournalSession(
                 source=self.source,
                 source_id=sid,
+                header_parent=parent,
                 path=path,
                 title=meta.get("title"),
                 topic=meta.get("topic") or "",
@@ -1495,9 +1532,10 @@ class PiFamilyAdapter:
                 )
                 continue
             parent = header.get("parentSession")
-            row = SourceSession(
+            row = _JournalSession(
                 source=self.source,
                 source_id=str(header.get("id") or path.stem),
+                header_parent=parent,
                 path=path,
                 title=meta.get("title"),
                 topic=meta.get("topic") or "",
@@ -1537,6 +1575,34 @@ class PiFamilyAdapter:
                 raise ValueError("embedded_pi_session_changed")
         return {"kind": "pi-subagent-v1", "sha256": session.snapshot_digest}
 
+    def _verified_header(
+        self,
+        root: Path,
+        row: _JournalSession,
+        stream: TextIOWrapper,
+        *,
+        prefix: list[dict[str, Any]] | None = None,
+        stats: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        pi = self.source == "pi"
+        header = _read_header(
+            row.path,
+            pi=pi,
+            prefer_pi=not pi
+            and len(row.path.relative_to(root / "sessions").parts) == 2
+            and _shares_pi_sessions(root),
+            stream=stream,
+            prefix=prefix,
+            stats=stats,
+        )
+        if (
+            header is None
+            or _entry_id(header) != row.source_id
+            or header.get("parentSession") != row.header_parent
+        ):
+            raise ValueError("session_identity_changed")
+        return header
+
     def _records(
         self, root: Path, session: SourceSession, stats: dict[str, int]
     ) -> Iterator[dict[str, Any]]:
@@ -1552,8 +1618,29 @@ class PiFamilyAdapter:
                     raise ValueError("embedded_pi_session_changed")
                 yield from embedded_records(session, record)
                 return
+            if not isinstance(session, _JournalSession):
+                raise ValueError("session_identity_changed")
+            # Selection and mapping can straddle a rotation. Validate the very
+            # stream we consume, not an earlier open or a cached browse header.
+            # Changes before this open (including a normal append) are fine.
+            stamp = _file_stamp(os.fstat(stream.fileno()))
+            prefix: list[dict[str, Any]] = []
+            header = self._verified_header(root, session, stream, prefix=prefix, stats=stats)
+            yield from prefix
+            yield header
             for _, record in store.iter_jsonl_stream(stream, stats=stats):
+                if record.get("type") == "session":
+                    raise ValueError("session_identity_changed")
                 yield record
+            if stamp != _file_stamp(os.fstat(stream.fileno())):
+                raise ValueError("source changed while reading")
+            # A stable parentSession string alone doesn't prove the launcher
+            # still owns that path. Check only independently discovered headers.
+            launcher = session.launcher
+            while launcher is not None:
+                with _journal(root, launcher.path) as (parent_stream, _):
+                    self._verified_header(root, launcher, parent_stream)
+                launcher = launcher.launcher
 
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]:
         root = self._agent_dir()

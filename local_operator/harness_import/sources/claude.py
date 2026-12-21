@@ -196,6 +196,14 @@ def _sidecar_path(path: Path) -> bool:
     return "subagents" in path.parts and path.name.startswith("agent-")
 
 
+def _unique_metadata(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Never let JSON key order decide which SDK parent gets a transcript.
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate_claude_metadata_key")
+    return obj
+
+
 def _agent_parent(root: Path, path: Path, parent: str) -> str | None:
     """The optional SDK sidecar can narrow the parent to another agent."""
     try:
@@ -207,7 +215,7 @@ def _agent_parent(root: Path, path: Path, parent: str) -> str | None:
         return parent
     if len(data) > store.MAX_LINE_BYTES:
         return None
-    value = json.loads(data)
+    value = json.loads(data, object_pairs_hook=_unique_metadata)
     if not isinstance(value, dict):
         return None
     agent = value.get("parentAgentId")
@@ -223,26 +231,38 @@ def _agent_files(root: Path) -> dict[str, tuple[Path, str]]:
     projects = root / "projects"
     files: dict[str, tuple[Path, str]] = {}
     ambiguous: set[str] = set()
-    parents: dict[tuple[str, str], bool] = {}
+    # The wire ID has no project component. Even a second canonical journal
+    # *without* agents makes automatic expansion of that ID ambiguous. Inventory
+    # names alongside sidecars; open only the prospective parents, once each.
+    canonical: dict[str, str | None] = {}
+    candidates: list[tuple[Path, str, str, str]] = []
     if projects.is_symlink():
         return files
-    for path in projects.rglob("agent-*.jsonl"):
+    for path in projects.rglob("*.jsonl"):
         parts = path.relative_to(projects).parts
-        if len(parts) < 4 or parts[2] != "subagents":
+        if len(parts) == 2:
+            canonical[path.stem] = None if path.stem in canonical else parts[0]
+            continue
+        if len(parts) < 4 or parts[2] != "subagents" or not path.name.startswith("agent-"):
             continue
         project, parent = parts[:2]
         agent = path.stem.removeprefix("agent-")
-        if not all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in (parent, agent)):
+        if all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in (parent, agent)):
+            candidates.append((path, project, parent, agent))
+
+    # Establish one verified project per root *before* joining SDK links by
+    # ID. A parentAgentId in another project must never satisfy this claim.
+    parents: dict[str, bool] = {}
+    for path, project, parent, agent in candidates:
+        if canonical.get(parent) != project:
             continue
-        if (project, parent) not in parents:
+        if parent not in parents:
             try:
                 with store.open_source_file(root, "projects", project, name=parent + ".jsonl") as f:
-                    # A directory name alone is not a parent claim. Confirm it
-                    # against the adjacent canonical transcript (not a job).
-                    parents[project, parent] = _first_session_id(f) == parent
+                    parents[parent] = _first_session_id(f) == parent
             except (OSError, ValueError, RecursionError):
-                parents[project, parent] = False
-        if not parents[project, parent]:
+                parents[parent] = False
+        if not parents[parent]:
             continue
         try:
             if not stat.S_ISREG(path.lstat().st_mode):
@@ -256,10 +276,21 @@ def _agent_files(root: Path) -> dict[str, tuple[Path, str]]:
         if sid in files:
             ambiguous.add(sid)
         files[sid] = path, owner
-    # Don't reparent inaccessible or cyclic SDK chains to the user session.
-    roots = {parent for (_, parent), valid in parents.items() if valid}
+    roots = {parent for parent, valid in parents.items() if valid}
     links = {sid: owner for sid, (_, owner) in files.items() if sid not in ambiguous}
     return {sid: files[sid] for sid in linked_ids(roots, links) if sid in files}
+
+
+def _confined_records(
+    root: Path, path: Path, stats: dict[str, int] | None
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    # Fingerprinting a safe path does not make a later reopen of that path safe.
+    with store.open_source_file(root, *path.parent.relative_to(root).parts, name=path.name) as raw:
+        size = os.fstat(raw.fileno()).st_size
+        if size > store.MAX_SOURCE_BYTES:
+            raise ValueError("claude_source_too_large")
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as text:
+            yield from store.iter_jsonl_stream(text, stats=stats, max_chars=size)
 
 
 def _agent_records(
@@ -267,21 +298,16 @@ def _agent_records(
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Project only this verified agent onto its own local branch namespace."""
     _, parent, agent = sid.split(":")
-    with store.open_source_file(root, *path.parent.relative_to(root).parts, name=path.name) as raw:
-        size = os.fstat(raw.fileno()).st_size
-        if size > store.MAX_SOURCE_BYTES:
-            raise ValueError("claude_agent_source_too_large")
-        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as text:
-            for n, record in store.iter_jsonl_stream(text, stats=stats, max_chars=size):
-                if record.get("sessionId") != parent or record.get("agentId", agent) != agent:
-                    continue
-                if record.get(
-                    "isSidechain", record.get("agentId") == agent
-                ) is not True and not _is_boundary(record):
-                    continue
-                # Reuse Claude's normal segment/active-branch mapper, without
-                # teaching it to admit inline sidechains in parent transcripts.
-                yield n, {**record, "sessionId": sid, "isSidechain": False}
+    for n, record in _confined_records(root, path, stats):
+        if record.get("sessionId") != parent or record.get("agentId", agent) != agent:
+            continue
+        if record.get(
+            "isSidechain", record.get("agentId") == agent
+        ) is not True and not _is_boundary(record):
+            continue
+        # Reuse Claude's segment/active-branch mapper without teaching it
+        # to admit inline sidechains in parent transcripts.
+        yield n, {**record, "sessionId": sid, "isSidechain": False}
 
 
 def _agent_rows(root: Path, wanted: set[str] | None = None) -> list[SourceSession]:
@@ -645,7 +671,12 @@ def _peek_session_id(path: Path) -> str | None:
 
 
 def _first_session_id(handle: BinaryIO) -> str | None:
-    for raw in handle.read(65_536).splitlines()[:64]:
+    # Keep the existing 64-record probe but never parse a clipped prefix as
+    # a complete record. A valid first user message can be larger than 64 KiB.
+    for _ in range(64):
+        raw = handle.readline(store.MAX_LINE_BYTES + 1)
+        if not raw or len(raw) > store.MAX_LINE_BYTES:
+            break
         if not raw.strip():
             continue
         try:
@@ -1823,25 +1854,26 @@ def _memory_dir(
 def _load_records(
     session: SourceSession, stats: dict[str, int] | None = None
 ) -> list[dict[str, Any]]:
+    root = resolve_root()
     if session.kind == "subagent":
-        return _session_records(
-            (
-                record
-                for _, record in _agent_records(
-                    resolve_root(), session.path, session.source_id, stats
-                )
-            ),
-            session.source_id,
-        )
-    return _session_records(
-        (
-            record
-            for path in (session.path, *session.alternate_paths)
-            if path.exists()
-            for _, record in store.iter_jsonl(path, stats=stats)
-        ),
-        session.source_id,
-    )
+        _, parent, _ = session.source_id.split(":")
+        if _agent_parent(root, session.path, parent) != session.parent_source_id:
+            raise ValueError("claude_agent_parent_changed")
+        rows = _agent_records(root, session.path, session.source_id, stats)
+        records = _session_records((record for _, record in rows), session.source_id)
+        if not records:
+            raise ValueError("claude_agent_identity_changed")
+        return records
+
+    def copies() -> Iterator[dict[str, Any]]:
+        for path in (session.path, *session.alternate_paths):
+            try:
+                for _, record in _confined_records(root, path, stats):
+                    yield record
+            except FileNotFoundError:
+                continue  # A canonical conversation can survive a deleted job copy.
+
+    return _session_records(copies(), session.source_id)
 
 
 def _session_records(rows: Iterable[dict[str, Any]], sid: str) -> list[dict[str, Any]]:
