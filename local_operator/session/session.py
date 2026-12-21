@@ -17688,8 +17688,12 @@ class Session:
             # retire, retaining its attempted exclusions. A second ordinary
             # idle wake would retry failed A and strand newly admitted B.
             self._ensure_pending_body_followup()
+        # Only the idle branch needs this answer. Busy arrivals persist first
+        # and arm (or join) the waiter below; probing here as well used to
+        # delay the mailbox receipt by a second synchronous queue walk.
         native_body_wake = (
             wake
+            and not busy
             and message.custom_type == TEAM_BRIDGE_MESSAGE_TYPE
             and (joins_body_waiter or self._pending_body_followup_row() is not None)
         )
@@ -17731,7 +17735,7 @@ class Session:
                 # durable; a degraded store must not abort the receive.
                 logger.warning("bridge ask: hook failed on the record-only append", exc_info=True)
         self._append_or_park_journal(message)
-        owes_card_wake = native_body_wake and not busy
+        owes_card_wake = native_body_wake
         if owes_card_wake:
             # Recorded only now that the card is on the context or parked. The
             # waiter settles this with an ordinary wake if its pass opens no
@@ -30584,6 +30588,7 @@ class Session:
                     selected=selected,
                     exclude=frozenset(skipped),
                     admitted_before=admitted_before,
+                    current_admission=True,
                 )
                 if row is None:
                     return None
@@ -31086,6 +31091,15 @@ class Session:
                 PendingTurn,
                 PendingTurnBatch,
             )
+
+            # Ordinary non-user turns can also pick up a body. Do not let a
+            # fallback wake claim and fetch the same stale head that discovery
+            # just skipped. A drain's explicit choice must never be substituted.
+            if selected is None:
+                candidate = self._pending_body_followup_row()
+                if candidate is None:
+                    return
+                selected = (candidate["conversation_id"], candidate["message_id"])
 
             captured_owner = runtime.owner
             captured_scope = (Path(runtime.config_dir), runtime.session_id, runtime.tenant_id)

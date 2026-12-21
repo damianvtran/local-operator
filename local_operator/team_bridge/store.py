@@ -6094,6 +6094,7 @@ class Store:
         selected: tuple[str, str] | None = None,
         exclude: frozenset[tuple[str, str]] = frozenset(),
         admitted_before: float | None = None,
+        current_admission: bool = False,
     ) -> dict[str, Any] | None:
         """The OLDEST eligible row: :meth:`pending_body_reservations_for` LIMIT 1."""
 
@@ -6104,6 +6105,7 @@ class Store:
             selected=selected,
             exclude=exclude,
             admitted_before=admitted_before,
+            current_admission=current_admission,
             limit=1,
         )
         return rows[0] if rows else None
@@ -6119,6 +6121,7 @@ class Store:
         admitted_before: float | None = None,
         limit: int = 1,
         conversation_id: str | None = None,
+        current_admission: bool = False,
     ) -> list[dict[str, Any]]:
         """The OLDEST pending reservations this session is designated to serve.
 
@@ -6169,6 +6172,22 @@ class Store:
         if selected is not None:
             filters.append("AND conversation_id = ? AND message_id = ? ")
             bindings.extend(selected)
+        if current_admission:
+            # Discovery only, never a grant. A policy change can leave a long
+            # prefix of retained rows. Skip them BEFORE the FIFO limit rather
+            # than reopening the store and rebuilding a longer exclusion list
+            # for each. The session still verifies the winner against live facts
+            # and its trusted receipt, including under the turn lock.
+            filters.append(
+                "AND policy_epoch = (SELECT epoch FROM screening_policy p "
+                "WHERE p.owner_key = body_reservations.owner_key) "
+                "AND consent_version IS (SELECT e.consent_version FROM enrollments e "
+                "WHERE e.owner_key = body_reservations.owner_key) "
+                "AND EXISTS (SELECT 1 FROM screening_receipts r "
+                "WHERE r.owner_key = body_reservations.owner_key "
+                "AND r.message_id = body_reservations.message_id "
+                "AND r.verdict = 'allow' AND r.body_sha256 = body_reservations.body_sha256) "
+            )
         # Distinct loop names on purpose: binding ``conversation_id`` here once
         # rebound the parameter below, so ANY exclusion silently scoped the read
         # to the last excluded row's conversation and the drain skipped every
@@ -6218,10 +6237,16 @@ class Store:
                 )
             else:
                 serving = "designated_session = ? "
+            # For a queue read, SQLite otherwise walks the owner's entire
+            # history via the PK, including completed rows. Unary + disqualifies
+            # that index term, letting both OR arms seek by state instead. It
+            # also removes affinity: both the column and _owner_key are TEXT.
+            # Preserve the direct PK seek for a selected identity.
+            owner_column = "owner_key" if selected is not None else "+owner_key"
             return [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT * FROM body_reservations WHERE owner_key = ? "
+                    f"SELECT * FROM body_reservations WHERE {owner_column} = ? "
                     "AND credential_id = ? AND enrollment_generation = ? "
                     f"AND {serving}AND (state = 'pending' OR {expired_arm}) "
                     + "".join(filters)
@@ -6284,7 +6309,8 @@ class Store:
             return [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT * FROM body_reservations WHERE owner_key = ? "
+                    # Same state-first queue lookup as pending_body_reservations_for.
+                    "SELECT * FROM body_reservations WHERE +owner_key = ? "
                     "AND credential_id = ? AND enrollment_generation = ? "
                     f"AND {serving}AND wake_class IN ('passive', 'ambient') "
                     "AND (state = 'deferred' OR (state = 'claimed' "

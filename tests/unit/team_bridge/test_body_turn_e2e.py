@@ -386,6 +386,67 @@ async def test_the_admitted_body_reaches_every_provider_call_of_the_turn(tmp_pat
     assert _transcript_text(tmp_path / "sess").count(BODY) == 0, "no body in the transcript"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi_frame", [False, True])
+async def test_stale_prefix_does_not_delay_or_consume_a_fresh_wake(
+    tmp_path, monkeypatch, multi_frame
+) -> None:
+    """An old epoch, missing receipt and changed digest precede today's valid row."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    store = _store(config_dir, multi_frame=multi_frame)
+    missing, changed, fresh = "bcmsg_abcdef02", "bcmsg_abcdef03", "bcmsg_abcdef04"
+    _reserve(store, config_dir=config_dir)
+    _reserve(store, missing, 4)
+    _reserve(store, changed, 5, config_dir)
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn, conn:
+        conn.execute(
+            "UPDATE body_reservations SET policy_epoch = policy_epoch - 1 WHERE message_id = ?",
+            (MESSAGE_ID,),
+        )
+        conn.execute(
+            "UPDATE screening_receipts SET body_sha256 = ? WHERE message_id = ?",
+            ("00" * 32, changed),
+        )
+    client = FakeBridgeClient()
+    stream = CapturingStream([[StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")]])
+    session = _session(tmp_path, stream, _runtime(config_dir, client))
+    probes = []
+    original = Store.pending_body_reservations_for
+
+    def counted(self, *args, **kwargs):
+        probes.append(kwargs.get("exclude"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "pending_body_reservations_for", counted)
+    try:
+        assert session._pending_body_followup_row() is None
+        assert len(probes) == 1, "stale rows must not each restart the FIFO scan"
+        # The ordinary wake path must not claim and fetch the rejected head
+        # while opening the card's turn. A later valid wake still gets a turn.
+        from local_operator.harness.message_types import TEAM_BRIDGE_MESSAGE_TYPE
+
+        await session.receive_peer_message(
+            "card only", mode="mailbox", wake=True, sender={}, custom_type=TEAM_BRIDGE_MESSAGE_TYPE
+        )
+        await _settle(session)
+        assert len(stream.requests) == 1 and client.fetches == []
+        _reserve(store, fresh, 6, config_dir)
+        probes.clear()
+        row = session._pending_body_followup_row()
+        assert row is not None and row["message_id"] == fresh
+        assert len(probes) == 1
+        await _serve_body_turn(session)
+    finally:
+        await session.dispose()
+    assert client.fetches == [fresh]
+    assert _carrying(stream) == [1]
+    with closing(sqlite3.connect(state_db_path(config_dir))) as conn:
+        assert conn.execute(
+            "SELECT state, attempts FROM body_reservations ORDER BY conversation_seq"
+        ).fetchall() == [("pending", 0)] * 3 + [("completed", 1)]
+
+
 ROUTED_SESSION = "sess_task"
 
 
