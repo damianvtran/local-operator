@@ -4528,6 +4528,25 @@ def _with_recorded_creators(facts: str, path: str) -> str:
     return facts + "; recorded creator: " + ", ".join(creators) if creators else facts
 
 
+def _sensitive_name_fact(path: str | None, roots: int | None = None) -> str:
+    from local_operator.guardrails import provenance as prov
+
+    # Inventory counts Git status roots, not individual files. The exact walk
+    # stops on a hit and has no count unless the advisory covers the whole tree.
+    helm = prov.helm_template_name_roots(path) if path else 0
+    if roots is None:
+        if not helm:
+            return "a sensitive ignored payload name match (contents not verified)"
+        roots = helm
+    fact = f"{roots} ignored {'root' if roots == 1 else 'roots'} with sensitive-name matches"
+    if helm == roots:
+        fact += (
+            " (*secret* YAML names only; likely Helm chart templates or values; "
+            "empty auxiliary directories beside the charts)"
+        )
+    return fact + "; contents not verified"
+
+
 def _plain_ignored_hold(
     target: Target,
     ignored: int,
@@ -4548,10 +4567,8 @@ def _plain_ignored_hold(
     # entries from sensitive files, nested repositories, or unverified walks.
     flags: list[str] = []
     if sensitive:
-        flags.append(
-            f"includes {sensitive} sensitive {'file' if sensitive == 1 else 'files'} "
-            "such as .env/key/pem/secret"
-        )
+        path = None if changes or nested_repo or unreadable else target.path
+        flags.append(_sensitive_name_fact(path, sensitive))
     if nested_repo:
         flags.append(
             f"includes {nested_repo} nested git "
@@ -4698,10 +4715,11 @@ def _exact_plain_cleanup(
     if state in ("sensitive ignored payload", prov.PYTHON_CACHE_NAME_FACT):
         # A cache-shaped name explains the match, not the file contents.
         # Keep the same ignored-entry review regardless of that distinction.
+        fact = _sensitive_name_fact(path) if state == "sensitive ignored payload" else state
         return RankedTarget(
             target,
             Risk.HIGH,
-            f"{owner_note}linked worktree state: ignored entries include {state}{detail}",
+            f"{owner_note}linked worktree state: ignored entries include {fact}{detail}",
             hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
         )
     review = state.startswith("dirty") or state == "unverified local payload"

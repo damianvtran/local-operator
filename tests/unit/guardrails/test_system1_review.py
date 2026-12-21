@@ -29,13 +29,9 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert "'source file.sh'" in instructions
     assert ': > "$VAR"' in instructions
     assert "single-file redirection cannot collapse a delete onto '/'" in instructions
-    # Plain idle worktree removal allowed ONLY for explicitly classified non-sensitive
-    # ignored entries (never the bare opaque unverified string), plus compound post-merge.
+    # Keep non-sensitive cleanup, without making a verbatim analyzer phrase mandatory.
     assert "plain 'git worktree remove'" in instructions
-    assert (
-        "'non-sensitive ignored entries; no sensitive files or nested repos detected'"
-        in instructions
-    )
+    assert "only non-sensitive ignored entries" in instructions
     assert "'ignored entries the guard cannot prove regenerable'" not in instructions
     assert "gh pr merge ... && git worktree remove ..." in instructions
     assert "glab mr merge ... && git worktree remove ..." in instructions
@@ -50,6 +46,24 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert 'rm -rf "$UNSET/"' in instructions
     assert 'rm -rf "$UNSET"/*' in instructions
     assert "or leave no verifiable target" not in instructions
+
+
+def test_worktree_review_weighs_helm_names_without_treating_them_as_consent() -> None:
+    for prompt in (DANGEROUS_DELETE_VERDICT_INSTRUCTIONS, JUDGE_SYSTEM_PROMPT):
+        assert "not a confirmed secret" in prompt
+        assert "idle, finished, merged checkout" in prompt
+        assert "likely generated Helm" in prompt and "empty auxiliary directories" in prompt
+        assert "does not cover forced removal" in prompt
+        assert "unexplained sensitive names" in prompt and "incompletely inventoried" in prompt
+        assert "explicit operator exclusions" in prompt
+        assert "neither intent nor a matching phrase grants consent" in prompt
+
+    allow = DANGEROUS_DELETE_VERDICT_CRITERIA["allow"]
+    block = DANGEROUS_DELETE_VERDICT_CRITERIA["block"]
+    assert "likely generated Helm" in allow and "bounded layout" in allow
+    assert "unexplained sensitive-name matches" in block and "mixed or incomplete" in block
+    for text in (allow, DANGEROUS_DELETE_VERDICT_INSTRUCTIONS):
+        assert "ONLY flagged state" not in text
 
 
 def test_worktree_review_separates_holders_from_ownership_and_commit_risk() -> None:
@@ -82,10 +96,7 @@ def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() 
     assert "post-merge idle worktree removal" in allow_criterion
     assert "owning session running" in allow_criterion
     assert "not locked" in allow_criterion
-    assert (
-        "'non-sensitive ignored entries; no sensitive files or nested repos detected'"
-        in allow_criterion
-    )
+    assert "only non-sensitive ignored entries" in allow_criterion
     assert "cannot prove regenerable" not in allow_criterion
 
     assert "owning session running" in block_criterion

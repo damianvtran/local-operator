@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import py_compile
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +52,11 @@ from local_operator.guardrails.classify import (
     classify_bash,
 )
 from local_operator.guardrails.preview import BUILTIN_PASS, preview_tool_call
-from local_operator.guardrails.review import System1ReviewRequest, render_system1_state
+from local_operator.guardrails.review import (
+    System1ReviewRequest,
+    System1ReviewResult,
+    render_system1_state,
+)
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
@@ -1093,7 +1099,8 @@ def test_plain_ignored_hold_classifies_sensitive_files(home: Path) -> None:
     assert verdict.risk is Risk.HIGH
     reason = verdict.targets[0].reason
     assert "2 ignored entries the guard cannot prove regenerable" in reason
-    assert "includes 2 sensitive files such as .env/key/pem/secret" in reason
+    assert "2 ignored roots with sensitive-name matches" in reason
+    assert "contents not verified" in reason
     assert "no sensitive files or nested repos detected" not in reason
     assert "prod.key" not in reason
     assert "super-secret-value" not in reason
@@ -1248,7 +1255,7 @@ def test_spoofed_ds_store_directory_with_env_classifies_as_sensitive(home: Path)
         f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
     )
     assert verdict.risk is Risk.HIGH
-    assert "includes 1 sensitive file such as .env/key/pem/secret" in verdict.targets[0].reason
+    assert "1 ignored root with sensitive-name matches" in verdict.targets[0].reason
     assert "no sensitive files or nested repos detected" not in verdict.targets[0].reason
 
 
@@ -1545,6 +1552,167 @@ def test_helm_chart_cache_field_case_allows_plain_worktree_remove(
     )
 
 
+@pytest.mark.asyncio
+async def test_helm_empty_auxiliary_tree_is_review_evidence_only(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _merged_helm_wt(home, monkeypatch, "helm-advisory", "charts/\n*.pem\n")
+    for stage in ("one", "two", "three"):
+        _populate_verified_helm_charts(wt / stage / "charts")
+    charts = wt / "two" / "charts"
+    # Chart fixtures and values can match the glob outside templates/ too.
+    (charts / "loki-6.46.0" / "loki" / "example-secrets.yaml").touch()
+    (charts / "grafana" / "image-pullsecrets-values.yaml").touch()
+    for name in ("alpha", "beta", "gamma"):
+        (charts / ".aux" / name).mkdir(parents=True)
+    assert not prov._is_helm_chart_cache_dir(str(charts))
+    inventory = prov.plain_cleanup_ignored_inventory(str(wt))
+    assert inventory is not None and inventory.sensitive_ignored == 1
+
+    for cwd, target in ((home, wt), (repo, wt.relative_to(repo))):
+        cmd = f"git worktree remove {target}"
+        ctx = CallContext(cwd=str(cwd), env=_env(home), scratchpad=None, session_id=S2)
+        verdict = classify_bash(cmd, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+        assert verdict.risk is Risk.HIGH
+        assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNVERIFIED,)
+        assert not verdict.targets[0].cleanup_hold
+        preview = preview_tool_call("bash", {"command": cmd}, ctx, settings=GuardSettings())
+        assert preview.builtin_risk == "HIGH" and preview.builtin_effect == BUILTIN_JUDGE
+        facts = "\n".join(preview.builtin_facts)
+        assert "1 ignored root with sensitive-name matches" in facts
+        assert "likely Helm" in facts and "*secret*" in facts and "templates or values" in facts
+        assert "empty" in facts and "contents not verified" in facts
+        assert "configSecret.yaml" not in facts and "kind: Secret" not in facts
+        assert "sensitive file" not in facts
+
+        # The reviewer decides, even when its category is the same for both verdicts.
+        allowed = cwd == repo
+        requests: list[System1ReviewRequest] = []
+
+        class Recorder:
+            async def review(
+                self, request: System1ReviewRequest, *, timeout_s: float
+            ) -> System1ReviewResult:
+                requests.append(request)
+                return System1ReviewResult(allowed, "test", "safe_cleanup", "test", "stub", 0.01)
+
+        fallback = _Judge("BLOCK: unexpected fallback")
+        outcome = await check_tool_call(
+            "bash",
+            {"command": cmd},
+            ctx,
+            settings=GuardSettings(),
+            judge=fallback,
+            system1=Recorder(),
+        )
+        assert len(requests) == 1 and "likely Helm" in render_system1_state(requests[0])
+        assert not fallback.prompts and outcome is not None and outcome.blocked is not allowed
+
+        force = preview_tool_call("bash", {"command": f"git worktree remove --force {target}"}, ctx)
+        assert force.builtin_risk == "HIGH" and "likely Helm" not in "\n".join(force.builtin_facts)
+
+    # Independent sensitivity must not be explained away by the chart names.
+    (wt / "extra.pem").touch()
+    for cwd, target in ((home, wt), (repo, wt.relative_to(repo))):
+        verdict = classify_bash(
+            f"git worktree remove {target}",
+            cwd=str(cwd),
+            env=_env(home),
+            scratchpad=None,
+            session_id=S2,
+        )
+        assert verdict.risk is Risk.HIGH and "likely Helm" not in verdict.targets[0].reason
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "grafana/.env.local",
+        "grafana/templates/secret.key",
+        "grafana/templates/ca.pem",
+        "grafana/templates/secret.txt",
+        "grafana/templates/file-ſecret.txt",  # long s folds to s on the exact disk walk
+        "grafana/nested/.git",
+        "grafana/link",
+        ".aux/empty/data",
+        "loki-6.46.0/extra-secret.yaml",
+        "unknown/secret.yaml",
+        "secret.yaml",
+    ],
+)
+def test_helm_name_evidence_rejects_mixed_or_unknown_layouts(home: Path, extra: str) -> None:
+    _, wt = _classified_ignored_wt(home, "helm-mixed", "charts/")
+    charts = wt / "charts"
+    _populate_verified_helm_charts(charts)
+    (charts / ".aux" / "empty").mkdir(parents=True)
+    assert prov.helm_template_name_roots(str(wt)) == 1
+    path = charts / extra
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name == "link":
+        path.symlink_to("Chart.yaml")
+    else:
+        path.touch()
+    assert prov.helm_template_name_roots(str(wt)) == 0
+
+
+def test_helm_advisory_rejects_successful_partial_git_inventory(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, wt = _classified_ignored_wt(home, "partial", "charts/\n*.pem")
+    charts = wt / "charts"
+    _populate_verified_helm_charts(charts)
+    (charts / ".aux").mkdir()
+    (wt / "unreadable").mkdir()
+    (wt / "unreadable" / "local.pem").touch()
+    original = prov._git_proc
+
+    def partial(args: Any, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str] | None:
+        proc = original(args, cwd, **kwargs)
+        if "--ignored=matching" in args:
+            assert proc and proc.returncode == 0 and "!! unreadable/local.pem\0" in proc.stdout
+            proc.stdout = proc.stdout.replace("!! unreadable/local.pem\0", "")
+            proc.stderr = "warning: could not open directory 'unreadable/': Permission denied\n"
+        return proc
+
+    monkeypatch.setattr(prov, "_git_proc", partial)
+    # Existing eligibility checks still consume the same successful stdout.
+    assert prov._strict_cleanup_status(str(wt)) == "!! charts/\0"
+    assert prov.helm_template_name_roots(str(wt)) == 0
+
+
+def test_helm_advisory_shares_one_listing_budget_including_nested_markers(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, wt = _classified_ignored_wt(home, "bounded", "charts/")
+    charts = wt / "overlay" / "charts"
+    chart = charts / "widget"
+    nested = chart / "charts" / "unpacked"
+    nested.mkdir(parents=True)
+    (charts / ".helper").mkdir()
+    (chart / "Chart.yaml").touch()
+    (chart / "secret.yaml").touch()
+    for i in range(80):
+        (nested / f"ordinary-{i}").touch()
+    original = os.scandir
+    visits: list[str] = []
+
+    @contextmanager
+    def counted(path: str) -> Iterator[Iterator[os.DirEntry[str]]]:
+        def record(entry: os.DirEntry[str]) -> os.DirEntry[str]:
+            visits.append(path)
+            return entry
+
+        with original(path) as entries:
+            yield map(record, entries)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(prov, "_PYCACHE_SCAN_LIMIT", 32)
+        mp.setattr(os, "scandir", counted)
+        assert prov.helm_template_name_roots(str(wt)) == 0
+    assert str(wt) in visits and str(nested) in visits
+    assert len(visits) <= 32
+
+
 @pytest.mark.parametrize(
     "bad_file",
     [
@@ -1583,7 +1751,7 @@ def test_helm_chart_cache_still_blocks_non_secret_sensitive_files(
         f"git worktree remove {wt}", cwd=str(home), env=_env(home), scratchpad=None, session_id=S2
     )
     assert legacy.risk is Risk.HIGH
-    assert "sensitive file" in legacy.targets[0].reason
+    assert "1 ignored root with sensitive-name matches" in legacy.targets[0].reason
     assert (
         prov._classify_unverified_ignored(
             os.path.realpath(wt), "apps/observability/overlays/qa/charts/"
