@@ -3265,7 +3265,7 @@ def _project_reminder_text(stale: list[Project], *, now: float | None = None) ->
         age = reported_age(project, now=now)
         if age is None:
             rows.append(
-                f"- {project.name} [{project.status}] — no progress recorded"
+                f"- {project.name} (id={project.id}) [{project.status}] — no progress recorded"
             )  # i18n: ignore model-facing system reminder (not shown to the user)
             continue
         # The reporter clause is dropped when the row carries no reporter (a
@@ -3279,7 +3279,7 @@ def _project_reminder_text(stale: list[Project], *, now: float | None = None) ->
             excerpt = excerpt[: _PROJECT_REMINDER_EXCERPT_CHARS - 1].rstrip() + "…"
         rows.append(
             # i18n: ignore model-facing system reminder (not shown to the user)
-            f"- {project.name} [{project.status}] — progress last reported "
+            f"- {project.name} (id={project.id}) [{project.status}] — progress last reported "
             f'{age} ago{reporter}: "{excerpt}"'
         )
     extra = len(stale) - _PROJECT_REMINDER_MAX_ROWS
@@ -3294,14 +3294,15 @@ def _project_reminder_text(stale: list[Project], *, now: float | None = None) ->
         "This session is linked to projects whose recorded progress is stale:\n"
         + "\n".join(rows)
         + "\n"
+        "Use the exact id above as name=, never a duplicate display name. "
         "Keep the record true: if this turn's work moved a project on, write one "
-        "dated line with `project op='update' name='<name>' progress='<line>'`; "
-        "if its state changed, `project op='update' name='<name>' "
+        "dated line with `project op='update' name='<project-id>' progress='<line>'`; "
+        "if its state changed, `project op='update' name='<project-id>' "
         "status='paused|done'`. If the recorded progress still describes reality, "
-        "`project op='refresh' name='<name>'` records that you checked; it does "
+        "`project op='refresh' name='<project-id>'` records that you checked; it does "
         "not reset the staleness clock, and a reworded re-send is a NEW line, "
         "not a refresh. If this session no longer belongs "
-        "to a project, `project op='unlink' name='<name>'`. If a decision here "
+        "to a project, `project op='unlink' name='<project-id>'`. If a decision here "
         "is the user's to make, put it to them with the `ask` tool.\n"
         "</system-reminder>"
     )

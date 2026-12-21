@@ -2777,7 +2777,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
                         f"; HEAD: detached (no branch) at {head}, kept by {ref}"
                         if ref
                         else f"; HEAD: detached at {head}, reachable from NO ref "
-                        "(commits made in it are lost with the tree)"
+                        "(removal risks losing local commits kept only by this HEAD)"
                     )
                     if ref and record is not None:
                         tree += (

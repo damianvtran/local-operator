@@ -58,6 +58,7 @@ from local_operator.session.session import Session, _project_reminder_text
 from local_operator.session.transcript import Transcript
 from local_operator.tools import builtin
 from local_operator.tools.registry import create_tools
+from local_operator.variables import VariableStore
 from tests.unit.session.test_session import wait_for
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
@@ -176,9 +177,12 @@ def make_session(
     store: ProjectRegistry | None,
     tools: list[Any] | None = None,
     session_id: str = SESSION,
+    variables: VariableStore | None = None,
 ) -> Session:
     if tools is None:
-        context = ToolContext(cwd=str(tmp_path), session_id=session_id, project_registry=store)
+        context = ToolContext(
+            cwd=str(tmp_path), session_id=session_id, project_registry=store, variables=variables
+        )
         tools = create_tools(context, ["project"] if store is not None else ["todo"])
     return Session(
         model=MODEL,
@@ -189,6 +193,7 @@ def make_session(
         cwd=str(tmp_path),
         system_blocks_provider=lambda: ["stable"],
         project_registry=store,
+        variables=variables,
     )
 
 
@@ -218,17 +223,19 @@ def test_the_reminder_text_is_the_designed_template() -> None:
         "Injected by the harness at the turn boundary. Not from the user, and "
         "not shown to them.\n"
         "This session is linked to projects whose recorded progress is stale:\n"
-        f"- payments-migration [active] — progress last reported 2h ago by session {SESSION}: "
+        f"- payments-migration (id={'a' * 12}) [active] — progress last reported "
+        f"2h ago by session {SESSION}: "
         '"2026-09-26: landed the store; next is the tool surface."\n'
-        "- website [active] — no progress recorded\n"
+        f"- website (id={'b' * 12}) [active] — no progress recorded\n"
+        "Use the exact id above as name=, never a duplicate display name. "
         "Keep the record true: if this turn's work moved a project on, write one "
-        "dated line with `project op='update' name='<name>' progress='<line>'`; "
-        "if its state changed, `project op='update' name='<name>' "
+        "dated line with `project op='update' name='<project-id>' progress='<line>'`; "
+        "if its state changed, `project op='update' name='<project-id>' "
         "status='paused|done'`. If the recorded progress still describes reality, "
-        "`project op='refresh' name='<name>'` records that you checked; it does "
+        "`project op='refresh' name='<project-id>'` records that you checked; it does "
         "not reset the staleness clock, and a reworded re-send is a NEW line, "
         "not a refresh. If this session no longer belongs "
-        "to a project, `project op='unlink' name='<name>'`. If a decision here "
+        "to a project, `project op='unlink' name='<project-id>'`. If a decision here "
         "is the user's to make, put it to them with the `ask` tool.\n"
         "</system-reminder>"
     )
@@ -399,7 +406,7 @@ async def test_unreported_project_is_nudged_only_after_grace(tmp_path, expired: 
         nudges = [n for index in range(len(stream.requests)) for n in stream.reminders(index)]
         if expired:
             assert len(nudges) == 1
-            assert "- unreported [active] — no progress recorded" in nudges[0]
+            assert f"- unreported (id={project_id}) [active] — no progress recorded" in nudges[0]
         else:
             assert nudges == []
     finally:
@@ -999,3 +1006,43 @@ def test_default_convert_to_llm_keeps_wire_pinned_reminders_alongside_newest() -
         ("t3", "todo 3"),
         ("p2", "proj 2"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_name_reminder_identifies_only_the_stale_validation_row(tmp_path):
+    old_id = "1234abcd56784aef8b90123456789abc"
+    done_id = "9876dcba43214fed9abc56789012abcd"
+    registry = ProjectRegistry(tmp_path / "config")
+    registry.projects_dir.mkdir(parents=True, exist_ok=True)
+    for project_id, status in ((old_id, "validation"), (done_id, "done")):
+        row = Project(
+            id=project_id,
+            name="staging-sync-pipeline",
+            status=status,
+            progress="Waiting" if status == "validation" else "Finished",
+            progress_updated_at=1,
+            sessions=[SESSION],
+        )
+        (registry.projects_dir / f"{project_id}.json").write_text(
+            row.model_dump_json(by_alias=True)
+        )
+    registry.refresh()
+    # Assert what reached the model after normal tool redaction, not just the
+    # templates: both candidates in the refusal, only the stale id in the nudge.
+    show = tool_call("show", "project", {"op": "show", "name": "staging-sync-pipeline"})
+    stream = ScriptedStream([show, prose("Checked."), prose("Nothing to add.")])
+    session = make_session(
+        tmp_path, stream, store=registry, variables=VariableStore(cwd=str(tmp_path))
+    )
+    try:
+        await session.prompt("check")
+        refusal = "\n".join(stream.request_texts(1))
+        assert f"{old_id} [validation]" in refusal and f"{done_id} [done]" in refusal
+        (text,) = stream.reminders(2)
+    finally:
+        await session.dispose()
+    assert f"staging-sync-pipeline (id={old_id}) [validation]" in text
+    assert done_id not in text
+    assert "name='<project-id>'" in text
+    assert "name='<name>'" not in text
+    assert "never a duplicate display name" in text

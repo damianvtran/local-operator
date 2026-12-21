@@ -21,6 +21,22 @@ Do **not** make one for a one-turn task, for anything already fully described by
 
 ## The `project` tool, op by op
 
+### Addressing one project safely
+
+For `show`, `update`, `refresh`, `link`, `unlink`, `milestone` and
+`project_delete`, pass an **exact stored project id** in `name=` or a unique
+case-insensitive name. An exact stored id wins even if a different project's
+name has that spelling. Only a genuinely absent id falls back to name lookup;
+unreadable, invalid or unsafe addressed rows are errors, never redirects.
+Name resolution checks the whole store, not only the recency page. Duplicate
+names are refused with candidate ids and statuses: select the intended exact id
+and retry. `create` still takes a new name, not a selector.
+
+Completion reminders identify each stale row by its canonical id. Carry that
+id into `update`, textless `refresh`, or `unlink`; never substitute its display
+name, which may also label a completed replacement. Wake check-ins pass the
+same exact id to the linked session rather than editing its record themselves.
+
 - `op='list'` — one compact row per project (status, owner/team when set, estimate, target, milestone count, session count, progress age, description). Start here.
 - `op='create' name='…'` — creates the project and **links the calling session automatically** — as a *working* link, unless the caller is the chief of staff's session, whose link is recorded as **filed by** instead (provenance: it never counts as a working session, never satisfies liveness, and never earns a completion-check nudge). Say which happened when you report it. **Create with a `title` and a `description`** (the expected default, not optional-only): `title` is a short human-readable name shown first on listings and headers; `description` is markdown prose describing the workstream — paragraphs, headings, lists and code are fine (2000 characters max; rendered, not dumped). Name the rest when they are known: `owner`/`team` (who owns / which team manages the stream), `status`, `tags` (each `[a-z0-9][a-z0-9_-]{0,23}`), `start_date`/`target_date` (ISO `YYYY-MM-DD`), `estimate` (+ `estimate_unit`: `points`|`days`), `milestones`.
 - `op='update' name='…'` — merges only the fields you pass; anything omitted is left alone. Fields: `description`, `title`, `owner`/`team`, `status` (see the lifecycle below), `progress`, `tags` (replace-set), dates, `estimate`/`estimate_unit`. Passing `milestones` here REPLACES the whole list and is **refused** unless you also pass `replace_milestones=true`; to change one milestone, use `op='milestone'` instead — it upserts by name and leaves every sibling alone.

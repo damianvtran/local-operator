@@ -4,7 +4,7 @@ https://antigravity.google/docs/hooks.md documents the paths, not the schema.
 The accepted dialect and step-index association are from the pinned native
 fixture and TestAntigravityNative in amxv/agentscript (58dbb7a). This is not a
 reader for its stream/ACP formats or arbitrary exports. The optional sidebar
-index supplies names only; it never establishes a conversation's presence.
+index supplies names and native parent links, never conversation presence.
 """
 
 from __future__ import annotations
@@ -23,10 +23,17 @@ from pathlib import Path
 from typing import Any, BinaryIO, Final, NoReturn
 
 from local_operator.harness_import import store
+from local_operator.harness_import.sources.antigravity_links import (
+    conversation_names,
+    product_links,
+)
 from local_operator.harness_import.sources.antigravity_titles import (
     CONVERSATION_ID as _CONVERSATION_ID,
 )
-from local_operator.harness_import.sources.antigravity_titles import ConversationTitles
+from local_operator.harness_import.sources.antigravity_titles import (
+    ConversationIndex,
+    ConversationTitles,
+)
 from local_operator.harness_import.sources.base import (
     UnsupportedBody,
     cursor_tie_breaker,
@@ -89,6 +96,9 @@ class _Step:
     thinking: str
     calls: list[dict[str, Any]]
     has_media: bool
+    truncated: frozenset[str]
+    exit_code: int | None
+    ambiguous: bool
     update: int = 0
     team_key: str | None = None
 
@@ -168,15 +178,25 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
         or index < 0
         or not isinstance(kind, str)
         or kind not in _RECORD_SOURCE
-        or record.get("source") != _RECORD_SOURCE[kind]
+        # SDK notices share the native system step shape. Never accept
+        # SYSTEM_SDK as the author of a replayable role or a tool result.
+        or not (
+            record.get("source") == _RECORD_SOURCE[kind]
+            or (kind == "SYSTEM_MESSAGE" and record.get("source") == "SYSTEM_SDK")
+        )
     ):
         raise UnsupportedBody(f"antigravity_unsupported_record: line {line}")
     created, content, status, error, thinking = (
         record.get(field, "") for field in ("created_at", "content", "status", "error", "thinking")
     )
     calls, media = record.get("tool_calls", []), record.get("media", [])
+    truncated = record.get("truncated_fields", [])
+    exit_code = record.get("exit_code")
     if (
-        not all(isinstance(value, str) for value in (created, content, status, error, thinking))
+        ("exit_code" in record and type(exit_code) is not int)
+        or not isinstance(truncated, list)
+        or not all(isinstance(value, str) for value in (created, content, status, error, thinking))
+        or not all(isinstance(field, str) and field for field in truncated)
         or not isinstance(media, list)
         or not isinstance(calls, list)
         or (calls and kind != "PLANNER_RESPONSE")
@@ -192,7 +212,20 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
     ts = parse_ts(created)
     if created and (not ts or not math.isfinite(ts)):
         raise UnsupportedBody(f"antigravity_invalid_created_at: line {line}")
-    step = _Step(index, kind, ts, content, status, error, thinking, calls, bool(media))
+    step = _Step(
+        index,
+        kind,
+        ts,
+        content,
+        status,
+        error,
+        thinking,
+        calls,
+        bool(media),
+        frozenset(truncated),
+        exit_code,
+        ambiguous,
+    )
     identity = None
     if kind == "GENERIC" and status == "RUNNING" and created and not (error or media):
         # Only content may evolve. Compare the exact created_at spelling and
@@ -213,8 +246,8 @@ def _parse_step_line(raw: bytes, line: int, seen: _Seen) -> _Step | None:
         if request is None:
             raise UnsupportedBody(f"antigravity_ambiguous_user_envelope: line {line}")
         step.content, step.team_key = request
-    if ambiguous:
-        step.team_key = ""  # Veto the entire journal, not just this row.
+    if ambiguous or (kind == "USER_INPUT" and truncated):
+        step.team_key = ""  # Incomplete evidence cannot authorize a local team.
     return step
 
 
@@ -343,12 +376,14 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
             messages = 0
             newest = 0.0
             has_media = False
+            truncated = False
             has_provenance = False
             for step in _steps(handle):
                 if step.ts:
                     session.created_ts = min(session.created_ts or step.ts, step.ts)
                     newest = max(newest, step.ts)
                 has_media |= step.has_media
+                truncated |= bool(step.truncated)
                 has_provenance |= step.kind in _SYSTEM_STEPS
                 if _is_message(step):
                     messages += 1
@@ -360,6 +395,8 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
             session.message_count = messages
             if has_media:
                 session.warnings.append("antigravity_media_omitted")
+            if truncated:
+                session.warnings.append("antigravity_truncated_fields")
             if not messages and not has_provenance:
                 # A journal can be valid but contain only unsupported media or
                 # empty turns. Do not advertise a target with no imported rows.
@@ -383,24 +420,49 @@ def _session_from_file(brain: int, name: str, session: SourceSession) -> SourceS
     return session
 
 
+def _journal_stat(brain: int, name: str) -> os.stat_result:
+    """Metadata hint only. Actual reads always pin each component independently."""
+    path = name
+    for component in (*_LOG_DIR, _FILENAME):
+        if not stat.S_ISDIR(os.stat(path, dir_fd=brain, follow_symlinks=False).st_mode):
+            raise OSError("unsafe journal directory")
+        path += "/" + component
+    info = os.stat(path, dir_fd=brain, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("unsafe journal file")
+    return info
+
+
+def _listing(
+    brain: int, names: set[str], index: ConversationIndex, include_subagents: bool
+) -> tuple[set[str], dict[str, str]]:
+    if include_subagents:
+        return names, product_links(brain, names, index)
+    # Primary browse only needs the *role*. A positive native depth with
+    # a same-product parent proves delegated work even if a sidecar names a
+    # different parent. Never use that shortcut to publish or expand an edge:
+    # both of those reconcile all claims via product_links. Unindexed journals
+    # (including pre-ancestry schemas) need sidecar discovery even for roles.
+    if not index.parents:
+        return names.difference(product_links(brain, names, index)), {}
+    primary = {name for name in names if index.parents.get(name) not in names}
+    unindexed = names.difference(index.parents)
+    for name in unindexed:
+        try:
+            _journal_stat(brain, name)
+        except FileNotFoundError:
+            continue  # An unindexed empty folder remains visible as metadata.
+        except OSError:
+            pass
+        primary.difference_update(unindexed.intersection(product_links(brain, names, index)))
+        break
+    return primary, {}
+
+
 def _verify_cached_transcript(brain: int, name: str, expected: tuple[int, ...]) -> bool:
     """Confirm no component (including ``name``) was swapped to a link and stat matches."""
     try:
-        s0 = os.stat(name, dir_fd=brain, follow_symlinks=False)
-        if not stat.S_ISDIR(s0.st_mode):
-            return False
-        s1 = os.stat(f"{name}/{_LOG_DIR[0]}", dir_fd=brain, follow_symlinks=False)
-        if not stat.S_ISDIR(s1.st_mode):
-            return False
-        s2 = os.stat(f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}", dir_fd=brain, follow_symlinks=False)
-        if not stat.S_ISDIR(s2.st_mode):
-            return False
-        s3 = os.stat(
-            f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}",
-            dir_fd=brain,
-            follow_symlinks=False,
-        )
-        return stat.S_ISREG(s3.st_mode) and _journal_state(s3) == expected
+        return _journal_state(_journal_stat(brain, name)) == expected
     except OSError:
         return False
 
@@ -412,6 +474,7 @@ def _meta_bytes(key: tuple[str, str], meta: dict[str, Any]) -> int:
         len(key[0])
         + len(key[1])
         + len(str(title).encode("utf-8", errors="ignore"))
+        + len((meta["search_title"] or "").encode("utf-8"))
         + sum(len(str(w)) for w in warnings)
         + 128
     )
@@ -453,11 +516,12 @@ def _browse_session_from_file(
             messages = 0
             newest = 0.0
             has_media = False
+            truncated = False
             has_provenance = False
             line_no = 0
 
             def consume(lines: Sequence[bytes], *, until_user: bool = False) -> None:
-                nonlocal line_no, messages, newest, has_media, has_provenance
+                nonlocal line_no, messages, newest, has_media, has_provenance, truncated
                 for raw in lines:
                     line_no += 1
                     step = _parse_step_line(raw, line_no, seen)
@@ -467,16 +531,23 @@ def _browse_session_from_file(
                         session.created_ts = min(session.created_ts or step.ts, step.ts)
                         newest = max(newest, step.ts)
                     has_media |= step.has_media
+                    truncated |= bool(step.truncated)
                     has_provenance |= step.kind in _SYSTEM_STEPS
                     if _is_message(step):
                         messages += 1
-                        title.consider(step)
+                        if not session.sidebar_title:
+                            title.consider(step)
                         if until_user and title.saw_user:
                             break
 
             try:
                 consume(head_lines)
-                if not covered and not title.saw_user and len(head_lines) <= 2:
+                if (
+                    not covered
+                    and not session.sidebar_title
+                    and not title.saw_user
+                    and len(head_lines) <= 2
+                ):
                     # Only peek past head_bytes when a massive leading SYSTEM_MESSAGE
                     # filled the 64 KiB head window before line-2 USER_INPUT could fit.
                     head_end = sum(len(raw) for raw in head_lines)
@@ -506,6 +577,8 @@ def _browse_session_from_file(
             session.message_count = messages if covered else None
             if has_media:
                 session.warnings.append("antigravity_media_omitted")
+            if truncated:
+                session.warnings.append("antigravity_truncated_fields")
             if covered and not messages and not has_provenance:
                 session.availability = "metadata_only"
                 session.warnings.append("antigravity_no_importable_events")
@@ -536,6 +609,9 @@ def _browse_session_from_file(
     if stamp is None:
         return session, None
     meta = {
+        # None means the sidebar won. If it goes away, recompute the fallback
+        # from the body instead of treating its absence as a search miss.
+        "search_title": None if session.sidebar_title else session.display_title.lower(),
         "title": session.title,
         "created_ts": session.created_ts,
         "updated_ts": session.updated_ts,
@@ -547,7 +623,7 @@ def _browse_session_from_file(
 
 
 def _result_failed(step: _Step, name: str) -> bool:
-    if step.status == "ERROR" or step.error:
+    if step.status == "ERROR" or step.error or step.exit_code:
         return True
     if name != "run_command":
         return False
@@ -629,18 +705,55 @@ class AntigravityAdapter:
         path: Path,
         stat_stamp: tuple[int, ...] | None,
         status: store.BrowseStatus | None,
+        sidebar: str | None,
+        needle: str = "",
     ) -> SourceSession | None:
         key = (variant, name)
-        session = SourceSession(_SOURCE, f"{variant}:{name}", path)
+        session = SourceSession(_SOURCE, f"{variant}:{name}", path, sidebar_title=sidebar)
         cached = self._cache_get(key, stat_stamp)
-        if cached is not None and stat_stamp is not None:
+        if (
+            cached is not None
+            and stat_stamp is not None
+            and (sidebar or cached["search_title"] is not None)
+        ):
             if _verify_cached_transcript(brain, name, stat_stamp):
                 return _apply_browse_meta(session, cached)
             self._cache_evict(key)
         found, cacheable = _browse_session_from_file(brain, name, session, status)
         if cacheable is not None:
             self._cache_put(key, cacheable[0], cacheable[1])
+            # Cold untitled misses needn't run the full redactor twice.
+            fallback = cacheable[1]["search_title"]
+            if needle and fallback is not None and needle not in fallback:
+                return None
         return found
+
+    def child_links(self) -> dict[str, str]:
+        """Expand imports only across present journals in the same native product."""
+        links: dict[str, str] = {}
+        if os.scandir not in os.supports_fd:
+            return links
+        for variant, product in _ROOTS.items():
+            try:
+                with _open_product(Path.home(), product) as (root, brain):
+                    names = conversation_names(brain, None)
+                    index = self._titles.index_for_root(variant, root)
+                    parents = product_links(brain, names, index)
+                    # Missing-journal folders still have browse metadata, but do
+                    # not turn a single selection into thousands of empty picks.
+                    present = set()
+                    for name in set(parents).union(parents.values()):
+                        try:
+                            _journal_stat(brain, name)
+                        except OSError:
+                            continue
+                        present.add(name)
+                    for child, parent in parents.items():
+                        if child in present and parent in present:
+                            links[f"{variant}:{child}"] = f"{variant}:{parent}"
+            except OSError:
+                continue
+        return links
 
     def browse_page(
         self,
@@ -651,7 +764,6 @@ class AntigravityAdapter:
         include_subagents: bool = False,
         status: store.BrowseStatus | None = None,
     ) -> SessionPage:
-        del include_subagents
         cursor_key: tuple[int, str] | None = None
         if cursor is not None:
             ck, cid = decode_cursor(cursor)
@@ -663,10 +775,11 @@ class AntigravityAdapter:
             status.complete = False
             return SessionPage([], complete=False)
 
-        candidates: list[tuple[int, str, str, str, tuple[int, ...] | None]] = []
+        candidates: list[tuple[int, str, str, str, tuple[int, ...] | None, bool]] = []
         with ExitStack() as stack:
-            products: dict[str, tuple[int, int]] = {}
+            products: dict[str, int] = {}
             titles: dict[str, Mapping[str, str]] = {}
+            parents: dict[str, dict[str, str]] = {}
             for variant, product in _ROOTS.items():
                 try:
                     root, brain = stack.enter_context(_open_product(home, product))
@@ -675,64 +788,93 @@ class AntigravityAdapter:
                 except OSError:
                     status.complete = False
                     continue
-                products[variant] = root, brain
+                products[variant] = brain
                 try:
-                    with os.scandir(brain) as entries:
-                        for entry in entries:
-                            name = entry.name
-                            if not _CONVERSATION_ID.fullmatch(name):
-                                continue
-                            try:
-                                if not entry.is_dir(follow_symlinks=False):
-                                    continue
-                            except OSError:
-                                status.complete = False
-                                continue
-                            rel_transcript = f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}"
-                            stat_stamp: tuple[int, ...] | None = None
-                            try:
-                                st = os.stat(rel_transcript, dir_fd=brain, follow_symlinks=False)
-                            except (FileNotFoundError, NotADirectoryError, PermissionError):
-                                try:
-                                    rank_key = entry.stat(follow_symlinks=False).st_mtime_ns
-                                except OSError:
-                                    rank_key = 0
-                            except OSError:
-                                continue
-                            else:
-                                if not stat.S_ISREG(st.st_mode):
-                                    continue
-                                rank_key = st.st_mtime_ns
-                                stat_stamp = _journal_state(st)
-                            candidates.append(
-                                (
-                                    rank_key,
-                                    cursor_tie_breaker(f"{variant}:{name}"),
-                                    variant,
-                                    name,
-                                    stat_stamp,
-                                )
-                            )
+                    names = conversation_names(brain, status)
                 except OSError:
                     status.complete = False
+                    continue
+                index = self._titles.index_for_root(variant, root)
+                titles[variant] = index.titles
+                names, parents[variant] = _listing(brain, names, index, include_subagents)
+                for name in names:
+                    sid = f"{variant}:{name}"
+                    # Only the visible, re-sanitized label is searchable. Reject
+                    # definite misses before inspecting even the journal header.
+                    sidebar = index.search_titles.get(name)
+                    if needle and sidebar and needle not in sidebar:
+                        continue
+                    stat_stamp: tuple[int, ...] | None = None
+                    missing = False
+                    try:
+                        st = _journal_stat(brain, name)
+                    except (FileNotFoundError, PermissionError) as exc:
+                        missing = isinstance(exc, FileNotFoundError)
+                        if not missing:
+                            status.complete = False
+                        if (
+                            needle
+                            and not sidebar
+                            and needle not in fallback_title(_SOURCE, sid, 0).lower()
+                        ):
+                            continue
+                        try:
+                            directory = os.stat(name, dir_fd=brain, follow_symlinks=False)
+                            if not stat.S_ISDIR(directory.st_mode):
+                                continue
+                            rank_key = directory.st_mtime_ns
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            status.complete = False
+                            rank_key = 0
+                    except OSError:
+                        continue
+                    else:
+                        rank_key = st.st_mtime_ns
+                        stat_stamp = _journal_state(st)
+                        if needle and not sidebar:
+                            cached = self._cache_get((variant, name), stat_stamp)
+                            if (
+                                cached is not None
+                                and cached["search_title"] is not None
+                                and needle not in cached["search_title"]
+                            ):
+                                continue
+                    candidates.append(
+                        (rank_key, cursor_tie_breaker(sid), variant, name, stat_stamp, missing)
+                    )
 
             candidates.sort(key=lambda item: (-item[0], item[1]))
             matched: list[tuple[int, str, SourceSession]] = []
             need = limit + 1 if limit is not None else None
-            for rank_key, cid, variant, name, stat_stamp in candidates:
+            for rank_key, cid, variant, name, stat_stamp, missing in candidates:
                 if cursor_key is not None and (-rank_key, cid) <= cursor_key:
                     continue
                 product = _ROOTS[variant]
                 path = home.joinpath(".gemini", product, "brain", name, *_LOG_DIR, _FILENAME)
-                root, brain = products[variant]
-                found = self._materialize_browse(brain, variant, name, path, stat_stamp, status)
-                if found is None:
-                    continue
-                # The journal cache holds only the fallback. An independent rename
-                # must change both the visible label and search on a warm page.
-                if variant not in titles:
-                    titles[variant] = self._titles.for_root(variant, root)
-                found.sidebar_title = titles[variant].get(name)
+                sidebar = titles[variant].get(name)
+                if missing:
+                    # The no-follow metadata walk already found ENOENT under a
+                    # real folder. Don't open that route again for every page;
+                    # never cache absence, and always recheck on selection.
+                    found = SourceSession(
+                        _SOURCE,
+                        f"{variant}:{name}",
+                        path,
+                        sidebar_title=sidebar,
+                        availability="metadata_only",
+                        warnings=["antigravity_transcript_missing"],
+                    )
+                else:
+                    found = self._materialize_browse(
+                        products[variant], variant, name, path, stat_stamp, status, sidebar, needle
+                    )
+                    if found is None:
+                        continue
+                if parent := parents[variant].get(name):
+                    found.kind = "subagent"
+                    found.parent_source_id = f"{variant}:{parent}"
                 if needle and not matches_query(found, needle):
                     continue
                 matched.append((rank_key, cid, found))
@@ -768,7 +910,6 @@ class AntigravityAdapter:
         status: store.BrowseStatus | None = None,
         full_validation: bool = True,
     ) -> list[SourceSession]:
-        del include_subagents
         by_variant: dict[str, list[str]] = {}
         for sid in dict.fromkeys(session_ids):
             variant, sep, name = sid.partition(":")
@@ -776,6 +917,8 @@ class AntigravityAdapter:
                 by_variant.setdefault(variant, []).append(name)
         if not by_variant:
             return []
+        # This is annotation, not expansion: resolve only the requested IDs.
+        parents = self.child_links() if include_subagents and full_validation else {}
         home = Path.home()
         rows: list[SourceSession] = []
         with ExitStack() as stack:
@@ -790,7 +933,18 @@ class AntigravityAdapter:
                     if status is not None:
                         status.complete = False
                     continue
-                titles = self._titles.for_root(variant, root)
+                index = self._titles.index_for_root(variant, root)
+                titles = index.titles
+                if include_subagents and not full_validation:
+                    # A check mirrors the list, including metadata-only roles.
+                    # Only full imports require journals at both ends of an edge.
+                    try:
+                        links = product_links(brain, conversation_names(brain, status), index)
+                    except OSError:
+                        if status is not None:
+                            status.complete = False
+                        continue
+                    parents.update({f"{variant}:{k}": f"{variant}:{v}" for k, v in links.items()})
                 for name in names:
                     try:
                         dir_stat = os.stat(name, dir_fd=brain, follow_symlinks=False)
@@ -823,23 +977,20 @@ class AntigravityAdapter:
                         ):
                             status.complete = False
                     else:
-                        rel_transcript = f"{name}/{_LOG_DIR[0]}/{_LOG_DIR[1]}/{_FILENAME}"
-                        stat_stamp: tuple[int, ...] | None = None
                         try:
-                            st = os.stat(rel_transcript, dir_fd=brain, follow_symlinks=False)
-                        except (FileNotFoundError, NotADirectoryError, PermissionError):
+                            stat_stamp = _journal_state(_journal_stat(brain, name))
+                        except (FileNotFoundError, PermissionError):
                             stat_stamp = None
                         except OSError:
                             continue
-                        else:
-                            if not stat.S_ISREG(st.st_mode):
-                                continue
-                            stat_stamp = _journal_state(st)
                         found = self._materialize_browse(
-                            brain, variant, name, path, stat_stamp, status
+                            brain, variant, name, path, stat_stamp, status, titles.get(name)
                         )
                     if found is not None:
                         found.sidebar_title = titles.get(name)
+                        if parent := parents.get(found.source_id):
+                            found.kind = "subagent"
+                            found.parent_source_id = parent
                         rows.append(found)
         rows.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return rows
@@ -868,11 +1019,15 @@ class AntigravityAdapter:
     def list_sessions(
         self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
     ) -> list[SourceSession]:
-        _, rows = self._discover(status=status)
+        _, rows = self._discover(status=status, include_subagents=include_subagents)
         return sorted(rows, key=lambda row: (-row.updated_ts, row.source_id))
 
     def _discover(
-        self, *, presence_only: bool = False, status: store.BrowseStatus | None = None
+        self,
+        *,
+        presence_only: bool = False,
+        status: store.BrowseStatus | None = None,
+        include_subagents: bool = False,
     ) -> tuple[bool, list[SourceSession]]:
         home = Path.home()
         rows: list[SourceSession] = []
@@ -887,24 +1042,15 @@ class AntigravityAdapter:
         for variant, product in _ROOTS.items():
             components = (".gemini", product, "brain")
             try:
-                with (
-                    _open_product(home, product) as (root, brain),
-                    os.scandir(brain) as entries,
-                ):
+                with _open_product(home, product) as (root, brain):
                     if presence_only:
-                        return True, []
+                        with os.scandir(brain):
+                            return True, []
                     detected = True
-                    titles = self._titles.for_root(variant, root)
-                    for entry in entries:
-                        name = entry.name
-                        if not _CONVERSATION_ID.fullmatch(name):
-                            continue
-                        try:
-                            if not entry.is_dir(follow_symlinks=False):
-                                continue
-                        except OSError as exc:
-                            failure = exc
-                            continue
+                    names = conversation_names(brain, status)
+                    index = self._titles.index_for_root(variant, root)
+                    names, parents = _listing(brain, names, index, include_subagents)
+                    for name in names:
                         # The same UUID may exist in multiple product roots.
                         session = SourceSession(
                             _SOURCE,
@@ -913,7 +1059,10 @@ class AntigravityAdapter:
                         )
                         found = _session_from_file(brain, name, session)
                         if found is not None:
-                            found.sidebar_title = titles.get(name)
+                            found.sidebar_title = index.titles.get(name)
+                            if parent := parents.get(name):
+                                found.kind = "subagent"
+                                found.parent_source_id = f"{variant}:{parent}"
                             rows.append(found)
                         if status is not None and (
                             found is None or found.availability == "unsupported"
@@ -1001,16 +1150,24 @@ class AntigravityAdapter:
     def _events(self, steps: Sequence[_Step]) -> Iterator[SourceEvent]:
         results = {step.index: step for step in steps if step.kind == "GENERIC"}
         paired: dict[int, dict[str, Any]] = {}
-        media_warning_emitted = False
+        # The transcript keeps every inert record. Surface each reason once,
+        # not once per call/progress update in a long journal.
+        emitted: set[str] = set()
+
+        def once(code: str) -> list[str]:
+            if code in emitted:
+                return []
+            emitted.add(code)
+            return [code]
+
         for step in steps:
             event_id = f"step:{step.index}"
             text = [step.content] if step.content else []
             warnings: list[str] = []
-            if step.has_media and not media_warning_emitted:
+            if step.has_media:
                 # URI/mime_type do not prove or contain a validated attachment.
                 # Do not follow the URI or retain unverified media as content.
-                warnings.append(IMAGE_BLOB_MISSING)
-                media_warning_emitted = True
+                warnings.extend(once(IMAGE_BLOB_MISSING))
             if step.kind == "USER_INPUT":
                 yield SourceEvent(event_id, "user", ts=step.ts, text=text, warnings=warnings)
             elif step.kind == "PLANNER_RESPONSE":
@@ -1028,8 +1185,19 @@ class AntigravityAdapter:
                 # complete, terminal batches to provider-visible tool history.
                 # A name-only call still owns its slot. Never invent arguments
                 # or shift a sibling into that slot; keep the whole batch inert.
-                if all("arguments" in call for call in calls) and all(
-                    row is not None and row.status in _TERMINAL_RESULTS for row in batch
+                # Truncated tool fields can still *look* like valid dictionaries.
+                # Neither partial arguments nor partial results prove a pair.
+                if not calls or (
+                    not step.ambiguous
+                    and step.truncated <= {"content", "thinking"}
+                    and all("arguments" in call for call in calls)
+                    and all(
+                        row is not None
+                        and not row.ambiguous
+                        and not row.truncated
+                        and row.status in _TERMINAL_RESULTS
+                        for row in batch
+                    )
                 ):
                     paired.update((step.index + 1 + slot, call) for slot, call in enumerate(calls))
                 else:
@@ -1038,8 +1206,13 @@ class AntigravityAdapter:
                         "source_provenance",
                         ts=step.ts,
                         raw_flags={"entry_type": "unpaired_tool_calls", "calls": calls},
-                        warnings=["antigravity_unpaired_tool_calls"],
+                        warnings=once("antigravity_unpaired_tool_calls")
+                        + (warnings if not text else []),
                     )
+                    if not text:
+                        # A tool-only step is already retained as provenance.
+                        # Don't count a synthetic empty assistant as lost text.
+                        continue
                     calls = []
                 yield SourceEvent(
                     event_id,
@@ -1070,7 +1243,7 @@ class AntigravityAdapter:
                 # Checkpoints and system steps supply neither a verified trim
                 # nor instructions. Unmatched results also stay out of replay.
                 if step.kind == "GENERIC":
-                    warnings.append("antigravity_unpaired_tool_result")
+                    warnings.extend(once("antigravity_unpaired_tool_result"))
                     event_id += ":unpaired-result"
                     if step.update:
                         event_id += f":update:{step.update}"
@@ -1079,7 +1252,12 @@ class AntigravityAdapter:
                     "source_provenance",
                     ts=step.ts,
                     text=text,
-                    raw_flags={"entry_type": step.kind, "status": step.status, "error": step.error},
+                    raw_flags={
+                        "entry_type": step.kind,
+                        "status": step.status,
+                        "error": step.error,
+                        **({"exit_code": step.exit_code} if step.exit_code is not None else {}),
+                    },
                     warnings=warnings,
                 )
 

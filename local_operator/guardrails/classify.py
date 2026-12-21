@@ -3905,8 +3905,8 @@ def _dangling_phrase(path: str) -> str:
     if detached is None or detached[1] is not None:
         return ""
     return (
-        f"; HEAD: detached at {detached[0]}, reachable from NO ref (commits made in "
-        "it are lost with the tree: keep them with git tag or git branch first)"
+        f"; HEAD: detached at {detached[0]}, reachable from NO ref (removal risks losing "
+        "local commits kept only by this HEAD: keep them with git tag or git branch first)"
     )
 
 
@@ -4684,9 +4684,9 @@ def _exact_plain_cleanup(
                 unreadable=inventory.unreadable_ignored,
                 classified=True,
             )
-    if state == "sensitive ignored payload":
-        # The disk proof stops at the first failing witness, so no full count
-        # is available. Retain the independent ignored-payload hold.
+    if state in ("sensitive ignored payload", prov.PYTHON_CACHE_NAME_FACT):
+        # A cache-shaped name explains the match, not the file contents.
+        # Keep the same ignored-entry review regardless of that distinction.
         return RankedTarget(
             target,
             Risk.HIGH,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from local_operator.guardrails.judge import JUDGE_SYSTEM_PROMPT
 from local_operator.guardrails.review import (
     DANGEROUS_DELETE_CATEGORY_CRITERIA,
     DANGEROUS_DELETE_VERDICT_CRITERIA,
@@ -49,6 +50,24 @@ def test_dangerous_delete_instructions_cover_known_safe_developer_patterns() -> 
     assert 'rm -rf "$UNSET/"' in instructions
     assert 'rm -rf "$UNSET"/*' in instructions
     assert "or leave no verifiable target" not in instructions
+
+
+def test_worktree_review_separates_holders_from_ownership_and_commit_risk() -> None:
+    for prompt in (DANGEROUS_DELETE_VERDICT_INSTRUCTIONS, JUDGE_SYSTEM_PROMPT):
+        assert "positive evidence in this tree" in prompt
+        assert "'ignored: no evidence' excludes only that pid" in prompt
+        assert "'busy=unknown' or an unreadable cwd alone proves neither" in prompt
+        assert "'owning session running' is a separate risk" in prompt
+        assert "possible loss of unique local commits, not process activity" in prompt
+
+    busy = DANGEROUS_DELETE_CATEGORY_CRITERIA["busy_worktree"]
+    assert "Only with positive evidence" in busy
+    assert "'busy=unknown'" in busy and "unreadable cwd alone" in busy
+    assert "running owner alone" in busy and "detached HEAD" in busy
+    data = DANGEROUS_DELETE_CATEGORY_CRITERIA["unapproved_repo_or_user_data"]
+    assert "unique local commits" in data and "reachable from NO ref" in data
+    session = DANGEROUS_DELETE_CATEGORY_CRITERIA["harness_state_or_other_session"]
+    assert "owning session running" in session
 
 
 def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() -> None:

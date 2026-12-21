@@ -81,6 +81,10 @@ class ImportBody(BaseModel):
         )
 
 
+class StartImportBody(ImportBody):
+    preview_token: str | None = None
+
+
 class CheckSessionsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -200,19 +204,33 @@ async def import_sessions_check(body: CheckSessionsBody, request: Request) -> CR
 @router.post("/preview")
 async def import_preview(body: ImportBody, request: Request) -> CRUDResponse[Any]:
     service = service_for(request)
-    preview = await service.preview(body.request())
-    return CRUDResponse(
-        status=200, message="Import preview.", result=preview.to_dict(localized=True)
-    )
+    selection = body.request()
+    preview = await service.preview(selection)
+    result = preview.to_dict(localized=True)
+    if selection.include_subagents:
+        result["preview_token"] = service.remember_preview(selection, preview)
+    return CRUDResponse(status=200, message="Import preview.", result=result)
 
 
 @router.post("/jobs")
-async def import_start(body: ImportBody, request: Request) -> CRUDResponse[Any]:
+async def import_start(body: StartImportBody, request: Request) -> CRUDResponse[Any]:
     service = service_for(request)
+    selection = body.request()
+    # An ID alone cannot distinguish reordered Pi slots. Admit only the
+    # server-held closure and pins, never live expansion or client identities.
+    if selection.include_subagents or body.preview_token is not None:
+        prepared = service.prepared_import(body.preview_token or "", selection)
+        if prepared is None:
+            raise HTTPException(status_code=422, detail="import preview mismatch; preview again")
+        selection = prepared
+    else:
+        selection.exact_session_ids = True
     try:
-        job = JOBS.start(service, body.request())
+        job = JOBS.start(service, selection)
     except ImportJobBusy as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if body.preview_token is not None:
+        service.consume_preview(body.preview_token)
     return CRUDResponse(
         status=200,
         message="Import job accepted.",

@@ -794,7 +794,18 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: sibling `tmp_path/config/sessions/000000000002` is untouched; 321 and 339
 #: check for stray files in `pad/pulled/laptop-1` and `pad/pulled/laptop`,
 #: respectively, after name collisions. None of these walks scans product code.
-_UNSEEN_WALKS = 490
+#: 490 -> 492 after #5557 and #5558 (2026-12-21):
+#: tests/unit/network/test_exact_id_past_catalog_cap.py:84 uses `rglob("*")`
+#: in `_age` to date files in a seeded `sessions/<id>` under the temporary
+#: owner's root. tests/unit/tools/test_project_tool.py:1454 wraps `scandir`
+#: on `tmp_path / "projects"` to inject a stat denial for one duplicate name
+#: candidate during resolution. Neither walk scans product code.
+#: 492 -> 493 after #5564 (816839777c, 2026-12-21):
+#: tests/unit/harness_import/test_linked_children.py:395 uses `iterdir()` in
+#: `_assert_drift_rejected` to check that only accepted imports wrote sessions.
+#: Both callers use the `isolated` fixture, so the walk covers only
+#: `tmp_path/config/sessions`, never product code.
+_UNSEEN_WALKS = 493
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

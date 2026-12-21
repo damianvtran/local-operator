@@ -1,11 +1,10 @@
-"""Optional sidebar names, never a source of Antigravity sessions or events.
+"""Optional sidebar names and ancestry, never a source of sessions or events.
 
 Schema: https://seanthegeek.net/doubleagent/research/antigravity.html#summaries-database
 """
 
 from __future__ import annotations
 
-import io
 import os
 import re
 import sqlite3
@@ -14,6 +13,7 @@ import tempfile
 import threading
 from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from local_operator.harness_import import store
@@ -56,7 +56,9 @@ def _snapshot(root: int, files: _State, directory: Path) -> None:
                 raise OSError("summary file replaced")
             remaining = stamp[0]
             while remaining:
-                chunk = source.read(min(remaining, io.DEFAULT_BUFFER_SIZE))
+                # Databases include large fields we never query. Avoid thousands
+                # of small copies while keeping each read within the import bound.
+                chunk = source.read(min(remaining, store.MAX_LINE_BYTES))
                 if not chunk:
                     raise OSError("short summary file")
                 out.write(chunk)
@@ -65,7 +67,16 @@ def _snapshot(root: int, files: _State, directory: Path) -> None:
         raise OSError("summary database changed during copy")
 
 
-def _read_titles(path: Path) -> dict[str, str]:
+@dataclass(frozen=True, slots=True)
+class ConversationIndex:
+    titles: dict[str, str] = field(default_factory=dict)
+    search_titles: dict[str, str] = field(default_factory=dict)
+    # None is a root or contradictory claim, not permission to infer a parent
+    # from another source. Older tables have no ancestry information at all.
+    parents: dict[str, str | None] = field(default_factory=dict)
+
+
+def _read_index(path: Path, variant: str) -> ConversationIndex:
     # mode=ro, not immutable: the latest rename may exist only in the WAL.
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -73,29 +84,56 @@ def _read_titles(path: Path) -> dict[str, str]:
         # Don't evaluate a view or generated column masquerading as a title.
         table = db.execute("PRAGMA main.table_list('conversation_summaries')").fetchone()
         if not table or table[2] != "table":
-            return {}
+            return ConversationIndex()
         # table_info omits generated columns. Require the real single-column
         # primary key rather than choosing an arbitrary duplicate title.
         columns = list(db.execute("PRAGMA main.table_info('conversation_summaries')"))
-        if [r[1] for r in columns if r[5]] != ["conversation_id"] or not any(
-            r[1] == "title" for r in columns
-        ):
-            return {}
-        titles: dict[str, str] = {}
+        names = {r[1] for r in columns}
+        if [r[1] for r in columns if r[5]] != ["conversation_id"] or "title" not in names:
+            return ConversationIndex()
+        ancestry = {"parent_conversation_id", "nesting_depth"} <= names
+        query = (
+            "SELECT conversation_id, title, parent_conversation_id, nesting_depth "
+            "FROM main.conversation_summaries"
+            if ancestry
+            else "SELECT conversation_id, title, NULL, NULL FROM main.conversation_summaries"
+        )
+        index = ConversationIndex()
+        depths: dict[str, int] = {}
         budget = store.MAX_LINE_BYTES
-        for sid, raw in db.execute(
-            "SELECT conversation_id, title FROM main.conversation_summaries"
-        ):
+        for sid, raw, parent, depth in db.execute(query):
             if not isinstance(sid, str) or not CONVERSATION_ID.fullmatch(sid):
                 continue
-            if not isinstance(raw, str) or not raw:
+            budget -= len(sid) * 2 + 128  # Include per-entry cache overhead.
+            if isinstance(raw, str):
+                budget -= len(raw.encode())
+            if budget < 0 or sid in index.titles or sid in index.parents:
+                return ConversationIndex()
+            if isinstance(raw, str) and raw and (title := usable_title(raw, sid)):
+                # Match SourceSession.display_title, including any redaction
+                # after clipping/line folding, once per DB/WAL revision.
+                visible = usable_title(title, f"{variant}:{sid}") if title != raw else title
+                if visible:
+                    index.titles[sid] = title
+                    index.search_titles[sid] = visible.lower()
+                    budget -= len(index.search_titles[sid].encode())
+                    if budget < 0:
+                        return ConversationIndex()
+            if not ancestry or (depth is None and parent in (None, "")):
                 continue
-            budget -= len(sid) + len(raw.encode()) + 128  # Include per-entry cache overhead.
-            if budget < 0 or sid in titles:
-                return {}
-            if title := usable_title(raw, sid):
-                titles[sid] = title
-        return titles
+            index.parents[sid] = None
+            if type(depth) is int and depth >= 0:
+                depths[sid] = depth
+                if depth and isinstance(parent, str) and CONVERSATION_ID.fullmatch(parent):
+                    index.parents[sid] = parent
+        for sid, parent in index.parents.items():
+            if (
+                parent is not None
+                and parent in index.parents
+                and depths.get(parent) != depths[sid] - 1
+            ):
+                index.parents[sid] = None
+        return index
 
 
 class ConversationTitles:
@@ -103,9 +141,12 @@ class ConversationTitles:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[_State, dict[str, str]]] = {}
+        self._cache: dict[str, tuple[_State, ConversationIndex]] = {}
 
     def for_root(self, variant: str, root: int) -> Mapping[str, str]:
+        return self.index_for_root(variant, root).titles
+
+    def index_for_root(self, variant: str, root: int) -> ConversationIndex:
         with self._lock:
             try:
                 files = _state(root)
@@ -115,11 +156,11 @@ class ConversationTitles:
                 with tempfile.TemporaryDirectory() as tmp:
                     directory = Path(tmp)
                     _snapshot(root, files, directory)
-                    titles = _read_titles(directory / _DATABASE)
-                self._cache[variant] = files, titles
-                return titles
+                    index = _read_index(directory / _DATABASE, variant)
+                self._cache[variant] = files, index
+                return index
             except (OSError, sqlite3.Error, store.AgentFileTooLarge):
                 # A missing, corrupt or actively changing companion never changes
                 # journal availability or makes an otherwise complete scan partial.
                 self._cache.pop(variant, None)
-                return {}
+                return ConversationIndex()

@@ -49,7 +49,11 @@ from local_operator.guardrails.classify import (
 )
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.resolve import CallReview, Target
-from local_operator.guardrails.review import System1ReviewRequest, System1ReviewResult
+from local_operator.guardrails.review import (
+    System1ReviewRequest,
+    System1ReviewResult,
+    reason_for_block,
+)
 from local_operator.session.runtime import registry
 
 
@@ -66,7 +70,7 @@ class _BusySystem1:
         self.calls.append(request)
         return System1ReviewResult(
             allowed=False,
-            reason="Worktree has a live process holding cwd.",
+            reason=reason_for_block(request.kind, "busy_worktree"),
             category="busy_worktree",
             vendor="radient",
             model="jev-1.16",
@@ -491,6 +495,7 @@ async def test_non_busy_hazard_behind_busy_holder_is_final_after_exit(
     )
     assert attempt2 is not None and attempt2.blocked
     assert not _is_busy_hold_text(attempt2.text), attempt2.text
+    assert "a live process holds" not in attempt2.text
 
 
 # -- Negative controls: MUST stay FINAL (never `(busy hold)`) -----------------
@@ -566,6 +571,37 @@ async def test_hidden_unreadable_cwd_pid_stays_final(
 
 
 @pytest.mark.asyncio
+async def test_detached_commit_and_ignored_pid_do_not_identify_a_holder(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = repo / ".worktrees" / "detached"
+    _git("worktree", "add", "-q", "--detach", str(wt), "main", cwd=repo)
+    (wt / "README.md").write_text("only here\n", encoding="utf-8")
+    _git("commit", "-qam", "local commit", cwd=wt)
+    _stub_foreign_holder(monkeypatch, [])
+    monkeypatch.setattr(prov, "_cwd_entries", lambda *, fresh=False: ((9991, None),))
+    monkeypatch.setattr(prov, "_cwd_unreadable", {9991: ()})
+    s1 = _BusySystem1()
+    out = await check_tool_call(
+        "bash",
+        {"command": f"git -C {repo} worktree remove -- {wt}"},
+        _ctx(home),
+        judge=None,
+        settings=GuardSettings(rules_dirs=()),
+        system1=s1,
+    )
+    facts = "\n".join(s1.calls[0].facts)
+    assert "ignored: no evidence they hold the tree" in facts
+    assert "uncommitted changes: none" in facts
+    assert "reachable from NO ref (removal risks losing local commits" in facts
+    assert "cwd held by" not in facts
+    assert out is not None and out.blocked and wt.exists()
+    assert "possible worktree activity" in out.text
+    assert "a live process holds" not in out.text
+    assert not _is_busy_hold_text(out.text)
+
+
+@pytest.mark.asyncio
 async def test_owners_running_stays_final_across_all_sites_and_fixes_site1_wording(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,13 +620,20 @@ async def test_owners_running_stays_final_across_all_sites_and_fixes_site1_wordi
     cmd1 = f"git -C {repo} worktree remove -- {wt1}"
     ctx = _ctx(home)
     settings = GuardSettings(rules_dirs=())
+    s1 = _BusySystem1()
     out1 = await check_tool_call(
-        "bash", {"command": cmd1}, ctx, judge=None, settings=settings, system1=_BusySystem1()
+        "bash", {"command": cmd1}, ctx, judge=None, settings=settings, system1=s1
     )
+    facts = "\n".join(s1.calls[0].facts)
+    assert "owning session running" in facts and "cwd held by" not in facts
     rep1 = preview_tool_call("bash", {"command": cmd1}, ctx, settings=settings)
     assert out1 is not None and out1.blocked
     assert not _is_busy_hold_text(out1.text)
     assert "another session still holds it" in out1.text
+    # An owner can be running without a single process in the tree. The model's
+    # choice of category must not turn the owner hold into an observed cwd.
+    assert "possible worktree activity" in out1.text
+    assert "a live process holds" not in out1.text
     assert "the holder exited before it could be named" not in out1.text
     assert rep1.builtin_effect == "judge"
 

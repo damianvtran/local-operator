@@ -19,7 +19,7 @@ surface. A new un-glossed renderer fails this test the moment it is written; a
 declaration that no longer describes a real read fails too (the comparison is a
 multiset, both directions), so the table cannot rot into a list of dead entries.
 
-WHAT IT CANNOT DO, STATED PLAINLY. It reads the source; it does not run the surfaces.
+WHAT THE SCAN CANNOT DO. It reads the source; it does not run the surfaces.
 "Reaches a person" is not decidable statically, so the proxy is "turns the value into
 text", and the boundary is drawn by the declarations below rather than by the
 analysis — which is exactly why each declaration says WHY. A renderer that builds its
@@ -42,6 +42,8 @@ import ast
 import functools
 from collections import Counter
 from pathlib import Path
+
+import pytest
 
 import local_operator
 
@@ -899,15 +901,19 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the owner runtime's own admission sentence, carried as a declared reply field",
     ),
-    # Carried into ``SessionRow.unreachable_reason`` / ``UnansweredPeer.reason``. Both
-    # readers are glossed or hidden by design: the sidebar tooltip goes through
-    # ``peer_reason_words``, and nothing else paints a reason — the heading-only
-    # state that would have printed one retired with the merged bins (operator
-    # convergence, 2026-10-05), and the park detector reads ``UnansweredPeer``
-    # without publishing it.
+    # Carried into ``SessionRow.unreachable_reason`` / ``UnansweredPeer.reason``.
+    # The sidebar tooltip and remote-open refusal use ``peer_reason_words``;
+    # the park detector reads ``UnansweredPeer`` without publishing it.
     ("local_operator/session/peer_rows.py", "_read", "reason"): (
         2,
         "carried; both readers gloss or hide it",
+    ),
+    # The exact-id lookup gets the relay's peer block, not the remote row's:
+    # ``_peer_catalog_rows_for`` stamps it before ``_ctl_peer_facts`` returns it.
+    # Even a nonempty reason is data here, not the refusal shown to a person.
+    ("local_operator/session/peer_rows.py", "owner_session_row", "reason"): (
+        1,
+        "carried via PeerFacts into _read; unreachable_peer_sentence uses peer_reason_words",
     ),
     # The credential/attention/tunnel/loop vocabularies. Adjacent surfaces, none of them
     # the mesh's: these reasons are authored for their own line and are not read here.
@@ -1356,6 +1362,37 @@ def test_every_reason_read_on_a_mesh_surface_is_glossed_or_declared() -> None:
     }
     for key, (_count, why) in _DECLARED_RAW_READS.items():
         assert why.strip(), key
+
+
+def test_exact_owner_reason_is_carried_but_not_printed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.network import projection, store
+    from local_operator.resume import peer_reason_words
+    from local_operator.session.peer_rows import owner_session_row
+    from local_operator.session.remote_open import unreachable_peer_sentence
+
+    # Today's targeted relay returns no row on a failed link. Supply a control
+    # reply with a token this client doesn't know so an empty reason (or no
+    # row at all) can't make the rendering check pass by accident.
+    session_id, owner = "0123456789ab", "device-a"
+    reason = "future_peer_refusal"
+    record = {
+        "session_id": session_id,
+        "state": "stored",
+        "peer": {"device_id": owner, "reachable": False, "reason": reason},
+    }
+    monkeypatch.setattr(store, "find_own_relay", lambda _root=None: object())
+    monkeypatch.setattr(
+        projection, "_relay_call", lambda *args, **kwargs: {"owned": True, "record": record}
+    )
+
+    row = owner_session_row(session_id, owner, tmp_path)
+    assert row is not None and not row.reachable and row.unreachable_reason == reason
+    sentence = unreachable_peer_sentence(session_id, row)
+    gloss = peer_reason_words(reason)
+    assert reason not in sentence
+    assert gloss and gloss in sentence
 
 
 def test_the_scan_reaches_the_tree_it_claims_to() -> None:
