@@ -1444,6 +1444,115 @@ def test_squash_proof_with_unreachable_origin_is_unproven(home: Path, repo: Path
     assert not merged and "already-fetched" in why, why
 
 
+@pytest.mark.asyncio
+async def test_offline_snapshot_informs_review_without_proving_a_merge(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.guardrails.review import System1ReviewRequest
+
+    wt = _squashed_tree(home, repo, "snapshot")
+    (repo / "a.txt").write_text("unrelated default branch edit\n")
+    _git("commit", "-qam", "other work", cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    cached = _git("rev-parse", "origin/main", cwd=wt).strip()
+    monkeypatch.setattr(prov, "_git_net", lambda *a, **kw: None)
+    requests: list[System1ReviewRequest] = []
+
+    class Unavailable:
+        async def review(self, request: System1ReviewRequest, *, timeout_s: float) -> None:
+            requests.append(request)
+
+    async def review() -> str:
+        activity = prov.worktree_activity(str(wt), ME)
+        assert activity.pr_state == "unknown" and not activity.git_merged
+        result = await check_tool_call(
+            "bash",
+            {"command": f"git -C {repo} worktree remove -- {wt}"},
+            CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=ME),
+            settings=GuardSettings(),
+            system1=Unavailable(),
+            judge=None,
+        )
+        assert result is not None and result.blocked and result.risk == "high", result
+        facts = "\n".join(requests.pop().facts)
+        assert "PR state unknown" in facts and "git did not prove it merged" in facts
+        return facts
+
+    facts = await review()
+    assert f"match cached origin/main at {cached[:9]}" in facts, facts
+    assert "not proof of merge or current remote state" in facts
+    (wt / "snapshot.txt").write_text("new work\n")
+    _git("commit", "-qam", "after the squash", cwd=wt)
+    assert "match cached" not in await review()
+
+
+def test_offline_shallow_snapshot_only_reports_identical_whole_trees(
+    home: Path, repo: Path
+) -> None:
+    wt = _squashed_tree(home, repo, "shallow")
+    cached = _git("rev-parse", "origin/main", cwd=wt).strip()
+    # Both tips are shallow roots: no common base can be inferred.
+    tip = _git("rev-parse", "HEAD", cwd=wt).strip()
+    (repo / ".git" / "shallow").write_text(f"{tip}\n{cached}\n")
+    _git("remote", "set-url", "origin", str(home / "gone.git"), cwd=repo)
+
+    merged, why = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "already-fetched" in why, why
+    assert f"cached origin/main at {cached[:9]} have identical whole-tree IDs" in why, why
+    assert "shallow history incomplete" in why and "common base" not in why
+    assert "not proof of merge, current PR or remote state, or authorization" in why
+
+    ref = "refs/remotes/origin/fix/shallow"
+    _git("update-ref", ref, cached, cwd=wt)
+    merged, conflict = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "identical whole-tree" not in conflict, conflict
+    _git("update-ref", ref, tip, cwd=wt)
+
+    # The branch's own change still matches, but an unrelated edit on main
+    # defeats literal tree identity. Shallow history cannot support a path claim.
+    (repo / "a.txt").write_text("unrelated change\n")
+    _git("commit", "-qam", "more work", cwd=repo)
+    _git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=repo)
+    merged, why = prov.git_merged(str(wt), "fix/shallow")
+    assert not merged and "already-fetched" in why, why
+    assert "identical whole-tree" not in why and "common base" not in why
+
+
+def test_offline_snapshot_requires_unambiguous_nonempty_evidence(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _squashed_tree(home, repo, "evidence")
+    monkeypatch.setattr(prov, "_git_net", lambda *a, **kw: None)
+
+    def unproven() -> str:
+        merged, why = prov.git_merged(str(wt), "fix/evidence")
+        assert not merged and "already-fetched" in why, why
+        return why
+
+    ref = "refs/remotes/origin/fix/evidence"
+    _git("update-ref", ref, "origin/main", cwd=wt)
+    assert "match cached" not in unproven()
+    _git("update-ref", ref, "HEAD", cwd=wt)
+    assert "match cached" in unproven()
+
+    quiet = prov._git_quiet
+
+    def probe(args: list[str], real: str) -> str | None:
+        if "--all" in args and "merge-base" in args and failure == "ambiguous":
+            return "a" * 40 + "\n" + "b" * 40 + "\n"
+        if "diff-tree" in args:
+            assert "--no-replace-objects" in args and "--no-lazy-fetch" in args
+            if failure == "empty":
+                return ""
+            if failure == "error" and "-t" in args:
+                return None
+        return quiet(args, real)
+
+    monkeypatch.setattr(prov, "_git_quiet", probe)
+    for failure in ("ambiguous", "empty", "error"):
+        assert "match cached" not in unproven(), failure
+
+
 def test_reverted_on_main_is_unproven(home: Path, repo: Path) -> None:
     wt = _squashed_tree(home, repo, "reverted")
     _git("revert", "--no-edit", "HEAD", cwd=repo)
