@@ -50,6 +50,10 @@ import pytest
 #: variable names a session, window, socket, directory or credential.
 _AMBIENT_VARS = (
     "LOCAL_OPERATOR_CONFIG_DIR",
+    # Inherited CA paths bypass Bridge's bundled trust store. Tests that
+    # exercise explicit overrides must supply their own paths.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     # Native plugin setup must not mistake the test runner's inherited GUI
     # session for a synthetic local owner/browser endpoint.
     "DISPLAY",

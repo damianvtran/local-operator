@@ -11,7 +11,11 @@ the lifespan's close.
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import ssl
 
+import certifi
 import httpx
 import pytest
 
@@ -44,6 +48,60 @@ def built(monkeypatch: pytest.MonkeyPatch) -> list[httpx.AsyncClient]:
 
 def _client(transport: httpx.AsyncBaseTransport | None, store=None, base="https://hub.example/v1"):
     return TeamBridgeClient(None, base_url=base, store=store or FakeStore(), transport=transport)
+
+
+@pytest.fixture
+def bundled_ca(tmp_path, monkeypatch):
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        assert key not in os.environ, f"isolate_environment must scrub {key}"
+    bundle = tmp_path / "cacert.pem"
+    shutil.copyfile(certifi.where(), bundle)
+    monkeypatch.setattr(certifi, "where", lambda: str(bundle))
+    http_pool._bundled_ssl_context.cache_clear()
+    try:
+        yield bundle
+    finally:
+        http_pool._bundled_ssl_context.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_clients_keep_verified_trust_after_removal(bundled_ca, built, monkeypatch):
+    # Intercept only the wire: injecting a MockTransport would skip TLS setup.
+    async def respond(self, request):
+        return _ok({"available": True})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    client = _client(None)
+    await client.status()
+    bundled_ca.unlink()
+    for _ in range(2):
+        await client.status()
+        async with http_pool.owned_hub_pool():
+            await client.status()
+            await client.status()
+    assert len(built) == 5 and all(http.is_closed for http in built)
+    context = http_pool._bundled_ssl_context()
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    assert context.get_ca_certs()
+
+
+@pytest.mark.asyncio
+async def test_explicit_ca_and_injected_transport_bypass_bundled_trust(bundled_ca, monkeypatch):
+    async with http_pool.build_hub_client(None):
+        pass
+    bundled_ca.write_bytes(b"invalid CA")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundled_ca))
+    with pytest.raises(ssl.SSLError):
+        http_pool.build_hub_client(None)
+    monkeypatch.delenv("SSL_CERT_FILE")
+    # With an unusable bundle and an empty cache, neither path may load it.
+    http_pool._bundled_ssl_context.cache_clear()
+    monkeypatch.setenv("SSL_CERT_DIR", str(bundled_ca.parent))
+    async with http_pool.build_hub_client(None):
+        pass
+    monkeypatch.delenv("SSL_CERT_DIR")
+    transport = httpx.MockTransport(lambda request: _ok({"available": True}))
+    assert await _client(transport).status() == {"available": True}
 
 
 @pytest.mark.asyncio
