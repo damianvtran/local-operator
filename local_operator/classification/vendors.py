@@ -493,8 +493,12 @@ async def auth_store_api_key(config_dir: "Path | None", provider: str) -> str | 
     storage = provider
     try:
         storage = storage_provider_id(provider)
-        store = shared_auth_store(
-            (config_dir / "auth.db") if config_dir is not None else None, config_dir=config_dir
+        # Cold SQLite bootstrap can wait on a file lock. Offload only acquisition:
+        # cancellation must leave no worker that can go on to request a key.
+        store = await asyncio.to_thread(
+            shared_auth_store,
+            (config_dir / "auth.db") if config_dir is not None else None,
+            config_dir=config_dir,
         )
         local = await store.get_api_key(storage, read_only=True, offload_static_key=True)
         if local:
