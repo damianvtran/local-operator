@@ -506,6 +506,51 @@ async def test_busy_worktree_marker_preserved_when_system1_blocks_busy(
 
 
 @pytest.mark.asyncio
+async def test_missing_home_child_stays_high_with_inspection_facts(tmp_path: Path) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    s1 = _RecordingSystem1(return_none=True)
+    judge = _RecordingJudge()
+    outcome = await check_tool_call(
+        "bash",
+        {"command": "rm -f absent.err"},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=judge,
+        system1=s1,
+        settings=GuardSettings(enabled=False),
+    )
+    assert outcome is not None and outcome.blocked
+    assert len(s1.calls) == len(judge.calls) == 1
+    assert "Severity: HIGH" in s1.calls[0].facts
+    for text in ("\n".join(s1.calls[0].facts), judge.calls[0][1], outcome.text):
+        assert str(home / "absent.err") in text
+        assert "a top-level path in the home directory; target not found at inspection time" in text
+        assert "a top-level directory" not in text
+
+
+def test_uninspectable_home_child_is_neither_assumed_missing_nor_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    child = home / "private"
+    child.mkdir()
+    real_stat = os.stat
+
+    def denied_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == str(child):
+            raise PermissionError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", denied_stat)
+    verdict = classify_bash(
+        "rm -rf private", cwd=str(home), env=env, scratchpad=str(pad), session_id=sid
+    )
+    assert verdict.risk is Risk.HIGH
+    assert verdict.targets[0].reason == "a top-level path in the home directory"
+
+
+@pytest.mark.asyncio
 async def test_fallback_to_chat_judge_and_fail_closed_when_both_unavailable(
     tmp_path: Path,
 ) -> None:

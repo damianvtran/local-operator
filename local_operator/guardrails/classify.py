@@ -3794,6 +3794,19 @@ def _rank_target(
             and _foreign_reason(target, path, foreign, link=link) is None
         ):
             return RankedTarget(target, Risk.LOW, "regenerable cache or build artifact")
+        if reason == _HOME_CHILD_REASON:
+            # The risk rule excludes regular files, but that doesn't prove a directory.
+            # Qualify only the displayed reason, after all decisions using the rule.
+            path_reason = "a top-level path in the home directory"
+            try:
+                mode = os.stat(reasons[0][0]).st_mode
+            except FileNotFoundError:
+                reason = f"{path_reason}; target not found at inspection time"
+            except (OSError, ValueError):
+                reason = path_reason
+            else:
+                if not stat.S_ISDIR(mode):
+                    reason = path_reason
         return RankedTarget(target, Risk.HIGH, "; ".join([reason, *notes]))
     if target.selected:
         return RankedTarget(target, Risk.LOW, "find with a selecting predicate")
