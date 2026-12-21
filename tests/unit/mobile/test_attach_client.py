@@ -1186,6 +1186,78 @@ def _feed(reader: asyncio.StreamReader, frame: dict[str, Any]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_buffered_frames_take_turns_with_other_loop_work() -> None:
+    """One socket read can fill the reader with an entire burst. Nothing here
+    waits for more bytes: the pump itself must give the serve loop a turn,
+    including after a callback exception takes a ``continue`` path.
+    """
+    loop = asyncio.get_running_loop()
+    order: list[str] = []
+
+    def update(data: dict[str, Any]) -> None:
+        order.append(f"delta {data['sequence']}")
+        loop.call_soon(order.append, "ready")
+
+    def failed_event(data: dict[str, Any]) -> None:
+        order.append("event")
+        loop.call_soon(order.append, "recovered")
+        raise ValueError("bad event")
+
+    client = AttachClient(
+        lambda p: None, order.append, on_frontend_update=update, on_event=failed_event
+    )
+    reader = client._reader = asyncio.StreamReader()
+    ack = client._pending[7] = loop.create_future()
+    ack.add_done_callback(lambda _: order.append("ack"))
+    _feed(reader, {"op": "frontend_sync", "data": {"epoch": "e", "sequence": 0}})
+    _feed(reader, {"op": "frontend_update", "data": {"epoch": "e", "sequence": 1}})
+    _feed(reader, {"op": "event"})
+    _feed(reader, {"op": "frontend_update", "data": {"epoch": "e", "sequence": 2}})
+    _feed(reader, {"op": "ack", "req": 7})
+    _feed(reader, {"op": "retiring"})
+    reader.feed_eof()
+
+    await client._pump()
+    assert await ack == {"op": "ack", "req": 7}
+    assert order == [
+        "delta 1",
+        "ready",
+        "event",
+        "recovered",
+        "delta 2",
+        "ready",
+        "ack",
+        RETIRING_REASON,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_close_during_buffered_burst_stops_delivery_and_settles_waiters() -> None:
+    loop = asyncio.get_running_loop()
+    seen: list[int] = []
+    disconnected: list[str] = []
+
+    def event(data: dict[str, Any]) -> None:
+        seen.append(data["index"])
+        loop.call_soon(client.close)
+
+    client = AttachClient(lambda p: None, disconnected.append, on_event=event)
+    reader = client._reader = asyncio.StreamReader()
+    pending = client._pending[8] = loop.create_future()
+    for index in range(3):
+        _feed(reader, {"op": "event", "data": {"index": index}})
+    reader.feed_eof()
+    task = client._reader_task = asyncio.create_task(client._pump())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ConnectionError, match="owner exited"):
+        await pending
+    assert seen == [0]
+    assert disconnected == ["owner exited"]
+    assert not client._pending
+
+
+@pytest.mark.asyncio
 async def test_a_delta_frame_reaches_the_request_that_asked_for_it() -> None:
     """The pump routes an ``aside_delta`` to its request's sink, by req id.
 

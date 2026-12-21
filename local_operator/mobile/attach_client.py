@@ -1697,6 +1697,11 @@ class AttachClient:
         reason = "owner exited"
         try:
             while True:
+                # readline() doesn't suspend while complete frames are buffered.
+                # Give health checks, heartbeats and other sessions a turn even
+                # when a backlog of roster deltas takes real work to apply. At
+                # the top so a rejected frame's ``continue`` cannot bypass it.
+                await asyncio.sleep(0)
                 try:
                     line = await reader.readline()
                 except ValueError as exc:
