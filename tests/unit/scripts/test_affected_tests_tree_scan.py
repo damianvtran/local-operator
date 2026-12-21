@@ -800,7 +800,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: owner's root. tests/unit/tools/test_project_tool.py:1454 wraps `scandir`
 #: on `tmp_path / "projects"` to inject a stat denial for one duplicate name
 #: candidate during resolution. Neither walk scans product code.
-_UNSEEN_WALKS = 492
+#: 492 -> 493 after #5564 (816839777c, 2026-12-21):
+#: tests/unit/harness_import/test_linked_children.py:395 uses `iterdir()` in
+#: `_assert_drift_rejected` to check that only accepted imports wrote sessions.
+#: Both callers use the `isolated` fixture, so the walk covers only
+#: `tmp_path/config/sessions`, never product code.
+_UNSEEN_WALKS = 493
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
