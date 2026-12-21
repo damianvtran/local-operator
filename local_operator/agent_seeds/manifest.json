@@ -152,8 +152,8 @@
       "description": "Coordinates delegated work and reports honest status: what is done, what is in flight, what is blocked and on whom.",
       "when_to_use": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
       "version": "1.6.26",
-      "instructions_sha256": "3dfa2e58a4f9d499c9ff71741573d5111183f3535bdf0a66ccb9a6efe27b4b3e",
-      "instructions_chars": 3455,
+      "instructions_sha256": "91090af8f827b865f7f78067b133e137ec948f62fcda00d0de739d77779aa065",
+      "instructions_chars": 3879,
       "tools": [
         "read",
         "glob",
