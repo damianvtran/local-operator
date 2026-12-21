@@ -38,7 +38,7 @@ import pytest
 
 from local_operator.guardrails import classify
 from local_operator.guardrails import provenance as prov
-from local_operator.guardrails.check import CallContext, GuardSettings
+from local_operator.guardrails.check import BUILTIN_JUDGE, CallContext, GuardSettings
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import (
     BUILTIN_PASS,
@@ -482,7 +482,7 @@ def test_negative_8_git_errors_and_missing_merge_tree_fail_closed(
 
     monkeypatch.setattr(prov, "_git", _broken_refs)
     assert prov._first_containing_ref(str(wt), "HEAD") is None
-    _assert_unknown_reachability_fails_closed(repo, wt)
+    _assert_unknown_reachability_fails_closed(home, repo, wt)
 
     # 8c, second probe: the reachability walk failing (timeout/error) is unknown too.
     def _broken_walk(
@@ -494,16 +494,25 @@ def test_negative_8_git_errors_and_missing_merge_tree_fail_closed(
 
     monkeypatch.setattr(prov, "_git", _broken_walk)
     assert prov._first_containing_ref(str(wt), "HEAD") is None
-    _assert_unknown_reachability_fails_closed(repo, wt)
+    _assert_unknown_reachability_fails_closed(home, repo, wt)
 
 
-def _assert_unknown_reachability_fails_closed(repo: Path, wt: Path) -> None:
+def _assert_unknown_reachability_fails_closed(home: Path, repo: Path, wt: Path) -> None:
+    fact = "detached HEAD reachability from durable refs could not be verified"
     assert prov.worktree_state(str(wt)) == "dirty"
-    assert prov.registered_plain_worktree(str(wt), str(repo), S, own=lambda: True)[0] == (
-        "detached HEAD has no durable ref"
-    )
+    assert prov.registered_plain_worktree(str(wt), str(repo), S, own=lambda: True)[0] == fact
     assert prov.detached_head(str(wt)) is None
     assert prov.own_detached_scratch(str(wt)) is None
+
+    # Plain removal from the primary checkout must report uncertainty to both judges,
+    # without granting the retry reserved for a transient cwd holder.
+    rep = _preview(home, f"git -C {repo} worktree remove {wt}")
+    assert rep.builtin_risk == "HIGH" and rep.builtin_effect == BUILTIN_JUDGE, rep.render()
+    assert any(
+        line.startswith("Worktree cleanup hold (general):") and fact in line
+        for line in rep.builtin_facts
+    ), rep.render()
+    assert "has no durable ref" not in "\n".join(rep.builtin_facts)
 
 
 def test_negative_8d_unrelated_histories_and_identical_parents_fail_closed(

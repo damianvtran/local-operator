@@ -3489,7 +3489,10 @@ def registered_plain_worktree(
         return "busy", activity
     if ref is None:
         kept = _first_containing_ref(path, commit)
-        if kept is None or (kept == "" and _reproducible_clean_merge(path, commit) is None):
+        # A failed probe cannot establish absence or justify trying the merge proof.
+        if kept is None:
+            return "detached HEAD reachability from durable refs could not be verified", activity
+        if kept == "" and _reproducible_clean_merge(path, commit) is None:
             return "detached HEAD has no durable ref", activity
     payload = registered_plain_payload(path, own=own)
     if payload != "clean":
