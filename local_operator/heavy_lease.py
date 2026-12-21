@@ -1512,23 +1512,37 @@ def _env_number(name: str, default: float, low: float, high: float) -> float:
     return value
 
 
+def is_enabled() -> bool:
+    """Read only the ``bash.heavy_jobs.enabled`` switch LIVE.
+
+    Guards ``ConfigManager`` with ``shell_env._config_file_is_unreadable`` so
+    pre-execution readers never quarantine a malformed ``config.yml`` aside
+    (``config.yml.bad.<ts>``) before ``shell_env``'s strict-mode policy loader
+    observes it. Never calls ``resolve_slot_count()`` (which may shell out to
+    ``vm_stat`` on macOS), so callers on the event loop stay non-blocking.
+    """
+    enabled: Any = HEAVY_JOBS_ENABLED_DEFAULT
+    try:
+        from local_operator.config import CONFIG_FILE_NAME, ConfigManager
+        from local_operator.paths import config_dir
+        from local_operator.tools.shell_env import _config_file_is_unreadable
+
+        if _config_file_is_unreadable(config_dir() / CONFIG_FILE_NAME):
+            return HEAVY_JOBS_ENABLED_DEFAULT
+        config = ConfigManager(config_dir())
+        enabled = config.get_nested_value(HEAVY_JOBS_ENABLED_PATH, enabled)
+    except Exception:  # noqa: BLE001 - config trouble must never block a command
+        pass
+    return enabled if isinstance(enabled, bool) else HEAVY_JOBS_ENABLED_DEFAULT
+
+
 def configured_settings() -> Settings:
     """Read the switch LIVE (fresh ConfigManager) and the two env overrides.
 
     A broken ``config.yml`` or a malformed override must never stop a command,
     so any read failure or wrongly typed value falls back to the default.
     """
-    enabled: Any = HEAVY_JOBS_ENABLED_DEFAULT
-    try:
-        from local_operator.config import ConfigManager
-        from local_operator.paths import config_dir
-
-        config = ConfigManager(config_dir())
-        enabled = config.get_nested_value(HEAVY_JOBS_ENABLED_PATH, enabled)
-    except Exception:  # noqa: BLE001 - config trouble must never block a command
-        pass
-    if not isinstance(enabled, bool):
-        enabled = HEAVY_JOBS_ENABLED_DEFAULT
+    enabled = is_enabled()
     # Slots: 0 = auto, 1.._MAX_SLOTS as given; anything else is auto.
     slots = int(_env_number(HEAVY_JOBS_SLOTS_ENV, HEAVY_JOBS_SLOTS_DEFAULT, 0, _MAX_SLOTS))
     wait = _env_number(

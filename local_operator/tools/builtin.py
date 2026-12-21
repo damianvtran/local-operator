@@ -8258,8 +8258,12 @@ def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
         # Plan-time refusal for the long-sleep shape, so an interactive operator
         # is never asked to approve a call the tool then refuses (review Q-2 on
         # #1546). The execute-time check below stays as the backstop for the
-        # direct ``execute`` callers no hook reaches.
-        refuse_args=_long_foreground_sleep_refusal,
+        # direct ``execute`` callers no hook reaches. Bind ``context`` so
+        # ``heavy_lease.is_heavy`` sees the same working directory here as in
+        # ``execute_bash``.
+        refuse_args=lambda args, offered: _long_foreground_sleep_refusal(
+            args, offered, cwd=_safe_cwd(context)
+        ),
         execute=with_deliver_notice(execute_bash, "bash"),
     )
 
@@ -8277,17 +8281,28 @@ def _defers_to_heavy_lease_self_wait(
     commands pay zero overhead. Preserves the heavy-job lease diagnostic when
     a heavy command polls ``lop services status`` in a loop while still
     refusing long foreground sleep loops when the heavy-job lease is disabled
-    or unsupported.
+    or unsupported. Uses ``heavy_lease.is_enabled()`` (unreadable-config safe
+    and non-blocking — no ``vm_stat`` probe) and catches unexpected classifier
+    errors (e.g. embedded null bytes in a ``cd`` path) so neither plan-time
+    nor execute-time refusal can raise.
     """
-    if not heavy_lease.supported():
+    try:
+        if not heavy_lease.supported():
+            return False
+        heavy = heavy_lease.is_heavy(command, memory_mb, cwd=cwd)
+        if heavy is None or heavy.long_lived or not heavy.polls_lease:
+            return False
+        return heavy_lease.is_enabled()
+    except Exception:  # noqa: BLE001 — guard deferral must never raise
         return False
-    heavy = heavy_lease.is_heavy(command, memory_mb, cwd=cwd)
-    if heavy is None or heavy.long_lived or not heavy.polls_lease:
-        return False
-    return heavy_lease.configured_settings().enabled
 
 
-def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]) -> str | None:
+def _long_foreground_sleep_refusal(
+    args: dict[str, Any],
+    offered: frozenset[str],
+    *,
+    cwd: str | None = None,
+) -> str | None:
     """The plan-time half of the long-sleep guard (see ``tools/sleep_guard``).
 
     Reads the COERCED params, not the raw arguments, because the raw dict is
@@ -8322,7 +8337,9 @@ def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]
     if refusal is not None:
         return refusal
     refusal = sleep_guard.check_long_sleep_polling_loop(params.command, offered=offered)
-    if refusal is not None and _defers_to_heavy_lease_self_wait(params.command, params.memory_mb):
+    if refusal is not None and _defers_to_heavy_lease_self_wait(
+        params.command, params.memory_mb, cwd=cwd
+    ):
         return None
     return refusal
 

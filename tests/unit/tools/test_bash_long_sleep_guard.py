@@ -609,10 +609,88 @@ def test_long_sleep_polling_hook_defers_to_heavy_lease_self_wait(
 
     # When heavy leases are explicitly disabled, the long-sleep polling guard
     # still blocks the 25-minute foreground polling loop.
-    monkeypatch.setattr(
-        heavy_lease,
-        "configured_settings",
-        lambda: heavy_lease.Settings(enabled=False, slots=1, wait_seconds=1.0),
-    )
+    monkeypatch.setattr(heavy_lease, "is_enabled", lambda: False)
     refusal = builtin._long_foreground_sleep_refusal({"command": cmd}, _ALL_TOOLS)
     assert refusal is not None and "sleeps up to 1500 s" in refusal
+
+
+def test_long_sleep_polling_deferral_preserves_malformed_config_and_avoids_subprocess(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1 regression: checking heavy-lease deferral on a malformed
+    ``config.yml`` must neither quarantine ``config.yml`` (which would
+    downgrade ``shell_env`` from fail-closed ``allowlist`` to ``inherit``) nor
+    spawn ``subprocess.run`` (e.g. ``vm_stat``) on the event loop.
+    """
+    import subprocess
+
+    from local_operator import heavy_lease
+    from local_operator.tools import shell_env
+
+    if not heavy_lease.supported():
+        pytest.skip("heavy_lease is POSIX-only")
+
+    config = tmp_path / "config"
+    config.mkdir()
+    cfg_file = config / "config.yml"
+    cfg_file.write_text("values: [broken\n", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+    shell_env.reset_policy_cache()
+
+    def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError(f"subprocess.run must not be called here: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+
+    cmd = (
+        'for i in $(seq 1 30); do lop services status | grep "1/1 slots held";'
+        " sleep 50; done; cd app && vitest run"
+    )
+    try:
+        assert builtin._long_foreground_sleep_refusal({"command": cmd}, _ALL_TOOLS) is None
+        assert cfg_file.exists(), "malformed config.yml must not be quarantined"
+        assert list(config.glob("config.yml.bad.*")) == []
+        policy = shell_env.load_policy()
+        assert policy.mode == "allowlist"
+        env = shell_env.child_environment()
+        assert "OPENAI_API_KEY" not in env
+    finally:
+        shell_env.reset_policy_cache()
+
+
+def test_long_sleep_polling_deferral_matches_cwd_and_survives_null_bytes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1 & MINOR-2 regressions: plan-time refusal receives workspace
+    ``cwd`` (so a ``package.json`` mapping ``build`` to a long-lived dev server
+    is refused consistently at plan time instead of deferring) and embedded
+    null bytes in a ``cd`` argument fail safe without raising ``ValueError``.
+    """
+    from local_operator import heavy_lease
+
+    if not heavy_lease.supported():
+        pytest.skip("heavy_lease is POSIX-only")
+
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+
+    proj = tmp_path / "web"
+    proj.mkdir()
+    (proj / "package.json").write_text('{"scripts": {"build": "vite"}}\n', encoding="utf-8")
+    cmd = (
+        'for i in $(seq 1 30); do lop services status | grep "1/1 slots held";'
+        " sleep 50; done; pnpm build"
+    )
+    tool = builtin.build_bash_tool(ToolContext(cwd=str(proj), session_id="sg-cwd"))
+    assert tool.refuse_args is not None
+    refusal = tool.refuse_args({"command": cmd}, _ALL_TOOLS)
+    assert refusal is not None and "sleeps up to 1500 s" in refusal
+
+    # Embedded null byte in cd target must fail safe (not raise ValueError).
+    null_cmd = (
+        'for i in $(seq 1 30); do lop services status | grep "1/1 slots held";'
+        " sleep 50; done; cd a\x00b && pnpm build"
+    )
+    assert builtin._defers_to_heavy_lease_self_wait(null_cmd, cwd=str(proj)) is False
