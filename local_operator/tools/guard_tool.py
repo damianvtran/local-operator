@@ -38,6 +38,8 @@ WHAT THE MODEL CAN DO, AND WHAT IT CANNOT.
     may pass ``scope="org"``, ``scope="member"`` (with optional ``account_id``),
     or omit ``scope`` (``GET /v1/guard/insights/advisories/history``). Uses read
     approval tier.
+  - ``diagnose_asks`` / ``diagnose_queue`` -- local-only reads of host ask
+    history and guidance / heavy-lease events. Unavailable in confined sessions.
 * Admin actions (ONLY in the schema of an owner/admin of a Team org, and
   re-checked at call time):
   - ``open_insights`` -- mint a short-lived Console handoff link.
@@ -350,6 +352,7 @@ class GuardParams(BaseModel):
         "update_advisory",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -360,7 +363,7 @@ class GuardParams(BaseModel):
         description=(
             "status | report_false_positive | report_draft (manual send in /guard) | "
             "my_insights | "
-            "update_advisory | advisory_history | diagnose_asks (offline local scan) | "
+            "update_advisory | advisory_history | diagnose_asks | diagnose_queue (local only) | "
             "open_insights | security_events | usage_adoption | diagnostics | traces | "
             "notification_rules"
         )
@@ -631,6 +634,8 @@ class GuardParams(BaseModel):
 
     @model_validator(mode="after")
     def _check_action_filters(self) -> GuardParams:
+        if self.action == "diagnose_queue" and self.model_fields_set != {"action"}:
+            raise ValueError("diagnose_queue takes no other arguments")
         if self.action == "report_false_positive":
             if self.model_fields_set != {"action", "block"} or not self.block:
                 raise ValueError("report_false_positive takes only block")
@@ -756,8 +761,9 @@ _DESCRIPTION = (
     "or active (reopen) with an optional short note (never secrets or credentials). "
     "advisory_history audits persisted states (including historical ones) and "
     "chronological triage transitions (pass scope='me' for your own history). "
-    "diagnose_asks runs 100% locally (zero network) to correlate local asks.jsonl "
-    "pauses with repo/team/agent/skill guidance files (optional days 1-90, repo_path). "
+    "Local only (zero network): diagnose_asks correlates asks.jsonl pauses with "
+    "repo/team/agent/skill guidance; diagnose_queue summarizes heavy-lease timeouts "
+    "(no arguments). "
     "See guide://guard."
 )
 
@@ -843,7 +849,7 @@ def _schema(admin: bool) -> dict[str, Any]:
         action["description"] = (
             "status | report_false_positive | report_draft (manual send in /guard) | "
             "my_insights | "
-            "update_advisory | advisory_history | diagnose_asks (offline local scan)"
+            "update_advisory | advisory_history | diagnose_asks | diagnose_queue (local only)"
         )
         scope_prop = props.get("scope")
         if isinstance(scope_prop, dict):
@@ -878,6 +884,7 @@ _READ_ONLY_ACTIONS: frozenset[str] = frozenset(
         "my_insights",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -3427,6 +3434,19 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _confined_diagnosis(tool_call_id: str, action: str) -> ToolResult:
+    from local_operator.tools.builtin import _error
+
+    source = "ask history and guidance" if action == "diagnose_asks" else "heavy-job history"
+    return _error(
+        tool_call_id,
+        TOOL_NAME,
+        f"{action} is disabled inside a confined session because it inspects "
+        f"host-level {source} outside the confined workspace.",
+        details={"action": action, "code": "guard_confined_session"},
+    )
+
+
 async def execute_guard(
     tool_call_id: str,
     args: dict[str, Any],
@@ -3459,14 +3479,8 @@ async def execute_guard(
     except ValidationError as exc:
         return _validation_error(tool_call_id, TOOL_NAME, exc)
 
-    if params.action == "diagnose_asks" and confined:
-        return _error(
-            tool_call_id,
-            TOOL_NAME,
-            "diagnose_asks is disabled inside a confined session because it inspects "
-            "host-level ask history and guidance outside the confined workspace.",
-            details={"action": "diagnose_asks", "code": "guard_confined_session"},
-        )
+    if confined and params.action in ("diagnose_asks", "diagnose_queue"):
+        return _confined_diagnosis(tool_call_id, params.action)
 
     from local_operator.guard import surface
 
@@ -3637,13 +3651,7 @@ def _handle_diagnose_asks(
     from local_operator.tools.builtin import _error, _text
 
     if confined:
-        return _error(
-            tool_call_id,
-            TOOL_NAME,
-            "diagnose_asks is disabled inside a confined session because it inspects "
-            "host-level ask history and guidance outside the confined workspace.",
-            details={"action": "diagnose_asks", "code": "guard_confined_session"},
-        )
+        return _confined_diagnosis(tool_call_id, params.action)
 
     resolved_repo_path: str | None = None
     if params.repo_path is not None:
@@ -3743,6 +3751,21 @@ def _execute(
 
     if params.action == "diagnose_asks":
         return _handle_diagnose_asks(tool_call_id, params, root, cwd=cwd, confined=confined)
+
+    if params.action == "diagnose_queue":
+        if confined:
+            return _confined_diagnosis(tool_call_id, params.action)
+        from dataclasses import asdict
+
+        from local_operator.guard.queue_pressure import diagnose_queue
+
+        report = diagnose_queue(root)
+        return _text(
+            tool_call_id,
+            TOOL_NAME,
+            report.render(),
+            details={"action": params.action, **asdict(report)},
+        )
 
     if params.action in ADMIN_ACTIONS:
         admins = surface.guard_insights_tenants(root)

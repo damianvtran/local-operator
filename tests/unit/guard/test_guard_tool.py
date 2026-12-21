@@ -149,6 +149,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "my_insights",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
         "open_insights",
         "security_events",
         "usage_adoption",
@@ -168,6 +169,7 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
         "update_advisory",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
     ]
     for admin_action in guard_tool.ADMIN_ACTIONS:
         assert admin_action not in actions
