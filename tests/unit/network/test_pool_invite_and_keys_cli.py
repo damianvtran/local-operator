@@ -359,7 +359,7 @@ def test_net_invite_pool_op_refuses_admin_and_bogus_offer_policy(
         "net_invite_pool",
         {"op": "net_invite_pool", "req": 4, "network": record.network_id},
     )
-    assert default_role["op"] == "ok"
+    assert default_role["op"] == "ack"
     assert default_role["detail"]["role"] == "read"
     assert default_role["detail"]["member_kind"] == "pool"
     assert len(store.load(record.network_id, server_a.root).invites) == 1

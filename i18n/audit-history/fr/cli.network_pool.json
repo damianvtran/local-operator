@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.network_pool",
+  "history_sha256": "d1ce0c4c7d76d12a0cbd19e5f3c3009f202d1f56525abdab5ef4734bab6e5c77",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.network_pool",
+      "source_sha256": "2eea59345fd5a4a2e9a4b4752ca931dc33378171858495dcb9e399a3968f3e8a",
+      "target_sha256": "732f47bdeb739f53980b50c31d61859135267e8132221d01273e6408ed61ea0f",
+      "context_sha256": "f833c4cf3045fc84a3076f96bf39b19d1c715009c88428b7eb7e8f5ea233fbba",
+      "translator": {
+        "agent": "coder (i18n Translator cli.network_pool; session 360328bb-445e-4cdb-b7b8-f3a681191957)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-21"
+      },
+      "auditor": {
+        "agent": "reviewer (Independent i18n Auditor cli.network_pool; session 14fa1987-d04d-4f69-979d-9b217b6d033e)",
+        "model": "gemini-4-neon-high",
+        "date": "2026-12-21",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "26/26 keys audited clean (PASS): vous register, corpus-aligned autorisation de pool / attestation / relais / identifiants, U+2019 apostrophes, U+202F before : and ;, CLDR one/many/other plurals, verbatim CLI flags/tokens, zero placeholders dropped.",
+      "head": "2ea3479ae26b97214843a0850957f3edcae46d51",
+      "keys_reviewed": [
+        "cli.network_pool.attestation_key_add_usage",
+        "cli.network_pool.attestation_key_added",
+        "cli.network_pool.attestation_key_file_not_json",
+        "cli.network_pool.attestation_key_file_too_large",
+        "cli.network_pool.attestation_key_file_unreadable",
+        "cli.network_pool.attestation_key_ls_empty",
+        "cli.network_pool.attestation_key_ls_header",
+        "cli.network_pool.attestation_key_relay_no_answer",
+        "cli.network_pool.attestation_key_relay_predates",
+        "cli.network_pool.attestation_key_removed",
+        "cli.network_pool.attestation_key_subcommand_usage",
+        "cli.network_pool.cmd_attestation_key_add_help",
+        "cli.network_pool.cmd_attestation_key_help",
+        "cli.network_pool.cmd_attestation_key_ls_help",
+        "cli.network_pool.cmd_attestation_key_rm_help",
+        "cli.network_pool.flag_attestation_key_from_file",
+        "cli.network_pool.flag_attestation_key_replace",
+        "cli.network_pool.flag_invite_pool",
+        "cli.network_pool.invite_pool_join_hint",
+        "cli.network_pool.invite_pool_no_keys_warning",
+        "cli.network_pool.invite_pool_relay_no_answer",
+        "cli.network_pool.invite_pool_relay_predates",
+        "cli.network_pool.invite_pool_relay_unconfirmed",
+        "cli.network_pool.invite_pool_role_refused",
+        "cli.network_pool.invite_pool_summary",
+        "cli.network_pool.invite_pool_summary_no_offers"
+      ]
+    }
+  ]
+}
