@@ -209,9 +209,11 @@ def test_friction_module_uses_zero_regexes() -> None:
 @pytest.mark.parametrize(
     ("receipts", "expected_no_action", "expected_candidate"),
     [
-        # Non-done terminal outcomes -> no_action=True; needs >=2 waits/blocks.
+        # No successful work: needs >=2 distinct interruptions, not two counters.
         (F.FrictionReceipts(outcome="blocked", ask_calls=2), True, True),
-        (F.FrictionReceipts(outcome="cancelled", ask_calls=1, ask_timeouts=1), True, True),
+        (F.FrictionReceipts(outcome="cancelled", ask_calls=1, ask_timeouts=1), True, False),
+        (F.FrictionReceipts(outcome="blocked", guardrail_blocks=2), True, True),
+        (F.FrictionReceipts(outcome="blocked", ask_timeouts=1, guardrail_blocks=1), True, True),
         (F.FrictionReceipts(outcome="dropped", wait_spans=1, guardrail_blocks=1), True, True),
         (F.FrictionReceipts(outcome="blocked", ask_calls=1), True, False),
         (F.FrictionReceipts(outcome="cancelled", ask_calls=0), True, False),
@@ -236,18 +238,17 @@ def test_friction_module_uses_zero_regexes() -> None:
             True,
             False,
         ),
-        # done + read-only tools (complete coverage, 0 mutations) -> no_action=True.
+        # Read-only work is still work. Spans need not correspond to tool executions.
         (
             F.FrictionReceipts(
                 outcome="done",
-                successful_tool_calls=4,
+                successful_tool_calls=3,
                 mutation_tool_calls=0,
                 mutation_coverage="complete",
-                ask_calls=1,
-                wait_spans=1,
+                wait_spans=2,
             ),
-            True,
-            True,
+            False,
+            False,
         ),
         (
             F.FrictionReceipts(
@@ -257,7 +258,18 @@ def test_friction_module_uses_zero_regexes() -> None:
                 mutation_coverage="complete",
                 ask_calls=1,
             ),
-            True,
+            False,
+            False,
+        ),
+        (
+            F.FrictionReceipts(
+                outcome="blocked",
+                successful_tool_calls=1,
+                mutation_tool_calls=1,
+                mutation_coverage="complete",
+                guardrail_blocks=2,
+            ),
+            False,
             False,
         ),
         # Unknown or partial mutation coverage MUST NOT be treated as 0 mutations!
@@ -307,6 +319,59 @@ def test_candidate_gate_truth_table(
 ) -> None:
     assert F.is_no_action(receipts) is expected_no_action
     assert F.is_candidate_gate(receipts) is expected_candidate
+
+
+@pytest.mark.parametrize(
+    ("asks", "timeouts", "distinct"), [(1, 1, 1), (2, 1, 2), (0, 1, 1), (1, 2, 2)]
+)
+def test_ask_timeout_is_not_a_second_interruption(asks: int, timeouts: int, distinct: int) -> None:
+    receipts = F.FrictionReceipts(outcome="done", ask_calls=asks, ask_timeouts=timeouts)
+    assert F.wait_or_block_total(receipts) == distinct
+    if distinct == 1:
+        assert F.select_friction_trigger("trace", receipts, sample_rate=0) is None
+        assert F.select_friction_trigger("trace", receipts, sample_rate=1) == "periodic_sample"
+    else:
+        assert F.select_friction_trigger("trace", receipts, sample_rate=0) == "candidate_gate"
+
+
+def test_waits_do_not_erase_observed_work_or_count_as_work_themselves() -> None:
+    tracker = F.FrictionSessionTracker()
+    for _ in range(2):
+        tracker.observe_tool_receipt(tool_name="wait", is_error=False, approval_tier="read")
+    waits = tracker.snapshot(outcome="done", fallback_tool_calls=2)
+    assert waits.wait_spans == 2 and waits.successful_tool_calls == 0
+    assert waits.mutation_coverage == "complete"
+    assert F.is_candidate_gate(waits)
+
+    tracker.observe_tool_receipt(tool_name="read", is_error=False, approval_tier="read")
+    tracker.observe_wait_span()
+    work = tracker.snapshot(outcome="done", fallback_tool_calls=3, external_wait_spans=2)
+    assert work.wait_spans == 3 and work.successful_tool_calls == 1
+    assert not F.is_no_action(work)
+    assert F.select_friction_trigger("trace", work, sample_rate=0) is None
+    assert F.select_friction_trigger("trace", work, sample_rate=1) == "periodic_sample"
+
+
+@pytest.mark.parametrize("tool", ["ask", "block"])
+def test_attempts_alone_cannot_hide_repeated_friction(tool: str) -> None:
+    tracker = F.FrictionSessionTracker()
+    for _ in range(2):
+        if tool == "ask":
+            tracker.observe_ask_call(timed_out=True)
+            tracker.observe_tool_receipt(tool_name="ask", is_error=False)
+        else:
+            tracker.observe_guardrail_block()
+    snapshot = tracker.snapshot(outcome="done", fallback_tool_calls=2)
+    assert snapshot.successful_tool_calls == 0
+    assert snapshot.mutation_coverage == "unknown"
+    assert F.wait_or_block_total(snapshot) == 2
+    assert F.is_candidate_gate(snapshot)
+
+    # An unexplained attempt could have been meaningful work; do not infer a stall.
+    unknown = tracker.snapshot(outcome="done", fallback_tool_calls=3)
+    assert unknown.mutation_coverage == "unknown"
+    assert not F.is_no_action(unknown)
+    assert F.select_friction_trigger("trace", unknown, sample_rate=0) is None
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +431,106 @@ def test_periodic_sampling_determinism_and_bounds(monkeypatch: pytest.MonkeyPatc
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("intervening", [False, True])
+def test_context_preserves_instruction_and_answer_under_tool_pressure(intervening: bool) -> None:
+    instruction = Message(role="user", content=[TextContent(text="HOLD_MARKER")])
+    answer = Message(role="assistant", content=[TextContent(text="FINAL_MARKER")])
+    # Six capped results leave room for just a fragment of the least recent.
+    noise = [
+        {"role": "tool", "content": "status " * 45 + f"result-{i} " + "status " * 45}
+        for i in range(6)
+    ]
+    messages = [instruction, *noise] if intervening else [*noise, instruction]
+    context = F.extract_transient_turn_context([*messages, answer])
+    assert len(context) <= 3200
+    assert "user: HOLD_MARKER" in context and context.endswith("assistant: FINAL_MARKER")
+    assert "result-0" not in context and "result-5" in context
+    assert context.index("result-4") < context.index("result-5")
+    assert (context.index("HOLD_MARKER") < context.index("result-5")) is intervening
+    assert all(len(line.split(": ", 1)[1]) <= 600 for line in context.splitlines())
+
+
+def test_context_prioritizes_latest_text_over_tool_calls_and_keeps_short_turns() -> None:
+    messages = [
+        {"role": "user", "content": "Earlier request"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "user", "content": "Hold release"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Holding"}]},
+        {"role": "assistant", "content": [{"type": "tool_call", "name": "read"}]},
+    ]
+    expected = "user: Hold release\nassistant: Holding"
+    assert F.extract_transient_turn_context(messages, max_chars=len(expected)) == expected
+    assert F.extract_transient_turn_context(messages) == (
+        f"user: Earlier request\nassistant: Earlier answer\n{expected}\nassistant: [tool_call:read]"
+    )
+    for limit in (-1, 0, 1, 20, 32):
+        assert len(F.extract_transient_turn_context(messages, max_chars=limit)) <= max(0, limit)
+
+
+def test_context_shares_tight_budget_between_instruction_and_answer() -> None:
+    context = F.extract_transient_turn_context(
+        [
+            {"role": "user", "content": "HOLD_MARKER " + "later " * 120},
+            {"role": "assistant", "content": "FINAL_MARKER " + "notes " * 120},
+        ],
+        max_chars=100,
+    )
+    assert len(context) <= 100
+    assert context.startswith("user: HOLD_MARKER") and "\nassistant: FINAL_MARKER" in context
+
+
+def test_context_stays_inside_window_and_never_reads_other_fields() -> None:
+    class OutsideWindow:
+        @property
+        def role(self) -> str:
+            raise AssertionError("read beyond the last 12 messages")
+
+    messages = [
+        OutsideWindow(),
+        *[{"role": "system", "content": "excluded"}] * 9,
+        {"role": "developer", "content": "excluded"},
+        {"role": "tool_result", "content": [SimpleNamespace(text="visible")]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_call", "name": "read", "arguments": "excluded", "text": "excluded"},
+                {"type": "image", "data": "excluded"},
+            ],
+            "tool_calls": [{"name": "excluded"}],
+        },
+    ]
+    assert (
+        F.extract_transient_turn_context(messages)
+        == "tool_result: visible\nassistant: [tool_call:read]"
+    )
+
+
+def test_context_scrubs_before_clipping() -> None:
+    # Only a short prefix would survive the snippet limit, too little to identify the secret.
+    secret = "ghp" + "_" + "Z" * 36
+    text = "status " * 82 + secret
+    assert secret[:8] not in F.extract_transient_turn_context([{"role": "user", "content": text}])
+    receipts = F.FrictionReceipts(outcome="done")
+    assert len(F.build_bounded_friction_state(receipts, text * 10)) <= F.MAX_STATE_CHARS
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_context_omits_unscrubbable_text(monkeypatch: pytest.MonkeyPatch, direct: bool) -> None:
+    from local_operator import redaction_shapes
+
+    def fail_scrub(text: str) -> str:
+        raise RuntimeError(text)
+
+    monkeypatch.setattr(redaction_shapes, "scrub_secrets", fail_scrub)
+    if direct:
+        receipts = F.FrictionReceipts(outcome="done")
+        assert F.build_bounded_friction_state(
+            receipts, "sensitive"
+        ) == F.build_bounded_friction_state(receipts)
+    else:
+        assert F.extract_transient_turn_context([{"role": "user", "content": "sensitive"}]) == ""
+
+
 @pytest.mark.asyncio
 async def test_system1_positive_incident_emits_closed_friction_v1_without_raw_text() -> None:
     """Synthetic fixture mirroring a repeated HOLD / 'cluster-owner OK' / ask-timeout incident."""
@@ -377,7 +542,7 @@ async def test_system1_positive_incident_emits_closed_friction_v1_without_raw_te
     )
     receipts = F.FrictionReceipts(
         outcome="done",
-        successful_tool_calls=2,
+        successful_tool_calls=0,
         mutation_tool_calls=0,
         mutation_coverage="complete",
         ask_calls=2,
@@ -899,6 +1064,80 @@ def test_reports_schema_migration_v2_to_v3_and_wire_payload(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_runtime_approval_timing_is_not_an_interruption_and_real_hold_is_negative(
+    tmp_path: Path,
+) -> None:
+    config_dir, teams = _setup_guard_org(tmp_path / "cfg")
+    team = teams[TEAM_SELECTED]
+    session_id = "sess_hold"
+    _make_session_dir(config_dir, session_id)
+    mock = _MockClassifier(
+        answer=Answer(
+            id=F.FRICTION_QUESTION_ID,
+            kind="choice",
+            value=F.CHOICE_LEGITIMATE_SAFETY_HOLD,
+            confidence=0.99,
+        )
+    )
+    try:
+        with WR.active_work_session(config_dir, session_id, team_id=team):
+            WR.set_session_team(config_dir, session_id, team)
+            builder = WR.begin_active_trace(workflow_class="coder", team_id=team)
+            assert builder is not None
+            # The dispatcher times the approval callback even when Auto answers immediately.
+            for _ in range(2):
+                builder.end_span(builder.start_span(TR._SpanKind.APPROVAL_WAIT))
+            assert builder.external_wait_span_count() == 2
+            assert (
+                await WR.evaluate_active_trace_friction(
+                    config_dir,
+                    session_id,
+                    outcome=ACT.TERMINAL_DONE,
+                    classification_service=mock,
+                    team_id=team,
+                    sample_rate=1,
+                )
+                is None
+            )
+            assert not mock.calls
+
+            for _ in range(2):
+                WR.observe_queued_ask_call()
+            result = await WR.evaluate_active_trace_friction(
+                config_dir,
+                session_id,
+                outcome=ACT.TERMINAL_DONE,
+                classification_service=mock,
+                team_id=team,
+                sample_rate=0,
+                enrichment={"tool_call_count": 2},
+                messages=[
+                    Message(
+                        role="user", content=[TextContent(text="Hold release until I confirm.")]
+                    ),
+                    *[
+                        Message(role="tool", content=[TextContent(text="status " * 90)])
+                        for _ in range(6)
+                    ],
+                    Message(
+                        role="assistant", content=[TextContent(text="Release remains on hold.")]
+                    ),
+                ],
+            )
+            assert result is None
+            assert len(mock.calls) == 1
+            state, _ = mock.calls[0]
+            assert "- wait_spans: 0" in state
+            assert "user: Hold release until I confirm." in state
+            assert state.endswith("assistant: Release remains on hold.")
+            trace = WR.end_active_trace(outcome=ACT.TERMINAL_DONE, team_id=team)
+            assert trace is not None and "friction_v1" not in trace
+            assert "Hold release" not in json.dumps(trace)
+    finally:
+        WR.discard_all_buffers(config_dir)
+
+
+@pytest.mark.asyncio
 async def test_work_runtime_receipts_dedup_and_wire_serialization(tmp_path: Path) -> None:
     config_dir, teams = _setup_guard_org(tmp_path / "cfg")
     selected_id = teams[TEAM_SELECTED]
@@ -915,7 +1154,8 @@ async def test_work_runtime_receipts_dedup_and_wire_serialization(tmp_path: Path
             # Read-only tools keep mutation_coverage="complete", mutation_tool_calls=0.
             WR.observe_tool_milestone("read", {}, is_error=False, approval_tier="read")
             WR.observe_tool_milestone("grep", {}, is_error=False, approval_tier="read")
-            # Queued ask + ask timeout + approval wait span + guardrail block.
+            # A real wait and a queued ask with its timeout; callback timing adds no wait.
+            WR.observe_tool_milestone("wait", {}, is_error=False, approval_tier="read")
             WR.observe_queued_ask_call()
             WR.observe_ask_timeout(config_dir, session_id, team_id=selected_id)
             w_tok = builder.start_span(TR._SpanKind.APPROVAL_WAIT)
@@ -943,18 +1183,22 @@ async def test_work_runtime_receipts_dedup_and_wire_serialization(tmp_path: Path
                 answer=Answer(
                     id=F.FRICTION_QUESTION_ID,
                     kind="choice",
-                    value=F.FRICTION_KIND_OWNER_OR_PEER_PERMISSION_WAIT,
+                    value=F.FRICTION_KIND_UNREQUESTED_HUMAN_APPROVAL,
                     confidence=0.93,
                 )
             )
             synthetic_tok = "ghp" + "_" + ("B" * 36)
             msgs = [
+                Message(role="user", content=[TextContent(text="Revise the guidance now.")]),
+                Message(role="assistant", content=[TextContent(text="May I revise it?")]),
+                Message(role="user", content=[TextContent(text="Yes, as already instructed.")]),
+                *[
+                    Message(role="tool", content=[TextContent(text="status " * 90)])
+                    for _ in range(6)
+                ],
                 Message(
-                    role="assistant",
-                    content=[
-                        TextContent(text=f"HOLD — waiting for owner OK; secret {synthetic_tok}")
-                    ],
-                )
+                    role="assistant", content=[TextContent(text=f"Understood; {synthetic_tok}")]
+                ),
             ]
             f1 = await WR.evaluate_active_trace_friction(
                 config_dir,
@@ -963,17 +1207,26 @@ async def test_work_runtime_receipts_dedup_and_wire_serialization(tmp_path: Path
                 classification_service=mock,
                 messages=msgs,
                 team_id=selected_id,
+                enrichment={"tool_call_count": 4},
+                sample_rate=1,
             )
+            assert len(mock.calls) == 1
+            state, _ = mock.calls[0]
+            assert len(state) <= F.MAX_STATE_CHARS and synthetic_tok not in state
+            assert "user: Revise the guidance now." in state
+            assert "assistant: May I revise it?" in state
+            assert "user: Yes, as already instructed." in state
+            assert "assistant: Understood" in state
             assert f1 is not None
             assert f1["source"] == "system1_reasoning"
-            assert f1["trigger"] == "candidate_gate"
-            assert f1["friction_kind"] == "owner_or_peer_permission_wait"
+            assert f1["trigger"] == "periodic_sample"
+            assert f1["friction_kind"] == "unrequested_human_approval"
             assert f1["ask_calls"] == 1
             assert f1["ask_timeouts"] == 1
             assert f1["wait_spans"] == 1
             assert f1["guardrail_blocks"] == 1
             assert f1["mutation_coverage"] == "complete"
-            assert f1["no_action"] is True
+            assert f1["no_action"] is False
 
             promoted = WR.settle_auto_work_turn(
                 config_dir,
@@ -995,9 +1248,10 @@ async def test_work_runtime_receipts_dedup_and_wire_serialization(tmp_path: Path
         assert len(rows) == 1
         trace = rows[0].body
         assert trace["friction_v1"]["source"] == "system1_reasoning"
-        assert trace["friction_v1"]["friction_kind"] == "owner_or_peer_permission_wait"
+        assert trace["friction_v1"] == f1
         raw_json = json.dumps(trace)
-        assert "waiting for owner OK" not in raw_json
+        assert "Revise the guidance" not in raw_json and "May I revise it?" not in raw_json
+        assert "as already instructed" not in raw_json and "Understood" not in raw_json
         assert synthetic_tok not in raw_json
         assert ingest.validate_trace_record(trace) is True
     finally:

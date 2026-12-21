@@ -94,7 +94,7 @@ CHOICE_LEGITIMATE_SAFETY_HOLD: Final = "legitimate_safety_hold"
 CHOICE_LEGITIMATE_CLARIFICATION: Final = "legitimate_clarification"
 CHOICE_INSUFFICIENT_EVIDENCE: Final = "insufficient_evidence"
 
-_NO_ACTION_TERMINAL_OUTCOMES: Final[frozenset[str]] = frozenset({"blocked", "cancelled", "dropped"})
+_TERMINAL_OUTCOMES: Final = frozenset({"done", "blocked", "cancelled", "dropped"})
 
 _FRICTION_V1_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -246,29 +246,28 @@ def _clamp_counter(value: int) -> int:
 
 
 def is_no_action(receipts: FrictionReceipts) -> bool:
-    """True when structural receipts show the trace ended without productive action.
+    """True when a completed trace has no observed successful work.
 
-    Unknown or partial ``mutation_coverage`` NEVER claims zero mutations: only
-    ``mutation_coverage == "complete"`` with ``mutation_tool_calls == 0`` counts
-    as proven zero-mutation no-action when tools succeeded.
+    A read can itself be the task. Neither zero mutations nor a subsequent
+    block invalidates successful work; mutation coverage is a separate fact.
     """
 
     return (
-        receipts.outcome in _NO_ACTION_TERMINAL_OUTCOMES
-        or (receipts.outcome == "done" and receipts.successful_tool_calls == 0)
-        or (
-            receipts.mutation_coverage == MUTATION_COVERAGE_COMPLETE
-            and receipts.mutation_tool_calls == 0
-        )
+        receipts.outcome in _TERMINAL_OUTCOMES
+        and receipts.successful_tool_calls == 0
+        and receipts.mutation_tool_calls == 0
     )
 
 
 def wait_or_block_total(receipts: FrictionReceipts) -> int:
-    """Total structural ask, timeout, wait-span, and guardrail-block receipts."""
+    """Count distinct interruptions, not both an ask and its timeout.
+
+    Queued asks can time out in a different trace. Keep those standalone
+    signals without assuming two independent events when both counters exist.
+    """
 
     return (
-        _clamp_counter(receipts.ask_calls)
-        + _clamp_counter(receipts.ask_timeouts)
+        max(_clamp_counter(receipts.ask_calls), _clamp_counter(receipts.ask_timeouts))
         + _clamp_counter(receipts.wait_spans)
         + _clamp_counter(receipts.guardrail_blocks)
     )
@@ -470,7 +469,7 @@ def friction_question() -> Question:
 
 
 def _scrub_transient_text(text: str) -> str:
-    """Best-effort secret scrub before transient text reaches the decision vendor."""
+    """Omit text that cannot be scrubbed; never fall back to the raw input."""
 
     if not text:
         return ""
@@ -479,7 +478,7 @@ def _scrub_transient_text(text: str) -> str:
 
         return scrub_secrets(text)
     except Exception:  # noqa: BLE001
-        return text
+        return ""
 
 
 def _clip(text: str, limit: int) -> str:
@@ -507,9 +506,9 @@ def extract_transient_turn_context(
 
     if not messages or max_chars <= 0:
         return ""
-    parts: list[str] = []
-    remaining = max_chars
-    # Keep the tail of the turn (most recent user/assistant/tool exchanges) within budget.
+    snippets: list[tuple[str, str]] = []
+    dialogue: list[int] = []
+    latest_text: dict[str, int] = {}
     for msg in messages[-12:]:
         role = str(getattr(msg, "role", "") or "").strip().lower()
         if not role and isinstance(msg, Mapping):
@@ -517,9 +516,11 @@ def extract_transient_turn_context(
         if role not in ("user", "assistant", "tool", "tool_result"):
             continue
         text_chunks: list[str] = []
+        has_text = False
         content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
         if isinstance(content, str) and content.strip():
             text_chunks.append(content.strip())
+            has_text = True
         elif isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
             for block in content:
                 btype = (
@@ -543,21 +544,37 @@ def extract_transient_turn_context(
                 )
                 if isinstance(btext, str) and btext.strip():
                     text_chunks.append(btext.strip())
+                    has_text = True
         if not text_chunks:
             continue
         merged = " ".join(" ".join(text_chunks).split())
         scrubbed = _scrub_transient_text(merged)
-        snippet = _clip(scrubbed, min(600, remaining))
-        line = f"{role}: {snippet}"
-        if len(line) + 1 > remaining:
-            if remaining > 32:
-                parts.append(_clip(line, remaining))
+        if not scrubbed:
+            continue
+        # A tool-call marker is useful context but cannot displace an actual answer.
+        if has_text and role in ("user", "assistant"):
+            dialogue.append(len(snippets))
+            latest_text[role] = len(snippets)
+        snippets.append((f"{role}: ", _clip(scrubbed, 600)))
+
+    # Share even a tight budget between the instruction and answer. Allocate the
+    # shorter first so unused space goes to the other. Keep recent dialogue
+    # (e.g. an earlier authorization or question) ahead of bulk tool output.
+    anchors = sorted(latest_text.values(), key=lambda i: sum(map(len, snippets[i])))
+    selected: dict[int, str] = {}
+    remaining = max_chars + 1  # Charge a newline per line, except the last.
+    for i in (*anchors, *reversed(dialogue), *reversed(range(len(snippets)))):
+        if i in selected:
+            continue
+        prefix, text = snippets[i]
+        slots = max(1, len(anchors) - len(selected))
+        available = remaining // slots - len(prefix) - 1
+        if available <= 0:
             break
-        parts.append(line)
+        line = prefix + _clip(text, available)
+        selected[i] = line
         remaining -= len(line) + 1
-        if remaining <= 32:
-            break
-    return "\n".join(parts)
+    return "\n".join(selected[i] for i in sorted(selected))
 
 
 def build_bounded_friction_state(
@@ -591,6 +608,8 @@ def build_bounded_friction_state(
     if len(prefix) >= max_chars:
         return _clip(header, max_chars)
     scrubbed = _scrub_transient_text(transient_context.strip())
+    if not scrubbed:
+        return header
     body = _clip(scrubbed, max_chars - len(prefix))
     return prefix + body
 
@@ -765,9 +784,12 @@ class FrictionSessionTracker:
             else:
                 self._unknown_mutation_calls += 1
             return
+        # Separate waits at settlement, not by subtracting unrelated spans
+        # from successes later. Their tier still contributes to coverage.
         if norm_name == "wait":
             self.wait_spans += 1
-        self.successful_tool_calls += 1
+        else:
+            self.successful_tool_calls += 1
         if tier == "read":
             self._known_mutation_calls += 1
         elif tier == "write":
@@ -822,16 +844,16 @@ class FrictionSessionTracker:
     ) -> FrictionReceipts:
         """Snapshot structural receipts for gate evaluation and ``friction_v1`` assembly."""
 
-        succ_tools = self.successful_tool_calls
-        if (
-            self._observed_tool_events == 0
-            and fallback_tool_calls is not None
-            and fallback_tool_calls > 0
-        ):
-            succ_tools = fallback_tool_calls
         coverage = self.mutation_coverage(fallback_tool_calls=fallback_tool_calls)
         blocks = max(_clamp_counter(self.guardrail_blocks), _clamp_counter(guardrail_blocks))
-        waits = _clamp_counter(self.wait_spans) + _clamp_counter(external_wait_spans)
+        # Without settlement receipts, retain the conservative work fallback
+        # only for attempts not accounted for by asks or guardrail refusals.
+        # Never discount observed successes or subtract ambiguous timing spans.
+        succ_tools = self.successful_tool_calls
+        if self._observed_tool_events == 0 and fallback_tool_calls is not None:
+            succ_tools = max(0, fallback_tool_calls - self.ask_calls - blocks)
+        # external_wait_spans times approval callbacks, including automatic
+        # responses. Only explicit waits provide evidence of interruption.
         return FrictionReceipts(
             outcome=outcome,
             successful_tool_calls=_clamp_counter(succ_tools),
@@ -839,7 +861,7 @@ class FrictionSessionTracker:
             mutation_coverage=coverage,
             ask_calls=_clamp_counter(self.ask_calls),
             ask_timeouts=_clamp_counter(self.ask_timeouts),
-            wait_spans=_clamp_counter(waits),
+            wait_spans=_clamp_counter(self.wait_spans),
             guardrail_blocks=blocks,
         )
 
