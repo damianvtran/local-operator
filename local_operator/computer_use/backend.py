@@ -49,6 +49,8 @@ from local_operator.computer_use.protocol import (
     HEADER_SESSION_KEY,
     MAX_LEASE_TTL_S,
     PROTO_VERSION,
+    AppsOperation,
+    AppsParams,
     CaptureStreamConfig,
     ComputerAction,
     CursorMode,
@@ -62,6 +64,8 @@ from local_operator.computer_use.protocol import (
     LeaseInfo,
     LeaseMode,
     LeaseUpdateAction,
+    MouseDownAction,
+    MouseUpAction,
     Observation,
     ObserveFormat,
     ObserveMode,
@@ -76,6 +80,7 @@ from local_operator.computer_use.protocol import (
     RpcSuccessResponse,
     SettleMode,
     Target,
+    TripleClickAction,
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
@@ -787,17 +792,23 @@ def _record_identity(record: ComputerHostState) -> tuple[int, int, str, str]:
     return (record.pid, record.port, record.instance_id, record.session_key)
 
 
+#: Mutating ``/apps`` operations that change desktop focus or window state.
+_WINDOW_MUTATING_APPS_OPS: frozenset[str] = frozenset(
+    {"focus", "launch", "move", "resize", "minimize", "zoom", "close"}
+)
+
+
 def _is_mutating(endpoint: str, params: Mapping[str, Any]) -> bool:
     if endpoint in _MUTATING_ENDPOINTS:
         return True
-    if endpoint == "/apps" and params.get("operation") in ("focus", "launch"):
+    if endpoint == "/apps" and params.get("operation") in _WINDOW_MUTATING_APPS_OPS:
         return True
     return False
 
 
 def _shows_cursor(endpoint: str, params: Mapping[str, Any]) -> bool:
     return endpoint in ("/act", "/batch", "/observe") or (
-        endpoint == "/apps" and params.get("operation") in ("launch", "focus")
+        endpoint == "/apps" and params.get("operation") in _WINDOW_MUTATING_APPS_OPS
     )
 
 
@@ -835,6 +846,11 @@ def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
         payload.pop("simultaneous", None)
     if isinstance(action, DragAction) and payload.get("cancel") is False:
         payload.pop("cancel", None)
+    if (
+        isinstance(action, (TripleClickAction, MouseDownAction, MouseUpAction))
+        and not payload.get("modifiers")
+    ):
+        payload.pop("modifiers", None)
     return payload
 
 
@@ -1520,20 +1536,30 @@ class ComputerHostClient:
     async def apps(
         self,
         *,
-        operation: str,
+        operation: AppsOperation | str,
         session_id: str,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         target: Target | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
         turn_id: str | None = None,
         worker_id: str | None = None,
         lease_id: str | None = None,
         auto_start: bool = False,
         timeout_s: float = DEFAULT_CALL_TIMEOUT_S,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"operation": operation}
-        if target is not None:
-            params["target"] = target.model_dump(mode="json", exclude_none=True)
+        validated = AppsParams(
+            operation=operation,  # type: ignore[arg-type]
+            target=target,
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+        )
+        params: dict[str, Any] = validated.model_dump(mode="json", exclude_none=True)
         return await self.call(
             "/apps",
             params,
@@ -1626,6 +1652,7 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        return_screenshot: bool = False,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
@@ -1643,6 +1670,8 @@ class ComputerHostClient:
             params["target"] = target.model_dump(mode="json", exclude_none=True)
         if return_diff:
             params["return_diff"] = True
+        if return_screenshot:
+            params["return_screenshot"] = True
         raw = await self.call(
             "/act",
             params,
@@ -1665,6 +1694,7 @@ class ComputerHostClient:
         target: Target | None = None,
         settle: SettleMode = "change",
         return_diff: bool = False,
+        return_screenshot: bool = False,
         cursor_intent: str | None = None,
         cursor_scope: CursorScope = "app",
         turn_id: str | None = None,
@@ -1682,6 +1712,8 @@ class ComputerHostClient:
             params["target"] = target.model_dump(mode="json", exclude_none=True)
         if return_diff:
             params["return_diff"] = True
+        if return_screenshot:
+            params["return_screenshot"] = True
         return await self.call(
             "/batch",
             params,

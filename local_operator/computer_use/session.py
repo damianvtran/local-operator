@@ -47,6 +47,7 @@ from local_operator.computer_use.dual_process import (
     ReflexDecision,
     ReflexRouteBench,
     TurnActionLedger,
+    WarmObservationSnapshot,
     classify_launch_track,
     deterministic_ack_step,
     evaluate_reflex_safety,
@@ -62,7 +63,11 @@ from local_operator.computer_use.hud_tool import (
     build_computer_hud_tool,
     plain_hud_text,
 )
-from local_operator.computer_use.policy import ComputerPolicyStore
+from local_operator.computer_use.policy import (
+    ComputerPolicyStore,
+    is_hard_denied_window_title,
+    is_sensitive_system_settings_pane,
+)
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
@@ -193,7 +198,8 @@ _COMPUTER_BASE_PREAMBLE = (
     'For a single app launch or focus, use `op="apps"` directly with `cursor_scope="desktop"`.\n'
     "- For visible multi-step interaction delegate to a fast `ComputerUseWorker` with "
     '`computer(op="worker_start", lease_mode="input", cursor_scope="desktop", ...)`, even '
-    "for one app. Honor explicit background or read-only requests instead.\n"
+    "for one app. Pass `return_screenshot=True` on `act`/`batch` for 1-turn-per-step visual "
+    "loops without extra `observe` turns. Honor explicit background or read-only requests.\n"
     "- Check the `[Computer Dual-Process Ledger]` note before acting: if System 1 "
     "already opened/scrolled/focused or started a worker on this turn, steer or "
     "continue from it rather than repeating the action.\n"
@@ -261,6 +267,7 @@ class ComputerSession(Session):
         self._computer_turn_generation: int = 0
         self._current_turn_id: str = ""
         self._active_ledger: TurnActionLedger | None = None
+        self._steered_workers_context: tuple[int, tuple[str, ...]] | None = None
         self._app_steer_epochs: dict[int, int] | None = None
         self._reflex_task: asyncio.Task[None] | asyncio.Task[str | None] | None = None
         self._reflex_abort: AbortSignal | None = None
@@ -401,6 +408,41 @@ class ComputerSession(Session):
             return
         cache.start_prewarm()
 
+    def trigger_context_prewarm(
+        self,
+        *,
+        force: bool = True,
+        include_observation: bool = True,
+    ) -> bool:
+        """Trigger non-blocking speech-onset prewarm (status + apps + warm observation)."""
+        cache = self._desktop_context_cache
+        if cache is None or self._disposed:
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        task = cache.start_prewarm(force=force, include_observation=include_observation)
+        return task is not None
+
+    def _sync_warm_observation_to_controller(self) -> Any:
+        """Register any fresh speech-onset warm observation on the session's worker controller."""
+        cache = self._desktop_context_cache
+        if cache is None or self._disposed:
+            return None
+        peek_warm = getattr(cache, "peek_warm_observation", None)
+        if not callable(peek_warm):
+            return None
+        warm_obs = peek_warm()
+        if not isinstance(warm_obs, WarmObservationSnapshot):
+            return None
+        controller = getattr(self, "_computer_worker", None)
+        if controller is not None and callable(
+            getattr(controller, "register_warm_observation", None)
+        ):
+            controller.register_warm_observation(warm_obs)
+        return warm_obs
+
     # -- Model tier resolution -----------------------------------------------
 
     def resolve_model_tiers(self) -> ResolvedModelTiers:
@@ -485,6 +527,10 @@ class ComputerSession(Session):
         """Serialize desktop mutations under ``_action_gate`` and prevent double-actions."""
         params_map = raw_params if isinstance(raw_params, Mapping) else {}
         op = str(params_map.get("op") or "").strip()
+        # Ensure any speech-onset warm observation is registered in the worker
+        # controller before Turn-1 act/batch/ground validates observation_id/frame_id.
+        if op in {"act", "batch", "ground"}:
+            self._sync_warm_observation_to_controller()
         is_mutating = op in {"worker_start", "act", "batch", "apps"}
         if not is_mutating:
             return await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
@@ -1049,23 +1095,116 @@ class ComputerSession(Session):
             return True
         return self._computer_cache_keepalive_opted_in()
 
-    # -- Transient TurnActionLedger injection into System 2 ------------------
+    # -- Transient TurnActionLedger & Turn-1 Warm Context injection ----------
+
+    def _render_steered_workers_fallback_note(self, controller: Any) -> str | None:
+        """Fallback steered-worker notice when a steer arrived without an active ledger."""
+        ctx = self._steered_workers_context
+        if ctx is None or ctx[0] != self._computer_turn_generation:
+            return None
+        live_ids: list[str] = []
+        for wid in ctx[1]:
+            if not wid:
+                continue
+            if controller is not None:
+                try:
+                    detail = controller.status(wid, tail=1)
+                    if str(detail.get("state") or "") in ("completed", "failed", "cancelled"):
+                        continue
+                except Exception:  # noqa: BLE001
+                    continue
+            if wid not in live_ids:
+                live_ids.append(wid)
+        if not live_ids:
+            return None
+        ids_str = ", ".join(live_ids)
+        return (
+            f"[Active computer worker(s) {ids_str} already steered in-flight with this "
+            "instruction — do NOT stop them or spawn duplicate workers; coordinate or "
+            "summarize as they progress]"
+        )
+
+    def _build_turn1_warm_context_blocks(
+        self, shaped: Sequence[Any]
+    ) -> list[TextContent | ImageContent]:
+        """Inject speech-onset prewarmed desktop + screenshot context on Turn 1 only."""
+        if self._system2_computer_active or self._disposed:
+            return []
+        if not shaped or getattr(shaped[-1], "role", None) != "user":
+            return []
+        cache = self._desktop_context_cache
+        if cache is None:
+            return []
+        warm_obs = self._sync_warm_observation_to_controller()
+        if warm_obs is None:
+            return []
+        if is_hard_denied_window_title(warm_obs.window_title):
+            return []
+        if warm_obs.app_id and is_sensitive_system_settings_pane(
+            warm_obs.app_id, warm_obs.window_title
+        ):
+            return []
+
+        parts = [f"observation_id={warm_obs.observation_id}"]
+        if warm_obs.frame_id:
+            parts.append(f"frame_id={warm_obs.frame_id}")
+        if warm_obs.app_id:
+            parts.append(f"app_id={warm_obs.app_id}")
+        if warm_obs.window_id:
+            parts.append(f"window_id={warm_obs.window_id}")
+        if warm_obs.model_visible_width and warm_obs.model_visible_height:
+            parts.append(
+                f"model_visible={warm_obs.model_visible_width}x{warm_obs.model_visible_height}"
+            )
+        lines = [
+            f"[Pre-warmed Desktop Snapshot · {', '.join(parts)} — ready for immediate "
+            "Turn-1 act/ground without a separate observe turn]"
+        ]
+        peek_snap = getattr(cache, "peek", None)
+        snap = peek_snap(max_age_s=DESKTOP_CONTEXT_TTL_S * 4) if callable(peek_snap) else None
+        if (
+            isinstance(snap, FrontmostContextSnapshot)
+            and snap.companion_available
+            and snap.running_apps
+        ):
+            running = ", ".join(f"{name}({aid})" for aid, name in snap.running_apps[:10])
+            lines.append(f"Running apps: {running}")
+
+        blocks: list[TextContent | ImageContent] = [TextContent(text="\n".join(lines))]
+        model = getattr(self, "_model", None)
+        supports_images = getattr(model, "supports_images", True) if model is not None else True
+        if supports_images and warm_obs.image_content is not None:
+            blocks.append(warm_obs.image_content)
+        return blocks
 
     def _compose_transform_context(self) -> Any:
         base_transform = super()._compose_transform_context()
 
         def transform(messages: list[Any]) -> list[Any]:
             shaped = base_transform(messages)
-            ledger = self._active_ledger
-            if ledger is None or ledger.generation != self._computer_turn_generation:
-                return shaped
             controller = getattr(self, "_computer_worker", None)
-            note = ledger.render_context_note(controller)
-            if not note:
+            ledger = self._active_ledger
+            text_sections: list[str] = []
+            if ledger is not None and ledger.generation == self._computer_turn_generation:
+                note = ledger.render_context_note(controller)
+                if note:
+                    text_sections.append(note)
+            else:
+                fallback_note = self._render_steered_workers_fallback_note(controller)
+                if fallback_note:
+                    text_sections.append(fallback_note)
+
+            warm_blocks = self._build_turn1_warm_context_blocks(shaped)
+            if not text_sections and not warm_blocks:
                 return shaped
+
+            blocks: list[Any] = []
+            if text_sections:
+                blocks.append(TextContent(text="\n\n".join(text_sections)))
+            blocks.extend(warm_blocks)
             # Append AFTER cached history prefix with _ephemeral=True so provider
             # prompt-cache breakpoints remain pinned on the durable history.
-            ephemeral = Message.user(note)
+            ephemeral = Message(role="user", content=blocks)
             ephemeral._ephemeral = True
             return [*shaped, ephemeral]
 
@@ -2036,6 +2175,7 @@ class ComputerSession(Session):
                 self._hud_tail = None
                 self._computer_turn_generation += 1
                 self._active_ledger = None
+                self._steered_workers_context = None
                 self._system2_computer_active = False
                 self._turn_reflex_abort = None
             await super().prompt(
@@ -2078,6 +2218,7 @@ class ComputerSession(Session):
             utterance=text,
         )
         self._active_ledger = ledger
+        self._steered_workers_context = None
         escalation_gate = _EscalationGate(escalated=False)
         self._turn_visible_output_started = False
         self._turn_terminal_hud_generation = None
@@ -2424,26 +2565,34 @@ class ComputerSession(Session):
                 self._turn_token = None
                 self._hud_tail = None
                 self._active_ledger = None
+                self._steered_workers_context = None
                 self._system2_computer_active = False
                 self._schedule_context_prewarm()
 
     # -- <300 ms Mid-Turn User Steer Preemption ------------------------------
 
-    def _schedule_worker_steers(self, instruction: str) -> None:
+    def _schedule_worker_steers(
+        self,
+        instruction: str,
+        *,
+        steer_id: str | None = None,
+    ) -> list[str]:
         """Steer all live non-terminal ``ComputerUseWorker``s off the sync steer path."""
         controller = getattr(self, "_computer_worker", None)
         if controller is None or not instruction.strip():
-            return
+            return []
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return []
         epoch = self._abort_epoch
+        steered_ids: list[str] = []
         for row in controller.list_workers():
             state = str(row.get("state") or "")
             wid = str(row.get("worker_id") or "")
             if not wid or state in ("completed", "failed", "cancelled"):
                 continue
+            steered_ids.append(wid)
 
             async def _steer_one(worker_id: str = wid) -> None:
                 if epoch != self._abort_epoch or self._disposed:
@@ -2453,6 +2602,7 @@ class ComputerSession(Session):
                         worker_id,
                         command="instruct",
                         instruction=instruction,
+                        steer_id=steer_id,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -2462,6 +2612,7 @@ class ComputerSession(Session):
             task = loop.create_task(_steer_one())
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
+        return steered_ids
 
     def steer(
         self,
@@ -2512,8 +2663,17 @@ class ComputerSession(Session):
                 )
             # 2. Preempt obsolete non-tool System-2 stream with zero failover penalty.
             self.interrupt_stream_for_steer("voice_steer_superseded")
-            # 3. Steer all active ComputerUseWorkers (bumping their generation fence).
-            self._schedule_worker_steers(text)
+            # 3. Steer all active ComputerUseWorkers in-flight without stopping them
+            #    or releasing their leases, passing a stable steer_id for dedup.
+            steered_ids = self._schedule_worker_steers(
+                text, steer_id=producer_command_id or message_id
+            )
+            if steered_ids:
+                self._steered_workers_context = (gen_new, tuple(steered_ids))
+                if self._active_ledger is not None:
+                    self._active_ledger.steered_worker_ids = list(steered_ids)
+            else:
+                self._steered_workers_context = None
             # 4. Only a normal active prompt owns a settlement promise. A
             #    bypassed/idle steer must not make a legacy peer wait for one.
             ack = self._build_hud_display(
@@ -2557,6 +2717,7 @@ class ComputerSession(Session):
         self._hud_tail = None
         self._cancel_reflex_lane("session_disposed")
         self._active_ledger = None
+        self._steered_workers_context = None
         self._turn_reflex_abort = None
         bg = list(self._bg_tasks)
         self._bg_tasks.clear()

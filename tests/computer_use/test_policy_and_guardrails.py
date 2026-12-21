@@ -138,14 +138,15 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
         "com.apple.SecurityAgent",
         "com.apple.LocalAuthentication.UIAgent",
         "com.apple.keychainaccess",
-        "com.apple.systempreferences",
-        "com.apple.systemsettings",
         "com.apple.passwords",
         "com.1password.1password",
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
         "com.lastpass.lastpass",
         "com.dashlane.dashlane",
+        "com.nordpass.macos",
+        "ch.protonmail.pass",
+        "me.proton.pass",
         "com.local-operator.computer",
         "consent.exe",
         "polkit-gnome-authentication-agent-1",
@@ -162,6 +163,22 @@ def test_hard_deny_list_and_secure_input_cannot_be_overridden(
         )
         assert res.allowed is False
         assert res.code is ErrorCode.HARD_DENIED_SURFACE
+
+    # Ordinary System Settings panes are allowed; sensitive Security/TCC/Password panes are denied.
+    for sys_app in ("com.apple.systempreferences", "com.apple.systemsettings"):
+        assert is_hard_denied_app(sys_app) is False
+        assert store.evaluate(Target(app_id=sys_app), session_id="s1").allowed is True
+        assert (
+            store.evaluate(
+                Target(app_id=sys_app), session_id="s1", window_title="Desktop & Dock"
+            ).allowed
+            is True
+        )
+        sensitive = store.evaluate(
+            Target(app_id=sys_app), session_id="s1", window_title="Privacy & Security"
+        )
+        assert sensitive.allowed is False
+        assert sensitive.code is ErrorCode.HARD_DENIED_SURFACE
 
     # Even for an allowed app, AXSecureTextField, Secure Input, or consent sheet fails closed
     pw_node = Node(ref="e5", role="AXSecureTextField", name="Password")
@@ -1008,7 +1025,8 @@ def test_wave1_control_char_bypass_hard_deny_block_app_and_strict_version(
     for denied in (
         "com.1password.1password",
         "com.apple.SecurityAgent",
-        "com.apple.systemsettings",
+        "com.apple.passwords",
+        "com.nordpass.macos",
         "com.local-operator.computer",
     ):
         with pytest.raises(PolicyError) as exc_info:

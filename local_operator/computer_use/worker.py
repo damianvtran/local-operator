@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -45,16 +46,21 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from local_operator.computer_use.backend import (
     ComputerHostClient,
+    ComputerHostError,
+    ComputerHostUnreachable,
     release_session_lease_best_effort,
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
     PolicyError,
     is_hard_denied_app,
+    is_hard_denied_window_title,
+    is_sensitive_system_settings_pane,
     normalize_app_id,
     validate_app_id,
 )
 from local_operator.computer_use.protocol import (
+    CursorMode,
     CursorScope,
     ErrorCode,
     FrameGeometry,
@@ -108,10 +114,17 @@ WORKER_ALLOWED_COMPUTER_OPS: frozenset[str] = frozenset(
 DEFAULT_ESCALATION_TIMEOUT_S: float = 300.0
 ESCALATION_DELIVERY_RETRY_DELAY_S: float = 0.25
 WORKER_HUD_RATE_LIMIT_S: float = 0.400
+STEER_DEDUP_WINDOW_S: float = 2.0
+CURSOR_HEARTBEAT_INTERVAL_S: float = 3.0
+CURSOR_HEARTBEAT_TTL_MS: int = 15_000
 _COMPACT_OBS_KEEP_LATEST: int = 2
+_COMPACT_OBS_MAX_SCREENSHOTS: int = 2
 _COMPACT_OBS_MIN_TOTAL: int = 5
 _COMPACT_OBS_MAX_LINE: int = 240
 _OBS_ID_RE = re.compile(r"\bobservation_id=([A-Za-z0-9._:-]+)|\b(obs_[A-Za-z0-9_-]+)")
+_FRAME_ID_RE = re.compile(
+    r'\bframe_id=([A-Za-z0-9._:-]+)|"frame_id"\s*:\s*"([A-Za-z0-9._:-]+)"'
+)
 _APP_ID_RE = re.compile(r"\bapp_id=([A-Za-z0-9._-]+)")
 _MODE_RE = re.compile(r"\bmode=([a-z_]+)")
 
@@ -366,20 +379,47 @@ def _message_carries_signed_thinking(msg: Any) -> bool:
     return False
 
 
+def _extract_frame_id_from_message(msg: Any) -> str | None:
+    """Extract the first ``frame_id`` from a ``computer`` tool result's text blocks."""
+    for block in getattr(msg, "content", ()) or ():
+        t = getattr(block, "text", None)
+        if not isinstance(t, str) or not t:
+            continue
+        m = _FRAME_ID_RE.search(t)
+        if m is not None:
+            fid = m.group(1) or m.group(2)
+            if fid:
+                return fid
+    return None
+
+
+def _is_image_block(block: Any) -> bool:
+    from local_operator.harness.types import ImageContent
+
+    return isinstance(block, ImageContent) or getattr(block, "type", None) == "image"
+
+
 def compact_worker_observations(
     messages: list[Any],
     *,
     keep_latest: int = _COMPACT_OBS_KEEP_LATEST,
     min_total: int = _COMPACT_OBS_MIN_TOTAL,
+    max_screenshots: int = _COMPACT_OBS_MAX_SCREENSHOTS,
 ) -> tuple[list[Any], int]:
-    """Pure, deterministic rolling observation compactor for ComputerUseWorker requests.
+    """Pure, deterministic rolling observation & O(1) screenshot compactor for workers.
 
-    Keeps the latest ``keep_latest`` ``computer`` tool results verbatim (with images
-    intact) and folds older ``computer`` tool results into <=240-char summaries once
-    total eligible ``computer`` tool results reach ``min_total`` (>4). Preserves message
-    ordering, ``tool_call_id``, ``id``, non-computer messages, and assistant
-    thinking blocks without mutating stored messages. Never rewrites tool results at
-    or before the last assistant message carrying prefix-bound signed thinking.
+    Applies two cache-friendly passes strictly after the latest prefix-bound
+    signed-thinking assistant turn:
+
+    1. **Full observation folding:** once eligible ``computer`` tool results reach
+       ``min_total``, folds older entries beyond ``keep_latest`` into <=240-char
+       summaries (dropping their images).
+    2. **O(1) sliding screenshot budget:** across remaining non-folded ``computer``
+       tool results, retains at most the latest ``max_screenshots`` ``ImageContent``
+       payloads (default 2) and replaces earlier images with a 1-line stub
+       ``[earlier screenshot frame_id=... omitted to save tokens]`` so long visual
+       runs stay O(1) in vision tokens while preserving text receipts, ordering,
+       ``tool_call_id``, ``id``, non-computer messages, and signed thinking.
     """
     from local_operator.harness.types import Message, TextContent
 
@@ -419,15 +459,40 @@ def compact_worker_observations(
                 if isinstance(t, str) and t.strip():
                     first_text = t.strip()
                     break
-            if first_text.startswith(("Observation ", "AX tree", '{"observation_id"')):
+            if first_text.startswith(
+                ("Observation ", "Post-action observation ", "AX tree", '{"observation_id"')
+            ):
                 computer_indices.append(idx)
 
-    if len(computer_indices) < min_total:
+    fold_set: set[int] = (
+        set(computer_indices[:-keep_latest] if keep_latest > 0 else computer_indices)
+        if len(computer_indices) >= min_total
+        else set()
+    )
+
+    # O(1) sliding screenshot budget over remaining non-folded computer tool results.
+    image_slots: list[tuple[int, int]] = []
+    for idx in computer_indices:
+        if idx in fold_set:
+            continue
+        msg = messages[idx]
+        if not isinstance(msg, Message):
+            continue
+        for b_idx, block in enumerate(getattr(msg, "content", ()) or ()):
+            if _is_image_block(block):
+                image_slots.append((idx, b_idx))
+
+    strip_slots: set[tuple[int, int]] = set()
+    if max_screenshots >= 0 and len(image_slots) > max_screenshots:
+        excess = image_slots[:-max_screenshots] if max_screenshots > 0 else image_slots
+        strip_slots = set(excess)
+
+    if not fold_set and not strip_slots:
         return list(messages), 0
 
-    fold_set = set(computer_indices[:-keep_latest] if keep_latest > 0 else computer_indices)
-    if not fold_set:
-        return list(messages), 0
+    strip_by_msg: dict[int, set[int]] = {}
+    for m_idx, b_idx in strip_slots:
+        strip_by_msg.setdefault(m_idx, set()).add(b_idx)
 
     out: list[Any] = []
     compacted_count = 0
@@ -435,6 +500,20 @@ def compact_worker_observations(
         if idx in fold_set and isinstance(msg, Message):
             summary_line = _summarize_computer_tool_result(msg)
             out.append(msg.model_copy(update={"content": [TextContent(text=summary_line)]}))
+            compacted_count += 1
+        elif idx in strip_by_msg and isinstance(msg, Message):
+            fid = _extract_frame_id_from_message(msg)
+            stub = (
+                f"[earlier screenshot frame_id={fid} omitted to save tokens]"
+                if fid
+                else "[earlier screenshot omitted to save tokens]"
+            )
+            drop_indices = strip_by_msg[idx]
+            new_blocks = [
+                TextContent(text=stub) if b_idx in drop_indices else block
+                for b_idx, block in enumerate(msg.content)
+            ]
+            out.append(msg.model_copy(update={"content": new_blocks}))
             compacted_count += 1
         else:
             out.append(msg)
@@ -446,7 +525,7 @@ def compact_worker_observations(
 _WORKER_ALLOWED_SEND_KEYS: frozenset[str] = frozenset({"target", "message", "wake", "i"})
 
 DEFAULT_WORKER_MAX_STEPS = 40
-MAX_WORKER_MAX_STEPS = 200
+MAX_WORKER_MAX_STEPS = 1000
 
 #: Fast Skydive-class system prompt for the code-defined computer worker profile.
 COMPUTER_WORKER_SYSTEM_INSTRUCTIONS = """\
@@ -465,7 +544,11 @@ coordinates in a single pass (reusing cached frames or capturing a single \
 Tier-1 window screenshot automatically). If `found` is false, re-observe \
 instead of guessing coordinates.
 3. Batch deterministic, same-window steps with `computer(op="batch", actions=[...])`. \
-Clicks, typing, keys and focus require an assigned foreground input lease.
+Pass `return_screenshot=True` on `act`/`batch` when driving visual apps so you get \
+the fresh post-action screenshot inline in 1 turn per step without a separate `observe` \
+call. Clicks, hover, triple_click, mouse_down/mouse_up, drag (arbitrary duration), \
+typing, keys, focus, and window ops (move/resize/minimize/zoom/close) require an \
+assigned foreground input lease.
 4. Single-frame screenshots only when needed (Tier 1): Request \
 `mode="window_screenshot"` ONLY when AX nodes are missing, ambiguous, canvas/\
 visual-only, or to verify final visual state. Never request persistent capture \
@@ -500,8 +583,12 @@ Safety & Steering Rules:
 - Keep the assigned app-only or cross-app cursor scope. On supported hosts a \
 click-through agent cursor shows your public `i` label. \
 Describe the goal briefly, never typed text, credentials, window titles or reasoning.
-- Never attempt to automate security dialogs, password fields, Keychain, TCC, \
-UAC, polkit, credential managers, or Local Operator Computer's own controls.
+- Ordinary System Settings panes (Appearance, Displays, Desktop & Dock, Sound, \
+Wi-Fi, Bluetooth, Keyboard, Trackpad, etc.) are allowed; never attempt to automate \
+Privacy & Security, Accessibility, Screen Recording, Input Monitoring, Full Disk \
+Access, Touch ID, Passwords, FileVault, Lock Screen, Users & Groups, security \
+dialogs, password fields, Keychain, TCC, UAC, polkit, credential managers, or \
+Local Operator Computer's own controls.
 - If a tool call reports `user_interrupted`, `paused`, or a new steering \
 generation, immediately stop your old plan, respect the new instruction, and \
 re-observe before acting.
@@ -649,6 +736,10 @@ class ComputerUseWorkerRecord:
     _escalation_future: asyncio.Future[tuple[str, int]] | None = field(default=None, repr=False)
     _last_hud_emit_mono: float = field(default=0.0, repr=False)
     _last_compacted_count: int = field(default=0, repr=False)
+    _applied_steer_ids: set[str] = field(default_factory=set, repr=False)
+    _applied_steer_id_order: list[str] = field(default_factory=list, repr=False)
+    _last_steer_signature: tuple[str, str] | None = field(default=None, repr=False)
+    _last_steer_mono: float = field(default=0.0, repr=False)
 
     def __post_init__(self) -> None:
         if not self.executive_session_id:
@@ -656,8 +747,11 @@ class ComputerUseWorkerRecord:
         if self.target is not None and self.app_ids is None:
             self.app_ids = (normalize_app_id(self.target.app_id),)
         if self.required_mode is None:
-            single_app = self.app_ids is not None and len(set(self.app_ids)) == 1
-            self.required_mode = "background" if single_app else "input"
+            # Default to interactive foreground input so visual/creative apps
+            # (CapCut, System Settings, browsers, etc.) immediately have full
+            # pointer/keyboard/drag/scroll control; explicit lease_mode="background"
+            # remains opt-in for non-activating single-window AX automation.
+            self.required_mode = "input"
         if self.required_mode == "background":
             self.cursor_scope = "app"
         self._pause_event.set()
@@ -777,7 +871,14 @@ class ComputerUseWorkerController:
         self._recent_observations: dict[str, dict[str, Any]] = {}
         #: Bounded in-memory frame cache for ``op="ground"`` (`observation_id -> CachedFrame`).
         self._recent_frames: dict[str, CachedFrame] = {}
+        #: Per-lease/target last emitted screenshot digest for unchanged-frame dedup:
+        #: ``scope_key -> (sha256_hex, observation_id, frame_id)``.
+        self._last_emitted_frame_digests: dict[str, tuple[str, str, str]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._cursor_heartbeat_interval_s: float = CURSOR_HEARTBEAT_INTERVAL_S
+        self._cursor_heartbeat_tasks: dict[str, asyncio.Task[None]] = {}
+        self._last_cursor_activity_mono: dict[str, float] = {}
+        self._cursor_state_unsupported_instance: str | None = None
         self._lock = asyncio.Lock()
         register_live_controller(self)
 
@@ -925,6 +1026,399 @@ class ComputerUseWorkerController:
 
     def get_record(self, worker_id: str) -> ComputerUseWorkerRecord | None:
         return self._workers.get(worker_id)
+
+    def _current_host_instance_id(self) -> str | None:
+        read_state = getattr(self._client, "_read_state", None)
+        cached = getattr(self._client, "_cached_live_state", None)
+        if cached is not None and isinstance(getattr(cached, "instance_id", None), str):
+            return cached.instance_id
+        if callable(read_state):
+            try:
+                st = read_state()
+            except Exception:  # noqa: BLE001
+                st = None
+            if st is not None and isinstance(getattr(st, "instance_id", None), str):
+                return st.instance_id
+        return None
+
+    def record_emitted_frame_digest(
+        self,
+        scope_key: str,
+        *,
+        image_bytes: bytes,
+        observation_id: str,
+        frame_id: str,
+    ) -> tuple[bool, str | None, str | None]:
+        """Track the latest emitted screenshot digest for ``scope_key``.
+
+        Returns ``(matched_prior, prior_observation_id, prior_frame_id)``.
+        Always updates the stored entry to the newest valid ``observation_id`` /
+        ``frame_id`` while keeping the map bounded to 32 active scopes.
+        """
+        if not scope_key or not image_bytes:
+            return False, None, None
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        prev = self._last_emitted_frame_digests.get(scope_key)
+        matched = prev is not None and prev[0] == digest
+        prior_obs_id = prev[1] if prev is not None else None
+        prior_frame_id = prev[2] if prev is not None else None
+        self._last_emitted_frame_digests.pop(scope_key, None)
+        self._last_emitted_frame_digests[scope_key] = (digest, observation_id, frame_id)
+        while len(self._last_emitted_frame_digests) > 32:
+            oldest = next(iter(self._last_emitted_frame_digests))
+            self._last_emitted_frame_digests.pop(oldest, None)
+        return matched, prior_obs_id, prior_frame_id
+
+    def get_last_emitted_frame(self, scope_key: str) -> tuple[str, str] | None:
+        """Return ``(observation_id, frame_id)`` of the last emitted frame for ``scope_key``."""
+        entry = self._last_emitted_frame_digests.get(scope_key)
+        if entry is None:
+            return None
+        return entry[1], entry[2]
+
+    def clear_emitted_frame_digests(self, lease_id: str | None = None) -> None:
+        """Clear cached screenshot digests for one released lease (or all when ``None``)."""
+        if lease_id is None:
+            self._last_emitted_frame_digests.clear()
+            return
+        prefix = f"lease:{lease_id}:"
+        for key in [k for k in self._last_emitted_frame_digests if k.startswith(prefix)]:
+            self._last_emitted_frame_digests.pop(key, None)
+
+    def note_cursor_activity(self, lease_id: str | None) -> None:
+        """Record recent companion RPC activity on ``lease_id`` to pace heartbeats."""
+        if lease_id:
+            self._last_cursor_activity_mono[lease_id] = time.perf_counter()
+
+    def _is_lease_still_bound(
+        self,
+        lease: ComputerLease,
+        worker_record: ComputerUseWorkerRecord | None,
+    ) -> bool:
+        if lease.mode != "input":
+            return False
+        if worker_record is not None:
+            return (
+                not worker_record.is_terminal()
+                and worker_record.state not in ("paused", "interrupted")
+                and worker_record.lease is not None
+                and worker_record.lease.lease_id == lease.lease_id
+            )
+        return (
+            not self.direct_interrupted
+            and self.direct_lease is not None
+            and self.direct_lease.lease_id == lease.lease_id
+        )
+
+    async def _send_cursor_heartbeat_once(
+        self,
+        *,
+        lease: ComputerLease,
+        mode: CursorMode,
+        worker_record: ComputerUseWorkerRecord | None = None,
+        turn_id: str | None = None,
+        ttl_ms: int = CURSOR_HEARTBEAT_TTL_MS,
+    ) -> bool:
+        """Best-effort ``POST /cursor/state`` keepalive; ignores 403/404/transport errors."""
+        if not self._is_lease_still_bound(lease, worker_record):
+            return False
+        inst = self._current_host_instance_id()
+        if inst is not None and self._cursor_state_unsupported_instance == inst:
+            return False
+        set_cursor = getattr(self._client, "set_cursor_state", None)
+        if not callable(set_cursor):
+            return False
+        try:
+            res = await set_cursor(
+                mode=mode,
+                session_id=(
+                    (worker_record.session_id if worker_record is not None else None)
+                    or self.session_id
+                    or "session"
+                ),
+                turn_id=turn_id if turn_id is not None else lease.turn_id,
+                worker_id=worker_record.worker_id if worker_record is not None else None,
+                lease_id=lease.lease_id,
+                ttl_ms=ttl_ms,
+                timeout_s=1.5,
+            )
+            if isinstance(res, Mapping) and res.get("supported") is False:
+                if inst is not None:
+                    self._cursor_state_unsupported_instance = inst
+                return False
+            self._last_cursor_activity_mono[lease.lease_id] = time.perf_counter()
+            return True
+        except ComputerHostError as exc:
+            if exc.http_status in (403, 404, 405) or exc.code in (
+                ErrorCode.CAPABILITY_UNSUPPORTED.value,
+                ErrorCode.SOURCE_FORBIDDEN.value,
+            ):
+                if inst is not None:
+                    self._cursor_state_unsupported_instance = inst
+            return False
+        except (ComputerHostUnreachable, asyncio.CancelledError):
+            return False
+        except Exception:  # noqa: BLE001 - best-effort cursor keepalive never fails tool ops
+            logger.debug("cursor state heartbeat skipped", exc_info=True)
+            return False
+
+    def send_cursor_heartbeat_nowait(
+        self,
+        *,
+        lease: ComputerLease | None,
+        mode: CursorMode = "thinking",
+        worker_record: ComputerUseWorkerRecord | None = None,
+        turn_id: str | None = None,
+        ttl_ms: int = CURSOR_HEARTBEAT_TTL_MS,
+        force: bool = False,
+    ) -> bool:
+        """Schedule a non-blocking cursor state heartbeat for an active ``input`` lease."""
+        if lease is None or not self._is_lease_still_bound(lease, worker_record):
+            return False
+        inst = self._current_host_instance_id()
+        if inst is not None and self._cursor_state_unsupported_instance == inst:
+            return False
+        now = time.perf_counter()
+        if not force:
+            last = self._last_cursor_activity_mono.get(lease.lease_id, 0.0)
+            if (now - last) < self._cursor_heartbeat_interval_s:
+                return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._last_cursor_activity_mono[lease.lease_id] = now
+        task = loop.create_task(
+            self._send_cursor_heartbeat_once(
+                lease=lease,
+                mode=mode,
+                worker_record=worker_record,
+                turn_id=turn_id,
+                ttl_ms=ttl_ms,
+            )
+        )
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
+
+    def ensure_cursor_heartbeat(
+        self,
+        lease: ComputerLease | None,
+        *,
+        worker_record: ComputerUseWorkerRecord | None = None,
+    ) -> None:
+        """Keep the visible cursor alive during LLM planning while ``lease`` is active."""
+        if lease is None or lease.mode != "input":
+            return
+        self.note_cursor_activity(lease.lease_id)
+        existing = self._cursor_heartbeat_tasks.get(lease.lease_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _heartbeat_loop() -> None:
+            try:
+                while self._is_lease_still_bound(lease, worker_record):
+                    interval = max(0.01, float(self._cursor_heartbeat_interval_s))
+                    started_wall = time.perf_counter()
+                    await asyncio.sleep(interval)
+                    if not self._is_lease_still_bound(lease, worker_record):
+                        break
+                    # Guard against synthetic clock jumps (e.g. unit tests advancing
+                    # time.monotonic without real wall time elapsing).
+                    if (time.perf_counter() - started_wall) < (interval * 0.5):
+                        break
+                    last = self._last_cursor_activity_mono.get(lease.lease_id, 0.0)
+                    if (time.perf_counter() - last) >= interval:
+                        ok = await self._send_cursor_heartbeat_once(
+                            lease=lease,
+                            mode="thinking",
+                            worker_record=worker_record,
+                        )
+                        if not ok:
+                            inst = self._current_host_instance_id()
+                            if inst is not None and self._cursor_state_unsupported_instance == inst:
+                                break
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._cursor_heartbeat_tasks.get(lease.lease_id) is asyncio.current_task():
+                    self._cursor_heartbeat_tasks.pop(lease.lease_id, None)
+
+        task = loop.create_task(_heartbeat_loop())
+        self._cursor_heartbeat_tasks[lease.lease_id] = task
+
+    def stop_cursor_heartbeat(self, lease_id: str | None = None) -> None:
+        """Stop cursor heartbeat loop(s) immediately when a lease is released or ended."""
+        self.clear_emitted_frame_digests(lease_id)
+        if lease_id is None:
+            tasks = list(self._cursor_heartbeat_tasks.values())
+            self._cursor_heartbeat_tasks.clear()
+            self._last_cursor_activity_mono.clear()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            return
+        self._last_cursor_activity_mono.pop(lease_id, None)
+        task = self._cursor_heartbeat_tasks.pop(lease_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def register_warm_observation(self, warm_obs: Any) -> bool:
+        """Seed a prewarmed speech-onset observation into controller caches for Turn-1 act."""
+        if warm_obs is None:
+            return False
+        obs_dict = getattr(warm_obs, "observation_dict", None)
+        obs_id = getattr(warm_obs, "observation_id", None)
+        if not isinstance(obs_id, str) or not obs_id:
+            return False
+        if isinstance(obs_dict, Mapping):
+            self.remember_observation(obs_dict)
+        frame_id = getattr(warm_obs, "frame_id", None)
+        image_bytes = getattr(warm_obs, "image_bytes", None)
+        frame_geo = getattr(warm_obs, "frame_geometry", None)
+        if (
+            isinstance(frame_id, str)
+            and frame_id
+            and isinstance(image_bytes, bytes)
+            and image_bytes
+            and frame_geo is not None
+        ):
+            self.remember_frame(
+                observation_id=obs_id,
+                frame_id=frame_id,
+                image_bytes=image_bytes,
+                mime_type=str(getattr(warm_obs, "mime_type", None) or "image/jpeg"),
+                geometry=frame_geo,
+                app_id=getattr(warm_obs, "app_id", None),
+                window_id=getattr(warm_obs, "window_id", None),
+            )
+        return True
+
+    def _format_preseeded_desktop_context(
+        self,
+        *,
+        allowed_app_ids: tuple[str, ...] | None,
+    ) -> list[str]:
+        """Format fresh cached desktop context from ``DesktopContextCache`` (zero I/O)."""
+        parent = self._parent_session()
+        cache = getattr(parent, "_desktop_context_cache", None) if parent is not None else None
+        if cache is None or not callable(getattr(cache, "peek", None)):
+            return []
+        from local_operator.computer_use.dual_process import (
+            DESKTOP_APPS_TTL_S,
+            WarmObservationSnapshot,
+        )
+        from local_operator.computer_use.session import scrub_computer_text
+
+        try:
+            snap = cache.peek(max_age_s=DESKTOP_APPS_TTL_S)
+        except Exception:  # noqa: BLE001
+            return []
+        if snap is None or not getattr(snap, "companion_available", False):
+            return []
+
+        try:
+            blocked_apps = self._policy_store.list_blocked_apps()
+        except PolicyError:
+            return []
+        blocked_set = set(blocked_apps)
+        allowed_set = set(allowed_app_ids) if allowed_app_ids is not None else None
+
+        def _app_visible(aid: str) -> bool:
+            norm = normalize_app_id(aid)
+            if not norm or is_hard_denied_app(norm) or norm in blocked_set:
+                return False
+            if allowed_set is not None and norm not in allowed_set:
+                return False
+            return True
+
+        variables = getattr(parent, "_variables", None) if parent is not None else None
+        redact_fn = (
+            getattr(parent, "_redact_tool_result_text", None) if parent is not None else None
+        )
+
+        context_lines: list[str] = []
+        frontmost_id = getattr(snap, "app_id", None)
+        if isinstance(frontmost_id, str) and frontmost_id.strip() and _app_visible(frontmost_id):
+            app_name = getattr(snap, "app_name", None)
+            win_title = getattr(snap, "window_title", None)
+            front_desc = f"frontmost_app_id={frontmost_id.strip()}"
+            if isinstance(app_name, str) and app_name.strip():
+                front_desc += f" ({app_name.strip()})"
+            if (
+                isinstance(win_title, str)
+                and win_title.strip()
+                and not is_hard_denied_window_title(win_title)
+                and not is_sensitive_system_settings_pane(frontmost_id, win_title)
+            ):
+                safe_title = " ".join(
+                    scrub_computer_text(
+                        win_title,
+                        variables=variables,
+                        redact_fn=redact_fn,
+                        max_chars=120,
+                    ).split()
+                )
+                if safe_title:
+                    front_desc += f" window_title={safe_title!r}"
+            context_lines.append(f"  {front_desc}")
+
+        raw_running = getattr(snap, "running_apps", ()) or ()
+        visible_running: list[str] = []
+        for entry in raw_running:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                continue
+            aid, name = entry
+            if not isinstance(aid, str) or not _app_visible(aid):
+                continue
+            label = name.strip() if isinstance(name, str) and name.strip() else aid.strip()
+            visible_running.append(f"{label}({aid.strip()})")
+            if len(visible_running) >= 12:
+                break
+        if visible_running:
+            context_lines.append(f"  running_apps: {', '.join(visible_running)}")
+
+        # Also seed any fresh speech-onset warm observation/frame so the worker
+        # can ground or act immediately on Turn 1 without a separate observe turn.
+        peek_warm = getattr(cache, "peek_warm_observation", None)
+        warm_obs = peek_warm() if callable(peek_warm) else None
+        if isinstance(warm_obs, WarmObservationSnapshot):
+            warm_app = getattr(warm_obs, "app_id", None)
+            warm_title = getattr(warm_obs, "window_title", None)
+            warm_ok = (
+                (warm_app is None or (isinstance(warm_app, str) and _app_visible(warm_app)))
+                and not is_hard_denied_window_title(warm_title)
+                and not (
+                    isinstance(warm_app, str)
+                    and is_sensitive_system_settings_pane(warm_app, warm_title)
+                )
+            )
+            if warm_ok and self.register_warm_observation(warm_obs):
+                w_parts = [f"observation_id={warm_obs.observation_id}"]
+                if warm_obs.frame_id:
+                    w_parts.append(f"frame_id={warm_obs.frame_id}")
+                if warm_app:
+                    w_parts.append(f"app_id={warm_app}")
+                if warm_obs.window_id:
+                    w_parts.append(f"window_id={warm_obs.window_id}")
+                if warm_obs.model_visible_width and warm_obs.model_visible_height:
+                    w_parts.append(
+                        f"model_visible={warm_obs.model_visible_width}"
+                        f"x{warm_obs.model_visible_height}"
+                    )
+                context_lines.append(f"  warm_observation: {', '.join(w_parts)}")
+
+        if not context_lines:
+            return []
+        return [
+            "Cached desktop context (pre-seeded; act directly on Turn 1 without apps(list) "
+            "unless you need an exact window_id):",
+            *context_lines,
+        ]
 
     def list_workers(self) -> list[dict[str, Any]]:
         return [rec.snapshot() for rec in self._workers.values()]
@@ -1605,7 +2099,7 @@ class ComputerUseWorkerController:
         target: Target | None = None,
         app_ids: Sequence[str] | None = None,
         lease_mode: LeaseMode | None = None,
-        cursor_scope: CursorScope = "app",
+        cursor_scope: CursorScope | None = None,
         max_steps: int = DEFAULT_WORKER_MAX_STEPS,
         tier_target: "TierTarget | None" = None,
         executive_session_id: str | None = None,
@@ -1666,6 +2160,17 @@ class ComputerUseWorkerController:
         hud_token = int(getattr(parent, "turn_generation", 0) or 0) if hud_enabled else 0
         hud_turn_id = str(getattr(parent, "current_turn_id", "") or "") if hud_enabled else ""
 
+        effective_mode: LeaseMode = lease_mode if lease_mode is not None else "input"
+        if effective_mode == "background":
+            effective_cursor_scope: CursorScope = "app"
+        elif cursor_scope is not None:
+            effective_cursor_scope = cursor_scope
+        else:
+            single_app = (normalized_apps is not None and len(set(normalized_apps)) == 1) or (
+                normalized_apps is None and target is not None
+            )
+            effective_cursor_scope = "app" if single_app else "desktop"
+
         worker_id = f"cw-{uuid.uuid4().hex[:12]}"
         trajectory = TrajectoryStore(
             self._effective_session_dir(),
@@ -1683,8 +2188,8 @@ class ComputerUseWorkerController:
             trajectory=trajectory,
             target=target,
             app_ids=normalized_apps,
-            required_mode=lease_mode,
-            cursor_scope=cursor_scope,
+            required_mode=effective_mode,
+            cursor_scope=effective_cursor_scope,
             max_steps=bounded_steps,
             state="starting",
         )
@@ -1877,6 +2382,9 @@ class ComputerUseWorkerController:
             "These settings are inherited. Do not override them."
         )
         prompt_lines.append(f"Step budget: {bounded_steps} steps.")
+        prompt_lines.extend(
+            self._format_preseeded_desktop_context(allowed_app_ids=normalized_apps)
+        )
 
         job_id = run_subagent(
             f"computer:{worker_id}",
@@ -2021,6 +2529,7 @@ class ComputerUseWorkerController:
             record.lease = None
             if lease_id is None:
                 return
+            self.stop_cursor_heartbeat(lease_id)
             try:
                 await self._client.lease_release(
                     lease_id=lease_id,
@@ -2086,11 +2595,16 @@ class ComputerUseWorkerController:
         command: SteerCommand,
         instruction: str | None = None,
         escalation_id: str | None = None,
+        steer_id: str | None = None,
     ) -> dict[str, Any]:
         """Mid-flight steer a live worker (instruct / pause / resume / cancel).
 
-        Every command increments the monotonic ``generation`` counter checked
-        before every worker action so stale plans drop immediately. When a
+        Every non-duplicate command increments the monotonic ``generation``
+        counter checked before every worker action so stale plans drop
+        immediately. Redundant steers carrying an already-applied ``steer_id``
+        or the exact same ``(command, normalized_instruction)`` within
+        :data:`STEER_DEDUP_WINDOW_S` (2.0 s) are deduplicated cleanly without
+        incrementing ``generation`` or injecting a second steer message. When a
         worker is blocked in ``waiting_executive`` on an ``ask_executive`` call,
         ``resume`` or ``instruct`` with a non-empty instruction resolves its
         escalation future cleanly and advances generation.
@@ -2107,7 +2621,36 @@ class ComputerUseWorkerController:
         if command == "instruct" and clean_instruction is None:
             raise ValueError("command='instruct' requires a non-empty instruction")
 
+        clean_steer_id = (
+            steer_id.strip() if isinstance(steer_id, str) and steer_id.strip() else None
+        )
+        normalized_instruction = (
+            " ".join(clean_instruction.split()).lower() if clean_instruction is not None else ""
+        )
+        steer_sig = (command, normalized_instruction)
+
+        def _remember_applied_steer() -> None:
+            if clean_steer_id is not None:
+                if clean_steer_id not in record._applied_steer_ids:
+                    record._applied_steer_ids.add(clean_steer_id)
+                    record._applied_steer_id_order.append(clean_steer_id)
+                    while len(record._applied_steer_id_order) > 64:
+                        oldest_id = record._applied_steer_id_order.pop(0)
+                        record._applied_steer_ids.discard(oldest_id)
+            record._last_steer_signature = steer_sig
+            record._last_steer_mono = time.monotonic()
+
         async with self._lock:
+            now_mono = time.monotonic()
+            if clean_steer_id is not None and clean_steer_id in record._applied_steer_ids:
+                return {**record.snapshot(), "deduplicated": True}
+            if (
+                escalation_id is None
+                and record._last_steer_signature == steer_sig
+                and (now_mono - record._last_steer_mono) <= STEER_DEDUP_WINDOW_S
+            ):
+                return {**record.snapshot(), "deduplicated": True}
+
             pending = record.pending_escalation
             if escalation_id is not None:
                 if (
@@ -2127,12 +2670,15 @@ class ComputerUseWorkerController:
                     "command='resume' requires a non-empty instruction while answering "
                     "a pending escalation"
                 )
+            if command in ("resume", "instruct") and record.is_terminal():
+                raise ValueError(f"cannot {command} terminal worker in state {record.state!r}")
 
             record.generation += 1
             gen = record.generation
             if clean_instruction is not None:
                 record.latest_instruction = clean_instruction
             record.updated_at = time.time()
+            _remember_applied_steer()
 
             record.trajectory.append(
                 "steer",
@@ -2319,6 +2865,7 @@ class ComputerUseWorkerController:
         if lease is not None and (turn_id is None or lease.turn_id in (None, turn_id)):
             lease_id = lease.lease_id
             self.direct_lease = None
+            self.stop_cursor_heartbeat(lease_id)
             try:
                 await self._client.lease_release(
                     lease_id=lease_id,
@@ -2346,6 +2893,7 @@ class ComputerUseWorkerController:
     async def dispose(self) -> None:
         """Session disposal hook: cancel all active workers, release leases, close HTTP pool."""
         try:
+            self.stop_cursor_heartbeat()
             await self.cleanup_turn(cancel_workers=True)
             for record in list(self._workers.values()):
                 self._fail_pending_escalation_locked(record, "controller disposed")
@@ -2382,10 +2930,13 @@ class ComputerUseWorkerController:
 
 __all__ = [
     "COMPUTER_WORKER_SYSTEM_INSTRUCTIONS",
+    "CURSOR_HEARTBEAT_INTERVAL_S",
+    "CURSOR_HEARTBEAT_TTL_MS",
     "DEFAULT_ESCALATION_TIMEOUT_S",
     "DEFAULT_WORKER_MAX_STEPS",
     "ESCALATION_DELIVERY_RETRY_DELAY_S",
     "MAX_WORKER_MAX_STEPS",
+    "STEER_DEDUP_WINDOW_S",
     "TERMINAL_WORKER_STATES",
     "WORKER_ALLOWED_COMPUTER_OPS",
     "WORKER_HUD_RATE_LIMIT_S",

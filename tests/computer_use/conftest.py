@@ -27,12 +27,14 @@ from local_operator.computer_use.protocol import (
 )
 
 
-def make_tiny_png_b64(width: int = 8, height: int = 8) -> str:
+def make_tiny_png_b64(
+    width: int = 8, height: int = 8, color: tuple[int, int, int] = (24, 120, 210)
+) -> str:
     """Create a valid minimal PNG image (8x8 RGB) encoded as base64."""
     from PIL import Image
 
     buf = BytesIO()
-    img = Image.new("RGB", (width, height), color=(24, 120, 210))
+    img = Image.new("RGB", (width, height), color=color)
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
@@ -62,6 +64,10 @@ class MockComputerHostServer:
         self.user_interrupt_next_act: bool = False
         self.next_act_ok: bool = True
         self.next_act_details: dict[str, Any] = {"mock": True}
+        self.next_act_inline_screenshot_b64: str | None = None
+        self.next_act_screenshot_unchanged: bool = False
+        self.next_batch_inline_screenshot_b64: str | None = None
+        self.next_batch_screenshot_unchanged: bool = False
         self.next_observe_overrides: list[dict[str, Any]] = []
         self.next_observe_error: tuple[int, str, str, dict[str, Any]] | None = None
         self.permissions: dict[str, str] = {
@@ -520,6 +526,40 @@ class MockComputerHostServer:
                     },
                     "frame": None,
                 }
+            if params.get("return_screenshot") and act_ok:
+                unchanged = self.next_act_screenshot_unchanged
+                inline_b64 = self.next_act_inline_screenshot_b64
+                self.next_act_screenshot_unchanged = False
+                self.next_act_inline_screenshot_b64 = None
+                if unchanged:
+                    receipt_payload["screenshot_unchanged"] = True
+                if inline_b64 is not None:
+                    self._obs_counter += 1
+                    shot_obs_id = receipt_payload.get("new_observation_id") or (
+                        f"obs-{self._obs_counter}"
+                    )
+                    shot_fid = f"frame-{self._obs_counter}"
+                    receipt_payload["new_observation_id"] = shot_obs_id
+                    receipt_payload["frame_id"] = shot_fid
+                    receipt_payload["screenshot"] = {
+                        "frame_id": shot_fid,
+                        "mime_type": "image/png",
+                        "data_b64": inline_b64,
+                        "geometry": {
+                            "native": {
+                                "width": 1600,
+                                "height": 1000,
+                                "origin": "top_left",
+                                "unit": "pixel",
+                            },
+                            "model_visible": {
+                                "width": 800,
+                                "height": 500,
+                                "origin": "top_left",
+                                "unit": "pixel",
+                            },
+                        },
+                    }
             return self._ok(req_id, receipt_payload)
 
         if path == "/batch":
@@ -585,6 +625,38 @@ class MockComputerHostServer:
                     },
                     "frame": None,
                 }
+            if params.get("return_screenshot") and actions:
+                unchanged = self.next_batch_screenshot_unchanged
+                inline_b64 = self.next_batch_inline_screenshot_b64
+                self.next_batch_screenshot_unchanged = False
+                self.next_batch_inline_screenshot_b64 = None
+                if unchanged:
+                    batch_payload["screenshot_unchanged"] = True
+                if inline_b64 is not None:
+                    self._obs_counter += 1
+                    shot_obs_id = f"obs-{self._obs_counter}"
+                    shot_fid = f"frame-{self._obs_counter}"
+                    batch_payload["observation_id"] = shot_obs_id
+                    batch_payload["frame_id"] = shot_fid
+                    batch_payload["screenshot"] = {
+                        "frame_id": shot_fid,
+                        "mime_type": "image/png",
+                        "data_b64": inline_b64,
+                        "geometry": {
+                            "native": {
+                                "width": 1600,
+                                "height": 1000,
+                                "origin": "top_left",
+                                "unit": "pixel",
+                            },
+                            "model_visible": {
+                                "width": 800,
+                                "height": 500,
+                                "origin": "top_left",
+                                "unit": "pixel",
+                            },
+                        },
+                    }
             return self._ok(req_id, batch_payload)
 
         if path == "/lease":

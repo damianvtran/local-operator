@@ -435,8 +435,8 @@ async def test_computer_tool_permission_handoff_only_on_os_permission_denied(
         }
         assert "permission_handoff" not in res_blocked.details
 
-        # 3. Hard deny-list app (1Password / System Settings) -> hard_denied_surface, NO handoff!
-        for denied_app in ("com.1password.1password", "com.apple.systempreferences"):
+        # 3. Hard deny-list app (1Password / Apple Passwords) -> hard_denied_surface, NO handoff!
+        for denied_app in ("com.1password.1password", "com.apple.passwords"):
             res_hard = await tool.execute(
                 "c-hard",
                 {"op": "observe", "app_id": denied_app, "mode": "ax"},
