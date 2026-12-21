@@ -7091,7 +7091,16 @@ def git_merged(path: str, branch: str) -> tuple[bool, str]:
     squashed = False
     if not _is_ancestor(real, tip, default_tip):
         if not (squash_ok and content_merged(real, tip, default_tip)):
-            return False, f"branch tip {tip[:9]} is not in origin/{default} ({source})"
+            why = f"branch tip {tip[:9]} is not in origin/{default} ({source})"
+            if listing is None and _cached_changes_match(
+                real, branch, tip, default_tip, remote_tip
+            ):
+                why += (
+                    f"; changed paths since the common base match cached origin/{default} at "
+                    f"{default_tip[:9]} (blob IDs and modes; snapshot only, not proof of merge "
+                    "or current remote state)"
+                )
+            return False, why
         squashed = True
     if remote_tip and remote_tip != tip:
         if not _has_commit(real, remote_tip) or not (
@@ -7108,6 +7117,80 @@ def git_merged(path: str, branch: str) -> tuple[bool, str]:
             f"origin/{default} (squash/rebase merge; merging it changes nothing; {source})"
         )
     return True, f"branch tip {tip[:9]} is in origin/{default} ({source})"
+
+
+def _cached_changes_match(
+    real: str, branch: str, tip: str, default_tip: str, remote_tip: str | None
+) -> bool:
+    """Review context only: a cached snapshot cannot establish today's merge or PR state."""
+    if not (_HEX_OID_RE.fullmatch(tip) and _HEX_OID_RE.fullmatch(default_tip)):
+        return False
+    # A different tracking tip may carry newer work. _local_ref also returns
+    # None on errors, so distinguish a genuinely absent ref from a broken one.
+    local = ["--no-replace-objects", "--no-lazy-fetch", "-c", "core.commitGraph=false"]
+    if remote_tip is None:
+        lookup = _git_proc([*local, "show-ref", "--exists", f"refs/remotes/origin/{branch}"], real)
+        if lookup is None or lookup.returncode != 2:
+            return False
+    elif remote_tip != tip:
+        return False
+
+    # Shallow boundaries and grafts can hide changes by moving the merge base.
+    info = _git_quiet(
+        [
+            *local,
+            "rev-parse",
+            "--is-shallow-repository",
+            "--path-format=absolute",
+            "--git-path",
+            "info/grafts",
+        ],
+        real,
+    )
+    lines = (info or "").splitlines()
+    if len(lines) != 2 or lines[0] != "false" or not os.path.isabs(lines[1]):
+        return False
+    try:
+        os.lstat(lines[1])
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    base = (_git_quiet([*local, "merge-base", "--all", default_tip, tip], real) or "").strip()
+    if not _HEX_OID_RE.fullmatch(base):  # missing history or multiple best bases
+        return False
+
+    # As in content_merged, compare object IDs and modes, never run a merge.
+    # Here an empty patch gives the reviewer no evidence. Include directories
+    # in the second diff so a deleted file replaced by a tree cannot match.
+    def paths(*args: str) -> set[str] | None:
+        out = _git_quiet(
+            [
+                *local,
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--name-only",
+                *args,
+            ],
+            real,
+        )
+        if out is None:
+            return None
+        *names, tail = out.split("\0")
+        return None if tail or "" in names else set(names)
+
+    changed = paths(base, tip)
+    if not changed:
+        return False
+    differs = paths("-t", tip, default_tip)
+    return differs is not None and changed.isdisjoint(differs)
 
 
 def content_merged(real: str, tip: str, default_tip: str) -> bool:
