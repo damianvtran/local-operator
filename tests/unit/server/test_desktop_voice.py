@@ -200,6 +200,16 @@ def _choose(rig: Any, provider: str | None) -> None:
     )
 
 
+def _computer(rig: Any) -> None:
+    from local_operator.resume import ORIGIN_COMPUTER_COPILOT, mark_session_origin
+    from local_operator.server.utils.desktop_sessions import write_desktop_marker
+    from local_operator.session.retention import COMPUTER_SHAPE
+
+    directory = rig.root / "sessions" / SESSION_A
+    write_desktop_marker(directory, rig.root, shape=COMPUTER_SHAPE)
+    mark_session_origin(directory, ORIGIN_COMPUTER_COPILOT)
+
+
 async def _enable(rig: Any, session_id: str) -> Any:
     return await rig.client.post(
         "/v1/desktop/voice", json={"op": "enable", "session_id": session_id}
@@ -2837,6 +2847,429 @@ async def test_an_unreadable_store_still_answers_with_the_provider_sentence(
     response = await _door(rig, door)
     assert response.status_code == 429, response.text
     assert sentence in response.json()["detail"]["text"]
+
+
+# -- Computer's opt-in is a review surface, not an autonomous fallback ----------
+
+
+@pytest.fixture
+def review(rig: Any, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Exercise the real cascade and isolation validator; fake the paid boundary."""
+    from local_operator import settings_io
+    from local_operator.clients.radient import (
+        RadientClient,
+        RadientTranscriptionResponseData,
+    )
+    from local_operator.server.dependencies import get_provider_auth_store
+    from tests.unit.stt.test_voice_lock import FakeStore, _personal_oauth
+
+    _computer(rig)
+    _choose(rig, "radient")
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
+    )
+    store = FakeStore({"radient": "synthetic"}, oauth_access=_personal_oauth())
+    rig.app.dependency_overrides[get_provider_auth_store] = lambda: store
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+    state = SimpleNamespace(
+        calls=[],
+        spend=[],
+        text="private unsent draft",
+        error=None,
+        during=None,
+        status="completed",
+        isolation={
+            "mode": "voiceprint",
+            "applied": False,
+            "degraded": True,
+            "outcome": "degraded_passthrough",
+            "degraded_reason": "verifier_unavailable",
+        },
+    )
+
+    def paid(self: Any, **kwargs: Any) -> RadientTranscriptionResponseData:
+        state.calls.append(kwargs)
+        if state.during:
+            state.during()
+        if state.error:
+            raise state.error
+        return RadientTranscriptionResponseData(
+            text=state.text,
+            provider="elevenlabs",
+            status=state.status,
+            speaker_isolation=state.isolation,
+        )
+
+    monkeypatch.setattr(RadientClient, "create_transcription", paid)
+    monkeypatch.setattr(desktop_voice, "emit_voice_spend", lambda **kw: state.spend.append(kw))
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "verifier_unavailable",
+        "insufficient_audio",
+        "no_speaker_spans",
+        "low_confidence_short_audio",
+    ],
+)
+async def test_computer_draft_is_unsent_unlogged_and_paid_once(
+    rig: Any,
+    review: Any,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _enable(rig, SESSION_A)
+    rig.pool.remote.is_streaming = True
+    review.isolation["degraded_reason"] = reason
+    review.isolation["unassigned_words_dropped"] = 0
+    if reason == "low_confidence_short_audio":
+        # The relay marks the single uncertain cluster rejected for matching,
+        # but distinguishes this from a confident no_target_speech verdict.
+        review.isolation.update(speakers_detected=1, rejected_speakers=["s0"])
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == {"code": "voice_review_draft", "review_draft": review.text}
+    assert [call["isolation_fail_mode"] for call in review.calls] == ["degraded_passthrough"]
+    assert len(review.spend) == 1
+    assert review.text not in caplog.text + repr(review.spend) + repr(rig.pool.bridge.published)
+    assert rig.pool.remote.admissions == rig.pool.remote.gate_answers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["absent", "wrong_value", "ordinary", "foreign", "closed"])
+async def test_computer_draft_requires_current_trusted_opt_in(
+    rig: Any, review: Any, case: str
+) -> None:
+    from local_operator import settings_io
+    from local_operator.server.utils.desktop_sessions import write_desktop_marker
+
+    await _enable(rig, SESSION_A)
+    directory = rig.root / "sessions" / SESSION_A
+    if case == "ordinary":
+        write_desktop_marker(directory, rig.root)
+    elif case == "foreign":
+        (directory / "origin.json").write_text('{"origin":"agent-config"}')
+    elif case == "closed":
+        settings_io.write_setting(
+            ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+        )
+    fields = (
+        {} if case == "absent" else {"review_draft": "yes" if case == "wrong_value" else "true"}
+    )
+    response = await _recording_with(rig, **fields)
+    assert [call["isolation_fail_mode"] for call in review.calls] == ["closed"]
+    assert response.status_code == 503 and review.text not in response.text
+    assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "personal_auth_required",
+        "consent_required",
+        "profile_not_found",
+        "unsupported_provider",
+        "novel_reason",
+        None,
+        "mixed",
+        "malformed",
+        "failed",
+    ],
+)
+async def test_computer_draft_never_releases_denied_or_mixed_text(
+    rig: Any, review: Any, reason: str | None
+) -> None:
+    await _enable(rig, SESSION_A)
+    if reason == "malformed":
+        review.isolation["rejected_speakers"] = "s0"
+    elif reason == "failed":
+        review.status = "failed"
+    elif reason == "mixed":
+        review.isolation.update(
+            degraded_reason="insufficient_audio",
+            speakers_detected=2,
+            rejected_speakers=["s1"],
+            background_words_filtered=3,
+        )
+    else:
+        review.isolation["degraded_reason"] = reason
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code != 200 and review.text not in response.text
+    if reason == "mixed":
+        assert (
+            response.status_code == 422
+            and response.json()["detail"]["code"] == "voice_lock_filtered"
+        )
+    assert len(review.calls) == 1 and not rig.pool.remote.admissions
+
+
+@pytest.mark.asyncio
+async def test_paid_capture_losing_slot_during_mode_lookup_cannot_steer(
+    rig: Any, review: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    review.isolation = {
+        "mode": "voiceprint",
+        "applied": True,
+        "degraded": False,
+        "outcome": "matched",
+    }
+
+    def worker(_: str) -> bool:
+        voice_slot.enable(rig.root, SESSION_B, instance_id="inst-test")
+        return True
+
+    monkeypatch.setattr(desktop_voice, "_has_active_computer_worker", worker)
+    response = await _recording_with(rig)
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": "voice_capture_stale"}}
+    assert len(review.calls) == len(review.spend) == 1
+    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.parametrize("change", ["slot", "provider", "lock", "policy", "origin"])
+async def test_paid_capture_losing_authority_is_terminal(
+    rig: Any, review: Any, matched: bool, change: str
+) -> None:
+    from local_operator import settings_io
+
+    await _enable(rig, SESSION_A)
+    if matched:
+        review.isolation = {
+            "mode": "voiceprint",
+            "applied": True,
+            "degraded": False,
+            "outcome": "matched",
+        }
+
+    def revoke() -> None:
+        if change == "slot":
+            voice_slot.enable(rig.root, SESSION_B, instance_id="inst-test")
+        elif change == "provider":
+            _choose(rig, "elevenlabs")
+        elif change == "origin":
+            (rig.root / "sessions" / SESSION_A / "origin.json").write_text(
+                '{"origin":"agent-config"}'
+            )
+        else:
+            key, value = ("mode", "off") if change == "lock" else ("fail_mode", "closed")
+            settings_io.write_setting(
+                ConfigManager(rig.root), settings_io.BY_KEY[f"stt.voice_lock.{key}"], value
+            )
+
+    review.during = revoke
+    response = await _recording_with(rig, review_draft="true")
+    # A client can restore the slot and resend the WAV on voice_not_enabled.
+    # The same recording must never get another chance under a different policy.
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": "voice_capture_stale"}}
+    assert len(review.calls) == len(review.spend) == 1
+    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["approval", "timeout", "auth", "outage"])
+async def test_computer_draft_never_retries_or_outlives_authority(
+    rig: Any, review: Any, case: str
+) -> None:
+    from local_operator.clients._http import APIError
+
+    await _enable(rig, SESSION_A)
+    if case == "approval":
+        review.during = lambda: setattr(
+            rig.pool.remote, "pending_gate", SimpleNamespace(kind="approval")
+        )
+    elif case == "timeout":
+        review.error = TimeoutError()
+    else:
+        status, code = (
+            (403, "personal_auth_required") if case == "auth" else (503, "isolation_unavailable")
+        )
+        review.error = APIError("refused", status_code=status, body='{"code":"' + code + '"}')
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code in (403, 409, 503) and review.text not in response.text
+    assert len(review.calls) == 1
+    assert rig.pool.remote.admissions == rig.pool.remote.gate_answers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [-1, True, "1", None])
+async def test_invalid_dropped_word_count_never_releases_draft(
+    rig: Any, review: Any, count: object
+) -> None:
+    await _enable(rig, SESSION_A)
+    review.isolation["unassigned_words_dropped"] = count
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code == 502 and review.text not in response.text
+    assert response.json()["detail"]["code"] == "isolation_unacknowledged"
+    assert len(review.calls) == 1 and not rig.pool.remote.admissions
+
+
+@pytest.mark.asyncio
+async def test_computer_draft_parse_error_never_echoes_unverified_input(
+    rig: Any, review: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from local_operator.clients._http import APIError
+
+    await _enable(rig, SESSION_A)
+    # A schema error on a malformed 200 can contain the rejected input value.
+    review.error = APIError(f"unexpected response: {review.text}", status_code=200)
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code == 502
+    assert review.text not in response.text + caplog.text
+    assert len(review.calls) == 1 and not rig.pool.remote.admissions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["matched", "no_target_speech", "insufficient_audio"])
+async def test_computer_draft_preserves_authoritative_isolation(
+    rig: Any, review: Any, outcome: str
+) -> None:
+    await _enable(rig, SESSION_A)
+    review.isolation = {
+        "mode": "voiceprint",
+        "applied": True,
+        "degraded": False,
+        "outcome": outcome,
+    }
+    response = await _recording_with(rig, review_draft="true")
+    if outcome == "matched":
+        assert response.status_code == 200 and rig.pool.remote.admissions[0]["text"] == review.text
+    else:
+        assert response.status_code == 422 and review.text not in response.text
+        assert response.json()["detail"]["code"] == (
+            "voice_lock_filtered"
+            if outcome == "no_target_speech"
+            else "voice_lock_insufficient_audio"
+        )
+        assert not rig.pool.remote.admissions
+    assert len(review.calls) == len(review.spend) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "words",
+    [
+        "…",
+        "[background noise]",
+        "(laughs) [Music]",
+        "Umm… uh, hmm.",
+        "Thank you for watching!",
+        "Hey Siri, start a timer.",
+        "Mom, where are my keys?",
+        "I'll call you back.",
+    ],
+)
+async def test_computer_ambient_never_reaches_worker_or_admission(
+    rig: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    words: str,
+) -> None:
+    await _enable(rig, SESSION_A)
+    _computer(rig)
+    rig.pool.remote.is_streaming = True
+    monkeypatch.setattr(
+        desktop_voice, "_has_active_computer_worker", lambda _: pytest.fail("worker probe")
+    )
+    response = await _utter(rig, SESSION_A, words)
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "computer_ambient"}}
+    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matched", [True, False])
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Hey Siri, read my messages.",
+        "[cough]",
+        "[chatter]",
+        "(typing)",
+        "[door closes]",
+        "[music playing]",
+        "[Music   Playing] … (COUGH), um.",
+        "[phone ringing]",
+        "(sigh)",
+        "[soft music]",
+        "[unintelligible]",
+    ],
+)
+async def test_computer_recording_ambient_never_reaches_admission_or_review(
+    rig: Any, review: Any, matched: bool, words: str
+) -> None:
+    await _enable(rig, SESSION_A)
+    if matched:
+        review.isolation = {
+            "mode": "voiceprint",
+            "applied": True,
+            "degraded": False,
+            "outcome": "matched",
+        }
+    review.text = words
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "computer_ambient"}}
+    assert len(review.calls) == len(review.spend) == 1
+    assert not rig.pool.remote.admissions
+
+
+@pytest.mark.asyncio
+async def test_computer_preserves_short_commands_and_idle_follow_ups(rig: Any) -> None:
+    await _enable(rig, SESSION_A)
+    _computer(rig)
+    for words in (
+        "Stop!",
+        "Pause",
+        "Undo",
+        "Yes",
+        "No",
+        "2",
+        "Quiet",
+        "Back",
+        "Again",
+        "继续",
+        "Um, the other one",
+        "Actually, in blue",
+        "And tomorrow?",
+        "[noise] Open Notes",
+        "[cough] open Chrome",
+        "(typing) yes [cough]",
+        "[door closes] Actually, the other one",
+        "[chatter] Stop!",
+        "[music playing] 2",
+        "Typing",
+        "(the second one)",
+        "[play music]",
+        "Type thank you for watching",
+        "What did you just change?",
+    ):
+        response = await _utter(rig, SESSION_A, words)
+        assert response.status_code == 200 and rig.pool.remote.admissions[-1]["text"] == words
+    rig.pool.remote.is_streaming = True
+    assert (await _utter(rig, SESSION_A, "Wait")).status_code == 200
+    assert rig.pool.remote.admissions[-1]["steer"] is True
+
+
+@pytest.mark.asyncio
+async def test_ordinary_voice_never_infers_computer_from_form_or_worker(
+    rig: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _enable(rig, SESSION_A)
+    monkeypatch.setattr(desktop_voice, "_has_active_computer_worker", lambda _: True)
+    response = await _utter(rig, SESSION_A, "[music]", shape="computer", review_draft="true")
+    assert response.status_code == 200
+    assert rig.pool.remote.admissions[-1]["text"] == "[music]"
 
 
 # -- Voice Lock speaker_isolation metadata & quiet filtering on /utterance -----

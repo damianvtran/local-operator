@@ -8,15 +8,21 @@ The frozen contract, which both repositories build against:
         200 {active, replaced}; 404 unknown_session; 409 voice_store_busy
     POST /v1/desktop/voice/utterance   form session_id, request_id (dashed UUID),
                                        EXACTLY ONE of file (a recording) | text,
-                                       text_origin? (qwen_s2s; text door only)
-        200 {text, path, admission, speaker_isolation?}; 409 voice_not_enabled | approval_pending |
+                                       text_origin? (qwen_s2s; text door only),
+                                       review_draft? ("true" on Computer audio only),
+                                       require_voiceprint? ("true" on live fallback audio)
+        200 {text, path, admission, speaker_isolation?}; 409 voice_not_enabled
+        (slot preflight only) | voice_capture_stale (terminal, no words;
+        never re-enable the slot or replay this recording) | approval_pending |
         session_syncing (cannot yet tell whether a card waits; retry) |
         stt_unavailable | voice_provider_unset (a recording, and no
         ``speech.provider`` chosen); 413 voice_upload_too_large; 429
         voice_rate_limited; 402 stt_unavailable (an out-of-credit provider, the
         cascade's own status under this one code); 502 stt_unavailable (every
         rung failed); 422 invalid_voice_request | empty_transcript |
-        voice_lock_filtered | voice_lock_insufficient_audio
+        voice_lock_filtered | voice_lock_insufficient_audio | computer_ambient |
+        voice_review_draft
+        (detail.review_draft: unsent, for explicit review only)
     POST /v1/desktop/voice/text        body {session_id, source}
         source {kind: message, message_id} | {kind: gate, request_id}
         200 {text, spoken_chars, truncated, segments, full_text, spoken_source};
@@ -133,7 +139,7 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
            "speaker_isolation":{...}}
           {"type":"transcript.refused","segment_seq","episode_id","status","code":
            approval_pending|session_syncing|invalid_voice_request|voice_not_enabled|
-           admission_failed|..., "text": <the refusal sentence, never the words>}
+           computer_ambient|admission_failed|..., "text"?: <refusal, never the words>}
           {"type":"session.reconnecting","reason","close_code","attempt"}  (info)
           {"type":"pong","ts_ms"}
           {"type":"session.closed","reason","close_code","fallback":"stage_a"|null}
@@ -145,9 +151,10 @@ mirrors Hop 1's framing so the bridge forwards frames rather than re-encoding:
             voice_lock_not_configured, voice_profile_recalibration_required,
             superseded | 4429 stream_limit_reached | 4501
             live_transcription_disabled, live_disabled_locally | 4503
-            isolation_unavailable, isolation_unacknowledged, upstream_error
-          4501 is the ONLY code after which the desktop may use Stage A
-          (``/voice/utterance``); every other code fails closed.
+            isolation_unavailable, isolation_unacknowledged, upstream_error,
+            live_transport_unavailable
+          Only 4501 and a matching daemon-authorized 4503 live_transport_unavailable
+          with fallback=stage_a may use Stage A for NEW utterances.
 
 Only ``transcript.verified`` text is ever admitted, and through the SAME seam as
 the utterance route: ``require_slot`` (V3), ``_card_pending`` (V7/V13), and
@@ -167,10 +174,12 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Sequence
 
@@ -230,12 +239,14 @@ from local_operator.server.routes.desktop_sessions import receipts, reply
 from local_operator.server.utils.desktop_receipts import DesktopReceipts
 from local_operator.server.utils.desktop_sessions import DesktopSessions
 from local_operator.server.utils.voice_spend import emit_voice_spend
-from local_operator.stt import AudioPath, SpeakerIsolationResult
+from local_operator.stt import AudioPath, SpeakerIsolationResult, VoiceLockConfig
 from local_operator.stt import audio as stt_audio
 from local_operator.stt.errors import finite_non_negative
 from local_operator.stt.voice_lock import (
+    CODE_ISOLATION_UNACKNOWLEDGED,
     CODE_ISOLATION_UNAVAILABLE,
     DEGRADED_PASSTHROUGH_OUTCOME,
+    configured_voice_lock,
 )
 from local_operator.tts import VoicePath
 from local_operator.voice import provider as speech_provider
@@ -408,11 +419,12 @@ def _active(config_dir: Path) -> VoiceActive | None:
     return VoiceActive(**current.public()) if current is not None else None
 
 
-def require_slot(config_dir: Path, session_id: str) -> None:
-    """Refuse every route call for a session that is not the voice-enabled one."""
+def require_slot(config_dir: Path, session_id: str) -> voice_slot.VoiceSlot:
+    """Return the exact activation, so a disable/re-enable also fences stale audio."""
     current = _live_slot(config_dir)
     if current is None or current.session_id != session_id:
         raise _refuse(409, "voice_not_enabled", _wv.not_enabled())
+    return current
 
 
 def _session_exists(config_dir: Path, session_id: str) -> bool:
@@ -536,6 +548,9 @@ async def voice_control(
     active = change.active
     if active is not None and not _session_exists(config_dir, active.session_id):
         active = None
+    pinned_fallback = getattr(request.app.state, _LIVE_FALLBACK_ATTR, None)
+    if isinstance(pinned_fallback, _CaptureAuthority) and pinned_fallback.slot != active:
+        setattr(request.app.state, _LIVE_FALLBACK_ATTR, None)
     replaced = change.replaced
     if replaced is not None and not _session_exists(config_dir, replaced):
         replaced = None
@@ -757,6 +772,268 @@ async def _save_upload(file: UploadFile) -> tuple[str, Path]:
         await file.close()
 
 
+def _computer_session(root: Path, session_id: str) -> bool:
+    """Trust only Computer's own on-disk shape and allowed origin, never form data."""
+    from local_operator.computer_use.session_registry import SessionRegistryError
+    from local_operator.server.routes.desktop_computer import _ensure_computer_shape
+
+    try:
+        # Read-only validation rejects non-Computer, corrupt and foreign markers.
+        # Proven deletion is not an error there, so exclude it explicitly.
+        _ensure_computer_shape(root, session_id, repair=False)
+        return _session_exists(root, session_id)
+    except SessionRegistryError:
+        return False
+
+
+_SOUND_MODIFIERS = frozenset(
+    {
+        "ambient",
+        "background",
+        "distant",
+        "faint",
+        "gentle",
+        "indistinct",
+        "instrumental",
+        "keyboard",
+        "light",
+        "loud",
+        "mic",
+        "microphone",
+        "muffled",
+        "quiet",
+        "soft",
+        "upbeat",
+        "white",
+    }
+)
+_SOUND_NOUNS = frozenset(
+    {
+        "applause",
+        "audio",
+        "barking",
+        "beep",
+        "beeping",
+        "beeps",
+        "breath",
+        "breathing",
+        "buzz",
+        "buzzing",
+        "chatter",
+        "cheering",
+        "chuckle",
+        "chuckling",
+        "clapping",
+        "click",
+        "clicking",
+        "clicks",
+        "cough",
+        "coughing",
+        "coughs",
+        "crosstalk",
+        "crying",
+        "footsteps",
+        "gasp",
+        "gasping",
+        "giggle",
+        "giggling",
+        "groan",
+        "groaning",
+        "hum",
+        "humming",
+        "knock",
+        "knocking",
+        "knocks",
+        "laugh",
+        "laughing",
+        "laughs",
+        "laughter",
+        "mumbling",
+        "music",
+        "noise",
+        "noises",
+        "panting",
+        "pause",
+        "ringing",
+        "rustling",
+        "shuffling",
+        "sigh",
+        "sighing",
+        "sighs",
+        "silence",
+        "siren",
+        "sneeze",
+        "sneezing",
+        "sniff",
+        "sniffing",
+        "sniffle",
+        "sniffles",
+        "sniffling",
+        "snoring",
+        "snort",
+        "snorting",
+        "sounds",
+        "static",
+        "talking",
+        "tapping",
+        "thud",
+        "typing",
+        "voices",
+        "whispering",
+        "whistle",
+        "whistles",
+        "whistling",
+        "yawn",
+        "yawning",
+    }
+)
+_SOUND_EVENT_RE = re.compile(
+    r"^(?:"
+    r"blank[ _]audio|no (?:audio|speech)|muted|inaudible|unintelligible|indistinct"
+    r"|foreign language|speaking (?:in )?(?:a )?foreign language"
+    r"|clears? throat|throat clearing|lip smack(?:ing)?|audio cuts out"
+    r"|(?:[a-z]+ )?music (?:playing|plays|fades|fading|stops|stopping|continues|continuing)"
+    r"|(?:door|window|chair|phone|bell|alarm|dog|car|keyboard|mouse|mic|microphone) "
+    r"(?:opens?|opening|closes?|closing|slams?|slamming|creaks?|creaking|"
+    r"rings?|ringing|beeps?|beeping|barks?|barking|clicks?|clicking|typing|tapping|noise)"
+    r")$"
+)
+
+
+def _is_sound_cue(label: str) -> bool:
+    """True only for unambiguous non-speech audio annotations inside brackets/parens."""
+    from local_operator.stt.cleanup import CUE_LABELS
+
+    normalized = " ".join(label.split()).strip(" .,!?:;-—…♪♫")
+    if not normalized:
+        return True
+    if (
+        normalized in CUE_LABELS
+        or normalized in _SOUND_NOUNS
+        or _SOUND_EVENT_RE.fullmatch(normalized) is not None
+    ):
+        return True
+    words = normalized.split()
+    if len(words) == 2 and words[0] in _SOUND_MODIFIERS and words[1] in _SOUND_NOUNS:
+        return True
+    return (
+        len(words) == 3
+        and words[0] in _SOUND_MODIFIERS
+        and words[1] == "music"
+        and words[2] in {"playing", "fading", "stops", "continues"}
+    )
+
+
+def _ambient_speech(text: str) -> bool:
+    """Reject only unambiguous cues, filler-only takes and obvious side speech.
+
+    No volume, length, wake word or active-turn requirement: even an idle
+    Computer can be answering a follow-up. Never rewrite the original words.
+    """
+
+    def cue(match: re.Match[str]) -> str:
+        # Only whole sound annotations are cues. Keep bare words ("typing"),
+        # unknown labels and any surrounding speech available as replies.
+        label = match[1] if match[1] is not None else match[2]
+        return " " if _is_sound_cue(label) else match[0]
+
+    heard = re.sub(
+        r"\[([^\[\]()]+)\]|\(([^\[\]()]+)\)",
+        cue,
+        text.casefold().replace("’", "'"),
+    )
+    heard = " ".join(heard.split()).strip(" .,!?:;-—…♪♫")
+    if not heard or all(
+        re.fullmatch(r"u+h*m+|u+h+|er+m*|a+h+|h*m{2,}|heh+|(?:ha){2,}", token)
+        for token in re.split(r"[\s.,!?:;—…-]+", heard)
+    ):
+        return True
+    # Match whole asides or an explicit *other* addressee, not the same
+    # words quoted inside a command, a single "yes/no", or a correction.
+    return heard in {
+        "thanks for watching",
+        "thank you for watching",
+        "like and subscribe",
+        "i'll call you back",
+        "i'll call you later",
+        "i'll be right back",
+        "i'm on the phone",
+        "see you later",
+        "background noise",
+        "background chatter",
+    } or bool(
+        re.match(
+            r"(?:(?:hey|ok|okay)[ ,]+(?:siri|alexa|google|mom|dad|honey|babe|guys)\b"
+            r"|(?:siri|alexa|mom|dad|honey|babe), )",
+            heard,
+        )
+    )
+
+
+@dataclass(frozen=True)
+class _CaptureAuthority:
+    """Bind a take to the exact slot generation and policy that authorized it."""
+
+    slot: voice_slot.VoiceSlot
+    provider: speech_provider.SpeechProvider | None
+    policy: VoiceLockConfig
+    computer: bool
+
+    @classmethod
+    def read(cls, root: Path, slot: voice_slot.VoiceSlot) -> _CaptureAuthority:
+        return cls(
+            slot,
+            speech_provider.configured_provider(root),
+            configured_voice_lock(root),
+            _computer_session(root, slot.session_id),
+        )
+
+    def current(self, root: Path) -> bool:
+        return _live_slot(root) == self.slot and self.read(root, self.slot) == self
+
+    def require_current(self, root: Path) -> None:
+        if not self.current(root):
+            # voice_not_enabled authorizes some hosts to restore the slot and
+            # resend the SAME audio. A paid take must never cross this boundary.
+            raise HTTPException(409, {"code": "voice_capture_stale"})
+
+
+@dataclass(frozen=True, repr=False)
+class _ReviewDraft:
+    """Not an admission tuple: no path, receipt, playback or worker dispatch."""
+
+    text: str
+
+
+def _reviewable_abstention(isolation: SpeakerIsolationResult) -> bool:
+    # The relay records a lone uncertain short cluster as rejected for
+    # matching. Unlike a confident no_target_speech or a mixed rejection,
+    # that specific outcome is an abstention, never permission to execute.
+    uncertain = (
+        isolation.degraded_reason == "low_confidence_short_audio"
+        and isolation.speakers_detected == 1
+        and len(isolation.rejected_speakers) == 1
+    )
+    return (
+        isolation.mode == "voiceprint"
+        and isolation.applied is False
+        and isolation.degraded is True
+        and isolation.outcome == DEGRADED_PASSTHROUGH_OUTCOME
+        and isolation.degraded_reason
+        in {
+            "verifier_unavailable",
+            "no_speaker_spans",
+            "insufficient_audio",
+            "low_confidence_short_audio",
+        }
+        and isolation.speakers_detected <= 1
+        and not isolation.background_words_filtered
+        and not isolation.matched_speakers
+        and not isolation.target_speakers_kept
+        and (not isolation.rejected_speakers or uncertain)
+    )
+
+
 async def _transcribe(
     file: UploadFile,
     *,
@@ -765,9 +1042,11 @@ async def _transcribe(
     config_manager: ConfigManager,
     env_config: EnvConfig,
     store: AuthStore,
+    voice_lock: VoiceLockConfig | None = None,
     only: AudioPath | None = None,
-) -> tuple[str, str, SpeakerIsolationResult | None]:
-    """Run the STT cascade over the upload; ``(text, path token, speaker_isolation)``.
+    review_draft: bool = False,
+) -> tuple[str, str, SpeakerIsolationResult | None] | _ReviewDraft:
+    """Return ``(text, path token, speaker_isolation)`` or a quarantined draft.
 
     ``only`` pins the walk to one rung (bring-your-own-key voice).
 
@@ -778,11 +1057,18 @@ async def _transcribe(
     ``emit_voice_spend`` with the session id.
     """
     from local_operator.stt.cascade import SttUnavailable, transcribe_audio
-    from local_operator.stt.voice_lock import configured_voice_lock
 
     mime, path = await _save_upload(file)
     upload_bytes = path.stat().st_size
-    voice_lock = configured_voice_lock(config_manager)
+    effective_voice_lock = (
+        voice_lock if voice_lock is not None else configured_voice_lock(config_manager)
+    )
+    can_review = (
+        review_draft
+        and only == AudioPath.PROVIDER_STT_RADIENT
+        and effective_voice_lock.is_voiceprint
+        and effective_voice_lock.fail_mode == "degraded_passthrough"
+    )
     try:
         try:
             outcome = await transcribe_audio(
@@ -793,13 +1079,20 @@ async def _transcribe(
                 correlation_session_id=session_id,
                 include_groq=True,
                 only=only,
-                voice_lock=voice_lock,
-                # Desktop Voice Mode admits transcripts directly to the agent
-                # without a composer review box, so degraded unfiltered
-                # passthrough is never permitted (RFC §10.1 / B3).
+                voice_lock=effective_voice_lock,
+                # Never authorize composer fallback/re-upload on an error.
                 attended_composer=False,
+                computer_review_draft=can_review,
             )
         except SttUnavailable as exc:
+            if can_review and exc.status_code == 502:
+                # A rejected success envelope can include unverified words in
+                # the schema error itself. Don't quote it on the wire or in logs.
+                raise _refuse(
+                    502,
+                    CODE_ISOLATION_UNACKNOWLEDGED,
+                    _wv.stt_unavailable(reason=CODE_ISOLATION_UNACKNOWLEDGED),
+                ) from None
             # Read only now that something failed: the success path pays nothing.
             secrets = await secrets_in_play(
                 store,
@@ -865,6 +1158,22 @@ async def _transcribe(
         # charge away for a BYO rung (no hub ``usage_record_id`` to key on).
         request_id=f"{request_id}-{uuid.uuid4().hex[:12]}",
     )
+    if (
+        can_review
+        and outcome.path == AudioPath.PROVIDER_STT_RADIENT
+        and outcome.speaker_isolation is not None
+        and outcome.speaker_isolation.degraded
+    ):
+        isolation = outcome.speaker_isolation
+        if _reviewable_abstention(isolation):
+            return _ReviewDraft(outcome.text.strip())
+        if isolation.degraded_reason == "insufficient_audio" and (
+            isolation.rejected_speakers
+            or isolation.background_words_filtered
+            or isolation.speakers_detected > 1
+        ):
+            # A mixed abstention is a quiet rejection, never a draft.
+            raise HTTPException(422, {"code": "voice_lock_filtered"})
     return outcome.text, outcome.path.value, outcome.speaker_isolation
 
 
@@ -879,6 +1188,8 @@ async def voice_utterance(
     file: Optional[UploadFile] = File(None),
     text: Optional[str] = Form(None, max_length=200_000),
     text_origin: Optional[str] = Form(None, max_length=64),
+    review_draft: Optional[str] = Form(None),
+    require_voiceprint: Optional[str] = Form(None),
     # LEGACY and IGNORED: kept so an older app that still sends it is not refused
     # for a field it was told to send. The provider is ``speech.provider``.
     provider: Optional[Literal["radient", "elevenlabs"]] = Form(None),
@@ -907,7 +1218,34 @@ async def voice_utterance(
         or text_origin in _ROUTE_ONLY_TEXT_ORIGINS
     ):
         raise _refuse(422, "invalid_voice_request", _wv.invalid_text_origin())
-    require_slot(_config_dir(request), session_id)
+    if require_voiceprint is not None and (
+        require_voiceprint not in {"true", "false"}
+        or (require_voiceprint == "true" and file is None)
+    ):
+        raise _refuse(422, "invalid_voice_request", _wv.invalid_request())
+    root = _config_dir(request)
+    if require_voiceprint == "true":
+        slot = _live_slot(root)
+        if slot is None or slot.session_id != session_id:
+            raise HTTPException(409, {"code": "voice_capture_stale"})
+    else:
+        slot = require_slot(root, session_id)
+    # Pin before the first await; never re-resolve a weaker lock for this WAV.
+    capture = _CaptureAuthority.read(root, slot) if file is not None else None
+    if require_voiceprint == "true":
+        # Live -> Stage A fallback is pinned to the exact authority that ended
+        # the live session. Refuse before STT if lock, provider, slot, policy,
+        # or Computer origin changed since the handoff.
+        pinned = getattr(request.app.state, _LIVE_FALLBACK_ATTR, None)
+        if (
+            not isinstance(pinned, _CaptureAuthority)
+            or capture is None
+            or pinned != capture
+            or not capture.computer
+            or capture.provider != "radient"
+            or not capture.policy.is_voiceprint
+        ):
+            raise HTTPException(409, {"code": "voice_capture_stale"})
     if await _card_pending(request, session_id):
         raise _refuse(409, "approval_pending", _wv.approval_pending())
 
@@ -915,18 +1253,33 @@ async def voice_utterance(
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
-        chosen = _chosen_provider(request)
-        spoken, path, speaker_isolation = await _transcribe(
+        assert capture is not None
+        if capture.provider is None:
+            raise _refuse(409, "voice_provider_unset", _wv.provider_unset())
+        transcription = await _transcribe(
             file,
             session_id=session_id,
             request_id=request_id,
             config_manager=config_manager,
             env_config=env_config,
             store=store,
-            only=speech_provider.PINNED_STT[chosen],
+            voice_lock=capture.policy,
+            only=speech_provider.PINNED_STT[capture.provider],
+            review_draft=review_draft == "true" and capture.computer,
         )
-        if await _card_pending(request, session_id):
+        pending = await _card_pending(request, session_id)
+        capture.require_current(root)
+        if pending:
             raise _refuse(409, "approval_pending", _wv.approval_pending())
+        if isinstance(transcription, _ReviewDraft):
+            if not transcription.text:
+                raise _refuse(422, "empty_transcript", _wv.empty_transcript())
+            if _ambient_speech(transcription.text):
+                raise HTTPException(422, {"code": "computer_ambient"})
+            raise HTTPException(
+                422, {"code": "voice_review_draft", "review_draft": transcription.text}
+            )
+        spoken, path, speaker_isolation = transcription
     else:
         spoken, path = text or "", text_origin
     if speaker_isolation is not None and (
@@ -962,7 +1315,7 @@ async def voice_utterance(
                 raise HTTPException(422, envelope)
         raise _refuse(422, "empty_transcript", _wv.empty_transcript())
 
-    admission = await _admit(request, session_id, request_id, spoken, path)
+    admission = await _admit(request, session_id, request_id, spoken, path, capture=capture)
     return reply(
         VoiceUtteranceResult(
             text=spoken,
@@ -1089,6 +1442,7 @@ async def _admit(
     path: str | None,
     *,
     check_card: bool = False,
+    capture: _CaptureAuthority | None = None,
 ) -> dict[str, Any]:
     """Admit ``text`` THROUGH the ``/messages`` handler itself (V5).
 
@@ -1142,6 +1496,10 @@ async def _admit(
         async with session_cm as bridge:
             if check_card and _bridge_card_pending(bridge.remote):
                 raise _refuse(409, "approval_pending", _wv.approval_pending())
+            # Filter both transports before even probing worker/steer state.
+            # Ordinary speech pays no marker I/O unless it looks ambient.
+            if _ambient_speech(text) and _computer_session(_config_dir(request), session_id):
+                raise HTTPException(422, {"code": "computer_ambient"})
             streaming = bool(getattr(bridge.remote, "is_streaming", False))
             body = await _with_recorded_or_current_mode(
                 request,
@@ -1149,6 +1507,9 @@ async def _admit(
                 body,
                 is_streaming=streaming,
             )
+            # Both bridge acquisition and receipt lookup can yield after STT.
+            if capture is not None:
+                capture.require_current(_config_dir(request))
             admitted = await messages_route(session_id, body, request)
             return dict(admitted.result or {})
 
@@ -1167,6 +1528,7 @@ _LIVE_OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _LIVE_STREAM_ATTR = "voice_live_stream"
 _LIVE_LATEST_ATTR = "voice_live_latest"
 _LIVE_LOCK_ATTR = "voice_live_lock"
+_LIVE_FALLBACK_ATTR = "voice_live_fallback"
 
 
 def _live_lock(app: Any) -> asyncio.Lock:
@@ -1187,8 +1549,6 @@ def _live_supported(config_manager: ConfigManager) -> bool:
     settings: the app polls the status read, and a ``lop config`` edit in another
     process must not wait for a daemon restart.
     """
-    from local_operator.stt.voice_lock import configured_voice_lock
-
     if os.environ.get("LOP_VOICE_LOCK_LIVE", "").strip().lower() in _LIVE_OFF_VALUES:
         return False
     try:
@@ -1236,6 +1596,7 @@ class _LiveStream:
     def __init__(self, websocket: WebSocket, session_id: str) -> None:
         self.websocket = websocket
         self.session_id = session_id
+        self.capture: _CaptureAuthority | None = None
         self.client: Any = None
         self.closed = False
         self._send_lock = asyncio.Lock()
@@ -1282,7 +1643,6 @@ async def voice_live(websocket: WebSocket) -> None:
     per session, not per segment.
     """
     from local_operator.stt import radient_live
-    from local_operator.stt.voice_lock import configured_voice_lock
 
     if not _socket_admitted(websocket):
         await websocket.close(code=1008)  # before accept: the client sees HTTP 403
@@ -1295,13 +1655,23 @@ async def voice_live(websocket: WebSocket) -> None:
     stream = _LiveStream(websocket, session_id)
 
     if os.environ.get("LOP_VOICE_LOCK_LIVE", "").strip().lower() in _LIVE_OFF_VALUES:
+        slot = _live_slot(config_dir)
+        if slot is not None and slot.session_id == session_id:
+            fallback_capture = _CaptureAuthority.read(config_dir, slot)
+            if (
+                fallback_capture.computer
+                and fallback_capture.provider == "radient"
+                and fallback_capture.policy.is_voiceprint
+            ):
+                setattr(app.state, _LIVE_FALLBACK_ATTR, fallback_capture)
         await stream.end(radient_live.CLOSE_LIVE_DISABLED, "live_disabled_locally", fallback=True)
         return
     slot = _live_slot(config_dir)
     if slot is None or slot.session_id != session_id:
         await stream.end(radient_live.CLOSE_CONFLICT, "voice_not_enabled")
         return
-    voice_lock = configured_voice_lock(ConfigManager(config_dir))
+    stream.capture = _CaptureAuthority.read(config_dir, slot)
+    voice_lock = stream.capture.policy
     if not voice_lock.is_voiceprint:
         await stream.end(radient_live.CLOSE_CONFLICT, "voice_lock_not_configured")
         return
@@ -1347,6 +1717,7 @@ async def voice_live(websocket: WebSocket) -> None:
             correlation_session_id=session_id,
         )
         stream.client = client
+        setattr(app.state, _LIVE_FALLBACK_ATTR, None)
         setattr(app.state, _LIVE_STREAM_ATTR, stream)
         client.start()
     pump = asyncio.create_task(_pump_desktop(stream, client), name="voice-live-desktop")
@@ -1459,7 +1830,26 @@ async def _on_live_event(
     elif isinstance(event, rl.LiveSettled):
         _record_live_spend(config_manager, stream.session_id, event)
     elif isinstance(event, rl.LiveEnded):
-        await stream.end(event.close_code, event.reason, fallback=event.fallback)
+        fallback = event.fallback and event.close_code == rl.CLOSE_LIVE_DISABLED
+        if (
+            event.fallback
+            and event.close_code == rl.CLOSE_UNAVAILABLE
+            and event.reason == rl.CODE_TRANSPORT_UNAVAILABLE
+        ):
+            # A 4503 or an upstream reason alone is never authority. Recheck
+            # that Stage A is still the same verified, personal provider.
+            root = Path(config_manager.config_dir)
+            capture = stream.capture
+            fallback = (
+                capture is not None
+                and capture.computer
+                and capture.provider == "radient"
+                and capture.current(root)
+                and _live_supported(config_manager)
+            )
+        if fallback and stream.capture is not None:
+            setattr(websocket.app.state, _LIVE_FALLBACK_ATTR, stream.capture)
+        await stream.end(event.close_code, event.reason, fallback=fallback)
 
 
 async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> None:
@@ -1476,7 +1866,11 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
     base = {"segment_seq": event.segment_seq, "episode_id": event.episode_id}
     config_dir = Path(request.app.state.config_manager.config_dir)
     try:
-        require_slot(config_dir, stream.session_id)
+        if (
+            stream.capture is None
+            or require_slot(config_dir, stream.session_id) != stream.capture.slot
+        ):
+            raise _refuse(409, "voice_not_enabled", _wv.not_enabled())
         if stream.closed:
             return
         from local_operator.stt.radient_live import live_request_id
@@ -1488,6 +1882,7 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
             event.text.strip(),
             LIVE_TEXT_ORIGIN,
             check_card=True,
+            capture=stream.capture,
         )
     except HTTPException as refusal:
         detail = refusal.detail if isinstance(refusal.detail, dict) else {}
@@ -1504,14 +1899,18 @@ async def _admit_live(stream: _LiveStream, websocket: WebSocket, event: Any) -> 
                 **base,
                 "status": refusal.status_code,
                 "code": code,
-                "text": detail.get("text"),
+                **(
+                    {}
+                    if code in {"computer_ambient", "voice_capture_stale"}
+                    else {"text": detail.get("text")}
+                ),
             }
         )
-        if code == "voice_not_enabled":
-            # The slot moved: this stream's session can take no more words.
+        if code in {"voice_not_enabled", "voice_capture_stale"}:
+            # The slot or policy moved: this stream can take no more words.
             from local_operator.stt.radient_live import CLOSE_CONFLICT
 
-            await stream.end(CLOSE_CONFLICT, "voice_not_enabled")
+            await stream.end(CLOSE_CONFLICT, code)
             if stream.client is not None:
                 await stream.client.close()
         return

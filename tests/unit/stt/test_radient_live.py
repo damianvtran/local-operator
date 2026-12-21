@@ -1,12 +1,12 @@
 """``RadientLiveClient`` against an in-process fake of the Stage B hub (plan §3.1).
 
-Every cell goes through real httpx, a real WebSocket upgrade and real close
-frames (``fake_radient_live``). The client's contract, pinned here:
+The loopback rig uses real httpx, WebSocket upgrades and close frames
+(``fake_radient_live``); transport-loss cases inject faults at the wire boundary.
 
 * only ``transcript.verified`` frames that acknowledge a voiceprint match become
   text; a contradictory one ends the stream fail-closed;
-* 4400/4402/4403/4429/4503 (and every mint refusal) end fail-closed with NO
-  fallback; ``live_transcription_disabled`` (501) is the only fallback trigger;
+* hub 4400/4402/4403/4429/4503 never grant fallback. Only the existing 501
+  switch and a locally identified network outage can offer Stage A;
 * 1012 re-mints with ``resume_session_id`` and reconnects, and the 256-entry LRU
   drops a segment re-delivered after the rotation;
 * 401/4401 re-mints once, then fails closed; 4408 retries at most 3 times;
@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -254,7 +255,113 @@ async def test_mint_refusals_fail_closed_without_fallback(
 
 
 @pytest.mark.asyncio
-async def test_live_transcription_disabled_is_the_only_fallback() -> None:
+@pytest.mark.parametrize("error", [TimeoutError, ConnectionRefusedError, PermissionError, OSError])
+async def test_only_known_network_failures_at_upgrade_can_offer_stage_a(
+    error: type[OSError],
+) -> None:
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        raise error()
+
+    async with fake_hub() as hub:
+        client = _client(hub, ws_connect=fail)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+    if error in (TimeoutError, ConnectionRefusedError):
+        assert len(hub.mints) == rl.MAX_RECONNECT_ATTEMPTS + 1
+        assert events[-1] == rl.LiveEnded(4503, "live_transport_unavailable", fallback=True)
+    else:
+        assert events[-1] == rl.LiveEnded(4503, "upstream_error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame", [None, '{"type":"session.closed"}', "invalid", "{}", '{"type":"error"}']
+)
+async def test_only_unannounced_network_loss_can_offer_stage_a(frame: str | None) -> None:
+    from websockets.exceptions import ConnectionClosedError
+
+    class DroppedSocket:
+        close_code = 1006
+        close_reason = ""
+
+        async def __aiter__(self):
+            if frame:
+                yield frame
+            raise ConnectionClosedError(None, None) from ConnectionResetError()
+
+    async def disconnected(*args: Any, **kwargs: Any) -> DroppedSocket:
+        return DroppedSocket()
+
+    async with fake_hub() as hub:
+        client = _client(hub, ws_connect=disconnected)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+    assert events[-1] == (
+        rl.LiveEnded(4503, "live_transport_unavailable", fallback=True)
+        if frame is None
+        else rl.LiveEnded(4503, "upstream_error")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_only_known_network_failure_at_mint_can_offer_stage_a(timeout: bool) -> None:
+    import httpx
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        if timeout:
+            raise httpx.ConnectTimeout("unreachable")
+        # ConnectError may wrap a certificate failure; never infer from text.
+        raise httpx.ConnectError("connection refused")
+
+    async with fake_hub() as hub:
+        client = _client(hub, http_transport=httpx.MockTransport(fail))
+        client.start()
+        events = await _collect(client)
+        await client.close()
+    assert events == [
+        (
+            rl.LiveEnded(4503, "live_transport_unavailable", fallback=True)
+            if timeout
+            else rl.LiveEnded(4503, "upstream_error")
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_malformed_ticket_is_not_a_recoverable_connection_failure() -> None:
+    import httpx
+
+    def bad_ticket(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "ws_url": "wss://example.invalid/live",
+                    "ticket": None,
+                    "session_id": None,
+                }
+            },
+        )
+
+    async def unreachable(*args: Any, **kwargs: Any) -> None:
+        raise TimeoutError()
+
+    client = _client(
+        SimpleNamespace(base_url="https://example.invalid"),
+        http_transport=httpx.MockTransport(bad_ticket),
+        ws_connect=unreachable,
+    )
+    client.start()
+    events = await _collect(client)
+    await client.close()
+    assert events == [rl.LiveEnded(4503, "upstream_error")]
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_disabled_falls_back() -> None:
     async with fake_hub() as hub:
         hub.mint_refusals.append((501, "live_transcription_disabled"))
         client = _client(hub)
