@@ -1472,8 +1472,7 @@ def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> Non
 
 def test_guard_usage_reports_capped_days_even_when_they_fit() -> None:
     days = [
-        {"day": f"2026-12-{day:02}", "sessions": 5, "dropped_sessions": 1}
-        for day in range(1, 31)
+        {"day": f"2026-12-{day:02}", "sessions": 5, "dropped_sessions": 1} for day in range(1, 31)
     ]
     text = guard_tool._format_usage_adoption("Acme", {"timeseries": days})
     assert "Display limited." not in text
