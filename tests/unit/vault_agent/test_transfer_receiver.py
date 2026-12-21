@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import secrets
+import socket
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import asdict, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization as ser
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from local_operator.secrets import inbox as journal
 from local_operator.secrets import keys
@@ -24,6 +30,7 @@ from local_operator.secrets.store import SecretStore
 from local_operator.team_bridge import pull, screening
 from local_operator.team_bridge.client import OAuthAccess
 from local_operator.team_bridge.connector import conversation, loop
+from local_operator.team_bridge.connector.transfer import TransferDelivery, TransferRef
 from local_operator.team_bridge.types import ConversationFeedRef
 from local_operator.variables import VariableStore
 from local_operator.vault_agent import (
@@ -37,12 +44,15 @@ from local_operator.vault_agent import (
 )
 from local_operator.vault_agent.transfer_client import Device
 from local_operator.vault_agent.transfer_receiver import TransferHost
+from local_operator.vault_agent.transfer_tls import ScreenChannel, issue
 from local_operator.vault_agent.transfer_wire import Route, require
 from tests.unit.team_bridge import test_hold_release as releases
 from tests.unit.team_bridge import test_transfer_delivery as projection
 from tests.unit.team_bridge.test_client import FakeRow, FakeStore
 
+from . import test_transfer
 from .test_transfer import B64, NOW, RAW, D, H, Relay, Y, _body, _key, _signed
+from .test_transfer_screen import _ca, _cert, _server
 
 pytestmark = [
     pytest.mark.allow_secret_broker,
@@ -57,6 +67,10 @@ def enrolled(monkeypatch):
     monkeypatch.setattr(releases, "_owner", lambda: owner)
 
 
+def _compact(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
 class Endpoint:
     host: TransferHost
     runner: releases.Runner
@@ -64,8 +78,6 @@ class Endpoint:
     def __init__(self, root, owner, monkeypatch):
         # Keep the process and broker clocks real; only the signed fixture's
         # validity windows run at the synthetic Authority time.
-        import time
-
         clock = time.time
         r = self.r = Relay(monkeypatch, root / "sender")
         monkeypatch.setattr(time, "time", clock)
@@ -171,7 +183,9 @@ class Endpoint:
         self.expires_at = NOW + 300
         self.nonce = "vin_" + secrets.token_hex(16)
         self.returns: list[bytes] = []
-        self.signed = 0
+        self.signed = self.delivery_signatures = 0
+        self.leaf_digest = H(b"synthetic test leaf").hex()
+        self.committed = False
         monkeypatch.setattr(
             transfer_tls, "PRIVATE_TRUST", transfer_tls.PrivateTrust("synthetic", b"", b"", b"")
         )
@@ -193,7 +207,62 @@ class Endpoint:
     def sign(self, data):
         if data.startswith(D("sign/screen")):
             self.signed += 1
+        if data.startswith(D("sign/classification-delivered")):
+            self.delivery_signatures += 1
+            if self.fault == "bad_receipt_signer":
+                return self.r.sender.sign(data)
+            if self.fault == "stop_at_sign":
+                self.suppressed = True
         return self.r.recipient.sign(data)
+
+    def observation(self) -> dict[str, Any]:
+        # Independent Go acknowledgement layout (deviceprojection, #811).
+        actor = self.r.target
+        return dict(
+            Deployment="synthetic",
+            Generation=5,
+            Position=2,
+            Previous=H(b"previous").hex(),
+            Kind="fetch",
+            At=NOW,
+            Recipient=dict(
+                Team=actor.team, Account=actor.account, BEP=actor.bep, Membership="member2"
+            ),
+            Device=actor.device_id,
+            Session=H(b"native").hex(),
+            Leaf=self.leaf_digest,
+            Activation=H(self.device.activated).hex(),
+            Original=H(b"original").hex(),
+            Nonce=secrets.token_hex(32),
+            Message=projection.MESSAGE,
+            Transfer=self.r.id,
+            Receipt=H(self.r.pending).hex(),
+            ResponsePill=H(_compact(self.pill)).hex(),
+            Sequence=1,
+            Revision=1,
+            DeliveredAt=NOW,
+            HTTPStatus=200,
+            Signature=None,
+        )
+
+    def apply(self, observation, signed):
+        proof = base64.b64decode(signed["Signature"], validate=True)
+        expected = {**observation, "Signature": base64.b64encode(proof).decode()}
+        assert _compact(signed) == _compact(expected)
+        self.r.recipient.public_key().verify(
+            proof, D("sign/classification-delivered") + Y(H(_compact(observation)))
+        )
+        assert not self.committed
+        self.committed = True
+
+    def deliver(self, lookup, pill, acknowledge, check):
+        check()
+        assert pill == _compact(self.pill)
+        if not self.committed:
+            observation = self.observation()
+            signed = acknowledge(_compact(observation))
+            check()
+            self.apply(observation, json.loads(signed))
 
     def post(self, verb, raw, check):
         check()
@@ -201,7 +270,7 @@ class Endpoint:
         self.paths.append("/v1/bridge-delivery/screen/" + verb)
         data = json.loads(raw)
         if verb == "fetch":
-            assert not self.returns
+            assert self.committed and not self.returns
             assert data == {
                 "team": actor.team,
                 "message_id": projection.MESSAGE,
@@ -476,9 +545,201 @@ def lane(enrolled, rig, monkeypatch):
         broker.stop(timeout=5)
 
 
+def test_closed_acknowledgement(enrolled, rig, monkeypatch):
+    root, _, owner = rig
+    endpoint = Endpoint(root, owner, monkeypatch)
+    actor = endpoint.r.target
+    hint = TransferDelivery(
+        owner,
+        "acc_sender",
+        "bep_source",
+        projection.CONV,
+        projection.MESSAGE,
+        1,
+        TransferRef(endpoint.r.id, endpoint.pill["receipt_digest"]),
+    )
+    observed = endpoint.observation()
+
+    def rebuild(raw):
+        return transfer_screen._classification(
+            raw,
+            endpoint.device,
+            actor,
+            hint,
+            "synthetic",
+            endpoint.leaf_digest,
+            _compact(endpoint.pill),
+            NOW,
+        )
+
+    valid = _compact(observed)
+    assert _compact(rebuild(valid)) == valid
+    for bad in (
+        valid + b"\n",
+        valid.replace(b'"Signature":null', b'"Signature":null,"Signature":null'),
+        _compact(dict(reversed(observed.items()))),
+        _compact({**observed, "Other": "unknown"}),
+        _compact({**observed, "Recipient": {**observed["Recipient"], "Membership": "not a ref"}}),
+        _compact({**observed, "Recipient": {**observed["Recipient"], "Account": "other"}}),
+        _compact(
+            {**observed, "Recipient": {**observed["Recipient"], "Team": test_transfer.TENANT_V2}}
+        ),
+    ):
+        with pytest.raises((ValueError, transfer_wire.TransferError)):
+            rebuild(bad)
+    for field, wrong in dict(
+        Deployment="other",
+        Generation=True,
+        Position=2**63,
+        Previous="z" * 64,
+        Kind="activate",
+        At=NOW + 1,
+        Device=endpoint.r.source.device_id,
+        Session=endpoint.device.login_digest.hex(),
+        Leaf=H(b"other").hex(),
+        Activation=H(b"other").hex(),
+        Original="0" * 64,
+        Nonce="0" * 64,
+        Message="other",
+        Transfer="vix_" + "d" * 32,
+        Receipt=H(b"other").hex(),
+        ResponsePill=H(b"other").hex(),
+        Sequence=True,
+        Revision=1.0,
+        DeliveredAt=NOW - 1,
+        HTTPStatus=201,
+        Signature="",
+    ).items():
+        with pytest.raises(transfer_wire.TransferError):
+            rebuild(_compact({**observed, field: wrong}))
+
+
+@pytest.fixture
+def paired_clock(monkeypatch):
+    # The TLS libraries use wall time. Put the synthetic signed records on the
+    # same clock without patching the process, broker or certificate validation.
+    epoch = int(time.time())
+    monkeypatch.setattr(test_transfer, "NOW", epoch)
+    monkeypatch.setattr(sys.modules[__name__], "NOW", epoch)
+
+
+@pytest.fixture
+def paired(paired_clock, lane, tmp_path, monkeypatch):
+    """Loopback-only issuer and registered TLS 1.3 screen for the real connector."""
+    endpoint, *_ = lane
+    actor = endpoint.r.target
+    fa = endpoint.r.fa
+    for name in ("make_krl", "make_floor"):
+        monkeypatch.setattr(fa, name, partial(getattr(fa, name), issued_at=NOW - 60))
+    for name in ("make_cert", "make_beacon"):
+        monkeypatch.setattr(fa, name, partial(getattr(fa, name), not_before=NOW - 60))
+    monkeypatch.setattr(
+        fa,
+        "make_bootstrap",
+        partial(fa.make_bootstrap, valid_until=NOW + 3600, beacon_valid_until=NOW + 600),
+    )
+    client_ca, issuer_ca, screen_ca = _ca(), _ca(), _ca()
+    leaf = connection = observation = nonce = None
+
+    def respond(path, data, peer, handler):
+        nonlocal leaf, connection, observation, nonce
+        phases = handler.headers.get_all("X-Radient-Classification", [])
+        if path.startswith("/v1/bridge-delivery/device/"):
+            assert peer is None and not phases
+            endpoint.paths.append(path)
+            assert data["team"] == actor.team and data["device_id"] == actor.device_id
+            public = RAW(data["tls_public_key"])
+            if path.endswith("/challenge"):
+                nonce = "vdc_" + secrets.token_hex(16)
+                return 200, dict(ok=True, nonce=nonce, issued_at=NOW, expires_at=NOW + 60)
+            assert path.endswith("/enroll") and nonce and data["nonce"] == nonce
+            body = transfer_screen._enrollment_body(
+                "synthetic", actor, public, nonce, NOW, NOW + 60
+            )
+            endpoint.r.recipient.public_key().verify(
+                RAW(data["device_signature"]), D("sign/device-enroll") + Y(H(body))
+            )
+            key = Ed25519PublicKey.from_public_bytes(public)
+            key.verify(RAW(data["tls_signature"]), D("sign/device-tls") + Y(H(body)))
+            certificate = _cert(key, client_ca[1], parent=client_ca[0])
+            leaf = certificate.public_bytes(ser.Encoding.DER)
+            endpoint.leaf_digest = H(leaf).hex()
+            return 200, dict(
+                ok=True,
+                certificate=B64(leaf),
+                expires_at=int(certificate.not_valid_after_utc.timestamp()),
+            )
+
+        assert peer and peer == leaf
+        if not phases:
+            assert endpoint.committed and path in (
+                "/v1/bridge-delivery/screen/fetch",
+                "/v1/bridge-delivery/screen/return",
+            )
+            return 200, json.loads(
+                endpoint.post(path.rsplit("/", 1)[-1], _compact(data), lambda: None)
+            )
+        [phase] = phases
+        assert path == "/v1/bridge-delivery/screen/fetch"
+        endpoint.paths.append(path + "/" + phase)
+        if phase == "deliver-v1":
+            assert list(data) == ["team", "message_id", "id", "receipt_digest"]
+            assert data == dict(
+                team=actor.team,
+                message_id=projection.MESSAGE,
+                id=endpoint.r.id,
+                receipt_digest=H(endpoint.r.pending).hex(),
+            )
+            if endpoint.fault == "wrong_pill":
+                return 200, dict(ok=True, pill={**endpoint.pill, "receipt_digest": "f" * 64})
+            if endpoint.committed:
+                return 200, dict(ok=True, committed=True)
+            connection = handler.connection
+            return 200, dict(ok=True, pill=endpoint.pill)
+        assert handler.connection is connection
+        if phase == "ready-v1":
+            assert data == {} and observation is None
+            observation = endpoint.observation()
+            if endpoint.fault == "wrong_device":
+                observation["Device"] = endpoint.r.source.device_id
+            if endpoint.fault == "changed_session":
+                endpoint.host.registration.close()
+            if endpoint.fault == "changed_account":
+                endpoint.row.data["account_id"] = "different"
+            if endpoint.fault == "expired_session":
+                endpoint.now = NOW + 3600
+            return 200, observation
+        assert phase == "ack-v1" and observation and not endpoint.hub.admits
+        if endpoint.fault == "unconfirmed":
+            return 200, dict(ok=True, pending=True)
+        endpoint.apply(observation, data)
+        if endpoint.fault == "lost_receipt":
+            handler.close_connection = True
+            return None
+        return 200, dict(ok=True)
+
+    connect = socket.create_connection
+    issuer, screen = transfer_tls._ISSUER, transfer_tls._SCREEN
+    with (
+        _server(tmp_path, issuer, issuer_ca, None, respond) as issuing,
+        _server(tmp_path, screen, screen_ca, client_ca[0], respond) as receiving,
+    ):
+        targets = {(issuer, 443): issuing[0], (screen, 443): receiving[0]}
+        monkeypatch.setattr(
+            socket, "create_connection", lambda addr, **kw: connect(targets[addr], **kw)
+        )
+        pins = transfer_tls.PrivateTrust(
+            "synthetic", issuing[1], receiving[1], client_ca[0].public_bytes(ser.Encoding.DER)
+        )
+        monkeypatch.setattr(transfer_tls, "PRIVATE_TRUST", pins)
+        monkeypatch.setattr(transfer_tls, "ScreenChannel", ScreenChannel)
+        monkeypatch.setattr(transfer_tls, "issue", issue)
+        yield lane
+
+
 @pytest.mark.asyncio
-async def test_real_receiver_and_duplicate(lane, caplog):
-    endpoint, store, variables, run = lane
+async def test_real_receiver_and_duplicate(paired, caplog):
+    endpoint, store, variables, run = paired
     assert (await run())["action"] == "delivered", endpoint.paths
     assert (await run())["action"] == "duplicate"
     assert [
@@ -488,6 +749,9 @@ async def test_real_receiver_and_duplicate(lane, caplog):
         "messages",
         "challenge",
         "enroll",
+        "deliver-v1",
+        "ready-v1",
+        "ack-v1",
         "fetch",
         "return",
         "admit",
@@ -502,13 +766,14 @@ async def test_real_receiver_and_duplicate(lane, caplog):
         "messages",
         "delivery",
     ]
-    assert endpoint.signed == len(endpoint.hub.admits) == 1
+    assert endpoint.delivery_signatures == endpoint.signed == len(endpoint.hub.admits) == 1
     [record] = store.list()
     assert record.name.startswith("inbox.") and not record.description
     # The notice names EXACTLY the stored copy, on the save and on the replay.
     notices = getattr(endpoint, "notices")
     assert [n["saved_name"] for n in notices] == [record.name, record.name]
-    assert all(endpoint.r.secret not in repr(n) for n in notices)
+    for private in (endpoint.r.secret, endpoint.leaf_digest, endpoint.pill["receipt_digest"]):
+        assert private not in repr(notices) and private not in caplog.text
     assert secrets.compare_digest(store.get(record.name), endpoint.r.secret.encode())
     assert endpoint.r.secret in variables.redaction_values()
     assert endpoint.r.secret not in caplog.text and endpoint.r.id not in caplog.text
@@ -519,6 +784,38 @@ async def test_real_receiver_and_duplicate(lane, caplog):
     with store._write_transaction() as db:
         [claim] = journal._claims(db, store._master_key).values()
         assert not claim.key and not claim.admit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault,last,signatures",
+    [
+        ("wrong_pill", "deliver-v1", 0),
+        ("wrong_device", "ready-v1", 0),
+        ("changed_session", "ready-v1", 0),
+        ("changed_account", "ready-v1", 0),
+        ("expired_session", "ready-v1", 0),
+        ("stop_at_sign", "ready-v1", 1),
+        ("bad_receipt_signer", "ready-v1", 1),
+        ("unconfirmed", "ack-v1", 1),
+        ("lost_receipt", "ack-v1", 1),
+    ],
+)
+async def test_receipt_fences_fetch_and_redrive(paired, fault, last, signatures, caplog):
+    endpoint, store, _, run = paired
+    endpoint.fault = fault
+    assert (await run())["action"] == "hold"
+    assert endpoint.paths[-1].endswith(last), endpoint.paths
+    assert endpoint.delivery_signatures == signatures
+    assert not endpoint.signed and not endpoint.hub.admits and not store.list()
+    assert not endpoint.attempts and not endpoint.returns
+    assert endpoint.r.secret not in caplog.text and endpoint.leaf_digest not in caplog.text
+    if fault == "lost_receipt":
+        endpoint.fault = ""
+        assert (await run(retry=True))["action"] == "delivered"
+        assert sum(p.endswith("deliver-v1") for p in endpoint.paths) == 2
+        assert sum(p.endswith("ack-v1") for p in endpoint.paths) == 1
+        assert endpoint.delivery_signatures == endpoint.saves == len(store.list()) == 1
 
 
 @pytest.mark.asyncio
@@ -560,7 +857,7 @@ async def test_lost_screen_return_restarts_without_resigning(lane):
     device = replace(endpoint.device, witness=transfer_screen.Witness(endpoint.sign))
     endpoint.host = replace(endpoint.host, device=device)
     assert (await run(retry=True))["action"] == "delivered"
-    assert endpoint.signed == 1 and len(endpoint.returns) == 2
+    assert endpoint.delivery_signatures == endpoint.signed == 1 and len(endpoint.returns) == 2
     assert endpoint.returns[0] == endpoint.returns[1]
     assert endpoint.paths.count("/v1/bridge-delivery/screen/fetch") == 1
     assert len(store.list()) == 1
