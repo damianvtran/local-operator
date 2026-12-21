@@ -4684,9 +4684,9 @@ def _exact_plain_cleanup(
                 unreadable=inventory.unreadable_ignored,
                 classified=True,
             )
-    if state == "sensitive ignored payload":
-        # The disk proof stops at the first failing witness, so no full count
-        # is available. Retain the independent ignored-payload hold.
+    if state in ("sensitive ignored payload", prov.PYTHON_CACHE_NAME_FACT):
+        # A cache-shaped name explains the match, not the file contents.
+        # Keep the same ignored-entry review regardless of that distinction.
         return RankedTarget(
             target,
             Risk.HIGH,

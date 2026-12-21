@@ -4594,11 +4594,49 @@ def _bin_link_target(link: str, raw: str) -> tuple[str, str] | None:
     return match["package"], raw[3:]
 
 
+# This is evidence for review, never a cleanliness witness. Cache-shaped files
+# can contain arbitrary bytes, and the disk inventory does not read them.
+PYTHON_CACHE_NAME_FACT = (
+    "likely generated Python bytecode caches for tracked sources "
+    "(sensitive name pattern *secret* only; contents not verified)"
+)
+
+
+def _only_secret_name_match(key: str) -> bool:
+    # A match can come from a tracked package (secrets/store.py) or the
+    # module name. Never defer a different sensitivity match, even above it.
+    folded = key.casefold()
+    return "secret" in folded and not any(
+        fnmatch.fnmatchcase(part, pattern)
+        for part in folded.split("/")
+        for pattern in _SENSITIVE_IGNORED_PATTERNS
+        if pattern != "*secret*"
+    )
+
+
+def _tracked_python_cache(key: str, sources: set[str]) -> bool:
+    """Recognize only a conventional CPython cache next to its tracked source."""
+    parts = key.split("/")
+    if len(parts) < 2 or parts[-2] != "__pycache__":
+        return False
+    match = re.fullmatch(
+        r"(\w+)\.cpython-3[1-9][0-9]?t?(?:\.opt-[12]|-pytest-[0-9]+\.[0-9]+\.[0-9]+)?\.pyc",
+        parts[-1],
+    )
+    if not match or not match[1].isidentifier():
+        return False
+    source = "/".join([*parts[:-2], match[1] + ".py"])
+    return source in sources and _only_secret_name_match(key)
+
+
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
     required_packages: set[str] = set()
     pending_bins: set[str] = set()
     package_dirs: set[str] = set()
+    tracked_sources: set[str] = set()
+    pending_caches: set[str] = set()
+    cache_name_hit = False
     sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None, bool]] = [
         (real, "", False, False, None, False)
@@ -4623,6 +4661,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
             markers: set[str] = set()
+            checking_cache = relative in pending_caches
             bin_dir = None
             with os.scandir(current) as entries:
                 for child in entries:
@@ -4642,10 +4681,21 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     if name in ("head", "objects", "refs"):
                         markers.add(name)
                     key = os.path.join(relative, child.name)
+                    # The parent listing finishes before any cache is popped.
+                    # Witness regular sources in that listing, never via a link.
+                    if (
+                        key.endswith(".py")
+                        and key in tracked
+                        and "secret" in key.casefold()
+                        and child.is_file(follow_symlinks=False)
+                    ):
+                        tracked_sources.add(key)
                     sensitive = sensitive_parent or _is_sensitive_ignored_name(
                         name, in_terraform=terraform, in_helm_charts=in_helm_charts
                     )
                     if child.is_symlink() and key not in tracked:
+                        if checking_cache:
+                            return "sensitive ignored payload"
                         if _shared_dependencies_link(real, key, own=own):
                             continue
                         parent, sep, link = f"/{key}".partition("/node_modules/")
@@ -4704,7 +4754,15 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         ) and not own():
                             return "unverified local payload"
                         if sensitive and key not in tracked_dirs and not own():
-                            return "sensitive ignored payload"
+                            # A cache inherits the tracked package's name. Defer
+                            # only this directory; empty or mixed caches still fail.
+                            if (
+                                child.name != "__pycache__"
+                                or relative not in tracked_dirs
+                                or not _only_secret_name_match(key)
+                            ):
+                                return "sensitive ignored payload"
+                            pending_caches.add(key)
                         # A regenerable ignored subtree shares the full walk
                         # budget, including unnamed children such as target/debug.
                         # An inner cache name cannot reset an enclosing off-list
@@ -4753,7 +4811,17 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         else:
                             stack.append(subtree)
                     elif sensitive and key not in tracked and not own():
-                        return "sensitive ignored payload"
+                        if not _tracked_python_cache(key, tracked_sources):
+                            return "sensitive ignored payload"
+                        info = child.stat(follow_symlinks=False)
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or not info.st_mode & 0o444
+                            or info.st_dev != dev
+                        ):
+                            return "sensitive ignored payload"
+                        pending_caches.discard(relative)
+                        cache_name_hit = True
                     elif key in pending_bins:
                         # Only stat an exact match reached by the physical walk,
                         # never an operand constructed from readlink's result.
@@ -4788,9 +4856,10 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
     # (``_inside_pnpm_store_package``) are published package content such as
     # ``dotenv-cli/.env``, not local secrets, so they never set the flag. The
     # tree root, ``node_modules/`` itself and non-store packages stay held.
-    if required_packages and sensitive_ignored:
+    if pending_caches or (required_packages and sensitive_ignored):
         return "sensitive ignored payload"
-    return "clean"
+    # Finish the bounded walk first: a later independent risk takes precedence.
+    return PYTHON_CACHE_NAME_FACT if cache_name_hit else "clean"
 
 
 def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:

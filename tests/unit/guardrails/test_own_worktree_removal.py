@@ -26,6 +26,7 @@ This file reproduces that layout in a tmp HOME and pins the fixed behaviour.
 from __future__ import annotations
 
 import os
+import py_compile
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ import pytest
 
 from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import (
+    BUILTIN_JUDGE,
     SUPPORTED_DELETE_PATHS,
     CallContext,
     DeleteCase,
@@ -41,7 +43,12 @@ from local_operator.guardrails.check import (
     build_delete_case,
     check_tool_call,
 )
-from local_operator.guardrails.classify import HOLD_BUSY, Risk, classify_bash
+from local_operator.guardrails.classify import (
+    HOLD_BUSY,
+    HOLD_IGNORED_UNVERIFIED,
+    Risk,
+    classify_bash,
+)
 from local_operator.guardrails.preview import BUILTIN_PASS, preview_tool_call
 from local_operator.guardrails.review import System1ReviewRequest, render_system1_state
 from local_operator.harness.message_types import (
@@ -972,6 +979,98 @@ def _classified_ignored_wt(home: Path, name: str, gitignore: str) -> tuple[Path,
     wt = repo / ".worktrees" / name
     _git("worktree", "add", "-q", "-b", f"feat/{name}", str(wt), cwd=repo)
     return repo, wt
+
+
+def test_plain_tracked_python_cache_name_hits_still_review(home: Path) -> None:
+    """A tracked package name and a module name can both trigger the secret glob."""
+    repo, wt = _classified_ignored_wt(home, "cache-facts", "__pycache__/\n*.pem")
+    (wt / "secrets").mkdir()
+    sources = (wt / "secrets/store.py", wt / "example_secret.py")
+    for source in sources:
+        source.write_text("value = 42\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "cache sources", cwd=wt)
+    for source in sources:
+        py_compile.compile(str(source), doraise=True)
+
+    command = f"git -C {repo} worktree remove {wt}"
+    ctx = _ctx(home, command, sid=S2)
+    verdict = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.HIGH
+    assert not verdict.targets[0].cleanup_hold
+    assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNVERIFIED,)
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert preview.builtin_risk == "HIGH" and preview.builtin_effect == BUILTIN_JUDGE
+    facts = "\n".join(preview.builtin_facts)
+    assert "likely generated Python bytecode" in facts and "tracked" in facts
+    assert "name pattern" in facts and "contents not verified" in facts
+    assert "sensitive ignored payload" not in facts
+    assert prov.registered_plain_payload(str(wt), own=lambda: True) == "clean"
+
+    # Real sensitive-name evidence alongside the cache must win in either walk order.
+    (wt / "extra.pem").write_text("synthetic placeholder\n")
+    mixed = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert mixed.builtin_risk == "HIGH" and mixed.builtin_effect == BUILTIN_JUDGE
+    assert "sensitive ignored payload" in "\n".join(mixed.builtin_facts)
+    assert "likely generated Python bytecode" not in "\n".join(mixed.builtin_facts)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "__pycache__/unknown_secret.cpython-312.pyc",
+        "__pycache__/test_secret.pyc",
+        "__pycache__/test_secret.cpython-312-backup.pyc",
+        "not-a-cache/test_secret.cpython-312.pyc",
+        ".env.local/__pycache__/test_secret.cpython-312.pyc",
+        "secret.pem/__pycache__/test_secret.cpython-312.pyc",
+        "tls.key/__pycache__/test_secret.cpython-312.pyc",
+        "credentials.json/__pycache__/test_secret.cpython-312.pyc",
+        "backup.tfstate/__pycache__/test_secret.cpython-312.pyc",
+    ],
+)
+def test_plain_python_cache_lookalikes_keep_sensitive_fact(tmp_path: Path, entry: str) -> None:
+    cache = tmp_path / entry
+    cache.parent.mkdir(parents=True)
+    source = cache.parent.parent / "test_secret.py"
+    source.touch()
+    cache.touch()
+    tracked = {str(source.relative_to(tmp_path))}
+    assert prov._registered_plain_disk_payload(str(tmp_path), tracked, own=lambda: False) == (
+        "sensitive ignored payload"
+    )
+
+
+def test_plain_python_cache_requires_regular_files_and_complete_walk(tmp_path: Path) -> None:
+    cache = tmp_path / "secrets/__pycache__"
+    cache.mkdir(parents=True)
+    source = cache.parent / "store.py"
+    source.touch()
+
+    def state() -> str:
+        return prov._registered_plain_disk_payload(
+            str(tmp_path), {"secrets/store.py"}, own=lambda: False
+        )
+
+    assert state() == "sensitive ignored payload"  # empty, no file witness
+    bytecode = cache / "store.cpython-312-pytest-8.4.1.pyc"
+    bytecode.touch(mode=0)
+    assert state() == "sensitive ignored payload"  # no read permissions
+    bytecode.chmod(0o600)
+    assert state() == prov.PYTHON_CACHE_NAME_FACT
+    (cache / "store.cpython-312.pyc").symlink_to(source)
+    assert state() == "sensitive ignored payload"  # never treat the link as bytecode
+
+
+def test_plain_python_cache_needs_tracked_regular_source(tmp_path: Path) -> None:
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    (cache / "test_secret.cpython-312.pyc").touch()
+    (tmp_path / "test_secret.py").symlink_to("elsewhere.py")
+    assert (
+        prov._registered_plain_disk_payload(str(tmp_path), {"test_secret.py"}, own=lambda: False)
+        == "sensitive ignored payload"
+    )
 
 
 def test_plain_ignored_hold_classifies_sensitive_files(home: Path) -> None:
