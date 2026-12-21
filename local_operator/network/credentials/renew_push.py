@@ -132,6 +132,7 @@ def lent_keys(server: Any, network_id: str, device_id: str) -> tuple[list[str], 
     """
     from local_operator.network import store
     from local_operator.network.credentials import placement as placement_mod
+    from local_operator.network.credentials.types import is_secret_key
 
     root = Path(getattr(server, "root"))
     self_device = _self_device(server)
@@ -148,10 +149,14 @@ def lent_keys(server: Any, network_id: str, device_id: str) -> tuple[list[str], 
     if self_device not in active or device_id not in active:
         return [], "inactive_member"
     document = placement_mod.PlacementDocument.load(network_id, root, self_device=self_device)
+    # Stored references are copy-only, not broker names. Filter before the cap
+    # so a full frame of copies cannot crowd out renewable provider keys.
     keys = sorted(
         key
         for key in document.keys_owned_by(self_device)
-        if (entry := document.entry(key)) is not None and entry.is_holder(device_id)
+        if not is_secret_key(key)
+        and (entry := document.entry(key)) is not None
+        and entry.is_holder(device_id)
     )
     if not keys:
         return [], "nothing_lent"
@@ -349,15 +354,17 @@ def wake_step(server: Any, device_id: str) -> str | None:
 
 
 def _holdable(key: str) -> bool:
-    """The kinds the offline hold serves (``client._held_or``'s own exclusions):
-    renewing a GitHub, MCP or device-bound grant would only mint for nothing."""
+    """Only renewable grants; older owners may also nudge us for copy-only names."""
     from local_operator.network.credentials.github import is_github_key
     from local_operator.network.credentials.types import (
         is_device_bound_provider,
         is_mcp_key,
+        is_secret_key,
     )
 
-    return not (is_mcp_key(key) or is_device_bound_provider(key) or is_github_key(key))
+    return not (
+        is_secret_key(key) or is_mcp_key(key) or is_device_bound_provider(key) or is_github_key(key)
+    )
 
 
 def member_renew(server: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, Any]:

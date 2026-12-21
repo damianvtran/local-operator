@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +31,11 @@ from local_operator.network.credentials import placement as placement_mod
 from local_operator.network.credentials import renew_push
 from local_operator.network.credentials.client import MeshCredentialClient
 from local_operator.network.credentials.state import PlacementState
-from local_operator.network.credentials.types import BrokerError, Grant
+from local_operator.network.credentials.types import (
+    BrokerError,
+    Grant,
+    credential_key_for_secret,
+)
 from tests.unit.network import conftest as net_fixtures
 from tests.unit.network.test_credentials_held_offline import (
     _client,
@@ -170,6 +176,52 @@ def _renew(mesh: Any) -> dict[str, Any]:  # noqa: F811
     return renew_push.renew_peer(mesh.a, mesh.network_id, mesh.b.identity.device_id)
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["copies-only", "mixed"])
+def test_copy_only_keys_do_not_spend_the_renewal_budget(root: Path, mixed: bool) -> None:
+    from tests.unit.network.test_credentials_repair import NETWORK, PEER, SELF, _record
+
+    store.save(_record(), root)
+    owner = SimpleNamespace(root=root, identity=SimpleNamespace(device_id=SELF))
+    limit = renew_push.MAX_RENEW_KEYS
+    with placement_mod.mutate(NETWORK, root, self_device=SELF) as document:
+        for i in range(limit):
+            key = credential_key_for_secret(f"COPY_{i}")
+            document.declare(key, owner_device=SELF, kind="store-secret")
+            document.grant(key, PEER, by=SELF)
+    if not mixed:
+        assert renew_push.renew_peer(owner, NETWORK, PEER) == {
+            "outcome": "skipped:nothing_lent",
+            "keys": [],
+        }
+        return
+
+    # All eligible names sort AFTER a full frame of copies. Filtering after the
+    # slice would starve both ordinary providers and static API keys indefinitely.
+    eligible = [f"vendor-{i:03d}" for i in range(limit + 1)]
+    with placement_mod.mutate(NETWORK, root, self_device=SELF) as document:
+        for i, key in enumerate(eligible):
+            kind = "oauth-rotating" if i % 2 else "api-key-static"
+            document.declare(key, owner_device=SELF, kind=kind)
+            document.grant(key, PEER, by=SELF)
+    assert renew_push.lent_keys(owner, NETWORK, PEER) == (eligible[:limit], "")
+
+
+def test_copy_only_key_in_an_older_owners_nudge_is_ignored(root: Path) -> None:
+    from tests.unit.network.test_credentials_member_repair import (
+        NETWORK,
+        PEER,
+        SELF,
+        _place,
+    )
+
+    key = credential_key_for_secret("COPY_ONLY")
+    _place(root, key, kind="store-secret")
+    holder = SimpleNamespace(root=root, identity=SimpleNamespace(device_id=SELF))
+    link = SimpleNamespace(device_id=PEER, network_id=NETWORK)
+    frame = {"from_device": PEER, "network_id": NETWORK, "keys": [key]}
+    assert renew_push.member_renew(holder, link, frame) == {"kind": "renew", "accepted": []}
+
+
 def test_a_revoked_share_gets_no_nudge(
     mesh: Any, borrowed: Any, nudges: list[str]  # noqa: F811
 ) -> None:
@@ -225,8 +277,6 @@ def test_the_holder_asks_only_its_authenticated_owner_for_rows_it_holds(
     mesh: Any, borrowed: Any  # noqa: F811
 ) -> None:
     """A nudge naming a key the sender does not own, or a forged sender, asks nothing."""
-    from types import SimpleNamespace
-
     a_id, b_id = _owner_id(mesh), mesh.b.identity.device_id
     link = SimpleNamespace(device_id=a_id, network_id=mesh.network_id)
     forged = renew_push.member_renew(
@@ -253,8 +303,6 @@ def test_wake_step_renews_surviving_links_once_per_wake(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A sleep-inclusive jump of >= WAKE_GAP_S between ticks is a wake: renew once."""
-    from types import SimpleNamespace
-
     from local_operator.network.credentials import client as client_mod
 
     clocks = {"mono": 100.0, "boot": 1000.0}
