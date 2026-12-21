@@ -1852,6 +1852,7 @@ class RadientClient:
         effort: str | None = None,
         team: str | None = None,
         workflow_class: str | None = None,
+        outcome: str | None = None,
         limit: int | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
@@ -1877,6 +1878,12 @@ class RadientClient:
             params["team_label"] = team
         if workflow_class:
             params["workflow_class"] = workflow_class
+        if outcome is not None:
+            from local_operator.guard.activity import TERMINAL_STATES
+
+            if not isinstance(outcome, str) or outcome not in TERMINAL_STATES:
+                raise ValueError("Invalid Guard trace outcome")
+            params["outcome"] = outcome
         if limit is not None:
             params["limit"] = int(limit)
         return self._guard_call(
