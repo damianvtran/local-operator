@@ -640,6 +640,27 @@
         "effort": null,
         "delegate": false,
         "class": null
+      },
+      {
+        "sha": "9c142db2af55206a3b96de4f52ab6885e9f2dc56",
+        "version": "1.2.4",
+        "instructions_sha256": "9dd1a5d9a8888ffeda98dec7d8f26d5670f5fe6f9a37160e2b9792f221c983f1",
+        "description": "Deciding HOW to build something before writing it: comparing approaches or architectures, weighing trade-offs, planning a refactor, or writing an RFC or design document.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "write",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": false,
+        "class": null
       }
     ],
     "coder": [
@@ -887,6 +908,16 @@
         "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
         "version": "1.3.13",
         "instructions_sha256": "4b0083cb55062f040b922cea178f20e93e979b8fe08ff0ca69d862b26b0193c9",
+        "description": "Writing or changing code: implementing a ticket, building a feature, fixing a bug, adding a function — an independent, well-specified slice that can proceed without further decisions.",
+        "tools": null,
+        "effort": "default",
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "9c142db2af55206a3b96de4f52ab6885e9f2dc56",
+        "version": "1.3.14",
+        "instructions_sha256": "0e8a3a5feb74e2cd70d18412b1023fcc3863efdb9155c337f2ede684283ad7c5",
         "description": "Writing or changing code: implementing a ticket, building a feature, fixing a bug, adding a function — an independent, well-specified slice that can proceed without further decisions.",
         "tools": null,
         "effort": "default",
@@ -1241,6 +1272,16 @@
         "sha": "46c1f0081b492317b094d11e3fd5461ae021738b",
         "version": "1.6.0",
         "instructions_sha256": "56e706bef61554e048dcd6afb7d7606056b3ce70bb264b57cbfa7e6c2c4b29c2",
+        "description": "Checking how something looks and feels to the user: reviewing a screen, web app, or terminal UI for layout, spacing, colour, anti-vibe-coding, progressive disclosure, copy, or end-to-end UX interaction flows, or making a button or UI look nicer — the default consolidated Design + UX round on a user-visible change.",
+        "tools": null,
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "9c142db2af55206a3b96de4f52ab6885e9f2dc56",
+        "version": "1.6.1",
+        "instructions_sha256": "db501529de5d1c5f8dcf2dcd19779b5466b008feb08be2bf9f17702b26ce56dc",
         "description": "Checking how something looks and feels to the user: reviewing a screen, web app, or terminal UI for layout, spacing, colour, anti-vibe-coding, progressive disclosure, copy, or end-to-end UX interaction flows, or making a button or UI look nicer — the default consolidated Design + UX round on a user-visible change.",
         "tools": null,
         "effort": null,
@@ -2108,6 +2149,27 @@
         "sha": "4093b89a0816765c78a96ff4af5b11009ccd41b3",
         "version": "1.6.25",
         "instructions_sha256": "a3857b20938674ab6a255910200af811d10bfa7af6324bc97f65caa9188a3338",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
+      },
+      {
+        "sha": "9c142db2af55206a3b96de4f52ab6885e9f2dc56",
+        "version": "1.6.26",
+        "instructions_sha256": "3dfa2e58a4f9d499c9ff71741573d5111183f3535bdf0a66ccb9a6efe27b4b3e",
         "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
         "tools": [
           "read",
@@ -3174,6 +3236,27 @@
         "sha": "c041c5cb18416bde413d1234d0880378fd9252c2",
         "version": "1.3.21",
         "instructions_sha256": "9d8239d292ceff5d7fa247f60aadd987bd31d99059fd77acaa3c6ed638185bbe",
+        "description": "Reviewing a pull request, merge request, diff, commit range or patch for defects and bugs; auditing or critiquing code someone else (or another agent) wrote.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": false,
+        "class": null
+      },
+      {
+        "sha": "9c142db2af55206a3b96de4f52ab6885e9f2dc56",
+        "version": "1.3.22",
+        "instructions_sha256": "baab539db9c0eaa8e7eb900096a54a28cbb8bca27f4d2e2ab62bc9b301c1e359",
         "description": "Reviewing a pull request, merge request, diff, commit range or patch for defects and bugs; auditing or critiquing code someone else (or another agent) wrote.",
         "tools": [
           "read",
