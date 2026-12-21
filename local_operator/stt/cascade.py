@@ -473,7 +473,7 @@ def _review_metadata_valid(raw: Any, isolation: SpeakerIsolationResult) -> bool:
     # into an empty list or zero. Never derive draft eligibility from prose.
     if not isinstance(raw, dict) or raw.get("degraded_reason") != isolation.degraded_reason:
         return False
-    for key in ("speakers_detected", "background_words_filtered"):
+    for key in ("speakers_detected", "background_words_filtered", "unassigned_words_dropped"):
         value = raw.get(key, 0)
         if type(value) is not int or value < 0:
             return False

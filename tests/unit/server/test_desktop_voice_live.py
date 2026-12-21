@@ -27,6 +27,7 @@ import contextlib
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ from tests.unit.server.test_desktop_voice import (
     FakePool,
     _choose,
     _computer,
+    _wav_bytes,
 )
 from tests.unit.server.test_desktop_voice import (  # noqa: F401 - fixture reuse
     rig as rig,
@@ -283,18 +285,21 @@ def test_ambient_verified_segment_is_quiet_without_losing_next_command(live: Any
     async def script(conn: FakeConn) -> None:
         await conn.ready()
         await conn.send(verified(conn.session_id, 1, "Hey Siri, play music."))
-        await conn.send(verified(conn.session_id, 2, "Stop!"))
+        await conn.send(verified(conn.session_id, 2, "[chatter] (typing) [door closes]"))
+        await conn.send(verified(conn.session_id, 3, "[cough] [music playing]"))
+        await conn.send(verified(conn.session_id, 4, "[chatter] Stop!"))
         await conn.drain()
 
     live.hub.scripts.append(script)
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         assert ws.receive_json()["type"] == "session.ready"
-        refused = ws.receive_json()
-        assert refused["type"] == "transcript.refused" and refused["status"] == 422
-        assert refused["code"] == "computer_ambient" and "text" not in refused
-        assert ws.receive_json()["text"] == "Stop!"
+        for _ in range(3):
+            refused = ws.receive_json()
+            assert refused["type"] == "transcript.refused" and refused["status"] == 422
+            assert refused["code"] == "computer_ambient" and "text" not in refused
+        assert ws.receive_json()["text"] == "[chatter] Stop!"
     [command] = live.pool.remote.admissions
-    assert command["steer"] and command["text"] == "Stop!"
+    assert command["steer"] and command["text"] == "[chatter] Stop!"
 
 
 def test_reenabled_same_session_refuses_old_live_audio(live: Any) -> None:
@@ -363,7 +368,9 @@ def test_hub_fail_closed_codes_reach_the_desktop_without_fallback(
     assert live.pool.remote.admissions == []
 
 
-@pytest.mark.parametrize("owner", ["computer", "ordinary", "wrong_provider", "disabled", "stale"])
+@pytest.mark.parametrize(
+    "owner", ["computer", "ordinary", "wrong_provider", "disabled", "stale", "policy", "provider"]
+)
 def test_exhausted_upgrade_transport_offers_stage_a_without_replaying_audio(
     live: Any, monkeypatch: pytest.MonkeyPatch, owner: str
 ) -> None:
@@ -371,12 +378,18 @@ def test_exhausted_upgrade_transport_offers_stage_a_without_replaying_audio(
 
     if owner != "ordinary":
         _computer(live)
-    _choose(live, "elevenlabs" if owner == "wrong_provider" else "radient")
+    _choose(live, "elevenlabs" if owner in {"wrong_provider", "provider"} else "radient")
 
     async def refused(*args: Any, **kwargs: Any) -> None:
         if owner == "stale":
             voice_slot.enable(live.root, SESSION_B)
             voice_slot.enable(live.root, SESSION_A, now_ms=1)
+        if owner == "provider":
+            _choose(live, "radient")
+        if owner == "policy":
+            settings_io.write_setting(
+                ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+            )
         if owner == "disabled":
             settings_io.write_setting(
                 ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.mode"], "off"
@@ -398,6 +411,69 @@ def test_exhausted_upgrade_transport_offers_stage_a_without_replaying_audio(
     assert len(live.hub.mints) == rl.MAX_RECONNECT_ATTEMPTS + 1
     assert live.hub.conns == []
     assert live.pool.remote.admissions == []
+
+
+@pytest.mark.parametrize("change", ["lock", "provider", "slot", "policy", "origin"])
+def test_verified_batch_handoff_is_fenced_before_stt(
+    live: Any, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt.cascade import AudioPath, SttOutcome
+    from local_operator.stt.voice_lock import SpeakerIsolationResult
+
+    _computer(live)
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    live.hub.mint_refusals.append((501, "live_transcription_disabled"))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert _closed(ws)[0]["fallback"] == "stage_a"
+
+    calls = []
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        calls.append(kwargs)
+        return SttOutcome(
+            text="Back",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            speaker_isolation=SpeakerIsolationResult(
+                applied=True, mode="voiceprint", outcome="matched"
+            ),
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+
+    def utter() -> Any:
+        return live.client.post(
+            "/v1/desktop/voice/utterance",
+            headers=AUTH,
+            data={
+                "session_id": SESSION_A,
+                "request_id": str(uuid.uuid4()),
+                "require_voiceprint": "true",
+            },
+            files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
+        )
+
+    assert utter().status_code == 200
+    assert calls[0]["voice_lock"].is_voiceprint
+    assert calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    if change == "slot":
+        voice_slot.enable(live.root, SESSION_B)
+        voice_slot.enable(live.root, SESSION_A, now_ms=1)
+    elif change == "provider":
+        _choose(live, "elevenlabs")
+    elif change == "origin":
+        (live.root / "sessions" / SESSION_A / "origin.json").write_text('{"origin":"agent-config"}')
+    else:
+        key, value = ("mode", "off") if change == "lock" else ("fail_mode", "closed")
+        settings_io.write_setting(
+            ConfigManager(live.root), settings_io.BY_KEY[f"stt.voice_lock.{key}"], value
+        )
+    refused = utter()
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": {"code": "voice_capture_stale"}}
+    assert len(calls) == len(live.pool.remote.admissions) == 1
 
 
 def test_live_transcription_disabled_falls_back_to_stage_a(live: Any) -> None:

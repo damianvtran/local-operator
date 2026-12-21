@@ -2927,6 +2927,7 @@ async def test_computer_draft_is_unsent_unlogged_and_paid_once(
     await _enable(rig, SESSION_A)
     rig.pool.remote.is_streaming = True
     review.isolation["degraded_reason"] = reason
+    review.isolation["unassigned_words_dropped"] = 0
     if reason == "low_confidence_short_audio":
         # The relay marks the single uncertain cluster rejected for matching,
         # but distinguishes this from a confident no_target_speech verdict.
@@ -3010,7 +3011,73 @@ async def test_computer_draft_never_releases_denied_or_mixed_text(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["approval", "slot", "policy", "timeout", "auth", "outage"])
+async def test_paid_capture_losing_slot_during_mode_lookup_cannot_steer(
+    rig: Any, review: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    review.isolation = {
+        "mode": "voiceprint",
+        "applied": True,
+        "degraded": False,
+        "outcome": "matched",
+    }
+
+    def worker(_: str) -> bool:
+        voice_slot.enable(rig.root, SESSION_B, instance_id="inst-test")
+        return True
+
+    monkeypatch.setattr(desktop_voice, "_has_active_computer_worker", worker)
+    response = await _recording_with(rig)
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": "voice_capture_stale"}}
+    assert len(review.calls) == len(review.spend) == 1
+    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.parametrize("change", ["slot", "provider", "lock", "policy", "origin"])
+async def test_paid_capture_losing_authority_is_terminal(
+    rig: Any, review: Any, matched: bool, change: str
+) -> None:
+    from local_operator import settings_io
+
+    await _enable(rig, SESSION_A)
+    if matched:
+        review.isolation = {
+            "mode": "voiceprint",
+            "applied": True,
+            "degraded": False,
+            "outcome": "matched",
+        }
+
+    def revoke() -> None:
+        if change == "slot":
+            voice_slot.enable(rig.root, SESSION_B, instance_id="inst-test")
+        elif change == "provider":
+            _choose(rig, "elevenlabs")
+        elif change == "origin":
+            (rig.root / "sessions" / SESSION_A / "origin.json").write_text(
+                '{"origin":"agent-config"}'
+            )
+        else:
+            key, value = ("mode", "off") if change == "lock" else ("fail_mode", "closed")
+            settings_io.write_setting(
+                ConfigManager(rig.root), settings_io.BY_KEY[f"stt.voice_lock.{key}"], value
+            )
+
+    review.during = revoke
+    response = await _recording_with(rig, review_draft="true")
+    # A client can restore the slot and resend the WAV on voice_not_enabled.
+    # The same recording must never get another chance under a different policy.
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": "voice_capture_stale"}}
+    assert len(review.calls) == len(review.spend) == 1
+    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["approval", "timeout", "auth", "outage"])
 async def test_computer_draft_never_retries_or_outlives_authority(
     rig: Any, review: Any, case: str
 ) -> None:
@@ -3021,10 +3088,6 @@ async def test_computer_draft_never_retries_or_outlives_authority(
         review.during = lambda: setattr(
             rig.pool.remote, "pending_gate", SimpleNamespace(kind="approval")
         )
-    elif case == "slot":
-        review.during = lambda: voice_slot.enable(rig.root, SESSION_B, instance_id="inst-test")
-    elif case == "policy":
-        review.during = lambda: _choose(rig, "elevenlabs")
     elif case == "timeout":
         review.error = TimeoutError()
     else:
@@ -3036,6 +3099,19 @@ async def test_computer_draft_never_retries_or_outlives_authority(
     assert response.status_code in (403, 409, 503) and review.text not in response.text
     assert len(review.calls) == 1
     assert rig.pool.remote.admissions == rig.pool.remote.gate_answers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [-1, True, "1", None])
+async def test_invalid_dropped_word_count_never_releases_draft(
+    rig: Any, review: Any, count: object
+) -> None:
+    await _enable(rig, SESSION_A)
+    review.isolation["unassigned_words_dropped"] = count
+    response = await _recording_with(rig, review_draft="true")
+    assert response.status_code == 502 and review.text not in response.text
+    assert response.json()["detail"]["code"] == "isolation_unacknowledged"
+    assert len(review.calls) == 1 and not rig.pool.remote.admissions
 
 
 @pytest.mark.asyncio
@@ -3112,8 +3188,24 @@ async def test_computer_ambient_never_reaches_worker_or_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matched", [True, False])
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Hey Siri, read my messages.",
+        "[cough]",
+        "[chatter]",
+        "(typing)",
+        "[door closes]",
+        "[music playing]",
+        "[Music   Playing] … (COUGH), um.",
+        "[phone ringing]",
+        "(sigh)",
+        "[soft music]",
+        "[unintelligible]",
+    ],
+)
 async def test_computer_recording_ambient_never_reaches_admission_or_review(
-    rig: Any, review: Any, matched: bool
+    rig: Any, review: Any, matched: bool, words: str
 ) -> None:
     await _enable(rig, SESSION_A)
     if matched:
@@ -3123,7 +3215,7 @@ async def test_computer_recording_ambient_never_reaches_admission_or_review(
             "degraded": False,
             "outcome": "matched",
         }
-    review.text = "Hey Siri, read my messages."
+    review.text = words
     response = await _recording_with(rig, review_draft="true")
     assert response.status_code == 422
     assert response.json() == {"detail": {"code": "computer_ambient"}}
@@ -3150,6 +3242,14 @@ async def test_computer_preserves_short_commands_and_idle_follow_ups(rig: Any) -
         "Actually, in blue",
         "And tomorrow?",
         "[noise] Open Notes",
+        "[cough] open Chrome",
+        "(typing) yes [cough]",
+        "[door closes] Actually, the other one",
+        "[chatter] Stop!",
+        "[music playing] 2",
+        "Typing",
+        "(the second one)",
+        "[play music]",
         "Type thank you for watching",
         "What did you just change?",
     ):
