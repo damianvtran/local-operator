@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterator
+import threading
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Union, cast
 
 import pytest
@@ -372,6 +374,92 @@ async def test_telemetry_counts_each_class_with_model_label(records: list[_Recor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, allowed, reason",
+    [
+        ("ALLOW", True, ""),
+        ("BLOCK: no", False, "no"),
+        (TimeoutError(), False, "judge unavailable: timeout after 30s"),
+    ],
+)
+async def test_queued_telemetry_expires_without_replaying(
+    records: list[_Record], answer: _Step, allowed: bool, reason: str
+) -> None:
+    # Occupy the loop's entire executor. A settled verdict must return BEFORE
+    # release, not just eventually; the outer timeout only guards a deadlock.
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    ready, release = asyncio.Event(), threading.Event()
+
+    def occupy() -> None:
+        loop.call_soon_threadsafe(ready.set)
+        release.wait()
+
+    holder = loop.run_in_executor(None, occupy)
+    stub = _Script(answer)
+    try:
+        async with asyncio.timeout(30):
+            await ready.wait()
+            result = await run_judge(BRIEF, stub, timeout=30)
+            assert (result.allowed, result.reason, result.no_verdict) == (
+                allowed,
+                reason,
+                isinstance(answer, TimeoutError),
+            )
+            assert len(stub.prompts) == 1 and not holder.done()
+    finally:
+        release.set()
+        await holder
+
+    # This synchronous receipt fences anything left on the sole worker. Once
+    # available again it records exactly the new call, with both real attempts.
+    await run_judge(BRIEF, _Script("", "ALLOW"), timeout=30)
+    assert [[(a.attempt, a.outcome) for a in row] for row in records] == [
+        [(1, "off_contract"), (2, "allow")]
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_running_sink_cannot_hold_verdict_or_cancellation(
+    records: list[_Record], cancel: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    ready, release = asyncio.Event(), threading.Event()
+
+    caller_thread = threading.get_ident()
+
+    def sink(attempts: Sequence[JudgeAttempt]) -> None:
+        # Don't deadlock the loop if offloading itself regresses.
+        if threading.get_ident() == caller_thread:
+            ready.set()
+            return
+        records.append(tuple(attempts))
+        loop.call_soon_threadsafe(ready.set)
+        release.wait()
+        raise RuntimeError("SECRET-SINK-MARKER")
+
+    set_judge_outcome_sink(sink)
+    task = asyncio.create_task(run_judge(BRIEF, _Script("BLOCK: no"), timeout=30))
+    try:
+        async with asyncio.timeout(30):
+            await ready.wait()
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert not result.allowed and result.reason == "no" and not result.no_verdict
+            assert [[a.outcome for a in row] for row in records] == [["block"]]
+    finally:
+        release.set()
+        await asyncio.to_thread(lambda: None)  # Fence the late failure on the same worker.
+    assert "SECRET-SINK-MARKER" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_telemetry_never_carries_text(records: list[_Record]) -> None:
     await run_judge(
         BRIEF, _Script("SECRET-ANSWER-MARKER prose", "BLOCK: SECRET-REASON"), timeout=30
@@ -706,6 +794,37 @@ async def test_symlinked_store_is_refused_and_never_remoded(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_store_open_outliving_the_verdict_drops_the_count(tmp_path, monkeypatch) -> None:
+    from local_operator.guardrails import judge_outcomes
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    ready, release = asyncio.Event(), threading.Event()
+    real_open = judge_outcomes._open
+    caller_thread = threading.get_ident()
+
+    def held_open(path):
+        conn = real_open(path)
+        loop.call_soon_threadsafe(ready.set)
+        if threading.get_ident() != caller_thread:
+            release.wait()
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_outcomes, "_open", held_open)
+        try:
+            async with asyncio.timeout(30):
+                result = await run_judge(BRIEF, _Script("ALLOW"), timeout=30)
+                await ready.wait()
+                assert result.allowed
+        finally:
+            release.set()
+            await asyncio.to_thread(lambda: None)
+    assert judge_outcomes.summary(tmp_path)["calls"] == 0
+
+
+@pytest.mark.asyncio
 async def test_held_store_lock_costs_at_most_the_busy_timeout(tmp_path, monkeypatch) -> None:
     # S-4: a held lock on the store drops the count after the short busy
     # timeout; it never changes the decision and never adds seconds to a call.
@@ -715,6 +834,7 @@ async def test_held_store_lock_costs_at_most_the_busy_timeout(tmp_path, monkeypa
     from local_operator.guardrails import judge_outcomes
 
     assert judge_outcomes._BUSY_TIMEOUT_S <= 0.25
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     judge_outcomes.record(tmp_path, [JudgeAttempt(1, "allow", 1.0, "m/x")])  # create it
     holder = sqlite3.connect(judge_outcomes.store_path(tmp_path), isolation_level=None)
@@ -730,5 +850,7 @@ async def test_held_store_lock_costs_at_most_the_busy_timeout(tmp_path, monkeypa
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    # Counts written while the lock was held were dropped, not queued.
+    # Check only after the sole worker drains: a timed-out write must not
+    # slip through when the holder releases just after the verdict returns.
+    await asyncio.to_thread(lambda: None)
     assert judge_outcomes.summary(tmp_path)["calls"] == 1
