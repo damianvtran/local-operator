@@ -12,8 +12,10 @@ from contextlib import closing
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
@@ -549,6 +551,48 @@ def test_attention_uuid_is_revision_data_only_in_host_identity_fields() -> None:
         coverage.journal_metadata(
             {"custom_type": "attention_started", "details": {"token": token, "opener": token}}
         )
+
+
+# A synthetic v4 UUID whose digit run trips the veto both in canonical team
+# form and in the undashed spelling used for selectors and message IDs.
+_COLLISION = UUID("41111111-1111-4112-8abc-abcabcabcabc")
+
+
+def test_selector_is_scan_safe_before_it_becomes_tool_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad, good = _COLLISION.hex, "ab" * 16
+    assert evidence.checker._scan_text_deterministic(bad) == "pii_credit_card_detected"
+    draws = iter([bad, good])
+    monkeypatch.setattr(runtime, "secrets", SimpleNamespace(token_hex=lambda size: next(draws)))
+    assert runtime.capture(None, None, None) == good
+    # A selector-shaped value in actual content still vetoes the report.
+    with pytest.raises(wire.Refused):
+        evidence.Coverage().include({"arguments": {"block": bad}})
+
+
+def test_only_matching_journal_references_are_revision_data() -> None:
+    team, anchor = str(_COLLISION), _COLLISION.hex
+    assert evidence.checker._scan_text_deterministic(team) == "pii_credit_card_detected"
+    attention = {"custom_type": "completion_attention", "details": {"anchor": anchor}}
+    record = {"team_lineage": [team]}
+    roster = {"custom_type": "subagent_roster", "details": {"records": [record]}}
+    coverage = evidence.Coverage(team=team)
+    coverage.message({"role": "user", "content": [{"text": WORK}]})
+    coverage.message({"role": "assistant"}, entry_id=anchor)
+    for row in (attention, roster):
+        before = coverage.revision()
+        coverage.journal_metadata(row)
+        assert coverage.revision() != before
+        with pytest.raises(wire.Refused):
+            evidence.Coverage(team="another").journal_metadata(row)
+        with pytest.raises(wire.Refused):
+            coverage.include(row)
+    with pytest.raises(wire.Refused):
+        coverage.journal_metadata({**attention, "details": {"anchor": anchor, "reason": anchor}})
+    with pytest.raises(wire.Refused):
+        coverage.journal_metadata({**roster, "details": {"records": [{**record, "prompt": team}]}})
+    coverage.begin_history()
+    with pytest.raises(wire.Refused):
+        coverage.journal_metadata(attention)
 
 
 @pytest.mark.parametrize("subject", ["code", "service", "Python", "deployment", "infrastructure"])
