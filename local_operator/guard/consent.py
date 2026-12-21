@@ -2754,8 +2754,12 @@ class GuardConsentHost:
             v2_queue = GuardV2Queue(config_dir)
             if v2_queue.exists():
                 with handoff_lock(config_dir):
-                    v2_queue.strip_work_safety_for_tenant(tenant)
-                    discard_approval_trackers_for_org(config_dir, tenant)
+                    try:
+                        v2_queue.strip_work_safety_for_tenant(tenant)
+                    finally:
+                        # A failed write can be why evidence is still in RAM.
+                        # Another SQLite failure must not skip its withdrawal.
+                        discard_approval_trackers_for_org(config_dir, tenant)
             else:
                 discard_approval_trackers_for_org(config_dir, tenant)
         except Exception:  # noqa: BLE001 -- local consent update is already committed
@@ -2773,8 +2777,10 @@ class GuardConsentHost:
             v2_queue = GuardV2Queue(config_dir)
             if v2_queue.exists():
                 with handoff_lock(config_dir):
-                    v2_queue.strip_all_work_safety()
-                    discard_all_approval_trackers(config_dir)
+                    try:
+                        v2_queue.strip_all_work_safety()
+                    finally:
+                        discard_all_approval_trackers(config_dir)
             else:
                 discard_all_approval_trackers(config_dir)
         except Exception:  # noqa: BLE001 -- local consent update is already committed

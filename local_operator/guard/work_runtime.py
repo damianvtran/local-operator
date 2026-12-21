@@ -33,7 +33,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -346,6 +346,13 @@ class ActiveTraceBuilder:
 # ---------------------------------------------------------------------------
 
 
+def _v2_min_day(clock: Callable[[], float]) -> str:
+    """Oldest UTC day still eligible for both promotion and upload (inclusive)."""
+
+    today = _dt.datetime.fromtimestamp(clock(), _dt.UTC).date()
+    return (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
+
+
 @dataclass
 class _AutoPending:
     """Settled candidates, not part of the next turn's attribution or manual Finish."""
@@ -356,8 +363,26 @@ class _AutoPending:
     review_cycles: dict[str, _act.ReviewCycleRecord] = field(default_factory=dict)
     traces: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def acknowledge(self, durable: frozenset[tuple[str, str]]) -> None:
-        for family, rid in durable:
+    def expire(self, min_day: str) -> None:
+        # Staging validates canonical ISO days. Use each record's day, never
+        # the time of the last failed attempt, so retries cannot renew the TTL.
+        expired = [
+            (family, rid)
+            for family, records in (
+                (FAMILY_DECISIONS, self.decisions),
+                (FAMILY_TASK_TIME, self.task_time),
+                (FAMILY_REVIEW_CYCLES, self.review_cycles),
+            )
+            for rid, record in records.items()
+            if record.day < min_day
+        ]
+        expired.extend(
+            (FAMILY_TRACES, rid) for rid, trace in self.traces.items() if trace["day"] < min_day
+        )
+        self.discard(expired)
+
+    def discard(self, keys: Iterable[tuple[str, str]]) -> None:
+        for family, rid in keys:
             if family == FAMILY_DECISIONS:
                 self.decisions.pop(rid, None)
                 self.contexts.pop(rid, None)
@@ -416,6 +441,11 @@ class WorkSessionBuffer:
         self._has_settled_turn = False
         self._pending = _AutoPending()
         self.promotion_failures = 0
+
+    def discard_work_safety(self) -> None:
+        self.approval_tracker.clear()
+        for trace in self._pending.traces.values():
+            trace.pop("work_safety_v1", None)
 
     def set_active_context(
         self,
@@ -483,13 +513,20 @@ class WorkSessionBuffer:
         self._decision_context.clear()
         self._trace_decision_start_idx = 0
 
+    def _at_capacity(self, active: Sequence[Any], pending: Mapping[str, Any], limit: int) -> bool:
+        # The next turn collects before settlement. Reclaim expired retry slots
+        # before dropping a new record, without scanning on every healthy append.
+        if pending and len(active) + len(pending) >= limit:
+            self._pending.expire(_v2_min_day(time.time))
+        return len(active) + len(pending) >= limit
+
     def add_decision(
         self,
         record: _dec.GuardDecisionRecord,
         *,
         context: Mapping[str, Any] | None = None,
     ) -> bool:
-        if len(self.decisions) + len(self._pending.decisions) >= _MAX_BUFFER_DECISIONS:
+        if self._at_capacity(self.decisions, self._pending.decisions, _MAX_BUFFER_DECISIONS):
             return False
         self.decisions.append(record)
         captured: dict[str, Any] = dict(self._active_context)
@@ -503,19 +540,19 @@ class WorkSessionBuffer:
         return True
 
     def add_task_time(self, record: _act.TaskTimeRecord) -> bool:
-        if len(self.task_time) + len(self._pending.task_time) >= _MAX_BUFFER_TASKS:
+        if self._at_capacity(self.task_time, self._pending.task_time, _MAX_BUFFER_TASKS):
             return False
         self.task_time.append(record)
         return True
 
     def add_review_cycle(self, record: _act.ReviewCycleRecord) -> bool:
-        if len(self.review_cycles) + len(self._pending.review_cycles) >= _MAX_BUFFER_REVIEWS:
+        if self._at_capacity(self.review_cycles, self._pending.review_cycles, _MAX_BUFFER_REVIEWS):
             return False
         self.review_cycles.append(record)
         return True
 
     def add_trace(self, trace: Mapping[str, Any]) -> bool:
-        if len(self.traces) + len(self._pending.traces) >= _MAX_BUFFER_TRACES:
+        if self._at_capacity(self.traces, self._pending.traces, _MAX_BUFFER_TRACES):
             return False
         if not ingest.validate_trace_record(trace):
             return False
@@ -1262,27 +1299,27 @@ def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: 
 
 
 def discard_approval_trackers_for_org(config_dir: Path | str, tenant_id: str) -> int:
-    """Clear only in-memory ``approval_tracker`` state for ``tenant_id`` (base buffer kept)."""
+    """Clear approval state and pending optional evidence for this tenant, keeping base rows."""
 
     root_key = str(Path(config_dir).resolve())
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
             if k[0] == root_key and buf.tenant_id == tenant_id:
-                buf.approval_tracker.clear()
+                buf.discard_work_safety()
                 cleared += 1
     return cleared
 
 
 def discard_all_approval_trackers(config_dir: Path | str) -> int:
-    """Clear every in-memory ``approval_tracker`` under ``config_dir`` (device revoke)."""
+    """Clear approval state and pending optional evidence on device revoke."""
 
     root_key = str(Path(config_dir).resolve())
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
             if k[0] == root_key:
-                buf.approval_tracker.clear()
+                buf.discard_work_safety()
                 cleared += 1
     return cleared
 
@@ -2117,8 +2154,7 @@ class WorkV2Uploader:
             report.skipped = "account_mismatch"
             return report
 
-        today = _dt.datetime.fromtimestamp(self._clock(), _dt.UTC).date()
-        min_day = (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
+        min_day = _v2_min_day(self._clock)
         # One wire observation per live destination flush, never persisted. The same
         # bearer makes the writes, and preparation below rechecks local authority.
         enriched: bool | None = None
@@ -2991,6 +3027,7 @@ def settle_auto_work_turn(
         try:
             buf.stage_auto_turn(dest, merged_enrichment)
             pending = buf._pending
+            pending.expire(_v2_min_day(clock))
             if pending.traces:
                 safety, processor, epoch = _live_safety_witnesses(
                     root,
@@ -3031,7 +3068,7 @@ def settle_auto_work_turn(
             # authorized settlement in this process can retry these exact IDs.
             buf.promotion_failures += 1
             return 0
-        pending.acknowledge(result.durable)
+        pending.discard(result.durable)
         if result.deferred:
             buf.promotion_failures += 1
         promoted = result.inserted

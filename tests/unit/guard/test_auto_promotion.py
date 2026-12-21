@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from contextlib import closing
 from dataclasses import replace
 
@@ -124,6 +125,56 @@ def test_partial_cap_acknowledges_pending_and_sent_duplicates_without_using_slot
     assert rt.settle_auto_work_turn(path, SID) == db.pending_count() == 0
 
 
+@pytest.mark.parametrize("full", [None, "DECISIONS", "TASKS", "REVIEWS", "TRACES"])
+def test_expired_retry_cannot_reenter_queue_or_block_fresh_turn(auto, monkeypatch, full):
+    buf, dest, db = auto
+    today = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = today - dt.timedelta(days=queue.V2_TTL_DAYS + 1)
+    if full:
+        monkeypatch.setattr(rt, f"_MAX_BUFFER_{full}", 1)
+
+    def collect(day, trace_id):
+        decision = replace(_decision(), day=day)
+        task = act.TaskTimeRecord(act.WORKFLOW_GENERAL, act.TERMINAL_DROPPED, None, day=day)
+        review = act.ReviewCycleRecord("merged", "2", day=day)
+        assert buf.add_decision(decision, context={"model_id": "gemini-4-neon"})
+        assert buf.add_task_time(task)
+        assert buf.add_review_cycle(review)
+        assert buf.add_trace(_sample_trace({"trace_id": trace_id, "day": day}))
+        return decision.record_id
+
+    old = collect(start.date().isoformat(), "a" * 32)
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "MAX_PENDING_PER_DEST", 0)
+        assert rt.settle_auto_work_turn(buf.config_dir, SID, clock=start.timestamp) == 0
+    assert old in buf._pending.contexts
+    fresh = collect(today.date().isoformat(), "b" * 32)
+    assert rt.settle_auto_work_turn(buf.config_dir, SID, clock=today.timestamp) == 4
+    assert not buf._pending.contexts and db.pending_count() == 4
+    ids = dest.account_id, dest.tenant_id, dest.install_id
+    for family in (*queue.V2_BATCH_FAMILIES, queue.FAMILY_TRACES):
+        (row,) = db.pending_for_destination(*ids, family)
+        assert row.body["day"] == today.date().isoformat()
+        if family == queue.FAMILY_DECISIONS:
+            assert row.record_id == fresh
+
+
+def test_retry_keeps_inclusive_utc_cutoff(auto, monkeypatch):
+    buf, dest, db = auto
+    start = dt.datetime(2026, 12, 30, tzinfo=dt.UTC)
+    decision = replace(_decision(), day=start.date().isoformat())
+    assert buf.add_decision(decision, context={"model_id": "gemini-4-neon"})
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "MAX_PENDING_PER_DEST", 0)
+        assert rt.settle_auto_work_turn(buf.config_dir, SID, clock=start.timestamp) == 0
+    edge = start + dt.timedelta(days=queue.V2_TTL_DAYS, hours=23, minutes=59, seconds=59)
+    assert rt.settle_auto_work_turn(buf.config_dir, SID, clock=edge.timestamp) == 1
+    (row,) = db.pending_for_destination(
+        dest.account_id, dest.tenant_id, dest.install_id, queue.FAMILY_DECISIONS
+    )
+    assert row.record_id == decision.record_id and row.body["model_id"] == "gemini-4-neon"
+
+
 def test_serialization_failure_preserves_context_but_invalid_records_cannot_poison_retry(
     auto, monkeypatch, caplog
 ):
@@ -135,7 +186,7 @@ def test_serialization_failure_preserves_context_but_invalid_records_cannot_pois
     assert buf.add_decision(replace(decision, record_id="f" * 32, day="20261201"))
     assert buf.add_task_time(task) and buf.add_task_time(replace(task, record_id="invalid"))
     assert buf.add_review_cycle(review)
-    assert buf.add_trace(_sample_trace())
+    assert buf.add_trace(_sample_trace({"day": decision.day}))
 
     def fail(*_args, **_kwargs):
         raise RuntimeError("never log payload details")
@@ -218,18 +269,57 @@ def test_private_marker_clears_failed_work(selected, monkeypatch):
     assert queue.GuardV2Queue(path).pending_count() == 0
 
 
-def test_narrowed_scopes_and_stripped_witnesses_cannot_return_after_another_failure(
-    auto, monkeypatch
-):
-    buf, dest, db = auto
+@pytest.fixture
+def safety_trace(monkeypatch):
     safety, processor = "a" * 32, "b" * 32
     evidence = rt.SafetyCounters(rt.Witness(1, safety, processor))
     evidence.tool_wait()
     snapshot = evidence.freeze()
     assert snapshot is not None
-    assert buf.add_trace(_sample_trace({"work_safety_v1": snapshot.wire()}))
-    assert buf.add_decision(_decision())
     monkeypatch.setattr(rt, "_live_safety_witnesses", lambda *a, **kw: (safety, processor, 1))
+    return _sample_trace(
+        {"day": dt.datetime.now(dt.UTC).date().isoformat(), "work_safety_v1": snapshot.wire()}
+    )
+
+
+@pytest.mark.parametrize("device", [False, True])
+def test_optional_withdrawal_strips_pending_evidence_before_retry(
+    auto, monkeypatch, safety_trace, device
+):
+    buf, dest, db = auto
+    assert buf.add_trace(safety_trace)
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "MAX_PENDING_PER_DEST", 0)
+        assert rt.settle_auto_work_turn(buf.config_dir, SID) == 0
+    trace_id = safety_trace["trace_id"]
+    rt.GuardConsentHost._strip_local_work_safety(buf.config_dir, "another-tenant")
+    assert db.exists() and "work_safety_v1" in buf._pending.traces[trace_id]
+
+    # SQLite can still be failing when the user withdraws. RAM cleanup must not depend on it.
+    def unavailable(*_args):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(queue.GuardV2Queue, "strip_all_work_safety", unavailable)
+    monkeypatch.setattr(queue.GuardV2Queue, "strip_work_safety_for_tenant", unavailable)
+    if device:
+        rt.GuardConsentHost._strip_all_local_work_safety(buf.config_dir)
+    else:
+        rt.GuardConsentHost._strip_local_work_safety(buf.config_dir, dest.tenant_id)
+    assert "work_safety_v1" not in buf._pending.traces[trace_id]
+    assert rt.settle_auto_work_turn(buf.config_dir, SID) == 1
+    (row,) = db.pending_for_destination(
+        dest.account_id, dest.tenant_id, dest.install_id, queue.FAMILY_TRACES
+    )
+    assert row.record_id == trace_id and "work_safety_v1" not in row.body
+
+
+def test_narrowed_scopes_and_stripped_witnesses_cannot_return_after_another_failure(
+    auto, monkeypatch, safety_trace
+):
+    buf, dest, db = auto
+    safety = safety_trace["work_safety_v1"]["grant_gen"]
+    assert buf.add_trace(safety_trace)
+    assert buf.add_decision(_decision())
     with monkeypatch.context() as patch:
         patch.setattr(queue, "MAX_PENDING_PER_DEST", 0)
         assert rt.settle_auto_work_turn(buf.config_dir, SID) == 0
