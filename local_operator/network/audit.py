@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from local_operator.network.store import audit_path
+from local_operator.network.store import audit_path, missing_path_ancestors
 from local_operator.paths import config_dir
 
 SCHEMA = "lop.mesh.audit.v1"
@@ -1870,10 +1870,8 @@ class AuditLog:
         try:
             # A newly created directory also needs its own parent synced;
             # syncing only audit.jsonl's parent can lose the whole directory.
-            parent = self._path.parent
-            while not parent.exists():
-                self._pending_directory_syncs.add(parent.parent)
-                parent = parent.parent
+            for missing in missing_path_ancestors(self._path.parent):
+                self._pending_directory_syncs.add(missing.parent)
             self._path.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(self._path.parent, 0o700)
             self._rotate_if_needed()
@@ -2317,10 +2315,8 @@ class AuditLog:
         try:
             # The lock lives in the log's directory, so create it the way ``flush``
             # does (0700, unsynced ancestors remembered for the next durable sync).
-            parent = self._path.parent
-            while not parent.exists():
-                self._pending_directory_syncs.add(parent.parent)
-                parent = parent.parent
+            for missing in missing_path_ancestors(self._path.parent):
+                self._pending_directory_syncs.add(missing.parent)
             self._path.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(self._path.parent, 0o700)
             flags = os.O_CREAT | os.O_RDWR | O_BINARY | getattr(os, "O_NOFOLLOW", 0)

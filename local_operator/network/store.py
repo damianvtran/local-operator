@@ -71,6 +71,7 @@ CLI startup path, and the registry drags ``procstate`` (which can shell out to
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -350,6 +351,24 @@ def _sync_private_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def missing_path_ancestors(path: Path) -> list[Path]:
+    """Missing ``path`` and its ancestors, ending before the existing parent.
+
+    A root whose ``exists()`` is false cannot be narrowed further. Refuse it
+    explicitly instead of spinning in ``while not current.exists()`` (notably
+    on Windows where a missing UNC share or drive root probes remotely).
+    """
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            raise OSError(errno.ENOENT, "path has no existing ancestor", os.fspath(current))
+        missing.append(current)
+        current = parent
+    return missing
+
+
 def _ensure_private_directory_durable(directory: Path) -> None:
     """Persist every new directory entry, not just the final file's rename.
 
@@ -358,11 +377,8 @@ def _ensure_private_directory_durable(directory: Path) -> None:
     failure is propagated: callers must treat it as potentially committed,
     never as proof that nothing changed on disk.
     """
-    missing: list[Path] = []
-    current = directory
-    while not current.exists():
-        missing.append(current)
-        current = current.parent
+    missing = missing_path_ancestors(directory)
+    current = missing[-1].parent if missing else directory
     _sync_private_directory(current)
     for child in reversed(missing):
         try:
