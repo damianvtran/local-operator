@@ -39,9 +39,7 @@ DESIGN & CONSTRAINTS
 from __future__ import annotations
 
 import fnmatch
-import glob
 import math
-import os
 import re
 import selectors
 import subprocess
@@ -51,6 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import redaction_shapes
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
 from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
 
@@ -974,9 +974,9 @@ def _run_git(
         "diff.noprefix=false",
     ]
     if git_dir:
-        cmd.extend(["--git-dir", git_dir])
+        cmd.extend(["--git-dir", hostpath.native(git_dir)])
     if work_tree:
-        cmd.extend(["--work-tree", work_tree])
+        cmd.extend(["--work-tree", hostpath.native(work_tree)])
     cmd.extend(args)
 
     sub_env = dict(os.environ)
@@ -991,7 +991,7 @@ def _run_git(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=cwd,
+            cwd=hostpath.native(cwd),
             env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1220,7 +1220,7 @@ def _scan_worktree_file(
 
     if budget[0] <= 0:
         return
-    full = Path(rel_path) if os.path.isabs(rel_path) else (Path(base_dir) / rel_path)
+    full = hostpath.host_file(os.path.join(base_dir, rel_path))
     try:
         if not full.is_file() or full.is_symlink():
             return
@@ -1368,7 +1368,7 @@ def _load_gitignore_rules(dir_path: str, real_root: str) -> list[_GitignoreRule]
             return []
         if not _is_within_root(gi_path, real_root):
             return []
-        with open(gi_path, "rb") as fh:
+        with open(hostpath.native(gi_path), "rb") as fh:
             raw = fh.read(_MAX_GITIGNORE_BYTES)
     except OSError:
         return []
@@ -1607,10 +1607,10 @@ def _expand_uninitialized_pathspec(
     candidates: list[Path] = []
     if has_glob:
         pattern = spec if os.path.isabs(spec) else os.path.join(base_dir, spec)
-        for matched in sorted(glob.glob(pattern, recursive=True))[:limit]:
-            candidates.append(Path(matched))
+        for matched in sorted(hostpath.glob(pattern, recursive=True))[:limit]:
+            candidates.append(hostpath.host_file(matched))
     else:
-        target = Path(spec) if os.path.isabs(spec) else (Path(base_dir) / spec)
+        target = hostpath.host_file(os.path.join(base_dir, spec))
         if target.exists() or target.is_symlink():
             candidates.append(target)
 
@@ -1747,10 +1747,10 @@ def _expand_pathspec_targets(
     candidates: list[Path] = []
     if has_glob:
         pattern = spec if os.path.isabs(spec) else os.path.join(base_dir, spec)
-        for matched in sorted(glob.glob(pattern, recursive=True))[:limit]:
-            candidates.append(Path(matched))
+        for matched in sorted(hostpath.glob(pattern, recursive=True))[:limit]:
+            candidates.append(hostpath.host_file(matched))
     else:
-        target = Path(spec) if os.path.isabs(spec) else (Path(base_dir) / spec)
+        target = hostpath.host_file(os.path.join(base_dir, spec))
         if target.exists():
             candidates.append(target)
 
@@ -1858,7 +1858,7 @@ def _read_remote_merge_parents(
         return []
     mh_path = mh_rel if os.path.isabs(mh_rel) else os.path.join(effective_cwd, mh_rel)
     try:
-        with open(mh_path, encoding="utf-8", errors="replace") as fh:
+        with open(hostpath.native(mh_path), encoding="utf-8", errors="replace") as fh:
             raw_lines = fh.read(_REMOTE_MERGE_MAX_PARENTS * 128).splitlines()[
                 :_REMOTE_MERGE_MAX_PARENTS
             ]
@@ -2476,7 +2476,10 @@ def check_git_secret_leak(
     if not cwd:
         return None
 
-    home = env.get("HOME") if env else None
+    # Bash runs the command, so ``/c/repo``, ``C:/repo`` and ``C:\\repo`` must all
+    # reach the repository: one Guard cannot find is one it does not scan.
+    home = hostpath.environment(env).get("HOME") if env else None
+    cwd = hostpath.internal(cwd)
     actions = _extract_git_actions(command, cwd, home)
     if not actions:
         return None

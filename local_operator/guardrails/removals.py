@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import logging
-import os
 import sqlite3
 import stat
 import uuid
@@ -18,10 +17,12 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from local_operator.guardrails import hostpath
 from local_operator.guardrails import provenance as prov
+from local_operator.guardrails.hostpath import os
 from local_operator.sqlite_file_identity import encode_stat
 
 if TYPE_CHECKING:
@@ -96,13 +97,15 @@ def python_removals(code: str, cwd: str | None) -> list[str]:
     is recorded. Relative literals inside code that changes cwd are skipped.
     """
     return [
-        path if os.path.isabs(path) else os.path.join(cwd or "", path)
+        hostpath.internal(path) if os.path.isabs(path) else os.path.join(cwd or "", path)
         for path in python_literals(code)
         if os.path.isabs(path) or (cwd is not None and "chdir" not in code)
     ]
 
 
 def python_literals(code: str) -> list[str]:
+    """The ``rmtree`` operands as written: ``harness.loop`` joins them to the
+    worker's cwd with the host's own ``os.path``, so they keep its spelling."""
     if "rmtree" not in code:
         return []
     try:
@@ -217,7 +220,7 @@ def snapshot(paths: dict[str, bool], recursive: Iterable[str] = ()) -> tuple[Obs
     }
     # Same breadth as the existing glob cap. Only read row keys in each
     # explicit root's index range; do not walk the directory or the ledger.
-    top = sorted(p for p in roots if not any(str(q) in roots for q in Path(p).parents))
+    top = sorted(p for p in roots if not any(str(q) in roots for q in PurePosixPath(p).parents))
     paths = {**dict.fromkeys(prov.recorded_descendant_paths(top, limit=_GLOB_CAP), False), **paths}
     observations: dict[str, Observation] = {}
     worktrees = 0
@@ -243,11 +246,11 @@ def observe(
     from local_operator.secrets.runtime import scrub
 
     try:
-        path = os.fspath(path)
-        st = os.lstat(path)
+        path = hostpath.internal(os.fspath(path))
+        st = prov._lstat(path)
         if not stat.S_ISDIR(st.st_mode):
             return None
-        real = os.path.realpath(path)
+        real = prov._real(path)
     except (OSError, ValueError):
         return None
     if scrub(path) != path or scrub(real) != real:
@@ -259,8 +262,8 @@ def observe(
     # record or an old row for a now-reused path.
     worktree = worktree or is_linked_worktree(real)
     creators = prov.recorded_creators(real, state_root=state_root, worktree_generation=worktree)
-    sessions = os.path.realpath(prov.ledger_path(state_root).parent.parent / "sessions")
-    if not (worktree or session_directory or creators or real.startswith(sessions + os.sep)):
+    sessions = prov._real(os.fspath(prov.ledger_path(state_root).parent.parent / "sessions"))
+    if not (worktree or session_directory or creators or real.startswith(sessions + "/")):
         return None
     dirty, untracked = change_flags(real) if worktree and read_git else (None, None)
     return Observation(
@@ -275,7 +278,7 @@ def observe(
 
 def _absent(path: str | Path) -> bool:
     try:
-        os.lstat(path)
+        prov._lstat(os.fspath(path))
     except FileNotFoundError:
         return True
     except (OSError, ValueError):
@@ -320,7 +323,7 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
             conn.execute("BEGIN IMMEDIATE")
             for obs in observations:
                 try:
-                    current = os.lstat(obs.path)
+                    current = prov._lstat(obs.path)
                 except OSError:
                     continue
                 if _generation(current) != obs.generation or not stat.S_ISDIR(current.st_mode):
@@ -331,7 +334,10 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
                 birth = stamp if getattr(current, "st_birthtime", 0) else 0
                 # The active lookup and the new claim must use identical keys,
                 # including on volumes with unsigned serials or wider file IDs.
-                identity = (obs.path, encode_stat(dev), encode_stat(ino), encode_stat(birth))
+                # Rows hold the host's spelling: people and other packages read
+                # them, and :func:`history` looks a path up as it was typed.
+                row_path = hostpath.native(obs.path)
+                identity = (row_path, encode_stat(dev), encode_stat(ino), encode_stat(birth))
                 active = conn.execute(
                     "SELECT token, claim_group, pid FROM removal_claims AS active"
                     " WHERE path=? AND dev=? AND ino=? AND birth=? AND NOT EXISTS"
@@ -342,7 +348,7 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
                 for other, group, pid in active:
                     if _pid_gone(pid):
                         conn.execute(
-                            "DELETE FROM removal_claims WHERE token=? AND path=?", (other, obs.path)
+                            "DELETE FROM removal_claims WHERE token=? AND path=?", (other, row_path)
                         )
                     else:
                         live.append(group)
@@ -392,7 +398,7 @@ def commit(
                 )
             )
             for obs in observations:
-                claimed_path = os.fspath(removed_at_path) if removed_at_path else obs.path
+                claimed_path = hostpath.native(os.fspath(removed_at_path or obs.path))
                 if (
                     claimed_path not in claims
                     or not _absent(obs.path)
@@ -408,7 +414,7 @@ def commit(
                     " creating_owner, dirty, untracked, guard_decision, source, claim_group)"
                     " VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_group) DO NOTHING",
                     (
-                        obs.path,
+                        hostpath.native(obs.path),
                         now,
                         None if ambiguous else acting_session,
                         None if ambiguous else subagent_label,
@@ -488,7 +494,9 @@ def audited_removal(
                 acting_session=actor,
                 subagent_label=label,
                 state_root=state_root,
-                removed_at_path=Path(current.path) if moved_from is not None and current else None,
+                removed_at_path=(
+                    hostpath.host_file(current.path) if moved_from is not None and current else None
+                ),
             )
 
 
@@ -508,7 +516,7 @@ def history(path: str | Path, *, state_root: Path | None = None) -> list[dict[st
             "SELECT path, removed_at, acting_session, subagent_label, creating_owner,"
             " dirty, untracked, guard_decision, source FROM removed"
             " WHERE path IN (?, ?) ORDER BY id DESC",
-            (target, real),
+            (hostpath.native(target), hostpath.native(real)),
         ):
             entry = dict(row)
             for key in ("dirty", "untracked"):

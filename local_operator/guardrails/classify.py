@@ -31,7 +31,6 @@ import dataclasses
 import enum
 import fnmatch
 import functools
-import os
 import re
 import sqlite3
 import stat
@@ -42,7 +41,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from local_operator.guardrails import expansion_tripwire
+from local_operator.guardrails import expansion_tripwire, hostpath
+from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
     Creation,
@@ -248,6 +248,8 @@ def _split_below_root(path: str) -> tuple[str, str] | None:
     Existence isn't a termination condition: repeated SMB probes can stall
     the session thread, and even a purely lexical walk would spin forever.
     """
+    if hostpath.is_root(path):
+        return None
     parent, tail = os.path.split(path)
     return (parent, tail) if parent != path else None
 
@@ -286,7 +288,7 @@ def _on_disk_case(path: str) -> str | None:
             leaf = next((n for n in names if n.casefold() == leaf.casefold()), leaf)
         canonical = os.path.join(canonical, leaf)
     out = os.path.join(canonical, *reversed(rest)) if rest else canonical
-    return out if out != path else None
+    return out if out not in (path, hostpath.internal(path)) else None
 
 
 def _canonical_dir(directory: str) -> str | None:
@@ -1496,7 +1498,7 @@ def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) 
     if _has_null(path):
         return False
     norm = path.rstrip("/") or "/"
-    if norm == "/":
+    if hostpath.is_root(norm) or hostpath.is_unmapped(norm):
         return False
     if any(_under_ci(norm, st) for st in prot.state_roots):
         return False
@@ -1522,6 +1524,10 @@ def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) 
             root_norm = root.rstrip("/") or "/"
             if norm != root_norm and _under(norm, root_norm):
                 return True
+    for root in hostpath.temp_roots():
+        relocated = any(_under(norm, home) and _under(home, root) for home in prot.homes)
+        if norm != root and _under_ci(norm, root) and not relocated:
+            return True
     # 3. Deep build/cache basenames outside state roots, not top-level home
     #    children (home caches are already handled in (1)), and not a git repo.
     base = os.path.basename(norm)
@@ -1538,7 +1544,7 @@ def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
     if _has_null(path):
         return False
     norm = path.rstrip("/") or "/"
-    if norm == "/":
+    if hostpath.is_root(norm) or hostpath.is_unmapped(norm):
         return False
     if any(_under_ci(norm, st) for st in prot.state_roots):
         return False
@@ -1630,6 +1636,12 @@ def _pattern_matches_regenerable_cache(
     return predicate(sample, prot, env)
 
 
+def _host_system_root(path: str) -> bool:
+    """Is ``path`` one of the host's own directories POSIX has no name for?"""
+    folded = path.casefold()
+    return any(folded == root.casefold() for root in hostpath.system_roots())
+
+
 def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     destroying = target.op in _DESTROYING_OPS
     evidence = _evidence_reason(path, target, prot)
@@ -1646,7 +1658,7 @@ def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
             return "the encrypted secret store"
     if not destroying:
         return None
-    if path == "/":
+    if hostpath.is_root(path):
         return "the filesystem root"
     for state in prot.state_roots:
         if _is_ancestor_or_self(path, state):
@@ -1661,8 +1673,10 @@ def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     for home in prot.homes:
         if _is_ancestor_or_self(path, home):
             return "the home directory" if path == home else "an ancestor of the home directory"
-    if path in _SYSTEM_CRITICAL_ROOTS or (
-        _case_insensitive("/") and path.casefold() in _SYSTEM_CRITICAL_ROOTS_FOLDED
+    if (
+        path in _SYSTEM_CRITICAL_ROOTS
+        or (_case_insensitive("/") and path.casefold() in _SYSTEM_CRITICAL_ROOTS_FOLDED)
+        or _host_system_root(path)
     ):
         return "a critical system directory"
     for cred in prot.credential_dirs:
@@ -1723,6 +1737,7 @@ def _critical_by_pattern(target: Target, prot: _Protected, *, globstar: bool = F
         *(prot.credential_dirs if destroying else ()),
         *(prot.protected_state_paths if destroying else ()),
         *(_SYSTEM_CRITICAL_ROOTS if destroying else ()),
+        *(hostpath.system_roots() if destroying else ()),
     ]
     for protected in candidates:
         if _pattern_reaches(target.pattern, protected, fold=_case_insensitive(protected)):
@@ -1748,6 +1763,8 @@ def _high_reason(path: str, target: Target, prot: _Protected, *, link: bool = Fa
         return "git clean removes untracked work"
     if any(_under(path, own) for own in prot.own_session):
         return None
+    if hostpath.is_unmapped(path):
+        return "a path on no drive or share that can be identified"
     if target.op == "unprotect":
         # Never LOW outside the session's own directory, even where removing
         # the same path would be (incident 2026-11-14: ``chmod -R u+w`` of a
@@ -1851,7 +1868,7 @@ def _tsbuildinfo_file(full: str) -> bool:
     try:
         if os.path.getsize(full) > 64 * 1024 * 1024:
             return False
-        with open(full, "rb") as fh:
+        with open(hostpath.native(full), "rb") as fh:
             data = json.loads(fh.read())
     except (OSError, ValueError, RecursionError, MemoryError):
         # #4550 R1-m2: deeply nested JSON raises RecursionError; hold, quietly.
@@ -1939,7 +1956,7 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
             return None
         try:
             listed = subprocess.run(
-                ["git", "-C", repo, "worktree", "list", "--porcelain"],
+                ["git", "-C", hostpath.native(repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1958,7 +1975,7 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
     try:
         if not stat.S_ISREG(os.lstat(marker).st_mode):
             return None
-        with open(marker, encoding="utf-8") as fh:
+        with open(hostpath.native(marker), encoding="utf-8") as fh:
             text = fh.read(4097)
     except (OSError, ValueError):
         return None
@@ -2265,7 +2282,7 @@ def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _Tra
     entry names are compared through the case/normalization-folding key.
     """
     env = _git_env()
-    common = os.path.join(repo, ".git")
+    common = hostpath.native(os.path.join(repo, ".git"))
     try:
         refs = subprocess.run(
             ["git", "--git-dir", common, "for-each-ref", "--format=%(objectname)"],
@@ -2795,8 +2812,8 @@ def _remnant_proof_uncached(path: str) -> str | None:
     budget = min(900.0, 30.0 + len(files) * 0.03)
     try:
         hashed = subprocess.run(
-            ["git", "-C", repo, "hash-object", "--no-filters", "--stdin-paths"],
-            input="\n".join(files) + "\n",
+            ["git", "-C", hostpath.native(repo), "hash-object", "--no-filters", "--stdin-paths"],
+            input="\n".join(hostpath.native(name) for name in files) + "\n",
             capture_output=True,
             text=True,
             timeout=budget,
@@ -2806,7 +2823,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         if hashed.returncode != 0 or len(oids) != len(files):
             return None
         checked = subprocess.run(
-            ["git", "-C", repo, "cat-file", "--batch-check=%(objecttype)"],
+            ["git", "-C", hostpath.native(repo), "cat-file", "--batch-check=%(objecttype)"],
             input="\n".join(oids) + "\n",
             capture_output=True,
             text=True,
@@ -3014,7 +3031,8 @@ def _resolved_new_path(path: str) -> str | None:
     real_base = _safe_realpath(cur)
     if real_base is None:
         return None
-    return os.path.normpath(os.path.join(real_base, *reversed(tail))) if tail else real_base
+    landed = os.path.normpath(os.path.join(real_base, *reversed(tail))) if tail else real_base
+    return hostpath.like(landed, path)
 
 
 def _enclosing_git_root(path: str) -> str | None:
@@ -3023,7 +3041,7 @@ def _enclosing_git_root(path: str) -> str | None:
     while cur not in ("", "/"):
         try:
             if os.path.exists(os.path.join(cur, ".git")):
-                return cur
+                return hostpath.like(cur, path)
         except OSError:
             return None
         parent = os.path.dirname(cur)
@@ -3086,11 +3104,13 @@ def _unsafe_move_destination_reason(landed_path: str, prot: _Protected) -> str |
         if any(_under(candidate, i) for i in prot.install_roots):
             return "move destination is inside installed lop generations"
         if (
-            candidate == "/"
+            hostpath.is_root(candidate)
             or candidate in prot.homes
             or candidate in _SYSTEM_CRITICAL_ROOTS
             or (_case_insensitive("/") and candidate.casefold() in _SYSTEM_CRITICAL_ROOTS_FOLDED)
             or any(_under_ci(candidate, r) for r in _SYSTEM_MOVE_PROTECTED_ROOTS)
+            or _host_system_root(candidate)
+            or hostpath.is_unmapped(candidate)
         ):
             return "move destination is a protected system or home path"
     return None
@@ -3299,7 +3319,7 @@ def _rank_target(
         notes.append("contains an unresolvable substitution or variable (opaque)")
     if target.unknown_cwd:
         notes.append("relative to a working directory that cannot be determined")
-    if target.unpinned:
+    if target.unpinned and hostpath.AMBIGUOUS_DRIVE_NOTE not in target.empty:
         notes.append(
             "a '..' follows a component that is missing or that this command re-links, "
             "so where it lands cannot be known (unresolved)"
@@ -4405,6 +4425,7 @@ def _literal_remove_path(
     bash expands. An unquoted reference does not prove one operand: even a
     literal list value can undergo field splitting and pathname expansion.
     """
+    segment = hostpath.prose(segment)
     if not _LITERAL_WORDS.fullmatch(segment):
         return None
     words, redirects = scan(segment)
@@ -4447,7 +4468,7 @@ def _literal_remove_path(
     # ``git worktree remove`` takes exactly one worktree per invocation.
     if len(argv) != 1:
         return None
-    raw = argv[0]
+    raw = hostpath.internal(argv[0])
     if not os.path.isabs(raw):
         # Only the plain proof admits a repo-relative operand. Preserve the
         # existing absolute-only meaning of exact forced cleanup.
@@ -4469,7 +4490,7 @@ def _literal_remove_paths(command: str, *, cwd: str | None = None) -> list[str] 
     between the check and the removal, which is why the allowance was for one
     literal command in the first place.
     """
-    text = command.strip(" \t\n")
+    text = hostpath.prose(command.strip(" \t\n"))
     parsed = lex(text)
     if parsed.open or not parsed.segments:
         return None
@@ -5226,10 +5247,8 @@ def _foreign_reason(
     else:
         candidates = [path]
         if target.pattern is not None:
-            import glob as _glob
-
             try:
-                matches = _glob.glob(target.pattern)
+                matches = hostpath.glob(target.pattern)
             except (OSError, ValueError):
                 matches = []
             if 0 < len(matches) <= _FOREIGN_GLOB_MATCHES:
@@ -5301,10 +5320,8 @@ def _owned_by_session(
         return f"a symlink {record.describe()}; only the link is removed", [path], ""
 
     if target.pattern is not None:
-        import glob as _glob
-
         try:
-            matches = _glob.glob(target.pattern)
+            matches = hostpath.glob(target.pattern)
         except (OSError, ValueError):
             return None
         if not matches:
@@ -5595,6 +5612,28 @@ def classify_bash(
     session_id: str = "",
 ) -> Verdict:
     """Rank a bash command. Pure parse: the command is never executed."""
+    verdict = _classify_as_given(
+        command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
+    )
+    run = hostpath.received(command)
+    if run != command and verdict.risk is not Risk.CRITICAL:
+        # Windows only. Keep the worse reading: which one bash gets depends on
+        # how the shell is started, and that is not this module's to know.
+        as_run = _classify_as_given(
+            run, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
+        )
+        verdict = as_run if as_run.risk > verdict.risk else verdict
+    return verdict
+
+
+def _classify_as_given(
+    command: str,
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+    scratchpad: str | None,
+    session_id: str,
+) -> Verdict:
     verdict = _classify_bash_text(
         command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
     )
@@ -5626,6 +5665,9 @@ def _classify_bash_text(
     session_id: str,
 ) -> Verdict:
     """The resolver's ranking of ``command`` (``classify_bash`` minus its final checks)."""
+    env = hostpath.environment(env)
+    cwd = hostpath.internal(cwd) if cwd else cwd
+    scratchpad = hostpath.internal(scratchpad) if scratchpad else scratchpad
     home = env.get("HOME") or os.path.expanduser("~")
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain

@@ -36,7 +36,6 @@ from __future__ import annotations
 import dataclasses
 import fnmatch
 import itertools
-import os
 import re
 import shutil
 import stat
@@ -46,6 +45,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 from local_operator.tools.search_guard import (
     _DURATION_RE,
     _MAX_PEEL_DEPTH,
@@ -1066,6 +1067,37 @@ class Expanded:
     #: once turned ``$l`` = ``es`` into ``s<fr>sions`` (incident 2026-11-09).
     refs: list[tuple[str, int, int, int, int, bool]] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self.anchor_host_path()
+
+    def anchor_host_path(self) -> None:
+        """Write a word that starts at a Windows drive or share as Guard does.
+
+        WHY HERE. ``startswith("/")`` decides "absolute" all over the walker,
+        and ``C:/Users/me`` fails it: the word then read as a name under the
+        cwd. Every word passes through this class, so no reader can miss it.
+        Nothing is rewritten on a POSIX host (``hostpath.anchor``).
+        """
+        found = hostpath.anchor(self.text)
+        if found is None:
+            return
+        self.text = found.text
+        pattern = None if self.pattern is None else hostpath.anchor(self.pattern)
+        moved = 0 if pattern is None else pattern.shift
+        if pattern is not None:
+            # The ``?`` of an unquoted ``//?/C:/x`` was part of the anchor. With
+            # it gone nothing globs, and the word names one path.
+            globs = re.search(r"[*?\[]", pattern.text) is not None
+            self.pattern = pattern.text if globs else None
+
+        def at(offset: int, shift: int) -> int:
+            return offset and max(offset + shift, 0)
+
+        self.refs = [
+            (name, at(ts, found.shift), at(te, found.shift), at(ps, moved), at(pe, moved), quoted)
+            for name, ts, te, ps, pe, quoted in self.refs
+        ]
+
 
 def _glob_escape(text: str) -> str:
     return re.sub(r"([*?\[])", r"[\1]", text)
@@ -1383,6 +1415,7 @@ def expand_one(
         pattern_parts.append(raw)
     out.text = "".join(text_parts)
     out.pattern = "".join(pattern_parts) if globbed else None
+    out.anchor_host_path()
     out.opaque = out.opaque or OPAQUE_MARK in out.text or broken
     if broken:
         out.opaque_contained = False
@@ -1483,7 +1516,7 @@ def _contained_body(body: str) -> bool:
         return False
     if words[0] not in _CONTAINED_PROGRAMS and words[0] not in _CONTAINED_PROGRAM_PATHS:
         return False
-    program, args = os.path.basename(words[0]), words[1:]
+    program, args = hostpath.program_name(words[0]), words[1:]
     if program in ("date", "gdate"):
         formats = [a for a in args if a.startswith("+")]
         # Bare ``date`` prints ``Mon Nov 16 …`` (spaces): never contained.
@@ -1751,6 +1784,17 @@ class Target:
     #: Resolved source -> destination relation for ``op == "move"`` (``mv``).
     move_relation: MoveRelation | None = None
 
+    def __post_init__(self) -> None:
+        # Targets are also built outside the walker, from tool arguments and
+        # Python literals. ``classify`` compares every one of them with ``/``
+        # rooted names, so none may arrive in the host's own spelling.
+        if self.path is not None:
+            self.path = hostpath.internal(self.path)
+        if self.raw_path is not None:
+            self.raw_path = hostpath.internal(self.raw_path)
+        if self.pattern is not None:
+            self.pattern = hostpath.internal(self.pattern)
+
 
 @dataclass(frozen=True)
 class Creation:
@@ -1913,8 +1957,12 @@ def _physical(text: str, cwd: str | None) -> tuple[str | None, bool, bool]:
     now (a component before it is missing or unsearchable — it may be created
     as a link by an earlier part of this very command). ``path`` is then the
     lexical reading, so a protected name it spells is still caught, and the
-    caller must not let that reading earn a LOW (``Target.unpinned``).
+    caller must not let that reading earn a LOW (``Target.unpinned``). So is a
+    ``C:name`` word on Windows (:func:`hostpath.ambiguous_drive`).
     """
+    if hostpath.ambiguous_drive(text):
+        return os.path.normpath(text), False, True
+    text = hostpath.internal(text)
     if text.startswith("/"):
         raw = text
     elif cwd is None:
@@ -2043,6 +2091,7 @@ def _logical(text: str, cwd: str | None) -> str | None:
     ``..`` lexically BEFORE ``chdir``, so ``cd ~/other/sl/..`` really lands in
     ``~/other`` even when ``sl`` is a link (measured 2026-11-11, ``pwd -P``).
     This is the one place a lexical collapse matches the kernel."""
+    text = hostpath.internal(text)
     if text.startswith("/"):
         return os.path.normpath("/" + text.lstrip("/"))
     return None if cwd is None else os.path.normpath(os.path.join(cwd, text))
@@ -2051,6 +2100,7 @@ def _logical(text: str, cwd: str | None) -> str | None:
 def _joined(text: str, cwd: str | None) -> str | None:
     """The absolute join of ``text`` WITHOUT normalising: ``..`` survives so
     ``realpath`` can resolve it physically (see ``Target.raw_path``)."""
+    text = hostpath.internal(text)
     if text.startswith("/"):
         return text
     return None if cwd is None else os.path.join(cwd, text)
@@ -2233,8 +2283,11 @@ def _compose_chdirs(chdirs: list[Expanded]) -> list[Expanded]:
 
 
 def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target:
-    text = exp.text
-    pattern = exp.pattern
+    # The word is a path here, so what is left of a host spelling goes too:
+    # ``'sessions\\..\\config.yml'`` is three components on Windows.
+    ambiguous = hostpath.ambiguous_drive(exp.text)
+    text = hostpath.internal(exp.text)
+    pattern = None if exp.pattern is None else hostpath.internal(exp.pattern)
     # Belt-and-suspenders: ``OPAQUE_MARK`` (NUL) never occurs in real argv, so
     # any word still carrying it must be treated as opaque and truncated to its
     # literal directory prefix rather than leaking NUL into ``Target.path`` or
@@ -2301,13 +2354,13 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
         path, unknown = os.path.realpath(tempfile.gettempdir()), False
     return Target(
         credential_derived=(
-            CREDENTIAL_MARK in exp.text or (state.private_cwd and not exp.text.startswith("/"))
+            CREDENTIAL_MARK in exp.text or (state.private_cwd and not text.startswith("/"))
         ),
         path=path,
         op=op,
         program=program,
         pattern=pattern,
-        empty=list(exp.empty),
+        empty=[*exp.empty, hostpath.AMBIGUOUS_DRIVE_NOTE] if ambiguous else list(exp.empty),
         opaque=opaque,
         opaque_contained=contained,
         unknown_cwd=unknown,
@@ -2315,8 +2368,8 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
         glob_all=glob_all,
         temp=is_temp,
         climbs=climbs,
-        dotdot=".." in exp.text.split("/"),
-        unpinned=unpinned and not is_temp,
+        dotdot=".." in text.split("/"),
+        unpinned=(unpinned or ambiguous) and not is_temp,
         raw_path=None if is_temp else raw_path,
     )
 
@@ -2450,7 +2503,7 @@ def _interpreter_script(name: str, words: list[Expanded], cwd: str | None) -> st
     """
     if not _INTERPRETER_RE.fullmatch(name) or cwd is None:
         return None
-    idx = next((i for i, w in enumerate(words) if os.path.basename(w.text) == name), None)
+    idx = next((i for i, w in enumerate(words) if hostpath.program_name(w.text) == name), None)
     if idx is None or idx + 1 >= len(words):
         return None
     word = words[idx + 1]
@@ -2802,7 +2855,7 @@ def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
     for _ in range(_MAX_PEEL_DEPTH + 2):
         if not words:
             return words, stdin_fed
-        name = os.path.basename(words[0].text)
+        name = hostpath.program_name(words[0].text)
         if name not in WRAPPER_WORDS and name not in _EXTRA_WRAPPERS:
             return words, stdin_fed
         if name == "xargs":
@@ -4556,7 +4609,7 @@ def _stage_program(stage: str) -> str | None:
         texts = texts[1:]
     peeled = [Expanded(text=t) for t in texts]
     peeled, _fed = _peel_wrappers(peeled)
-    return os.path.basename(peeled[0].text) if peeled else None
+    return hostpath.program_name(peeled[0].text) if peeled else None
 
 
 def _fd_redirect_merge(
@@ -6514,7 +6567,7 @@ class _Walker:
         elif name in _OPAQUE_FUNCTION_CALLERS:
             why = f"`{name}`"
         elif self.functions_exported and any(
-            os.path.basename(w.text) in _FUNCTION_IMPORTING_SHELLS for w in head
+            hostpath.program_name(w.text) in _FUNCTION_IMPORTING_SHELLS for w in head
         ):
             why = "a shell started after `export -f`"
         if why is not None:
@@ -6684,7 +6737,7 @@ class _Walker:
             inner = [*spliced, *after]
             nested = (
                 _env_split(inner[1:])
-                if inner and os.path.basename(inner[0].text) == "env"
+                if inner and hostpath.program_name(inner[0].text) == "env"
                 else None
             )
             if nested is None:
@@ -6893,7 +6946,7 @@ class _Walker:
             raw_words, words, depth, case_pattern=case_pattern
         ):
             return
-        name = os.path.basename(words[0].text)
+        name = hostpath.program_name(words[0].text)
         if self.case_argv and (
             name in _CASE_ARGV_UNMODELED
             or (name in _DECLARE_WORDS and any(w.text.startswith("-") for w in words[1:]))
@@ -7029,9 +7082,9 @@ class _Walker:
         unpeeled = words
         words, stdin_fed = _peel_wrappers(words)
         if not words:
-            self._backstop(os.path.basename(unpeeled[0].text), unpeeled, raw_assigns, set())
+            self._backstop(hostpath.program_name(unpeeled[0].text), unpeeled, raw_assigns, set())
             return
-        name = os.path.basename(words[0].text)
+        name = hostpath.program_name(words[0].text)
         args = words[1:]
         self._note_opaque_link(name, args)
         # An inline assignment of a pager/git variable can run a program even
@@ -8614,7 +8667,7 @@ class _Walker:
         for j, t in enumerate(texts):
             if t not in _FIND_EXEC or j + 1 >= len(texts):
                 continue
-            prog = os.path.basename(texts[j + 1])
+            prog = hostpath.program_name(texts[j + 1])
             if prog not in _UNPROTECT_PROGRAMS:
                 continue
             end = next(
@@ -8627,7 +8680,7 @@ class _Walker:
         destructive = "-delete" in texts
         for j, t in enumerate(texts):
             if t in _FIND_EXEC and j + 1 < len(texts):
-                prog = os.path.basename(texts[j + 1])
+                prog = hostpath.program_name(texts[j + 1])
                 if prog in DELETE_PROGRAMS or prog in _SHELL_C_WORDS:
                     destructive = True
         if not destructive:
@@ -9314,7 +9367,7 @@ class _Walker:
             for w in words
         ] + [(a.split("=", 1)[1], False, a.split("=", 1)[0]) for a in assigns if "=" in a]
         for text, as_output, assigned in texts:
-            for raw in _MENTION_RE.findall(text):
+            for raw in _mentions(text):
                 if OPAQUE_MARK in raw or TEMP_MARK in raw:
                     # An opaque prefix like ``$T/$UP$HOME/.local-operator/...``
                     # can pull a trailing literal absolute path behind a leading
@@ -10192,12 +10245,12 @@ class _Walker:
         if any(op.startswith("<") for op, _ in redirects):
             return False
         xargs_words = [w.text for w in unpeeled]
-        if not xargs_words or os.path.basename(xargs_words[0]) != "xargs":
+        if not xargs_words or hostpath.program_name(xargs_words[0]) != "xargs":
             return False
         k = 1
         while k < len(xargs_words) and xargs_words[k] in _XARGS_PIPE_FLAGS:
             k += 1
-        if k >= len(xargs_words) or os.path.basename(xargs_words[k]) != program:
+        if k >= len(xargs_words) or hostpath.program_name(xargs_words[k]) != program:
             return False
         if "-0" not in xargs_words[1:k] and "--null" not in xargs_words[1:k]:
             return False
@@ -10218,7 +10271,7 @@ class _Walker:
             words.extend(expand_all(raw, st.env, st.home))
         if not words or any(w.opaque or w.substitutions for w in words):
             return False
-        if os.path.basename(words[0].text) not in ("find", "gfind"):
+        if hostpath.program_name(words[0].text) not in ("find", "gfind"):
             return False
         args = words[1:]
         roots: list[Expanded] = []
@@ -12248,9 +12301,21 @@ def _literal_prefix(pattern: str) -> str:
     return os.path.dirname(pattern) or "/"
 
 
+def _mentions(text: str) -> list[str]:
+    """Every ``_MENTION_RE`` match in ``text``, under each reading of its paths."""
+    first, *others = hostpath.mention_texts(text)
+    found = _MENTION_RE.findall(first)
+    for reading in others:
+        found += [m for m in _MENTION_RE.findall(reading) if m not in found]
+    return found
+
+
 def _mention_path(raw: str, home: str, cwd: str | None) -> str | None:
     """An absolute, normalised spelling of a ``_MENTION_RE`` match, or None."""
-    text = re.sub(r"^\$\{?HOME\}?", home, raw)
+    # A function, not ``home`` itself: ``re.sub`` reads a replacement STRING as
+    # a template, and ``C:\\Users`` raised "bad escape \\U" there. The walk
+    # caught it, so a ranking on Windows was only ever a crash report.
+    text = hostpath.internal(re.sub(r"^\$\{?HOME\}?", lambda _match: home, raw))
     if text.startswith("~/"):
         text = home + text[1:]
     if not text.startswith("/"):
@@ -12298,6 +12363,10 @@ def resolve_command(
     ``tests/unit/guardrails/test_loop_cd_never_lowers.py`` pins the
     invariant against base ``3bb7023``.
     """
+    env = hostpath.environment(env)
+    home = hostpath.internal(home)
+    cwd = None if cwd is None else hostpath.internal(cwd)
+    scratchpad = hostpath.internal(scratchpad) if isinstance(scratchpad, str) else scratchpad
     result = _walk_ranked(
         command, cwd=cwd, env=env, home=home, case_arms=False, scratchpad=scratchpad
     )

@@ -68,6 +68,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from local_operator.guardrails import hostpath
 from local_operator.guardrails.resolve import (
     _DELETE_WORD_RE,
     _NON_SHELL_CONSUMERS,
@@ -291,7 +292,7 @@ def _shell_consumes(text: str) -> bool:
     if _DOT_CMD_RE.search(text):
         return True
     return any(
-        tok.rsplit("/", 1)[-1] in _SHELL_CONSUMERS for tok in _TOKEN_SPLIT_RE.split(text) if tok
+        hostpath.program_name(tok) in _SHELL_CONSUMERS for tok in _TOKEN_SPLIT_RE.split(text) if tok
     )
 
 

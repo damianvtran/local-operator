@@ -21,11 +21,12 @@ execution while preserving safe workflows (``lop secret inspect``, key-only
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 from local_operator.harness.secret_sinks import (
     EMITTERS,
     LENGTH_ONLY,
@@ -1409,7 +1410,7 @@ def _strip_wrappers(words: list[_Word]) -> tuple[list[_Word], list[_Word]]:
             assignments.append(words[idx])
             idx += 1
             continue
-        base = text.rsplit("/", 1)[-1].lower()
+        base = hostpath.program_name(text).lower()
         if base not in _WRAPPERS:
             break
         if base == "env":
@@ -2364,7 +2365,7 @@ class _Analyzer:
         cmd_word = cmd_words[0]
         arg_words = cmd_words[1:]
         cmd_raw = _word_text(cmd_word).strip()
-        command = cmd_raw.rsplit("/", 1)[-1].lower()
+        command = hostpath.program_name(cmd_raw).lower()
         arg_texts = [_word_text(w) for w in arg_words]
 
         # Bare `env NAME=value` (no wrapped command) prints its own bindings, so a
@@ -3590,7 +3591,7 @@ class _Analyzer:
     ) -> _Taint | None:
         if not child:
             return None
-        child_cmd = child[0].rsplit("/", 1)[-1].lower()
+        child_cmd = hostpath.program_name(child[0]).lower()
         child_args = list(child[1:])
         if child_cmd in _SHELL_INTERPRETERS:
             script = _extract_shell_c_script(child_args)
@@ -3923,7 +3924,7 @@ class _Analyzer:
             if not child:
                 return None
             # Strip wrappers from child (`lop secret run --secret FOO -- env ...`).
-            child_cmd = child[0].rsplit("/", 1)[-1].lower()
+            child_cmd = hostpath.program_name(child[0]).lower()
             child_args = child[1:]
             if child_cmd in _SHELL_INTERPRETERS:
                 script = _extract_shell_c_script(child_args)

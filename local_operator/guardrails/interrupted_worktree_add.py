@@ -52,13 +52,15 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import shlex
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Mapping
+
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +86,7 @@ _LEFT_PREFIX = "unlocked, left in place: "
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(hostpath.native(path), encoding="utf-8") as handle:
             return handle.read()
     except (OSError, UnicodeDecodeError):
         return None
@@ -182,7 +184,7 @@ def settle_after_kill(
 
     done: list[str] = []
     try:
-        home = env.get("HOME") or os.path.expanduser("~")
+        home = hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
         cwd_n = os.path.normpath(os.path.abspath(os.path.expanduser(cwd))) if cwd else None
         resolution = resolve_command(command, cwd=cwd_n, env=env, home=home)
         trees = [c.path for c in resolution.created if c.kind == "worktree" and c.path]

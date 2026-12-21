@@ -37,7 +37,6 @@ import asyncio
 import fnmatch
 import json
 import logging
-import os
 import re
 import sys
 import time
@@ -48,7 +47,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from local_operator.guardrails import expansion_tripwire
+from local_operator.guardrails import expansion_tripwire, hostpath
 from local_operator.guardrails.classify import (
     HOLD_BUSY,
     HOLD_CHANGES,
@@ -69,6 +68,7 @@ from local_operator.guardrails.git_secrets import (
     PRE_PUSH_SECRET_LEAK_RULE,
     check_git_secret_leak,
 )
+from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.judge import (
     GUARDRAILS_JUDGE_TIMEOUT_DEFAULT,
     MAX_DELETE_COMMAND_CHARS,
@@ -112,6 +112,10 @@ _OUTPUT_REDACTOR: ContextVar[Callable[[str], str] | None] = ContextVar(
 )
 
 
+def _home(env: Mapping[str, str]) -> str:
+    return hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
+
+
 def credential_path_masks(env: Mapping[str, str]) -> list[tuple[re.Pattern[str], str]]:
     """``(pattern, label)`` pairs hiding every path a credential-NAMED variable holds.
 
@@ -128,7 +132,7 @@ def credential_path_masks(env: Mapping[str, str]) -> list[tuple[re.Pattern[str],
     from local_operator.guardrails.resolve import credential_path
     from local_operator.tools.shell_env import is_credential_shaped
 
-    home = env.get("HOME") or os.path.expanduser("~")
+    home = _home(env)
     masks: list[tuple[str, str]] = []
     for name, value in env.items():
         path = credential_path(value, home) if is_credential_shaped(name) else None
@@ -140,6 +144,7 @@ def credential_path_masks(env: Mapping[str, str]) -> list[tuple[re.Pattern[str],
         head, tail = os.path.split(os.path.normpath(path))
         if (head_real := _safe_realpath(head)) is not None:
             spellings.add(os.path.join(head_real, tail))
+        spellings = {s for spelling in spellings for s in hostpath.spellings(spelling)}
         masks.extend((s, f"${name} <credential path>") for s in spellings if len(s) > 1)
     # Longest first, so a shorter spelling never leaves a longer one's tail.
     masks.sort(key=lambda m: len(m[0]), reverse=True)
@@ -356,7 +361,7 @@ def read_settings(
     # restart, since boot-time contents are never attributed).
     rules_dirs: tuple[Path, ...] = (default_rules,)
     if isinstance(rules_raw, str) and rules_raw:
-        extra = Path(os.path.expanduser(rules_raw))
+        extra = hostpath.host_file(os.path.expanduser(rules_raw))
         if extra != default_rules:
             rules_dirs = (default_rules, extra)
     return GuardSettings(
@@ -407,6 +412,14 @@ class CallContext:
     # judge after CRITICAL, credential, policy, and cleanup-hold gates pass.
     # Never readable from config.yml or settable by model tools.
     ephemeral_sandbox_deletes: bool = False
+
+    def __post_init__(self) -> None:
+        # Compared as text with resolved targets all over this module. ``env``
+        # stays as given: the output redactor needs the values as spelled.
+        for name in ("cwd", "scratchpad"):
+            value = getattr(self, name)
+            if value:
+                object.__setattr__(self, name, hostpath.internal(value))
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -1725,6 +1738,7 @@ def _literal_compatibility_target(word: str, home: str, cwd: str | None) -> str 
 
     # Prose expansion trims terminal dots and colons. Do not let that turn
     # distinct basenames into the same literal target and suppress a veto.
+    word = hostpath.prose(word)
     if word.endswith((".", ":")):
         return None
     match = prov._PATHISH.fullmatch(word)
@@ -1886,7 +1900,7 @@ def _exact_firm_ask(
             # above. Ignored: the tail of prose the path reader splits
             # ("merged/closed" reads as "/closed"; not stand-alone) and words
             # that do not expand to a path at all ("~17.3 GiB": ``None``).
-            pick_text = prov._expand_prose_braces(label)
+            pick_text = prov._expand_prose_braces(hostpath.prose(label))
             pick_words = [
                 m.group(1).rstrip("/.:?!,")
                 for m in prov._PATHISH.finditer(pick_text)
@@ -1951,7 +1965,7 @@ def apply_cleanup_consent(verdict: Verdict, ctx: CallContext) -> Verdict:
 
     if not ctx.session_id or not any(r.cleanup_hold for r in verdict.targets):
         return verdict
-    home = ctx.env.get("HOME") or os.path.expanduser("~")
+    home = _home(ctx.env)
     prot = _protected(ctx.env, ctx.scratchpad, ctx.session_id)
     stop = tuple(sorted({*prot.homes, *prot.state_roots, *prot.install_roots, "/"}))
     asks = prov.unanswered_asks(ctx.session_id)
@@ -2252,7 +2266,6 @@ def escalate_asked_targets(verdict: Verdict, ctx: CallContext) -> Verdict:
     if not candidates:
         return verdict
     import dataclasses
-    import glob as _glob
 
     from local_operator.guardrails import provenance as prov
     from local_operator.guardrails.classify import _owned_by_session, _protected
@@ -2260,7 +2273,7 @@ def escalate_asked_targets(verdict: Verdict, ctx: CallContext) -> Verdict:
     lapsed = prov.unanswered_asks(ctx.session_id)
     if not lapsed:
         return verdict
-    home = ctx.env.get("HOME") or os.path.expanduser("~")
+    home = _home(ctx.env)
     prot = _protected(ctx.env, ctx.scratchpad, ctx.session_id)
     stop = tuple(sorted({*prot.homes, *prot.state_roots, *prot.install_roots, "/"}))
     own = [*prot.own_session, *([ctx.scratchpad] if ctx.scratchpad else [])]
@@ -2272,7 +2285,7 @@ def escalate_asked_targets(verdict: Verdict, ctx: CallContext) -> Verdict:
         spelled = [t.path]
         if t.pattern is not None:
             try:
-                spelled += _glob.glob(t.pattern)
+                spelled += hostpath.glob(t.pattern)
             except (OSError, ValueError):
                 pass
         # A bare symlink operand of ``rm``/``unlink`` removes only the link
@@ -2533,13 +2546,11 @@ def _touch_traverses_symlink(path: str, resolved: str, roots: Sequence[str]) -> 
 
 def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
     """Extract operator words, evidence and per-target facts for a flagged delete."""
-    import glob as _glob
-
     from local_operator.guardrails import evidence as ev_mod
     from local_operator.guardrails import provenance as prov
     from local_operator.guardrails.classify import _protected
 
-    home = ctx.env.get("HOME") or os.path.expanduser("~")
+    home = _home(ctx.env)
     prot = _protected(ctx.env, ctx.scratchpad, ctx.session_id)
     stop = tuple(sorted({*prot.homes, *prot.state_roots, *prot.install_roots, "/"}))
     paths: list[str] = []
@@ -2601,7 +2612,7 @@ def build_delete_case(verdict: Verdict, ctx: CallContext) -> DeleteCase:
             continue
         if t.pattern is not None:
             try:
-                matches = sorted(_glob.glob(t.pattern))
+                matches = sorted(hostpath.glob(t.pattern))
             except (OSError, ValueError):
                 matches = []
             resolved_matches = [r for m in matches if (r := _safe_realpath(m)) is not None]
@@ -2938,11 +2949,12 @@ def evidence_write_verdict(
 
     key = FILE_DESTINATION_TOOLS.get(tool_name)
     raw = args.get(key) if key else None
+    raw = hostpath.internal(raw) if isinstance(raw, str) else raw  # ``C://x`` is no URL
     if not isinstance(raw, str) or not raw.strip() or "://" in raw:
         # Empty, or an internal URL (``scratchpad://`` lands in the session's
         # own pad; other schemes are refused by the tool itself).
         return None
-    home = ctx.env.get("HOME") or os.path.expanduser("~")
+    home = _home(ctx.env)
     text = home + raw[1:] if raw == "~" or raw.startswith("~/") else raw
     if not os.path.isabs(text):
         text = os.path.join(ctx.cwd or os.getcwd(), text)
