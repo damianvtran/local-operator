@@ -155,6 +155,7 @@ def _write(db: sqlite3.Connection, master: bytes, ledger: _Ledger, anchor: bytes
 # is a claim key. Preserve the seven-field format: old readers will fail
 # closed on a missing key, but can still re-seal the journal during rekey.
 _SCREEN = b"inbox-screen-v1\0"
+_SCREEN_ACK = b"inbox-screen-ack-v1\0"
 _CLAIMS = "inbox_claims_v1"
 _CLAIM_DOMAIN = b"local-operator/secret-store/inbox-claims/v1"
 _LAST_CLAIM_ANCHOR = "SELECT hash FROM audit WHERE event='inbox_claims' ORDER BY rowid DESC LIMIT 1"
@@ -175,7 +176,18 @@ class _Claim:
         return self.recipient, self.transfer
 
     @property
+    def screen_context(self) -> bytes | None:
+        # Once the challenge is erased the complete record binding cannot be
+        # recomputed until delivery. Keep a separate digest of the local route
+        # and activation so a retry can check them BEFORE another allow POST.
+        if not self.key and not self.nonce and self.admit.startswith(_SCREEN_ACK):
+            return self.admit[len(_SCREEN_ACK) :]
+        return None
+
+    @property
     def witness(self) -> bytes | None:
+        if self.screen_context is not None:
+            return b""
         if not self.key and not self.nonce and self.admit.startswith(_SCREEN):
             # Empty payload means the exact return was acknowledged.
             return self.admit[len(_SCREEN) :]
@@ -259,12 +271,14 @@ def _stage_screen(
         return candidate
 
 
-def _ack_screen(store: SecretStore, pending: _Claim, guard: Callable[[], None]) -> None:
+def _ack_screen(
+    store: SecretStore, pending: _Claim, context: bytes, guard: Callable[[], None]
+) -> None:
     with store._write_transaction() as db:
         claims = _claims(db, store._master_key)
-        if not pending.witness or claims.get(pending.index) != pending:
+        if len(context) != 32 or not pending.witness or claims.get(pending.index) != pending:
             raise SecretExists("inbox_route_conflict")
-        claims[pending.index] = replace(pending, admit=_SCREEN)
+        claims[pending.index] = replace(pending, admit=_SCREEN_ACK + context)
         _write_claims(db, store._master_key, claims)
         guard()
 

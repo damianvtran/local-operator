@@ -1,7 +1,7 @@
 """Recipient-only proof, before asking the app for an admission.
 
 The local allow is the connector's guarded, persisted screening receipt for
-this exact admitted DM, not a verdict supplied to this module. A terminal
+this exact classified DM, not a verdict supplied to this module. A terminal
 return closes fetch even if its reply was lost. Seal the exact witness in the
 claim journal first; never sign a replacement on redrive.
 """
@@ -19,7 +19,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from local_operator.secrets import inbox as journal
 from local_operator.secrets.store import SecretStore
-from local_operator.team_bridge.connector.transfer import TransferDelivery
+from local_operator.team_bridge.connector.transfer import (
+    TransferDelivery,
+    TransferWitness,
+)
 
 from . import crypto, inbox
 from . import transfer_tls as tls
@@ -125,6 +128,15 @@ def route_for(actor: Party, hint: TransferDelivery, client_ref: str) -> Route:
     )
 
 
+def _context(relay: TransferClient, hint: TransferDelivery) -> bytes:
+    return (
+        bytes.fromhex(hint.binding())
+        + digest(relay.device.activated)
+        + wire.n(hint.owner.credential_id)
+        + wire.n(hint.owner.enrollment_generation)
+    )
+
+
 def binding(
     relay: TransferClient,
     hint: TransferDelivery,
@@ -134,10 +146,7 @@ def binding(
     published: bytes,
 ) -> bytes:
     return digest(
-        bytes.fromhex(hint.binding())
-        + digest(relay.device.activated)
-        + wire.n(hint.owner.credential_id)
-        + wire.n(hint.owner.enrollment_generation)
+        _context(relay, hint)
         + digest(ticket)
         + digest(pending)
         + digest(commit)
@@ -159,7 +168,7 @@ def _verify_fetch(
         for key in ("ticket", "pending", "commit", "published")
     )
     # The feed has no client_ref. Derive only that field from verified bytes;
-    # every other route field comes from the live admitted projection.
+    # every other route field comes from the live classification and history.
     route = route_for(actor, hint, verifier._verify("commit", commit)["client_ref"])
     post = verifier.verify_post(
         route, ticket, pending, seal_digest=None, commit=commit, published=published
@@ -218,7 +227,9 @@ class Witness:
         actor: Party,
         hint: TransferDelivery,
         store: SecretStore,
-    ) -> bytes:
+        *,
+        admitted: bool,
+    ) -> TransferWitness:
         trust = tls.PRIVATE_TRUST
         if trust is None or trust.deployment != verifier.deployment:
             raise ValueError("screen_unavailable")
@@ -234,13 +245,24 @@ class Witness:
                 verifier.deployment, actor.team, actor.principal, hint.transfer.id, bytes(32)
             ).key
             message = digest(index[0] + wire.s(hint.message_id))
+            context = digest(_context(relay, hint))
+
+            def acknowledged() -> bool:
+                # A prior claim or save is replayable only on already-admitted
+                # history. It is never authority for another allow POST.
+                entry = journal._screen_entry(store, index)
+                if entry is None or entry.message != message or entry.witness:
+                    raise ValueError("screen_unavailable")
+                scope = entry.screen_context
+                require(admitted if scope is None else scope == context)
+                check()
+                return True
+
             prior = journal._screen_entry(store, index)
             if prior is not None:
                 require(prior.message == message)
                 if not prior.witness:
-                    # Already acknowledged, claimed or saved. Still require an
-                    # independently verified delivery matching these exact bytes.
-                    return prior.binding
+                    return TransferWitness(hint, acknowledged)
             channel = _enroll(trust, actor, relay.device.public_key, self.__sign, check)
             sealed = prior.witness if prior is not None else None
             if sealed is None:
@@ -280,5 +302,5 @@ class Witness:
 
             result = channel.post("return", _json({**request, "signature": signature}), dispatch)
             require(result == b'{"ok":true}')
-            journal._ack_screen(store, prior, check)
-            return bound
+            journal._ack_screen(store, prior, context, check)
+            return TransferWitness(hint, acknowledged)

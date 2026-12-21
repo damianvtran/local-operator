@@ -19,13 +19,16 @@ from local_operator.secrets import inbox as journal
 from local_operator.secrets.inbox import ReceiptBinding, ReceiptState
 from local_operator.secrets.session import SessionRegistration
 from local_operator.team_bridge.client import TeamBridgeClient
-from local_operator.team_bridge.connector.transfer import TransferDelivery
+from local_operator.team_bridge.connector.transfer import (
+    TransferDelivery,
+    TransferWitness,
+)
 from local_operator.team_bridge.store import StoreRefused
 from local_operator.team_bridge.types import OwnerSnapshot
 
 from . import crypto, inbox, wire
 from .transfer_client import Device, TransferClient
-from .transfer_screen import binding, route_for
+from .transfer_screen import Witness, binding, route_for
 from .transfer_wire import Delivery, Party, Verifier, digest, require
 
 #: ``enqueue``'s answer: the lane outcome plus the stored ``inbox.<hex>`` name.
@@ -94,6 +97,31 @@ class Receiver:
             and self.host.registration._inbox_snapshot(self.base) is not None
         )
 
+    async def prepare_admission(
+        self, delivery: TransferDelivery, guard: Callable[[], None], *, admitted: bool
+    ) -> TransferWitness:
+        # This is the only signing boundary. The connector supplies its exact
+        # allow guard, including the staged intent on a signed redrive.
+        def screen() -> TransferWitness:
+            require(self.verified_for(delivery.owner))
+            relay = TransferClient(self.client, self.host.device, guard)
+            witness = self.host.device.witness
+            if type(witness) is not Witness:
+                raise ValueError("screen_unavailable")
+            actor, registration = self.actor, self.host.registration
+            recipient = inbox.recipient_digest(
+                self.verifier.deployment, actor.team, actor.principal
+            )
+            ready = inbox.preflight(self.base, registration, recipient)
+            require(ready.state is ReceiptState.READY)
+            store, _ = access._inbox_store(self.base, registration)
+            return witness.confirm(relay, self.verifier, actor, delivery, store, admitted=admitted)
+
+        try:
+            return await asyncio.to_thread(screen)
+        except Exception:
+            raise StoreRefused("transfer_unavailable", "receiver unavailable") from None
+
     async def enqueue(self, delivery: TransferDelivery) -> Outcome:
         try:
             require(self.verified_for(delivery.owner))
@@ -112,18 +140,18 @@ class Receiver:
         index = inbox.binding_for(
             verifier.deployment, actor.team, actor.principal, transfer, bytes(32)
         )
-        ready = await asyncio.to_thread(inbox.preflight, self.base, registration, index.recipient)
-        require(ready.state is ReceiptState.READY)
         message = digest(index.recipient + wire.s(hint.message_id))
 
-        def screen() -> bytes:
+        def acknowledged_binding() -> bytes:
+            # Independently recover the sealed record binding after the hub
+            # history check. Neither a POST nor its callback is a claim grant.
             store, _ = access._inbox_store(self.base, registration)
-            witness = self.host.device.witness
-            if witness is None:
+            entry = journal._screen_entry(store, index.key)
+            if entry is None or entry.message != message or entry.witness:
                 raise ValueError("screen_unavailable")
-            return witness.confirm(relay, verifier, actor, hint, store)
+            return entry.binding
 
-        bound = await asyncio.to_thread(screen)
+        bound = await asyncio.to_thread(acknowledged_binding)
         relay.check()
         delivery = await relay.delivery(actor, hint)
         relay.check()

@@ -4831,6 +4831,16 @@ async def handle_conversation_available(
                 if journal(fetched) != intent:
                     raise StoreRefused("admission_unverified", "signed admit intent changed")
 
+            # The signed intent must stay staged and enabled throughout private
+            # screening too. A failed return leaves the exact intent retryable.
+            post_guard = dispatch_guard
+            if delivery is not None:
+                post_guard = await inbox.prepare_admission(
+                    transfer_inbox, delivery, dispatch_guard, admitted=transfer_admitted
+                )
+                if transfer_admitted:
+                    journal(fetched, before=intent, after=intent._replace(phase="accepted"))
+                    return metadata
             try:
                 response = await client.conversation_admit(
                     ref.conversation_id,
@@ -4843,7 +4853,7 @@ async def handle_conversation_available(
                     files_hash=files_hash,
                     template_sha256=intent.template_sha256,
                     access=access,
-                    pre_http_guard=dispatch_guard,
+                    pre_http_guard=post_guard,
                     **transfer_fields(),
                     **observed,
                 )
@@ -4873,10 +4883,17 @@ async def handle_conversation_available(
                     status is not None
                     and 400 <= status < 500
                     and status not in (408, 429)
+                    # A transfer 404 can hide a committed write whose proof is
+                    # not yet available. Only re-drive this exact staged tuple.
+                    and not (delivery is not None and status == 404)
                     and (status != 403 or refusal.server_code_present is True)
                 ):
+                    if delivery is not None:
+                        post_guard()
                     journal(fetched, before=intent, after=intent._replace(phase="refused"))
                 raise
+            if delivery is not None:
+                post_guard()
             accepted = intent._replace(phase="accepted")
             journal(fetched, before=intent, after=accepted)
             guard()
@@ -5133,6 +5150,15 @@ async def handle_conversation_available(
                     or intent.transfer_digest != transfer_digest
                 ):
                     raise StoreRefused("admission_unverified", "missing transfer intent")
+
+                def recovery_guard() -> None:
+                    allow_guard()
+                    if journal(fetched) != intent:
+                        raise StoreRefused("admission_unverified", "transfer intent changed")
+
+                await inbox.prepare_admission(
+                    transfer_inbox, delivery, recovery_guard, admitted=True
+                )
                 if intent.phase == "staged":
                     journal(fetched, before=intent, after=intent._replace(phase="accepted"))
                 return await finish_admitted(
@@ -5647,7 +5673,17 @@ async def handle_conversation_available(
             metadata = replace(metadata, held_for_s=max(0, int(time.time() - prior_hold[0])))
 
         async def _admit(*, files_hash: str | None, template: str | None) -> None:
-            allow_guard()
+            post_guard = allow_guard
+            if delivery is not None:
+                post_guard = await inbox.prepare_admission(
+                    transfer_inbox, delivery, allow_guard, admitted=transfer_admitted
+                )
+                if transfer_admitted:
+                    # A lost response need not cause another POST. finish_admitted
+                    # still requires independent, matching endpoint history.
+                    return
+            else:
+                allow_guard()
             response = await client.conversation_admit(
                 ref.conversation_id,
                 message_id,
@@ -5665,7 +5701,7 @@ async def handle_conversation_available(
                 # descriptors the hub showed.
                 files_hash=files_hash,
                 access=access,
-                pre_http_guard=allow_guard,
+                pre_http_guard=post_guard,
                 **transfer_fields(),
                 # Telemetry only, never deciding which attempt runs (agent-server
                 # §8.5); a 400 to a body carrying it clears the hub's gate, so the
