@@ -408,7 +408,7 @@ def _answer_from_payload(question: Question, payload: Any) -> Answer:
         noul = payload.get("noul")
         # As on Gemini, exclude bool and require a unit probability. Check before
         # converting to float: NaN fails the range test and huge ints cannot overflow.
-        if type(noul) not in (int, float) or not 0 <= noul <= 1:
+        if (type(noul) is not int and type(noul) is not float) or not 0 <= noul <= 1:
             raise DecisionVendorError(
                 f"noul answer for {question.id!r} carries no valid probability", kind="response"
             )
