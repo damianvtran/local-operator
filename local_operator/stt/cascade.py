@@ -107,6 +107,7 @@ from local_operator.stt.radient_cleanup import (
     stt_cleanup_prompt,
 )
 from local_operator.stt.voice_lock import (
+    CODE_ISOLATION_UNACKNOWLEDGED,
     CODE_ISOLATION_UNAVAILABLE,
     CODE_PERSONAL_AUTH_REQUIRED,
     CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
@@ -466,6 +467,23 @@ def _rung_label(path: AudioPath) -> str:
     }.get(path, str(path))
 
 
+def _review_metadata_valid(raw: Any, isolation: SpeakerIsolationResult) -> bool:
+    # The common parser is tolerant of malformed optional display fields. In
+    # Computer these fields can veto a draft, so don't silently coerce them
+    # into an empty list or zero. Never derive draft eligibility from prose.
+    if not isinstance(raw, dict) or raw.get("degraded_reason") != isolation.degraded_reason:
+        return False
+    for key in ("speakers_detected", "background_words_filtered"):
+        value = raw.get(key, 0)
+        if type(value) is not int or value < 0:
+            return False
+    for key in ("rejected_speakers", "matched_speakers", "target_speakers_kept"):
+        items = raw.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(s, str) and s.strip() for s in items):
+            return False
+    return True
+
+
 async def _run_radient_rung(
     audio_path: Path,
     *,
@@ -478,6 +496,7 @@ async def _run_radient_rung(
     cleanup: CleanupMode = "auto",
     voice_lock: VoiceLockConfig | None = None,
     attended_composer: bool = False,
+    computer_review_draft: bool = False,
 ) -> _RungResult:
     """Rung 1: the existing Radient route path, off the event loop.
 
@@ -525,7 +544,8 @@ async def _run_radient_rung(
         credential = SecretStr(access.access_token)
         # Non-attended / autonomous callers MUST never request or receive
         # degraded unfiltered passthrough (RFC §10.1 / B3).
-        effective_fail_mode = voice_lock.fail_mode if attended_composer else "closed"
+        review_surface = attended_composer or computer_review_draft
+        effective_fail_mode = voice_lock.fail_mode if review_surface else "closed"
         extra_kwargs = {
             "speaker_isolation": "voiceprint",
             "voice_profile_id": voice_lock.profile_id,
@@ -559,8 +579,21 @@ async def _run_radient_rung(
         speaker_isolation = validate_voiceprint_response(
             getattr(result, "speaker_isolation", None),
             fail_mode=voice_lock.fail_mode,
-            attended_composer=attended_composer,
+            attended_composer=attended_composer or computer_review_draft,
         )
+        if computer_review_draft and (
+            result.status != "completed"
+            or result.error
+            or (
+                speaker_isolation.degraded
+                and not _review_metadata_valid(result.speaker_isolation, speaker_isolation)
+            )
+        ):
+            raise VoiceLockRejection(
+                CODE_ISOLATION_UNACKNOWLEDGED,
+                status_code=502,
+                detail=CODE_ISOLATION_UNACKNOWLEDGED,
+            )
     elif vl_mode == "first_speaker":
         speaker_isolation = SpeakerIsolationResult.from_mapping(
             getattr(result, "speaker_isolation", None)
@@ -837,6 +870,7 @@ async def transcribe_audio(
     only: AudioPath | None = None,
     voice_lock: VoiceLockConfig | None = None,
     attended_composer: bool = False,
+    computer_review_draft: bool = False,
 ) -> SttOutcome:
     """Run the STT cascade over one audio file. See module docstring.
 
@@ -861,6 +895,10 @@ async def transcribe_audio(
     ``degraded_reason`` (and still **zero** re-uploads on timeouts, transport
     errors, quota/billing errors, or unacknowledged responses, and **zero**
     ``model_audio_sidecar`` fallback).
+
+    ``computer_review_draft`` allows an explicit degraded *response* from the
+    pinned personal voiceprint call only. It never enables the composer walk
+    after an error. The Computer route must quarantine it from admission.
 
     ``correlation_session_id`` (PR-3) is the CALLER's conversation id for the
     hub's client correlation header and the emitted spend record — deliberately
@@ -947,7 +985,14 @@ async def transcribe_audio(
                             correlation_session_id=correlation_session_id,
                             cleanup=mode,
                             voice_lock=effective_voice_lock,
+                            # Only this one paid request has an attended review
+                            # surface; best_effort_attended above stays false.
                             attended_composer=attended_composer,
+                            computer_review_draft=(
+                                computer_review_draft is True
+                                and only == AudioPath.PROVIDER_STT_RADIENT
+                                and effective_voice_lock.fail_mode == "degraded_passthrough"
+                            ),
                         ),
                         timeout=STT_ATTEMPT_TIMEOUT_S,
                     )

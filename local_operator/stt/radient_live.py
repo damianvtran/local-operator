@@ -26,13 +26,11 @@ WSS client here keeps credentials in one process and adds no new dependency
 
 FAIL CLOSED, NEVER FALL FORWARD (RFC §10.1 / B3). Only ``transcript.verified``
 frames whose ``speaker_isolation`` acknowledges a voiceprint match are surfaced
-as text; ``status`` frames are UI cues with zero words. Every refusal or
-runtime failure ends the stream as :class:`LiveEnded` with ``fallback=False``.
-The ONE condition that may move the caller onto Stage A batch Voice Lock is the
-hub saying ``live_transcription_disabled`` (HTTP 501 on the mint or the WS
-upgrade): that is the operator's dark/rollback switch, not an error, and Stage
-A is itself fail-closed Voice Lock. Nothing here ever reaches a BYOK rung or
-unfiltered STT.
+as text; ``status`` frames are UI cues with zero words. Only the operator's
+``live_transcription_disabled`` switch (HTTP 501 on mint or upgrade) and a
+locally identified network outage can offer Stage A for FUTURE audio. Neither
+an upstream 4503 nor a reason string grants that permission. Nothing here
+replays audio to Stage A, reaches a BYOK rung or requests unfiltered STT.
 
 CREDENTIALS. The mint is authenticated with the person-scoped OAuth access
 from :func:`resolve_radient_oauth_access` — an organization API key is refused
@@ -161,8 +159,9 @@ CLOSE_STREAM_LIMIT = 4429
 CLOSE_LIVE_DISABLED = 4501
 CLOSE_UNAVAILABLE = 4503
 
-#: The hub's machine code for the dark/rollback switch: the ONLY fallback trigger.
+#: The hub's dark/rollback switch and a daemon-only network classification.
 CODE_LIVE_DISABLED = "live_transcription_disabled"
+CODE_TRANSPORT_UNAVAILABLE = "live_transport_unavailable"
 
 #: Hub close code -> the reason token used when no ``session.closed`` named one.
 _FAIL_CLOSED_CODES: dict[int, str] = {
@@ -293,7 +292,7 @@ class LiveSettled:
 
 @dataclass(frozen=True)
 class LiveEnded:
-    """Terminal. ``fallback`` is ``True`` ONLY for ``live_transcription_disabled``."""
+    """Terminal. Only the local client can authorize fallback, never a hub frame."""
 
     close_code: int
     reason: str
@@ -351,6 +350,7 @@ class _ServeOutcome:
     reason: str
     ready: bool
     reconnect_after_s: float = 0.0
+    transport_lost: bool = False
 
 
 # -- the client -----------------------------------------------------------------
@@ -413,6 +413,9 @@ class RadientLiveClient:
         self._writer_task: asyncio.Task[None] | None = None
         self._closing = False
         self._ended = False
+        # A subsequent socket error cannot turn a refusal or an ambiguous
+        # disconnect into permission for a different transport.
+        self._transport_only = True
 
         #: The caller's sample clock high-water mark; the hub closes 4400 on a
         #: non-monotonic offset, so we refuse one locally instead.
@@ -614,6 +617,7 @@ class RadientLiveClient:
             try:
                 ws = await self._open(ticket)
             except _TicketRefused:
+                self._transport_only = False
                 if ticket_retry_used:
                     raise _Ended(LiveEnded(CLOSE_TICKET_INVALID, "live_ticket_invalid")) from None
                 ticket_retry_used = True
@@ -637,6 +641,8 @@ class RadientLiveClient:
                 return
             code = outcome.close_code
             reason = outcome.reason
+            if not outcome.transport_lost:
+                self._transport_only = False
             if code == CLOSE_NORMAL:
                 raise _Ended(
                     LiveEnded(
@@ -687,20 +693,24 @@ class RadientLiveClient:
             logger.warning("voice lock live: unknown hub close code %s; failing closed", code)
             raise _Ended(LiveEnded(CLOSE_UNAVAILABLE, "upstream_error"))
 
+    def _transport_end(self) -> LiveEnded:
+        return LiveEnded(
+            CLOSE_UNAVAILABLE,
+            CODE_TRANSPORT_UNAVAILABLE if self._transport_only else "upstream_error",
+            fallback=self._transport_only,
+            last_settled_seq=self._last_settled_seq,
+        )
+
     async def _backoff(
         self, attempts: int, code: int, reason: str, *, min_delay_s: float = 0.0
     ) -> int:
         attempts += 1
         if attempts > MAX_RECONNECT_ATTEMPTS:
-            ended_code = (
-                CLOSE_HEARTBEAT_TIMEOUT if code == CLOSE_HEARTBEAT_TIMEOUT else CLOSE_UNAVAILABLE
-            )
-            ended_reason = (
-                "heartbeat_timeout" if code == CLOSE_HEARTBEAT_TIMEOUT else "upstream_error"
-            )
-            raise _Ended(
-                LiveEnded(ended_code, ended_reason, last_settled_seq=self._last_settled_seq)
-            )
+            if code == CLOSE_HEARTBEAT_TIMEOUT:
+                raise _Ended(
+                    LiveEnded(code, "heartbeat_timeout", last_settled_seq=self._last_settled_seq)
+                )
+            raise _Ended(self._transport_end())
         self._emit(LiveReconnecting(reason, code, attempts))
         await self._sleep(max(min_delay_s, RECONNECT_BACKOFF_S[attempts - 1]))
         return attempts
@@ -743,6 +753,10 @@ class RadientLiveClient:
                 response = await client.post(
                     self._base_url + LIVE_TICKET_PATH, json=body, headers=headers
                 )
+        except httpx.ConnectTimeout:
+            # No HTTP request was dispatched. A generic ConnectError can be
+            # TLS verification, and a read timeout has an ambiguous outcome.
+            raise _Ended(self._transport_end()) from None
         except httpx.HTTPError as exc:
             logger.warning(
                 "voice lock live: ticket mint transport failure (%s)", type(exc).__name__
@@ -752,10 +766,13 @@ class RadientLiveClient:
             raise _Ended(self._refusal(response.status_code, response.text, stage="mint"))
         try:
             result = response.json()["result"]
+            for key in ("ticket", "ws_url", "session_id"):
+                if not isinstance(result[key], str) or not result[key].strip():
+                    raise ValueError("invalid ticket field")
             ticket = LiveTicket(
-                ticket=str(result["ticket"]),
-                ws_url=str(result["ws_url"]),
-                session_id=str(result["session_id"]),
+                ticket=result["ticket"],
+                ws_url=result["ws_url"],
+                session_id=result["session_id"],
                 ttl_secs=_int_or_none(result.get("ttl_secs")),
                 billing=dict(result.get("billing") or {}),
             )
@@ -832,9 +849,12 @@ class RadientLiveClient:
             if status == 401:
                 raise _TicketRefused() from None
             raise _Ended(self._refusal(status, exc.response.body, stage="upgrade")) from None
-        except (InvalidHandshake, OSError, TimeoutError) as exc:
-            logger.warning("voice lock live: upgrade transport failure (%s)", type(exc).__name__)
+        except (TimeoutError, ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError):
             raise _TransportLost(1006, "upstream_unreachable") from None
+        except (InvalidHandshake, OSError) as exc:
+            # Includes malformed handshakes, TLS and local permissions.
+            logger.warning("voice lock live: upgrade refused (%s)", type(exc).__name__)
+            raise _Ended(LiveEnded(CLOSE_UNAVAILABLE, "upstream_error")) from None
 
     async def _serve(self, ws: Any, ticket: LiveTicket) -> _ServeOutcome:
         """Read one socket to its end; return close code, reason, readiness, and drain delay."""
@@ -849,25 +869,33 @@ class RadientLiveClient:
         closed_reason = ""
         reconnect_after_s = 0.0
         ready = False
+        transport_lost = False
         try:
             async for message in ws:
                 if isinstance(message, (bytes, bytearray)):
+                    self._transport_only = False
                     continue  # the hub sends JSON only; never text from bytes
                 try:
                     frame = json.loads(message)
                 except ValueError:
+                    self._transport_only = False
                     logger.warning("voice lock live: undecodable hub frame dropped")
                     continue
                 if not isinstance(frame, dict):
+                    self._transport_only = False
                     continue
                 kind = frame.get("type")
                 if kind == "session.ready":
+                    if frame.get("session_id") != ticket.session_id:
+                        self._transport_only = False
                     ready = True
                     self._on_ready(frame, resumed)
                 elif kind == "status":
                     state = frame.get("state")
                     if state in STATUS_STATES:
                         self._emit(LiveStatus(state, _int_or_none(frame.get("episode_id"))))
+                    else:
+                        self._transport_only = False
                 elif kind == "transcript.verified":
                     if not self._on_verified(frame):
                         # A "verified" frame that does not acknowledge a voiceprint
@@ -881,6 +909,7 @@ class RadientLiveClient:
                             )
                         )
                 elif kind in ("session.draining", "session.closed"):
+                    self._transport_only = False
                     seq = _int_or_none(frame.get("last_settled_seq"))
                     if seq is not None:
                         self._last_settled_seq = seq
@@ -892,9 +921,19 @@ class RadientLiveClient:
                         if raw_ms is not None:
                             reconnect_after_s = min(raw_ms, float(MAX_RECONNECT_AFTER_MS)) / 1000.0
                     self._settle(cost_from_payload(frame))
-                # ``pong`` and unknown types: nothing to do, and never text.
-        except ConnectionClosed:
-            pass
+                elif kind != "pong":
+                    # Unknown messages may be a newer hub's explicit refusal.
+                    self._transport_only = False
+        except ConnectionClosed as exc:
+            # 1006 alone also covers locally rejected protocol violations.
+            # Require actual network loss and no close handshake either way.
+            transport_lost = (
+                exc.rcvd is None
+                and exc.sent is None
+                and isinstance(
+                    exc.__cause__, (ConnectionResetError, ConnectionAbortedError, EOFError)
+                )
+            )
         finally:
             self._socket_ready.clear()
             self._ws = None
@@ -905,7 +944,9 @@ class RadientLiveClient:
         code = ws.close_code if ws.close_code is not None else 1006
         if not closed_reason and isinstance(ws.close_reason, str):
             closed_reason = ws.close_reason
-        return _ServeOutcome(code, closed_reason, ready, reconnect_after_s)
+        return _ServeOutcome(
+            code, closed_reason, ready, reconnect_after_s, transport_lost and code == 1006
+        )
 
     def _on_ready(self, frame: dict[str, Any], resumed: bool) -> None:
         session_id = frame.get("session_id")
