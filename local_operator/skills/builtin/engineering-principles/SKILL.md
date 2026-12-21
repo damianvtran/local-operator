@@ -22,6 +22,9 @@ Judgement for building changes. One rule per line; the third column is what brea
 | Highest enforceable level | Fix at the strongest level available: lint, then test, then prose. | A wiki page about the rule being broken |
 | Experience first | The user-visible result decides; internal elegance is a cost, not a product. | Refactors with no observable change |
 | Delete dead weight | Unused, unreachable, and commented-out code is a claim nobody checks. | "We might need it"; version control remembers |
+| General over overfitting | Prefer general, model-agnostic primitives that generalize cleanly. | Hardcoded task regexes, closed allowlists, per-example patches |
+| Real boundary, not pinholes | On widened scope, replace the obsolete blanket restriction at the true security boundary. | Narrow pinholes poked through a stale blanket block |
+| Latency & token cost | Treat round-trips, waits, and context bloat as first-class quality criteria. | Extra polling round-trips, bloated tool/`eval` dumps, idle ceremony |
 
 ## Costly evidence preflight
 

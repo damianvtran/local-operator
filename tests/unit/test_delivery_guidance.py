@@ -66,10 +66,10 @@ def _fields(**overrides):
 # `skill://design-qa`). Measured 6924 chars (well below the 8000 desktop cap),
 # so 5650 -> 7000; `ux-reviewer` compressed to stay within its 4650 budget (4590).
 BUDGETS = {
-    "coder": 2800,
-    "reviewer": 3740,
-    "manager": 4500,
-    "designer": 7000,
+    "coder": 2400,
+    "reviewer": 3000,
+    "manager": 4050,
+    "designer": 5700,
     "ux-reviewer": 4650,
     "aida": 8000,
     "qa-tester": 2780,
@@ -171,7 +171,9 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     # `len(read_text())`, 12784 -> 13015; PR #4176): twice on 2026-11-17 an
     # agent's `pgrep -f` waiter matched its own shell and parents forever and
     # read as a heavy job in another lane's resource check, blocking that lane.
-    assert len(policy) < 13100
+    # Ratcheted down 13100 -> 10700 after trimming redundant prose and war stories
+    # while adding Judgment, simplicity & efficiency (measured 10408 chars).
+    assert len(policy) < 10700
     flat = " ".join(policy.split())
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat
