@@ -64,6 +64,14 @@ TransferOutcome = tuple[Literal["queued", "duplicate", "deleted"], str]
 _SAVED_NAME = re.compile(r"inbox\.[0-9a-f]{64}")
 
 
+@dataclass(frozen=True, repr=False)
+class TransferWitness:
+    """Host-only acknowledgement. Recheck live authority on every HTTP attempt."""
+
+    delivery: TransferDelivery
+    check: Callable[[], bool]
+
+
 class VerifiedTransferInbox(Protocol):
     """Host assembly only. No setting or tool enables this here.
 
@@ -76,9 +84,45 @@ class VerifiedTransferInbox(Protocol):
 
     def verified_for(self, owner: OwnerSnapshot) -> bool: ...
 
+    async def prepare_admission(
+        self, delivery: TransferDelivery, guard: Callable[[], None], *, admitted: bool
+    ) -> TransferWitness: ...
+
     def enqueue(
         self, delivery: TransferDelivery
     ) -> TransferOutcome | Awaitable[TransferOutcome]: ...
+
+
+async def prepare_admission(
+    receiver: VerifiedTransferInbox | None,
+    delivery: TransferDelivery,
+    guard: Callable[[], None],
+    *,
+    admitted: bool,
+) -> Callable[[], None]:
+    """Only a live, exact private return may precede a transfer allow POST."""
+    guard()
+    if (
+        receiver is None
+        or not callable(getattr(receiver, "prepare_admission", None))
+        or not callable(getattr(receiver, "enqueue", None))
+    ):
+        raise StoreRefused("transfer_unavailable", "missing transfer witness")
+    proof = await receiver.prepare_admission(delivery, guard, admitted=admitted)
+    if (
+        type(proof) is not TransferWitness
+        or proof.delivery != delivery
+        or not callable(proof.check)
+    ):
+        raise StoreRefused("admission_unverified", "transfer witness mismatch")
+
+    def dispatch() -> None:
+        guard()
+        if proof.check() is not True:
+            raise StoreRefused("admission_unverified", "transfer witness unavailable")
+
+    dispatch()
+    return dispatch
 
 
 async def confirm(

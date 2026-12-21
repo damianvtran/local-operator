@@ -516,6 +516,7 @@ class Verifier:
                     revision=post["revision"],
                 )
                 require(pub["issued_at"] >= post["issued_at"])
+                row["published_issued"] = pub["issued_at"]
         else:
             require(published is None)
         return row

@@ -125,6 +125,10 @@ dependencies = [
     # copy would vanish and `lop secret`/`lop vault` would fail at import time
     # with no declaration pointing at the cause.
     "cryptography>=47.0.0",
+    # Private device screening needs in-memory TLS client keys (ssl's loader
+    # requires key files) and bounded direct HTTP without app auth or proxies.
+    "pyOpenSSL>=26.2.0",
+    "h11>=0.16.0,<1",
     "websockets>=15.0.1",
     "apscheduler",
     "dill",

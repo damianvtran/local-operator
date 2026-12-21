@@ -20,7 +20,10 @@ from local_operator.team_bridge.client import (
     TeamBridgeClient,
 )
 from local_operator.team_bridge.connector import conversation as conv
-from local_operator.team_bridge.connector.transfer import TransferDelivery
+from local_operator.team_bridge.connector.transfer import (
+    TransferDelivery,
+    TransferWitness,
+)
 from local_operator.team_bridge.store import (
     SignedAdmissionIntent,
     valid_signed_admission_intent,
@@ -67,6 +70,7 @@ class Hub:
         self.body_status = 200
         self.held = False
         self.lost_response = False
+        self.witnessed = None
         self.recorded = False
         self.ambiguous = False
         self.after_read = lambda: None
@@ -99,6 +103,11 @@ class Hub:
             return 200, {"messages": [row]}
         assert method == "POST" and url.path == prefix + f"/{MESSAGE}/admit"
         self.admits.append(data)
+        # A transfer allow needs a verified private return at THIS POST,
+        # not just later when requesting the signed delivery.
+        if data["verdict"] == "allow" and "transfer" in self.classification:
+            if not self.witnessed or data.get("transfer_digest") != self.witnessed:
+                return 404, {}
         if self.admit_status != 200:
             return self.admit_status, {}
         self.recorded = data["verdict"] == "allow"
@@ -154,14 +163,23 @@ def hub(monkeypatch):
 
 
 class Inbox:
-    def __init__(self, owner):
+    def __init__(self, owner, hub=None):
         self.owner = owner
+        self.hub = hub
+        self.prepared = []
         self.queued = []
         self.deleted = False
         self.notices: list[dict[str, Any]] = []
 
     def verified_for(self, owner):
         return owner == self.owner
+
+    async def prepare_admission(self, delivery, guard, *, admitted):
+        guard()
+        assert self.hub is not None and admitted == self.hub.recorded
+        self.prepared.append(delivery)
+        self.hub.witnessed = delivery.transfer.receipt_digest
+        return TransferWitness(delivery, lambda: True)
 
     @staticmethod
     def saved_name(delivery: TransferDelivery) -> str:
@@ -186,7 +204,7 @@ def lane(hub, rig, monkeypatch):
     wire = TeamBridgeClient(
         config, base_url=owner.canonical_base_url, credential_id=owner.credential_id, store=auth
     )
-    box = Inbox(owner)
+    box = Inbox(owner, hub)
     runner = releases.Runner(releases.DELIVER)
     policy = releases.Policy()
     chain = releases._trusted_runner(runner, policy)
@@ -249,7 +267,7 @@ def test_loopback_admission_replay_and_private_surface(lane, hub, rig, caplog):
     assert delivery.sender_endpoint_id == "bep_source" and delivery.transfer.id == PILL["id"]
     assert delivery.transfer.receipt_digest == PILL["receipt_digest"]
     assert runner.calls == 1 and store.body_card_status(owner, CONV, MESSAGE) is None
-    assert hub.admits and all(
+    assert len(hub.admits) == 1 and all(
         post
         == {
             "tenant_id": TEAM,
@@ -380,7 +398,7 @@ def test_reject_is_bound_and_terminal(lane, hub):
     assert run()["action"] == "rejected"
     [post] = hub.admits
     assert post["verdict"] == "reject" and post["transfer_digest"] == PILL["receipt_digest"]
-    assert "template_sha256" not in post and not box.queued
+    assert "template_sha256" not in post and not box.queued and not box.prepared
 
 
 @pytest.mark.parametrize(
@@ -497,15 +515,34 @@ def test_confirmed_ordinary_hold_still_publishes(lane, hub):
     assert runner.calls == 1 and not hub.admits and not box.queued
 
 
-@pytest.mark.parametrize("lost", [False, True])
-def test_signed_redrive_cannot_rebind_or_downgrade(lane, hub, rig, lost):
+@pytest.mark.parametrize("bad", ["missing", "unconfirmed", "wrong_delivery", "revoked", "stale"])
+def test_no_allow_without_live_exact_witness(lane, hub, monkeypatch, bad):
+    run, box, *_ = lane
+
+    async def prepare(delivery, guard, *, admitted):
+        if bad == "unconfirmed":
+            return True  # truthy is not a witness
+        if bad == "wrong_delivery":
+            return TransferWitness(replace(delivery, conversation_seq=2), lambda: True)
+        if bad == "revoked":
+            return TransferWitness(delivery, lambda: False)
+        box.owner = None
+        return TransferWitness(delivery, lambda: True)
+
+    monkeypatch.setattr(box, "prepare_admission", None if bad == "missing" else prepare)
+    assert run()["action"] == "hold"
+    assert not hub.admits and not box.queued and not hub.held
+
+
+@pytest.mark.parametrize("status,lost", [(503, False), (404, False), (200, True)])
+def test_signed_redrive_cannot_rebind_or_downgrade(lane, hub, rig, status, lost):
     run, box, runner, _, _, ref = lane
     config, store, owner = rig
     runner.reply = releases.NEW_WORK
     assert run()["action"] == "hold"
     releases._decide(config, owner, "deliver", body="")
     hub.lost_response = lost
-    hub.admit_status = 200 if lost else 503
+    hub.admit_status = status
     assert run()["action"] == "hold" and not box.queued
     assert not any(method == "PUT" for method, _ in hub.requests)
     staged = SignedAdmissionIntent("staged", transfer_digest=PILL["receipt_digest"])
