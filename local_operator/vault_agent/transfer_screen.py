@@ -8,6 +8,7 @@ claim journal first; never sign a replacement on redrive.
 
 from __future__ import annotations
 
+import base64
 import re
 import threading
 import time
@@ -27,7 +28,7 @@ from local_operator.team_bridge.connector.transfer import (
 from . import crypto, inbox
 from . import transfer_tls as tls
 from . import wire
-from .transfer_client import TransferClient, _json, _object
+from .transfer_client import Device, TransferClient, _json, _object
 from .transfer_wire import (
     _PARTY,
     _ROUTE,
@@ -154,6 +155,69 @@ def binding(
     )
 
 
+def _classification(
+    raw: bytes,
+    device: Device,
+    actor: Party,
+    hint: TransferDelivery,
+    deployment: str,
+    leaf: str,
+    pill: bytes,
+    started: int,
+) -> dict[str, Any]:
+    """Rebuild the complete #811 acknowledgement, not a digest chosen by a peer."""
+    observed = _object(raw)
+    # The protected observer alone sees the release cursor, Original, native
+    # session digest and Bridge membership ID. The latter two are not the local
+    # credential row, login digest, LOP session ID or Authority member_inc.
+    # Constrain their representations; the observer must additionally match
+    # them against its live registration before committing this exact record.
+    for key in ("Previous", "Session", "Original", "Nonce"):
+        value = observed[key]
+        require(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None)
+        require(value != "0" * 64)
+    require(observed["Session"] != device.login_digest.hex())
+    for key in ("Generation", "Position", "At", "DeliveredAt"):
+        value = observed[key]
+        require(type(value) is int and 0 < value < 2**63)
+    require(started <= observed["DeliveredAt"] <= observed["At"] <= time.time())
+    membership = observed["Recipient"]["Membership"]
+    scalar("membership", membership)
+    record = {
+        "Deployment": deployment,
+        "Generation": observed["Generation"],
+        "Position": observed["Position"],
+        "Previous": observed["Previous"],
+        "Kind": "fetch",
+        "At": observed["At"],
+        "Recipient": {
+            "Team": actor.team,
+            "Account": actor.account,
+            "BEP": actor.bep,
+            "Membership": membership,
+        },
+        "Device": actor.device_id,
+        "Session": observed["Session"],
+        "Leaf": leaf,
+        "Activation": digest(device.activated).hex(),
+        "Original": observed["Original"],
+        "Nonce": observed["Nonce"],
+        "Message": hint.message_id,
+        "Transfer": hint.transfer.id,
+        "Receipt": hint.transfer.receipt_digest,
+        "ResponsePill": digest(pill).hex(),
+        "Sequence": hint.conversation_seq,
+        "Revision": 1,
+        "DeliveredAt": observed["DeliveredAt"],
+        "HTTPStatus": 200,
+        "Signature": None,
+    }
+    # Byte equality rejects reordered/extended objects, escaped spellings and
+    # JSON true/1.0 masquerading as an integer. All strings are ASCII refs.
+    require(_json(record) == raw)
+    return record
+
+
 def _verify_fetch(
     raw: bytes,
     relay: TransferClient,
@@ -272,13 +336,41 @@ class Witness:
             channel = _enroll(trust, actor, relay.device.public_key, self.__sign, check)
             sealed = prior.witness if prior is not None else None
             if sealed is None:
-                lookup = {
-                    "team": actor.team,
-                    "message_id": hint.message_id,
-                    "id": hint.transfer.id,
-                    "receipt_digest": hint.transfer.receipt_digest,
-                }
-                raw = channel.post("fetch", _json(lookup), check)
+                scalar("message_id", hint.message_id)
+                scalar("id", hint.transfer.id)
+                scalar("#sequence", hint.conversation_seq)
+                require(hint.conversation_seq > 0)
+                require(re.fullmatch(r"[0-9a-f]{64}", hint.transfer.receipt_digest) is not None)
+                ref = {"id": hint.transfer.id, "receipt_digest": hint.transfer.receipt_digest}
+                lookup = _json({"team": actor.team, "message_id": hint.message_id, **ref})
+                pill = _json({"v": 1, **ref})
+                started = int(time.time())
+
+                def acknowledge(ready: bytes) -> bytes:
+                    record = _classification(
+                        ready,
+                        relay.device,
+                        actor,
+                        hint,
+                        trust.deployment,
+                        channel.leaf_digest,
+                        pill,
+                        started,
+                    )
+                    transcript = signing_message("classification-delivered", _json(record))
+                    check()
+                    require(record["At"] <= time.time() < channel.expires_at)
+                    proof = self.__sign(transcript)
+                    require(
+                        crypto.verify_ed25519_strict(relay.device.public_key, transcript, proof)
+                    )
+                    # Unlike the ordinary screen request, the Go []byte member
+                    # uses padded standard base64, not the Inbox base64url codec.
+                    record["Signature"] = base64.b64encode(proof).decode("ascii")
+                    return _json(record)
+
+                channel.deliver(lookup, pill, acknowledge, check)
+                raw = channel.post("fetch", lookup, check)
             else:
                 raw = sealed[64:]
 

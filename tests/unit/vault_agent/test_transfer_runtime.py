@@ -667,7 +667,7 @@ async def test_full_http_wire_contract_login_publish_and_cold_reload(
         assert live_a is not None
         live_a.check_current()
         assert live_a.witness is not None
-        for kind in ("device-enroll", "device-tls", "screen"):
+        for kind in ("device-enroll", "device-tls", "classification-delivered", "screen"):
             with pytest.raises(transfer_wire.TransferError):
                 live_a.sign(transfer_wire.signing_message(kind, secrets.token_bytes(32)))
 
@@ -692,6 +692,7 @@ async def test_full_http_wire_contract_login_publish_and_cold_reload(
                 "paired",
                 "device-enroll",
                 "device-tls",
+                "classification-delivered",
                 "screen",
             ):
                 with pytest.raises(transfer_wire.TransferError):

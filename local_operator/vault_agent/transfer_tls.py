@@ -5,7 +5,8 @@ from __future__ import annotations
 import selectors
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, TypeVar
 
@@ -17,7 +18,7 @@ from OpenSSL import SSL, crypto
 
 from local_operator.team_bridge.client import REQUEST_TIMEOUT_S
 
-from .transfer_wire import require
+from .transfer_wire import digest, require
 from .wire import MAX_RESOLVE_RESPONSE_BYTES
 
 _ISSUER = "transfer-device.radienthq.com"
@@ -66,26 +67,14 @@ def _context(host: str, pinned: bytes) -> SSL.Context:
 _T = TypeVar("_T")
 
 
-def _post(
-    context: SSL.Context, host: str, path: str, data: bytes, check: Callable[[], None]
-) -> bytes:
-    """One bounded request, one verified connection. Never automatically replay a POST."""
+_Phase = Literal["deliver-v1", "ready-v1", "ack-v1"]
+_Post = Callable[[str, bytes, _Phase | None], bytes]
+
+
+@contextmanager
+def _connection(context: SSL.Context, host: str, check: Callable[[], None]) -> Iterator[_Post]:
+    """One socket and deadline, even for a multi-step receipt. Never retry a POST."""
     wire = h11.Connection(h11.CLIENT)
-    headers = [
-        ("Host", host),
-        ("Content-Type", "application/json"),
-        ("Cache-Control", "no-store"),
-        ("Content-Length", str(len(data))),
-        ("Connection", "close"),
-    ]
-    request = b"".join(
-        wire.send(event) or b""
-        for event in (
-            h11.Request(method="POST", target="/v1/bridge-delivery/" + path, headers=headers),
-            h11.Data(data=data),
-            h11.EndOfMessage(),
-        )
-    )
     check()
     deadline = time.monotonic() + REQUEST_TIMEOUT_S
     with (
@@ -110,37 +99,108 @@ def _post(
                 require(bool(selector.select(deadline - time.monotonic())))
 
         io(conn.do_handshake)
-        check()
-        sent = 0
-        while sent < len(request):
-            chunk = request[sent:]
-            size = io(lambda: conn.send(chunk))
-            require(size > 0)
-            sent += size
-        response = bytearray()
-        received = False
-        while True:
-            event = wire.next_event()
-            if event is h11.NEED_DATA:
-                buf = io(lambda: conn.recv(MAX_RESOLVE_RESPONSE_BYTES))
-                require(bool(buf))
-                wire.receive_data(buf)
-            elif isinstance(event, h11.Response):
-                headers_in = list(event.headers)
-                require(event.status_code == 200 and not received)
-                require([v for k, v in headers_in if k == b"content-type"] == [b"application/json"])
-                require([v for k, v in headers_in if k == b"cache-control"] == [b"no-store"])
-                require(not any(k == b"content-encoding" for k, _ in headers_in))
-                received = True
-            elif isinstance(event, h11.Data):
-                response.extend(event.data)
-                require(len(response) <= MAX_RESOLVE_RESPONSE_BYTES)
-            elif isinstance(event, h11.EndOfMessage):
-                require(received and not event.headers)
-                check()
-                return bytes(response)
+
+        def idle(*, terminal: bool) -> None:
+            # h11 only knows what was in the last read. Also reject a second
+            # response queued separately in OpenSSL or on the socket. recv is
+            # nonblocking; unlike pending(), it processes unread TLS records.
+            require(not wire.trailing_data[0])
+            try:
+                conn.recv(1)
+            except SSL.WantReadError:
+                return
+            except SSL.ZeroReturnError:
+                require(terminal)
+                return
+            require(False)
+
+        def post(path: str, data: bytes, phase: _Phase | None) -> bytes:
+            headers = [
+                ("Host", host),
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+                ("Content-Length", str(len(data))),
+            ]
+            if phase is None:
+                headers.append(("Connection", "close"))
             else:
-                require(False)
+                require(conn.get_protocol_version_name() == "TLSv1.3")
+                headers.append(("X-Radient-Classification", phase))
+            request = b"".join(
+                wire.send(event) or b""
+                for event in (
+                    h11.Request(
+                        method="POST", target="/v1/bridge-delivery/" + path, headers=headers
+                    ),
+                    h11.Data(data=data),
+                    h11.EndOfMessage(),
+                )
+            )
+            check()
+            sent = 0
+            while sent < len(request):
+                if phase is not None:
+                    idle(terminal=False)
+                chunk = request[sent:]
+                size = io(lambda: conn.send(chunk))
+                require(size > 0)
+                sent += size
+            result = _response(
+                wire, lambda: io(lambda: conn.recv(MAX_RESOLVE_RESPONSE_BYTES)), phase
+            )
+            check()
+            if phase is not None:
+                terminal = phase == "ack-v1" or (phase == "deliver-v1" and result == _COMMITTED)
+                idle(terminal=terminal)
+                if not terminal:
+                    # A close after delivery or readiness cannot be repaired by
+                    # reconnecting, even with the very same registered leaf.
+                    wire.start_next_cycle()
+            require(time.monotonic() < deadline)
+            return result
+
+        yield post
+
+
+def _response(wire: h11.Connection, read: Callable[[], bytes], phase: _Phase | None) -> bytes:
+    response = bytearray()
+    received = False
+    framed = 0
+    while True:
+        event = wire.next_event()
+        if event is h11.NEED_DATA:
+            buf = read()
+            require(bool(buf))
+            if phase is not None:
+                # Include framing in the existing Inbox budget. A chunked peer
+                # must not buy unlimited extensions using an empty payload.
+                framed += len(buf)
+                require(framed <= MAX_RESOLVE_RESPONSE_BYTES)
+            wire.receive_data(buf)
+        elif isinstance(event, h11.Response):
+            headers = list(event.headers)
+            require(event.status_code == 200 and not received)
+            require([v for k, v in headers if k == b"content-type"] == [b"application/json"])
+            require([v for k, v in headers if k == b"cache-control"] == [b"no-store"])
+            require(not any(k == b"content-encoding" for k, _ in headers))
+            if phase is not None:
+                require(event.http_version == b"1.1")
+                require(
+                    sum(k in {b"content-length", b"transfer-encoding"} for k, _ in headers) == 1
+                )
+                require(not any(k in {b"upgrade", b"trailer"} for k, _ in headers))
+            received = True
+        elif isinstance(event, h11.Data):
+            response.extend(event.data)
+            require(len(response) <= MAX_RESOLVE_RESPONSE_BYTES)
+        elif isinstance(event, h11.EndOfMessage):
+            require(received and not event.headers)
+            return bytes(response)
+        else:
+            require(False)
+
+
+_COMMITTED = b'{"ok":true,"committed":true}'
 
 
 def issue(
@@ -149,7 +209,8 @@ def issue(
     data: bytes,
     check: Callable[[], None],
 ) -> bytes:
-    return _post(_context(_ISSUER, trust.issuer_leaf), _ISSUER, "device/" + verb, data, check)
+    with _connection(_context(_ISSUER, trust.issuer_leaf), _ISSUER, check) as post:
+        return post("device/" + verb, data, None)
 
 
 class ScreenChannel:
@@ -192,7 +253,31 @@ class ScreenChannel:
         ctx.use_privatekey(key)
         ctx.check_privatekey()
         self._context = ctx
+        self.leaf_digest = digest(der).hex()
         self.expires_at = expires_at
+
+    def deliver(
+        self,
+        lookup: bytes,
+        pill: bytes,
+        acknowledge: Callable[[bytes], bytes],
+        check: Callable[[], None],
+    ) -> None:
+        """Only the protected screen host can attest a prior exact commit."""
+
+        def live() -> None:
+            check()
+            require(time.time() < self.expires_at)
+
+        with _connection(self._context, _SCREEN, live) as post:
+            result = post("screen/fetch", lookup, "deliver-v1")
+            if result == _COMMITTED:
+                return
+            require(result == b'{"ok":true,"pill":' + pill + b"}")
+            # Readiness is a post-EOM observation, not a pipelined request.
+            ready = post("screen/fetch", b"{}", "ready-v1")
+            receipt = acknowledge(ready)
+            require(post("screen/fetch", receipt, "ack-v1") == b'{"ok":true}')
 
     def post(
         self, verb: Literal["fetch", "return"], data: bytes, check: Callable[[], None]
@@ -201,4 +286,5 @@ class ScreenChannel:
             check()
             require(time.time() < self.expires_at)
 
-        return _post(self._context, _SCREEN, "screen/" + verb, data, live)
+        with _connection(self._context, _SCREEN, live) as post:
+            return post("screen/" + verb, data, None)

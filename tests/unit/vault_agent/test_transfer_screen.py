@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import h11
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization as ser
@@ -137,16 +138,23 @@ def _server(root, domain, ca, device_ca, respond):
         ctx.verify_mode = ssl.CERT_REQUIRED
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_POST(self):
+            assert self.request_version == "HTTP/1.1"
+            assert self.connection.version() == "TLSv1.3"
             assert self.headers["Host"] == domain
             assert not self.headers.get("Authorization") and not self.headers.get("Cookie")
             assert self.headers["Cache-Control"] == "no-store"
             assert self.headers["Content-Type"] == "application/json"
             data = self.rfile.read(int(self.headers["Content-Length"]))
             assert json.dumps(json.loads(data), separators=(",", ":")).encode() == data
-            status, result = respond(
-                self.path, json.loads(data), self.connection.getpeercert(binary_form=True)
+            response = respond(
+                self.path, json.loads(data), self.connection.getpeercert(binary_form=True), self
             )
+            if response is None:  # Fault injection wrote an incomplete or unsolicited frame.
+                return
+            status, result = response
             raw = json.dumps(result, separators=(",", ":")).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -160,7 +168,7 @@ def _server(root, domain, ca, device_ca, respond):
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
             yield ("127.0.0.1", server.server_port), leaf.public_bytes(ser.Encoding.DER)
@@ -182,7 +190,8 @@ def test_private_enrollment_and_mtls(tmp_path, monkeypatch):
     challenge = dict(nonce=NONCE, issued_at=now, expires_at=now + 60)
     fault = ""
 
-    def reply(path, data, peer):
+    def reply(path, data, peer, handler):
+        assert "X-Radient-Classification" not in handler.headers
         calls.append(path)
         if path.startswith("/v1/bridge-delivery/device/"):
             assert peer is None
@@ -267,3 +276,68 @@ def test_private_enrollment_and_mtls(tmp_path, monkeypatch):
         with pytest.raises(tls.SSL.Error):
             enroll()
         assert not calls
+
+
+def test_receipt_requires_one_ordered_framed_connection(tmp_path, monkeypatch):
+    service, device_ca = _ca(), _ca()
+    device = Ed25519PrivateKey.generate()
+    client = _cert(device.public_key(), device_ca[1], parent=device_ca[0])
+    der = client.public_bytes(ser.Encoding.DER)
+    phases = ["deliver-v1", "ready-v1", "ack-v1"]
+    replies = [b'{"ok":true,"pill":{}}', b"{}", b'{"ok":true}']
+    seen, signed = [], []
+    frame = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+
+    def respond(path, data, peer, handler):
+        assert peer == der and path == "/v1/bridge-delivery/screen/fetch"
+        [phase] = handler.headers.get_all("X-Radient-Classification")
+        seen.append(phase)
+        step = phases.index(phase)
+        if step < stop:
+            return 200, json.loads(replies[step])
+        handler.close_connection = True
+        handler.wfile.write(bad)
+
+    def acknowledge(ready):
+        signed.append(ready)
+        return b"{}"
+
+    connect = socket.create_connection
+    with _server(tmp_path, tls._SCREEN, service, device_ca[0], respond) as server:
+        pins = tls.PrivateTrust(
+            "synthetic", b"", server[1], device_ca[0].public_bytes(ser.Encoding.DER)
+        )
+        channel = tls.ScreenChannel(pins, device, der, int(client.not_valid_after_utc.timestamp()))
+        targets = {(tls._SCREEN, 443): server[0]}
+        monkeypatch.setattr(
+            socket, "create_connection", lambda addr, **kw: connect(targets[addr], **kw)
+        )
+        for stop, body in enumerate(replies):
+            size = str(len(body)).encode()
+            packet = frame + b"Content-Length: " + size + b"\r\n\r\n" + body
+            for bad in (
+                packet[:-1],
+                packet + b"HTTP/1.1 200 OK\r\n",
+                b"HTTP/1.1 100 Continue\r\n\r\n" + packet,
+                packet.replace(b"200 OK", b"403 Denied"),
+                packet.replace(b"no-store", b"public"),
+                packet.replace(b"application/json", b"text/plain"),
+                packet.replace(b"HTTP/1.1", b"HTTP/1.0"),
+                frame
+                + b"Transfer-Encoding: chunked\r\n\r\n"
+                + b"%x\r\n" % len(body)
+                + body
+                + b"\r\n",
+                frame + b"Content-Length: 32769\r\n\r\n" + b"x" * 32769,
+                *(
+                    [packet.replace(b"Content-Length", b"Connection: close\r\nContent-Length")]
+                    if stop < 2
+                    else []
+                ),
+            ):
+                seen.clear()
+                signed.clear()
+                with pytest.raises((TransferError, tls.SSL.Error, h11.ProtocolError)):
+                    channel.deliver(b"{}", b"{}", acknowledge, lambda: None)
+                assert seen == phases[: stop + 1]
+                assert signed == ([b"{}"] if stop == 2 else [])
