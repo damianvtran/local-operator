@@ -2931,6 +2931,21 @@ def _glob_reaches_git_dir(pattern: str) -> str | None:
     return None
 
 
+def is_analysis_anchor(target: Target) -> bool:
+    """Whether displaying ``path`` as the operand would mistake a lookup for a fact.
+
+    An opaque word keeps only its literal directory prefix (often cwd). A
+    literal can also be marked opaque later, e.g. by an unknown move destination;
+    its raw spelling or glob is still known. This distinction is display-only.
+    """
+    return (
+        target.opaque
+        and target.path is not None
+        and target.raw_path is None
+        and target.pattern is None
+    )
+
+
 def format_move_facts(target: Target) -> str:
     """Render explicit move semantics for System 1 and fallback-judge facts."""
     if target.op != "move":
@@ -2941,13 +2956,13 @@ def format_move_facts(target: Target) -> str:
             "destination_exists=unknown, clobber=unknown)"
         )
     rel: MoveRelation | None = target.move_relation
+    src = "(unresolved)" if is_analysis_anchor(target) else target.path or "(unresolved)"
     if rel is None:
-        src = target.path or "(unresolved)"
         return (
             f"Action: move (source={src}, destination=(unresolved), "
             "destination_exists=unknown, clobber=unknown)"
         )
-    src = rel.source_path or target.path or "(unresolved)"
+    src = rel.source_path or src
     dst = rel.landed_path or rel.destination_path or "(unresolved)"
     exists = (
         "unknown"
@@ -3257,8 +3272,8 @@ def _rank_target(
     spellings = _link_spellings(path, link) if path is not None and link else None
     worktree_note = ""
     if target.climbs:
-        # S2-5b: say where the ``..`` starts from, not that it is inside it.
-        notes.append(f"climbs out of {target.path} by an unknown amount (unresolved)")
+        # Neither the starting point nor containment follows from the literal prefix.
+        notes.append("whether '..' climbs out of the analysis anchor is unresolved")
     elif is_opaque:
         notes.append("contains an unresolvable substitution or variable (opaque)")
     if target.unknown_cwd:

@@ -29,6 +29,7 @@ from local_operator.guardrails.classify import (
     Risk,
     classify_bash,
 )
+from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.resolve import Expanded, _no_clobber_new
 from local_operator.guardrails.review import System1ReviewRequest, System1ReviewResult
 from local_operator.guardrails.secret_transform import SECRET_TRANSFORM_RULE
@@ -258,6 +259,110 @@ async def test_move_relation_non_clobbering_vs_clobbering_vs_protected(tmp_path:
     assert len(s1.calls) == 1
     assert any("Action: move" in f for f in s1.calls[0].facts)
     assert judge.calls == [], "fallback judge must not run after explicit System 1 BLOCK"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "role"), [('rm -rf -- "$p"', "target"), ('mv "$p" renamed', "move source")]
+)
+async def test_opaque_operand_is_not_the_working_directory(
+    tmp_path: Path, action: str, role: str
+) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    work = home / "repo"
+    work.mkdir()
+    ctx = CallContext(cwd=str(work), env=env, scratchpad=str(pad), session_id=sid)
+    args = {"command": f'p=$(cat "$s/qa-path"); {action}'}
+    settings = GuardSettings(enabled=False)
+    preview = preview_tool_call("bash", args, ctx, settings=settings)
+    s1 = _RecordingSystem1(return_none=True)
+    judge = _RecordingJudge()
+    outcome = await check_tool_call("bash", args, ctx, judge=judge, system1=s1, settings=settings)
+    assert outcome is not None and outcome.blocked
+    assert preview.builtin_risk == "HIGH"
+    assert len(s1.calls) == len(judge.calls) == 1
+    label = f"unresolved {role}; analysis anchor only: {work}"
+    assert preview.builtin_targets.startswith(label)
+    briefs = (preview.render(), "\n".join(s1.calls[0].facts), judge.calls[0][1])
+    for text in briefs:
+        assert f"{label}: cannot be verified" in text
+        assert f"\n{work}: cannot be verified" not in text
+    for text in (preview.builtin_text, outcome.text, *briefs):
+        assert label in text
+        if role == "move source":
+            assert f"Action: move (source=(unresolved), destination={work}/renamed" in text
+            assert f"source={work}," not in text
+
+
+@pytest.mark.parametrize("operands", ['. "$p"', '"$p" .'])
+def test_anchor_does_not_replace_a_concrete_reason_or_proof_input(
+    tmp_path: Path, operands: str
+) -> None:
+    sid = "aaaaaaaaaaaa"
+    home, pad, env = _make_home(tmp_path, sid)
+    work = home / "repo"
+    work.mkdir()
+    ctx = CallContext(cwd=str(work), env=env, scratchpad=str(pad), session_id=sid)
+    verdict = classify_bash(
+        f"p=$(cat qa-path); rm -rf {operands}",
+        cwd=str(work),
+        env=env,
+        scratchpad=str(pad),
+        session_id=sid,
+    )
+    case = check_mod.build_delete_case(verdict, ctx)
+    assert case.paths == [str(work.resolve())]
+    assert case.unverifiable == [str(work)]
+    assert not case.evidence_basis()
+    concrete = next(line for line in case.facts if line.startswith(f"{work.resolve()}: created"))
+    assert "ranked because: a top-level directory of the home directory" in concrete
+    assert any(f"analysis anchor only: {work}" in line for line in case.facts)
+
+
+def test_opaque_move_without_relation_preserves_protected_risk(tmp_path: Path) -> None:
+    home, pad, env = _make_home(tmp_path)
+    # Unlike mv, rsync has no MoveRelation to describe the source or destination.
+    preview = preview_tool_call(
+        "bash",
+        {"command": 'p=$(cat qa-path); rsync --remove-source-files "$HOME/.local-operator/$p" new'},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad)),
+        settings=GuardSettings(enabled=False),
+    )
+    assert preview.builtin_risk == "CRITICAL"
+    assert f"analysis anchor only: {home}/.local-operator" in preview.builtin_targets
+    assert "the local-operator state root" in preview.builtin_targets
+    assert "Action: move (source=(unresolved)" in preview.builtin_targets
+
+
+def test_credential_derived_move_does_not_show_an_anchor(tmp_path: Path) -> None:
+    home, pad, env = _make_home(tmp_path)
+    env["API_TOKEN"] = "synthetic-token-" + "0" * 24
+    preview = preview_tool_call(
+        "bash",
+        {"command": 'mv -- "$API_TOKEN" renamed'},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad)),
+        settings=GuardSettings(enabled=False),
+    )
+    assert "value masked" in preview.builtin_targets
+    assert "source=<credential-derived>" in preview.render()
+    assert env["API_TOKEN"] not in preview.render()
+    assert str(home) not in preview.render()
+
+
+def test_opaque_destination_does_not_hide_a_literal_move_source(tmp_path: Path) -> None:
+    home, pad, env = _make_home(tmp_path)
+    readme = home / "README"
+    readme.touch()
+    preview = preview_tool_call(
+        "bash",
+        {"command": 'p=$(cat qa-path); mv -- README "$p"'},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad)),
+        settings=GuardSettings(enabled=False),
+    )
+    assert preview.builtin_risk == "HIGH"
+    assert f"source={readme}, destination=(unresolved)" in preview.builtin_targets
+    assert "analysis anchor" not in preview.render()
 
 
 # ---------------------------------------------------------------------------
