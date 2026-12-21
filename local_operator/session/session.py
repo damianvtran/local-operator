@@ -7833,6 +7833,11 @@ class Session:
         # ``_advisor_in_flight``, and is what stops a boundary that fires every
         # tool batch from spawning a pass per batch while the first still runs.
         self._compaction_pass_in_flight = False
+        # Set when a snapcompact pass on a dense tail fails: the archive
+        # cannot be built, so every later pass in this session plans with
+        # the floor's raw window instead of re-hitting the same failure
+        # (see ``_finish_compaction`` and ``_run_compaction_async``).
+        self._dense_carry_disabled = False
         # The Task wrapping that pass, so a ceiling pass can CANCEL it rather
         # than run a second summarization alongside it (issue #413). Identity,
         # not a generation: there is at most one, and the latch already
@@ -46231,7 +46236,11 @@ class Session:
             logger.debug("MCP seen-URL ledger reset failed", exc_info=True)
 
     async def _plan_compaction(
-        self, *, respect_threshold: bool, parked_hint: Any | None = None
+        self,
+        *,
+        respect_threshold: bool,
+        parked_hint: Any | None = None,
+        dense_carry: bool = True,
     ) -> _CompactionPlan | CompactionOutcome:
         """Everything decided BEFORE a pass commits, for both triggers.
 
@@ -46531,7 +46540,17 @@ class Session:
         dense_tail_from: int | None = None
         dense_tail_previous_chars = 0
         dense_tail_closed = False
-        if strategy == "snapcompact" and parked_hint is None:
+        # ``dense_carry`` is False only for the re-plan after a snapcompact
+        # failure (see ``_finish_compaction``): the floor's raw window is
+        # restored instead of carrying the live task on the archive tail.
+        # ``_dense_carry_disabled`` latches the same choice for every later
+        # pass in this session once a dense pass has failed that way.
+        if (
+            dense_carry
+            and not getattr(self, "_dense_carry_disabled", False)
+            and strategy == "snapcompact"
+            and parked_hint is None
+        ):
             if advisor_hint is None and keep_recent > settings.keep_recent_tokens:
                 dense_cut = await self._dense_tail_cut(
                     compaction_api, llm_history, cut, settings.keep_recent_tokens
@@ -46757,6 +46776,19 @@ class Session:
         return sum(
             1 for m in plan.llm_history[plan.dense_tail_from : plan.cut] if _is_summarizable(m)
         )
+
+    @staticmethod
+    def _dense_carry_moved_cut(plan: _CompactionPlan) -> bool:
+        """Whether dense carry moved this plan's cut past the floor's cut.
+
+        Only then does a snapcompact failure endanger the live task: a
+        continuing pass (``dense_tail_from == 0``, only
+        ``dense_tail_previous_chars`` set) kept the cut the floor chose, so
+        its LLM fallback summarizes the same span the raw window already
+        excluded. A moved cut needs the LLM fallback suppressed so the
+        failure surfaces for a re-plan instead of paraphrasing the task.
+        """
+        return plan.dense_tail_from is not None and plan.dense_tail_from > 0
 
     def _settle_advisor(self, plan: _CompactionPlan, outcome: CompactionOutcome) -> None:
         """Anti-thrash bookkeeping after an ADVISOR-triggered pass.
@@ -47050,11 +47082,17 @@ class Session:
         commit half.
         """
         self._begin_memory_capture(plan)
+        # No LLM fallback on a cut dense carry moved: the caller treats a
+        # raise as "no pending pass" and the next trigger re-plans with
+        # the floor's window (dense carry latched off there). Still no
+        # session state touched here — this summary stays pure against
+        # its snapshot.
         return await self._produce_summary(
             plan.compaction_api,
             [m for m in plan.llm_history[: plan.cut] if _is_summarizable(m)],
             plan.strategy,
             settings=plan.settings,
+            allow_llm_fallback=not self._dense_carry_moved_cut(plan),
             **self._dense_tail_kwargs(plan),
         )
 
@@ -47172,17 +47210,74 @@ class Session:
                 # happened to land on it.
                 rendered = plan.llm_history[plan.cut :]
             kept = self._restore_custom_sources(rendered)
-            summary, preserve_data = (
-                summarized
-                if summarized is not None
-                else await self._produce_summary(
+            # A dense pass whose cut moved past the floor's must not buy
+            # the context-full LLM fallback over the enlarged span: that
+            # paraphrases the live task the floor would have kept raw.
+            # With the fallback off, a snapcompact failure raises instead,
+            # so the re-plan below runs BEFORE any provider call — the
+            # summarizer then runs once, on the restored floor window.
+            # A continuing pass did not move the cut, so it keeps today's
+            # fallback (and the wider raw window an advisor hint may have
+            # asked for). A pre-computed ``summarized`` result that fell
+            # back anyway is caught by the same check below.
+            dense_moved = self._dense_carry_moved_cut(plan)
+            summary: str | None = None
+            preserve_data: dict[str, Any] | None = None
+            needs_replan = False
+            if summarized is not None:
+                summary, preserve_data = summarized
+                needs_replan = (
+                    dense_moved
+                    and plan.strategy == "snapcompact"
+                    and not (isinstance(preserve_data, dict) and preserve_data.get("snapcompact"))
+                )
+            else:
+                try:
+                    summary, preserve_data = await self._produce_summary(
+                        compaction_api,
+                        to_summarize,
+                        plan.strategy,
+                        settings=plan.settings,
+                        allow_llm_fallback=not dense_moved,
+                        **self._dense_tail_kwargs(plan),
+                    )
+                except Exception:
+                    if not dense_moved:
+                        raise
+                    needs_replan = True
+            if needs_replan:
+                # Re-plan with the dense carry disabled for this session,
+                # restoring the floor's raw window. The re-plan re-runs
+                # the byte-aware advance and the replayability guard on
+                # the restored cut instead of moving a validated cut by
+                # hand. If it refuses (``nothing_to_compact``,
+                # ``cut_not_replayable``), refuse in turn: committing the
+                # dense-cut fallback would still paraphrase the task.
+                self._dense_carry_disabled = True
+                replan = await self._plan_compaction(respect_threshold=False, dense_carry=False)
+                if not isinstance(replan, _CompactionPlan):
+                    await _settle_before_end(before_end, replan)
+                    await self._emit(CompactionEndEvent(reason=reason, success=False))
+                    return replan
+                plan = replan
+                compaction_api = plan.compaction_api
+                self._begin_memory_capture(plan)
+                to_summarize = [m for m in plan.llm_history[: plan.cut] if _is_summarizable(m)]
+                rendered = self._render_for_compaction(keep_images=True)[plan.cut :]
+                if not rendered:
+                    rendered = plan.llm_history[plan.cut :]
+                kept = self._restore_custom_sources(rendered)
+                # The re-plan has no dense tail, so its fallback — if
+                # snapcompact fails again — summarizes only history older
+                # than the floor's raw window.
+                summary, preserve_data = await self._produce_summary(
                     compaction_api,
                     to_summarize,
                     plan.strategy,
                     settings=plan.settings,
                     **self._dense_tail_kwargs(plan),
                 )
-            )
+            assert summary is not None
             # THE ATTACHMENTS MANIFEST, on the session's own compaction path:
             # merged once, after either strategy produced its payload, exactly
             # as ``run_compaction_pass`` does (contract amendment 5). Without
@@ -48028,6 +48123,11 @@ class Session:
             raise
         except Exception:  # noqa: BLE001 — a speculative pass must never break a turn
             logger.debug("asynchronous compaction pass failed", exc_info=True)
+            # A dense pass that could not build its archive parks nothing;
+            # latch dense carry off so the next trigger plans with the
+            # floor's raw window instead of failing the same way again.
+            if self._dense_carry_moved_cut(plan):
+                self._dense_carry_disabled = True
         finally:
             # Only clear the latch if it still names US. A ceiling pass that
             # cancelled this one has already dropped both, and a later spawn
