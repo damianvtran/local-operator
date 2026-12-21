@@ -583,3 +583,36 @@ async def test_the_escape_hatch_runs_the_command(tmp_path) -> None:
     )
     assert "in the foreground" not in result.text
     assert result.text.startswith("TIMEOUT after 0.5s")
+
+
+def test_long_sleep_polling_hook_defers_to_heavy_lease_self_wait(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A heavy command that polls ``lop services status`` in a long ``for``
+    loop must defer to ``HEAVY JOB NOT STARTED`` when heavy leases are enabled,
+    so the model gets the exact heavy-job self-wait remediation instead of the
+    generic sleep-loop refusal.
+    """
+    from local_operator import heavy_lease
+
+    if not heavy_lease.supported():
+        pytest.skip("heavy_lease is POSIX-only")
+
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    cmd = (
+        'for i in $(seq 1 30); do lop services status | grep "1/1 slots held";'
+        " sleep 50; done; cd app && vitest run"
+    )
+    assert builtin._long_foreground_sleep_refusal({"command": cmd}, _ALL_TOOLS) is None
+
+    # When heavy leases are explicitly disabled, the long-sleep polling guard
+    # still blocks the 25-minute foreground polling loop.
+    monkeypatch.setattr(
+        heavy_lease,
+        "configured_settings",
+        lambda: heavy_lease.Settings(enabled=False, slots=1, wait_seconds=1.0),
+    )
+    refusal = builtin._long_foreground_sleep_refusal({"command": cmd}, _ALL_TOOLS)
+    assert refusal is not None and "sleeps up to 1500 s" in refusal

@@ -5908,7 +5908,11 @@ async def execute_bash(
         if long_sleep is None:
             long_sleep = sleep_guard.check_self_killing_pkill(params.command)
         if long_sleep is None:
-            long_sleep = sleep_guard.check_long_sleep_polling_loop(params.command)
+            candidate = sleep_guard.check_long_sleep_polling_loop(params.command)
+            if candidate is not None and not _defers_to_heavy_lease_self_wait(
+                params.command, params.memory_mb, cwd=_safe_cwd(context)
+            ):
+                long_sleep = candidate
         if long_sleep is not None:
             # The SAME fault marker the plan-time hook reports, so the two paths
             # of one guard cannot land the same call in two different buckets —
@@ -8260,6 +8264,29 @@ def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
     )
 
 
+def _defers_to_heavy_lease_self_wait(
+    command: str,
+    memory_mb: float | None = None,
+    *,
+    cwd: str | None = None,
+) -> bool:
+    """Return True when ``_acquire_heavy_lease`` will emit the more specific
+    ``HEAVY JOB NOT STARTED`` self-wait refusal for *command*.
+
+    Checked only after ``check_long_sleep_polling_loop`` matches so normal
+    commands pay zero overhead. Preserves the heavy-job lease diagnostic when
+    a heavy command polls ``lop services status`` in a loop while still
+    refusing long foreground sleep loops when the heavy-job lease is disabled
+    or unsupported.
+    """
+    if not heavy_lease.supported():
+        return False
+    heavy = heavy_lease.is_heavy(command, memory_mb, cwd=cwd)
+    if heavy is None or heavy.long_lived or not heavy.polls_lease:
+        return False
+    return heavy_lease.configured_settings().enabled
+
+
 def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]) -> str | None:
     """The plan-time half of the long-sleep guard (see ``tools/sleep_guard``).
 
@@ -8294,7 +8321,10 @@ def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]
     refusal = sleep_guard.check_self_killing_pkill(params.command, offered=offered)
     if refusal is not None:
         return refusal
-    return sleep_guard.check_long_sleep_polling_loop(params.command, offered=offered)
+    refusal = sleep_guard.check_long_sleep_polling_loop(params.command, offered=offered)
+    if refusal is not None and _defers_to_heavy_lease_self_wait(params.command, params.memory_mb):
+        return None
+    return refusal
 
 
 # ---------------------------------------------------------------------------
