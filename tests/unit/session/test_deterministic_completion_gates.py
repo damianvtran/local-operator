@@ -3133,7 +3133,9 @@ async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
     finally:
         await s_det.dispose()
 
-    assert det_step == 13
+    assert det_step == 14
+    assert s_det.completion_verification_telemetry["post_mutation_verify_triggered"] is True
+    assert s_det.completion_verification_telemetry["post_mutation_verify_requests"] == 1
     assert s_det.completion_verification_telemetry["warm_verify_triggered"] is False
     assert s_det.completion_verification_telemetry["warm_verify_requests"] == 0
 
@@ -3925,10 +3927,11 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     finally:
         await s_det.dispose()
 
-    assert step1 == 14
+    assert step1 == 15
     tel1 = s_det.completion_verification_telemetry
     assert tel1["strategy"] == "deterministic"
-    assert tel1["post_mutation_verify_triggered"] is False
+    assert tel1["post_mutation_verify_triggered"] is True
+    assert tel1["post_mutation_verify_requests"] == 1
     assert tel1["self_confession_fix_triggered"] is False
     assert tel1["self_confession_fix_requests"] == 0
     assert tel1["warm_verify_triggered"] is False

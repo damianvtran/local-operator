@@ -5905,6 +5905,10 @@ async def execute_bash(
         long_sleep = sleep_guard.check_long_sleep(params.command)
         if long_sleep is None:
             long_sleep = sleep_guard.check_self_matching_pgrep_loop(params.command)
+        if long_sleep is None:
+            long_sleep = sleep_guard.check_self_killing_pkill(params.command)
+        if long_sleep is None:
+            long_sleep = sleep_guard.check_long_sleep_polling_loop(params.command)
         if long_sleep is not None:
             # The SAME fault marker the plan-time hook reports, so the two paths
             # of one guard cannot land the same call in two different buckets —
@@ -8284,7 +8288,13 @@ def _long_foreground_sleep_refusal(args: dict[str, Any], offered: frozenset[str]
     refusal = sleep_guard.check_long_sleep(params.command, offered=offered)
     if refusal is not None:
         return refusal
-    return sleep_guard.check_self_matching_pgrep_loop(params.command, offered=offered)
+    refusal = sleep_guard.check_self_matching_pgrep_loop(params.command, offered=offered)
+    if refusal is not None:
+        return refusal
+    refusal = sleep_guard.check_self_killing_pkill(params.command, offered=offered)
+    if refusal is not None:
+        return refusal
+    return sleep_guard.check_long_sleep_polling_loop(params.command, offered=offered)
 
 
 # ---------------------------------------------------------------------------

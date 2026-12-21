@@ -5756,6 +5756,30 @@ class AgentLoop:
                         )
                         context.messages.append(advisory)
                         new_messages.append(advisory)
+                    if has_more_tool_calls and config.consume_budget_wrapup_notice is not None:
+                        wrapup_notice: str | None = None
+                        try:
+                            wrapup_notice = config.consume_budget_wrapup_notice()
+                        except (
+                            Exception
+                        ):  # noqa: BLE001 — fail open so notice errors never break the loop
+                            logger.warning(
+                                "consume_budget_wrapup_notice raised; continuing loop",
+                                exc_info=True,
+                            )
+                        if wrapup_notice:
+                            from local_operator.compaction.cutpoint import (
+                                RENDERED_INJECTION_KEY,
+                            )
+
+                            notice_msg = Message.user(
+                                wrapup_notice,
+                                provider_payload={RENDERED_INJECTION_KEY: True},
+                            )
+                            context.messages.append(notice_msg)
+                            new_messages.append(notice_msg)
+                            yield MessageStartEvent(message=notice_msg)
+                            yield MessageEndEvent(message=notice_msg)
                     if has_more_tool_calls and config.on_turn_end is not None:
                         # The boundary hook fires only when the loop will
                         # CONTINUE — a terminal boundary is the post-turn

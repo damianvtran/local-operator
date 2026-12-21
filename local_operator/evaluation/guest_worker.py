@@ -923,7 +923,8 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "runtime and deliverable directory — confirm zero missing sections, exact "
                 "metric match, and zero observed visual defects (fix real defects, don't "
                 "caveat); act further only on real defects and never re-verify items already "
-                "confirmed clean."
+                "confirmed clean. Before irreversible submits (checkout, send, push), "
+                "verify every stakeholder preference and message thread."
             ),
             (
                 "- **Isolated multi-item checks:** When verifying checklists or multiple "

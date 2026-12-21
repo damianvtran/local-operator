@@ -4878,6 +4878,14 @@ class LoopConfig(BaseModel):
         ]
         | None
     ) = Field(default=None, exclude=True)
+    #: Optional synchronous post-tool-batch hook polled when the loop will
+    #: continue to another model call (e.g. an active ``ScopedRequestBudget``
+    #: issuing a one-shot wrap-up notice right before the final tool-executing
+    #: request). Returned text is appended as a ``RENDERED_INJECTION_KEY`` user
+    #: message with zero prompt-cache prefix wipe.
+    consume_budget_wrapup_notice: Callable[[], str | None] | None = Field(
+        default=None, exclude=True
+    )
     #: Validates the turn's terminal assistant text and drives bounded retries.
     #: Implements the ``FinalResponseGate`` protocol above (typing-only — the
     #: field is ``Any`` because pydantic cannot validate a Protocol; do not
