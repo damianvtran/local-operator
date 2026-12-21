@@ -39,17 +39,25 @@ from tests.unit.network.test_invite_no_credential_offers import (
 )
 from tests.unit.network.test_relay_e2e import devices  # noqa: F401 — pytest fixture
 
-_KEY_1 = base64.urlsafe_b64encode(
-    Ed25519PrivateKey.from_private_bytes(bytes.fromhex("5c" * 32))
-    .public_key()
-    .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-).decode("ascii").rstrip("=")
+_KEY_1 = (
+    base64.urlsafe_b64encode(
+        Ed25519PrivateKey.from_private_bytes(bytes.fromhex("5c" * 32))
+        .public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    )
+    .decode("ascii")
+    .rstrip("=")
+)
 
-_KEY_2 = base64.urlsafe_b64encode(
-    Ed25519PrivateKey.from_private_bytes(bytes.fromhex("7d" * 32))
-    .public_key()
-    .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-).decode("ascii").rstrip("=")
+_KEY_2 = (
+    base64.urlsafe_b64encode(
+        Ed25519PrivateKey.from_private_bytes(bytes.fromhex("7d" * 32))
+        .public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    )
+    .decode("ascii")
+    .rstrip("=")
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -401,9 +409,7 @@ def test_attestation_key_add_ls_rm_lifecycle_via_running_relay(
     assert net_cli._cmd_attestation_key_add(add_args) == 0  # noqa: SLF001
     again = json.loads(capsys.readouterr().out)
     assert (
-        again["added"] == []
-        and again["updated"] == []
-        and again["unchanged"] == ["radient-2026-a"]
+        again["added"] == [] and again["updated"] == [] and again["unchanged"] == ["radient-2026-a"]
     )
 
     # Overwrite with different key refused unless --replace
@@ -424,9 +430,7 @@ def test_attestation_key_add_ls_rm_lifecycle_via_running_relay(
     assert net_cli._cmd_attestation_key_add(conflict_args) == 0  # noqa: SLF001
     replaced = json.loads(capsys.readouterr().out)
     assert replaced["updated"] == ["radient-2026-a"]
-    assert (
-        store.load(record.network_id, server_a.root).attestation_keys["radient-2026-a"] == _KEY_2
-    )
+    assert store.load(record.network_id, server_a.root).attestation_keys["radient-2026-a"] == _KEY_2
 
     # Two distinct key IDs naming the same key bytes are refused
     alias_args = argparse.Namespace(
@@ -450,9 +454,7 @@ def test_attestation_key_add_ls_rm_lifecycle_via_running_relay(
     assert listed["keys"] == [{"key_id": "radient-2026-a", "public_key": _KEY_2}]
 
     # Remove key
-    rm_args = argparse.Namespace(
-        network=record.network_id, key_id="radient-2026-a", json=True
-    )
+    rm_args = argparse.Namespace(network=record.network_id, key_id="radient-2026-a", json=True)
     assert net_cli._cmd_attestation_key_rm(rm_args) == 0  # noqa: SLF001
     removed = json.loads(capsys.readouterr().out)
     assert removed["removed"] == "radient-2026-a" and removed["count"] == 0
@@ -687,9 +689,7 @@ def test_attestation_key_offline_fallback_add_and_rm(
     assert "not running" in payload["relay"]
     assert store.load(record.network_id, server_a.root).attestation_keys == {"k-offline": _KEY_1}
 
-    rm_args = argparse.Namespace(
-        network=record.network_id, key_id="k-offline", json=True
-    )
+    rm_args = argparse.Namespace(network=record.network_id, key_id="k-offline", json=True)
     assert net_cli._cmd_attestation_key_rm(rm_args) == 0  # noqa: SLF001
     assert store.load(record.network_id, server_a.root).attestation_keys == {}
 
@@ -739,6 +739,6 @@ def test_cli_network_pool_i18n_renders_every_key_in_all_supported_locales() -> N
     for locale in locales:
         for msg in sample_calls:
             rendered = i18n_messages.render(msg.code, msg.params, locale=locale)
-            assert rendered and "{" not in rendered and "}" not in rendered, (
-                f"unexpanded placeholder in {locale} for {msg.code}: {rendered!r}"
-            )
+            assert (
+                rendered and "{" not in rendered and "}" not in rendered
+            ), f"unexpanded placeholder in {locale} for {msg.code}: {rendered!r}"

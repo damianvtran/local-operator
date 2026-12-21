@@ -15248,11 +15248,7 @@ def _read_attestation_keys_file(path: str) -> dict[str, str]:
             _t(_network_pool.attestation_key_file_not_json(path=path)),
         ) from exc
     candidate: Any = body
-    if (
-        isinstance(body, Mapping)
-        and "keys" not in body
-        and isinstance(body.get("result"), Mapping)
-    ):
+    if isinstance(body, Mapping) and "keys" not in body and isinstance(body.get("result"), Mapping):
         candidate = body["result"]
     try:
         parsed = attestation_mod.parse_attestation_keys(candidate)
