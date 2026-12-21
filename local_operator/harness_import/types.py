@@ -13,7 +13,7 @@ to a provider, and a large source session holds hundreds of thousands of them.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,6 +48,10 @@ Availability = Literal["full", "metadata_only", "unsupported"]
 SessionKind = Literal["conversation", "subagent"]
 # Private approval state, not part of any tool or desktop request schema.
 SnapshotIdentity = tuple[Availability, str]
+SessionKey = tuple[str, str]
+# Desktop and tool previews use the same bounded, process-local lifetime.
+PREVIEW_TTL_SECONDS = 15 * 60
+PREVIEW_TOKENS_MAX = 64
 EventKind = Literal[
     "user",
     "assistant",
@@ -169,6 +173,8 @@ def display_sources(sources: list[SourceInfo], *, presence_only: bool) -> list[d
     for info in sources:
         row = info.to_dict()
         row["detail"] = info.display_detail(locale=locale)
+        if info.source in {"antigravity", "claude", "codex", "omp", "opencode", "pi"}:
+            row["supports_subagent_expansion"] = True
         if presence_only:
             row.update(session_count=None, availability=None)
         rows.append(row)
@@ -334,6 +340,26 @@ class ClaudeProjectPin:
     inode: int
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ApprovedSession:
+    """The authority for an ID: explicitly selected, or via a verified parent."""
+
+    explicit: bool
+    kind: SessionKind
+    parent: str | None
+    availability: Availability
+    # Claude sidecar IDs are only unique within their canonical project tree.
+    claude_path: str | None
+
+    def matches(self, row: SourceSession) -> bool:
+        return (
+            self.kind == row.kind
+            and self.parent == row.parent_source_id
+            and self.availability == row.availability
+            and (self.claude_path is None or self.claude_path == str(row.path))
+        )
+
+
 @dataclass(slots=True)
 class ImportRequest:
     """What to import. There is deliberately no arbitrary filesystem path."""
@@ -349,14 +375,16 @@ class ImportRequest:
     #: ``candidate`` only for explicit instruction-derived session facts.
     memory_status: Literal["active", "candidate"] = "active"
     max_sessions: int | None = None
-    #: Only the approved agent-tool worker sets this. An empty pin set still
-    #: forbids admitting newly discovered project memory. Never sent over wire.
+    #: Workers receive the *expanded* preview IDs. Never traverse a live child
+    #: graph from those IDs; that could import newly arrived, unapproved data.
+    exact_session_ids: bool = False
+    #: An empty pin set still forbids admitting newly discovered project memory.
+    #: Worker-only fields: never accepted from or returned to the client.
     claude_project_pins: dict[str, ClaudeProjectPin] | None = field(default=None, repr=False)
-    #: Captured only by the session-bound native approval path. An immutable
-    #: copy ties staged IDs to what was present when the cohort was previewed.
-    snapshot_identities: tuple[tuple[tuple[str, str], SnapshotIdentity], ...] = field(
+    snapshot_identities: tuple[tuple[SessionKey, SnapshotIdentity], ...] = field(
         default=(), repr=False
     )
+    approved_sessions: dict[SessionKey, ApprovedSession] | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -393,9 +421,43 @@ class ImportPreview:
     warnings: list[ImportWarning] = field(default_factory=list)
     instruction_review_paths: list[str] = field(default_factory=list)
     claude_project_pins: dict[str, ClaudeProjectPin] = field(default_factory=dict, repr=False)
-    snapshot_identities: dict[tuple[str, str], SnapshotIdentity] = field(
+    snapshot_identities: dict[SessionKey, SnapshotIdentity] = field(
         default_factory=dict, repr=False
     )
+
+    def worker_request(self, request: ImportRequest) -> ImportRequest:
+        """Freeze the selected closure, not the ability to discover another one."""
+        ids: dict[str, list[str]] = {}
+        for row in self.sessions:
+            ids.setdefault(row["source"], []).append(row["source_id"])
+        approved = None
+        if request.include_subagents:
+            approved = {}
+            selected = {source: set(values) for source, values in ids.items()}
+            explicit = {source: set(values) for source, values in request.session_ids.items()}
+            for row in self.sessions:
+                source, sid = row["source"], row["source_id"]
+                parent = row["parent_source_id"]
+                # Selecting just a child must not require importing its ancestors.
+                # For an all-preview only standalone rows are independent roots.
+                root = parent not in selected[source] if request.all else sid in explicit[source]
+                approved[source, sid] = ApprovedSession(
+                    root,
+                    row["kind"],
+                    parent,
+                    row["availability"],
+                    row["path"] if source == "claude" else None,
+                )
+        return replace(
+            request,
+            sources=request.sources or list(ids if request.all else request.session_ids),
+            all=False,
+            session_ids=ids,
+            exact_session_ids=True,
+            claude_project_pins=dict(self.claude_project_pins),
+            snapshot_identities=tuple(self.snapshot_identities.items()),
+            approved_sessions=approved,
+        )
 
     def to_dict(self, *, localized: bool = False) -> dict[str, Any]:
         return {

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
 
 import pytest
 
 from local_operator.harness_import import store
 from local_operator.harness_import.service import HarnessImportService
-from local_operator.harness_import.sources import claude, grokbot
-from local_operator.harness_import.types import ImportRequest
+from local_operator.harness_import.sources import claude, claude_desktop, grokbot
+from local_operator.harness_import.types import ImportRequest, SourceSession
 from local_operator.resume import write_session_title
 
 _SID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
@@ -149,6 +151,149 @@ def test_claude_only_joins_unique_cli_id_and_local_stem(isolated, monkeypatch):
     _claude(alternate)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(alternate / ".claude"))
     assert title() == "Older AI title"
+
+
+def test_claude_browse_decodes_only_needed_or_changed_metadata(isolated, monkeypatch):
+    home, _ = isolated
+    _claude(home)
+    desktop = _desktop(home, "Orbit one", events=[{"text": "private payload"}])
+    unrelated = desktop.with_name(f"local_{_SID}.json")
+    _write(
+        unrelated,
+        dict(
+            sessionId=unrelated.stem,
+            cliSessionId=_OTHER,
+            title="Unrelated",
+            events=[{"text": "x" * io.DEFAULT_BUFFER_SIZE}],
+        ),
+    )
+    adapter = claude.ClaudeAdapter()
+    decoded = []
+    original = claude_desktop._unique
+
+    def watch(items):
+        data = original(items)
+        if "cliSessionId" in data:
+            decoded.append(data["cliSessionId"])
+        return data
+
+    monkeypatch.setattr(claude_desktop, "_unique", watch)
+    assert adapter.browse_page(limit=50).sessions[0].display_title == "Orbit one"
+    assert decoded == [_SID]
+    assert "private payload" not in repr(adapter._desktop_titles)
+    assert adapter.browse_page(query="orbit").sessions[0].display_title == "Orbit one"
+    assert decoded == [_SID]
+    # A prior negative hint is not a validated title. A new transcript can
+    # claim it without a metadata change; the full JSON must still be checked.
+    _write(home / ".claude/history.jsonl", dict(sessionId=_OTHER, display=_PROMPT, timestamp=1))
+    assert adapter.browse_page(query="unrelated").sessions[0].source_id == _OTHER
+    assert decoded == [_SID, _OTHER]
+    before = desktop.stat()
+    _desktop(home, "Orbit two", events=[{"text": "private payload"}])
+    os.utime(desktop, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert adapter.browse_page(query="orbit two").sessions[0].source_id == _SID
+    assert decoded == [_SID, _OTHER, _SID]
+    assert "Orbit one" not in repr(adapter._desktop_titles)
+    desktop.unlink()
+    assert not adapter.browse_page(query="orbit").sessions
+    assert "Orbit two" not in repr(adapter._desktop_titles)
+
+
+def test_claude_hints_cannot_authorize_or_hide_a_duplicate(isolated):
+    home, _ = isolated
+    _claude(home)
+    desktop = _desktop(home, "Verified")
+    adapter = claude.ClaudeAdapter()
+
+    def title():
+        return adapter.browse_page(limit=1).sessions[0].display_title
+
+    assert title() == "Verified"
+    other = desktop.with_name(f"local_{_SID}.json")
+    # A nested ID before the real one must not send a nameless competing
+    # claim to the wrong bucket, even when its actual key is escaped.
+    payload = dict(nested=dict(cliSessionId=_OTHER), sessionId=other.stem, cliSessionId=_SID)
+    other.write_text(
+        json.dumps(payload).replace(f'"cliSessionId": "{_SID}"', f'"cliSession\\u0049d": "{_SID}"')
+    )
+    assert title() == "Older AI title"
+    # Conversely, neither a repeated key nor broken JSON is a valid claim.
+    other.write_text(json.dumps(payload)[:-1] + f', "cliSessionId": "{_SID}"}}')
+    assert title() == "Verified"
+    other.write_text(json.dumps(dict(cliSessionId=_SID, sessionId=other.stem))[:-1])
+    assert title() == "Verified"
+    desktop.write_text(desktop.read_text().rstrip()[:-1] + ', "nested": {"x": 1, "x": 2}}')
+    assert title() == "Older AI title"
+
+
+def test_claude_rechecks_deferred_file_before_using_a_hint(isolated):
+    home, _ = isolated
+    desktop = _desktop(home, "Verified")
+    other = desktop.with_name(f"local_{_SID}.json")
+    _write(other, dict(sessionId=other.stem, cliSessionId=_OTHER, title="Unverified"))
+    titles = claude_desktop.DesktopTitles(home / ".claude")
+    first = SourceSession(source="claude", source_id=_SID, path=_claude(home))
+    titles.enrich(first)
+    assert first.sidebar_title == "Verified"
+    # A different record at the same name cannot be read on the old budget,
+    # even if both names and IDs are legitimate.
+    other.rename(home / "old")
+    _write(other, dict(sessionId=other.stem, cliSessionId=_OTHER, title="Replacement"))
+    second = SourceSession(source="claude", source_id=_OTHER, path=first.path)
+    titles.enrich(second)
+    assert not second.sidebar_title
+    claude_desktop.DesktopTitles(home / ".claude").enrich(second)
+    assert second.sidebar_title == "Replacement"
+
+
+def test_claude_budget_includes_hits_and_deferred_candidates(isolated, monkeypatch):
+    home, _ = isolated
+    _claude(home)
+    desktop = _desktop(home, "Verified")
+    adapter = claude.ClaudeAdapter()
+    assert adapter.browse_page(limit=1).sessions[0].display_title == "Verified"
+    unrelated = desktop.with_name(f"local_{_SID}.json")
+    _write(unrelated, dict(sessionId=unrelated.stem, cliSessionId=_OTHER, title="Unrelated"))
+    total = desktop.stat().st_size + unrelated.stat().st_size
+    monkeypatch.setattr(store, "MAX_SOURCE_BYTES", total - 1)
+    assert adapter.browse_page(limit=1).sessions[0].display_title == "Older AI title"
+    assert not adapter._desktop_titles.entries
+    # At the exact ceiling there is room to read each record once, not twice.
+    monkeypatch.setattr(store, "MAX_SOURCE_BYTES", total)
+    _write(home / ".claude/history.jsonl", dict(sessionId=_OTHER, display=_PROMPT, timestamp=1))
+    reads = []
+    original = store.open_source_file
+
+    def watch(*args, name, **kwargs):
+        reads.append(name)
+        return original(*args, name=name, **kwargs)
+
+    monkeypatch.setattr(store, "open_source_file", watch)
+    page = adapter.browse_page(limit=2)
+    assert {row.display_title for row in page.sessions} == {"Verified", "Unrelated"}
+    assert sorted(reads) == sorted([desktop.name, unrelated.name])
+
+
+def test_claude_cache_is_home_bound_even_for_relocated_files(isolated, monkeypatch):
+    home, _ = isolated
+    _claude(home)
+    desktop = _desktop(home, "Verified")
+    adapter = claude.ClaudeAdapter()
+    assert adapter.browse_page(limit=1).sessions[0].display_title == "Verified"
+    alternate = home.with_name("alternate")
+    home.rename(alternate)
+    monkeypatch.setenv("HOME", str(alternate))
+    # Moving the tree preserves the leaf stamps but not the trusted root.
+    reads = []
+    original = store.open_source_file
+
+    def watch(*args, name, **kwargs):
+        reads.append(name)
+        return original(*args, name=name, **kwargs)
+
+    monkeypatch.setattr(store, "open_source_file", watch)
+    assert adapter.browse_page(limit=1).sessions[0].display_title == "Verified"
+    assert reads == [desktop.name]
 
 
 def test_claude_enumerates_only_supported_metadata_paths(isolated, monkeypatch):

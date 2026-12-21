@@ -29,8 +29,9 @@ import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from local_operator.harness_import import store
 from local_operator.harness_import.sources.base import (
@@ -59,6 +60,7 @@ from local_operator.harness_import.types import (
     SourceInfo,
     SourceSession,
 )
+from local_operator.redaction_shapes import REDACTION_MARKER
 
 MAX_RECORDS = 200_000
 _UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
@@ -89,6 +91,28 @@ def _database(root: Path) -> Path:
     return root / "state_5.sqlite"
 
 
+@contextmanager
+def _open_rollout(root: Path, path: Path) -> Iterator[BinaryIO]:
+    """A SQLite path is a hint, not authority to read arbitrary local files."""
+    parts = path.relative_to(root).parts
+    if (
+        len(parts) < 2
+        or parts[0] not in {"sessions", "archived_sessions"}
+        or not path.name.endswith((".jsonl", ".zst"))
+    ):
+        raise ValueError("codex_invalid_rollout_path")
+    with store.open_source_file(root, *parts[:-1], name=parts[-1]) as handle:
+        yield handle
+
+
+def _rollout_file(root: Path, path: Path) -> bool:
+    try:
+        with _open_rollout(root, path):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def _archived_index(root: Path) -> tuple[dict[str, Path], list[Path]]:
     """Walk ``archived_sessions`` once so thread lookups stay O(1) instead of O(N*M)."""
     archived = root / "archived_sessions"
@@ -100,7 +124,7 @@ def _archived_index(root: Path) -> tuple[dict[str, Path], list[Path]]:
         for name in names:
             if name.endswith((".jsonl", ".zst")):
                 candidate = parent / name
-                if candidate.is_file():
+                if _rollout_file(root, candidate):
                     files.append(candidate)
     files.sort()
     by_key: dict[str, Path] = {}
@@ -145,7 +169,7 @@ def _resolve_body(
 ) -> Path | None:
     if rollout:
         path = Path(rollout).expanduser()
-        if path.exists():
+        if _rollout_file(root, path):
             return path
     if archived_index is not None:
         return _archived_body_indexed(archived_index, source_id)
@@ -163,106 +187,233 @@ def _zstd_decoder() -> Any:
 
 
 @contextmanager
-def _text_handle(path: Path) -> Iterator[TextIO]:
-    if path.suffix == ".zst":
-        # Same stdlib-then-backport resolution as session transcripts, so a
-        # 3.12/3.13 runtime with ``backports.zstd`` imports Codex rollouts too.
+def _text_handle(path: Path, root: Path | None) -> Iterator[TextIO]:
+    # Both the initial header probe and the eventual mapping must open from
+    # the trusted root. A path that was safe during discovery can rotate.
+    source = (
+        _open_rollout(root, path)
+        if root is not None
+        else store.open_source_file(path.parent, name=path.name)
+    )
+    with source as handle:
+        if os.fstat(handle.fileno()).st_size > store.MAX_SOURCE_BYTES:
+            raise UnsupportedBody(f"rollout exceeds the {store.MAX_SOURCE_BYTES} byte import cap")
+        if path.suffix != ".zst":
+            with io.TextIOWrapper(handle, encoding="utf-8", errors="replace") as text:
+                yield text
+            return
         zstd = _zstd_decoder()
         if zstd is None:
             raise UnsupportedBody(_ZSTD_UNAVAILABLE)
+        # Both stdlib and backports accept an open binary file. Passing the
+        # pathname here would reopen it outside the descriptor-relative walk.
+        opener = getattr(zstd, "open", None)
         try:
-            opener = getattr(zstd, "open", None)
             if opener is not None:
-                # ``compression.zstd.open`` is the TEXT API on 3.14;
-                # ``ZstdFile`` is binary-only and rejects ``encoding``.
-                with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[attr-defined]
-                    yield handle
-                return
-            with zstd.ZstdFile(path, "rb") as raw:  # type: ignore[attr-defined]
-                yield io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
-        except (TypeError, ValueError) as exc:
+                with opener(handle, "rt", encoding="utf-8") as text:
+                    yield text
+            else:
+                with zstd.ZstdFile(handle, "rb") as raw:
+                    yield io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
+        except getattr(zstd, "ZstdError", OSError) as exc:
             raise UnsupportedBody(f"zstd rollout unreadable: {type(exc).__name__}") from exc
-        return
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        yield handle
+
+
+@dataclass(frozen=True, slots=True)
+class _Identity:
+    source_id: str
+    spawn_parent: str | None
+    parent: str | None
+    history_start: int
+
+
+@dataclass(slots=True, kw_only=True)
+class _CodexSession(SourceSession):
+    # Pin just the header used for expansion, never the size or mtime: a live
+    # journal may append turns between selection and the session callback.
+    identity: _Identity | None = field(default=None, repr=False)
+
+
+def _identity(meta: dict[str, Any]) -> _Identity:
+    sid = meta.get("id")
+    if not isinstance(sid, str) or not sid.strip():
+        raise UnsupportedBody("codex_invalid_session_meta")
+    source = json_object(meta.get("source"))
+    agent = json_object(source.get("subagent"))
+    spawn = json_object(agent.get("thread_spawn"))
+    parent = spawn.get("parent_thread_id")
+    declared = meta.get("parent_thread_id", parent)
+    if "thread_spawn" in agent and (
+        not isinstance(parent, str) or not parent.strip() or parent == sid or declared != parent
+    ):
+        raise UnsupportedBody("codex_invalid_spawn_parent")
+    if declared is not None and not isinstance(declared, str):
+        raise UnsupportedBody("codex_invalid_spawn_parent")
+    start = meta.get("subagent_history_start_ordinal")
+    if start is None:
+        start = 0
+    if type(start) is not int or start < 0:
+        raise UnsupportedBody("codex_invalid_history_start")
+    return _Identity(sid, parent, declared, start)
+
+
+def _session_meta(path: Path) -> dict[str, Any]:
+    """Discover by the explicit header, not the filename or a guessed UUID."""
+    try:
+        with _text_handle(path, resolve_root()) as handle:
+            for _ in range(_META_SCAN_LINES):
+                line = handle.readline(store.MAX_LINE_BYTES + 1)
+                if not line or len(line) > store.MAX_LINE_BYTES:
+                    break  # A continuation of this line is not a new header.
+                try:
+                    record = json.loads(line, object_pairs_hook=_index_object)
+                except _DuplicateKey:
+                    break
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict) and record.get("type") == "session_meta":
+                    return json_object(record.get("payload"))
+    except (OSError, UnsupportedBody, TypeError, ValueError, EOFError):
+        pass
+    return {}
 
 
 def _source_id_from_body(path: Path) -> str:
-    """The authoritative id is ``session_meta.payload.id``, never the filename.
+    value = _session_meta(path).get("id")
+    return value if isinstance(value, str) else ""
 
-    A real rollout filename ends in a UUID whose own hyphens make a
-    ``rfind('-')`` slice return only the last group, and a synthetic name has
-    no id at all. Reading the first session_meta is bounded by the wrapper.
+
+def _link_spawns(rows: list[SourceSession], *, verify_edges: bool) -> None:
+    """Only an explicit spawn authorizes expansion. A fork alone never does."""
+    for row in rows:
+        if row.availability != "full":
+            continue
+        try:
+            identity = _identity(_session_meta(row.path))
+        except UnsupportedBody:
+            row.availability = "unsupported"
+            continue
+        if identity.source_id != row.source_id:
+            # A stale SQLite pointer is not evidence for this conversation.
+            row.availability = "unsupported"
+            continue
+        if isinstance(row, _CodexSession):
+            row.identity = identity
+        if identity.spawn_parent:
+            # A spawn may also have forked_from_id: it describes initialization.
+            row.kind = "subagent"
+            row.parent_source_id = identity.spawn_parent
+
+    if not verify_edges:
+        return
+    # Browsing only needs a bounded header probe. Admission must also rule out
+    # a contradictory *later* header on either endpoint: otherwise a rejected
+    # child could still authorize its grandchildren. Skip unrelated roots.
+    parents = {row.parent_source_id for row in rows if row.parent_source_id}
+    for row in rows:
+        if row.availability != "full" or (
+            not row.parent_source_id and row.source_id not in parents
+        ):
+            continue
+        try:
+            _records(row, headers_only=True)
+        except UnsupportedBody:
+            row.availability = "unsupported"
+            row.warnings.append("codex_invalid_session_meta")
+            row.kind = "conversation"
+            row.parent_source_id = None
+
+
+def _rollout_rows(
+    handle: TextIO, stats: dict[str, int] | None, *, headers_only: bool
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Count physical records before filtering, in plain and decompressed streams.
+
+    Unlike a generic JSONL reader, we must reject duplicate identity keys and
+    enforce the byte ceiling on the *decompressed* data, even on skipped lines.
     """
-    try:
-        with _text_handle(path) as handle:
-            for _ in range(_META_SCAN_LINES):
-                line = handle.readline(store.MAX_LINE_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > store.MAX_LINE_BYTES:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict) or record.get("type") != "session_meta":
-                    continue
-                payload = json_object(record.get("payload"))
-                value = payload.get("id")
-                if isinstance(value, str) and value:
-                    return value
-    except (OSError, UnsupportedBody, TypeError, ValueError):
-        return ""
-    return ""
+    consumed = 0
+
+    def readline() -> str:
+        nonlocal consumed
+        line = handle.readline(store.MAX_LINE_BYTES + 1)
+        consumed += len(line) if line.isascii() else len(line.encode("utf-8"))
+        if consumed > store.MAX_SOURCE_BYTES:
+            raise UnsupportedBody("codex_rollout_exceeds_import_cap")
+        return line
+
+    ordinal = -1
+    while line := readline():
+        ordinal += 1
+        if len(line) > store.MAX_LINE_BYTES:
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
+            while line and not line.endswith("\n"):
+                line = readline()
+            continue
+        # The only JSON escape that can spell a character of session_meta
+        # is a Unicode escape. Never decode ordinary turns just to check edges.
+        if headers_only and "session_meta" not in line and "\\u" not in line:
+            continue
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line, object_pairs_hook=_index_object)
+        except _DuplicateKey as exc:
+            raise UnsupportedBody("codex_ambiguous_rollout") from exc
+        except (ValueError, RecursionError):
+            if stats is not None:
+                stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
+                stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
+            continue
+        if isinstance(record, dict) and (not headers_only or record.get("type") == "session_meta"):
+            yield ordinal, record
 
 
-def _records(path: Path, stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
+def _records(
+    source: SourceSession | Path,
+    stats: dict[str, int] | None = None,
+    *,
+    headers_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate every header on the actual body handle before yielding any events."""
+    session = source if isinstance(source, SourceSession) else None
+    path = source if isinstance(source, Path) else source.path
+    expected = session.identity if isinstance(session, _CodexSession) else None
+    identity = None
+    rows: list[dict[str, Any]] = []
+    before_header: list[tuple[int, dict[str, Any]]] = []
     try:
-        return _records_uncapped(path, stats)
-    except (TypeError, ValueError) as exc:
+        with _text_handle(path, resolve_root() if session is not None else None) as handle:
+            stream = _rollout_rows(handle, stats, headers_only=headers_only)
+            for count, (ordinal, row) in enumerate(stream, 1):
+                if count > MAX_RECORDS:
+                    raise UnsupportedBody("codex_rollout_exceeds_import_cap")
+                if row.get("type") == "session_meta":
+                    current = _identity(json_object(row.get("payload")))
+                    if (
+                        (session is not None and current.source_id != session.source_id)
+                        or (expected is not None and current != expected)
+                        or (identity is not None and current != identity)
+                    ):
+                        raise UnsupportedBody("codex_session_meta_mismatch")
+                    if identity is None:
+                        identity = current
+                        # A header after initial non-meta rows still defines a
+                        # zero-based boundary over the entire original rollout.
+                        rows.extend(r for n, r in before_header if n >= current.history_start)
+                        before_header.clear()
+                        rows.append(row)
+                elif identity is None:
+                    before_header.append((ordinal, row))
+                elif ordinal >= identity.history_start:
+                    rows.append(row)
+    except (OSError, TypeError, ValueError, EOFError) as exc:
         raise UnsupportedBody(f"rollout unreadable: {type(exc).__name__}") from exc
-
-
-def _records_uncapped(path: Path, stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    if path.suffix != ".zst":
-        # The plain-JSONL path uses the shared bounded reader: same 16 MiB
-        # line and 512 MiB file caps as every other adapter.
-        for _, record in store.iter_jsonl(path, stats=stats):
-            out.append(record)
-            if len(out) >= MAX_RECORDS:
-                break
-        return out
-    decompressed = 0
-    with _text_handle(path) as handle:
-        for line in handle:
-            if len(out) >= MAX_RECORDS:
-                break
-            decompressed += len(line.encode("utf-8"))
-            if decompressed > store.MAX_SOURCE_BYTES:
-                raise UnsupportedBody(
-                    f"zstd rollout exceeds the {store.MAX_SOURCE_BYTES} byte "
-                    "decompressed import cap"
-                )
-            if len(line) > store.MAX_LINE_BYTES:
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                if stats is not None:
-                    stats["skipped_lines"] = stats.get("skipped_lines", 0) + 1
-                    stats["malformed_lines"] = stats.get("malformed_lines", 0) + 1
-                continue
-            if isinstance(record, dict):
-                out.append(record)
-    return out
+    if identity is None:
+        raise UnsupportedBody("codex_invalid_session_meta")
+    return rows
 
 
 def _text_content(content: Any) -> list[str]:
@@ -368,10 +519,14 @@ def _db_stamp(database: Path) -> tuple[tuple[int, ...] | None, ...]:
     )
 
 
+class _DuplicateKey(ValueError):
+    """A syntactically valid record with ambiguous fields, not a torn line."""
+
+
 def _index_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
     entry = dict(items)
     if len(entry) != len(items):
-        raise ValueError  # An ambiguous row must not supersede a usable name.
+        raise _DuplicateKey  # An ambiguous row must not supersede a usable name.
     return entry
 
 
@@ -402,13 +557,46 @@ def _sidebar_titles(root: Path, source_ids: Collection[str]) -> dict[str, str]:
     return titles
 
 
+def _required_word(needle: str) -> str:
+    # Whitespace folding, clipping and masking cannot create an ASCII word
+    # except in the marker or generated Codex/UTC/hex fallback. Take only a
+    # necessary fragment: it can reject a miss but NEVER approve a hit.
+    return max(
+        (
+            word
+            for word in re.findall("[a-z]+", needle)
+            if word not in REDACTION_MARKER.lower()
+            and word not in SOURCE_LABELS["codex"].lower()
+            and word not in "utc"
+            and not re.fullmatch("[a-f]+", word)
+        ),
+        default="",
+        key=len,
+    )
+
+
+def _possible_match(thread: dict[str, Any], word: str) -> bool:
+    # The structured scrubber may decode escaped text or reserialize JSON.
+    # Leave such cases, and any potential match, to the real display pipeline.
+    for value in (thread.get("title"), thread.get("first_user_message")):
+        if isinstance(value, str) and (
+            "\\" in value or "{" in value or "__LOP_IMPORT_PATH_" in value or word in value.lower()
+        ):
+            return True
+    return False
+
+
 def _thread_metadata(root: Path, thread: dict[str, Any], archived_index_fn: Any) -> SourceSession:
     # A rollback can invalidate first_user_message without updating the index.
     # Only use it for index-only rows with no rollout reference or archived
     # body. Search and display must agree without opening a rollout to check.
     sid = str(thread.get("id") or "")
     value = thread.get("title")
-    title = usable_title(value, sid) if isinstance(value, str) else ""
+    # This derived field lives only as long as the stat-stamped SQLite
+    # snapshot. Never cache the separate, append-only sidebar overlay here.
+    if "_display_title" not in thread:
+        thread["_display_title"] = usable_title(value, sid) if isinstance(value, str) else ""
+    title = thread["_display_title"]
     first = thread.get("first_user_message")
     topic = ""
     if (
@@ -419,7 +607,7 @@ def _thread_metadata(root: Path, thread: dict[str, Any], archived_index_fn: Any)
         and _archived_body_indexed(archived_index_fn(), sid) is None
     ):
         topic = topic_title(first, sid)
-    return SourceSession(
+    return _CodexSession(
         source="codex",
         source_id=sid,
         path=root,
@@ -440,8 +628,8 @@ def _thread_to_session(
     rollout = thread.get("rollout_path")
     body: Path | None = None
     if rollout:
-        candidate = Path(rollout).expanduser()
-        if candidate.exists():
+        candidate = Path(os.path.expanduser(rollout))
+        if _rollout_file(root, candidate):
             body = candidate
     if body is None:
         body = _archived_body_indexed(archived_index_fn(), source_id)
@@ -660,6 +848,7 @@ class CodexAdapter(SourceAdapter):
         sessions_root = root / "sessions"
         out: list[SourceSession] = []
         seen_ids = set(indexed_ids)
+        claims: dict[str, SourceSession] = {}
         if not (status is not None or sessions_root.is_dir()):
             return out
         candidates = (
@@ -668,7 +857,9 @@ class CodexAdapter(SourceAdapter):
             else sessions_root.rglob("rollout-*.jsonl*")
         )
         for path in sorted(candidates):
-            if not store.is_confined(sessions_root, path):
+            # The SQLite row is authoritative for these paths; avoid doing
+            # a filesystem walk and an open for every indexed rollout on search.
+            if path in indexed_rollout_paths or not _rollout_file(root, path):
                 continue
             try:
                 st = path.stat()
@@ -703,8 +894,6 @@ class CodexAdapter(SourceAdapter):
                             ],
                         )
                     )
-                continue
-            if Path(os.path.normpath(str(path))) in indexed_rollout_paths:
                 continue
             stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             try:
@@ -743,23 +932,29 @@ class CodexAdapter(SourceAdapter):
                         )
                     )
                 continue
-            if source_id in seen_ids:
-                continue
-            seen_ids.add(source_id)
             if only_ids is not None and source_id not in only_ids:
                 continue
-            out.append(
-                SourceSession(
-                    source="codex",
-                    source_id=source_id,
-                    path=path,
-                    title=None,
-                    created_ts=st.st_mtime,
-                    updated_ts=st.st_mtime,
-                    availability="full",
-                    warnings=[],
-                )
+            if source_id in seen_ids:
+                # SQLite owns indexed IDs. Without that authority, two claims
+                # invalidate BOTH bodies, even if the parents happen to agree.
+                if previous := claims.get(source_id):
+                    previous.availability = "unsupported"
+                    previous.warnings = ["codex_ambiguous_rollout"]
+                    previous.path = sessions_root
+                    previous.created_ts = previous.updated_ts = 0.0
+                    if status is not None:
+                        status.complete = False
+                continue
+            seen_ids.add(source_id)
+            row = _CodexSession(
+                source="codex",
+                source_id=source_id,
+                path=path,
+                created_ts=st.st_mtime,
+                updated_ts=st.st_mtime,
             )
+            claims[source_id] = row
+            out.append(row)
         return out
 
     def browse_page(
@@ -771,12 +966,12 @@ class CodexAdapter(SourceAdapter):
         include_subagents: bool = False,
         status: store.BrowseStatus | None = None,
     ) -> SessionPage:
-        del include_subagents
         cursor_key: tuple[int, str] | None = None
         if cursor is not None:
             ck, cid = decode_cursor(cursor)
             cursor_key = (-ck, cid)
         needle = (query or "").strip().lower()
+        required_word = _required_word(needle)
         status = status or store.BrowseStatus()
         root = resolve_root()
         threads, reason = self._threads_cached(status)
@@ -814,7 +1009,7 @@ class CodexAdapter(SourceAdapter):
             )
 
         # Renaming needn't touch SQLite or a rollout. Overlay a fresh index
-        # for both search and display, never mutate cached thread dictionaries.
+        # for both search and display, never fold a rename into the SQL cache.
         sidebar_titles = _sidebar_titles(root, indexed_ids)
         candidates.sort(key=lambda item: (-item[0], item[1]))
         total_unfiltered = len(candidates)
@@ -833,14 +1028,27 @@ class CodexAdapter(SourceAdapter):
             if cursor_key is not None and (-rank_key_ns, cid) <= cursor_key:
                 continue
             if needle:
-                row = (
-                    item
-                    if isinstance(item, SourceSession)
-                    else _thread_metadata(root, item, get_archived_index)
-                )
-                row.sidebar_title = sidebar_titles.get(row.source_id)
-                if not matches_query(row, needle):
-                    continue
+                sid = item.source_id if isinstance(item, SourceSession) else str(item["id"])
+                # A usable sidebar name completely replaces the SQLite fallback.
+                # The latter may be an entire pasted prompt: don't redact and
+                # normalize all of them on every keystroke just to discard them.
+                if sidebar := sidebar_titles.get(sid):
+                    if needle not in sidebar.lower():
+                        continue
+                else:
+                    if (
+                        required_word
+                        and isinstance(item, dict)
+                        and not _possible_match(item, required_word)
+                    ):
+                        continue
+                    row = (
+                        item
+                        if isinstance(item, SourceSession)
+                        else _thread_metadata(root, item, get_archived_index)
+                    )
+                    if not matches_query(row, needle):
+                        continue
             selected.append((rank_key_ns, cid, item))
             if need is not None and len(selected) >= need:
                 break
@@ -860,6 +1068,8 @@ class CodexAdapter(SourceAdapter):
                 page_sessions.append(item)
             else:
                 page_sessions.append(_thread_to_session(root, item, reason, get_archived_index))
+        if include_subagents:
+            _link_spawns(page_sessions, verify_edges=False)
         for row in page_sessions:
             row.sidebar_title = sidebar_titles.get(row.source_id)
 
@@ -879,7 +1089,6 @@ class CodexAdapter(SourceAdapter):
         status: store.BrowseStatus | None = None,
         full_validation: bool = True,
     ) -> list[SourceSession]:
-        del include_subagents
         wanted_list = list(dict.fromkeys(session_ids))
         if not wanted_list:
             return []
@@ -939,13 +1148,14 @@ class CodexAdapter(SourceAdapter):
         for sid, title in _sidebar_titles(root, rows).items():
             rows[sid].sidebar_title = title
         result = list(rows.values())
+        if include_subagents:
+            _link_spawns(result, verify_edges=full_validation)
         result.sort(key=lambda row: (-row.updated_ts, row.source_id))
         return result
 
     def list_sessions(
         self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
     ) -> list[SourceSession]:
-        del include_subagents  # Codex has no child-transcript files here
         root = resolve_root()
         threads, reason = self._threads(status)
         archived_cache: list[tuple[dict[str, Path], list[Path]]] = []
@@ -963,7 +1173,7 @@ class CodexAdapter(SourceAdapter):
                 continue
             rollout = thread.get("rollout_path")
             if isinstance(rollout, str) and rollout:
-                indexed_rollout_paths.add(Path(rollout).expanduser())
+                indexed_rollout_paths.add(Path(os.path.normpath(os.path.expanduser(rollout))))
             rows[source_id] = _thread_to_session(root, thread, reason, get_archived_index)
 
         for unindexed in self._unindexed_sessions(
@@ -974,6 +1184,8 @@ class CodexAdapter(SourceAdapter):
         for sid, title in _sidebar_titles(root, rows).items():
             rows[sid].sidebar_title = title
         result = list(rows.values())
+        if include_subagents:
+            _link_spawns(result, verify_edges=True)
         result.sort(key=lambda row: row.updated_ts, reverse=True)
         if status is not None and any(row.availability == "unsupported" for row in result):
             status.complete = False
@@ -983,7 +1195,7 @@ class CodexAdapter(SourceAdapter):
         """Count readable message/tool rows and compactions without mapping."""
         messages = 0
         compactions = 0
-        for record in _records(session.path):
+        for record in _records(session):
             kind = record.get("type")
             payload = json_object(record.get("payload"))
             if kind == "compacted":
@@ -1004,7 +1216,7 @@ class CodexAdapter(SourceAdapter):
         if session.availability != "full":
             raise UnsupportedBody(session.warnings[0] if session.warnings else "body unavailable")
         stats: dict[str, int] = {}
-        records = _records(session.path, stats)
+        records = _records(session, stats)
         if stats.get("skipped_lines"):
             yield SourceEvent(
                 source_event_id="source:skipped-lines",

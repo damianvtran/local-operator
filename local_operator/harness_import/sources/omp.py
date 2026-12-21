@@ -22,8 +22,11 @@ import os
 import re
 import stat
 import threading
+from collections import Counter
 from collections.abc import Iterator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -38,7 +41,15 @@ from local_operator.harness_import.sources.base import (
     json_object,
     json_text,
     matches_query,
+    paginate_sessions,
     parse_ts,
+)
+from local_operator.harness_import.sources.children import linked_ids
+from local_operator.harness_import.sources.pi_children import (
+    EmbeddedSession,
+    embedded_records,
+    embedded_rows,
+    run_parent,
 )
 from local_operator.harness_import.titles import (
     SOURCE_LABELS,
@@ -120,8 +131,51 @@ def _session_files(
             yield path
 
 
-def _read_header(path: Path, *, pi: bool, prefer_pi: bool = False) -> dict[str, Any] | None:
-    for number, record in store.iter_jsonl(path):
+@contextmanager
+def _journal(root: Path, path: Path) -> Iterator[tuple[TextIOWrapper, BinaryIO]]:
+    parts = path.relative_to(root / "sessions").parts
+    with store.open_source_file(root / "sessions", *parts[:-1], name=parts[-1]) as handle:
+        if os.fstat(handle.fileno()).st_size > store.MAX_SOURCE_BYTES:
+            raise ValueError(f"source exceeds the {store.MAX_SOURCE_BYTES} byte import cap")
+        with TextIOWrapper(handle, encoding="utf-8", errors="replace") as stream:
+            yield stream, handle
+
+
+def _may_embed(handle: BinaryIO, size: int) -> bool:
+    """Rule out absent Pi agents without decoding every unrelated journal.
+
+    The tool name must occur literally or via a JSON Unicode escape. Carry
+    overlap across chunks, and treat escapes as a reason to parse, not skip.
+    """
+    marker = b'"subagent"'
+    tail = b""
+    while size:
+        chunk = handle.read(min(size, store.FINGERPRINT_PREFIX))
+        if not chunk:
+            raise ValueError("source changed while scanning")
+        size -= len(chunk)
+        data = tail + chunk
+        if marker in data or b"\\u" in data:
+            return True
+        tail = data[-len(marker) :]
+    return False
+
+
+def _read_header(
+    path: Path,
+    *,
+    pi: bool,
+    prefer_pi: bool = False,
+    stream: TextIOWrapper | None = None,
+    prefix: list[dict[str, Any]] | None = None,
+    stats: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
+    records = (
+        store.iter_jsonl_stream(stream, stats=stats)
+        if stream is not None
+        else store.iter_jsonl(path)
+    )
+    for number, record in records:
         header = record.get("type") == "session"
         pi_v3 = number == 1 and header and record.get("version") == 3 and bool(_entry_id(record))
         if (pi and not pi_v3) or (prefer_pi and pi_v3):
@@ -131,7 +185,17 @@ def _read_header(path: Path, *, pi: bool, prefer_pi: bool = False) -> dict[str, 
         # omp's fixed-width title slot can precede the session header.
         if number > 64:
             return None
+        if prefix is not None:
+            prefix.append(record)
     return None
+
+
+@dataclass(slots=True, kw_only=True)
+class _JournalSession(SourceSession):
+    """Keep the enumerated link private; never open a path supplied by a header."""
+
+    header_parent: str | None = field(repr=False)
+    launcher: _JournalSession | None = field(default=None, repr=False, compare=False)
 
 
 def _entry_id(record: dict[str, Any]) -> str:
@@ -222,7 +286,9 @@ class _BranchTopics:
         return self.topics.get(self.leaf, self.topics.get(self.last_self_selected, ""))
 
 
-def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
+def _metadata(
+    path: Path, *, pi: bool, stream: TextIOWrapper | None = None, stamp: tuple[int, ...] = ()
+) -> dict[str, Any]:
     """Light scan for listing: title, model, counts, timestamps, parent."""
     result = {
         "title": None,
@@ -240,7 +306,21 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
     leaf = ""
     topics = _BranchTopics(pi)
     sid = path.stem
-    for ordinal, record in store.iter_jsonl(path):
+    embedded: dict[str, list[EmbeddedSession]] = {}
+    ambiguous = False
+    stats: dict[str, int] = {}
+    records = (
+        store.iter_jsonl_stream(stream, stats=stats)
+        if stream is not None
+        else store.iter_jsonl(path)
+    )
+    position = 0
+    for ordinal, record in records:
+        start = position
+        if pi and stamp and stream is not None:
+            # A text seek cookie points to the next decoded entry even when the
+            # reader buffered later lines. Only embedded results retain it.
+            position = stream.tell()
         kind = record.get("type")
         if kind == "session" and not result["header"]:
             sid = str(record.get("id") or path.stem)
@@ -252,6 +332,8 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
         topics.observe(record, sid)
         rid = _entry_id(record)
         if pi and rid:
+            if rid in parents or kind == "session":
+                ambiguous = True
             parents[rid] = _parent_id(record)
             leaf = rid
         if pi and kind == "session_info":
@@ -278,6 +360,20 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
                 result["messages"] += 1
             if role == "toolResult":
                 result["messages"] += 1
+                if pi and stamp and rid and message.get("toolName") == "subagent":
+                    cwd = result["header"].get("cwd")
+                    embedded[rid] = list(
+                        embedded_rows(
+                            message,
+                            path=path,
+                            stamp=stamp,
+                            position=start,
+                            parent=sid,
+                            entry=rid,
+                            ts=parse_ts(record.get("timestamp")),
+                            cwd=cwd if isinstance(cwd, str) else None,
+                        )
+                    )
         elif not pi and kind == "custom_message":
             if record.get("attribution") == "user":
                 result["messages"] += 1
@@ -285,11 +381,16 @@ def _metadata(path: Path, *, pi: bool) -> dict[str, Any]:
             result["compactions"] += 1
         result["updated"] = max(result["updated"], parse_ts(record.get("timestamp")))
         if ordinal > _MAX_RECORDS:
+            ambiguous = True
             break
     result["topic"] = topics.heading
-    if pi and models:
-        active, _ = _path_ids(parents, leaf)
+    if pi and (models or embedded):
+        active, broken = _path_ids(parents, leaf)
         result["model"] = next((models[rid] for rid in reversed(active) if rid in models), None)
+        # A capped prefix, contradictory IDs or broken ancestry cannot prove
+        # which tool results were on the selected Pi branch.
+        if embedded and not ambiguous and not broken and not stats.get("skipped_lines"):
+            result["embedded"] = [row for rid in active for row in embedded.get(rid, ())]
     return result
 
 
@@ -618,6 +719,14 @@ def _browse_meta_bytes(path: Path, meta: dict[str, Any] | None) -> int:
         + len(str(meta.get("cwd") or ""))
         + len(str(meta.get("model") or ""))
         + len(str(meta.get("parent") or ""))
+        + sum(
+            len(row.source_id)
+            + len(row.topic.encode("utf-8"))
+            + len(row.model or "")
+            + 128
+            + len(row.slots) * 8
+            for row in meta.get("embedded", ())
+        )
     )
 
 
@@ -674,9 +783,13 @@ class PiFamilyAdapter:
         candidates: list[tuple[int, str, tuple[str, ...], Path, tuple[int, ...]]] = []
         if os.scandir not in os.supports_fd:
             # Fallback to status.files if fd scandir unavailable.
-            for path in _session_files(sessions_dir.parent, pi=pi, status=status):
+            for path in _session_files(
+                sessions_dir.parent, pi=pi and not include_subagents, status=status
+            ):
                 rel = path.relative_to(sessions_dir)
-                if not pi and not include_subagents and len(rel.parts) > 2:
+                if not include_subagents and len(rel.parts) > 2:
+                    continue
+                if pi and len(rel.parts) != 2 and (len(rel.parts) < 5 or not run_parent(path)):
                     continue
                 try:
                     st = os.stat(path, follow_symlinks=False)
@@ -695,6 +808,9 @@ class PiFamilyAdapter:
             try:
                 with os.scandir(dir_fd) as entries:
                     entry_list = list(entries)
+                siblings = (
+                    {entry.name for entry in entry_list} if pi and include_subagents else set()
+                )
             except OSError:
                 status.complete = False
                 return
@@ -706,21 +822,27 @@ class PiFamilyAdapter:
                     status.complete = False
                     continue
                 if is_dir:
+                    if not include_subagents and depth >= 1:
+                        # Ordinary browsing never descends into run artifacts.
+                        continue
                     if pi and depth >= 1:
-                        continue
-                    if not pi and not include_subagents and depth >= 1:
-                        # Skip nested omp artifact subdirs without descending.
-                        continue
+                        # Each nested launcher introduces a new stem/runId/run-N trio.
+                        if depth % 3 == 0 and not re.fullmatch(r"run-[0-9]+", name):
+                            continue
+                        if depth % 3 == 1 and f"{name}.jsonl" not in siblings:
+                            continue
                     try:
                         with store.open_source_directory(dir_fd, name) as child_fd:
                             walk(child_fd, (*rel_parts, name), dir_path / name)
+                    except ValueError:
+                        status.complete = False
                     except OSError as exc:
                         if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
                             status.complete = False
                     continue
                 if name.startswith(".") or not name.endswith(".jsonl"):
                     continue
-                if pi and depth != 1:
+                if pi and depth != 1 and (depth % 3 != 1 or name != "session.jsonl"):
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -751,19 +873,19 @@ class PiFamilyAdapter:
         root: Path,
         meta: dict[str, Any],
         *,
-        pi: bool,
         known_ids: dict[str, str],
-    ) -> tuple[SourceSession, str | None]:
+    ) -> tuple[_JournalSession, str | None]:
         parent = meta.get("parent")
-        nested = not pi and _is_nested(path, root)
+        nested = _is_nested(path, root)
         fork_parent: str | None = None
         fork_parent_path: str | None = None
         if not nested and isinstance(parent, str) and Path(parent).is_absolute():
             fork_parent_path = os.path.normpath(parent)
             fork_parent = known_ids.get(fork_parent_path)
-        row = SourceSession(
+        row = _JournalSession(
             source=self.source,
             source_id=str(meta["id"]),
+            header_parent=parent,
             path=path,
             fork_parent_source_id=fork_parent,
             title=meta.get("title"),
@@ -773,12 +895,172 @@ class PiFamilyAdapter:
             updated_ts=meta.get("updated") or 0.0,
             message_count=meta.get("messages"),
             compaction_count=meta.get("compactions") or 0,
-            parent_source_id=parent if nested and isinstance(parent, str) else None,
             kind="subagent" if nested else "conversation",
             availability="full",
             model=meta.get("model"),
         )
         return row, fork_parent_path
+
+    def _family_meta(
+        self,
+        root: Path,
+        path: Path,
+        stamp: tuple[int, ...],
+        *,
+        pi: bool,
+        prefer_pi: bool,
+        wanted: set[str] | None,
+        full_validation: bool,
+    ) -> dict[str, Any] | None:
+        with _journal(root, path) as (stream, handle):
+            if _file_stamp(os.fstat(stream.fileno())) != stamp:
+                raise ValueError("source changed while scanning")
+            with self._browse_lock:
+                cached = self._browse_cache.get(path)
+            if cached and cached[:2] == (stamp, prefer_pi) and cached[2] is not None:
+                meta = cached[2]
+                selected = wanted is None or meta["id"] in wanted
+                # Ordinary browse rows can have guessed file-stem IDs. Only
+                # reuse a relationship from a verified family header.
+                if meta.get("family_header") and (
+                    not selected or not full_validation or meta.get("validated")
+                ):
+                    return meta
+
+            header = _read_header(path, pi=pi, prefer_pi=prefer_pi, stream=stream)
+            if not header or not (sid := _entry_id(header)):
+                return None
+            parent = header.get("parentSession")
+            if _is_nested(path, root) and (pi or parent is not None):
+                # A launcher is a sibling of the artifact directory at *each*
+                # level, not just any known session named by parentSession.
+                # Preserve dotted stems and never resolve a supplied path.
+                launcher = (
+                    run_parent(path) if pi else path.parent.with_name(path.parent.name + ".jsonl")
+                )
+                if launcher is None or parent != os.path.abspath(launcher):
+                    return None
+            selected = wanted is None or sid in wanted
+            if not pi and not selected:
+                if _file_stamp(os.fstat(stream.fileno())) != stamp:
+                    raise ValueError("source changed while scanning")
+                return {"id": sid, "parent": parent}
+
+            stream.seek(0)
+            may_embed = pi and _may_embed(handle, stamp[2])
+            stream.seek(0)
+            if may_embed or (selected and full_validation):
+                meta = _metadata(path, pi=pi, stream=stream, stamp=stamp if may_embed else ())
+                meta.pop("header", None)
+                meta["validated"] = True
+            else:
+                meta = _quick_browse_meta(path, pi=pi, prefer_pi=prefer_pi, handle=handle) or {}
+            meta.update(
+                id=sid,
+                parent=parent,
+                cwd=header.get("cwd") if isinstance(header.get("cwd"), str) else None,
+            )
+            if _file_stamp(os.fstat(stream.fileno())) != stamp:
+                raise ValueError("source changed while scanning")
+            meta["family_header"] = True
+            self._cache_put(path, stamp, prefer_pi, meta)
+            return meta
+
+    def _family_rows(
+        self,
+        *,
+        status: store.BrowseStatus,
+        wanted: set[str] | None = None,
+        full_validation: bool = True,
+    ) -> list[SourceSession]:
+        """Opt-in inventory. No source-provided path is ever opened.
+
+        An empty wanted set is the link-only pass: omp needs just headers.
+        Pi can embed children anywhere, including a gap invisible to head/tail
+        sampling. Cache only metadata and seek cookies, tied to the opened file.
+        """
+        root = self._agent_dir()
+        if root is None:
+            return []
+        pi = self.source == "pi"
+        shared = not pi and _shares_pi_sessions(root)
+        files = self._scan_browse_candidates(
+            root / "sessions", pi=pi, include_subagents=True, status=status
+        )
+        rows: list[SourceSession] = []
+        paths: dict[str, _JournalSession] = {}
+        for _, _, parts, path, stamp in sorted(files, key=lambda item: item[1]):
+            try:
+                meta = self._family_meta(
+                    root,
+                    path,
+                    stamp,
+                    pi=pi,
+                    prefer_pi=shared and len(parts) == 2,
+                    wanted=wanted,
+                    full_validation=full_validation,
+                )
+            except (OSError, ValueError, RecursionError):
+                status.complete = False
+                continue
+            if meta is None:
+                continue
+            journal, _ = self._row_from_meta(path, root, meta, known_ids={})
+            paths[os.path.abspath(path)] = journal
+            rows.append(journal)
+            # Per-request objects: neither service mutations nor caller changes
+            # to public rows may alter a cached slot's identity or ancestry.
+            rows.extend(
+                replace(child, warnings=[], alternate_paths=[])
+                for child in meta.get("embedded", ())
+            )
+
+        counts = Counter(row.source_id for row in rows)
+        roots: list[str] = []
+        links: dict[str, str] = {}
+        for row in rows:
+            sid = row.source_id
+            if counts[sid] != 1:
+                continue
+            parent_id = row.parent_source_id
+            if isinstance(row, _JournalSession) and isinstance(row.header_parent, str):
+                launcher = paths.get(row.header_parent)
+                if launcher is not None:
+                    parent_id = launcher.source_id
+                    if row.kind == "subagent":
+                        row.launcher = launcher
+            if row.kind == "conversation":
+                roots.append(sid)
+                row.fork_parent_source_id = parent_id
+            elif parent_id and counts[parent_id] == 1:
+                links[sid] = parent_id
+        # Reachability discards cycles and whole chains rooted at an unknown
+        # or ambiguous launcher, not just the edge with the bad reference.
+        verified = set(linked_ids(roots, links))
+        result: list[SourceSession] = []
+        for row in rows:
+            sid = row.source_id
+            if sid in verified:
+                row.parent_source_id = links.get(sid)
+            elif (
+                pi
+                or shared
+                or counts[sid] != 1
+                or not isinstance(row, _JournalSession)
+                or row.header_parent is not None
+            ):
+                continue
+            # Historical standalone omp artifacts are still individually
+            # browseable, but without a verified edge never follow a selection.
+            result.append(row)
+        return result
+
+    def child_links(self) -> dict[str, str]:
+        return {
+            row.source_id: row.parent_source_id
+            for row in self._family_rows(status=store.BrowseStatus(), wanted=set())
+            if row.parent_source_id
+        }
 
     def browse_page(
         self,
@@ -789,6 +1071,12 @@ class PiFamilyAdapter:
         include_subagents: bool = False,
         status: store.BrowseStatus | None = None,
     ) -> SessionPage:
+        if include_subagents:
+            status = status or store.BrowseStatus()
+            rows = self._family_rows(status=status, full_validation=False)
+            return paginate_sessions(
+                rows, limit=limit, cursor=cursor, query=query, complete=status.complete
+            )
         cursor_key: tuple[int, str] | None = None
         if cursor is not None:
             ck, cid = decode_cursor(cursor)
@@ -831,9 +1119,6 @@ class PiFamilyAdapter:
                 continue
             parent_parts, filename = rel_parts[:-1], rel_parts[-1]
             prefer_pi = shared and len(rel_parts) == 2
-            nested = not pi and len(rel_parts) > 2
-            if nested and not include_subagents:
-                continue
 
             meta_loaded = False
             meta: dict[str, Any] | None = None
@@ -897,7 +1182,7 @@ class PiFamilyAdapter:
             if row is None:
                 if meta is None:
                     continue
-                row, fork_path = self._row_from_meta(path, root, meta, pi=pi, known_ids=known_ids)
+                row, fork_path = self._row_from_meta(path, root, meta, known_ids=known_ids)
                 known_ids[os.path.abspath(path)] = row.source_id
                 if fork_path is not None:
                     fork_refs.append((row, fork_path))
@@ -944,6 +1229,16 @@ class PiFamilyAdapter:
         wanted = set(session_ids)
         if not wanted:
             return []
+        if include_subagents:
+            rows = self._family_rows(
+                status=status or store.BrowseStatus(),
+                wanted=wanted,
+                full_validation=full_validation,
+            )
+            return sorted(
+                (row for row in rows if row.source_id in wanted),
+                key=lambda row: (-row.updated_ts, row.source_id),
+            )
         root = self._agent_dir()
         if root is None:
             return []
@@ -993,9 +1288,6 @@ class PiFamilyAdapter:
                 return
             parent_parts, filename = rel_parts[:-1], rel_parts[-1]
             prefer_pi = shared and len(rel_parts) == 2
-            nested = not pi and len(rel_parts) > 2
-            if nested and not include_subagents:
-                return
             if not full_validation:
                 with self._browse_lock:
                     cached = self._browse_cache.get(path)
@@ -1013,7 +1305,7 @@ class PiFamilyAdapter:
                         sid = str(cached[2]["id"])
                         if sid in wanted and sid not in found:
                             row, fork_path = self._row_from_meta(
-                                path, root, cached[2], pi=pi, known_ids=known_ids
+                                path, root, cached[2], known_ids=known_ids
                             )
                             found[sid] = row
                             known_ids[os.path.abspath(path)] = sid
@@ -1066,9 +1358,7 @@ class PiFamilyAdapter:
                     return
                 sid = str(meta["id"])
                 if sid in wanted and sid not in found:
-                    row, fork_path = self._row_from_meta(
-                        path, root, meta, pi=pi, known_ids=known_ids
-                    )
+                    row, fork_path = self._row_from_meta(path, root, meta, known_ids=known_ids)
                     found[sid] = row
                     known_ids[os.path.abspath(path)] = sid
                     if fork_path is not None:
@@ -1101,9 +1391,10 @@ class PiFamilyAdapter:
                     )
                 return
             parent = header.get("parentSession")
-            row = SourceSession(
+            row = _JournalSession(
                 source=self.source,
                 source_id=sid,
+                header_parent=parent,
                 path=path,
                 title=meta.get("title"),
                 topic=meta.get("topic") or "",
@@ -1112,14 +1403,13 @@ class PiFamilyAdapter:
                 updated_ts=meta.get("updated") or 0.0,
                 message_count=meta.get("messages"),
                 compaction_count=meta.get("compactions") or 0,
-                parent_source_id=parent if nested and isinstance(parent, str) else None,
-                kind="subagent" if nested else "conversation",
+                kind="conversation",
                 availability="full",
                 model=meta.get("model"),
             )
             found[sid] = row
             known_ids[os.path.abspath(path)] = sid
-            if not nested and isinstance(parent, str) and Path(parent).is_absolute():
+            if isinstance(parent, str) and Path(parent).is_absolute():
                 fork_refs.append((row, os.path.normpath(parent)))
 
         for path in prioritized:
@@ -1207,6 +1497,9 @@ class PiFamilyAdapter:
     def list_sessions(
         self, *, include_subagents: bool = False, status: store.BrowseStatus | None = None
     ) -> list[SourceSession]:
+        if include_subagents:
+            rows = self._family_rows(status=status or store.BrowseStatus())
+            return sorted(rows, key=lambda row: (-row.updated_ts, row.source_id))
         root = self._agent_dir()
         if root is None:
             return []
@@ -1215,6 +1508,8 @@ class PiFamilyAdapter:
         rows: list[SourceSession] = []
         fork_parents: list[tuple[SourceSession, str]] = []
         for path in _session_files(root, pi=pi, status=status):
+            if _is_nested(path, root):
+                continue
             try:
                 # Claim a matching header-first v3 file in Pi's layout only
                 # once. An omp title slot disambiguates even with a v3 header.
@@ -1237,14 +1532,10 @@ class PiFamilyAdapter:
                 )
                 continue
             parent = header.get("parentSession")
-            # A top-level fork/clone points to its origin too. Only transcripts
-            # inside an omp artifact directory are nested subagent sessions.
-            nested = not pi and _is_nested(path, root)
-            if nested and not include_subagents:
-                continue
-            row = SourceSession(
+            row = _JournalSession(
                 source=self.source,
                 source_id=str(header.get("id") or path.stem),
+                header_parent=parent,
                 path=path,
                 title=meta.get("title"),
                 topic=meta.get("topic") or "",
@@ -1253,13 +1544,12 @@ class PiFamilyAdapter:
                 updated_ts=meta.get("updated") or 0.0,
                 message_count=meta.get("messages"),
                 compaction_count=meta.get("compactions") or 0,
-                parent_source_id=parent if nested and isinstance(parent, str) else None,
-                kind="subagent" if nested else "conversation",
+                kind="conversation",
                 availability="full",
                 model=meta.get("model"),
             )
             rows.append(row)
-            if not nested and isinstance(parent, str) and Path(parent).is_absolute():
+            if isinstance(parent, str) and Path(parent).is_absolute():
                 fork_parents.append((row, parent))
         # Recognise an origin id only from this scan, never by opening a
         # source-supplied path or guessing the id from its filename.
@@ -1275,6 +1565,83 @@ class PiFamilyAdapter:
         """Listing metadata only; preview must not build the mapped graph."""
         return int(session.message_count or 0), int(session.compaction_count or 0)
 
+    def snapshot_fingerprint(self, session: SourceSession) -> dict[str, Any]:
+        """A slot is a snapshot, not an appendable view of the parent file."""
+        root = self._agent_dir()
+        if root is None or not isinstance(session, EmbeddedSession) or not session.snapshot_digest:
+            raise ValueError("embedded_pi_session_changed")
+        with _journal(root, session.path) as (stream, _):
+            if _file_stamp(os.fstat(stream.fileno())) != session.stamp:
+                raise ValueError("embedded_pi_session_changed")
+        return {"kind": "pi-subagent-v1", "sha256": session.snapshot_digest}
+
+    def _verified_header(
+        self,
+        root: Path,
+        row: _JournalSession,
+        stream: TextIOWrapper,
+        *,
+        prefix: list[dict[str, Any]] | None = None,
+        stats: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        pi = self.source == "pi"
+        header = _read_header(
+            row.path,
+            pi=pi,
+            prefer_pi=not pi
+            and len(row.path.relative_to(root / "sessions").parts) == 2
+            and _shares_pi_sessions(root),
+            stream=stream,
+            prefix=prefix,
+            stats=stats,
+        )
+        if (
+            header is None
+            or _entry_id(header) != row.source_id
+            or header.get("parentSession") != row.header_parent
+        ):
+            raise ValueError("session_identity_changed")
+        return header
+
+    def _records(
+        self, root: Path, session: SourceSession, stats: dict[str, int]
+    ) -> Iterator[dict[str, Any]]:
+        with _journal(root, session.path) as (stream, _):
+            if isinstance(session, EmbeddedSession):
+                # The stamp covers the entire chain, not just this result. An
+                # appended branch switch can invalidate an unchanged slot.
+                if self.source != "pi" or _file_stamp(os.fstat(stream.fileno())) != session.stamp:
+                    raise ValueError("embedded_pi_session_changed")
+                stream.seek(session.position)
+                _, record = next(store.iter_jsonl_stream(stream), (0, {}))
+                if _file_stamp(os.fstat(stream.fileno())) != session.stamp:
+                    raise ValueError("embedded_pi_session_changed")
+                yield from embedded_records(session, record)
+                return
+            if not isinstance(session, _JournalSession):
+                raise ValueError("session_identity_changed")
+            # Selection and mapping can straddle a rotation. Validate the very
+            # stream we consume, not an earlier open or a cached browse header.
+            # Changes before this open (including a normal append) are fine.
+            stamp = _file_stamp(os.fstat(stream.fileno()))
+            prefix: list[dict[str, Any]] = []
+            header = self._verified_header(root, session, stream, prefix=prefix, stats=stats)
+            yield from prefix
+            yield header
+            for _, record in store.iter_jsonl_stream(stream, stats=stats):
+                if record.get("type") == "session":
+                    raise ValueError("session_identity_changed")
+                yield record
+            if stamp != _file_stamp(os.fstat(stream.fileno())):
+                raise ValueError("source changed while reading")
+            # A stable parentSession string alone doesn't prove the launcher
+            # still owns that path. Check only independently discovered headers.
+            launcher = session.launcher
+            while launcher is not None:
+                with _journal(root, launcher.path) as (parent_stream, _):
+                    self._verified_header(root, launcher, parent_stream)
+                launcher = launcher.launcher
+
     def read_session(self, session: SourceSession) -> Iterator[SourceEvent]:
         root = self._agent_dir()
         if root is None or not store.is_confined(root / "sessions", session.path):
@@ -1284,7 +1651,7 @@ class PiFamilyAdapter:
         stats: dict[str, int] = {}
         records: list[dict[str, Any]] = []
         parent_session: str | None = None
-        for _, record in store.iter_jsonl(session.path, stats=stats):
+        for record in self._records(root, session, stats):
             if record.get("type") == "session":
                 if isinstance(record.get("parentSession"), str):
                     parent_session = record["parentSession"]
