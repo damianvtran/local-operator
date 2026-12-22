@@ -845,6 +845,32 @@ def test_same_command_add_commit_skips_unchanged_tracked_lines(tmp_path: Path) -
     assert secret not in hit[0]
 
 
+def test_same_command_add_commit_diffs_tracked_paths_against_head(tmp_path: Path) -> None:
+    """A staged removal restored in the worktree must not look like a new line."""
+    repo = _init_repo(tmp_path / "tracked_head_diff")
+    secret = "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    app = repo / "app.py"
+    app.write_text('mode = 1\nKEY = "' + secret + '"\n', encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text("mode = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    app.write_text('mode = 2\nKEY = "' + secret + '"\n', encoding="utf-8")
+
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "unrelated"', cwd=str(repo)) is None
+    )
+
+
+def test_same_command_add_commit_releases_multiline_keyword_in_new_file(tmp_path: Path) -> None:
+    """A new source file's multiline Python keyword reference stays readable."""
+    repo = _init_repo(tmp_path / "new_keyword")
+    source = "def f():\n" "    return call(\n" "        rk_" + "sec1=" + "local_" + "x,\n" "    )\n"
+    (repo / "new.py").write_text(source, encoding="utf-8")
+    assert check_git_secret_leak('git add new.py && git commit -m "add"', cwd=str(repo)) is None
+
+
 def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
     tmp_path: Path,
 ) -> None:

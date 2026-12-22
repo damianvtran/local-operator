@@ -9220,3 +9220,7 @@ def test_vendor_prefixed_python_keyword_identifier_is_not_masked() -> None:
     indented_env = "    " + env_line
     masked_indented, hits_indented = scrub_shapes_with_hits(indented_env)
     assert masked_indented != indented_env and hits_indented
+
+    non_call = "if enabled:\n    " + keyword + "=" + "local_" + "x,\n"
+    masked_non_call, hits_non_call = scrub_shapes_with_hits(non_call)
+    assert masked_non_call != non_call and hits_non_call

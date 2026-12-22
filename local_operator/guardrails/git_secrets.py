@@ -81,6 +81,8 @@ _SKIP_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 _UNINIT_SKIP_WALK_DIRS = _SKIP_WALK_DIRS | frozenset({".cache", "dist", "build"})
 #: Bounded byte read cap per ``.gitignore`` file during uninitialized worktree walks.
 _MAX_GITIGNORE_BYTES = 64 * 1024
+#: Rolling source context passed to line scans for open-call verification.
+_SCAN_CONTEXT_CHARS = 16 * 1024
 
 #: Explicit high-precision allowlist of labels from
 #: :data:`local_operator.redaction_shapes.CREDENTIAL_SHAPES`.
@@ -512,8 +514,13 @@ def is_secret_filename(path: str) -> bool:
     return any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_BASENAME_GLOBS)
 
 
-def scan_line_for_secret_shapes(line: str) -> list[str]:
-    """Return deduplicated secret shape names matched in ``line`` (never raw values)."""
+def scan_line_for_secret_shapes(line: str, *, context: str = "") -> list[str]:
+    """Return deduplicated secret shape names matched in ``line`` (never raw values).
+
+    ``context`` is optional source text immediately before ``line``. The vendor
+    keyword guard uses it to verify an open call across lines; without context the
+    guard fails closed and only same-line calls can release.
+    """
     if not line or not line.strip():
         return []
     shapes: dict[str, None] = {}
@@ -532,7 +539,14 @@ def scan_line_for_secret_shapes(line: str) -> list[str]:
     # ordinary source code and never mask issuer tokens before their own rule.
     if redaction_shapes.has_shape_anchor(line):
         for shape in _HIGH_PRECISION_SHAPES:
-            for match in shape.pattern.finditer(line):
+            vendor_context = (
+                context if shape.label == "vendor-prefixed-token" and "=" in line else ""
+            )
+            haystack = vendor_context + line if vendor_context else line
+            start = len(vendor_context)
+            for match in shape.pattern.finditer(haystack, start):
+                if match.start() >= start + len(line):
+                    break
                 if shape.guard is not None and not shape.guard(match):
                     continue
                 value = redaction_shapes._hit_value(shape, match)
@@ -1276,14 +1290,17 @@ def _collect_added_diff_lines(diff_bytes: bytes) -> list[tuple[str, int, str]]:
 def _scan_unified_diff(diff_bytes: bytes, findings: list[SecretFinding]) -> None:
     """Scan added lines in a unified or combined diff without exposing raw secret text."""
     seen: set[tuple[str, int | None, str]] = {(f.path, f.line, f.shape) for f in findings}
+    contexts: dict[str, str] = {}
     for path, line_no, added_text in _iter_added_diff_lines(diff_bytes):
-        for shape in scan_line_for_secret_shapes(added_text):
+        context = contexts.get(path, "")
+        for shape in scan_line_for_secret_shapes(added_text, context=context):
             key = (path, line_no, shape)
             if key not in seen:
                 seen.add(key)
                 findings.append(SecretFinding(path=path, line=line_no, shape=shape))
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return
+        contexts[path] = (context + added_text + "\n")[-_SCAN_CONTEXT_CHARS:]
 
 
 def _scan_filenames(name_bytes: bytes, findings: list[SecretFinding]) -> None:
@@ -1330,14 +1347,16 @@ def _scan_worktree_file(
     budget[0] -= len(data)
     if b"\x00" in data[:4096]:
         return  # Skip binary files.
+    context = ""
     for line_no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
-        for shape in scan_line_for_secret_shapes(line):
+        for shape in scan_line_for_secret_shapes(line, context=context):
             key = (display_path, line_no, shape)
             if key not in seen:
                 seen.add(key)
                 findings.append(SecretFinding(path=display_path, line=line_no, shape=shape))
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return
+        context = (context + line + "\n")[-_SCAN_CONTEXT_CHARS:]
 
 
 @dataclass(frozen=True)
@@ -2442,13 +2461,26 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                     break
             if diff_paths and len(findings) < MAX_FINDINGS_REPORTED:
                 wt_diff = _run_git(
-                    ["diff", "--unified=0", "--no-color", "--no-ext-diff", "--", *diff_paths],
+                    [
+                        "diff",
+                        "HEAD",
+                        "--unified=0",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--",
+                        *diff_paths,
+                    ],
                     cwd=effective_cwd,
                     git_dir=action.git_dir,
                     work_tree=action.work_tree,
                     env=env,
                 )
-                if wt_diff:
+                if wt_diff is None:
+                    for rel in diff_paths:
+                        _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                        if len(findings) >= MAX_FINDINGS_REPORTED:
+                            break
+                elif wt_diff:
                     _scan_unified_diff(wt_diff, findings)
 
     if not findings:
