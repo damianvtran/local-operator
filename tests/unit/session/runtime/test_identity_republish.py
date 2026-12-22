@@ -28,6 +28,7 @@ from local_operator.harness.types import ModelChangeEvent, ModelSpec
 from local_operator.headless_print import PrintRenderer
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
+from tests.discovery_record import record_settled
 from tests.e2e.harness import ScriptedStream, build_session, text_turn
 
 NEW_MODEL = ModelSpec(provider="deepseek", model_id="deepseek-flash", context_window=128_000)
@@ -65,13 +66,6 @@ async def _rig(
         yield session, handle, server, writes
     finally:
         await server.aclose()
-
-
-async def _settled(server: RuntimeServer) -> None:
-    """The record write runs on the publisher's thread; wait on its own seam."""
-    settled = server.record_settled()
-    assert settled is not None
-    await asyncio.wait_for(asyncio.wrap_future(settled), 10)
 
 
 def _on_disk(server: RuntimeServer) -> dict[str, Any]:
@@ -119,7 +113,7 @@ async def test_a_new_session_id_moves_with_its_title(tmp_path: Path) -> None:
         handle._projection.session_id = "synthnewid01"
         handle._fold.set_state(conversation_name="the resumed conversation")
         await server._push()
-        await _settled(server)
+        await record_settled(server)
         record = _on_disk(server)
         assert (record["session_id"], record["conversation_name"]) == (
             "synthnewid01",
@@ -144,7 +138,7 @@ async def test_a_title_change_reaches_the_record_on_the_push_tick(tmp_path: Path
     async with _rig(tmp_path / "s") as (_session, handle, server, publisher):
         handle._fold.set_state(conversation_name="triage the flaky shard")
         await server._push()
-        await _settled(server)
+        await record_settled(server)
         assert _on_disk(server)["conversation_name"] == "triage the flaky shard"
         assert len(publisher) == 1
 
