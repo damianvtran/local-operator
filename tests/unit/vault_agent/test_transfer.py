@@ -1119,7 +1119,7 @@ async def test_a_vault_share_card_uses_the_message_up_for_transfer(relay, config
     session._admit_owner_turn_input(owner, input_surface="desktop")
     session._note_run_input(owner)
     relay.context.owner_turn_witness = session.owner_turn_witness
-    relay.context.owner_turn_entry = session.owner_turn_entry
+    relay.context.owner_turn_entries = session.owner_turn_entries
     origin = _APPROVAL_RUN.set((session, None))
     try:
         assert share_consent.spend_for_card(relay.context)

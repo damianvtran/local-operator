@@ -16,18 +16,18 @@ person.
 Everything here can only fall back to the card. No answer, an odd answer or an
 exception is "not verified", never consent.
 
-GEN 2 ALWAYS GETS THE CARD. There the Authority decides who can open a vault, and
-agent-server only serves a copy of its member list. ``POST /vaults/:id/g2-sync``
-refreshes that copy but still answers 202 when it left out a live reader it could
-not match to an organization account, or one whose removal is pending, and no
-field says so. ``/readers`` refuses Gen 2. So nothing this client can call proves
-the list is complete, and the names on the card are "at least these". The no-card
-path needs a server answer that states completeness.
+THE ORDER IS THE PROOF. On a Gen 2 vault the share challenge comes first, then
+``GET /vaults/:id/readers``, then the share with that same challenge. The challenge
+carries the vault's member epoch, so anyone added after it is either in the reader
+answer or makes the Authority refuse the share. Asking first and getting a fresh
+challenge afterwards would let that person in unseen. A refused or expired
+challenge therefore repeats both steps, never one.
 
-RESIDUAL (Gen 1): the reader list is a point-in-time answer. The upload does not
-carry it, so a member added in the moment between the read and the upload, or
-later by the vault's owner, can read the item. Closing that needs a server-side
-condition on ``item.create``.
+Only ``complete: true`` with exactly the two account ids counts; names are for the
+card. Gen 1 has no such proof, so it always gets the card.
+
+RESIDUAL: someone the vault's owner adds during or after the share can read the
+item, as they could any item already there.
 """
 
 from __future__ import annotations
@@ -48,33 +48,60 @@ from local_operator.secrets.store import SecretRevision, is_reserved_secret_name
 from local_operator.team_bridge.host import admission_refusal, outbound_tool_fence
 
 from . import resolve
-from .share import PreparedShare
+from .client import VaultClient
+from .share import (
+    ChallengeRefused,
+    PreparedShare,
+    ShareChallenge,
+    SharedItem,
+    open_share,
+)
 from .transfer import _labels, _Outbox, _recipient, owner_request_plausible
 from .transfer_wire import Party, TransferError, require
 
 logger = logging.getLogger(__name__)
 
+# Why the operator is being asked although they already asked for this send.
+NOT_CONFIRMED = "Others may also have access: the full list could not be confirmed."
+NOT_CHECKED = "Could not check who else can open this vault."
+BUSY = "Could not check who else can open this vault: too many checks just now."
+
+
+@dataclass(frozen=True)
+class Audience:
+    """Who else can open the vault, and whether that is known to be everyone."""
+
+    recipient: str
+    others: tuple[str, ...] = ()
+    recipient_can_read: bool = True
+    proven: bool = False
+    #: One plain sentence for the card when the answer is not proven.
+    reason: str = ""
+
+    @property
+    def exact(self) -> bool:
+        return self.proven and not self.others and self.recipient_can_read
+
 
 @dataclass(frozen=True)
 class OwnerRequest:
-    """A verified request for this credential and person, and who the vault adds."""
+    """A verified request for this credential and person. Not yet a verdict on the vault."""
 
     recipient: str
-    #: Everyone else who can open the vault, or ``None`` when that is unknown.
-    others: tuple[str, ...] | None
-    recipient_can_read: bool
-    #: Whether that list is known to be everyone. Never true for Gen 2.
-    complete: bool
+    #: Account ids of the operator and the recipient: the only allowed readers.
+    allowed: frozenset[str]
+    #: ``{account id: label}`` from the directory. For the card, never for a decision.
+    labels: dict[str, str] = field(repr=False)
     revision: SecretRevision = field(repr=False)
     session_id: str
     _spend: Callable[[], None] = field(repr=False)
 
-    @property
-    def covers_audience(self) -> bool:
-        return self.complete and self.others == () and self.recipient_can_read
-
     def spend(self) -> bool:
-        """Use the request up. ``False`` when it changed or was already used."""
+        """Use the request up. ``False`` when it changed or was already used.
+
+        Asked again by the same call after a refused challenge, it re-checks the
+        request but does not count as a second use: nothing was stored.
+        """
         try:
             self._spend()
         except Exception as exc:  # noqa: BLE001 - an unusable request is not consent
@@ -97,7 +124,8 @@ def spend_for_card(context: ToolContext | None) -> bool:
     to the operator. Otherwise a corrected retry could use the same message to
     skip a card they had just declined. Written before the card, not after the
     answer, so a crash, a second call made while it is open or a failed write
-    cannot leave an answered message usable. Uses the transfer's outbox, so
+    cannot leave an answered message usable. A subagent's card uses up its parents'
+    current messages too: the same person answered it. Uses the transfer's outbox, so
     ``transfer`` honours it too and it survives a restart.
 
     ``False`` means it could not be recorded, and the caller must stop. No
@@ -106,17 +134,18 @@ def spend_for_card(context: ToolContext | None) -> bool:
     if context is None or context.owner_turn_witness is None:
         return True  # Nothing typed here can ever stand as approval.
     try:
-        require(context.owner_turn_entry is not None and bool(context.session_id))
-        assert context.owner_turn_entry is not None and context.session_id is not None
-        entry = context.owner_turn_entry()
-        require(isinstance(entry, str))
-        if entry:  # Otherwise this run has no operator message to use up.
-            asked = OwnerTurnWitness(False, entry_id=entry, reason="card")
-            _Outbox(config_dir(), context.session_id, asked)
+        require(context.owner_turn_entries is not None)
+        assert context.owner_turn_entries is not None
+        # Empty when no run here or above holds an operator message.
+        for session, entry in context.owner_turn_entries():
+            require(bool(session) and bool(entry))
+            try:
+                asked = OwnerTurnWitness(False, entry_id=entry, reason="card")
+                _Outbox(config_dir(), session, asked)
+            except TransferError as exc:
+                require(str(exc) == "transfer_already_attempted")
         return True
-    except Exception as exc:  # noqa: BLE001 - not recorded, unless it already was
-        if isinstance(exc, TransferError) and str(exc) == "transfer_already_attempted":
-            return True
+    except Exception as exc:  # noqa: BLE001 - not recorded
         logger.debug("vault_share: message not recorded (%s)", type(exc).__name__)
         return False
 
@@ -202,28 +231,55 @@ async def _verify(
         require(outbound_tool_fence(runtime) is None)
         require(admission_refusal(runtime, is_read=False) is None)
 
+    spent = False
+
     def spend() -> None:
+        nonlocal spent
         check()
-        _Outbox(base, session, witness)  # raises when this request was used before
+        if not spent:
+            _Outbox(base, session, witness)  # raises when this request was used before
+            spent = True
 
     check()
-    readers = await asyncio.to_thread(_readers, base, prepared)
-    allowed = {owner.account_id, account}
     return OwnerRequest(
         recipient=recipient,
-        others=(
-            None
-            if readers is None
-            else tuple(label for who, label in readers.items() if who not in allowed)
-        ),
-        recipient_can_read=readers is not None and allowed <= readers.keys(),
-        # Exactly Gen 1: a Gen 1 enrollment cannot upload to a Gen 2 vault (the
-        # server refuses its challenge), and any other value is unproven.
-        complete=readers is not None and prepared.gate.generation == 1,
+        allowed=frozenset((owner.account_id, account)),
+        labels={
+            row["account_id"]: row["display_label"]
+            for row in members
+            if isinstance(row.get("account_id"), str) and isinstance(row.get("display_label"), str)
+        },
         revision=revision,
         session_id=session,
         _spend=spend,
     )
+
+
+async def share_on_request(
+    request: OwnerRequest,
+    prepared: PreparedShare,
+    send: Callable[[ShareChallenge], SharedItem],
+) -> SharedItem | Audience:
+    """Share with no card, or say what the card must tell the operator.
+
+    Each step is awaited here, so a cancelled call stops before the next one, and
+    the request is re-checked on the session's own loop right before the upload.
+    """
+    base = config_dir()
+    if not prepared.gate.is_gen2:
+        return await asyncio.to_thread(_unproven, request, prepared, None, NOT_CONFIRMED)
+    refused: ChallengeRefused | None = None
+    for _ in range(2):
+        challenge = await asyncio.to_thread(open_share, base, prepared)
+        audience = await asyncio.to_thread(_audience, request, prepared, challenge.client)
+        if not audience.exact or not request.spend():
+            return audience
+        try:
+            return await asyncio.to_thread(send, challenge)
+        except ChallengeRefused as exc:
+            refused = exc  # Nothing was stored, and the readers may have changed.
+    assert refused is not None
+    raise refused
 
 
 async def _directory(client: Any, owner: Any) -> list[dict[str, Any]]:
@@ -238,32 +294,87 @@ async def _directory(client: Any, owner: Any) -> list[dict[str, Any]]:
     return members
 
 
-def _readers(base: Path, prepared: PreparedShare) -> dict[str, str] | None:
-    """``{account id: label}`` for everyone who can open the vault, or ``None``.
+def _audience(request: OwnerRequest, prepared: PreparedShare, client: VaultClient) -> Audience:
+    """Who the Authority says can open the vault. Call only after the challenge exists."""
+    try:
+        body = client.vault_readers(prepared.vault_id)
+    except Exception as exc:  # noqa: BLE001 - every failure is the card
+        status = getattr(exc, "status_code", None)
+        logger.debug("vault_share: reader proof unavailable (status %s)", status)
+        if status in (403, 404):  # Also a server from before this proof existed.
+            return _unproven(request, prepared, client, NOT_CONFIRMED)
+        return Audience(request.recipient, reason=BUSY if status == 429 else NOT_CHECKED)
+    try:
+        readers, proven = _proof(body, prepared.vault_id)
+    except Exception as exc:  # noqa: BLE001 - an answer this build cannot read proves nothing
+        logger.debug("vault_share: reader proof unreadable (%s)", type(exc).__name__)
+        return Audience(request.recipient, reason=NOT_CHECKED)
+    return Audience(
+        request.recipient,
+        others=tuple(request.labels.get(who, who) for who in readers if who not in request.allowed),
+        recipient_can_read=request.allowed <= set(readers),
+        proven=proven,
+        reason="" if proven else NOT_CONFIRMED,
+    )
 
-    Only a manual vault has an explicit member list; a conversation vault's
-    readers follow the conversation, so its list cannot be relied on here.
+
+#: The whole Gen 2 manual-vault answer. A key this build does not know may change
+#: what the others mean, so anything else is not a proof.
+_PROOF_KEYS = frozenset(
+    {
+        "audience",
+        "snapshot",
+        "vault_id",
+        "generation",
+        "complete",
+        "reader_account_ids",
+        "unmatched_count",
+    }
+)
+
+
+def _proof(body: dict[str, Any], vault_id: str) -> tuple[list[str], bool]:
+    """``(account ids, complete)`` from one well-formed answer about this vault."""
+    require(body.keys() == _PROOF_KEYS)
+    require(body["audience"] == "members" and body["snapshot"] == "point_in_time")
+    require(body["vault_id"] == vault_id)
+    require(type(body["generation"]) is int and body["generation"] == 2)
+    readers, complete, unmatched = (
+        body["reader_account_ids"],
+        body["complete"],
+        body["unmatched_count"],
+    )
+    require(isinstance(readers, list) and all(type(who) is str and who for who in readers))
+    require(len(set(readers)) == len(readers))
+    require(type(complete) is bool and type(unmatched) is int and unmatched >= 0)
+    require(not (complete and unmatched))
+    return readers, complete
+
+
+def _unproven(
+    request: OwnerRequest, prepared: PreparedShare, client: VaultClient | None, reason: str
+) -> Audience:
+    """Name the readers agent-server has on file, for the card only.
+
+    That list can omit a live reader, so it never counts as proof.
     """
     try:
-        client = resolve.default_client_factory(base)
+        client = client or resolve.default_client_factory(config_dir())
         require(client is not None)
         assert client is not None
         body = client.vault_detail(prepared.vault_id)
-        vault, members = body["vault"], body["members"]
+        vault, others = body["vault"], []
         require(vault["id"] == prepared.vault_id)
         require(vault["tenant_id"] == prepared.gate.tenant_id)
-        require(vault["scope"] == "manual" and vault["state"] == "active")
-        # The server's own count, so a shortened list cannot read as a small one.
-        require(type(vault["member_count"]) is int and vault["member_count"] == len(members))
-        readers: dict[str, str] = {}
-        for member in members:
+        for member in body["members"]:
             who, label = member["account_id"], member.get("display_label")
-            require(isinstance(who, str) and bool(who) and who not in readers)
-            readers[who] = label if isinstance(label, str) and label.strip() else who
-        return readers
-    except Exception as exc:  # noqa: BLE001 - unknown readers go to the card
-        logger.debug("vault_share: vault readers unknown (%s)", type(exc).__name__)
-        return None
+            require(isinstance(who, str) and bool(who))
+            if who not in request.allowed:
+                others.append(label if isinstance(label, str) and label.strip() else who)
+        return Audience(request.recipient, others=tuple(others), reason=reason)
+    except Exception as exc:  # noqa: BLE001 - the card says it is unknown
+        logger.debug("vault_share: vault members unknown (%s)", type(exc).__name__)
+        return Audience(request.recipient, reason=NOT_CHECKED)
 
 
-__all__ = ["OwnerRequest", "owner_request", "spend_for_card"]
+__all__ = ["Audience", "OwnerRequest", "owner_request", "share_on_request", "spend_for_card"]

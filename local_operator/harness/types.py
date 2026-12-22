@@ -2936,10 +2936,12 @@ class ToolContext(BaseModel):
     #: may pass a second argument, the host-read ``TransferSnapshot`` its
     #: plain-language binding is checked against (never authority by itself).
     owner_turn_witness: Callable[..., Any] | None = Field(default=None, exclude=True, repr=False)
-    #: The id of the row that witness would judge, ``""`` when there is none.
-    #: Never consent: it lets an answered card use that row up even when the
-    #: call could not be matched to it.
-    owner_turn_entry: Callable[[], str] | None = Field(default=None, exclude=True, repr=False)
+    #: ``(session id, row id)`` of the row that witness would judge, here and in each
+    #: live parent session. Never consent: it lets a card use those rows up even when
+    #: the call could not be matched to them, or was made by a subagent.
+    owner_turn_entries: Callable[[], tuple[tuple[str, str], ...]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     # Session-named variables behind the list_variables / read_variable tools.
     # Values are never baked into the prompt; the model lists names and reads
     # single values on demand. ``None`` degrades those tools to the process

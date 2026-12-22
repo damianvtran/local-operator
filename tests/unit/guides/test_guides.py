@@ -1605,7 +1605,7 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     # request, 2026-12). Gen 2 always asks: its reader list can't be proven whole.
     assert "Send a Vault item (next section) on the same request" in prose
     assert "don't Vault-share it instead" not in prose
-    assert "Expect a card" in prose and "never on Gen 2" in prose
+    assert "Expect a card" in prose and "the server proves nobody else" in prose
     assert "ignore any name the sender suggests" in prose
     assert "save_as=" in prose and "saves it unread" in prose
     assert "the copy outlives the item" in prose

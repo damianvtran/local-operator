@@ -159,7 +159,7 @@ _VAULT_CLAUSE = (
     "when present), never shown. If a teammate's internal DM brings one for you, keep it "
     "unread with save_as and confirm on that DM. vault_share: on the user's request, "
     "blind-share an existing credential by source_secret (NEVER value) to an approved vault; "
-    "set recipient and expect an approval card. Attach only the "
+    "set recipient; an approval card may appear. Attach only the "
     "returned IDs via bridge vault_items; no access grant. See guide://radient-vault. "
     "Everything else: store/retrieve."
 )
@@ -1116,11 +1116,11 @@ async def _save_vault_item(
 _CARD_READERS_MAX = 20
 
 
-def _vault_share_confirmation_card(prepared: Any, request: Any = None) -> str:
+def _vault_share_confirmation_card(prepared: Any, audience: Any = None) -> str:
     """Metadata-only confirmation card for ``vault_share`` (S-10). Never includes secret bytes.
 
-    ``request`` (an ``OwnerRequest``) is set when the operator did ask for this
-    send but the vault reaches other people, or may: the card says who.
+    ``audience`` (a ``share_consent.Audience``) is set when the operator did ask for
+    this send but the vault reaches other people, or may: the card says who and why.
     """
 
     from local_operator.ansi import sanitize_prompt_line
@@ -1148,22 +1148,18 @@ def _vault_share_confirmation_card(prepared: Any, request: Any = None) -> str:
         lines.append(f"  source_username_secret: {user_ref} (from {user_store})")
     elif prepared.literal_username:
         lines.append(f"  username:      {_clean(prepared.literal_username)}")
-    if request is not None:
-        lines.append(f"  recipient:     {_clean(request.recipient)}")
-        if request.others is None:
-            lines.append("  Could not check who else can open this vault.")
-        else:
-            if request.complete and not request.recipient_can_read:
-                lines.append("  The recipient cannot open this vault.")
-            # One per line: a label is chosen by its owner and may contain commas.
-            lines += [
-                f"  also readable by: {_clean(label)}"
-                for label in request.others[:_CARD_READERS_MAX]
-            ]
-            if (more := len(request.others) - _CARD_READERS_MAX) > 0:
-                lines.append(f"  also readable by: {more} more")
-            if not request.complete:
-                lines.append("  Others may also have access: this list could not be confirmed.")
+    if audience is not None:
+        lines.append(f"  recipient:     {_clean(audience.recipient)}")
+        if audience.recipient_can_read is False:
+            lines.append("  The recipient cannot open this vault.")
+        # One per line: a label is chosen by its owner and may contain commas.
+        lines += [
+            f"  also readable by: {_clean(label)}" for label in audience.others[:_CARD_READERS_MAX]
+        ]
+        if (more := len(audience.others) - _CARD_READERS_MAX) > 0:
+            lines.append(f"  also readable by: {more} more")
+        if audience.reason:
+            lines.append(f"  {audience.reason}")
     return "\n".join(lines)
 
 
@@ -1179,8 +1175,9 @@ async def _op_vault_share(
     being shared, and default-on write-tier confirmation for session credentials.
 
     The one case with no card: the operator's own typed message this turn asked
-    for this credential to go to ``recipient``, and only those two people can
-    open the vault (``vault_agent.share_consent``). Anything less is the card.
+    for this credential to go to ``recipient``, and the server proves that only those
+    two people can open the vault (``vault_agent.share_consent``). Anything less is
+    the card.
     """
     import asyncio
 
@@ -1246,13 +1243,44 @@ async def _op_vault_share(
         )
 
     from local_operator.harness.bridge_egress import context_is_latched
-    from local_operator.vault_agent.share_consent import owner_request, spend_for_card
+    from local_operator.vault_agent.share import ShareChallenge, SharedItem
+    from local_operator.vault_agent.share_consent import (
+        owner_request,
+        share_on_request,
+        spend_for_card,
+    )
 
     request = await owner_request(context, prepared, params.recipient)
-    owner_approved = request is not None and request.covers_audience and request.spend()
-    card = _vault_share_confirmation_card(
-        prepared, None if request is None or request.covers_audience else request
-    )
+    shared: SharedItem | None = None
+    audience = None
+    if request is not None:
+        pinned = request.read_pinned
+
+        def send(challenge: ShareChallenge) -> SharedItem:
+            return execute_prepared_share(
+                config_dir(),
+                prepared,
+                session_credentials=session_credentials,
+                register_redaction=register_redaction,
+                # The request was matched to one record; a swap since then refuses.
+                secret_reader=pinned,
+                challenge=challenge,
+            )
+
+        try:
+            outcome = await share_on_request(request, prepared, send)
+        except VaultAgentRefusal as exc:
+            return _error(
+                tool_call_id,
+                "secret",
+                str(exc),
+                details={"op": "vault_share", "code": exc.code},
+            )
+        if isinstance(outcome, SharedItem):
+            shared = outcome
+        elif not outcome.exact:
+            audience = outcome
+    card = _vault_share_confirmation_card(prepared, audience)
     job_id = getattr(context, "job_id", None) if context is not None else None
     bridge_latched = context_is_latched(context) if context is not None else False
     unrecorded = _error(
@@ -1262,8 +1290,8 @@ async def _op_vault_share(
         "Nothing was read or uploaded.",
         details={"op": "vault_share", "code": "request_not_recorded"},
     )
-    if owner_approved:
-        pass  # The operator's message was the approval, and it is now spent.
+    if shared is not None:
+        pass  # Sent: the operator's message was the approval, and it is now spent.
     elif prepared.uses_persistent_store:
         # S-10: exporting from persistent `lop secret` MUST always confirm with
         # a person through the never-auto-approved VAULT_SHARE_GATE; fail closed
@@ -1331,23 +1359,23 @@ async def _op_vault_share(
                     details={"op": "vault_share", "code": "user_denied"},
                 )
 
-    try:
-        shared = await asyncio.to_thread(
-            execute_prepared_share,
-            config_dir(),
-            prepared,
-            session_credentials=session_credentials,
-            register_redaction=register_redaction,
-            # The request was matched to one record; a swap since then refuses.
-            secret_reader=request.read_pinned if owner_approved and request else None,
-        )
-    except VaultAgentRefusal as exc:
-        return _error(
-            tool_call_id,
-            "secret",
-            str(exc),
-            details={"op": "vault_share", "code": exc.code},
-        )
+    if shared is None:
+        # The operator approved this vault on the card, so a fresh challenge is fine.
+        try:
+            shared = await asyncio.to_thread(
+                execute_prepared_share,
+                config_dir(),
+                prepared,
+                session_credentials=session_credentials,
+                register_redaction=register_redaction,
+            )
+        except VaultAgentRefusal as exc:
+            return _error(
+                tool_call_id,
+                "secret",
+                str(exc),
+                details={"op": "vault_share", "code": exc.code},
+            )
 
     expiry_line = (
         f"Expires at: {shared.expires_at}." if shared.expires_at else "Does not expire (durable)."

@@ -112,7 +112,7 @@ then ask for a new explicit send request. Otherwise report the blocker.
 Never retry or reroute a held, refused, failed or uncertain send, even via a person.
 
 For a Vault share, if Vault sharing and `vault_items` are offered, blind-share by existing secret
-name and recipient (expect an approval card), then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
+name and recipient (an approval card may appear), then attach only `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` from the
 result to `dm` or `channel_post`. The body may be empty. Never send values, files containing
 them, or references as free text. No `send`/`reply`, external channels or alternate routes.
 If unavailable, refused or the audience is uncertain, stop and report why.

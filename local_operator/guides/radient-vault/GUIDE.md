@@ -26,7 +26,7 @@ then ask for a new explicit send request. Else report the blocker. Never reroute
    Use an existing session or `lop secret` name (session first); **never pass a raw `value`** or retype it. Optional
    `source_username_secret` OR non-secret `username`. TTL: 60..2592000 within grant cap, 0 durable.
    Expect a card (person-only) naming who else can open the vault. It is skipped only when your operator's own message names
-   the stored credential and recipient and the vault provably has no other reader, never on Gen 2. Respect the answer.
+   the stored credential and recipient and the server proves nobody else can open the vault. Respect the answer.
 3. Upload returns `{vault_id, item_id, expires_at}`; it does not send a message or grant access. Pass just the two
    returned IDs as `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` to `bridge` `dm` or internal `channel_post`, never
    `send`/`reply` or an external channel. Pending is not sent. Server acceptance does not prove receipt, resolution or use.
