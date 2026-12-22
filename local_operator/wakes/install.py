@@ -62,6 +62,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -644,6 +645,41 @@ class InstallOutcome:
 NOT_AVAILABLE_REASON = "supervisor not yet available"
 
 
+#: How often a schedule save may put a missing ``ProcessType`` back. An ESTIMATE:
+#: it bounds the supervisor reloads that sessions on builds with and without the
+#: key can cause by undoing each other, while a lost key costs new woken sessions
+#: minutes of slow start rather than days (until the next update).
+PROCESS_TYPE_REPAIR_EVERY_S = 30 * 60.0
+
+
+def _process_type_repair_due(root: Path, *, now: float | None = None) -> bool:
+    """Claim this store's next repair slot; ``True`` at most once per interval.
+
+    A file, not process memory: every session with schedules runs this check, and
+    a per-process clock would allow one reload per session. The caller holds the
+    store's supervisor lock. Claimed whether or not the repair then goes ahead, so
+    a refusal does not repeat the process census on every save either. An
+    unwritable marker answers ``False``: with no bound there is no repair.
+    """
+    marker = root / ".wake-process-type-repair"
+    moment = time.time() if now is None else now
+    try:
+        age = moment - marker.stat().st_mtime
+        # A time in the future (the clock was set back) must not block for longer.
+        if 0 <= age < PROCESS_TYPE_REPAIR_EVERY_S:
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    try:
+        marker.touch()
+        os.utime(marker, (moment, moment))
+    except OSError:
+        return False
+    return True
+
+
 def _uninstalled_marker(root: Path) -> Path:
     # An absent unit cannot distinguish a first install from deliberate removal.
     return root / ".wake-supervisor-uninstalled"
@@ -713,16 +749,27 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
                 current = plistlib.loads(path.read_bytes())
             except Exception:  # noqa: BLE001 — an unreadable plist is a stale one
                 current = None
-        if _lacks_only_process_type(current, wanted):
-            # A PLIST THAT LACKS ONLY ``ProcessType`` IS LEFT TO THE UPDATE PATH
-            # (``refresh_plist_if_stale``). This check runs on every persist of a
-            # session with schedules, and sessions on older builds run the same
-            # check against a plist without the key. If both sides rewrote on
-            # sight, every persist would undo the other's and reload the
-            # supervisor. One side standing down bounds that to one extra reload
-            # per update, until the older sessions are gone.
-            current = wanted
         addressable = _launchd_is_addressable()
+        if _lacks_only_process_type(current, wanted) and not (
+            addressable
+            and _process_type_repair_due(config_dir)
+            and not _reload_would_end_sessions(path, config_dir)
+        ):
+            # A PLIST THAT LACKS ONLY ``ProcessType`` IS REPAIRED HERE SELDOM, and
+            # otherwise left alone. This check runs on every persist of a session
+            # with schedules, and sessions on older builds run the same check
+            # against a plist without the key. If both sides rewrote on sight,
+            # every persist would undo the other's and reload the supervisor.
+            # Leaving it wholly to the update path was the first answer, and it
+            # kept woken sessions throttled for as long as nobody updated.
+            #
+            # WHY A SAVING SESSION AND NOT THE SUPERVISOR. launchd reads a changed
+            # plist only through ``bootout`` + ``bootstrap``. A supervisor that
+            # booted itself out would be stopped before its own ``bootstrap``,
+            # leaving no supervisor at all. And the key cannot be made up for at
+            # spawn: a job without it carries a utility QoS clamp that every child
+            # inherits and no spawn attribute can raise (measured on Darwin 27.3).
+            current = wanted
         if current == wanted and not addressable:
             # A redirected home: the plist is the only half we own here, and
             # it already matches. Probing launchd would address the REAL

@@ -535,7 +535,7 @@ def test_a_running_supervisor_is_left_alone(
 
 
 @pytest.mark.parametrize("only_the_process_type_differs", [True, False])
-def test_a_wake_persist_leaves_a_missing_process_type_to_the_update(
+def test_a_wake_persist_inside_the_interval_leaves_a_missing_process_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, only_the_process_type_differs: bool
 ) -> None:
     """Sessions on older builds rewrite the plist WITHOUT the key on every persist.
@@ -550,6 +550,8 @@ def test_a_wake_persist_leaves_a_missing_process_type_to_the_update(
         pytest.skip("launchd repair is only meaningful on darwin with launchctl")
 
     config = tmp_path / "config"
+    config.mkdir()
+    assert mod._process_type_repair_due(config) is True  # another session's repair
     monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
     monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
     older = {k: v for k, v in render_plist(config).items() if k != "ProcessType"}
@@ -580,6 +582,71 @@ def test_a_wake_persist_leaves_a_missing_process_type_to_the_update(
         assert outcome.reason == "installed"
         assert written == render_plist(config)
         assert reloads == [plist]
+
+
+def test_alternating_builds_reload_the_supervisor_once_per_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key comes back without an update, and two builds cannot flap over it."""
+    from local_operator.wakes import install as mod
+
+    if _supervisor_kind() != "launchctl":
+        pytest.skip("launchd repair is only meaningful on darwin with launchctl")
+
+    config = tmp_path / "config"
+    monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
+    monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
+    monkeypatch.setattr(mod, "_reload_would_end_sessions", lambda _path, _store: False)
+    older = {k: v for k, v in render_plist(config).items() if k != "ProcessType"}
+    plist = tmp_path / "agents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(mod, "plist_path", lambda: plist)
+    monkeypatch.setattr(mod, "_launchctl", _FakeLaunchctl({"print": (0, _PRINT_RUNNING)}))
+    reloads: list[Path] = []
+
+    def reload_job(*, label: str, path: Path, runner: object) -> object:
+        reloads.append(path)
+        return mod.launchd.JobReload(label=label, outcome="reloaded")
+
+    monkeypatch.setattr(mod.launchd, "reload_job", reload_job)
+
+    for _ in range(10):
+        plist.write_bytes(plistlib.dumps(older))  # a session on an older build saves
+        assert mod.ensure_supervisor_installed(config).installed is True
+    assert reloads == [plist], "ten alternating saves must cost one reload"
+
+    marker = config / ".wake-process-type-repair"
+    earlier = marker.stat().st_mtime - mod.PROCESS_TYPE_REPAIR_EVERY_S - 1
+    os.utime(marker, (earlier, earlier))
+    assert mod.ensure_supervisor_installed(config).reason == "installed"
+    assert plistlib.loads(plist.read_bytes()) == render_plist(config)
+    assert reloads == [plist, plist]
+
+
+def test_the_repair_waits_while_a_reload_would_end_woken_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A supervisor from an older pip build sweeps on a stop: never reload that one."""
+    from local_operator.wakes import install as mod
+
+    if _supervisor_kind() != "launchctl":
+        pytest.skip("launchd repair is only meaningful on darwin with launchctl")
+
+    config = tmp_path / "config"
+    monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
+    monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
+    monkeypatch.setattr(mod, "_reload_would_end_sessions", lambda _path, _store: True)
+    older = {k: v for k, v in render_plist(config).items() if k != "ProcessType"}
+    plist = tmp_path / "agents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps(older))
+    monkeypatch.setattr(mod, "plist_path", lambda: plist)
+    fake = _FakeLaunchctl({"print": (0, _PRINT_RUNNING)})
+    monkeypatch.setattr(mod, "_launchctl", fake)
+
+    assert mod.ensure_supervisor_installed(config).reason == "already installed"
+    assert plistlib.loads(plist.read_bytes()) == older
+    assert {call[0] for call in fake.calls} == {"print"}
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
