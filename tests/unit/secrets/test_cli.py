@@ -662,6 +662,35 @@ def test_update_replaces_the_value(cli) -> None:
     assert cli("get", "TOKEN").stdout == b"second"
 
 
+def test_update_refuses_an_empty_value_and_keeps_the_stored_one(cli) -> None:
+    """``update --description`` with nothing on stdin must not erase the secret.
+
+    Agent shells have an empty, non-tty stdin, so this is exactly what
+    ``lop secret update NAME --description "..."`` sees there.
+    """
+    cli("set", "TOKEN", "--description", "orig", stdin=b"first\n")
+    for empty in (b"", b"\n"):
+        refused = cli("update", "TOKEN", "--description", "new", stdin=empty)
+        assert refused.returncode == 2, refused.stderr
+        assert b"empty" in refused.stderr
+        assert refused.stdout == b""
+    assert cli("get", "TOKEN").stdout == b"first"
+    assert b"orig" in cli("describe", "TOKEN").stdout
+
+
+def test_update_refuses_an_empty_file_and_set_refuses_an_empty_value(cli, tmp_path) -> None:
+    cli("set", "TOKEN", stdin=b"first\n")
+    empty_file = tmp_path / "empty.txt"
+    empty_file.write_bytes(b"")
+    refused = cli("update", "TOKEN", "--from-file", str(empty_file))
+    assert refused.returncode == 2, refused.stderr
+    assert cli("get", "TOKEN").stdout == b"first"
+
+    refused_set = cli("set", "FRESH", stdin=b"")
+    assert refused_set.returncode == 2, refused_set.stderr
+    assert cli("get", "FRESH").returncode != 0
+
+
 def test_status_reports_keyfile_mode_without_overclaiming(cli) -> None:
     """The honesty requirement, asserted as a test.
 

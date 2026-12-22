@@ -127,10 +127,17 @@ def _read_value(args: argparse.Namespace, verb: str) -> bytes:
     add one and an operator piping ``echo hunter2`` means five characters, not
     six. Anything more (a value that genuinely ends in blank lines, or a
     multi-line PEM) is preserved exactly — only the last ``\\n`` goes.
+
+    An EMPTY value is refused for every verb. ``update`` re-seals whatever it
+    is handed, so ``lop secret update NAME --description "..."`` in a shell with
+    no stdin (every agent shell) used to replace the stored value with nothing
+    and report success, and a failed upstream pipe (``get MISSING | update X``)
+    did the same. A secret that is genuinely empty has no use here; one that
+    got emptied by accident cannot be recovered.
     """
     from_file = getattr(args, "from_file", None)
     if from_file is not None:
-        return Path(from_file).read_bytes()
+        return _refuse_empty(Path(from_file).read_bytes(), verb)
     if sys.stdin is None or sys.stdin.isatty():
         _err(
             f"lop secret {verb}: the value is read from stdin, never from the command line "
@@ -141,6 +148,18 @@ def _read_value(args: argparse.Namespace, verb: str) -> bytes:
     data = sys.stdin.buffer.read()
     if data.endswith(b"\n"):
         data = data[:-1]
+    return _refuse_empty(data, verb)
+
+
+def _refuse_empty(data: bytes, verb: str) -> bytes:
+    """Return ``data``, or exit 2 when it is empty — nothing is written."""
+    if not data:
+        _err(
+            f"lop secret {verb}: the value is empty, so nothing was changed. "
+            "Pipe the value on stdin or pass --from-file; --description alone does not "
+            "carry the existing value."
+        )
+        raise SystemExit(2)
     return data
 
 
