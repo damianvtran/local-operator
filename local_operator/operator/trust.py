@@ -593,8 +593,12 @@ def windows_acl_refusal(what: str, security: WindowsSecurity) -> str | None:
     return None
 
 
-def windows_privacy_refusal(what: str, security: WindowsSecurity, user: str) -> str | None:
+def windows_privacy_refusal(
+    what: str, security: WindowsSecurity, user: str, *, readable: bool = False
+) -> str | None:
     """Why someone besides ``user`` may read or change this object, or ``None``.
+
+    ``readable`` asks only who may change it, the counterpart of ``not mode & 0o022``.
 
     THE WINDOWS COUNTERPART OF ``not mode & 0o077``. ``st_mode`` cannot answer
     there: Windows always reports group and other bits, whatever the access list
@@ -615,26 +619,29 @@ def windows_privacy_refusal(what: str, security: WindowsSecurity, user: str) -> 
             return f"the {what} carries an access entry of a kind the runtime does not read"
         if ace.ace_type in _WINDOWS_DENY_ACE_TYPES or ace.sid in trusted | {_WINDOWS_OWNER_RIGHTS}:
             continue
-        if ace.mask & (_WINDOWS_READ_MASK | _WINDOWS_WRITE_MASK):
+        if ace.mask & (_WINDOWS_WRITE_MASK | (0 if readable else _WINDOWS_READ_MASK)):
             return f"the {what} is open to {ace.sid} (access mask {ace.mask:#x})"
     return None
 
 
-def private_path_refusal(what: str, path: Path) -> str | None:
+def private_path_refusal(what: str, path: Path, *, readable: bool = False) -> str | None:
     """Why ``path`` is not private to this account on THIS platform, or ``None``.
 
     One question for callers that hold a file nobody else may read. It judges the
     permissions only: whether ``path`` is a link, or the kind of file the caller
-    expects, stays the caller's check.
+    expects, stays the caller's check. ``readable`` lets others read it and still refuses
+    anyone who could change it.
     """
     if not _on_windows():
-        mode = path.lstat().st_mode
-        return f"the {what} is open to other accounts" if mode & 0o077 else None
+        refused = 0o022 if readable else 0o077
+        if path.lstat().st_mode & refused:
+            return f"the {what} is open to other accounts"
+        return None
     user = windows_user_sid()
     security = _windows_security(path)
     if user is None or security is None:
         return f"the {what}'s owner and access list could not be read"
-    return windows_privacy_refusal(what, security, user)
+    return windows_privacy_refusal(what, security, user, readable=readable)
 
 
 def windows_user_sid() -> str | None:

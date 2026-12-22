@@ -74,7 +74,7 @@ from typing import (
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from local_operator import install_transaction, launchd
+from local_operator import install_transaction, launchd, procstate
 from local_operator.atomic_files import atomic_symlink, atomic_write_bytes
 from local_operator.helpers import retention_label
 
@@ -85,7 +85,9 @@ from local_operator.helpers import retention_label
 # a stdlib-only module; every existing consumer of the name here is unaffected.
 # The ``as`` spelling is what marks this as a deliberate re-export rather than
 # an unused import.
-from local_operator.install_defaults import DEFAULT_AUTO_PRUNE_GENERATIONS
+from local_operator.install_defaults import (
+    DEFAULT_AUTO_PRUNE_GENERATIONS,
+)
 from local_operator.install_defaults import (
     DEFAULT_KEEP_GENERATIONS as DEFAULT_KEEP_GENERATIONS,
 )
@@ -8058,6 +8060,9 @@ def _repair_in_place_tree(
     executable: str | None = None,
 ) -> Any:
     """Run eager no-cache rescue repair (plus pip ``--force-reinstall`` fallback) and verify."""
+    if detected is InstallKind.UV_TOOL and procstate.is_windows():
+        replace_running_windows_install(root, version=target)
+        return _verify_in_place_install(root)
     rescue_argv, rescue_image = rescue_installer_invocation(
         detected,
         executable=executable,
@@ -8292,6 +8297,36 @@ def unknown_refusal(
 
 def git_snapshot_notice() -> str:
     return "this runtime was built from git; " "lop update will replace it with the PyPI wheel"
+
+
+def replace_running_windows_install(
+    root: Path, *, version: str, on_output: Callable[[str], None] | None = None
+) -> None:
+    """The in-place uv-tool install on Windows; raises unless ``root`` ends up working.
+
+    A plain ``uv tool install --force`` cannot replace the environment it was started
+    from there and breaks it trying: see :mod:`local_operator.windows_install`. Every
+    in-place uv route has to come through here on Windows.
+    """
+    from local_operator import windows_install
+
+    def check(environment: Path) -> str:
+        report = _verify_in_place_install(environment)
+        return "" if report.ok else _format_health_failure(report)
+
+    windows_install.replace_running_install(
+        root,
+        version=version,
+        stable_root=stable_root(),
+        attempts=[
+            installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+            rescue_installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+        ],
+        install=lambda argv, env: install_transaction.run_installer(
+            argv, env=env, on_output=on_output, candidate=False
+        ),
+        check=check,
+    )
 
 
 def _run_installer(argv: list[str], *, executable: str | None = None) -> int:
@@ -8642,10 +8677,9 @@ def perform_upgrade(
         # the update itself works. The alternative is a launcher that needs no
         # symlink; until that exists this is a documented degradation rather
         # than a half-adopted layout (see :func:`generation_layout_supported`).
-        logger.warning(
-            "not using the generation layout on this platform: %s",
-            generation_layout_refusal(),
-        )
+        # Not a warning: the refusal's advice is for commands that need the layout,
+        # and it told people to run by hand the update that was about to run.
+        logger.info("not using the generation layout on this platform")
     if run is None and upgrade_runs_in_generation(detected):
         # ``target`` is the PyPI version just installed, and this path is always
         # a PyPI wheel unless the caller passed ``source`` (a git snapshot):
@@ -8725,8 +8759,12 @@ def perform_upgrade(
             # ``withdraw_involuntary_stops``.
             try:
                 root = Path(prefix) if prefix is not None else Path(sys.prefix)
-                code = _run_installer(argv, executable=image)
-                health_report = _verify_in_place_install(root) if code == 0 else None
+                if detected is InstallKind.UV_TOOL and procstate.is_windows():
+                    replace_running_windows_install(root, version=target)
+                    code, health_report = 0, None  # it raised if either was bad
+                else:
+                    code = _run_installer(argv, executable=image)
+                    health_report = _verify_in_place_install(root) if code == 0 else None
                 if code != 0 or (health_report is not None and not health_report.ok):
                     logger.warning(
                         "in-place upgrade failed or produced an unhealthy install; "
@@ -8772,10 +8810,10 @@ def perform_upgrade(
     # it is the layout ``lop-update`` shares. pipx and pip installs never had
     # a marker and gain nothing from one: they compare on version alone.
     #
-    # Reached only through the ``run`` seam now: the real uv-tool upgrade was
-    # handled above, and there the marker is written into the new generation
-    # before it becomes visible (``install_into_generation`` step 2) rather than
-    # into a tree that is already in use.
+    # Reached through the ``run`` seam and on Windows, which has no generations.
+    # Elsewhere the real uv-tool upgrade was handled above, and there the marker is
+    # written into the new generation before it becomes visible
+    # (``install_into_generation`` step 2) rather than into a tree already in use.
     if detected is InstallKind.UV_TOOL:
         root = Path(prefix) if prefix is not None else Path(sys.prefix)
         if not write_source_marker(root, version=target):

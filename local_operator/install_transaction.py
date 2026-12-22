@@ -211,6 +211,11 @@ class Transaction:
             or self.thread != threading.get_ident()
         ):
             raise InstallTransactionError("install transaction belongs to another root or owner")
+        if procstate.is_windows():
+            directory = _validate_windows_lock(self.root, self.descriptor)
+            if (directory.st_dev, directory.st_ino) != (self.root_device, self.root_inode):
+                raise InstallTransactionError("install root was replaced; refusing mutation")
+            return
         try:
             held = os.fstat(self.descriptor)
             named = (self.root / LOCK_NAME).lstat()
@@ -229,6 +234,92 @@ class Transaction:
             or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
         ):
             raise InstallTransactionError("install lock inode was replaced; refusing mutation")
+
+
+def _plain(info: os.stat_result) -> bool:
+    """Not a link of any kind; on Windows a junction is one that ``S_ISLNK`` misses."""
+    attributes = getattr(info, "st_file_attributes", 0)
+    return not stat.S_ISLNK(info.st_mode) and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _open_windows_lock(root: Path) -> int:
+    """Open the lock file, refusing a planted link before anything is created there.
+
+    Windows has neither ``O_NOFOLLOW`` nor ``dir_fd``, so the look comes first and
+    :func:`_validate_windows_lock` proves afterwards, still before any write, that the
+    open file is the one the look saw.
+    """
+    path = root / LOCK_NAME
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not _plain(existing) or not stat.S_ISREG(existing.st_mode):
+            raise InstallTransactionError(
+                "unsafe or changed install lock/root identity; nothing was changed"
+            )
+    return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+
+
+def _validate_windows_lock(root: Path, fd: int) -> os.stat_result:
+    """The POSIX lock checks in the terms Windows has; returns the root's identity.
+
+    Ownership and "nobody else can write it" come from the access list: ``st_uid`` is
+    always 0 there and ``st_mode`` always shows group and other bits.
+    """
+    from local_operator.operator.trust import private_path_refusal
+
+    path = root / LOCK_NAME
+    try:
+        held, named, directory = os.fstat(fd), path.lstat(), root.lstat()
+    except OSError as exc:
+        raise InstallTransactionError("install transaction no longer holds its root inode") from exc
+    if (
+        not stat.S_ISDIR(directory.st_mode)
+        or not _plain(directory)
+        or not stat.S_ISREG(named.st_mode)
+        or not _plain(named)
+        or named.st_nlink != 1
+        or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise InstallTransactionError(
+            "unsafe or changed install lock/root identity; nothing was changed"
+        )
+    refusal = private_path_refusal("install root", root, readable=True) or private_path_refusal(
+        "install lock", path, readable=True
+    )
+    if refusal is not None:
+        raise InstallTransactionError(f"{refusal}; nothing was changed")
+    return directory
+
+
+def _try_kernel_lock(fd: int) -> bool:
+    """One non-blocking try for the exclusive lock. The kernel drops it if we die."""
+    if procstate.is_windows():
+        from local_operator.wakes.lock import _try_lock
+
+        return _try_lock(fd)
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES):
+            raise
+        return False
+    return True
+
+
+def _release_kernel_lock(fd: int) -> None:
+    if procstate.is_windows():
+        from local_operator.wakes.lock import _unlock
+
+        _unlock(fd)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _validate_lock_identity(root: Path, root_fd: int, fd: int) -> None:
@@ -264,15 +355,17 @@ def transaction(
     The inode is NEVER removed, including after crash or cancellation: unlinking
     a stale-looking lock gives new writers a second inode while a holder still
     owns the first. Metadata is decoration; only the kernel lock grants entry.
-    Windows is explicitly refused until its equivalent semantics are validated.
+    Windows locks a byte of the same file instead of the inode; that lock is the
+    kernel's too, and equally gone when its holder dies.
     """
-    try:
-        import fcntl
-    except ImportError as exc:
-        raise LockUnsupported(
-            "install transactions require POSIX advisory locking; this platform is "
-            "unsupported, so nothing was changed"
-        ) from exc
+    if not procstate.is_windows():
+        try:
+            import fcntl  # noqa: F401 — asked before anything is created
+        except ImportError as exc:
+            raise LockUnsupported(
+                "install transactions require POSIX advisory locking; this platform is "
+                "unsupported, so nothing was changed"
+            ) from exc
     root = canonical_root(root)
     with _MUTEX_GUARD:
         mutex = _MUTEXES.setdefault(root, threading.RLock())
@@ -295,34 +388,40 @@ def transaction(
         root.mkdir(parents=True, exist_ok=True)
         # Anchor creation to the owned directory; never follow a lock symlink
         # or truncate unrelated bytes merely because flock accepted its inode.
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        directory = os.fstat(root_fd)
-        if directory.st_uid != os.getuid() or not stat.S_ISDIR(directory.st_mode):
-            raise InstallTransactionError(
-                "install root is not an owned directory; nothing was changed"
+        if procstate.is_windows():
+            fd = _open_windows_lock(root)
+            directory = _validate_windows_lock(root, fd)
+        else:
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            directory = os.fstat(root_fd)
+            if directory.st_uid != os.getuid() or not stat.S_ISDIR(directory.st_mode):
+                raise InstallTransactionError(
+                    "install root is not an owned directory; nothing was changed"
+                )
+            fd = os.open(
+                LOCK_NAME,
+                os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=root_fd,
             )
-        fd = os.open(
-            LOCK_NAME,
-            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-            dir_fd=root_fd,
-        )
-        _validate_lock_identity(root, root_fd, fd)
+            _validate_lock_identity(root, root_fd, fd)
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
-                break
+                locked = _try_kernel_lock(fd)
             except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EACCES):
-                    raise LockBusy(f"cannot lock install root {root}: {exc}") from exc
-                if time.monotonic() >= deadline:
-                    raise LockBusy(
-                        f"another install mutation owns {root}; retry when it settles "
-                        "(lop install status shows observational details)"
-                    ) from None
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-        _validate_lock_identity(root, root_fd, fd)
+                raise LockBusy(f"cannot lock install root {root}: {exc}") from exc
+            if locked:
+                break
+            if time.monotonic() >= deadline:
+                raise LockBusy(
+                    f"another install mutation owns {root}; retry when it settles "
+                    "(lop install status shows observational details)"
+                )
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if root_fd is None:
+            _validate_windows_lock(root, fd)
+        else:
+            _validate_lock_identity(root, root_fd, fd)
         payload = {
             **_identity(),
             "root": str(root),
@@ -345,7 +444,7 @@ def transaction(
     finally:
         if fd is not None:
             if locked:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                _release_kernel_lock(fd)
             os.close(fd)
         if root_fd is not None:
             os.close(root_fd)
@@ -1399,8 +1498,12 @@ def run_installer(
     executable: str | None = None,
     timeout: float = 1800.0,
     on_output: Callable[[str], None] | None = None,
+    candidate: bool = True,
 ) -> int:
     """Bound and reap the exact child group, including cancellation and leaks.
+
+    ``candidate=False`` says that ``UV_TOOL_DIR`` in ``env`` is an ordinary directory
+    and not a generation with an attempt record to file the worker under.
 
     The existing orphan-group ledger provides best-effort recovery if the owner
     is hard-killed; normal returns and all Python exceptions reap synchronously.
@@ -1414,7 +1517,9 @@ def run_installer(
     # download chatter cannot crowd out errors emitted near installer exit.
     output = tempfile.TemporaryFile() if on_output is not None else None
     try:
-        generation = Path(env["UV_TOOL_DIR"]).parent if env and "UV_TOOL_DIR" in env else None
+        generation = (
+            Path(env["UV_TOOL_DIR"]).parent if candidate and env and "UV_TOOL_DIR" in env else None
+        )
         if generation is None:
             process = subprocess.Popen(
                 argv,

@@ -23,7 +23,7 @@ _LINUX = "Linux only (systemd, cgroups, /proc, inotify); its probe or caller ref
 _MACOS = "macOS only (launchd, disclaimed spawns, the signed key agent)"
 _DIR_FD = "confined by directory descriptors; the entry point refuses without them"
 _UNIX_SOCKET = "Unix-socket daemon; the platform check that starts it refuses on Windows"
-_LOCKED = "inside transaction(), which raises LockUnsupported before anything here"
+_GENERATION = "records of a generation; install_into_generation refuses on Windows first"
 _HANDLED = "the broad handler around it is the guard: no such module, use the default"
 _CENSUS = "process-group census and signals; reports itself unsupported on Windows"
 _GUARDRAILS = "OPEN: raises AttributeError on Windows; for the Guard path branch to fix"
@@ -69,7 +69,7 @@ BASELINE: dict[str, tuple[str, str]] = {
         "os.O_DIRECTORY os.O_NOFOLLOW*3 os.O_NONBLOCK os.fchmod",
         _DIR_FD,
     ),
-    "install_transaction.py": ("os.O_DIRECTORY*3 os.O_NOFOLLOW*4 os.getuid*4", _LOCKED),
+    "install_transaction.py": ("os.O_DIRECTORY*3 os.O_NOFOLLOW*4 os.getuid*2", _GENERATION),
     "library/session_watch.py": ("select.POLLIN*2 select.poll", _LINUX),
     "macos_disclaim.py": ("os.WNOHANG", _MACOS),
     "memory_guard.py": ("os.getpgrp", _CENSUS),
@@ -99,7 +99,7 @@ BASELINE: dict[str, tuple[str, str]] = {
         "import termios*5",
         "the Windows console path is chosen before any terminal descriptor is opened",
     ),
-    "recovery_manifest.py": ("os.O_DIRECTORY os.O_NOFOLLOW*2 os.fchmod", _LOCKED),
+    "recovery_manifest.py": ("os.O_DIRECTORY os.O_NOFOLLOW*2 os.fchmod", _GENERATION),
     "secrets/broker.py": ("socket.AF_UNIX*2", _UNIX_SOCKET),
     "secrets/client.py": ("import fcntl", _UNIX_SOCKET),
     "secrets/roll.py": ("os.WNOHANG signal.SIGKILL", _UNIX_SOCKET),

@@ -74,6 +74,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
+from local_operator import procstate
 from local_operator.network import wire
 from local_operator.network.types import MeshRefusal
 
@@ -455,6 +456,19 @@ def _install_classic(
     try:
         if runner is not None:
             code = runner(argv, dict(os.environ))
+        elif procstate.is_windows():
+            captured = _CapturedInstall()
+            try:
+                update_mod.replace_running_windows_install(
+                    root, version=version, on_output=captured._remember_output
+                )
+            except update_mod.UpdateError as exc:
+                if captured.output:
+                    raise update_mod.UpdateError(
+                        f"{exc} — installer output: {captured.output}"
+                    ) from exc
+                raise
+            code = 0
         else:
             # Capture, where ``_run_installer_env`` inherits stdio (QA Q-3):
             # the receipt's tail must carry uv's own words, not just the exit

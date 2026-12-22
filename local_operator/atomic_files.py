@@ -122,7 +122,7 @@ _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.01
 
 
-def _replace(temp: Path, target: str | os.PathLike[str]) -> None:
+def replace_file(temp: Path, target: str | os.PathLike[str]) -> None:
     """``os.replace``, waiting out a momentary Windows sharing violation.
 
     Two sessions saving one file at once lost one of the writes there. On POSIX a
@@ -167,7 +167,7 @@ def atomic_write_bytes(
             if fsync:
                 handle.flush()
                 os.fsync(handle.fileno())
-        _replace(temp, target)
+        replace_file(temp, target)
     except BaseException:
         discard_temp(temp)
         raise
@@ -205,7 +205,7 @@ def atomic_symlink(
     temp = unique_temp(link, hidden=hidden, marker=marker)
     try:
         os.symlink(source, temp, target_is_directory=target_is_directory)
-        _replace(temp, link)
+        replace_file(temp, link)
     except BaseException:
         discard_temp(temp)
         raise
