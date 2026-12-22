@@ -94,7 +94,8 @@ class StatFileCache(Generic[T]):
         ``DirEntry.stat()`` to avoid a redundant ``os.stat()`` syscall.
         When ``copy_fn`` is provided, both cold (miss) and warm (hit) callers
         receive isolated copies so mutating a returned value never poisons the
-        cache.
+        cache. Without it the caller receives the SHARED stored value and must
+        not mutate it: other threads may be copying or reading it at that moment.
         """
         target = Path(path)
         path_str = os.fspath(target)
@@ -115,10 +116,23 @@ class StatFileCache(Generic[T]):
             cached = self._entries.get(key)
             if cached is not None and cached[0] == sig:
                 self._entries.move_to_end(key)
+                hit = True
                 cached_val = cached[1]
-                if cached_val is None:
-                    return None
-                return copy_fn(cached_val) if copy_fn is not None else cached_val
+            else:
+                hit = False
+                cached_val = None
+        if hit:
+            # COPY OUTSIDE THE LOCK. ``copy_fn`` is usually a pure-Python walk
+            # (``clone_json``), so holding the one cache lock across it made every
+            # warm hit in every thread wait for every other thread's copy, with a
+            # GIL handoff per waiter: a lock convoy the event loop joined whenever
+            # it read through here. The reference alone is enough, because a stored
+            # value is immutable by contract: it is only ever REPLACED under the
+            # lock, ``copy_fn`` callers get their own copy, and a caller that
+            # passes no ``copy_fn`` promises to treat the shared value as read-only.
+            if cached_val is None or copy_fn is None:
+                return cached_val
+            return copy_fn(cached_val)
 
         # Load outside the lock so disk I/O / parsing never stalls warm hits
         # on unrelated keys in other threads.

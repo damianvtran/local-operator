@@ -238,6 +238,30 @@ async def test_discovery_owner_without_record_reports_pid_only(config: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_discovery_without_the_full_scan_reads_only_the_owner_record(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engage grid's cheap probe: no record yet -> no scan; published -> found."""
+    from local_operator.mobile import attach_client
+
+    def no_scan(_config_dir: Path) -> Any:
+        raise AssertionError("the full scan ran")
+
+    monkeypatch.setattr(attach_client, "scan", no_scan)
+    monkeypatch.setattr(attach_client, "_DEFAULT_REGISTRY_SCAN", no_scan)
+    _marker(config, "sess-d", os.getpid())
+    assert find_runtime_record(config, "sess-d", full_scan=False) == (None, os.getpid())
+    r = RuntimeServer(FakeHandle("sess-d"), kind="tui")
+    r.start()
+    try:
+        await _wait_record()
+        found, owner = find_runtime_record(config, "sess-d", full_scan=False)
+        assert found is not None and found.pid == owner == os.getpid()
+    finally:
+        r.close()
+
+
+@pytest.mark.asyncio
 async def test_protocol_gate_refuses_v1_records(config: Path) -> None:
     handle = FakeHandle("sess-old")
     r = RuntimeServer(handle, kind="tui")

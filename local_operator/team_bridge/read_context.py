@@ -61,6 +61,7 @@ imports, and the route rides ``lop serve``'s boot path.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -538,7 +539,7 @@ async def recheck_read_owner(config_dir: Path, owner: OwnerSnapshot, *, wire: An
 
     access = await wire.current_access()
     if not _access_matches_owner(access, owner) or (
-        _read_state(Store(config_dir).active_owner_readonly) != owner
+        await asyncio.to_thread(_read_state, Store(config_dir).active_owner_readonly) != owner
     ):
         raise ReadRefused("history_context_unavailable")
 
@@ -566,6 +567,17 @@ async def resolve_read_context(
         raise ReadRefused("account_mismatch")
     if str(getattr(access, "kind", "")) != "oauth":
         raise ReadRefused("not_signed_in")
+    return await asyncio.to_thread(_standing_for, config_dir, access)
+
+
+def _standing_for(config_dir: Path, access: Any) -> ReadContext:
+    """The store and settings half of :func:`resolve_read_context`.
+
+    On a worker thread: it is three SQLite reads and a config read, and every
+    Team Bridge route resolves a context first, so on the loop a busy disk made
+    each of them stall every other request.
+    """
+
     store = Store(config_dir)
     owner = _read_state(store.active_owner_readonly)
     if owner is None:

@@ -3785,11 +3785,14 @@ async def _create_session_impl(
                     from local_operator.teams import TeamRegistry
 
                     await asyncio.to_thread(
-                        validate_target,
-                        AgentRegistry(pool.root),
-                        TeamRegistry(pool.root),
-                        target_row["kind"],
-                        target_row["name"],
+                        # The registries are BUILT in the worker too: both constructors walk
+                        # their directories, which the argument list ran on the loop.
+                        lambda: validate_target(
+                            AgentRegistry(pool.root),
+                            TeamRegistry(pool.root),
+                            target_row["kind"],
+                            target_row["name"],
+                        )
                     )
                 if body.draft_id is not None:
                     # The DRAFT id is an admission of its own, decided AFTER the
@@ -3899,11 +3902,14 @@ async def preview_session(body: DraftPreview, request: Request):
             from local_operator.teams import TeamRegistry
 
             await asyncio.to_thread(
-                validate_target,
-                AgentRegistry(pool.root),
-                TeamRegistry(pool.root),
-                target["kind"],
-                target["name"],
+                # The registries are BUILT in the worker too: both constructors walk
+                # their directories, which the argument list ran on the loop.
+                lambda: validate_target(
+                    AgentRegistry(pool.root),
+                    TeamRegistry(pool.root),
+                    target["kind"],
+                    target["name"],
+                )
             )
         state = await synthesise_cold_state(
             config_dir=pool.root,
@@ -4033,11 +4039,14 @@ async def draft_mint(body: DraftMint, request: Request):
                 from local_operator.teams import TeamRegistry
 
                 await asyncio.to_thread(
-                    validate_target,
-                    AgentRegistry(pool.root),
-                    TeamRegistry(pool.root),
-                    target_row["kind"],
-                    target_row["name"],
+                    # The registries are BUILT in the worker too: both constructors walk
+                    # their directories, which the argument list ran on the loop.
+                    lambda: validate_target(
+                        AgentRegistry(pool.root),
+                        TeamRegistry(pool.root),
+                        target_row["kind"],
+                        target_row["name"],
+                    )
                 )
         return reply(
             await receipts(request).run(
@@ -4752,7 +4761,9 @@ async def child_message(session_id: str, child_id: str, body: ChildMessage, requ
     async with errors(request):
         from local_operator.guard.session_scope import is_session_sealed
 
-        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        if await run_interactive(
+            request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+        ):
             raise HTTPException(
                 409,
                 {
@@ -5572,7 +5583,9 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         # Durable one-way Guard work seal: refuse new turns before announcing admission.
         from local_operator.guard.session_scope import is_session_sealed
 
-        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        if await run_interactive(
+            request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+        ):
             raise HTTPException(
                 409,
                 {
@@ -6047,7 +6060,9 @@ async def command(session_id: str, body: Command, request: Request):
     ):
         from local_operator.guard.session_scope import is_session_sealed
 
-        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        if await run_interactive(
+            request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+        ):
             raise HTTPException(
                 409,
                 {
@@ -6779,7 +6794,9 @@ async def answer(session_id: str, body: Answer, request: Request):
     deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
     from local_operator.guard.session_scope import is_session_sealed
 
-    if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+    if await run_interactive(
+        request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+    ):
         raise HTTPException(
             409,
             {
@@ -8160,7 +8177,9 @@ async def supplement_steer(
     async with errors(request):
         from local_operator.guard.session_scope import is_session_sealed
 
-        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        if await run_interactive(
+            request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+        ):
             raise HTTPException(
                 409,
                 {
@@ -8205,7 +8224,9 @@ async def supplement_restart(
     async with errors(request):
         from local_operator.guard.session_scope import is_session_sealed
 
-        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        if await run_interactive(
+            request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+        ):
             raise HTTPException(
                 409,
                 {
