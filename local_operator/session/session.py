@@ -41902,7 +41902,9 @@ class Session:
         last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
         last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
         last_read_seq = int(getattr(ledger, "last_post_mutation_read_seq", 0) or 0)
-        post_read_checks = int(getattr(ledger, "post_mutation_read_checks", 0) or 0)
+        last_read_ns = int(getattr(ledger, "last_post_mutation_read_ns", 0) or 0)
+        last_indirect_mutation_seq = int(getattr(ledger, "last_indirect_mutation_seq", 0) or 0)
+        ledger_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
 
         secrets = self._verification_secrets()
         discovered_files: tuple[str, ...] = ()
@@ -41998,16 +42000,34 @@ class Session:
                     int(direct_write_seq) if direct_write_seq is not None else mutation_seq
                 )
                 if is_visual:
+                    # Explicit visual files require a positive mutation sequence
+                    # at or before the last image inspection; indirect files
+                    # (discovered via disk delta, mutation_seq == 0) rely strictly
+                    # on on-disk mtime <= last_img_ns and never treat 0 <= last_img_seq
+                    # as inspected.
                     inspected = (
-                        last_img_seq > 0 and is_explicit and mutation_seq <= last_img_seq
+                        last_img_seq > 0 and is_explicit and 0 < mutation_seq <= last_img_seq
                     ) or (
                         last_img_ns > 0
                         and st.st_mtime_ns <= last_img_ns
                         and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
                     )
+                elif effective_write_seq > 0:
+                    inspected = last_read_seq >= effective_write_seq
                 else:
-                    inspected = (last_read_seq > 0 and effective_write_seq <= last_read_seq) or (
-                        effective_write_seq == 0 and post_read_checks > 0
+                    # Indirect non-visual deliverables (discovered via workspace
+                    # disk delta from bash/eval/GUI): never treat an earlier read
+                    # before the indirect mutation as post-write inspection.
+                    required_seq = (
+                        last_indirect_mutation_seq
+                        if last_indirect_mutation_seq > 0
+                        else ledger_step_seq
+                    )
+                    inspected = (
+                        last_read_seq > 0
+                        and required_seq > 0
+                        and last_read_seq >= required_seq
+                        and (last_read_ns <= 0 or st.st_mtime_ns <= last_read_ns)
                     )
 
                 deliverable_entries.append(

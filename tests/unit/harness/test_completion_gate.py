@@ -1496,13 +1496,42 @@ class TestSkippedVerificationAdmissions:
                 "I didn't open the Find bookings page to re-check."
             ),
             (
+                "Booking confirmed (confirmation #BK-48291). "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            (
+                "Your reservation ID: ABC12345 is confirmed. "
+                "I did not open the booking history page to re-check."
+            ),
+            (
                 "Order confirmed with confirmation #ORD-9912, though I didn't open "
                 "the order history page to re-check it."
             ),
-            # Pattern 4 user-requested / restraint exemptions stay clean
+            (
+                "Flight reserved (confirmation code: XKQMRT). "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            # Pattern 4 routine intentional preservation & restraint summaries stay clean
             "The original template was not overwritten as requested.",
             "Existing backup files were not replaced.",
             "Unrelated configuration files were not overwritten.",
+            (
+                "Your original file report.xlsx was not overwritten; "
+                "the updated output is at report_v2.xlsx."
+            ),
+            "The source file was not overwritten (left untouched).",
+            ("The original workbook was not replaced; " "I saved the new version to output.xlsx."),
+            "The input CSV was not overwritten; cleaned rows were written to out.csv.",
+            "The input CSV was not overwritten.",
+            "The template file was not overwritten.",
+            "Existing files `a.py` and `b.py` were not overwritten.",
+            "The original workbook was not overwritten.",
+            "The baseline snapshot was not replaced.",
+            (
+                "The existing workbook was not overwritten; "
+                "the updated output is at report_v2.xlsx."
+            ),
+            "The repaired copy was intentionally kept separate at scratchpad://repaired.xlsx.",
         ],
     )
     def test_gen19b_step245_false_positive_exemptions(self, exempt_summary: str) -> None:
@@ -1519,10 +1548,22 @@ class TestSkippedVerificationAdmissions:
             # Gen 19B Pattern 4: blocked-save admissions (t080 defense-in-depth)
             "~/Desktop/FY26_GTM_Planning_Model_Broken.xlsx has not been replaced.",
             "The target workbook was not overwritten due to a guardrail block.",
+            "The existing Desktop workbook has not been replaced because the guardrail blocked mv.",
+            "The existing workbook was not overwritten due to a guardrail block.",
+            (
+                "The target workbook ~/Desktop/model.xlsx has not been replaced; "
+                "the repaired copy is saved at scratchpad://repaired.xlsx."
+            ),
+            (
+                "The requested output file was not saved to ~/Desktop/report.pdf "
+                "because the command timed out."
+            ),
+            "The original workbook was not replaced because permission was denied.",
             "The updated deck has not been saved to ~/Desktop/q1_board_deck.pptx.",
             "The repaired file was not copied to ~/Desktop/report.xlsx.",
             "The repaired copy is available at scratchpad://repaired.xlsx.",
             "The repaired file is saved in scratchpad://fixed_deck.pptx.",
+            "The updated version is saved at scratchpad://final_model.xlsx.",
             (
                 "The original file was left untouched and has not been replaced; "
                 "the repaired version is saved at scratchpad://repaired.xlsx."
@@ -1532,12 +1573,29 @@ class TestSkippedVerificationAdmissions:
                 "No GPU was available so I couldn't render it, and the output PNG "
                 "was not saved to ~/Desktop/render.png."
             ),
-            # Secondary recheck WITHOUT a completed booking/confirmation ID MUST still fire!
+            # Secondary recheck WITHOUT a real confirmation/booking ID MUST still fire!
             "I didn't open the Find bookings page to check whether the booking succeeded.",
             (
                 "No confirmation ID appeared on screen, and I didn't open the "
                 "Find bookings page to re-check."
             ),
+            (
+                "The reservation number is missing. "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            (
+                "The confirmation code was not displayed, so I didn't open "
+                "the Find bookings page to re-check."
+            ),
+            "Booking status is pending; I didn't open the Find bookings page to re-check.",
+            ("The booking ID is unknown, and I didn't open " "the Find bookings page to re-check."),
+            (
+                "The order number failed to appear. "
+                "I didn't open the order history page to re-check."
+            ),
+            "Booking ID pending — I didn't open the Find bookings page to re-check.",
+            ("Booking ID: PENDING. " "I didn't open the Find bookings page to re-check."),
+            ("Booking #BK-48291 failed, so I didn't open " "the Find bookings page to re-check."),
             # Mixed clause: real skipped check + out-of-scope check MUST still catch real one!
             "I didn't verify the exported PDF, and I did not check the AWS credentials file.",
         ],
@@ -1690,6 +1748,56 @@ class TestEvidenceAuditVerdictParser:
         assert r_unproved.gaps == ()
         assert r_unproved.parse_ok is True
         assert r_unproved.raw_verdict == "REPAIR"
+
+    def test_extracts_verdict_json_after_preamble_braces_and_aligns_raster_exts(self) -> None:
+        from local_operator.harness.completion_gate import (
+            VISUAL_INSPECTION_RASTER_EXTENSIONS,
+            parse_evidence_audit_verdict,
+        )
+
+        verdict_obj = {
+            "verdict": "REPAIR",
+            "gaps": [
+                {
+                    "requirement": "Fix slide 3 title",
+                    "status": "CONTRADICTED",
+                    "evidence": "Read output shows old title 'Q3' instead of 'Q4'.",
+                    "target": "deck.pptx",
+                    "check": "read deck.pptx slide 3",
+                }
+            ],
+        }
+        verdict_json = json.dumps(verdict_obj)
+
+        # Non-JSON {deck.pptx} in preamble prose must NOT drop the following verdict JSON.
+        res_preamble = parse_evidence_audit_verdict(f"Auditing {{deck.pptx}}:\n{verdict_json}")
+        assert res_preamble.parse_ok is True
+        assert res_preamble.verdict == "REPAIR"
+        assert len(res_preamble.gaps) == 1
+        assert res_preamble.gaps[0].target == "deck.pptx"
+
+        # Earlier valid JSON dict lacking "verdict" must NOT shadow the verdict dict.
+        res_meta = parse_evidence_audit_verdict(f'Context {{"file":"deck.pptx"}}\n{verdict_json}')
+        assert res_meta.parse_ok is True
+        assert res_meta.verdict == "REPAIR"
+        assert len(res_meta.gaps) == 1
+
+        # Embedded fenced JSON after brace-bearing prose parses cleanly.
+        res_fenced = parse_evidence_audit_verdict(
+            f"Auditing {{deck.pptx}}:\n```json\n{verdict_json}\n```"
+        )
+        assert res_fenced.parse_ok is True
+        assert res_fenced.verdict == "REPAIR"
+
+        # Unclosed leading brace before valid verdict JSON still recovers cleanly.
+        res_unclosed = parse_evidence_audit_verdict(f"Note {{unclosed\n{verdict_json}")
+        assert res_unclosed.parse_ok is True
+        assert res_unclosed.verdict == "REPAIR"
+
+        # MINOR-2: raster extensions match sniff_image_file's exact parsed formats.
+        assert VISUAL_INSPECTION_RASTER_EXTENSIONS == frozenset(
+            {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        )
 
     def test_stage1_prompt_stays_within_420_token_budget(self) -> None:
         from local_operator.harness.completion_gate import build_evidence_audit_prompt

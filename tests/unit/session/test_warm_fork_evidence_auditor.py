@@ -986,3 +986,210 @@ def test_constants_manifest_prompt_refinements_and_handoff() -> None:
     nudge = build_evidence_audit_zero_tool_nudge(["Desktop/deck.pptx", "Desktop/deck.pptx"])
     assert "Desktop/deck.pptx" in nudge
     assert nudge.count("Desktop/deck.pptx") == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage 1 manifest [inspected] accuracy on indirect (discovered_files) writes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-3 regression: indirect bash-written deliverables after an earlier
+    read MUST be labeled ``[NOT re-read after edit]`` (not ``[inspected]``), while
+    an indirect write followed by a post-write read IS labeled ``[inspected]``.
+    Indirect visual files written after ``last_image_inspection_ns`` MUST be
+    labeled ``[NOT visually inspected]`` while ones written before are ``[inspected]``.
+    """
+    import os
+    import time
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_indirect"))
+    ws = tmp_path / "ws_indirect"
+    ws.mkdir()
+    (ws / "src.txt").write_text("source\n", encoding="utf-8")
+
+    async def do_bash(tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any) -> ToolResult:
+        cmd = str(args.get("command", ""))
+        if "helper.py" in cmd:
+            out_csv = ws / "indirect_out.csv"
+            out_csv.write_text("a,b\n1,2\n", encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="exit 0")],
+        )
+
+    bash_tool = AgentTool(
+        name="bash",
+        description="run bash",
+        parameters={
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+        execute=do_bash,
+    )
+
+    # Case A: write helper.py -> 8x read src.txt -> bash("python3 helper.py") creating
+    # indirect_out.csv with ZERO subsequent readback -> indirect_out.csv MUST be
+    # [NOT re-read after edit] (helper.py was written at step 1 and read ran at steps 2..9).
+    step_a = 0
+    seen_audit_prompt_a = ""
+
+    def reply_a(req: ChatRequest) -> list[Any]:
+        nonlocal step_a, seen_audit_prompt_a
+        if req.purpose == "evidence_audit":
+            seen_audit_prompt_a = req.messages[-1].text or ""
+            return _text_turn('{"verdict":"PASS","gaps":[]}')
+        step_a += 1
+        if step_a == 1:
+            return _tool_turn("write", {"path": "helper.py", "content": "pass\n"}, call_id="m-w1")
+        if 2 <= step_a <= 9:
+            return _tool_turn("read", {"path": "src.txt"}, call_id=f"m-r{step_a}")
+        if step_a == 10:
+            return _tool_turn("bash", {"command": "python3 helper.py"}, call_id="m-b10")
+        return _text_turn("Finished running helper.")
+
+    sess_a = Session(
+        model=ANTHROPIC_MODEL,
+        stream_fn=ForkableBudgetStream(reply_a),
+        tools=[*_make_workspace_tools(ws), bash_tool],
+        transcript=Transcript(tmp_path / "t_indirect_a"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_a.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_a.prompt("Run helper.py to produce indirect_out.csv.")
+    finally:
+        await sess_a.dispose()
+
+    assert "helper.py (5 B) [inspected]" in seen_audit_prompt_a
+    assert "indirect_out.csv (8 B) [NOT re-read after edit]" in seen_audit_prompt_a
+    assert "indirect_out.csv (8 B) [inspected]" not in seen_audit_prompt_a
+
+    # Case B: bash("python3 helper.py") creates indirect_out.csv, THEN read("indirect_out.csv")
+    # inspects it afterward -> indirect_out.csv MUST be [inspected]!
+    ws_b = tmp_path / "ws_indirect_b"
+    ws_b.mkdir()
+    (ws_b / "src.txt").write_text("source\n", encoding="utf-8")
+
+    async def do_bash_b(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        (ws_b / "indirect_out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="bash",
+            content=[TextContent(text="exit 0")],
+        )
+
+    bash_tool_b = AgentTool(
+        name="bash",
+        description="run bash",
+        parameters={
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        },
+        execute=do_bash_b,
+    )
+
+    step_b = 0
+    seen_audit_prompt_b = ""
+
+    def reply_b(req: ChatRequest) -> list[Any]:
+        nonlocal step_b, seen_audit_prompt_b
+        if req.purpose == "evidence_audit":
+            seen_audit_prompt_b = req.messages[-1].text or ""
+            return _text_turn('{"verdict":"PASS","gaps":[]}')
+        step_b += 1
+        if step_b <= 8:
+            return _tool_turn("read", {"path": "src.txt"}, call_id=f"mb-r{step_b}")
+        if step_b == 9:
+            return _tool_turn("bash", {"command": "python3 helper.py"}, call_id="mb-b9")
+        if step_b == 10:
+            return _tool_turn("read", {"path": "indirect_out.csv"}, call_id="mb-r10")
+        return _text_turn("Verified indirect_out.csv.")
+
+    sess_b = Session(
+        model=ANTHROPIC_MODEL,
+        stream_fn=ForkableBudgetStream(reply_b),
+        tools=[*_make_workspace_tools(ws_b), bash_tool_b],
+        transcript=Transcript(tmp_path / "t_indirect_b"),
+        cwd=str(ws_b),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_b.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_b.prompt("Generate and inspect indirect_out.csv.")
+    finally:
+        await sess_b.dispose()
+
+    assert "indirect_out.csv (8 B) [inspected]" in seen_audit_prompt_b
+
+    # Case C: Indirect visual files — one written BEFORE last_image_inspection_ns
+    # ([inspected]) and one written AFTER last_image_inspection_ns ([NOT visually inspected]),
+    # plus an explicit visual file with unset mutation_seq==0 written AFTER last_img_ns
+    # ([NOT visually inspected], never falsely matched via 0 <= last_img_seq).
+    ws_v = tmp_path / "ws_visual_manifest"
+    ws_v.mkdir()
+    before_png = ws_v / "before.png"
+    after_png = ws_v / "after.png"
+    explicit_zero_png = ws_v / "explicit_zero.png"
+    for p in (before_png, after_png, explicit_zero_png):
+        p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24)
+
+    now_ns = time.time_ns()
+    os.utime(before_png, ns=(now_ns - 5_000_000_000, now_ns - 5_000_000_000))
+    os.utime(after_png, ns=(now_ns + 5_000_000_000, now_ns + 5_000_000_000))
+    os.utime(explicit_zero_png, ns=(now_ns + 5_000_000_000, now_ns + 5_000_000_000))
+
+    seen_visual_prompt = ""
+
+    def reply_v(req: ChatRequest) -> list[Any]:
+        nonlocal seen_visual_prompt
+        if req.purpose == "evidence_audit":
+            seen_visual_prompt = req.messages[-1].text or ""
+            return _text_turn('{"verdict":"PASS","gaps":[]}')
+        return _text_turn("ok")
+
+    sess_v = Session(
+        model=ANTHROPIC_MODEL,
+        stream_fn=ForkableBudgetStream(reply_v),
+        tools=_make_workspace_tools(ws_v),
+        transcript=Transcript(tmp_path / "t_visual_manifest"),
+        cwd=str(ws_v),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_v.set_completion_verification("auto", strategy="deterministic")
+    monkeypatch.setattr(sess_v, "_completion_turn_ended_cleanly", lambda: True)
+    try:
+        ledger_v = sess_v._ensure_turn_artifact_ledger()
+        sess_v._turn_executed_tool_calls = 10
+        ledger_v._file_mutation_count = 1
+        ledger_v._indirect_mutation_count = 1
+        ledger_v._step_seq = 10
+        ledger_v._last_image_inspection_seq = 5
+        ledger_v._last_image_inspection_ns = now_ns
+        # Explicit file with missing/unset mutation_seq (0) written after last_img_ns:
+        ledger_v._explicit_mutated_files["explicit_zero.png"] = None
+
+        class _FakeDelta:
+            discovered_files = ("before.png", "after.png")
+            git = None
+
+        async def _fake_delta(*_a: Any, **_kw: Any) -> Any:
+            return _FakeDelta()
+
+        monkeypatch.setattr(sess_v, "_snapshot_turn_workspace_delta_cached", _fake_delta)
+        assert await sess_v._post_mutation_verify_continuation() == []
+    finally:
+        await sess_v.dispose()
+
+    assert "before.png (32 B) [inspected]" in seen_visual_prompt
+    assert "after.png (32 B) [NOT visually inspected]" in seen_visual_prompt
+    assert "explicit_zero.png (32 B) [NOT visually inspected]" in seen_visual_prompt
