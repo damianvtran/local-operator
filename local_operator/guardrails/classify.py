@@ -5625,28 +5625,6 @@ def classify_bash(
     session_id: str = "",
 ) -> Verdict:
     """Rank a bash command. Pure parse: the command is never executed."""
-    verdict = _classify_as_given(
-        command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
-    )
-    run = hostpath.received(command)
-    if run != command and verdict.risk is not Risk.CRITICAL:
-        # Windows only. Keep the worse reading: which one bash gets depends on
-        # how the shell is started, and that is not this module's to know.
-        as_run = _classify_as_given(
-            run, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
-        )
-        verdict = as_run if as_run.risk > verdict.risk else verdict
-    return verdict
-
-
-def _classify_as_given(
-    command: str,
-    *,
-    cwd: str | None,
-    env: Mapping[str, str],
-    scratchpad: str | None,
-    session_id: str,
-) -> Verdict:
     verdict = _classify_bash_text(
         command, cwd=cwd, env=env, scratchpad=scratchpad, session_id=session_id
     )

@@ -4742,10 +4742,10 @@ def build_local_verifier_inspector(
             effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
 
         clean_env = child_environment(shell_policy)
+        from local_operator.tools.builtin import bash_c_argv
+
         proc = await asyncio.create_subprocess_exec(
-            shell_bin,
-            "-c",
-            command,
+            *bash_c_argv(shell_bin, command),
             cwd=str(cwd),
             env=clean_env,
             stdin=asyncio.subprocess.DEVNULL,

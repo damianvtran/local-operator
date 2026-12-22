@@ -2982,6 +2982,37 @@ def _non_wsl_bash_on_path() -> str | None:
     return None
 
 
+#: Shells whose ``-c`` text :func:`bash_c_argv` adjusts. By name, because a
+#: ``bash.shell`` set to ``pwsh.exe`` parses its command line the ordinary way.
+_MSYS_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+
+
+def bash_c_argv(shell: str, command: str) -> list[str]:
+    r"""The argv that makes ``shell`` run exactly ``command``.
+
+    Use it wherever model or user text goes to ``bash -c``. On POSIX it is just
+    ``[shell, "-c", command]``. Windows hands a program one command LINE, and
+    Git for Windows' runtime (MSYS) splits it by rules of its own, which are not
+    the ones :mod:`subprocess` quotes for:
+
+    * In a quoted argument ``\\`` stands for one backslash, so half of every
+      pair was lost: ``sed 's/x/\\/'`` ran as ``sed 's/x/\/'``. Each run is
+      doubled here, except one before a ``"`` or at the very end, which
+      ``subprocess`` doubles itself.
+    * An argument with no blank is not quoted at all, and then the runtime also
+      strips the script's own quotes and expands its globs. A leading blank,
+      which means nothing to bash, gets it quoted.
+
+    The legacy WSL launcher has other rules and is fed over stdin instead.
+    """
+    name = ntpath.splitext(ntpath.basename(shell))[0].lower()
+    if is_windows() and name in _MSYS_SHELL_NAMES and not _is_legacy_wsl_bash(shell):
+        if " " not in command and "\t" not in command:
+            command = " " + command
+        command = re.sub(r'(\\+)(?=[^"\\])', r"\1\1", command)
+    return [shell, "-c", command]
+
+
 def resolve_bash_shell(configured: str | None) -> str:
     """Pick the interpreter the ``bash`` tool spawns (#629).
 
@@ -6224,7 +6255,7 @@ async def execute_bash(
                 extra_keys.extend(str(name) for name in github_env)
             env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
-    shell_argv = [shell, "-s"] if wsl_stdin_transport else [shell, "-c", params.command]
+    shell_argv = [shell, "-s"] if wsl_stdin_transport else bash_c_argv(shell, params.command)
     if confinement is not None:
         cwd_denial = confinement.cwd_denial(cwd)
         if cwd_denial is not None:
