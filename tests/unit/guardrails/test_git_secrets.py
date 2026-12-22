@@ -871,6 +871,48 @@ def test_same_command_add_commit_releases_multiline_keyword_in_new_file(tmp_path
     assert check_git_secret_leak('git add new.py && git commit -m "add"', cwd=str(repo)) is None
 
 
+def test_same_command_add_commit_releases_keyword_added_to_existing_call(
+    tmp_path: Path,
+) -> None:
+    """An added keyword inside an unchanged call uses the final file's open call."""
+    repo = _init_repo(tmp_path / "existing_call")
+    app = repo / "app.py"
+    app.write_text("def f():\n    return call(\n        old,\n    )\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "add keyword"', cwd=str(repo))
+        is None
+    )
+
+
+def test_same_command_add_commit_masks_non_call_assignment_with_closed_call(
+    tmp_path: Path,
+) -> None:
+    """A real file's closed call must not inherit a false open call from diff lines."""
+    repo = _init_repo(tmp_path / "closed_call")
+    app = repo / "app.py"
+    app.write_text("old_call(\n)\nif enabled:\n    pass\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "new_call(\n)\nif enabled:\n    rk_" + "sec1=" + "local_" + "x,\n",
+        encoding="utf-8",
+    )
+    hit = check_git_secret_leak('git add app.py && git commit -m "change"', cwd=str(repo))
+    assert hit is not None
+    assert "app.py:" in hit[0]
+
+
 def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
     tmp_path: Path,
 ) -> None:

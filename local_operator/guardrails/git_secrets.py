@@ -44,7 +44,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1287,12 +1287,78 @@ def _collect_added_diff_lines(diff_bytes: bytes) -> list[tuple[str, int, str]]:
     return list(_iter_added_diff_lines(diff_bytes))
 
 
-def _scan_unified_diff(diff_bytes: bytes, findings: list[SecretFinding]) -> None:
+def _worktree_context_loader(base_dir: str) -> Callable[[str], list[str] | None]:
+    """Lazily read final worktree file lines for added-line context."""
+    cache: dict[str, list[str] | None] = {}
+
+    def load(rel_path: str) -> list[str] | None:
+        if rel_path not in cache:
+            cache[rel_path] = None
+            if not hostpath.leads_out(os.path.join(base_dir, rel_path)):
+                full = hostpath.host_file(os.path.join(base_dir, rel_path))
+                try:
+                    if full.is_file() and not full.is_symlink():
+                        with full.open("rb") as fh:
+                            data = fh.read(_MAX_UNTRACKED_FILE_BYTES)
+                        cache[rel_path] = data.decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    pass
+        return cache[rel_path]
+
+    return load
+
+
+def _index_context_loader(
+    action: _GitAction,
+    effective_cwd: str,
+    env: Mapping[str, str] | None,
+    failures: list[int],
+) -> Callable[[str], list[str] | None]:
+    """Lazily read staged (index) file lines for added-line context."""
+    cache: dict[str, list[str] | None] = {}
+
+    def load(rel_path: str) -> list[str] | None:
+        if rel_path not in cache:
+            raw = _run_git(
+                ["show", f":{rel_path}"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+                failures=failures,
+            )
+            cache[rel_path] = (
+                raw.decode("utf-8", errors="replace").splitlines() if raw is not None else None
+            )
+        return cache[rel_path]
+
+    return load
+
+
+def _scan_unified_diff(
+    diff_bytes: bytes,
+    findings: list[SecretFinding],
+    *,
+    context_loader: Callable[[str], list[str] | None] | None = None,
+) -> None:
     """Scan added lines in a unified or combined diff without exposing raw secret text."""
     seen: set[tuple[str, int | None, str]] = {(f.path, f.line, f.shape) for f in findings}
-    contexts: dict[str, str] = {}
+    file_lines: dict[str, list[str] | None] = {}
     for path, line_no, added_text in _iter_added_diff_lines(diff_bytes):
-        context = contexts.get(path, "")
+        context = ""
+        if (
+            context_loader is not None
+            and "=" in added_text
+            and redaction_shapes.has_shape_anchor(added_text)
+        ):
+            if path not in file_lines:
+                file_lines[path] = context_loader(path)
+            lines = file_lines[path]
+            if lines is not None and 1 <= line_no <= len(lines):
+                prior = "\n".join(lines[: line_no - 1])
+                if prior:
+                    prior += "\n"
+                context = prior[-_SCAN_CONTEXT_CHARS:]
         for shape in scan_line_for_secret_shapes(added_text, context=context):
             key = (path, line_no, shape)
             if key not in seen:
@@ -1300,7 +1366,6 @@ def _scan_unified_diff(diff_bytes: bytes, findings: list[SecretFinding]) -> None
                 findings.append(SecretFinding(path=path, line=line_no, shape=shape))
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return
-        contexts[path] = (context + added_text + "\n")[-_SCAN_CONTEXT_CHARS:]
 
 
 def _scan_filenames(name_bytes: bytes, findings: list[SecretFinding]) -> None:
@@ -2331,7 +2396,11 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 failures=failures,
             )
             if staged_diff:
-                _scan_unified_diff(staged_diff, findings)
+                _scan_unified_diff(
+                    staged_diff,
+                    findings,
+                    context_loader=_index_context_loader(action, effective_cwd, env, failures),
+                )
 
     # 2. ``git commit -a`` or preceding ``git add -A / . / -u`` in the same command:
     #    scan unstaged modifications to tracked files too.
@@ -2362,7 +2431,9 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 failures=failures,
             )
             if wt_diff:
-                _scan_unified_diff(wt_diff, findings)
+                _scan_unified_diff(
+                    wt_diff, findings, context_loader=_worktree_context_loader(effective_cwd)
+                )
 
     # 3. Preceding ``git add -A`` (repo-wide from top-level) or ``git add .``
     #    (from current working directory) in the same command: scan untracked
@@ -2481,7 +2552,9 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                         if len(findings) >= MAX_FINDINGS_REPORTED:
                             break
                 elif wt_diff:
-                    _scan_unified_diff(wt_diff, findings)
+                    _scan_unified_diff(
+                        wt_diff, findings, context_loader=_worktree_context_loader(effective_cwd)
+                    )
 
     if not findings:
         _refuse_missing_objects(action, effective_cwd, env, failures)
