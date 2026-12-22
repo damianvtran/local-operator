@@ -194,3 +194,93 @@ def test_serve_check_accepts_a_live_server_and_reaps_it(smoke, tmp_path: Path) -
     fake, pid_file = _fake_server(tmp_path, "persistent")
     _run_serve(smoke, fake, tmp_path)
     _assert_gone(int(pid_file.read_text()))
+
+
+def test_the_wheel_scan_names_a_module_that_was_not_packaged(smoke, tmp_path: Path) -> None:
+    """Function-local imports are the ones no entry-point import can check."""
+    package = tmp_path / "local_operator"
+    (package / "sub").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "sub" / "__init__.py").write_text("from local_operator.sub.kept import value\n")
+    (package / "sub" / "kept.py").write_text("value = 1\n")
+    (package / "user.py").write_text(textwrap.dedent("""
+        from typing import TYPE_CHECKING
+        if TYPE_CHECKING:
+            from local_operator.types_only import T
+        try:
+            import local_operator.optional
+        except ImportError:
+            pass
+        def use():
+            from local_operator.sub import kept, value
+            from local_operator.sub import dropped
+            from .sub.dropped_too import thing
+        """))
+    missing = smoke["missing_import_targets"](package)
+    assert missing == [
+        "local_operator/user.py:11: local_operator.sub.dropped",
+        "local_operator/user.py:12: local_operator.sub.dropped_too",
+    ]
+
+
+def test_the_wheel_scan_reads_what_a_lazy_init_exports(smoke, tmp_path: Path) -> None:
+    """F2 (review round 1): ``__getattr__`` serves only its export table.
+
+    The reproduction was ``providers/__init__.py``'s shape: an ``_EXPORTS`` dict of
+    class re-exports plus ``__getattr__``. Treating any ``__getattr__`` as serving
+    every name exempted ``from local_operator.providers import <submodule>`` even
+    when the submodule was absent, so a wheel missing it passed the scan.
+    """
+    package = tmp_path / "local_operator"
+    (package / "lazy").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "lazy" / "__init__.py").write_text(textwrap.dedent("""
+        import importlib
+        from typing import Any
+
+        _EXPORTS: dict[str, str] = {
+            **dict.fromkeys(("Exported", "AlsoExported"), "module_a"),
+        }
+
+        def __getattr__(name: str) -> Any:
+            submodule = _EXPORTS.get(name)
+            if submodule is None:
+                raise AttributeError(name)
+            return getattr(importlib.import_module(f"{__name__}.{submodule}"), name)
+    """))
+    (package / "lazy" / "module_a.py").write_text("Exported = 1\nAlsoExported = 2\n")
+    (package / "lazy" / "present_sub.py").write_text("x = 1\n")
+    (package / "user.py").write_text(textwrap.dedent("""
+        from local_operator.lazy import Exported
+        from local_operator.lazy import present_sub
+        from local_operator.lazy import missing_sub
+    """))
+    missing = smoke["missing_import_targets"](package)
+    assert missing == ["local_operator/user.py:4: local_operator.lazy.missing_sub"]
+
+
+def test_the_wheel_scan_keeps_a_dynamic_getattr_package_unknown(smoke, tmp_path: Path) -> None:
+    """Only a genuinely dynamic ``__getattr__`` leaves its package unknown."""
+    package = tmp_path / "local_operator"
+    (package / "dynamic").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "dynamic" / "__init__.py").write_text(textwrap.dedent("""
+        from importlib import import_module
+
+        def __getattr__(name: str):
+            return import_module(f"{__name__}.{name}")
+    """))
+    (package / "user.py").write_text(textwrap.dedent("""
+        from local_operator.dynamic import computed
+    """))
+    assert smoke["missing_import_targets"](package) == []
+
+
+def test_the_wheel_scan_refuses_an_empty_or_absent_package_tree(smoke, tmp_path: Path) -> None:
+    """F2: an empty/absent package dir used to scan to ``[]`` and read as clean."""
+    with pytest.raises(smoke["SmokeError"], match="no Python files"):
+        smoke["missing_import_targets"](tmp_path / "local_operator")
+    empty = tmp_path / "empty_pkg"
+    empty.mkdir()
+    with pytest.raises(smoke["SmokeError"], match="no Python files"):
+        smoke["missing_import_targets"](empty / "local_operator")

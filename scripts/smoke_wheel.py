@@ -67,7 +67,9 @@ passing vacuously.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
+import functools
 import json
 import os
 import re
@@ -82,6 +84,7 @@ import urllib.error
 import urllib.request
 import venv
 from pathlib import Path
+from typing import Any, cast
 
 INDEX_URL = "https://pypi.org/simple"
 DEFAULT_SERVER_TIMEOUT = 90
@@ -352,6 +355,343 @@ def _resolved_version(python: Path, env: dict[str, str], cwd: Path) -> str:
     return proc.stdout.strip().splitlines()[-1]
 
 
+def _is_optional_import_guard(node: ast.Try) -> bool:
+    """Does this ``try`` say, by name, that a failed import is expected?"""
+    caught = [
+        name
+        for handler in node.handlers
+        if handler.type is not None
+        for name in ast.walk(handler.type)
+        if isinstance(name, ast.Name)
+    ]
+    return any(name.id in ("ImportError", "ModuleNotFoundError") for name in caught)
+
+
+_UNRESOLVED = object()
+
+
+class _UnknownExport(Exception):
+    """An export table the scanner cannot read without importing the package."""
+
+
+def _as_export_collection(value: object) -> list[object]:
+    if isinstance(value, dict):
+        return list(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return list(value)
+    raise _UnknownExport("not a collection")
+
+
+def _static_export_value(node: ast.AST, env: dict[str, object]) -> object:
+    """Evaluate the constant expressions a lazy-export table is built from.
+
+    Only literals, names bound earlier in the same module, ``dict.fromkeys``,
+    ``frozenset``/``set``/``tuple``/``list``/``sorted``, ``+`` and ``**`` unpacking:
+    the shapes the packages here use for ``_EXPORTS``-style maps. Anything else — a
+    call into the package's own code, an attribute read — raises :class:`_UnknownExport`
+    so the caller treats that table as unreadable rather than guessing at its names.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        value = env.get(node.id, _UNRESOLVED)
+        if value is _UNRESOLVED:
+            raise _UnknownExport(node.id)
+        return value
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items: list[object] = []
+        for element in node.elts:
+            if isinstance(element, ast.Starred):
+                items.extend(_as_export_collection(_static_export_value(element.value, env)))
+            else:
+                items.append(_static_export_value(element, env))
+        if isinstance(node, ast.List):
+            return items
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        return set(items)
+    if isinstance(node, ast.Dict):
+        merged: dict[object, object] = {}
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                unpacked = _static_export_value(value, env)
+                if not isinstance(unpacked, dict):
+                    raise _UnknownExport("unpacking a non-dict")
+                merged.update(unpacked)
+            else:
+                merged[_static_export_value(key, env)] = _static_export_value(value, env)
+        return merged
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_export_value(node.left, env)
+        right = _static_export_value(node.right, env)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        return [*_as_export_collection(left), *_as_export_collection(right)]
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in {
+            "frozenset",
+            "set",
+            "tuple",
+            "list",
+            "sorted",
+        }:
+            items = (
+                _as_export_collection(_static_export_value(node.args[0], env)) if node.args else []
+            )
+            if func.id == "frozenset":
+                return frozenset(items)
+            if func.id == "set":
+                return set(items)
+            if func.id == "tuple":
+                return tuple(items)
+            if func.id == "list":
+                return items
+            try:
+                # The values are compared with ``<`` at runtime and a TypeError
+                # makes the table unknown below; the cast only tells the checker
+                # that this is the heterogeneous list ``sorted`` is being asked to
+                # order.
+                return sorted(cast("list[Any]", items))
+            except TypeError as exc:
+                raise _UnknownExport("unsortable table") from exc
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "fromkeys"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "dict"
+            and node.args
+        ):
+            return dict.fromkeys(_as_export_collection(_static_export_value(node.args[0], env)))
+    raise _UnknownExport(type(node).__name__)
+
+
+def _module_export_constants(tree: ast.Module) -> dict[str, object]:
+    """Module-level names whose values can be read without running the module."""
+    env: dict[str, object] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets: list[ast.expr] = list(statement.targets)
+            value = statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets = [statement.target]
+            value = statement.value
+        else:
+            continue
+        try:
+            evaluated: object = _static_export_value(value, env)
+        except _UnknownExport:
+            evaluated = _UNRESOLVED
+        for target in targets:
+            if isinstance(target, ast.Name):
+                env[target.id] = evaluated
+    return env
+
+
+def _safe_static(node: ast.AST, env: dict[str, object]) -> object:
+    try:
+        return _static_export_value(node, env)
+    except _UnknownExport:
+        return _UNRESOLVED
+
+
+def _getattr_served_names(tree: ast.Module, env: dict[str, object]) -> set[str] | None:
+    """The names a PEP 562 ``__getattr__`` dispatches to, or ``None`` if dynamic.
+
+    Reads the export tables it branches on: ``EXPORTS.get(name)``, ``EXPORTS[name]``,
+    ``name == "x"``, ``name in {...}`` and ``name in _NAMES``. A function with no
+    readable source of names — or one that branches on something this cannot
+    evaluate, or computes a name from a method call on ``name`` — serves unknown
+    names, and the caller must keep treating that one package as unknown rather
+    than exempting nothing or exempting everything.
+    """
+    function = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"
+        ),
+        None,
+    )
+    if function is None or not function.args.args:
+        return None
+    parameter = function.args.args[0].arg
+    served: set[str] = set()
+    for node in ast.walk(function):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == parameter
+            and not isinstance(node.ctx, ast.Load)
+        ):
+            return None
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == parameter
+        ):
+            if len(node.ops) != 1:
+                return None
+            op, comparator = node.ops[0], node.comparators[0]
+            if isinstance(op, ast.Eq):
+                value = _safe_static(comparator, env)
+                if not isinstance(value, str):
+                    return None
+                served.add(value)
+            elif isinstance(op, ast.In):
+                table = _safe_static(comparator, env)
+                if not isinstance(table, (dict, list, tuple, set, frozenset)):
+                    return None
+                served.update(item for item in table if isinstance(item, str))
+            elif isinstance(op, (ast.NotEq, ast.NotIn)):
+                continue
+            else:
+                return None
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == parameter
+            ):
+                return None
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "get"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == parameter
+            ):
+                table = _safe_static(func.value, env)
+                if not isinstance(table, dict):
+                    return None
+                served.update(key for key in table if isinstance(key, str))
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Load)
+            and isinstance(node.slice, ast.Name)
+            and node.slice.id == parameter
+        ):
+            # ``EXPORTS[name]`` is a dispatch table; ``globals()[name]`` is the
+            # function caching what a static branch above resolved (not a source
+            # of names on its own — a bare ``return globals()[name]`` leaves
+            # ``served`` empty and reads as dynamic below).
+            table = _safe_static(node.value, env)
+            if isinstance(table, dict):
+                served.update(key for key in table if isinstance(key, str))
+        elif (
+            isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == parameter
+        ):
+            return None
+    return served or None
+
+
+def missing_import_targets(package: Path) -> list[str]:
+    """Modules of its own that the installed package imports but does not contain.
+
+    WHY STATIC. Nearly all first-party imports here are function-local, so importing
+    the entry points proves nothing about them: a module left out of the wheel would
+    pass every other step and fail in front of a user, on first use. Pyright resolves
+    the same imports, but against the SOURCE tree, which has the file whether or not
+    it was packaged.
+
+    ``from package import name`` counts as a module when ``name`` is neither bound in
+    that package's ``__init__`` nor served by its ``__getattr__``: that is the form
+    whose failure reads "cannot import name". What ``__getattr__`` serves is read
+    from the export table it branches on (``_EXPORTS``-style mappings and name sets),
+    not assumed to be every name: packages here reach submodules as ``from
+    local_operator.providers import shared_catalogue``, and a scanner that exempted
+    any name for the mere presence of ``__getattr__`` missed exactly those. Only a
+    genuinely dynamic ``__getattr__`` (nothing statically readable) leaves its
+    package unknown. An import under a ``TYPE_CHECKING`` block never runs, and one
+    inside ``except ImportError`` is optional by its own account; a broad ``except
+    Exception`` is NOT taken as that, because it usually guards the work and would
+    hide exactly the omission this looks for.
+
+    Fails loudly on a package tree with no Python files: an empty or absent path
+    would otherwise scan to ``[]`` and read as a clean bill of health.
+    """
+    files = sorted(package.rglob("*.py")) if package.is_dir() else []
+    if not files:
+        raise SmokeError(f"no Python files under {package}: refusing to report a clean scan")
+    root = package.name
+    bound: dict[Path, set[str] | None] = {}
+
+    @functools.cache
+    def locate(dotted: str) -> Path | None:
+        base = package.parent.joinpath(*dotted.split("."))
+        if (base / "__init__.py").is_file():
+            return base
+        # A module beats a bare directory of the same name, as it does for Python:
+        # ``i18n/catalogues.py`` sits beside the data directory ``i18n/catalogues``.
+        modules = [base.with_name(base.name + ".py"), *base.parent.glob(f"{base.name}.*.so")]
+        return next((path for path in modules if path.is_file()), base if base.is_dir() else None)
+
+    def names_in(directory: Path) -> set[str] | None:
+        """What a package's ``__init__`` binds or serves; ``None`` when it decides at runtime."""
+        if directory not in bound:
+            init = directory / "__init__.py"
+            tree = ast.parse(init.read_bytes()) if init.is_file() else ast.Module([], [])
+            names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    names.update((a.asname or a.name).split(".")[0] for a in node.names)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    names.add(node.id)
+            if "*" in names:
+                # A star import binds whatever its source exports: unknowable statically.
+                bound[directory] = None
+            elif "__getattr__" in names:
+                served = _getattr_served_names(tree, _module_export_constants(tree))
+                bound[directory] = None if served is None else names | served
+            else:
+                bound[directory] = names
+        return bound[directory]
+
+    def targets(node: ast.Import | ast.ImportFrom, module: str, is_package: bool) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names if a.name.split(".")[0] == root]
+        source = node.module or ""
+        if node.level:
+            parts = module.split(".")
+            parts = parts[: len(parts) - node.level + is_package]
+            source = ".".join([*parts, *([source] if source else [])])
+        if source.split(".")[0] != root:
+            return []
+        found = locate(source)
+        if found is None or not found.is_dir():
+            return [source]
+        names = names_in(found)
+        if names is None:
+            return []
+        return [f"{source}.{a.name}" for a in node.names if a.name not in names and a.name != "*"]
+
+    missing: list[str] = []
+    for path in files:
+        relative = path.relative_to(package.parent)
+        is_package = path.name == "__init__.py"
+        module = ".".join(relative.parent.parts if is_package else relative.with_suffix("").parts)
+        pending: list[ast.AST] = [ast.parse(path.read_bytes(), str(relative))]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                missing += [
+                    f"{relative}:{node.lineno}: {target}"
+                    for target in targets(node, module, is_package)
+                    if locate(target) is None
+                ]
+            elif isinstance(node, ast.Try) and _is_optional_import_guard(node):
+                pending += [*node.handlers, *node.orelse, *node.finalbody]
+            elif isinstance(node, ast.If) and "TYPE_CHECKING" in ast.dump(node.test):
+                pending += node.orelse
+            else:
+                pending += ast.iter_child_nodes(node)
+    return sorted(missing)
+
+
 def _import_check(
     python: Path, code: str, label: str, env: dict[str, str], cwd: Path
 ) -> subprocess.CompletedProcess[str]:
@@ -611,6 +951,15 @@ def _run_checks(args: argparse.Namespace, root: Path) -> None:
             f"site-packages:\n{imported.stdout.strip()}"
         )
     _step("import-base", True, imported.stdout.strip())
+
+    # STEP 3b - every module of its own that the wheel imports is IN the wheel.
+    missing = missing_import_targets(purelib / "local_operator")
+    if missing:
+        _step("import-targets", False, f"{len(missing)} missing")
+        raise SmokeError(
+            "the wheel imports modules it does not contain:\n" + "\n".join(missing[:40])
+        )
+    _step("import-targets", True, "every first-party import resolves in the wheel")
 
     # STEP 4 - the console script reports the version the artifact carries.
     version = _run(

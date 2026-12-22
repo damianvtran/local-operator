@@ -475,3 +475,22 @@ def test_mobile_library_forwards_and_validates_scope(library: Any) -> None:
 
     bad_resp = client.get("/api/library/assets?scope=bogus")
     assert bad_resp.status_code == 422, bad_resp.text
+
+
+def test_capability_probes_read_a_gone_install_as_absent(monkeypatch) -> None:
+    """F5 (review round 1): ``find_spec`` raises when the loaded install is gone.
+
+    ``loaded_tree.TreeWatch`` sits on ``sys.meta_path`` and raises ``LoadedTreeGone``
+    (a ``ModuleNotFoundError``) for submodule probes too, so ``is_available()`` /
+    ``librarian_available()`` used to crash the capability route instead of
+    answering False on a removed install.
+    """
+    from local_operator import loaded_tree
+    from local_operator.mobile import library as mobile_library
+
+    def gone(name, *args, **kwargs):
+        raise loaded_tree.LoadedTreeGone(name, "This session is moving.", moving=True)
+
+    monkeypatch.setattr(mobile_library.importlib.util, "find_spec", gone)
+    assert mobile_library.is_available() is False
+    assert mobile_library.librarian_available() is False

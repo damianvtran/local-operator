@@ -1091,3 +1091,29 @@ def test_cli_allow_version_only_pyproject_reads_real_git_diff(tmp_path: Path) ->
         line.split("=", 1) for line in gh_out_strict.read_text().splitlines() if "=" in line
     )
     assert strict_map["tier"] == "3b" and strict_map["lane"] == "full"
+
+
+def test_loaded_tree_change_arms_the_lost_install_e2e_and_packaging(tmp_path: Path) -> None:
+    """F6 (review round 1): the import-system finder is the lost-install path.
+
+    A PR touching only ``local_operator/loaded_tree.py`` planned Tier 2 with
+    ``e2e=skip`` and ``packaging=False``, so neither the runtime-refresh e2e nor
+    the wheel import scan would run for the one module that implements the fix.
+    """
+    from scripts import ci_scope
+
+    repo = _make_repo(tmp_path)
+    _write(repo, "local_operator/loaded_tree.py", "X = 1\n")
+    _write(repo, "tests/unit/test_loaded_tree.py", "def test_lt():\n    assert True\n")
+    _write(repo, "tests/e2e/test_runtime_refresh_e2e.py", "def test_rr():\n    assert True\n")
+    p = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/loaded_tree.py"],
+    )
+    assert p.tier == "2", p.reason
+    assert p.run_e2e is True and p.e2e_mode == "smoke", p.reason
+    assert "tests/e2e/test_runtime_refresh_e2e.py" in p.e2e_targets
+    assert "tests/unit/test_loaded_tree.py" in p.unit_shards[0]
+    assert ci_scope.flags_for(["python"], ["local_operator/loaded_tree.py"], False)["packaging"]

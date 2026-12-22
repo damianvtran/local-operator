@@ -1,0 +1,4 @@
+{
+  "session.loaded_install.moving": "Esta sesión está pasando a la versión actual de Local Operator. El trabajo en curso continuará allí. Si acabas de ejecutar un comando, inténtalo de nuevo en un momento.",
+  "session.loaded_install.missing": "Se eliminaron los archivos desde los que se ejecutaba esta sesión y no se encontró ninguna versión instalada de Local Operator a la que pasar. Reinstala Local Operator y vuelve a intentarlo."
+}

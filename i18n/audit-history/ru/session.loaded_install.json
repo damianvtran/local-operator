@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "session.loaded_install",
+  "history_sha256": "459b1cf06106dfe016b1a59023b96fa937c5c71b9cf36ca11e3072c87787230f",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "714ce2b7817343d0dc6e827134711eaee93d98a70c51e83a184a297879a3308e",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "вы register; сессия/версия/команда; переходит matches cli.refresh_help; impersonal не найдено per guide. 2/2 keys, no placeholders, renders alone and after a prefix."
+    }
+  ]
+}

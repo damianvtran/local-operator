@@ -1689,7 +1689,11 @@ def _install_probe(prefix: Path) -> list[str]:
         text=True,
         timeout=300,
         cwd="/tmp",
-        env={k: v for k, v in os.environ.items() if not k.startswith("CMUX_")},
+        env={
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("CMUX_") and k != "PYTHONPATH"  # as _armed_child_env
+        },
     )
     return (probe.stdout + probe.stderr).strip().splitlines()
 
@@ -1705,70 +1709,106 @@ def _armed_child_env(config_dir: Path, session_id: str) -> dict[str, str]:
     """
     env = _child_env(config_dir, config_dir, session_id)
     env.pop("LOP_BUILD_PREFIX", None)
+    # A developer who runs this file against a worktree does it with PYTHONPATH,
+    # and that precedes site-packages: the child would load the WORKTREE, and
+    # removing its install would remove nothing it uses.
+    env.pop("PYTHONPATH", None)
     return env
 
 
+def _spawn_armed(
+    prefix: Path, cwd: Path, env: dict[str, str]
+) -> tuple[subprocess.Popen[bytes], Path]:
+    """Boot a runtime from a non-editable install. ``(child, stderr path)``.
+
+    The child's stderr goes to a test-owned FILE instead of DEVNULL so a red
+    cell can quote its tail (the CI failure left nothing to read). Neither is
+    a tty, so the child sees the same kind of stream; the parent's handle is
+    closed right after the spawn and only read back in a failure message.
+    """
+    stderr_path = cwd / f"{prefix.parents[2].name}-child-stderr.log"
+    with stderr_path.open("wb") as stderr_file:
+        child = subprocess.Popen(
+            [str(prefix / "bin" / "python"), "-m", "local_operator.session.runtime.process"],
+            env=env,
+            # cwd set to a directory with no package in it, and that matters more
+            # than it looks: ``-m`` puts the cwd first on ``sys.path``, so running
+            # this child from the checkout would import the WORKTREE's
+            # ``local_operator`` instead of the install under test — and the tree
+            # the cell removes could never be the loaded one.
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+            start_new_session=True,
+        )
+    return child, stderr_path
+
+
+async def _wait_for_parked_tool(pid: int, config: Path, session_id: str, stderr_path: Path) -> None:
+    """Return once the turn's bash tool is really running under ``pid``."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if _parked_sleep_pids(pid, ARMED_HOLD_S):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(
+        "the turn never reached its bash tool: "
+        + _completion_attention_report(config, session_id, stderr_path)
+    )
+
+
 @pytest.mark.asyncio
-async def test_the_armed_probe_drains_and_exits_when_the_loaded_tree_vanishes(
+async def test_a_busy_session_moves_on_when_its_install_vanishes(
     headless_tui_env: Path, tmp_path: Path
 ) -> None:
-    """Q-1's pin on the ARMED path: the drain must COMPLETE, not merely latch.
+    """The install a BUSY session runs from is removed: it moves, and its work goes on.
 
-    ``uv tool install --force`` removes the old distribution before writing the
-    new one, so a window in production exists in which a runtime's loaded tree
-    is absent. This cell reproduces that window for real — a non-editable
-    install of this tree, booted from its own interpreter, with the package
-    directory deleted mid-turn — and asserts what a user can see: the runtime
-    announces the handover while its turn is STILL running, the turn finishes
-    (nothing aborted, no cut-off vocabulary), and the process EXITS.
+    2026-12-21, on the operator's machine: a turn ended with ``No module named
+    'local_operator.providers.recovery_probe'`` and a model switch was refused the same
+    way, because most imports here are function-local and the install was gone by the
+    time they ran. NOTHING IS WARMED FIRST, and that is the point of the cell. Its
+    predecessor completed a turn before removing the tree, to dodge exactly that error,
+    which made the one defect a user could see look like a race in the test.
 
-    That last assertion is the pin. On the head QA measured, the drain latched
-    and the process never exited: ``may_refresh`` reached its warm-window term
-    through a function-local import of ``session.runtime.process`` — which this
-    child runs as ``__main__``, so the import was answered from DISK, gone, and
-    raised ``ImportError``; ``process._idle_for_refresh`` reads a failing
-    predicate as "not idle", so ``begin_retire``/``_clean_exit`` were unreachable
-    for as long as the tree stayed gone and the session was refused forever
-    while its lease kept any successor from booting.
+    It also holds Q-1's pin on the armed path: the drain must COMPLETE, not only latch.
+    A departure that needs a module from the missing install wedges the session or
+    skips its own teardown, so no import may fail once the exit has begun.
     """
+    from local_operator.i18n.keys import session_loaded_install as copy
+    from local_operator.i18n.messages import render_resolved
     from local_operator.session.attached import AttachedSession
+    from local_operator.session.bulk_resume import DEFAULT_RESUME_MESSAGE
 
     config = headless_tui_env
-    session_id = "refresharmed1"
+    session_id = "refreshgone1"
     _seed(config, session_id)
     (config / "config.yml").write_text(
         "values:\n  hosting: test\n  model_name: mock\n  tool_approval_mode: auto\n",
         encoding="utf-8",
     )
-    prefix, tree = _noneditable_install(tmp_path, stamp=OLD_MARKER)
-    probe = _install_probe(prefix)
+    loaded, _ = _noneditable_install(tmp_path / "loaded", stamp=OLD_MARKER)
+    current, _ = _noneditable_install(tmp_path / "current", stamp=NEW_MARKER)
+    probe = _install_probe(loaded)
     assert probe, "the install probe printed nothing"
-    assert str(prefix) in probe[0], f"the child imports something else: {probe}"
+    assert str(loaded) in probe[0], f"the child imports something else: {probe}"
     assert "UV_TOOL" in probe[1], f"install_kind is not UV_TOOL: {probe}"
     assert probe[2] == "True", f"the probe is not armed: {probe}"
-
-    # The child's stderr goes to a test-owned FILE instead of DEVNULL so a red
-    # cell can quote its tail (the CI failure left nothing to read). Neither is
-    # a tty, so the child sees the same kind of stream; the parent's handle is
-    # closed right after the spawn and only read back in a failure message.
-    stderr_path = tmp_path / "armed-child-stderr.log"
-    stderr_file = stderr_path.open("wb")
-    child = subprocess.Popen(
-        [str(prefix / "bin" / "python"), "-m", "local_operator.session.runtime.process"],
-        env=_armed_child_env(config, session_id),
-        # cwd set to a directory with no package in it, and that matters more
-        # than it looks: ``-m`` puts the cwd first on ``sys.path``, so running
-        # this child from the checkout would import the WORKTREE's
-        # ``local_operator`` instead of the install under test — and the tree
-        # this cell removes could never be the loaded one.
-        cwd=str(tmp_path),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=stderr_file,
-        start_new_session=True,
-    )
-    stderr_file.close()
+    # The install pointer: on the loaded install until that one is replaced.
+    pointer = tmp_path / "pointer"
+    pointer.symlink_to(loaded)
+    env = _armed_child_env(config, session_id) | {"LOP_INSTALL_ROOT": str(pointer)}
+    child, stderr_path = _spawn_armed(loaded, tmp_path, env)
+    children = [child]
     transcript = config / "sessions" / session_id / "transcript.jsonl"
+
+    def explain(what: str) -> str:
+        return (
+            f"{what}\n"
+            + chr(10).join(_runtime_log_lines()[-30:])
+            + _completion_attention_report(config, session_id, stderr_path)
+        )
+
     viewer = None
     try:
         record = await _wait_for_record(config, session_id)
@@ -1776,151 +1816,75 @@ async def test_the_armed_probe_drains_and_exits_when_the_loaded_tree_vanishes(
         viewer = await AttachedSession.connect(
             record, session_id, config_dir=config, takeover_factory=_never_take_over
         )
-        await viewer.prompt("warm the turn's module path")
-        # WARM THE PRELUDE FIRST, then delete. A turn's prelude imports its
-        # classifier's module from DISK on the first provider request
-        # (a function-local import in ``configure.py``), while
-        # ``frontend_state`` says ``streaming`` from the moment the turn is
-        # ADMITTED — before that request. Deleting in that gap kills the turn
-        # with ``No module named 'local_operator.model.effort_classifier'``,
-        # which has nothing to do with the drain: QA round 3 measured the margin
-        # at 0.03 s and reproduced the failure deterministically 30 ms earlier,
-        # which is why this cell went red once on a loaded runner. One completed
-        # turn puts that module in the child's ``sys.modules``, so the tree this
-        # cell removes is no longer on the path a live turn needs. Readiness,
-        # not a retry (QA round 3; review round 3, MINOR 1) — and the wait is on
-        # the turn's own durable COMPLETION rather than on ``streaming``, which
-        # is a reading the submit has not yet flipped when this line runs.
-        # ... and the wait is on the turn's own durable COMPLETION row, not on
-        # the reply text and not on ``streaming``: the reply landing does not
-        # mean the turn is over, and the first CI run of this cell failed
-        # exactly there — the prompt below arrived while the warm-up turn was
-        # still live, was taken as a STEER into it, and no second turn ever
-        # opened. A completion row is the turn's own record that it is over.
-        warm_deadline = time.monotonic() + 120
-        while time.monotonic() < warm_deadline:
-            if any(
-                row.get("kind") == "complete" for row in _completion_attention(config, session_id)
-            ):
-                break
-            await asyncio.sleep(0.05)
-        else:
-            raise AssertionError("the warm-up turn never completed")
-
         await viewer.prompt(f"please [bash:{ARMED_HOLD_S}]")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            state = getattr(viewer, "frontend_state", None)
-            if state is not None and getattr(state, "streaming", False):
-                break
-            await asyncio.sleep(0.05)
-        else:
-            raise AssertionError("the runtime never started the turn")
+        await _wait_for_parked_tool(pid, config, session_id, stderr_path)
 
-        # WAIT UNTIL THE BASH TOOL IS RUNNING, THEN DELETE -- ``streaming`` is
-        # not that moment. It flips when the turn is ADMITTED; the tool call
-        # that this cell parks the turn in is dispatched later (a provider
-        # request, then the guardrail check, then the spawn), and each of those
-        # touches modules on disk. Delete in that gap and the dispatch fails in
-        # microseconds -- "aborted", or "BLOCKED by guardrail ... the safety check
-        # failed" -- the turn completes with no tool ever having run, and the
-        # latch assertion below reports "completion rows: complete, complete".
-        # That was CI's failure (runs 43082470360, 43135142485): the gap is
-        # ~ms on an idle box and stretches with runner load, while the old
-        # cell's rmtree was timed against ``streaming`` alone. A live
-        # ``sleep`` under THIS runtime is the observable that the dispatch is
-        # behind us, so the deletion now lands on a turn that is genuinely
-        # parked in its tool, which is the situation the cell claims to test.
-        # (``AttachedSession`` publishes no per-tool state to wait on instead.)
+        flipped = tmp_path / "pointer.next"
+        flipped.symlink_to(current)
+        flipped.replace(pointer)
+        shutil.rmtree(loaded)  # the whole install, metadata included, as a prune does
+
+        # (a) A USER COMMAND is answered in plain words.
+        client = viewer._client
+        assert client is not None
+        with pytest.raises(RuntimeError) as refused:
+            await client.set_model("test", "mock2")
+        assert str(refused.value) == render_resolved(copy.moving())
+
+        # (b) That failure starts the move, while the turn is still running.
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            if _parked_sleep_pids(pid, ARMED_HOLD_S):
-                break
-            await asyncio.sleep(0.05)
-        else:
-            raise AssertionError(
-                "the turn never reached its bash tool: "
-                + _completion_attention_report(config, session_id, stderr_path)
-            )
-
-        shutil.rmtree(tree)  # what `uv tool install --force` does first
-
-        # (a) It announces the handover, while the turn is still live.
-        deadline = time.monotonic() + 60
-        drain_lines: list[str] = []
-        while time.monotonic() < deadline:
-            drain_lines = [
-                line for line in _lines_for_pid(pid) if "no new work will be admitted" in line
-            ]
-            if drain_lines:
+            if any("no new work will be admitted" in line for line in _lines_for_pid(pid)):
                 break
             await asyncio.sleep(0.1)
-        assert drain_lines, f"never drained:\n{chr(10).join(_runtime_log_lines()[-30:])}" + (
-            armed_probe_diagnostics.evidence(transcript, stderr_path)
-        )
-        assert "loaded module tree is gone" in drain_lines[0], drain_lines[0]
-        assert getattr(
-            viewer.frontend_state, "streaming", False
-        ), "the latch must land while the turn is STILL running — " + _completion_attention_report(
-            config, session_id, stderr_path
-        )
+        else:
+            raise AssertionError(explain("the runtime never committed to leaving"))
+        assert _parked_sleep_pids(pid, ARMED_HOLD_S), explain("the drain cut the running step")
 
-        # THE TURN IS HELD OPEN UNTIL HERE, NOT FOR A FIXED TIME. The tool parks
-        # for ARMED_HOLD_S (the mock's cap), far past the latch, so "the latch
-        # landed while the turn was still running" cannot be lost to a slow
-        # probe tick; the cell ends the park itself now that the latch is
-        # observed and the assertion above has passed. Without it a loaded
-        # runner could finish a fixed 12 s turn before a 5 s probe fired twice.
-        assert _release_parked_sleep(pid, ARMED_HOLD_S), (
-            "the parked bash tool vanished before the cell could release it: "
-            + _completion_attention_report(config, session_id, stderr_path)
-        )
-
-        # (b) It EXITS — the Q-1 pin. On the wedged head this loop timed out with
-        # the process still resident, holding the session's lease.
+        # (c) The turn stops at its step boundary and the process EXITS.
+        assert _release_parked_sleep(pid, ARMED_HOLD_S), explain("the parked tool vanished")
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline and _alive(child):
             await asyncio.sleep(0.2)
-        assert not _alive(child), (
-            "the drain latched and the runtime NEVER exited:\n"
-            + chr(10).join(_lines_for_pid(pid)[-10:])
-            + armed_probe_diagnostics.evidence(transcript, stderr_path)
-        )
-        assert child.returncode == 0, f"the runtime exited {child.returncode}, not cleanly" + (
-            armed_probe_diagnostics.evidence(transcript, stderr_path)
-        )
+        assert not _alive(child), explain("the drain latched and the runtime NEVER exited")
+        assert child.returncode == 0, explain(f"the runtime exited {child.returncode}")
+        log = _runtime_log_lines()
+        leaving = next(i for i, line in enumerate(log) if "exiting cleanly" in line)
+        needed = [line for line in log[leaving:] if "import of" in line and "failed" in line]
+        assert not needed, f"leaving needed the missing install: {needed}"
 
-        # (c) Nothing in flight was aborted: the turn's own reply is durable.
-        durable = (config / "sessions" / session_id / "transcript.jsonl").read_text(
-            encoding="utf-8", errors="replace"
-        )
-        assert "Hello from the mock provider!" in durable, "the live turn never completed"
-        # ... and the session recorded that turn as COMPLETE, which is the
-        # durable equivalent of the viewer's cut-off vocabulary. A drain that
-        # aborted the turn writes an ERROR attention row for it, so the kind is
-        # the assertion. Both turns are covered: the warm-up one above finished
-        # before the deletion, and an error row from EITHER is the drain cutting
-        # a turn off.
-        attention = _completion_attention(config, session_id)
-        assert attention, f"no completion was recorded at all:\n{durable[-2000:]}"
-        assert [row for row in attention if row.get("kind") == "error"] == [], (
-            "the drain cut the turn off:\n"
-            + json.dumps(armed_probe_diagnostics.redacted_rows(attention), indent=2)
-            + armed_probe_diagnostics.evidence(transcript, stderr_path)
-        )
-        assert any(row.get("kind") == "complete" for row in attention), attention
+        # (d) What the user was working on continues on the current install.
+        await viewer.dispose()
+        viewer = None
+        successor, stderr_path = _spawn_armed(current, tmp_path, env)
+        children.append(successor)
+        deadline = time.monotonic() + 180
+        kinds: list[Any] = []
+        while time.monotonic() < deadline and "complete" not in kinds:
+            await asyncio.sleep(0.2)
+            kinds = [row.get("kind") for row in _completion_attention(config, session_id)]
+        assert kinds == ["retired", "complete"], explain(f"turn outcomes were {kinds}")
+        durable = transcript.read_text(encoding="utf-8", errors="replace")
+        assert durable.count(DEFAULT_RESUME_MESSAGE) == 1, durable[-2000:]
+        assert "Hello from the mock provider!" in durable, durable[-2000:]
+        for raw in ("No module named", "cannot import name", "LoadedTreeGone"):
+            assert raw not in durable, f"{raw!r} reached the conversation"
     finally:
         if viewer is not None:
             try:
                 await viewer.dispose()
             except Exception:  # noqa: BLE001
                 pass
-        for other in {child.pid, *(int(r.pid) for r, _ in registry.scan(config))}:
+        for other in {
+            *(proc.pid for proc in children),
+            *(int(r.pid) for r, _ in registry.scan(config)),
+        }:
             try:
                 os.kill(other, 9)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
-        try:
-            child.wait(timeout=10)
-        except subprocess.TimeoutExpired:  # pragma: no cover — the kill above reaps it
-            pass
+        for proc in children:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # pragma: no cover — the kill above reaps it
+                pass

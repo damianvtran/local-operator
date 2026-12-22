@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "session.loaded_install",
+  "history_sha256": "1dc14b143ffd9b01e34f33ef544e9fc703dd1cdbefe6630db4607056ff12c1c6",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "6fb93c8555d6da01fc23938c6e7116e9fa65d915a362095351cee9450830a744",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "आप register; सत्र/संस्करण/कमांड; danda, nukta kept (फ़ाइलों, आज़माएँ); product name Latin. NIT: moving आज़माएँ vs missing कोशिश करें for 'try again' — accepted, both in corpus. 2/2 keys."
+    }
+  ]
+}

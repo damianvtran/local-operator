@@ -292,6 +292,9 @@ PACKAGING_PYTHON_FILES: frozenset[str] = frozenset(
         "local_operator/cli.py",
         "local_operator/paths.py",
         "local_operator/config.py",
+        # The import-system finder that turns a removed install into a readable
+        # refusal: touching it changes what every entry point does at import time.
+        "local_operator/loaded_tree.py",
     }
 )
 

@@ -1,0 +1,4 @@
+{
+  "session.loaded_install.moving": "Phiên này đang chuyển sang phiên bản hiện tại của Local Operator. Công việc đang thực hiện sẽ tiếp tục ở đó. Nếu bạn vừa chạy một lệnh, hãy thử lại lệnh đó sau giây lát.",
+  "session.loaded_install.missing": "Các tệp chương trình mà phiên này dùng để chạy đã bị xóa, và không tìm thấy phiên bản Local Operator nào đã cài để chuyển sang. Hãy cài lại Local Operator, rồi thử lại."
+}

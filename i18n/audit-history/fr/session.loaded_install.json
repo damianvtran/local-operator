@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "session.loaded_install",
+  "history_sha256": "fdc4415c9fc6adcbb4ea57dc6468fca58c451f0e1944a1a70d2b81d4e7534ddc",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "bb706bcb828b1e320ebd153eadcee1ebfbd7c62121a71a5e17da0e145a94b515",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "vous register; session/version/commande; U+2019 apostrophes, no NBSP needed (no : ; ? !); 'prendre le relais' matches the fr corpus. 2/2 keys, no placeholders, renders alone and after a prefix."
+    }
+  ]
+}

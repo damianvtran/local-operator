@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import importlib
 import inspect
 import logging
 import os
@@ -72,6 +73,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from local_operator import buildwatch as _buildwatch
+from local_operator import loaded_tree as _loaded_tree
 from local_operator import macos_disclaim, procstate, siginfo
 from local_operator.procstate import install_loop_signal_handlers
 from local_operator.session.runtime import stall_watchdog
@@ -79,6 +81,7 @@ from local_operator.session.runtime.types import (
     BUILD_DRAIN_DWELL_S,
     BUILD_DRAIN_PROGRESS_S,
     DEFAULT_KEEP_ALIVE_SECONDS,
+    GONE_INSTALL_DRAIN_S,
     HEARTBEAT_INTERVAL_S,
     LEAVING_FOR_BUILD,
     LEAVING_ON_SIGNAL,
@@ -629,7 +632,11 @@ class _BuildWatch:
     def _probe_armed(self) -> bool:
         """Is the files-gone probe armed for this runtime? Read once, lazily."""
         if not self._arm_read:
-            self._armed = _tree_is_replaceable()
+            # The boot answer first: ``_tree_is_replaceable`` reads the install's
+            # own metadata, which leaves WITH the install, so asking it late about
+            # a tree that has already gone answers "unknown" and disarms the probe
+            # for the life of the process.
+            self._armed = _install_watch is not None or _tree_is_replaceable()
             self._arm_read = True
         return bool(self._armed)
 
@@ -733,6 +740,80 @@ def _tree_is_replaceable() -> bool:
         logger.debug("install kind unreadable; files-gone probe disarmed", exc_info=True)
         return False
     return kind not in (update_mod.InstallKind.EDITABLE, update_mod.InstallKind.UNKNOWN)
+
+
+#: The watch on this process's own install (:func:`_watch_loaded_install`), or
+#: ``None`` for a tree nothing replaces and for hosts that never ran ``amain``.
+_install_watch: "_loaded_tree.TreeWatch | None" = None
+
+#: What LEAVING imports on first use, loaded while the install is still there
+#: (:func:`_load_departure_modules`). The handover off a removed install is the one
+#: path that must not need that install: measured without this, the disposal died
+#: half way on ``browser_bridge.handoff`` and skipped every step after it. The e2e
+#: cell for a vanished install fails when a module is missing from this list, by
+#: name, so it cannot go stale quietly.
+_DEPARTURE_MODULES = (
+    "local_operator.browser_bridge.handoff",
+    "local_operator.session.bulk_resume",
+    "local_operator.session.runtime.inbox",
+    "local_operator.wakes.install",
+    "local_operator.wakes.spooled",
+)
+
+
+def _watch_loaded_install() -> None:
+    """Get ready to lose this process's install, WHILE it is still on disk.
+
+    Everything the loss needs is read here and kept: whether the install is one an
+    updater removes at all, and the sentences a person sees (their catalogue leaves
+    with the install too). Called once from ``amain``, before anything is served.
+    """
+    global _install_watch
+    if _install_watch is not None or not _tree_is_replaceable():
+        return
+    from local_operator import update  # noqa: F401 — held for _successor_install_ready
+    from local_operator.i18n.keys import session_loaded_install as copy
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.session.runtime import launch  # noqa: F401 — as above
+
+    _install_watch = _loaded_tree.watch(
+        _loaded_tree_paths(),
+        can_move=_successor_install_ready,
+        moving=render_resolved(copy.moving()),
+        missing=render_resolved(copy.missing()),
+    )
+
+
+def _load_departure_modules() -> None:
+    """Import :data:`_DEPARTURE_MODULES`; run off the loop, once, during boot."""
+    for name in _DEPARTURE_MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001 — a departure step that cannot load is skipped there
+            logger.warning("could not load %s ahead of a departure", name, exc_info=True)
+
+
+def _successor_install_ready() -> bool:
+    """Is there an install that the next runtime for this session can start from?
+
+    Asked of the SAME function the engage path spawns with, and then of the disk:
+    that function falls back to this process's own interpreter, which is exactly
+    the one that may be gone. Needs both modules already loaded, because it runs
+    inside a failing import (:func:`_watch_loaded_install`).
+    """
+    from local_operator import update
+    from local_operator.session.runtime.launch import _spawn_interpreter
+
+    try:
+        interpreter = Path(_spawn_interpreter())
+        site = update._site_packages(interpreter.parent.parent)
+        return (
+            os.access(interpreter, os.X_OK)
+            and site is not None
+            and (site / "local_operator" / "__init__.py").is_file()
+        )
+    except OSError:
+        return False
 
 
 def _drain_reasons(poll: _BuildPoll) -> tuple[str, ...]:
@@ -2056,6 +2137,10 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
     #: Set once this runtime has committed to leaving for the build on disk.
     #: Non-local to the tick: the exit is re-attempted on both loop levels.
     drain: _Drain | None = None
+    #: Whether a failed import has already cut one wait short (below).
+    hurried = False
+    #: Whether "no install to move to" has been logged for the current outage.
+    stranded = False
 
     async def refresh_check() -> bool:
         """The build branch on its own slower cadence. True once the
@@ -2065,20 +2150,52 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
         minutes (``LOP_SESSION_GRACE_S``) would otherwise starve the check
         for an unwatched runtime that is exactly the one nobody else will
         ever refresh."""
-        nonlocal next_build_check, drain
-        if time.monotonic() < next_build_check:
+        nonlocal next_build_check, drain, hurried, stranded
+        # An import that failed for want of the install is a person already looking
+        # at the consequence, so the first one does not wait for the cadence.
+        needed = _install_watch is not None and bool(_install_watch.needed)
+        if time.monotonic() < next_build_check and (hurried or not needed):
             return False
+        hurried = hurried or needed
         next_build_check = time.monotonic() + BUILD_CHECK_S
         newer = await read_build(_build_changed, watch.boot)
         _buildwatch.note_session_build(watch.boot, newer, settled=True)
-        if newer is _buildwatch.READ_UNKNOWN:
+        unread = newer is _buildwatch.READ_UNKNOWN
+        # A read that did not answer counts no decline, but it must not hide a
+        # missing tree: that is the install the read was asking about.
+        poll = watch.judge(handle, None if unread else newer)
+        if poll.files_gone and (drain is None or not drain.files_gone):
+            if not _successor_install_ready():
+                # NOWHERE TO GO, so no departure is announced: leaving would hand the
+                # session to a process that cannot start, and be retried for ever.
+                # The runtime keeps what it has in memory, a command that needs more
+                # is told to reinstall (``_watch_loaded_install``), and this check
+                # keeps asking, so a reinstall is noticed without anyone restarting.
+                if not stranded:
+                    stranded = True
+                    logger.error(
+                        "session runtime: the install this process loaded is gone and there is "
+                        "no current install to move to; reinstall Local Operator"
+                    )
+                return False
+            stranded = False
+            # THE LOSS OUTRANKS WHATEVER WAS UNDER WAY. An ordinary build handover
+            # may be waiting for an idle instant, or may have given up and gone back
+            # to serving (``_abandon_move``); neither is open to a runtime that can
+            # no longer import. A latch that is still held is kept and its clock
+            # restarted, one that was released is taken again.
+            if drain is not None and getattr(handle, "_draining", False):
+                drain.files_gone = True
+                drain.progress = None
+            else:
+                drain = await _begin_drain(poll, handle, runtime, stop) or drain
+        if unread:
             # The disk did not answer this tick: judge nothing (no decline
             # counted, no refresh, no new drain). A drain ALREADY latched keeps
             # its departure — it acts on the commitment, not on this read.
             if drain is not None:
                 return await _drain_for(drain, handle, runtime, stop, read=read_build)
             return False
-        poll = watch.judge(handle, newer)
         if drain is not None:
             # A LATCHED DRAIN WINS, and it is tested FIRST (review round 1,
             # MINOR 2). The drain latches while the runtime is busy by
@@ -2093,6 +2210,8 @@ async def _reap_until_stopped(handle: object, runtime: object, stop: asyncio.Eve
             # refusal, so the tick still retries the departure and the clean idle
             # exit is still what ends it.
             return await _drain_for(drain, handle, runtime, stop, read=read_build)
+        if poll.files_gone:
+            return False  # its own path, above, could not latch; ask again
         if poll.refreshable():
             return await _refresh_for(
                 cast("BuildStamp", poll.newer), handle, runtime, stop, read=read_build
@@ -3082,6 +3201,14 @@ class _Drain:
     #: that can observe it. A drain that never ticks never needs a clock, and the
     #: first tick is within ``REAP_CHECK_S`` of the latch.
     progress: "_DrainProgress | None" = None
+    #: The tree this process loaded is gone, so there is no build to go back to:
+    #: the drain ends in an exit (:func:`_leave_gone_install`), never in
+    #: :func:`_abandon_move`.
+    files_gone: bool = False
+    #: Whether the latched-drain path has already said the successor install is
+    #: missing (:func:`_drain_for`). One line per loss, not one per tick: the
+    #: reaper's own ``stranded`` line only covers the pre-latch path.
+    stranded_logged: bool = False
 
 
 def _transcript_footprint(transcript: object) -> "tuple[Any, ...]":
@@ -3822,7 +3949,7 @@ async def _begin_drain(
         reason = "retiring for " + to
     else:
         reason = "retiring for a build replaced on disk"
-    return await _commit_to_leaving(
+    drain = await _commit_to_leaving(
         handle,
         runtime,
         stop,
@@ -3837,6 +3964,9 @@ async def _begin_drain(
         reasons=reasons,
         boot=boot,
     )
+    if drain is not None:
+        drain.files_gone = poll.files_gone
+    return drain
 
 
 def _drain_loaded_label(runtime: object) -> str:
@@ -4127,6 +4257,22 @@ async def _drain_for(
     # than below it.
     if at < drain.stagger_until:
         return False
+    if drain.files_gone:
+        if not _successor_install_ready():
+            # The install this was moving to went too. Stay latched and ask again on
+            # the next tick: an exit now would leave the session with nothing to
+            # start it. SAY SO ONCE: the reaper's own "reinstall" line (``_reaper``)
+            # is gated on ``drain is None or not drain.files_gone``, so without this
+            # a latched drain would keep refusing admissions with no reason logged.
+            # Reset when an install is back, so a second loss is stated again.
+            if not drain.stranded_logged:
+                drain.stranded_logged = True
+                logger.error(
+                    "session runtime: the install this process loaded is gone and there is "
+                    "no current install to move to; reinstall Local Operator"
+                )
+            return False
+        drain.stranded_logged = False
     if not _idle_for_refresh(handle):
         # A SIGNAL drain draws no abandonment arms, and the guard is the
         # trigger's own token: ``_abandon_move`` RELEASES the latch and keeps
@@ -4143,6 +4289,8 @@ async def _drain_for(
         # function still commits ``begin_retire`` at the next idle instant.
         if drain.cause == SIGNAL_DRAIN_CAUSE:
             return False
+        if drain.files_gone:
+            return await _leave_gone_install(drain, handle, runtime, stop, at=at)
         if drain.progress.stalled_s(at) >= BUILD_DRAIN_PROGRESS_S:
             await _abandon_move(drain, handle, runtime, at=at)
             return False
@@ -4182,6 +4330,10 @@ async def _drain_for(
         logger.info("session runtime: work arrived during the exit read; keeping")
         return False
     logger.info("session runtime: %s; exiting cleanly", drain.reason)
+    if drain.files_gone and getattr(
+        getattr(handle, "_session", None), "turn_owed_to_successor", False
+    ):
+        await _queue_interrupted_work(handle)
     await _hand_wakes_to_successor(handle)
     # THE EXIT'S OWN WHY-NOW, re-read at the exit rather than replayed from the
     # latch: ``_drain_detail_at_exit`` is already this path's answer, and the
@@ -4191,6 +4343,90 @@ async def _drain_for(
     await _clean_exit(handle, runtime, reason=drain.reason, detail=detail)
     stop.set()  # amain's wait() returns; exit code stays 0
     return True
+
+
+async def _leave_gone_install(
+    drain: _Drain, handle: object, runtime: object, stop: asyncio.Event, *, at: float
+) -> bool:
+    """Leave a BUSY runtime whose install is gone. True once it has exited.
+
+    WHY THIS DRAIN DOES NOT WAIT THE WORK OUT, against the rule every other build
+    move keeps (:func:`_abandon_move`: a runtime is replaced when its turn is
+    complete). That rule protects a turn that will finish. Here the next step may
+    need a module that no longer exists, so waiting trades a clean hand-over at a
+    step boundary for a turn that dies at an arbitrary import; and there is no build
+    to return to, so giving up is not available either.
+
+    So the live turn is asked to stop at its next boundary, through the same
+    ``request_graceful_cancel`` a departing session already uses: the running tool
+    finishes, its result is stored, and no further model request is spent. The idle
+    path then exits and queues the rest for the successor. Asked again on every tick
+    because a prompt admitted before the latch can still open a turn after it.
+
+    THE BOUND IS A FIXED DWELL FROM THE LATCH, NOT PROGRESS-GATED — the explicit
+    trade-off against :class:`_SignalDrainBound`, which refuses a wall-clock
+    ceiling for a turn that keeps reporting movement or has a step in flight
+    (an honest turn measured 2h42m) and reaps only after no movement AND no step
+    for its whole bound. Here the cut is taken at :data:`types.GONE_INSTALL_DRAIN_S`
+    even while a tool call is still executing, so partial side effects of that
+    call can be lost, and the resume queued for the successor (only when a live
+    turn was actually cut, see below) can repeat the step. The bound is kept
+    because the next step may need a module that no longer exists: waiting out a
+    progressing turn trades a cut at a known point for a turn that dies at an
+    arbitrary import, and there is no build to go back to.
+
+    A step that never reaches a boundary is cut at :data:`types.GONE_INSTALL_DRAIN_S`.
+    Its continuation is queued ONLY when a live turn was actually cut
+    (``disposal_cuts_a_turn()``) or the turn already ended owing a successor
+    (``turn_owed_to_successor``): ``is_busy()`` also counts work that is not a
+    turn (background jobs, subagents, parked wakes, MCP tasks, keepalive fires,
+    background tasks), and spooling a resume for those would start an unrequested
+    model turn after the disposal destroyed the detached work it was doing. Both
+    facts are read BEFORE ``_clean_exit`` because the disposal is what cuts the
+    turn.
+    """
+    assert drain.progress is not None  # opened by ``_drain_for`` on this same tick
+    session = getattr(handle, "_session", None)
+    cuts = getattr(session, "disposal_cuts_a_turn", None)
+    if callable(cuts) and cuts() and not getattr(session, "graceful_cancel_requested", False):
+        # The cause first: without it the end reads as the user's own stop.
+        getattr(session, "note_cut_off")(drain.cause)
+        getattr(session, "request_graceful_cancel")("runtime is leaving")
+    if drain.progress.dwell_s(at) < GONE_INSTALL_DRAIN_S:
+        return False
+    logger.warning(
+        "session runtime: work did not reach a step boundary within %.0fs of losing its "
+        "install; handing it over now",
+        GONE_INSTALL_DRAIN_S,
+    )
+    # Read before the disposal: ``_clean_exit`` is what cuts a live turn, and the
+    # idle path's own gate (``turn_owed_to_successor``) stays where it is for turns
+    # that reach a boundary on their own.
+    turn_cut = bool(callable(cuts) and cuts()) or bool(
+        getattr(session, "turn_owed_to_successor", False)
+    )
+    if turn_cut:
+        await _queue_interrupted_work(handle)
+    await _hand_wakes_to_successor(handle)
+    getattr(handle, "_deny_pending_gates", lambda: None)()
+    await _clean_exit(handle, runtime, reason=drain.reason, detail=drain.detail)
+    stop.set()
+    return True
+
+
+async def _queue_interrupted_work(handle: object) -> None:
+    """Leave the successor a turn that continues what this runtime gave up.
+
+    Never raises: the exit is owed whether or not the row could be written, and the
+    interruption is on the transcript either way.
+    """
+    queue = getattr(handle, "queue_interrupted_work", None)
+    if not callable(queue):
+        return
+    try:
+        await cast("Callable[[], Awaitable[object]]", queue)()
+    except Exception:  # noqa: BLE001 — see above
+        logger.warning("could not queue the interrupted work for a successor", exc_info=True)
 
 
 async def _abandon_move(
@@ -5132,7 +5368,13 @@ async def _drain_for_signal(
             return
         # See :func:`_yield_signal_drain_to_owner`: once per drain, only for an
         # unattended sweep, and only while nothing but background work holds it.
-        if yield_to_owner and not yielded and _owner_waits_on_background_hold(handle):
+        # Not on a lost install: yielding goes back to SERVING on it.
+        if (
+            yield_to_owner
+            and not yielded
+            and not (_install_watch is not None and _install_watch.gone())
+            and _owner_waits_on_background_hold(handle)
+        ):
             yielded = await _yield_signal_drain_to_owner(handle, sig_name)
         at = time.monotonic()
         verdict = bound.sample(handle, at)
@@ -6530,6 +6772,17 @@ async def amain(operator_cap: bytes | None = None) -> int:
         spawn_owned_session,
     )
     from local_operator.session_lease import SessionLeaseHeldError
+
+    # BEFORE the session is built, not beside the reaper: a session is reachable for
+    # seconds on a loaded host before this function gets that far (measured: 7 s at a
+    # load of 200), and an install that goes in that gap could never be recognised.
+    try:
+        _watch_loaded_install()
+    except Exception:  # noqa: BLE001 — the watch explains a loss; it must not cause one
+        logger.warning("could not watch this process's install", exc_info=True)
+    if _install_watch is not None:
+        # In a thread, so the boot does not wait for modules only a departure uses.
+        asyncio.get_running_loop().run_in_executor(None, _load_departure_modules)
 
     # Final cwd consumer, not a producer forwarding an unspecified request:
     # supported launch paths resolve recorded moves before supplying this env.
