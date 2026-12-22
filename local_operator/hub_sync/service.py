@@ -3183,9 +3183,7 @@ def ensure_skill_bundle_attestation(ctx: HubSyncContext, identity: LinkIdentity)
 
     if _capability_bundle(ctx.store().load(), identity):
         return True
-    observe_skill_capabilities(
-        ctx, tenant_id=identity.tenant_id, source=identity.hub_source
-    )
+    observe_skill_capabilities(ctx, tenant_id=identity.tenant_id, source=identity.hub_source)
     return _capability_bundle(ctx.store().load(), identity)
 
 
