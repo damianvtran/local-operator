@@ -175,6 +175,7 @@ from local_operator.session.frontend_state import (
     sync_wire_payload,
 )
 from local_operator.session.goal import GOAL_CONTROL_RECEIPTS, goal_control_payload
+from local_operator.session.goal_judge import goal_is_working
 from local_operator.session.index_prewarm import start_session_warm
 from local_operator.session.inline_ui import (
     inline_ui_opt_in,
@@ -7546,7 +7547,9 @@ def _work_is_running(remote: Any) -> bool:
       deny-first ordering was added for, so a press that clears it DID do
       something and must not be answered ``idle``;
     * a running ``task`` JOB — a subagent, which the abort cancels;
-    * a running GOAL LOOP — which the abort cancels.
+    * a running GOAL LOOP — which the abort cancels;
+    * a GOAL between two turns, being judged or about to continue — which the
+      abort holds.
 
     A running ``bash`` job is deliberately NOT a term. Backgrounded jobs exist to
     outlive the turn that started them (``background=true``) and this rung never
@@ -7603,7 +7606,7 @@ def _work_is_running(remote: Any) -> bool:
     if any(row.type == "task" and row.status == "running" for row in state.jobs):
         return True
     loop = state.loop or {}
-    return loop.get("status") in {"running", "judging"}
+    return loop.get("status") in {"running", "judging"} or goal_is_working(state)
 
 
 def _running_work_counts(state: Any) -> tuple[int, int]:
