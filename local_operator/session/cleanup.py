@@ -5370,6 +5370,10 @@ def _temporary_live_hold(directory: Path, config_dir: Path) -> str:
     return "running"
 
 
+#: ``TemporaryPassResult.skipped`` for a store with no mark and no leftover state.
+TEMPORARY_NOTHING_MARKED = "nothing marked"
+
+
 def _marked_temporary_dirs(sessions_dir: Path) -> list[Path]:
     """Every session directory carrying a ``temporary.json`` (a stat each).
 
@@ -5603,7 +5607,7 @@ def run_temporary_pass(
     marked = _marked_temporary_dirs(sessions_dir)
     if not marked and not previous:
         # Nothing marked and nothing to prune: an unmarked store is never written to.
-        result.skipped = "nothing marked"
+        result.skipped = TEMPORARY_NOTHING_MARKED
         return result
 
     attention: dict[str, dict[str, Any]] | None = None
@@ -5752,10 +5756,28 @@ _TEMPORARY_SWEEPER_LOCK = threading.Lock()
 _TEMPORARY_SWEEPER: dict[str, Any] = {}
 
 
+#: How long "nothing is marked" is believed while the change stamp stands still.
+#: Every mark writer moves the stamp (``temporary.write_mark``), so this only
+#: bounds a mark that arrived without one: a directory restored or copied in, or
+#: a binary older than the stamp. An hour late is on the KEEP side.
+TEMPORARY_RECHECK_S = 3600.0
+
+#: ``sessions dir -> (change stamp, monotonic time)`` of the last walk that found
+#: no mark and no leftover state in this process.
+_TEMPORARY_EMPTY: dict[str, tuple[int | None, float]] = {}
+
+
 def _temporary_tick(
     config_dir: Path, policy_provider: Callable[[], CleanupPolicy], *, actor: str
 ) -> TemporaryPassResult | None:
-    """One sweeper tick: cheap when nothing is marked, locked when something is."""
+    """One sweeper tick: cheap when nothing is marked, locked when something is.
+
+    "Cheap" has to hold per PROCESS. Every session hosts a sweeper, and an empty
+    pass writes nothing (an unmarked store stays untouched), so no process could
+    tell that another had just looked: 40 runtimes each statted all 2,100
+    session directories every minute, for ever, on a store with no temporary
+    chat in it. An empty walk is now remembered until the change stamp moves.
+    """
     from local_operator.session import temporary as temp
 
     config_dir = Path(config_dir)
@@ -5763,9 +5785,24 @@ def _temporary_tick(
     if not policy.temporary_enabled:
         return None
     sessions_dir = config_dir / SESSIONS_DIRNAME
+    # Read BEFORE any walk: a mark written during it moves the stamp past this
+    # value, so the next tick looks again.
+    changed = temp.changes_stamp(config_dir)
+    empty = _TEMPORARY_EMPTY.get(str(sessions_dir))
+    if (
+        empty is not None
+        and empty[0] == changed
+        and time.monotonic() - empty[1] < TEMPORARY_RECHECK_S
+    ):
+        return None
+
+    def remember_empty() -> None:
+        _TEMPORARY_EMPTY[str(sessions_dir)] = (changed, time.monotonic())
+
     # No marks and no state: return before touching the lock, so a store that
     # never used the feature is never written to by it.
     if not (sessions_dir / temp.STATE_NAME).exists() and not _marked_temporary_dirs(sessions_dir):
+        remember_empty()
         return None
     evaluated_at = temp.read_state(config_dir).get("evaluated_at")
     if isinstance(evaluated_at, (int, float)) and time.time() - evaluated_at < TEMPORARY_FRESH_S:
@@ -5778,7 +5815,10 @@ def _temporary_tick(
         if not _try_lock(fd):
             return None
         try:
-            return run_temporary_pass(config_dir, policy, actor=actor)
+            result = run_temporary_pass(config_dir, policy, actor=actor)
+            if result.skipped == TEMPORARY_NOTHING_MARKED:
+                remember_empty()
+            return result
         finally:
             try:
                 _unlock(fd)
