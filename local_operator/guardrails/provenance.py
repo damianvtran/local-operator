@@ -1923,12 +1923,22 @@ def commit_creations(
 # -- git worktrees -------------------------------------------------------------
 
 
+def _env_without_git() -> dict[str, str]:
+    """This process's environment with no ``GIT_*`` at all.
+
+    The launcher would keep the variables naming the user's configuration files. A
+    provenance read has never looked at them: its global scope is ``$HOME``'s.
+    """
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git_proc(
     args: Sequence[str], cwd: str, *, timeout: float = _GIT_TIMEOUT_S
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         return git_launcher.run(
             ["-C", cwd, *args],
+            base=_env_without_git(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -7158,7 +7168,7 @@ def _git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
     here).
     """
     try:
-        argv, env = git_launcher.prepare(["-C", cwd, *args])
+        argv, env = git_launcher.prepare(["-C", cwd, *args], base=_env_without_git())
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,

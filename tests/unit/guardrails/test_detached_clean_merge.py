@@ -631,9 +631,14 @@ def test_negative_9_foreign_and_non_scratch_location_worktrees_stay_gated(
 
 
 def _unguarded_merge_tree(cwd: Path, p1: str, p2: str) -> subprocess.CompletedProcess[str]:
-    """The proof's ``merge-tree`` call as it was before the fix (the positive control)."""
-    proc = prov._git_proc(
+    """The proof's ``merge-tree`` call as it was before the fix (the positive control).
+
+    Plain git, not ``prov._git_proc``: that one goes through Guard's launcher, which
+    switches off what this control has to show.
+    """
+    return subprocess.run(
         [
+            "git",
             "--no-replace-objects",
             "-c",
             "core.commitGraph=false",
@@ -643,10 +648,13 @@ def _unguarded_merge_tree(cwd: Path, p1: str, p2: str) -> subprocess.CompletedPr
             p1,
             p2,
         ],
-        str(cwd),
+        cwd=cwd,
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
-    assert proc is not None
-    return proc
 
 
 def _both_sides_merge(

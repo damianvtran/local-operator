@@ -2053,7 +2053,11 @@ def test_m4_network_git_never_reaches_a_credential_helper(
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return "", ""
 
-    def _popen(args: list[str], **kw: Any) -> _Proc:
+    real_popen = subprocess.Popen
+
+    def _popen(args: list[str], **kw: Any) -> Any:
+        if "ls-remote" not in args:  # the launcher's own settings read
+            return real_popen(args, **kw)
         seen["args"], seen["env"] = args, kw.get("env") or {}
         return _Proc()
 
