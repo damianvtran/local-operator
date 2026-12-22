@@ -170,6 +170,7 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/session/test_deep_search.py",
         "tests/unit/test_windows_native_paths.py",
         "tests/unit/test_windows_posix_calls.py",
+        "tests/unit/test_windows_bash_launch.py",
         "tests/unit/test_windows_install.py",
         "tests/unit/hub_sync/test_skill_windows_junctions.py",
         "tests/unit/hub_sync/test_skill_windows_resilience.py",
