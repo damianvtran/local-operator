@@ -68,6 +68,9 @@ print(classify_bash(command, cwd={cwd!r}, env={{"HOME": {cwd!r}}}, scratchpad=No
             None,
             id="blanks-in-a-sed-script",
         ),
+        # 40 levels: main doubled its time per level and needed 20 s for 24.
+        pytest.param("$(( <(" * 40, None, id="nested-arithmetic"),
+        pytest.param("cat <(a) " + "$((" * 40, None, id="arithmetic-after-a-substitution"),
     ],
 )
 def test_rating_a_long_run_stays_quick(command: str, risk: str | None, tmp_path: Path) -> None:

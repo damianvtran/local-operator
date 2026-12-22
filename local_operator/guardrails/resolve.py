@@ -363,6 +363,9 @@ class _WholeBody:
 #: inside backticks, which is read from the backtick body with bash's ``\``
 #: escapes undone (the text a nested walk of that body sees).
 _PsubSpan = tuple[str, int, int]
+#: What each ``$((`` of ONE text was read as, by its offset (see
+#: :func:`_psub_word_piece`): ``(index_after, status, spans)``.
+_PsubRead = dict[int, tuple[int, str, list[_PsubSpan]]]
 
 
 @dataclass
@@ -388,7 +391,7 @@ def _psub_backtick_end(text: str, j: int) -> int:
 
 
 def _psub_paren_group_end(
-    text: str, j: int, found: list[_PsubSpan] | None = None
+    text: str, j: int, found: list[_PsubSpan], read: _PsubRead
 ) -> tuple[int, str]:
     """Skip a non-command ``(…)`` group (extglob, array value, arithmetic) at ``text[j] == '('``.
 
@@ -400,7 +403,7 @@ def _psub_paren_group_end(
     while j < n:
         ch = text[j]
         if ch in "'\"`$\\":
-            k, status = _psub_word_piece(text, j, found)
+            k, status = _psub_word_piece(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status
             j = k
@@ -415,18 +418,22 @@ def _psub_paren_group_end(
     return n, _PSUB_OPEN
 
 
-def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) -> tuple[int, str]:
+def _psub_word_piece(text: str, j: int, found: list[_PsubSpan], read: _PsubRead) -> tuple[int, str]:
     """Skip one quoted/escaped/expansion piece of a word at ``text[j]``.
 
     ``text[j]`` is one of ``' " ` $ \\``. Returns ``(index_after, status)``.
     Command substitutions recurse into :func:`_psub_scan` so a ``case`` or
     nested process substitution inside them is read by the same rules.
 
-    ``found`` (when given) collects the redirect bodies read inside the
+    ``found`` collects the redirect bodies read inside the
     piece's substitutions, at any depth (PR #5070 round 2, R2-1): the shared
     lexer cuts a nested ``$(…)``/backtick/``<(…)`` text at ``;``, ``|`` or
     newline inside a redirect body, so the nested walk level only ever sees
     the cut body; the whole one has to come from the level that read it.
+
+    ``read`` remembers each ``$((``, which can be read twice. Both readings meet
+    every ``$((`` nested in it, so without this each level doubled the work: 24
+    unclosed ones took over 20 s.
     """
     n = len(text)
     ch = text[j]
@@ -439,7 +446,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         end = _psub_backtick_end(text, j + 1)
         if end == -1:
             return n, _PSUB_OPEN
-        if found is not None and ("<(" in text[j:end] or ">(" in text[j:end]):
+        if "<(" in text[j:end] or ">(" in text[j:end]:
             # Bash undoes ``\\``, ``\```` and ``\$`` in a backtick body before
             # running it; read that text, which is what its nested walk sees.
             inner = re.sub(r"\\([\\`$])", r"\1", text[j + 1 : end - 1])
@@ -456,7 +463,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
                 if c == "$" and text[k + 1 : k + 2] not in ("(", "{", "["):
                     k += 1
                     continue
-                k, status = _psub_word_piece(text, k, found)
+                k, status = _psub_word_piece(text, k, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
@@ -473,16 +480,18 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         # >(BODY))`` written without the space). A paren count cannot tell the
         # two apart (a ``case`` pattern's ``)`` skews it), so the text is also
         # read as commands; when that reading is whole, it is the one used.
-        end, status, spans = _psub_scan(text, j + 2, closing=True)
-        if status == _PSUB_OK:
-            if found is not None:
-                found.extend(spans)
-            return end, status
-        return _psub_paren_group_end(text, j + 1, found)
+        if j not in read:
+            end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+            if status != _PSUB_OK:
+                spans = []
+                end, status = _psub_paren_group_end(text, j + 1, spans, read)
+            read[j] = end, status, spans
+        end, status, spans = read[j]
+        found.extend(spans)
+        return end, status
     if nxt == "(":
-        end, status, spans = _psub_scan(text, j + 2, closing=True)
-        if found is not None:
-            found.extend(spans)
+        end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+        found.extend(spans)
         return end, status
     if nxt == "{":
         # Not ``_match_brace``: a ``}`` inside a nested ``$(…)`` or backtick
@@ -492,7 +501,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         while k < n:
             c = text[k]
             if c in "'\"`\\" or (c == "$" and text[k + 1 : k + 2] in ("(", "{", "[", "'")):
-                k, status = _psub_word_piece(text, k, found)
+                k, status = _psub_word_piece(text, k, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
@@ -511,7 +520,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
 
 
 def _psub_word_end(
-    text: str, j: int, found: list[_PsubSpan] | None, *, redirect: bool = False
+    text: str, j: int, found: list[_PsubSpan], read: _PsubRead, *, redirect: bool = False
 ) -> tuple[int, str]:
     """Index just past the shell word at ``text[j]``, and a status.
 
@@ -530,26 +539,25 @@ def _psub_word_end(
         if ch in "<>":
             if text[j + 1 : j + 2] != "(":
                 break
-            end, status, spans = _psub_scan(text, j + 2, closing=True)
-            if found is not None:
-                if redirect:
-                    # Unreadable (-1): the caller fails closed on the text
-                    # from this opener onward.
-                    found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
-                found.extend(spans)
+            end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+            if redirect:
+                # Unreadable (-1): the caller fails closed on the text
+                # from this opener onward.
+                found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
+            found.extend(spans)
             if status != _PSUB_OK:
                 return n, status
             j = end
             continue
         if ch == "(":
             if j > start and text[j - 1] in "?*+@!=":
-                j, status = _psub_paren_group_end(text, j, found)
+                j, status = _psub_paren_group_end(text, j, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
             break
         if ch in "'\"`$\\":
-            j, status = _psub_word_piece(text, j, found)
+            j, status = _psub_word_piece(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status
             continue
@@ -557,7 +565,9 @@ def _psub_word_end(
     return j, _PSUB_OK
 
 
-def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_PsubSpan]]:
+def _psub_scan(
+    text: str, i: int, *, closing: bool, read: _PsubRead | None = None
+) -> tuple[int, str, list[_PsubSpan]]:
     """Read a shell command list from ``text[i]``, bash-style enough to find its end.
 
     ``closing=True``: ``text[i]`` is just past ``<(``/``>(``/``$(``; returns
@@ -574,7 +584,10 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
     Heredoc bodies are skipped as data, ``#`` comments run to the newline, and
     ``case`` arms are tracked so an unparenthesised pattern's ``)`` does not
     end the body (bash parses the ``case`` grammar, not a paren count).
+
+    ``read`` is shared by every scan of the same ``text`` that this one starts.
     """
+    read = {} if read is None else read
     n = len(text)
     depth = 0  # subshell parens opened inside this list
     #: Open ``case`` frames: [paren depth, phase]; phase is "subject", "in",
@@ -671,7 +684,7 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
             # An operand process substitution (or the start of a word): its
             # own body is read whole but not reported (out of this fix's
             # scope); redirect bodies nested inside it are.
-            end, status = _psub_word_end(text, j, found)
+            end, status = _psub_word_end(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status, found
             j = end
@@ -690,13 +703,13 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
             j += len(op)
             while j < n and text[j] in " \t":
                 j += 1
-            end, status = _psub_word_end(text, j, found, redirect=True)
+            end, status = _psub_word_end(text, j, found, read, redirect=True)
             if status != _PSUB_OK:
                 return n, status, found
             j = end
             continue
         # A plain word.
-        end, status = _psub_word_end(text, j, found)
+        end, status = _psub_word_end(text, j, found, read)
         if status != _PSUB_OK:
             return n, status, found
         if end == j:
@@ -3490,6 +3503,8 @@ def _drop_unopened_closers(text: str, pairs: Mapping[str, str]) -> tuple[str, in
     ``pairs`` maps a closer to its opener. Each is counted once and kept up to
     date: counting the whole text again per closer made a run of them quadratic.
     """
+    if text[-1:] not in pairs:
+        return text, 0
     extra = {closer: text.count(closer) - text.count(opener) for closer, opener in pairs.items()}
     end = len(text)
     dropped = 0
