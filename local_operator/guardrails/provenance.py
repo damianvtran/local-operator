@@ -60,7 +60,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import signal
 import sqlite3
 import stat
@@ -73,7 +72,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from local_operator.guardrails import spawned
+from local_operator.guardrails import git_launcher, spawned
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
@@ -1926,16 +1925,12 @@ def commit_creations(
 def _git_proc(
     args: Sequence[str], cwd: str, *, timeout: float = _GIT_TIMEOUT_S
 ) -> subprocess.CompletedProcess[str] | None:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    # Read-only probes: no prompts, no index refresh writes, no credential helper.
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     try:
-        return subprocess.run(
-            ["git", "-C", cwd, *args],
+        return git_launcher.run(
+            ["-C", cwd, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -3574,6 +3569,19 @@ def registered_plain_worktree(
     return "exact Git registration or lock changed during verification", activity
 
 
+def _git_at(args: Sequence[str], repo: str) -> str | None:
+    """:func:`_git` in ``repo`` itself, which may be a bare repository.
+
+    The launcher does not discover one by its layout, so it has to be named.
+    """
+    out = _git(args, repo)
+    return out if out is not None else _git(["--git-dir", repo, *args], repo)
+
+
+def _is_bare_repository(path: str) -> bool:
+    return (_git_at(["rev-parse", "--is-bare-repository"], path) or "").strip() == "true"
+
+
 def _only_local_remotes(path: str) -> bool:
     """Distinguish an offline-only repo from an unknown/unreadable forge."""
     remotes = _git(["remote", "-v"], path)
@@ -3586,7 +3594,7 @@ def _only_local_remotes(path: str) -> bool:
         if not sep or kind not in ("(fetch)", "(push)") or not os.path.isabs(target):
             return False
         if target not in checked:
-            if (_git(["rev-parse", "--is-bare-repository"], target) or "").strip() != "true":
+            if not _is_bare_repository(target):
                 return False
             checked.add(target)
     return True
@@ -3605,7 +3613,7 @@ def cleanup_activity_known(identity: CleanupIdentity, activity: WorktreeActivity
     return (
         activity.pr_detail == "no GitHub or GitLab remote"
         and os.path.isabs(identity.origin)
-        and (_git(["rev-parse", "--is-bare-repository"], identity.origin) or "").strip() == "true"
+        and _is_bare_repository(identity.origin)
     )
 
 
@@ -7111,19 +7119,6 @@ _LS_REMOTE_TIMEOUT_S = 8.0
 _FETCH_TIMEOUT_S = 20.0
 
 
-def _askpass_false() -> str:
-    """An absolute ``false`` for ``GIT_ASKPASS``, resolved where it actually lives.
-
-    WHY (QA round 2, PR #4098): ``/bin/false`` does not exist on macOS (it is
-    ``/usr/bin/false``), so git failed to spawn the askpass at all. That still
-    failed closed, but by accident. Looked up only in the system directories,
-    never ``$PATH``, so nothing on the caller's path can stand in for it; the
-    last resort is an empty string, which git treats as "no askpass" (and
-    ``GIT_TERMINAL_PROMPT=0`` plus no tty still refuses any prompt).
-    """
-    return shutil.which("false", path="/usr/bin:/bin") or ""
-
-
 def _git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
     """A git call that may reach the network: no prompt, no tty, group-reaped.
 
@@ -7133,17 +7128,16 @@ def _git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
     included), not just the git parent. Read-only on the working tree: callers
     pass only ``ls-remote`` and a ``fetch`` that writes objects only (no
     remote-tracking ref, no ``FETCH_HEAD``: :func:`git_merged`).
+
+    Unauthenticated reads only (review m4, PR #4098): the launcher switches off
+    credential helpers, prompts and askpass, so an https origin never reaches
+    the keychain (the system gitconfig sets ``credential.helper=osxkeychain``
+    here).
     """
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    # Review m4 (PR #4098): no credential helper, no prompt, no askpass, so
-    # an https origin never reaches the keychain (the system gitconfig sets
-    # ``credential.helper=osxkeychain`` here) — the same posture as the
-    # ``finished_foreign_worktree`` ls-remote. Unauthenticated reads only.
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_ASKPASS=_askpass_false())
-    env.pop("SSH_ASKPASS", None)
     try:
+        argv, env = git_launcher.prepare(["-C", cwd, *args])
         proc = subprocess.Popen(
-            ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-C", cwd, *args],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -7457,17 +7451,16 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
 def _git_quiet(
     args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S, require_silent: bool = False
 ) -> str | None:
-    """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
+    """:func:`_git`, optionally treating anything git says on stderr as a failure.
 
-    Even with optional index writes disabled, ``git status`` can run the
-    configured filesystem monitor. Guard's probes need neither it nor hooks.
+    Kept as its own name for its callers; what it used to add (review m1, PR
+    #4098: no filesystem monitor, no hooks) the launcher now does for every call.
     """
-    quiet = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
     if require_silent:
         # Diagnostic-only: the existing cleanup witnesses retain _git's semantics.
-        proc = _git_proc(quiet, real, timeout=timeout)
+        proc = _git_proc(args, real, timeout=timeout)
         return proc.stdout if proc and proc.returncode == 0 and proc.stderr == "" else None
-    return _git(quiet, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(quiet, real)
+    return _git(args, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(args, real)
 
 
 def _ignored_unregenerable(real: str) -> bool:
@@ -7504,7 +7497,7 @@ def _is_repo_at(where: str) -> bool:
     if not os.path.isdir(where):
         return False
     real = os.path.realpath(where)
-    git_dir = _git(["rev-parse", "--absolute-git-dir"], real)
+    git_dir = _git_at(["rev-parse", "--absolute-git-dir"], real)
     if git_dir is None:
         return False
     found = os.path.realpath(git_dir.strip())
@@ -7516,7 +7509,7 @@ def _is_repo_at(where: str) -> bool:
 
 def _tag_commits(repo: str) -> dict[str, str] | None:
     """``tag name -> peeled commit`` for every tag in ``repo`` (one call)."""
-    out = _git(
+    out = _git_at(
         ["for-each-ref", "--format=%(refname:strip=2) %(*objectname) %(objectname)", "refs/tags"],
         repo,
     )

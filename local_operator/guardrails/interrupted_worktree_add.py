@@ -60,6 +60,8 @@ import threading
 import time
 from collections.abc import Mapping
 
+from local_operator.guardrails import git_launcher
+
 logger = logging.getLogger(__name__)
 
 #: The literal git writes (``builtin/worktree.c`` ``add_worktree``). Matched
@@ -120,11 +122,11 @@ def _live_cwd_inside(tree: str) -> bool | None:
 def _git(admin: str, env: Mapping[str, str], *args: str) -> bool:
     common = os.path.realpath(os.path.join(admin, "..", ".."))
     try:
-        proc = subprocess.run(
-            ["git", f"--git-dir={common}", "worktree", *args],
+        proc = git_launcher.run(
+            [f"--git-dir={common}", "worktree", *args],
+            base=env,
             capture_output=True,
             text=True,
-            env=dict(env),
             timeout=_GIT_TIMEOUT_S,
             check=False,
         )

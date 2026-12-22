@@ -308,7 +308,7 @@ def test_guard_status_probes_disable_repo_callbacks(home: Path, repo: Path) -> N
     for call in run.call_args_list:
         cmd = call.args[0]
         if "status" in cmd or "ls-files" in cmd:
-            assert cmd[3:7] == ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+            assert {"core.fsmonitor=", "core.hooksPath=/dev/null"} <= set(cmd)
 
 
 def test_status_probe_gets_the_measured_bound_and_a_timeout_fails_closed(
@@ -413,7 +413,8 @@ def test_fresh_strict_status_keeps_direct_checks_and_worktree_budget(repo: Path)
 
     with patch.object(prov.subprocess, "run", wraps=subprocess.run) as run:
         assert prov._strict_cleanup_status(str(repo), fresh=True) == ""
-    run.assert_called_once()
+    # Settings reads precede it; the status itself runs once, last.
+    assert ["status" in call.args[0] for call in run.call_args_list].count(True) == 1
     cmd = run.call_args.args[0]
     direct = ["-c", "core.untrackedCache=false", "-c", "core.fileMode=true"]
     expected = [*direct, *prov._CLEANUP_STATUS_ARGS, "--ignored=matching"]

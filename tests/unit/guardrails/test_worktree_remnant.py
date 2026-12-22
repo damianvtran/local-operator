@@ -574,6 +574,7 @@ def test_orphan_with_content_git_does_not_hold_keeps_the_rank(repo: Path, extra:
 
 def test_guard_git_never_lazy_fetches() -> None:
     """A partial clone must answer "missing" locally, never ask the promisor."""
-    from local_operator.guardrails.classify import _git_env
+    from local_operator.guardrails import git_launcher
 
-    assert _git_env()["GIT_NO_LAZY_FETCH"] == "1"
+    _argv, env = git_launcher.prepare(["cat-file", "--batch-check"])
+    assert env["GIT_NO_LAZY_FETCH"] == "1"
