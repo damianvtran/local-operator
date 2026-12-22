@@ -23,11 +23,13 @@ between this check and the write.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 
 #: Setting keys the ``setting`` tool may not change without the judge: the switches
 #: for hook forwarding and the guard itself (``hooks.native`` runs shell commands).
@@ -160,7 +162,7 @@ def _resolve_target(raw: Any, cwd: str | None, scratchpad: str | None) -> str | 
             return str(parse_scratchpad_url(raw.strip(), Path(scratchpad)).path)
         except (ScratchpadPathError, ValueError, OSError):
             return None
-    if "://" in raw:
+    if "://" in hostpath.internal(raw):  # ``C://x`` is a path, not a URL
         return None
     # ``cwd or "."`` is what ``builtin._safe_cwd`` does; ``raw`` is unstripped,
     # as ``execute_write``/``execute_edit`` pass it.
@@ -202,6 +204,7 @@ def _eval_literals(rules_dirs: Sequence[Path]) -> tuple[str, ...]:
     home = os.path.expanduser("~")
     bases = [str(root / "hooks.json"), str(root / "config.yml"), str(root / "rules")]
     bases += [str(d) for d in rules_dirs]
+    bases = [hostpath.internal(base) for base in bases]
     literals: list[str] = []
     for base in bases:
         literals.append(base)
@@ -215,7 +218,10 @@ def _eval_hit(code: Any, rules_dirs: Sequence[Path]) -> PolicyHit | None:
     """Best effort: a protected literal in a cell that is not provably read-only."""
     if not isinstance(code, str) or not code:
         return None
-    found = next((lit for lit in _eval_literals(rules_dirs) if lit in code), None)
+    readings = hostpath.mention_texts(code)
+    found = next(
+        (lit for lit in _eval_literals(rules_dirs) if any(lit in text for text in readings)), None
+    )
     if found is None:
         return None
     from local_operator.guardrails.resolve import python_code_read_only
@@ -301,7 +307,7 @@ def _hook_commands(text: str) -> str:
 
 def _current_text(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
+        with open(hostpath.reach(path), encoding="utf-8", errors="replace") as handle:
             return handle.read(_FACT_READ_BYTES)
     except (OSError, ValueError):
         return None

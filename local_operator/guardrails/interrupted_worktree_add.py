@@ -52,13 +52,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import shlex
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Mapping
+
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +87,7 @@ _LEFT_PREFIX = "unlocked, left in place: "
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(hostpath.reach(path), encoding="utf-8") as handle:
             return handle.read()
     except (OSError, UnicodeDecodeError):
         return None
@@ -121,7 +124,7 @@ def _git(admin: str, env: Mapping[str, str], *args: str) -> bool:
     common = os.path.realpath(os.path.join(admin, "..", ".."))
     try:
         proc = subprocess.run(
-            ["git", f"--git-dir={common}", "worktree", *args],
+            ["git", f"--git-dir={git_reach(common)}", "worktree", *args],
             capture_output=True,
             text=True,
             env=dict(env),
@@ -182,7 +185,7 @@ def settle_after_kill(
 
     done: list[str] = []
     try:
-        home = env.get("HOME") or os.path.expanduser("~")
+        home = hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
         cwd_n = os.path.normpath(os.path.abspath(os.path.expanduser(cwd))) if cwd else None
         resolution = resolve_command(command, cwd=cwd_n, env=env, home=home)
         trees = [c.path for c in resolution.created if c.kind == "worktree" and c.path]
@@ -204,7 +207,7 @@ def settle_after_kill(
             if complete:
                 # A finished checkout only missed git's own unlock: finish it,
                 # whoever may be using the tree (unlocking deletes nothing).
-                if _git(admin, env, "unlock", tree):
+                if _git(admin, env, "unlock", hostpath.native(tree)):
                     done.append(f"unlocked {tree}")
             elif _live_cwd_inside(tree) is not False:
                 # Removal needs a cwd inventory that says "no"; this one could
@@ -216,9 +219,9 @@ def settle_after_kill(
                 # keeps the registration. Without the lock the dangerous-delete
                 # guard ranks the tree on its own state (a hidden pid is still
                 # `busy`), not `locked`.
-                if _git(admin, env, "unlock", tree):
+                if _git(admin, env, "unlock", hostpath.native(tree)):
                     done.append(f"{_LEFT_PREFIX}{tree}")
-            elif _git(admin, env, "remove", "-f", "-f", tree):
+            elif _git(admin, env, "remove", "-f", "-f", hostpath.native(tree)):
                 done.append(f"removed {tree}")
     except Exception as exc:  # noqa: BLE001 — cleanup is best-effort, never a crash
         logger.debug("interrupted worktree add settle failed: %s", exc)

@@ -25,31 +25,16 @@ SAFE_DEFAULTS = {
     ("guardrails/classify.py", "_classify_bash_text"): (
         "HOME is a protected-path expansion root for static classification, not a spawn cwd"
     ),
+    # The one place check.py reads HOME (PR 5619), in the spelling its rules compare.
+    ("guardrails/check.py", "_home"): (
+        "HOME expands ~ in asks, delete targets and redaction masks; static resolution "
+        "only, never a spawn cwd"
+    ),
     # Guardrail provenance (PR 3565): pure path resolution for a ranking or
     # evidence check. None spawns, writes session metadata or moves a cwd.
-    ("guardrails/check.py", "build_delete_case"): (
-        "HOME expands ~ in delete targets for the judge brief; static resolution only"
-    ),
-    # Ask-escalation (PR 3966): HOME only expands ~ in ask text and delete
-    # targets while matching them; ``ctx.cwd`` is passed through undefaulted,
-    # so an omitted cwd stays omitted. A match only raises risk, never spawns.
-    ("guardrails/check.py", "escalate_asked_targets"): (
-        "HOME expands ~ while matching asks against delete targets; static resolution "
-        "only, cwd passed through as-is, never a spawn cwd"
-    ),
-    # Cleanup consent (PR 4493): HOME only expands ~ while matching an ask's
-    # exact paths against a delete target; ``ctx.cwd`` passes through as-is.
-    ("guardrails/check.py", "apply_cleanup_consent"): (
-        "HOME expands ~ while matching an approved ask's exact paths against delete "
-        "targets; static resolution only, cwd passed through as-is, never a spawn cwd"
-    ),
     ("guardrails/check.py", "evidence_write_verdict"): (
         "resolves a write/edit path exactly as the file tools do (base or process cwd) "
         "to refuse evidence writes; never a spawn cwd"
-    ),
-    # Cleanup follow-on (PR 3992): HOME only rewrites a leading ~ before regexes are built.
-    ("guardrails/check.py", "credential_path_masks"): (
-        "HOME expands ~ in credential path values to build redaction masks; never a spawn cwd"
     ),
     ("guardrails/provenance.py", "plan_creations"): (
         "HOME is a protected-path root for deciding what may be recorded as created"

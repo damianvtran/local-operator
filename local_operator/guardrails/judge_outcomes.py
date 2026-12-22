@@ -26,13 +26,14 @@ Nothing uploads, syncs or reports it: no Guard payload collector reads it.
 from __future__ import annotations
 
 import datetime as _dt
-import os
 import re
 import sqlite3
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
+
+from local_operator.guardrails.hostpath import os
 
 SCHEMA_VERSION: Final = 1
 #: Same rolling window as the local friction counter (``guard/activity.py``).

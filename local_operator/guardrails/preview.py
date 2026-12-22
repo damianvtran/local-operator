@@ -34,7 +34,6 @@ as reachable — that block is what refuses the call on an allow.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
@@ -84,6 +83,7 @@ from local_operator.guardrails.git_secrets import (
     PRE_PUSH_SECRET_LEAK_RULE,
     check_git_secret_leak,
 )
+from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.policy import hit_facts, hits_text, policy_hits
 from local_operator.guardrails.resolve import CallReview, Target
 from local_operator.guardrails.rules import call_text, load_rules
