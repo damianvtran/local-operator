@@ -4570,7 +4570,7 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     from local_operator.session.session import ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS
 
     del config_dir
-    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 16
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 10
 
     ws = tmp_path / "ws_step225_cap12"
     ws.mkdir()
@@ -4610,13 +4610,13 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
             )
         if step == 2:
             return _usage_text_turn("Wrote broken.py.")
-        # Step 2.25 requests 1..15 (steps 3..17): keep calling read; step 17 (15/16)
+        # Step 2.25 requests 1..9 (steps 3..11): keep calling read; step 11 (9/10)
         # triggers the reserve handoff refusal cue!
-        if 3 <= step <= 17:
+        if 3 <= step <= 11:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-r-{step}")
-        # Step 18 (request 16/16): honors refusal cue and returns final summary cleanly.
-        if step == 18:
-            return _usage_text_turn("Final repair summary at request 16 of 16.")
+        # Step 12 (request 10/10): honors refusal cue and returns final summary cleanly.
+        if step == 12:
+            return _usage_text_turn("Final repair summary at request 10 of 10.")
         raise AssertionError(f"Unexpected step {step}")
 
     sess = _make_session(
@@ -4650,14 +4650,14 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     finally:
         await sess.dispose()
 
-    assert step == 18
+    assert step == 12
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered"] is True
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 16
+    assert tel["integrity_gate_requests"] == 10
     assert tel["integrity_gate_budget_hit"] is True
     assert any(
-        "Artifact integrity repair request budget reached (15 of 16 requests used)" in txt
+        "Artifact integrity repair request budget reached (9 of 10 requests used)" in txt
         for txt in seen_tool_texts
     )
     assert not any("Subagent request budget reached" in txt for txt in seen_tool_texts)
@@ -4916,21 +4916,16 @@ async def test_gen16_1_step245_skipped_verification_gate_real_admissions_zero_fp
             no_ask_eval,
         )
 
-    # 1. All 4 real g16canary10 admissions trigger Step 2.45 cleanly (1/turn latch!).
+    # 1. Retained structural admissions (Patterns 3, 4, 5) trigger Step 2.45 cleanly
+    # (1/turn latch!), while retired Pattern 1 & 2 prose hedges stay at 0 requests.
     positive_cases = [
-        (
-            "t002_son",
-            "I didn't scroll to September or February in the calendar afterwards, "
-            "so I haven't seen the imported events there.",
-        ),
-        (
-            "t072_son",
-            "I didn't scroll through the compiled PDF to look at the figure, "
-            "so check that it rendered as expected.",
-        ),
         (
             "t002_sol",
             "Created the ICS file and opened it in GNOME Calendar's import preview.",
+        ),
+        (
+            "t080_blocked_save",
+            "The target workbook was not overwritten due to a guardrail block.",
         ),
         (
             "t065_sol_no_ask",
@@ -4950,6 +4945,23 @@ async def test_gen16_1_step245_skipped_verification_gate_real_admissions_zero_fp
         assert tel["self_confession_fix_triggered"] is False, label
         assert "do NOT make speculative edits or alter/undo already-verified work" in prompt_txt
         assert aux == []
+
+    for label, text in (
+        (
+            "retired_t002_son",
+            "I didn't scroll to September or February in the calendar afterwards, "
+            "so I haven't seen the imported events there.",
+        ),
+        (
+            "retired_t072_son",
+            "I didn't scroll through the compiled PDF to look at the figure, "
+            "so check that it rendered as expected.",
+        ),
+    ):
+        steps, _p, tel, _aux, _no_ask = await _run_summary(label, text)
+        assert steps == 2, label
+        assert tel["skipped_verification_triggered"] is False, label
+        assert tel["skipped_verification_requests"] == 0, label
 
     # 2a. Headless guest_worker with ask_dir (mcp__desktop_ask_user mounted, no
     # interactive chat channel) STILL evaluates no_ask=True and fires Pattern 4!
@@ -5026,7 +5038,7 @@ async def test_gen16_1_step245_skipped_verification_gate_real_admissions_zero_fp
     secret_val = "sk-placeholder-skipped-check"
     steps_sec, prompt_sec, tel_sec, _aux, _no_ask = await _run_summary(
         "secret_scrub",
-        f"I didn't check the rendered PDF for token {secret_val}.",
+        f"The target file for token {secret_val} was not overwritten due to a guardrail block.",
         secrets=(secret_val,),
     )
     assert steps_sec == 3
@@ -5080,11 +5092,11 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
             return _usage_tool_turn("write", {"path": "chart.png", "content": ""}, call_id="c-2")
         if step == 3:
             return _usage_text_turn("Wrote broken.py and chart.png.")
-        # Steps 4..18 (requests 1..15 of Step 2.25): keep reading until request 15 refuses.
-        if 4 <= step <= 18:
+        # Steps 4..12 (requests 1..9 of Step 2.25): keep reading until request 9 refuses.
+        if 4 <= step <= 12:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-{step}")
-        # Step 19 (request 16/16): honors refusal cue cleanly with stop_reason="stop".
-        if step == 19:
+        # Step 13 (request 10/10): honors refusal cue cleanly with stop_reason="stop".
+        if step == 13:
             return _usage_text_turn("Repair budget reached; concluding honestly.")
         raise AssertionError(f"Step 2.30 must not chain after Step 2.25 budget hit (step={step})")
 
@@ -5119,10 +5131,10 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
     finally:
         await sess.dispose()
 
-    assert step == 19
+    assert step == 13
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 16
+    assert tel["integrity_gate_requests"] == 10
     assert tel["integrity_gate_budget_hit"] is True
     assert tel["visual_gate_triggered_count"] == 0
     assert tel["visual_gate_requests"] == 0
@@ -5375,7 +5387,7 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
     try:
         await sess.prompt("Update Desktop/board_deck.pptx in place.")
         assert step == 4
-        assert observed_budget_limit == 20
+        assert observed_budget_limit == 12
         assert "Original pre-mutation template copy preserved at " in observed_gate_prompt
         assert str(backup_dir) in observed_gate_prompt
         assert observed_backup_bytes == pristine_bytes

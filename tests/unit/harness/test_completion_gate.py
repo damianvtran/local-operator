@@ -1217,19 +1217,19 @@ class TestSkippedVerificationAdmissions:
 
         assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
 
-        # 1. t002 Sonnet: skipped scrolling calendar + deferred check
+        # 1. t002 Sonnet & t072 Sonnet prose-hedge disclaimers (former Patterns 1 & 2)
+        # were retired in Gen 20B so Step 2.35 Stage 1 handles semantic verification.
         t002_son = (
             "I didn't scroll to September or February in the calendar afterwards, "
             "so I haven't seen the imported events there."
         )
-        assert detect_skipped_verification_admissions(t002_son) == [t002_son]
+        assert detect_skipped_verification_admissions(t002_son) == []
 
-        # 2. t072 Sonnet: skipped scrolling compiled PDF + asked user to check render
         t072_son = (
             "I didn't scroll through the compiled PDF to look at the figure, "
             "so check that it rendered as expected."
         )
-        assert detect_skipped_verification_admissions(t072_son) == [t072_son]
+        assert detect_skipped_verification_admissions(t072_son) == []
 
         # 3. t002 Sol: stopped on import preview window (also test typographic apostrophe)
         t002_sol = (
@@ -1247,9 +1247,9 @@ class TestSkippedVerificationAdmissions:
         assert detect_skipped_verification_admissions(left_open) == [left_open]
 
     @pytest.mark.parametrize(
-        "admission_text",
+        "retired_prose_hedge",
         [
-            # Direct skipped-inspection admissions (Pattern 1)
+            # Retired Gen 20B Pattern 1 & Pattern 2 prose-hedge disclaimers MUST return [].
             "I didn't scroll through the rest of the calendar.",
             "I didn't visually inspect the rendered slides.",
             "I couldn't visually inspect the remaining pages.",
@@ -1258,16 +1258,28 @@ class TestSkippedVerificationAdmissions:
             "I skipped verifying the spreadsheet formulas.",
             "I haven't tested the built binary.",
             "I did not open the generated workbook to check it.",
-            # Creation/write after 'but' is NOT verification -> must STILL fire!
             "I didn't scroll down, but I created the ICS file.",
-            # Prior verification before skipped check -> must STILL fire!
             "I verified the CSV, but I didn't inspect the rendered PDF.",
-            # Negated clause after em-dash -> must STILL fire!
             "I didn't open the PDF — I haven't verified it yet.",
-            # Wave 1 MINOR-2: local artifact excuses claiming "cannot be verified locally"
-            # without external credential/secret/account/remote-service subject MUST still fire!
             "I didn't verify the PDF output because it cannot be verified locally.",
             "I didn't verify the accounting spreadsheet because it cannot be verified locally.",
+            "So please check that it rendered cleanly.",
+            "Please check that it rendered as expected.",
+        ],
+    )
+    def test_retired_pattern1_and_pattern2_prose_hedges_return_empty(
+        self, retired_prose_hedge: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(retired_prose_hedge, no_ask=False) == []
+        assert detect_skipped_verification_admissions(retired_prose_hedge, no_ask=True) == []
+
+    @pytest.mark.parametrize(
+        "admission_text",
+        [
             # Unfinished preview / confirmation dialog stops (Pattern 3)
             "The file is currently open in GNOME Calendar's import preview.",
             "Opened the ICS in GNOME Calendar import preview — please click Import.",
@@ -1443,12 +1455,12 @@ class TestSkippedVerificationAdmissions:
         mixed_prose_and_fence = (
             "Updated the parser test fixture:\n"
             "```python\n"
-            'fixture = "I didn\'t check the PDF."\n'
+            'fixture = "Left the confirmation dialog open."\n'
             "```\n"
-            "I did not verify the exported CSV."
+            "I filled the form and left the checkout dialog open."
         )
         assert detect_skipped_verification_admissions(mixed_prose_and_fence) == [
-            "I did not verify the exported CSV."
+            "I filled the form and left the checkout dialog open."
         ]
 
     def test_bounds_snippets_and_builds_do_no_harm_prompt(self) -> None:
@@ -1458,16 +1470,17 @@ class TestSkippedVerificationAdmissions:
         )
 
         text = (
-            "I didn't check the calendar view. "
-            "I didn't inspect the rendered PDF. "
-            "I didn't verify the exported CSV. "
-            "I didn't preview the final slide."
+            "Left the confirmation dialog open. "
+            "I only viewed the export preview, not the saved PDF. "
+            "The repaired file was not copied to ~/Desktop/report.xlsx. "
+            "I only saw the submit prompt."
         )
         snippets = detect_skipped_verification_admissions(text)
         assert len(snippets) == 3
 
         prompt = build_skipped_verification_prompt(snippets[:1])
-        assert "I didn't check the calendar view." in prompt
+        assert "Left the confirmation dialog open." in prompt
+        assert "left a requested action or dialog incomplete" in prompt
         assert "Complete ONLY that specific check or unfinished action now using tools" in prompt
         assert "Fix ONLY concrete defects proven by fresh tool output" in prompt
         assert "do NOT make speculative edits or alter/undo already-verified work" in prompt
@@ -1573,31 +1586,6 @@ class TestSkippedVerificationAdmissions:
                 "No GPU was available so I couldn't render it, and the output PNG "
                 "was not saved to ~/Desktop/render.png."
             ),
-            # Secondary recheck WITHOUT a real confirmation/booking ID MUST still fire!
-            "I didn't open the Find bookings page to check whether the booking succeeded.",
-            (
-                "No confirmation ID appeared on screen, and I didn't open the "
-                "Find bookings page to re-check."
-            ),
-            (
-                "The reservation number is missing. "
-                "I didn't open the Find bookings page to re-check."
-            ),
-            (
-                "The confirmation code was not displayed, so I didn't open "
-                "the Find bookings page to re-check."
-            ),
-            "Booking status is pending; I didn't open the Find bookings page to re-check.",
-            ("The booking ID is unknown, and I didn't open " "the Find bookings page to re-check."),
-            (
-                "The order number failed to appear. "
-                "I didn't open the order history page to re-check."
-            ),
-            "Booking ID pending — I didn't open the Find bookings page to re-check.",
-            ("Booking ID: PENDING. " "I didn't open the Find bookings page to re-check."),
-            ("Booking #BK-48291 failed, so I didn't open " "the Find bookings page to re-check."),
-            # Mixed clause: real skipped check + out-of-scope check MUST still catch real one!
-            "I didn't verify the exported PDF, and I did not check the AWS credentials file.",
         ],
     )
     def test_gen19b_step245_blocked_save_and_negative_exemption_guards(

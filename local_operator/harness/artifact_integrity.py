@@ -5294,7 +5294,10 @@ def check_structural_preservation(
                     ),
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original presentation template and update slide text/data "
-                        "in place without wiping template shapes, charts, or images."
+                        "in place without wiping template shapes, charts, or images. "
+                        "Apply structural restoration in one concise script/batch, then "
+                        "re-verify that every updated metric, label, table value, and narrative "
+                        "requested by the user survived intact (no stale template values reverted)."
                         f"{backup_hint_suffix}"
                     ),
                     blocking=True,
@@ -5373,7 +5376,10 @@ def check_structural_preservation(
                     ),
                     remediation_hint=(  # i18n: ignore model-facing prompt
                         "Restore the original template slides and edit existing shapes in place "
-                        "instead of clearing slide spTrees and redrawing shapes from scratch."
+                        "instead of clearing slide spTrees and redrawing shapes from scratch. "
+                        "Apply structural restoration in one concise script/batch, then "
+                        "re-verify that every updated metric, label, table value, and narrative "
+                        "requested by the user survived intact (no stale template values reverted)."
                         f"{backup_hint_suffix}"
                     ),
                     blocking=True,
@@ -5755,22 +5761,24 @@ def _wiped_slide_count(finding: Any) -> int:
 
 
 #: Default adaptive Step 2.25 request-budget ceiling for large multi-slide /
-#: multi-sheet structural repairs (e.g. 21-slide template restorations).
-INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 24
+#: multi-sheet structural repairs (tightened from 24 -> 14 in Gen 20B so
+#: template restorations batch concisely; Save-Commit Grace +2 still protects
+#: against commit-cliff tracebacks).
+INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 14
 
 
 def compute_step225_repair_budget(
     blocking_findings: Sequence[Any],
     *,
-    base_requests: int = 16,
+    base_requests: int = 10,
     max_requests: int = INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
 ) -> int:
     """Compute adaptive Step 2.25 repair request budget for structural wipes.
 
-    Keeps ``base_requests`` (16) for all normal findings (syntax errors, stale
+    Keeps ``base_requests`` (10) for all normal findings (syntax errors, stale
     caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
-    ``max_requests`` (24) only when multi-slide template wipes (3+ slides ->
-    18, 20, 22, 24) or >=2 distinct blocking structural findings (at least 20)
+    ``max_requests`` (14) only when multi-slide template wipes (3-4 slides ->
+    12, 5+ slides -> 14) or >=2 distinct blocking structural findings (14)
     require multi-step XML extraction and visual re-verification.
     """
     budget = base_requests
@@ -5788,7 +5796,8 @@ def compute_step225_repair_budget(
             wiped_slides += _wiped_slide_count(finding)
 
     if wiped_slides >= 3:
-        budget = max(budget, min(max_requests, base_requests + 2 * (wiped_slides - 2)))
+        extra_steps = (wiped_slides - 1) // 2
+        budget = max(budget, min(max_requests, base_requests + 2 * extra_steps))
     if len(distinct_structural_codes_and_paths) >= 2 or structural_count >= 2:
         budget = max(budget, min(max_requests, base_requests + 4))
     return budget
