@@ -36,12 +36,12 @@ DESIGN & CONSTRAINTS
 from __future__ import annotations
 
 import ast
-import os
 import re
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from local_operator.guardrails import hostpath
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
 from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
 
@@ -617,7 +617,7 @@ def _extract_irreversible_matches(
         program, rest = _peel(seg)
         if not program:
             continue
-        base_prog = os.path.basename(program).lower()
+        base_prog = hostpath.program_name(program).lower()
         tokens = [_unquote_shell_token(t) for t in _words(rest)]
 
         if base_prog == "aws":

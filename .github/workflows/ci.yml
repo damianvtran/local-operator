@@ -195,9 +195,10 @@ jobs:
        needs.changes.outputs.i18n != 'false' ||
        needs.changes.outputs.budget != 'false')
     runs-on: ubuntu-latest
-    # Full-tree lint (flake8 + black + isort on 5,200+ files) runs ~7.5-8.5m;
-    # keep headroom above 10m so legitimate config-change full sweeps never flake.
-    timeout-minutes: 15
+    # Full-tree lint (flake8 + black + isort on 5,200+ files) took ~9-10m until
+    # 2026-12-20. Since 2026-12-21 it passes 15m on the nightly run and on any PR
+    # that edits this file, so the old 15m bound cancelled it mid-black.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1140,8 +1141,7 @@ jobs:
           $env:USERPROFILE = $env:HOME
           $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          python -m pytest tests/unit/test_agent_import_boundary.py tests/unit/server/test_edit_workspace_boundary.py tests/unit/network/test_credentials_private_paths.py::test_missing_root_creates_only_leaf_and_missing_parent_refuses tests/unit/network/test_credentials_private_paths.py::test_public_writer_preserves_existing_root_and_ancestors tests/unit/network/test_credentials_private_paths.py::test_two_process_lock_retains_inode_and_actual_timeout tests/unit/network/test_mobility_windows.py tests/unit/test_windows_guard_startup.py tests/unit/test_windows_shell_and_scratchpad.py tests/unit/test_windows_functional_smoke.py tests/unit/network/test_windows_file_pull.py tests/unit/network/test_windows_control_approvals.py tests/unit/guardrails/test_windows_path_walk.py tests/unit/network/test_missing_path_ancestry.py tests/unit/test_sqlite_file_identity.py tests/unit/session/test_deep_search.py tests/unit/test_windows_native_paths.py tests/unit/test_windows_posix_calls.py tests/unit/test_windows_install.py tests/unit/network/test_finite_journal.py tests/unit/server/test_desktop_skill_writes.py tests/unit/tools/test_skill_tool.py tests/unit/hub_sync/test_skill_windows_junctions.py tests/unit/hub_sync/test_skill_windows_resilience.py tests/unit/test_update.py::test_update_command_check_behind tests/unit/test_update.py::test_update_command_check_current tests/unit/test_update.py::test_update_command_check_network_error -n0 -q
-
+          python -m pytest tests/unit/test_agent_import_boundary.py tests/unit/server/test_edit_workspace_boundary.py tests/unit/network/test_credentials_private_paths.py::test_missing_root_creates_only_leaf_and_missing_parent_refuses tests/unit/network/test_credentials_private_paths.py::test_public_writer_preserves_existing_root_and_ancestors tests/unit/network/test_credentials_private_paths.py::test_two_process_lock_retains_inode_and_actual_timeout tests/unit/network/test_mobility_windows.py tests/unit/test_windows_guard_startup.py tests/unit/test_windows_shell_and_scratchpad.py tests/unit/test_windows_functional_smoke.py tests/unit/network/test_windows_file_pull.py tests/unit/network/test_windows_control_approvals.py tests/unit/guardrails/test_windows_path_walk.py tests/unit/network/test_missing_path_ancestry.py tests/unit/test_sqlite_file_identity.py tests/unit/session/test_deep_search.py tests/unit/test_windows_native_paths.py tests/unit/test_windows_posix_calls.py tests/unit/test_windows_install.py tests/unit/network/test_finite_journal.py tests/unit/server/test_desktop_skill_writes.py tests/unit/tools/test_skill_tool.py tests/unit/hub_sync/test_skill_windows_junctions.py tests/unit/hub_sync/test_skill_windows_resilience.py tests/unit/test_update.py::test_update_command_check_behind tests/unit/test_update.py::test_update_command_check_current tests/unit/test_update.py::test_update_command_check_network_error -n0 -q tests/unit/guardrails/test_windows_guard_native.py tests/unit/guardrails/test_git_secret_scan_native.py
       - name: Verify the Team Bridge receiver's Windows arm
         if: needs.changes.outputs.windows != 'false'
         shell: pwsh
@@ -1229,6 +1229,12 @@ jobs:
       - uses: pypa/gh-action-pip-audit@v1.1.0
         with:
           inputs: .
+          # CVE-2026-137940: Pillow's ImageMath crashes on INT32_MIN / -1. Every
+          # release has it and none fixes it yet. Not reachable here: nothing in
+          # this repo imports or calls ImageMath. Remove this line as soon as a
+          # fixed Pillow is released.
+          ignore-vulns: |
+            CVE-2026-137940
 
   # Consolidated live-LLM sanity job: runs CLI sanity FIRST against the bare
   # default install (`-e .`), preserving the lean-dependency guard, then installs

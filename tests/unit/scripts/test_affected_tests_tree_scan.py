@@ -805,7 +805,11 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: `_assert_drift_rejected` to check that only accepted imports wrote sessions.
 #: Both callers use the `isolated` fixture, so the walk covers only
 #: `tmp_path/config/sessions`, never product code.
-_UNSEEN_WALKS = 493
+#: 493 -> 494 after #5619 (623bd29a136, 2026-12-22):
+#: tests/unit/guardrails/test_windows_guard_review.py:144 calls `hostpath.glob` on a
+#: synthetic UNC path (`\\server.example\share\x\*`) to check that a missing share
+#: returns nothing. The walk never touches product code.
+_UNSEEN_WALKS = 494
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

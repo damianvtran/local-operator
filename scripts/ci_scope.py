@@ -163,6 +163,8 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/network/test_windows_file_pull.py",
         "tests/unit/network/test_windows_control_approvals.py",
         "tests/unit/guardrails/test_windows_path_walk.py",
+        "tests/unit/guardrails/test_windows_guard_native.py",
+        "tests/unit/guardrails/test_git_secret_scan_native.py",
         "tests/unit/network/test_missing_path_ancestry.py",
         "tests/unit/test_sqlite_file_identity.py",
         "tests/unit/session/test_deep_search.py",
