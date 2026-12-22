@@ -426,7 +426,12 @@ class SpillStore:
         files use unique same-directory temps so concurrent writers of the
         same content digest cannot rename one another's staging file away or
         interleave a sidecar.
+
+        A digest already in the store is marked recent FIRST. Until its new
+        sidecar lands it still carries the old one, and an old recency invites
+        another process to evict the pair halfway through this rewrite.
         """
+        self._touch(digest)
         _atomic_write_bytes(self._content_path(digest), data)
         encoded_meta = json.dumps(
             {
@@ -562,8 +567,8 @@ class SpillStore:
 
         Recency is the sidecar mtime, which :meth:`_touch` bumps on read, so
         the ordering is genuinely least-recently-USED and not merely oldest-
-        written. Unreadable or orphaned files are reported with a recency of
-        0.0 so eviction sweeps them first.
+        written. Orphaned content is reported with a recency of 0.0 so eviction
+        sweeps it first (:meth:`_unpaired_recency` says what counts as one).
 
         NO SIDECAR IS OPENED. This runs on every write, and a store at its
         ceiling (its normal state) holds thousands of entries: parsing each
@@ -571,7 +576,7 @@ class SpillStore:
         but the grace window ever asks for it (:meth:`_evict` reads the owner of
         the few entries where the answer matters).
         """
-        contents: dict[str, int] = {}
+        contents: dict[str, os.stat_result] = {}
         touched: dict[str, float] = {}
         try:
             with os.scandir(self.root) as listing:
@@ -579,16 +584,53 @@ class SpillStore:
                     digest, suffix = os.path.splitext(item.name)
                     try:
                         if suffix == ".txt":
-                            contents[digest] = item.stat().st_size
+                            contents[digest] = item.stat()
                         elif suffix == ".json":
                             touched[digest] = item.stat().st_mtime
                     except OSError:
                         continue
         except OSError:
             return []
-        # Content with no sidecar (a crash between the two writes, or a swept
-        # sidecar) is unreadable by stat(), so it is pure waste and goes first.
-        return [(digest, size, touched.get(digest, 0.0)) for digest, size in contents.items()]
+        return [
+            (
+                digest,
+                info.st_size,
+                (
+                    touched[digest]
+                    if digest in touched
+                    else self._unpaired_recency(digest, info.st_mtime)
+                ),
+            )
+            for digest, info in contents.items()
+        ]
+
+    def _unpaired_recency(self, digest: str, written: float) -> float:
+        """Recency for content whose sidecar the listing did not show.
+
+        Usually ANOTHER PROCESS is installing it: content is renamed in before
+        its sidecar, and the write lock is per process. Calling that an orphan
+        evicted it first, so its writer handed out a handle that opened nothing.
+        So the sidecar is asked for once more, and content younger than the
+        grace window ranks by its own age while its sidecar is still to come.
+        Only older content (a crash between the two writes, or a swept sidecar)
+        is an orphan: unreadable by :meth:`stat`, so pure waste that goes first.
+        """
+        try:
+            return self._meta_path(digest).stat().st_mtime
+        except OSError:
+            pass
+        return written if time.time() - written < SPILL_SESSION_GRACE_MS / 1000.0 else 0.0
+
+    def _renewed(self, digest: str, recency: float) -> bool:
+        """Whether an entry was written, completed or read since it was listed.
+
+        A sweep of a large store takes long enough for another process to do any
+        of those to an entry already chosen as the oldest.
+        """
+        try:
+            return self._meta_path(digest).stat().st_mtime != recency
+        except OSError:
+            return False  # still unpaired, or already gone: nothing newer to spare
 
     def total_bytes(self) -> int:
         """Bytes of stored content (sidecars excluded — they are ~200 B each
@@ -662,7 +704,10 @@ class SpillStore:
                     break
                 # Asked here, not while listing: the oldest entries usually free
                 # enough before the walk reaches the window at all.
-                if not allow_protected and protected(digest, recency):
+                # The second pass skips both questions: the ceiling must hold.
+                if not allow_protected and (
+                    self._renewed(digest, recency) or protected(digest, recency)
+                ):
                     continue
                 self._remove(digest)
                 total -= size

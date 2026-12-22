@@ -14,6 +14,7 @@ break:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -1184,3 +1185,109 @@ def test_eviction_still_spares_this_sessions_recent_entries_first(
     assert store.write("c" * 4000, session_id="mine") is not None
     assert store.stat(own.digest) is not None
     assert store.stat(foreign.digest) is None
+
+
+def _aged(store: spill.SpillStore, seed: str, seconds: float) -> spill.SpillMeta:
+    """One 4,000-byte entry whose content and sidecar are both ``seconds`` old."""
+    meta = store.write(seed * 4000, session_id="other")
+    assert meta is not None
+    stamp = time.time() - seconds
+    for path in (store._content_path(meta.digest), store._meta_path(meta.digest)):
+        os.utime(path, (stamp, stamp))
+    return meta
+
+
+@pytest.mark.parametrize("lands", ["before-the-ranking", "before-the-delete", "after-the-sweep"])
+def test_a_sweep_spares_an_entry_another_process_is_still_installing(
+    monkeypatch: pytest.MonkeyPatch, lands: str
+) -> None:
+    """Two stores stand in for two processes: the write lock is per process, so one
+    lists the directory between the other's content rename and its sidecar rename."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "9000")
+    writer, sweeper = spill.SpillStore(), spill.SpillStore()
+    oldest = _aged(writer, "a", 7200)
+    installing = writer.write("b" * 4000, session_id="theirs")
+    assert installing is not None
+    sidecar = writer._meta_path(installing.digest)
+    held = sidecar.read_bytes()
+    sidecar.unlink()
+
+    def land() -> None:
+        if not sidecar.exists():
+            sidecar.write_bytes(held)
+
+    real_scandir, real_entries = os.scandir, spill.SpillStore._entries
+
+    def scandir(path: Any) -> Any:
+        listing = list(real_scandir(path))
+        land()
+        return contextlib.nullcontext(iter(listing))
+
+    def entries(self: spill.SpillStore) -> Any:
+        rows = real_entries(self)
+        land()
+        return rows
+
+    # Scoped, so the isolated config directory outlives the interception.
+    with monkeypatch.context() as patch:
+        if lands == "before-the-ranking":
+            patch.setattr(spill.os, "scandir", scandir)
+        elif lands == "before-the-delete":
+            patch.setattr(spill.SpillStore, "_entries", entries)
+        assert sweeper.write("c" * 4000, session_id="mine") is not None
+    land()
+    assert writer.stat(installing.digest) is not None, "a handle just handed out opens nothing"
+    assert writer.stat(oldest.digest) is None, "the least recently used entry should have gone"
+
+
+def test_a_sweep_spares_an_old_entry_that_was_just_written_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same output twice is one digest: a rewrite during a sweep is a fresh handle."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "9000")
+    writer, sweeper = spill.SpillStore(), spill.SpillStore()
+    rewritten, other = _aged(writer, "a", 7200), _aged(writer, "b", 3600)
+    real = spill.SpillStore._entries
+
+    def entries(self: spill.SpillStore) -> Any:
+        rows = real(self)
+        writer._touch(rewritten.digest)
+        return rows
+
+    monkeypatch.setattr(spill.SpillStore, "_entries", entries)
+    assert sweeper.write("c" * 4000, session_id="mine") is not None
+    assert writer.stat(rewritten.digest) is not None
+    assert writer.stat(other.digest) is None
+
+
+def test_a_rewrite_is_recent_before_its_new_sidecar_lands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Between a rewrite's two renames the OLD sidecar is all another process sees."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "9000")
+    writer, sweeper = spill.SpillStore(), spill.SpillStore()
+    rewritten, other = _aged(writer, "a", 7200), _aged(writer, "b", 3600)
+    real = spill._atomic_write_bytes
+    swept: list[bool] = []
+
+    def between(path: Path, data: bytes) -> None:
+        if path == writer._meta_path(rewritten.digest) and not swept:
+            swept.append(True)
+            assert sweeper.write("c" * 4000, session_id="mine") is not None
+        real(path, data)
+
+    monkeypatch.setattr(spill, "_atomic_write_bytes", between)
+    assert writer.write("a" * 4000, session_id="theirs") is not None
+    assert swept and writer.stat(rewritten.digest) is not None
+    assert writer.stat(other.digest) is None
+
+
+def test_a_real_orphan_is_still_the_first_to_go(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Content whose sidecar never came is waste once it is too old to be mid-install."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "9000")
+    store = spill.SpillStore()
+    orphan, readable = _aged(store, "a", 3600), _aged(store, "b", 7200)
+    store._meta_path(orphan.digest).unlink()
+    assert store.write("c" * 4000, session_id="mine") is not None
+    assert not store._content_path(orphan.digest).exists()
+    assert store.stat(readable.digest) is not None

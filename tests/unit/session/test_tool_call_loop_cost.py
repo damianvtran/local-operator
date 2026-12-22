@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import threading
@@ -80,8 +81,34 @@ def test_a_guard_buffer_key_resolves_its_root_once(
     assert keys[0] != keys[1]
 
 
+def test_a_discard_reaches_buffers_filed_under_the_pinned_root(tmp_path: Path) -> None:
+    """A link above the config root repointed mid-session: a revoke must still
+    find what this process has buffered since."""
+    for name in ("one", "two"):
+        (tmp_path / name / "cfg").mkdir(parents=True)
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(tmp_path / "one", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    root = link / "cfg"
+    work_runtime.set_session_team(root, "s", "team")
+    link.unlink()
+    link.symlink_to(tmp_path / "two", target_is_directory=True)
+    work_runtime.set_session_team(root, "s", "team")
+    try:
+        work_runtime.discard_all_buffers(root)
+        assert work_runtime._buffer_key(root, "s") not in work_runtime._SESSION_TEAMS
+    finally:
+        work_runtime.clear_session_team(root, "s")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the no-follow walk is POSIX")
 def test_a_directory_identity_takes_one_walk_and_refuses_every_link(tmp_path: Path) -> None:
+    # ``_directory_identity`` imports these lazily, and an import opens files: the
+    # count below would depend on which test ran first in this process.
+    importlib.import_module("local_operator.network.files")
+    importlib.import_module("local_operator.network.sync")
     base = tmp_path.resolve()
     real = base / "real" / "deep"
     real.mkdir(parents=True)

@@ -1121,17 +1121,20 @@ class RecordPublisher:
     def _write_current(self) -> None:
         """Write the record's current fields. Raises what the write raised."""
         with self._lock:
-            with self._state:
-                if self._closed:
-                    return
-                covered = self._requested
-                # STAMPED WITH THE SNAPSHOT, not after the fence or the disk
-                # let the write through: the beat is evidence that the owner
-                # was reporting THEN, and a write that waited a minute must not
-                # claim the owner was alive at the end of it.
-                self.record.heartbeat_at = time.time()
-                payload = self.record.to_json()
+            covered = 0
             try:
+                with self._state:
+                    if self._closed:
+                        return
+                    covered = self._requested
+                    # STAMPED WITH THE SNAPSHOT, not after the fence or the disk
+                    # let the write through: the beat is evidence that the owner
+                    # was reporting THEN, and a write that waited a minute must
+                    # not claim the owner was alive at the end of it.
+                    self.record.heartbeat_at = time.time()
+                    # Inside the ``try``: a record that cannot be serialised is a
+                    # failed attempt like any other, and must release its waiters.
+                    payload = self.record.to_json()
                 # The fence is chosen from the SNAPSHOT, so a payload that says
                 # busy is always written under it even if the live record moves
                 # on meanwhile (that move has its own request, written next).
@@ -1177,10 +1180,38 @@ class RecordPublisher:
                     self._state.wait()
                 if self._closed:
                     return
-            try:
-                self._write_current()
-            except Exception:  # noqa: BLE001 — a missed record write is self-healing
-                logger.debug("background record write failed", exc_info=True)
+            self._attempt_write()
+
+    def _attempt_write(self) -> None:
+        """One background-mode write: a failure is logged, and the next beat heals it."""
+        try:
+            self._write_current()
+        except Exception:  # noqa: BLE001 — a missed record write is self-healing
+            logger.debug("background record write failed", exc_info=True)
+
+    def _ensure_writer(self) -> bool:
+        """Start the writer thread if there is none; ``False`` when it cannot start.
+
+        Called under ``_state``. ``_writer`` is assigned only AFTER ``start()``
+        returned: an instance that never ran would be notified for ever, so the
+        record would freeze and :meth:`settled` (which turn admission awaits
+        while holding the restart fence) would never resolve. A host out of
+        threads or memory is asked again on the next update.
+        """
+        if self._writer is not None:
+            return True
+        # A parked thread for the publisher's life rather than one per write
+        # (``Thread.start`` waits for the new thread to be scheduled) or a shared
+        # pool (a pool full of slow work would delay the busy bit). Daemon:
+        # exiting never waits on a beat, exactly as a beat never outlived the loop.
+        writer = threading.Thread(target=self._writer_loop, name="lop-record-writer", daemon=True)
+        try:
+            writer.start()
+        except (RuntimeError, MemoryError):
+            logger.warning("record writer thread could not start; writing inline", exc_info=True)
+            return False
+        self._writer = writer
+        return True
 
     def heartbeat(self, **updates: object) -> None:
         """Rewrite the record with fresh liveness plus any changed fields
@@ -1201,20 +1232,15 @@ class RecordPublisher:
                 if hasattr(self.record, key):
                     setattr(self.record, key, value)
             self._requested += 1
-            if self._background:
-                if self._writer is None:
-                    # A parked thread for the publisher's life rather than one
-                    # per write (``Thread.start`` waits for the new thread to be
-                    # scheduled) or a shared pool (a pool full of slow work
-                    # would delay the busy bit). Daemon: exiting never waits on
-                    # a beat, exactly as a beat never outlived the loop.
-                    self._writer = threading.Thread(
-                        target=self._writer_loop, name="lop-record-writer", daemon=True
-                    )
-                    self._writer.start()
+            if self._background and self._ensure_writer():
                 self._state.notify()
                 return
-        self._write_current()
+        if self._background:
+            # No thread to hand the write to. Slow on this caller's loop, but a
+            # record that says idle during a turn lets a restart kill the turn.
+            self._attempt_write()
+        else:
+            self._write_current()
 
     def close(self) -> None:
         """Unpublish this publisher's record and refuse further writes.

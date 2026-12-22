@@ -768,11 +768,16 @@ def _resolved_root(config_dir: str) -> str:
     return str(Path(config_dir).resolve())
 
 
-def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
+def _root_key(config_dir: Path | str) -> str:
+    """The root half of every key here. The discards must use it too: one that
+    resolved the root afresh would miss entries filed under the pinned answer."""
     text = str(config_dir)
     # A relative root means something else after a chdir, so it is never pinned.
-    root = _resolved_root(text) if os.path.isabs(text) else str(Path(text).resolve())
-    return (root, session_id)
+    return _resolved_root(text) if os.path.isabs(text) else str(Path(text).resolve())
+
+
+def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
+    return (_root_key(config_dir), session_id)
 
 
 def set_session_team(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
@@ -1298,7 +1303,7 @@ def discard_session_buffer(config_dir: Path | str, session_id: str) -> None:
 
 
 def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: str) -> int:
-    root_key = str(Path(config_dir).resolve())
+    root_key = _root_key(config_dir)
     removed = 0
     with _BUFFERS_LOCK:
         targets = [
@@ -1318,7 +1323,7 @@ def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: 
 def discard_approval_trackers_for_org(config_dir: Path | str, tenant_id: str) -> int:
     """Clear approval state and pending optional evidence for this tenant, keeping base rows."""
 
-    root_key = str(Path(config_dir).resolve())
+    root_key = _root_key(config_dir)
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
@@ -1331,7 +1336,7 @@ def discard_approval_trackers_for_org(config_dir: Path | str, tenant_id: str) ->
 def discard_all_approval_trackers(config_dir: Path | str) -> int:
     """Clear approval state and pending optional evidence on device revoke."""
 
-    root_key = str(Path(config_dir).resolve())
+    root_key = _root_key(config_dir)
     cleared = 0
     with _BUFFERS_LOCK:
         for k, buf in _BUFFERS.items():
@@ -1797,7 +1802,7 @@ async def evaluate_active_trace_friction(
 def discard_buffers_for_team(
     config_dir: Path | str, account_id: str, tenant_id: str, team_id: str
 ) -> int:
-    root_key = str(Path(config_dir).resolve())
+    root_key = _root_key(config_dir)
     removed = 0
     with _BUFFERS_LOCK:
         targets = [
@@ -1816,7 +1821,7 @@ def discard_buffers_for_team(
 
 
 def discard_all_buffers(config_dir: Path | str | None = None) -> int:
-    root_key = str(Path(config_dir).resolve()) if config_dir is not None else None
+    root_key = _root_key(config_dir) if config_dir is not None else None
     removed = 0
     with _BUFFERS_LOCK:
         targets = [k for k in _BUFFERS if root_key is None or k[0] == root_key]

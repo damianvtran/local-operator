@@ -75,6 +75,10 @@ def _publisher(root: Path) -> registry.RecordPublisher:
     return registry.RecordPublisher(record, root, background=True)
 
 
+def _full_disk(*_args: Any, **_kwargs: Any) -> None:
+    raise OSError("disk full")
+
+
 def _on_disk(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text())
 
@@ -126,17 +130,76 @@ def test_a_failed_write_releases_its_waiters_and_the_next_one_lands(
     publisher = _publisher(tmp_path)
     real = registry._staged_write
 
-    def refuse(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("disk full")
-
     try:
-        monkeypatch.setattr(registry, "_staged_write", refuse)
+        monkeypatch.setattr(registry, "_staged_write", _full_disk)
         publisher.heartbeat(waiting_on=3)
         publisher.settled().result(timeout=5)
         monkeypatch.setattr(registry, "_staged_write", real)
         publisher.heartbeat()
         publisher.settled().result(timeout=5)
         assert _on_disk(publisher.path)["waiting_on"] == 3
+    finally:
+        publisher.close()
+
+
+def test_an_unserialisable_record_releases_its_waiters_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure can come before the disk is reached; a turn must not park on it."""
+    publisher = _publisher(tmp_path)
+    attempts: list[int] = []
+
+    def refuse(self: SessionRecord) -> dict[str, Any]:
+        attempts.append(1)
+        raise TypeError("not serialisable")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(SessionRecord, "to_json", refuse)
+            publisher.heartbeat(waiting_on=3)
+            publisher.settled().result(timeout=5)
+            time.sleep(0.1)
+            assert len(attempts) == 1, "the writer spun on a write that cannot succeed"
+        publisher.heartbeat()
+        publisher.settled().result(timeout=5)
+        assert _on_disk(publisher.path)["waiting_on"] == 3
+    finally:
+        publisher.close()
+
+
+def test_a_writer_that_cannot_start_writes_inline_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk: _Disk
+) -> None:
+    """One ``can't start new thread`` used to end every later write and park every
+    ``settled()`` waiter: a turn admission waiting there holds the restart fence."""
+    publisher = _publisher(tmp_path)
+    real = threading.Thread.start
+    refused: list[str] = []
+
+    def start(self: threading.Thread) -> None:
+        if self.name == "lop-record-writer" and len(refused) < 2:
+            refused.append(self.name)
+            raise RuntimeError("can't start new thread")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    try:
+        disk.threads.clear()
+        publisher.heartbeat(busy=True)
+        publisher.settled().result(timeout=5)
+        assert _on_disk(publisher.path)["busy"] is True
+        # Refused again, and this time the disk refuses too: still nobody parks.
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "_staged_write", _full_disk)
+            publisher.heartbeat(waiting_on=3)
+            publisher.settled().result(timeout=5)
+        # Threads are available again: the write goes back off the caller's loop.
+        publisher.heartbeat(busy=False)
+        publisher.settled().result(timeout=5)
+        on_disk = _on_disk(publisher.path)
+        assert (on_disk["busy"], on_disk["waiting_on"]) == (False, 3)
+        assert len(refused) == 2
+        assert disk.threads == [threading.current_thread().name, "lop-record-writer"]
     finally:
         publisher.close()
 
