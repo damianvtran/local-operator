@@ -49,6 +49,10 @@ MAX_DELEGATION_PAGES = 32
 
 _TIMEOUT_SECONDS = 30.0
 
+#: Bounds for the enrolment settings answer: one short printable id and secret.
+_MAX_ENROL_CONFIG_BYTES = 4_096
+_OAUTH_CLIENT_VALUE_RE = re.compile(r"[\x21-\x7e]{1,256}")
+
 Request = Callable[..., Any]
 
 
@@ -468,6 +472,49 @@ class VaultClient:
             action="fetch Vault v2.1 trust bootstrap",
             max_response_bytes=65_536,
         )
+
+    def agent_enrol_google_config(self) -> tuple[str, str]:
+        """``GET /v1/vaults/agent/enrol/config``: Google's ``(client_id, client_secret)``.
+
+        Accepts only the exact v1 shape. Every failure is a fixed message with the HTTP
+        status and never the upstream body, which could carry the secret.
+        """
+        import requests
+
+        from local_operator.clients._http import APIError
+
+        error = "Could not read Vault enrolment settings"
+        try:
+            response = self._request(
+                "GET",
+                f"{self.base_url}/vaults/agent/enrol/config",
+                headers=dict(self._headers),
+                allow_redirects=False,
+                timeout=_TIMEOUT_SECONDS,
+            )
+        except requests.exceptions.RequestException:
+            raise APIError(error, status_code=None) from None
+        status = response.status_code
+        if status != 200 or len(response.content) > _MAX_ENROL_CONFIG_BYTES:
+            raise APIError(error, status_code=status)
+        try:
+            body = json.loads(response.content.decode("utf-8"), object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            raise APIError(error, status_code=status) from None
+        google = body.get("google") if isinstance(body, dict) else None
+        if (
+            not isinstance(google, dict)
+            or body.keys() != {"version", "google"}
+            or type(body["version"]) is not int
+            or body["version"] != 1
+            or google.keys() != {"client_id", "client_secret"}
+            or not all(
+                isinstance(value, str) and _OAUTH_CLIENT_VALUE_RE.fullmatch(value)
+                for value in google.values()
+            )
+        ):
+            raise APIError(error, status_code=status)
+        return google["client_id"], google["client_secret"]
 
     def agent_enrol_submit(
         self,

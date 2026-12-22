@@ -51,10 +51,10 @@ files or commits; credentials go only into the secret store. Report resolution a
 
 ## Readiness and refusals
 
-Use the `guide://credentials` filter: `transfer_state` shows `transfers.state`, independent of Vault `available`.
-`ready` means local device setup only, not permission. Missing, unknown or `unavailable`? No transfer.
-Stop if locally disabled. For Vault operations, stop if Vault access is unavailable or unknown.
-Native `enroll_required` (Vault access, not transfers): `lop vault enroll`, activate in Console Devices, then separately
-approve in Agent access (also where to revoke). `awaiting_sync`: compare fingerprints and sync existing approvals with
-`lop vault connect --sync`. Native `can_share: false` does not rule out a write grant: status verifies reads, not writes.
+Use the `guide://credentials` filter: `transfer_state` shows `transfers.state`, independent of Vault `available`. `ready` means local
+device setup only, not permission. Missing, unknown or `unavailable`? No transfer. Stop if locally disabled. For Vault operations, stop if
+access is unavailable or unknown. Native `enroll_required` (Vault access, not transfers): if your operator asked, on a desktop run
+`lop vault enroll` yourself in the background (up to 15 min) and relay its fingerprint; else ask them to. Only they sign in, compare the
+fingerprint, activate in Console Devices and approve in Agent access (revoke there too). `awaiting_sync`: compare fingerprints and sync
+approvals with `lop vault connect --sync`. Native `can_share: false` does not rule out a write grant: status verifies reads, not writes.
 Legacy `lop vault connect` opens approval. Report the exact refusal. Never auto-grant, bypass approval or retry an uncertain upload.

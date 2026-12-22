@@ -32,6 +32,7 @@ from typing import Callable, Literal, Mapping
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
 from local_operator.vault_agent.client import ITEM_ID_RE, VaultClient
 from local_operator.vault_agent.resolve import (
+    ENROLL_GUIDANCE,
     GATE_CLOSED,
     INVALID_ID,
     KEY_UNREADABLE,
@@ -408,7 +409,7 @@ def prepare_share(
         raise VaultAgentRefusal(
             "floor_unavailable",
             "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
-            "Ask the user to run `lop vault enroll`.",
+            + ENROLL_GUIDANCE,
         )
     try:
         seed = keys.load_seed(gate.endpoint_id, config_dir)
@@ -822,7 +823,7 @@ def execute_prepared_share(
         raise VaultAgentRefusal(
             "floor_unavailable",
             "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
-            "Ask the user to run `lop vault enroll`.",
+            + ENROLL_GUIDANCE,
         )
 
     try:
