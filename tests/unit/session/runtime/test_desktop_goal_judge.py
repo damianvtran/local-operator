@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from local_operator.session.goal_judge import (
     STALLED_BREAKER_NOTICE,
     goal_continuation_prompt,
 )
+from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
@@ -704,6 +706,253 @@ async def test_a_user_stop_ends_a_long_streak_on_the_owner(tmp_path):
         assert session.goal_judge["run"] == stop_at
         assert stream.turn_calls == stop_at + 1
         assert len(stream.judge_calls) == stop_at
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+def _age_goal_record(directory) -> None:
+    """Make the recovery check due, as if five quiet minutes had passed."""
+    import os
+    import time
+
+    from local_operator.resume import GOAL_SIDECAR_NAME
+    from local_operator.wakes.goals import GOAL_RETRY_S
+
+    clock = time.time() - GOAL_RETRY_S - 1
+    os.utime(directory / GOAL_SIDECAR_NAME, (clock, clock))
+
+
+async def _stop_while_judging(session, handle, stream) -> None:
+    """The user's stop, landing between turns with the verdict still open."""
+    stream.judge_gate = asyncio.Event()
+    await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+    await asyncio.wait_for(stream.judge_started.wait(), 20)
+    assert not session.is_streaming, "the point of the case: no turn is running"
+    # The op a stop button sends, through the real dispatch: that is where the
+    # stop is marked as the user's.
+    await RuntimeServer(handle, kind="tui")._dispatch("abort", {"op": "abort"})
+    stream.judge_gate.set()
+    driver = handle._goal_judge_driver()
+    await wait_for(lambda: not driver.in_flight)
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_a_user_stop_while_judging_holds_through_recovery_and_restart(tmp_path):
+    """The stop ends the goal's own work until the user acts, and nothing else."""
+    directory = tmp_path / "stoppedgoal"
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        await _stop_while_judging(session, handle, stream)
+        assert stream.turn_calls == 1, "only the user's own turn ran"
+        assert session.goal == "Ship it" and session.goal_status == "active"
+        assert session.goal_judge_state.state == "waiting"
+        _age_goal_record(directory)
+        handle.rearm_goal_judge()
+        await asyncio.sleep(0.05)
+        assert len(stream.judge_calls) == 1, "recovery must not restart a stopped goal"
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+    # A restart is not the user coming back.
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    handle = make_handle(session)
+    try:
+        assert session.goal_judge_state.held
+        _age_goal_record(directory)
+        handle.rearm_goal_judge()
+        await asyncio.sleep(0.05)
+        assert stream.requests == []
+
+        # Neither is a turn the harness opened for itself.
+        await handle.prompt("a wake", command_id="w1", wait_complete=True, harness_injected=True)
+        await asyncio.sleep(0.05)
+        assert stream.judge_calls == [] and stream.turn_calls == 1
+
+        # Their next message is.
+        await handle.prompt("carry on", command_id="c2", wait_complete=True)
+        await wait_for(lambda: session.goal_status == "done")
+        assert _user_rows(session).count(goal_continuation_prompt("Ship it")) == 1
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_user_stop_withdraws_a_queued_continuation(tmp_path):
+    """Verdict in, continuation queued, turn not yet started: the stop still wins."""
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(tmp_path / "sess", stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        stream.judge_gate = asyncio.Event()
+        await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 20)
+        # The lock stands in for whatever the queue is waiting behind. Taken
+        # before the verdict arrives, so the continuation cannot start first.
+        await session._turn_lock.acquire()
+        try:
+            stream.judge_gate.set()
+            await wait_for(lambda: session.goal_judge_state.state == "continuing")
+            await asyncio.sleep(0.05)
+            await RuntimeServer(handle, kind="tui")._dispatch("abort", {"op": "abort"})
+        finally:
+            session._turn_lock.release()
+        driver = handle._goal_judge
+        assert driver is not None
+        await wait_for(lambda: not driver.in_flight)
+        assert stream.turn_calls == 1
+        assert goal_continuation_prompt("Ship it") not in _user_rows(session)
+        assert session.goal_judge_state.state == "waiting"
+        assert session.goal_judge_state.held
+        # A deliberate stop is not a failed turn, so it leaves no incident row.
+        rows = "".join(path.read_text() for path in (tmp_path / "sess").glob("*.jsonl"))
+        assert "Ship it" in rows and "session_incident" not in rows
+        # A stop the user asked for is not a failed turn in their transcript.
+        rows = "".join(path.read_text() for path in (tmp_path / "sess").rglob("*.jsonl"))
+        assert "Ship it" in rows and "session_incident" not in rows
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_user_stop_holds_after_a_restart_cut_the_judge_off(tmp_path):
+    """The record still says `judging` and nothing is: the stop must hold anyway."""
+    directory = tmp_path / "handedoff"
+    stream = JudgeStream([JUDGE_CONTINUE])
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    stream.judge_gate = asyncio.Event()  # never set: the verdict never comes
+    try:
+        await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 20)
+        handle.begin_retire("build-flip")
+        handle.request_stop()
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    handle = make_handle(session)
+    try:
+        assert session.goal_judge_state.state == "judging"
+        assert handle._goal_judge is None, "the point of the case: no judge is running"
+        await RuntimeServer(handle, kind="tui")._dispatch("abort", {"op": "abort"})
+        assert session.goal_judge_state.state == "waiting"
+        assert session.goal_judge_state.held
+        _age_goal_record(directory)
+        handle.rearm_goal_judge()
+        await asyncio.sleep(0.05)
+        assert stream.requests == []
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_outlives_a_message_that_was_still_being_decoded(tmp_path, monkeypatch):
+    """The user sent a picture and THEN pressed stop. The stop is the later act."""
+    import local_operator.session.runtime.serving as serving_module
+
+    decoding, decoded = asyncio.Event(), asyncio.Event()
+
+    async def slow_decode(images: Any) -> list[Any]:
+        decoding.set()
+        await decoded.wait()
+        return []
+
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(tmp_path / "sess", stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        stream.judge_gate = asyncio.Event()
+        await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 20)
+        monkeypatch.setattr(serving_module, "_image_blocks_async", slow_decode)
+        picture = [{"data_b64": "", "mime_type": "image/png"}]
+        message = asyncio.create_task(
+            handle.prompt("look at this", picture, command_id="c2", wait_complete=True)
+        )
+        await asyncio.wait_for(decoding.wait(), 20)
+        await RuntimeServer(handle, kind="tui")._dispatch("abort", {"op": "abort"})
+        decoded.set()
+        await message
+        assert session.goal_judge_state.held
+    finally:
+        assert stream.judge_gate is not None
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["session abort", "supervisor cancel", "restart handoff"])
+async def test_an_abort_the_harness_makes_does_not_hold_the_goal(tmp_path, origin):
+    """The other direction: a goal nobody stopped must recover without help."""
+    directory = tmp_path / "abortedgoal"
+    stream = JudgeStream([JUDGE_CONTINUE] * 3)
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    stream.judge_gate = asyncio.Event()
+    try:
+        await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.judge_started.wait(), 20)
+        if origin == "session abort":
+            session.abort("steering")
+        elif origin == "supervisor cancel":
+            frame = {"op": "cancel", "mode": "immediate"}
+            await RuntimeServer(handle, kind="tui")._dispatch("cancel", frame)
+        else:
+            handle.begin_retire("build-flip")
+            handle.request_stop()
+    finally:
+        stream.judge_gate.set()
+        await handle.dispose()
+        await session.dispose()
+
+    stream = JudgeStream([JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    handle = make_handle(session)
+    try:
+        assert not session.goal_judge_state.held
+        _age_goal_record(directory)
+        handle.rearm_goal_judge()
+        await wait_for(lambda: session.goal_status == "done")
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_with_nothing_running_does_not_hold_the_goal(tmp_path, monkeypatch):
+    """A stray press on an idle session must not suspend a goal that recovers."""
+    session = make_owner_session(tmp_path / "sess", JudgeStream([]))
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        await handle.abort(user_stop=True)
+        assert not session.goal_judge_state.held
+
+        # A loop between two turns IS something running, as it is in the terminal.
+        async def cancel() -> None:
+            loop.running = False
+
+        loop = SimpleNamespace(running=True, cancel=cancel)
+        monkeypatch.setattr(handle, "_goal_loop", loop)
+        await handle.abort(user_stop=True)
+        assert session.goal_judge_state.held
     finally:
         await handle.dispose()
         await session.dispose()

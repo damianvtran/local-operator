@@ -12653,6 +12653,7 @@ class Session:
         verdict: str | None = None,
         reason: str | None = None,
         failures: int | None = None,
+        held: bool | None = None,
     ) -> None:
         """Journal one judge transition and publish it — the judge's only writer.
 
@@ -12673,6 +12674,8 @@ class Session:
             judge.reason = reason
         if failures is not None:
             judge.failures = int(failures)
+        if held is not None:
+            judge.held = held
         self._persist_goal_record()
         self.refresh_frontend_state()
 
@@ -15496,6 +15499,7 @@ class Session:
         # ``AudioInputUnsupported``); it is the audio door's rung-6 honest
         # error. It is cheap for every OTHER prompt: the check is one truthiness
         # test when ``audio`` is empty, which is every send but the recording.
+        arrived_at_epoch = self._abort_epoch
         # A PERSON'S PROMPT IS VISIBLE FROM HERE UNTIL IT HOLDS THE LOCK, so a
         # Team Bridge body follow-up that wins the lock first (queued on the
         # FIFO before this acquire, or across the expansion's await) yields
@@ -15602,6 +15606,11 @@ class Session:
             # live stream, a background job's peek) reaches the model before the
             # request this prompt is about to build.
             await self._flush_shape_incidents()
+            if harness_injected and self._abort_epoch != arrived_at_epoch:
+                # Only a FRESH request supersedes an interrupt. This turn was the
+                # harness's own (a goal or loop continuation) and the stop landed
+                # while it waited above, so running it would undo the stop.
+                raise RuntimeError("stopped before this continuation started")
             # A fresh user prompt supersedes any earlier interrupt request.
             self._abort_requested = False
             # ...and any earlier boundary cancel, for the same reason: the
