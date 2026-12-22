@@ -22,7 +22,7 @@ import itertools
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -79,6 +79,48 @@ def test_rating_a_long_run_stays_quick(command: str, risk: str | None, tmp_path:
     assert risk is None or done.stdout.strip() == risk
 
 
+_READ = """
+import resource, sys
+resource.setrlimit(resource.RLIMIT_CPU, ({limit}, {limit} + 5))
+from types import SimpleNamespace
+from local_operator.guardrails import check
+text = sys.stdin.read()
+{call}
+"""
+_READ_ANSWER = """
+nothing = SimpleNamespace(words=(), listed={}, calls=[])
+case = check.DeleteCase(
+    paths=[], operator_only=frozenset(), unverifiable=[], operator=nothing, evidence=nothing,
+    operator_words=(), excluded="", facts=(), env={}, stop=(), home="/h", cwd=None,
+)
+print(case.verify(text))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_CPU is POSIX only")
+@pytest.mark.parametrize(
+    ("text", "call", "printed"),
+    [
+        pytest.param(
+            "[link]" + " " * 8_000 + "!",
+            "print(check._hit_test_desktop_ui_tree_text(text, 5, 5))",
+            "None",
+            id="screen-description",
+        ),
+        pytest.param(
+            "ALLOW evidence=" + " " * 4_000 + ";", _READ_ANSWER, "('', '')", id="judge-answer"
+        ),
+    ],
+)
+def test_reading_other_long_text_stays_quick(text: str, call: str, printed: str) -> None:
+    script = _READ.format(limit=_CPU_LIMIT_S, call=call)
+    done = subprocess.run(
+        [sys.executable, "-c", script], input=text, capture_output=True, text=True
+    )
+    assert done.returncode == 0, f"stopped at {_CPU_LIMIT_S} s of CPU\n{done.stderr[-2000:]}"
+    assert done.stdout.strip() == printed
+
+
 @pytest.mark.parametrize(
     ("text", "left"),
     [
@@ -131,6 +173,24 @@ def _searches(pattern: re.Pattern[str]) -> Callable[[str], bool]:
 
 def _match_end(pattern: re.Pattern[str]) -> Callable[[str], int | None]:
     return lambda text: match.end() if (match := pattern.match(text)) else None
+
+
+_OLD_EVIDENCE = re.compile(r"evidence\s*=\s*([\w,\s]+?)(?=\s+\w+=|\s*$|\s+operator)")
+_OLD_TREE_LINE = re.compile(
+    r"^\[([^\]]+)\]\s+(.+?)\s+@\s+\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)\s+\[(\d+)[×x](\d+)\]$"
+)
+
+
+def _evidence_ids(pattern: re.Pattern[str]) -> Callable[[str], Sequence[str]]:
+    return lambda text: " ".join(pattern.findall(text)).replace(",", " ").split()
+
+
+def _old_tree_line(line: str) -> object:
+    match = _OLD_TREE_LINE.match(line)
+    # A label of blanks only is no label: the caller skipped that line.
+    if match is None or not match.group(2).strip():
+        return None
+    return match.group(1), match.group(2), tuple(float(n) for n in match.groups()[2:])
 
 
 _OLD_REDIRECTS = re.compile(r"(?:\s+\d*(?:>>|>&|<&|>|<)\s*\S*|\s+&>>?\s*\S*)+\s*$")
@@ -229,6 +289,22 @@ def _guard_dir_tokens(text: str) -> list[tuple[str, str]]:
             lambda t: [fnmatch.fnmatchcase(n, t) for n in ("a", "[", "]", "!", "[a", "a]", t)],
             lambda t: [hostpath.name_matches(n, t) for n in ("a", "[", "]", "!", "[a", "a]", t)],
             id="brackets-in-a-glob",
+        ),
+        pytest.param(
+            ["evidence=" + t for t in _mixes(("e1", " ", ",", "a=", "operator", ";", "="), 6)],
+            _evidence_ids(_OLD_EVIDENCE),
+            _evidence_ids(check._EVIDENCE_IDS_RE),
+            id="cited-evidence",
+        ),
+        pytest.param(
+            [
+                f"[link]{t}@ (5,-5.5) [9×9]"
+                for t in _mixes((" ", "a", "@", "]", "[", " @ (1,2)", "\t"), 5)
+            ]
+            + _mixes(("[link]", "[", " ", "a", " @ ", "(5,5)", "[9x9]"), 6),
+            _old_tree_line,
+            check._parse_ui_tree_line,
+            id="screen-description-lines",
         ),
     ],
 )
