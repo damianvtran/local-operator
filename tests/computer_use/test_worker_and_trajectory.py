@@ -1868,6 +1868,9 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
                 ],
             },
         ]
+        # Case B: Safari frontmost, but 1Password has an on-screen background window ->
+        # targetless desktop worker still pre-acquires a safe desktop lease on Safari
+        # for t=0 cursor visibility, while NEVER capturing any /observe or screenshot!
         mock_computer_host.requests.clear()
         seen_turn1_images.clear()
         rec_bg_denied = await controller.start(
@@ -1876,7 +1879,11 @@ async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscre
             cursor_scope="desktop",
             max_steps=5,
         )
-        assert rec_bg_denied.lease_id is None
+        assert rec_bg_denied.lease is not None
+        assert rec_bg_denied.lease.cursor_scope == "desktop"
+        assert rec_bg_denied.lease.target.app_id == "com.apple.Safari"
+        assert rec_bg_denied.lease.target.window_id is None
+        assert rec_bg_denied.target is None
         assert rec_bg_denied._watcher_task is not None
         await asyncio.wait_for(rec_bg_denied._watcher_task, timeout=8.0)
         assert seen_turn1_images == []
@@ -1982,8 +1989,14 @@ async def test_worker_bootstrap_targetless_desktop_scope_not_trapped_in_frontmos
             cursor_scope="desktop",
             max_steps=8,
         )
-        # Targetless desktop worker MUST NOT pin a lease to Safari.
-        assert record.lease_id is None
+        # Targetless desktop worker pre-acquires a t=0 desktop-scope lease on
+        # Safari (window_id=None, record.target=None) so the visible agent cursor
+        # appears immediately, without pinning/trapping it from Dock or Steam!
+        assert record.lease is not None and record.lease_id is not None
+        assert record.lease.cursor_scope == "desktop"
+        assert record.lease.target.app_id == "com.apple.Safari"
+        assert record.lease.target.window_id is None
+        assert record.target is None
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=8.0)
         assert record.state == "completed", record.last_error
@@ -2242,5 +2255,470 @@ async def test_worker_start_stop_race_launch_failure_and_bootstrap_timeout(
         assert not any("Pre-acquired active lease" in p for p in seen_prompts)
     finally:
         release_lease.set()
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_bootstrap_preacquires_lease_ignoring_sentinel_windows(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 2: multi-app desktop worker skips 1x1 off-screen sentinels and pre-acquires t=0 lease."""
+    from local_operator.harness.types import ImageContent
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def steam_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam",
+                            "name": "Steam",
+                            "pid": 1001,
+                            "active": True,
+                            "frontmost": True,
+                            "windows": [
+                                {
+                                    "window_id": "99",
+                                    "app_id": "com.valvesoftware.steam",
+                                    "title": "",
+                                    "bounds": {"x": -15000, "y": 16116, "width": 1, "height": 1},
+                                    "focused": False,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 1002,
+                            "active": False,
+                            "frontmost": False,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                                    "focused": True,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    sparse_tree = {
+        "kind": "full",
+        "base_observation_id": None,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "Steam",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                "actions": ["raise"],
+                "redacted": False,
+            }
+        ],
+        "removed": [],
+        "truncated": False,
+    }
+    mock_computer_host.next_observe_overrides.append({"tree": sparse_tree, "window_title": "Steam"})
+    mock_computer_host._dispatch = steam_dispatch  # type: ignore[method-assign]
+    seen_prompts: list[str] = []
+    seen_images: list[ImageContent] = []
+
+    async def steam_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                seen_prompts.append(msg.text)
+                for block in getattr(msg, "content", ()) or ():
+                    if isinstance(block, ImageContent):
+                        seen_images.append(block)
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-steam-boot"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=steam_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Interact with Steam",
+            app_ids=["com.valvesoftware.steam", "com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=6,
+        )
+        # Immediately at t=0: lease acquired on steam.helper (not sentinel steam),
+        # window_id=None, record.target=None, and .thinking cursor heartbeat queued!
+        assert record.lease is not None and record.lease_id is not None
+        assert record.lease.cursor_scope == "desktop"
+        assert record.lease.target.app_id == "com.valvesoftware.steam.helper"
+        assert record.lease.target.window_id is None
+        assert record.target is None
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+        assert record.state == "completed", record.last_error
+        assert any("Pre-acquired active lease" in p and "window_id=121" in p for p in seen_prompts)
+        assert any("Pre-seeded initial screenshot" in p for p in seen_prompts)
+        assert len(seen_images) >= 1
+        assert any(cs.get("mode") == "thinking" for cs in mock_computer_host.cursor_states)
+    finally:
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wait_status_wakes_immediately_on_steer_generation_change(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 3: wait_status(wait_s=15) wakes immediately when steer() increments generation."""
+    import time as _time
+
+    gate = asyncio.Event()
+
+    async def runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        del record, worker_tool
+        await gate.wait()
+        return "done"
+
+    controller = ComputerUseWorkerController(
+        session_id="sess-wait-gen",
+        config_dir=mock_computer_host.config_root,
+        session_dir=tmp_path / "wait-gen",
+        runner_factory=runner,
+    )
+    try:
+        record = await controller.start(
+            goal="Wait for steer",
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=6,
+        )
+
+        async def _steer_soon() -> None:
+            await asyncio.sleep(0.05)
+            await controller.steer(
+                record.worker_id,
+                command="instruct",
+                instruction="Can you go to Slack instead?",
+            )
+
+        steer_task = asyncio.create_task(_steer_soon())
+        t0 = _time.monotonic()
+        snap = await controller.wait_status(record.worker_id, wait_s=15.0)
+        elapsed = _time.monotonic() - t0
+        await steer_task
+        assert (
+            elapsed < 2.0
+        ), f"wait_status stayed blocked for {elapsed:.2f}s instead of waking on steer"
+        assert snap["generation"] == 1
+        assert snap["latest_instruction"] == "Can you go to Slack instead?"
+        assert snap["step_count"] == 0
+    finally:
+        gate.set()
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_security_invariants(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 3: human user steer widens desktop worker app_ids; background/app/tool stay immutable."""
+    from local_operator.computer_use.policy import ComputerPolicyStore
+    from local_operator.computer_use.session import ComputerSession
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.harness.types import ToolContext
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def multi_app_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 1002,
+                            "active": True,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.tinyspeck.slackmacgap",
+                            "name": "Slack",
+                            "pid": 2001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-slack",
+                                    "app_id": "com.tinyspeck.slackmacgap",
+                                    "title": "Slack",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.example.BlockedApp",
+                            "name": "BlockedApp",
+                            "pid": 3001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-blk",
+                                    "app_id": "com.example.BlockedApp",
+                                    "title": "BlockedApp",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.1password.1password",
+                            "name": "1Password",
+                            "pid": 4001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-1p",
+                                    "app_id": "com.1password.1password",
+                                    "title": "1Password",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = multi_app_dispatch  # type: ignore[method-assign]
+    policy = ComputerPolicyStore(mock_computer_host.config_root)
+    policy.block_app("com.example.BlockedApp")
+
+    worker_tools: dict[str, Any] = {}
+    ready_events: dict[str, asyncio.Event] = {}
+    hold_gate = asyncio.Event()
+
+    async def capture_runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        worker_tools[record.worker_id] = worker_tool
+        if record.worker_id in ready_events:
+            ready_events[record.worker_id].set()
+        await hold_gate.wait()
+        return "done"
+
+    transcript_dir = tmp_path / "sess-steer-widen"
+    session = ComputerSession(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192),
+        stream_fn=lambda req, sig=None: (_ for _ in ()),  # never called directly
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda _m=None: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+        runner_factory=capture_runner,
+    )
+    session._computer_worker = controller
+    ctx = ToolContext(session_id=session.session_id, computer_worker=controller)
+    parent_tool = build_computer_tool(ctx, controller_override=controller)
+    assert parent_tool is not None
+
+    try:
+        # 1) Start desktop-scope worker narrowed initially to Steam apps.
+        desk_rec = await controller.start(
+            goal="Use Steam",
+            app_ids=["com.valvesoftware.steam", "com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=10,
+        )
+        # Wait briefly for custom runner to register worker_tool.
+        for _ in range(50):
+            if desk_rec.worker_id in worker_tools:
+                break
+            await asyncio.sleep(0.01)
+        desk_tool = worker_tools[desk_rec.worker_id]
+
+        # Acquire initial desktop lease on steam.helper.
+        acq = await desk_tool.execute(
+            "w-la-1",
+            {"op": "lease_acquire", "app_id": "com.valvesoftware.steam.helper"},
+            None,
+            None,
+            ctx,
+        )
+        assert acq.is_error is False, acq.text
+
+        # BEFORE user steer: apps(list) shows ONLY Steam Helper; Slack is blocked!
+        before_list = await desk_tool.execute(
+            "w-list-1", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert before_list.is_error is False and before_list.details is not None
+        assert [a["app_id"] for a in before_list.details["apps"]] == [
+            "com.valvesoftware.steam.helper"
+        ]
+        before_slack = await desk_tool.execute(
+            "w-obs-slack-1",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert before_slack.is_error is True and before_slack.details is not None
+        assert before_slack.details["code"] == "policy_denied"
+
+        # 2) Programmatic worker_steer (via tool) does NOT widen app_ids!
+        prog_steer = await parent_tool.execute(
+            "p-steer-1",
+            {
+                "op": "worker_steer",
+                "worker_id": desk_rec.worker_id,
+                "command": "instruct",
+                "instruction": "Check Steam library",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert prog_steer.is_error is False
+        assert desk_rec.app_ids == ("com.valvesoftware.steam", "com.valvesoftware.steam.helper")
+
+        # 3) Direct human user steer via ComputerSession.steer DOES widen desktop worker app_ids!
+        session._is_streaming = True
+        session.steer("Can you go to Slack instead?")
+        for _ in range(50):
+            if desk_rec.app_ids is None:
+                break
+            await asyncio.sleep(0.02)
+        assert desk_rec.app_ids is None, "Direct user steer must widen desktop worker app_ids"
+
+        # Now apps(list) reveals Slack (still hiding 1Password & BlockedApp!),
+        # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the desktop lease!
+        after_list = await desk_tool.execute(
+            "w-list-2", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert after_list.is_error is False and after_list.details is not None
+        listed_ids = [a["app_id"] for a in after_list.details["apps"]]
+        assert "com.tinyspeck.slackmacgap" in listed_ids
+        assert "com.1password.1password" not in listed_ids
+        assert "com.example.BlockedApp" not in listed_ids
+
+        after_slack = await desk_tool.execute(
+            "w-obs-slack-2",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert after_slack.is_error is False, after_slack.text
+
+        focus_slack = await desk_tool.execute(
+            "w-focus-slack",
+            {"op": "apps", "operation": "focus", "app_id": "com.tinyspeck.slackmacgap"},
+            None,
+            None,
+            ctx,
+        )
+        assert focus_slack.is_error is False, focus_slack.text
+        assert desk_rec.lease is not None
+        assert desk_rec.lease.target.app_id == "com.tinyspeck.slackmacgap"
+
+        # Hard-denied and user-blocked apps STAY strictly denied!
+        for denied_aid in ("com.1password.1password", "com.example.BlockedApp"):
+            denied_res = await desk_tool.execute(
+                f"w-denied-{denied_aid}",
+                {"op": "observe", "app_id": denied_aid, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert denied_res.is_error is True
+
+        # 4) Background, app-scoped, and parent-restricted workers NEVER widen past their boundary!
+        bg_rec = await controller.start(
+            goal="Bg Steam",
+            app_ids=["com.valvesoftware.steam.helper"],
+            lease_mode="background",
+            max_steps=5,
+        )
+        app_rec = await controller.start(
+            goal="App Steam",
+            app_ids=["com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="app",
+            max_steps=5,
+        )
+        capped_rec = await controller.start(
+            goal="Capped desktop",
+            app_ids=["com.valvesoftware.steam.helper"],
+            parent_allowed_app_ids=[
+                "com.valvesoftware.steam.helper",
+                "com.tinyspeck.slackmacgap",
+            ],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=5,
+        )
+        await controller.steer(
+            bg_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        await controller.steer(
+            app_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        await controller.steer(
+            capped_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        assert bg_rec.app_ids == ("com.valvesoftware.steam.helper",)
+        assert app_rec.app_ids == ("com.valvesoftware.steam.helper",)
+        assert capped_rec.app_ids == (
+            "com.valvesoftware.steam.helper",
+            "com.tinyspeck.slackmacgap",
+        )
+    finally:
+        hold_gate.set()
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
         await controller.dispose()
         await session.dispose()
