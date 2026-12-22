@@ -40,7 +40,7 @@ import re
 import shutil
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -2260,6 +2260,206 @@ def _is_bounded_temp(text: str, *, temp: bool, opaque: bool, empty: Sequence[str
     return (not tail or tail.startswith("/")) and ".." not in text.split("/")
 
 
+_MKTEMP_CRITICAL_ROOTS = frozenset(
+    {
+        "/System",
+        "/Users",
+        "/Applications",
+        "/Library",
+        "/usr",
+        "/etc",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/private/etc",
+        "/private/var",
+        "/root",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/opt",
+        "/lib",
+        "/lib64",
+    }
+)
+_MKTEMP_PROTECTED_SUBTREES = (
+    "/System",
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/lib",
+    "/lib64",
+    "/root",
+)
+_MKTEMP_CREDENTIAL_DIRNAMES = (".ssh", ".aws", ".gnupg")
+
+
+def _mktemp_norm_cmp(path: str, *, fold: bool) -> str:
+    norm = path.rstrip("/") or "/"
+    return norm.casefold() if fold else norm
+
+
+def _mktemp_same_or_under(path: str, root: str, *, fold: bool) -> bool:
+    p = _mktemp_norm_cmp(path, fold=fold)
+    r = _mktemp_norm_cmp(root, fold=fold)
+    if r == "/":
+        return True
+    return p == r or p.startswith(r + "/")
+
+
+def _is_safe_non_scratch_mktemp_parent(
+    parent: str,
+    state: _State,
+    linked: Collection[str],
+) -> bool:
+    """Fail-closed gate permitting same-directory single-file ``mktemp`` pinning.
+
+    Why: POSIX atomic replacement (``tmp=$(mktemp "$dir/.tmp.XXXXXX"); ...; mv "$tmp" "$dir/file"``)
+    must create the temp file in the destination directory for same-filesystem ``rename(2)``.
+    Without pinning ``parent``, ``"$tmp"`` collapses to bare ``OPAQUE_MARK``, which resolves
+    against ``$HOME`` when ``cwd == $HOME`` and triggers a false ``CRITICAL`` block. This gate
+    pins ONLY verified non-symlink user/project directories outside ``$HOME`` itself, its
+    ancestors, ``.local-operator`` state roots, credential dirs, ``.git``, OS critical
+    roots/subtrees, and installed ``lop`` generations.
+    """
+    if (
+        not parent
+        or not os.path.isabs(parent)
+        or ".." in parent.split("/")
+        or "\x00" in parent
+        or "\n" in parent
+        or "\r" in parent
+        or OPAQUE_MARK in parent
+        or CREDENTIAL_MARK in parent
+    ):
+        return False
+
+    fold = os.name == "nt" or sys.platform == "darwin" or hostpath.active()
+    parent_norm = parent.rstrip("/") or "/"
+    if parent in state.credential_paths or any(
+        _mktemp_same_or_under(parent_norm, cp, fold=fold) for cp in state.credential_paths if cp
+    ):
+        return False
+
+    try:
+        if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
+            return False
+    except OSError:
+        return False
+
+    if any(_mktemp_same_or_under(parent_norm, p, fold=fold) for p in linked if p):
+        return False
+
+    if hostpath.is_root(parent_norm) or hostpath.is_unmapped(parent_norm):
+        return False
+
+    raw_homes: set[str] = set()
+    for candidate in (state.home, state.env.get("HOME")):
+        if candidate:
+            raw_homes.add(candidate)
+    try:
+        expanded_home = os.path.expanduser("~")
+    except Exception:
+        expanded_home = ""
+    if expanded_home and expanded_home != "~" and os.path.isabs(expanded_home):
+        raw_homes.add(expanded_home)
+
+    real_homes: set[str] = set()
+    for home in raw_homes:
+        try:
+            real_home = os.path.realpath(home).rstrip("/") or "/"
+        except OSError:
+            real_home = home.rstrip("/") or "/"
+        if _mktemp_same_or_under(real_home, parent_norm, fold=fold) or _mktemp_same_or_under(
+            home, parent_norm, fold=fold
+        ):
+            return False
+        real_homes.add(real_home)
+
+    if any(
+        (part.casefold() if fold else part) == ".local-operator" for part in parent_norm.split("/")
+    ):
+        return False
+
+    # Imported lazily to avoid circular imports with classify/paths/update.
+    from local_operator.paths import config_dir
+    from local_operator.update import generations_dir, stable_root
+
+    state_roots_raw: list[str] = [str(config_dir())]
+    override_cfg = state.env.get("LOCAL_OPERATOR_CONFIG_DIR")
+    if override_cfg:
+        state_roots_raw.append(override_cfg)
+    for rh in real_homes:
+        state_roots_raw.append(os.path.join(rh, ".local-operator"))
+
+    for sr_raw in state_roots_raw:
+        if not sr_raw:
+            continue
+        sr_in = hostpath.internal(sr_raw)
+        try:
+            sr_real = os.path.realpath(sr_in)
+        except OSError:
+            sr_real = sr_in
+        for sr in (sr_in, sr_real):
+            if _mktemp_same_or_under(parent_norm, sr, fold=fold) or _mktemp_same_or_under(
+                sr, parent_norm, fold=fold
+            ):
+                return False
+
+    for rh in real_homes:
+        for cname in _MKTEMP_CREDENTIAL_DIRNAMES:
+            cdir_in = os.path.join(rh, cname)
+            try:
+                cdir_real = os.path.realpath(cdir_in)
+            except OSError:
+                cdir_real = cdir_in
+            for cdir in (cdir_in, cdir_real):
+                if _mktemp_same_or_under(parent_norm, cdir, fold=fold) or _mktemp_same_or_under(
+                    cdir, parent_norm, fold=fold
+                ):
+                    return False
+
+    if any(part.casefold() == ".git" for part in parent_norm.split("/")):
+        return False
+
+    parent_cmp = _mktemp_norm_cmp(parent_norm, fold=fold)
+    critical_exact = {_mktemp_norm_cmp(r, fold=fold) for r in _MKTEMP_CRITICAL_ROOTS} | {
+        _mktemp_norm_cmp(r, fold=fold) for r in hostpath.system_roots()
+    }
+    if parent_cmp in critical_exact:
+        return False
+
+    if any(
+        _mktemp_same_or_under(parent_norm, sub, fold=fold) for sub in _MKTEMP_PROTECTED_SUBTREES
+    ):
+        return False
+
+    for inst_raw in (str(stable_root()), str(generations_dir())):
+        if not inst_raw:
+            continue
+        inst_in = hostpath.internal(inst_raw)
+        try:
+            inst_real = os.path.realpath(inst_in)
+        except OSError:
+            inst_real = inst_in
+        for inst in (inst_in, inst_real):
+            if _mktemp_same_or_under(parent_norm, inst, fold=fold) or _mktemp_same_or_under(
+                inst, parent_norm, fold=fold
+            ):
+                return False
+
+    return True
+
+
 def _is_scratch_bounded_temp(
     text: str,
     *,
@@ -2269,13 +2469,14 @@ def _is_scratch_bounded_temp(
     empty: Sequence[str],
 ) -> bool:
     """True only when ``text`` is a walker-proved single-file ``mktemp`` path
-    anchored under an absolute verified scratchpad parent (``<parent>/OPAQUE_MARK``)."""
+    anchored under an absolute verified scratchpad or safe non-scratch parent
+    (``<parent>/OPAQUE_MARK``) with no trailing path components."""
     if not (temp and opaque and opaque_contained and text.startswith("/") and not empty):
         return False
     if text.count(OPAQUE_MARK) != 1 or ".." in text.split("/"):
         return False
     tail = text.partition(OPAQUE_MARK)[2]
-    return not tail or tail.startswith("/")
+    return not tail
 
 
 def _safe_temp_anchor(state: _State) -> str | None:
@@ -7694,14 +7895,16 @@ class _Walker:
         return self._trusted_system_program(program)
 
     def _fresh_scratch_file_assignment(self, raw: _RawWord, word: Expanded) -> None:
-        """Pin the verified scratchpad parent of single-file ``tmp=$(mktemp …)``.
+        """Pin the verified parent of single-file ``tmp=$(mktemp …)``.
 
         Supports ``mktemp <template>``, ``mktemp -p <dir> [template]``, and
         ``mktemp --tmpdir=<dir> [template]`` (plus ``/usr/bin/mktemp``) ONLY
         when the parent resolves literally inside ``self.verified_scratchpad``
-        with identical fail-closed symlink/``..``/root-owned-binary checks as
-        :meth:`_fresh_directory_assignment`. Deliberately excludes ``-d`` and
-        ``-u`` (directory freshness stays strictly governed by
+        OR passes the fail-closed :func:`_is_safe_non_scratch_mktemp_parent`
+        gate for POSIX same-directory atomic replacement, with identical
+        fail-closed symlink/``..``/root-owned-binary checks as
+        :meth:`_fresh_directory_assignment`. Deliberately excludes ``-d``,
+        ``-u``, and ``-t`` (directory freshness stays strictly governed by
         :meth:`_fresh_directory_assignment`).
         """
         if (
@@ -7761,24 +7964,39 @@ class _Walker:
         else:
             return
 
-        scratch = self.verified_scratchpad
         if (
-            not scratch
-            or (
-                self.scratch_parent
-                and self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") != self.scratch_parent
-            )
-            or not parent
+            not parent
             or not os.path.isabs(parent)
             or ".." in parent.split("/")
             or ".." in leaf.split("/")
+            or "/" in leaf
             or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6,}", leaf)
-            or not os.path.isdir(parent)
-            or os.path.realpath(parent) != parent
-            or not os.path.isdir(scratch)
-            or os.path.realpath(scratch) != scratch
-            or not (parent == scratch or parent.startswith(scratch.rstrip("/") + "/"))
             or any(parent == p or parent.startswith(p.rstrip("/") + "/") for p in self.linked)
+        ):
+            return
+        try:
+            if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
+                return
+        except OSError:
+            return
+
+        scratch = self.verified_scratchpad
+        in_verified_scratchpad = False
+        if scratch and (
+            not self.scratch_parent
+            or self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") == self.scratch_parent
+        ):
+            try:
+                in_verified_scratchpad = (
+                    os.path.isdir(scratch)
+                    and os.path.realpath(scratch) == scratch
+                    and (parent == scratch or parent.startswith(scratch.rstrip("/") + "/"))
+                )
+            except OSError:
+                in_verified_scratchpad = False
+
+        if not in_verified_scratchpad and not _is_safe_non_scratch_mktemp_parent(
+            parent, self.state, self.linked
         ):
             return
         word.text = raw.parts[0].text + parent + "/" + OPAQUE_MARK

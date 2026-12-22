@@ -602,13 +602,39 @@ def _sqlite_hint(verdict: Verdict) -> str:
     )
 
 
+#: Appended ONLY when a blocked ``mv`` involves an opaque or unresolved path
+#: so the model retries with literal source/destination paths instead of
+#: repeating the same shell-variable expansion failure.
+UNRESOLVED_MOVE_HINT = (
+    "If replacing a file from a shell variable or temp path, retry using literal "
+    "source and destination paths (or copy directly with `cp <literal-src> <literal-dst>`) "
+    "rather than moving an unresolved variable."
+)
+
+
+def _unresolved_move_hint(verdict: Verdict) -> str:
+    flagged = verdict.flagged_targets or verdict.targets
+    if not flagged or all(t.target.program == "sqlite3" for t in flagged):
+        return ""
+    has_unresolved_mv = any(
+        t.target.op == "move"
+        and (
+            t.target.opaque
+            or (t.target.move_relation is not None and not t.target.move_relation.resolved)
+        )
+        for t in flagged
+    )
+    return f" {UNRESOLVED_MOVE_HINT}" if has_unresolved_mv else ""
+
+
 def _critical_text(verdict: Verdict) -> str:
+    hint = _sqlite_hint(verdict) or _unresolved_move_hint(verdict)
     return (
         f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (critical): this command would delete, move "
         f"or overwrite {_targets_text(verdict)}. Nothing was run. This is not retryable by "
         "rewording, and no approval lifts it from inside the session. If a narrower path was "
         "intended, target it directly (for example a path inside your own scratchpad); "
-        f"otherwise ask the operator.{_sqlite_hint(verdict)} {REFUSAL_SCOPE}"
+        f"otherwise ask the operator.{hint} {REFUSAL_SCOPE}"
     )
 
 
@@ -3413,7 +3439,11 @@ def _build_delete_review_facts(
                 except OSError:
                     dst_is_regular_file = False
                 if dst_is_regular_file:
-                    src_desc = rel.source_path or ranked.target.path or "$(mktemp)"
+                    src_desc = rel.source_path or (
+                        f"{ranked.target.path}/$(mktemp)"
+                        if ranked.target.temp and ranked.target.path
+                        else ranked.target.path or "$(mktemp)"
+                    )
                     atomic_fact = (
                         "Atomic in-place replacement: session-owned scratchpad/temp file "
                         f"{src_desc} -> existing file {rel.landed_path} "
@@ -3653,7 +3683,7 @@ async def _decide_delete(
             no_verdict=no_verdict,
             paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
-            hint=_sqlite_hint(verdict),
+            hint=_sqlite_hint(verdict) or _unresolved_move_hint(verdict),
         ),
         rule=DANGEROUS_DELETE_RULE,
         risk=risk_name,

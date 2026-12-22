@@ -319,9 +319,14 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Back-compat name for the bash-specific budget. Same value: there is one
-#: per-result budget, and a second knob would let the two drift.
-BASH_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
+#: Inline output budget for command-execution tools (``bash`` and ``eval``).
+#: Kept at 4 KiB (half of :data:`TOOL_OUTPUT_LIMIT_CHARS`) to curb multi-turn
+#: stdout replay bloat while remaining 100% lossless via ``spill://`` handles.
+#: ``read``, ``grep``, ``glob``, ``overview``, ``jobs``, and MCP keep 8 KiB.
+EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
+
+#: Back-compat name for the bash-specific budget.
+BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200
@@ -7160,13 +7165,13 @@ async def execute_bash(
         """
         partial = _bash_output_summary(
             _redact_tool_text(
-                b"".join(_tail_chunks(stdout_chunks, TOOL_OUTPUT_LIMIT_CHARS)).decode(
+                b"".join(_tail_chunks(stdout_chunks, EXEC_OUTPUT_LIMIT_CHARS)).decode(
                     "utf-8", errors="replace"
                 ),
                 context,
             ),
             _redact_tool_text(
-                b"".join(_tail_chunks(stderr_chunks, TOOL_OUTPUT_LIMIT_CHARS)).decode(
+                b"".join(_tail_chunks(stderr_chunks, EXEC_OUTPUT_LIMIT_CHARS)).decode(
                     "utf-8", errors="replace"
                 ),
                 context,
@@ -7412,7 +7417,7 @@ async def execute_bash(
                 _bash_oversized_streams,
                 out,
                 err,
-                TOOL_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER),
+                EXEC_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER),
                 code != 0 or timed_out_bg,
                 context,
                 not (stdout_chunks.omitted_bytes or stderr_chunks.omitted_bytes),
@@ -7849,7 +7854,7 @@ async def execute_bash(
     return_code = process.returncode if process.returncode is not None else -1
 
     # Both streams may end up carrying a marker, so reserve room for two.
-    budget = TOOL_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER)
+    budget = EXEC_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER)
     spill_details: dict[str, Any] | None = None
     if len(stdout_raw) + len(stderr_raw) > budget:
         stdout, stderr, footer, spill_details = await asyncio.to_thread(
@@ -8092,8 +8097,12 @@ async def execute_bash(
 def _bash_partial_summary(stdout_chunks: _BashOutput, stderr_chunks: _BashOutput) -> str:
     """Both streams' partial text under the abort receipt's framing."""
     return _bash_output_summary(
-        truncate_output(_collapse_cr_progress_lines(stdout_chunks.decode())),
-        truncate_output(_collapse_cr_progress_lines(stderr_chunks.decode())),
+        truncate_output(
+            _collapse_cr_progress_lines(stdout_chunks.decode()), EXEC_OUTPUT_LIMIT_CHARS
+        ),
+        truncate_output(
+            _collapse_cr_progress_lines(stderr_chunks.decode()), EXEC_OUTPUT_LIMIT_CHARS
+        ),
     )
 
 
@@ -8200,6 +8209,51 @@ def sync_bash_tool_background_schema(tool: AgentTool, *, allow_background: bool)
     if stripped is tool.parameters:
         return tool
     return tool.model_copy(update={"parameters": stripped})
+
+
+def bash_memory_guard_enabled() -> bool:
+    """Return whether ``bash.memory.enabled`` is enabled in current config."""
+    enabled = memory_guard.BASH_MEMORY_ENABLED_DEFAULT
+    try:
+        config = ConfigManager(config_dir())
+        raw = config.get_nested_value(memory_guard.BASH_MEMORY_ENABLED_PATH, enabled)
+        if isinstance(raw, bool):
+            enabled = raw
+    except Exception:  # noqa: BLE001 — broken config falls back to default
+        pass
+    return enabled
+
+
+def without_bash_headless_params(
+    tool: AgentTool,
+    *,
+    strip_deliver: bool = False,
+    strip_memory_mb: bool = False,
+) -> AgentTool:
+    """Return ``tool`` with headless-only unneeded ``bash`` parameters removed.
+
+    Never mutates ``BashParams`` or interactive tool schemas; execution-time
+    validation still accepts both fields if passed programmatically.
+    """
+    if tool.name != "bash" or not (strip_deliver or strip_memory_mb):
+        return tool
+    parameters = tool.parameters
+    props = parameters.get("properties")
+    if not isinstance(props, dict):
+        return tool
+    hidden: set[str] = set()
+    if strip_deliver and "deliver" in props:
+        hidden.add("deliver")
+    if strip_memory_mb and "memory_mb" in props:
+        hidden.add("memory_mb")
+    if not hidden:
+        return tool
+    updated = dict(parameters)
+    updated["properties"] = {key: value for key, value in props.items() if key not in hidden}
+    required = parameters.get("required")
+    if isinstance(required, list) and hidden.intersection(required):
+        updated["required"] = [name for name in required if name not in hidden]
+    return tool.model_copy(update={"parameters": updated})
 
 
 def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
@@ -27282,10 +27336,10 @@ _BROWSER_BACKENDS = ("ui", "extension", "cmux")
 #: whose approval they are about (see `_validate_browser_backend`).
 _ACCESS_ACTIONS = ("request_access", "await_access", "cancel_access")
 
-#: Page text is model input, so it rides the same ceiling as command output
+#: Page text is model input, so it rides the shared tool output ceiling
 #: rather than a bespoke one — a single-page app whose body is megabytes would
 #: otherwise spend the whole context window in one tool call.
-BROWSER_TEXT_LIMIT_CHARS = BASH_OUTPUT_LIMIT_CHARS
+BROWSER_TEXT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
 
 #: How long a navigation gets to prove it actually happened, and how often we
 #: ask. Each poll is two cmux round trips (~0.3 s measured on macOS), so the

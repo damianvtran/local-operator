@@ -22046,14 +22046,40 @@ class Session:
             result = self._scope_declared_ops(
                 [tool for tool in tools if getattr(tool, "name", None) in allowed]
             )
-        # Keep ``bash``'s exposed schema consistent with whether ``jobs`` is in
-        # the active tool surface: without ``jobs``, detached background jobs are
-        # unreachable, so omit ``background`` from ``bash.parameters``.
+        # Keep ``bash`` and ``eval`` exposed schemas consistent with whether
+        # ``jobs`` is in the active tool surface: without ``jobs``, detached
+        # background jobs are unreachable, so omit ``background`` from both.
         if not any(getattr(tool, "name", None) == "jobs" for tool in result):
             from local_operator.tools.builtin import sync_bash_tool_background_schema
+            from local_operator.tools.eval import sync_eval_tool_background_schema
 
             result = [
-                sync_bash_tool_background_schema(tool, allow_background=False) for tool in result
+                sync_eval_tool_background_schema(
+                    sync_bash_tool_background_schema(tool, allow_background=False),
+                    allow_background=False,
+                )
+                for tool in result
+            ]
+        # Headless declared sessions (no ``ask`` tool) have no interactive
+        # highlights UI for ``bash.deliver``, and when ``bash.memory.enabled``
+        # is false ``bash.memory_mb`` is a no-op; omit unneeded parameters from
+        # the advertised schema without changing interactive sessions or
+        # execution-time validation.
+        is_headless_declared = self._declared_tools is not None and not any(
+            getattr(tool, "name", None) == "ask" for tool in result
+        )
+        if is_headless_declared:
+            from local_operator.tools.builtin import (
+                bash_memory_guard_enabled,
+                without_bash_headless_params,
+            )
+
+            strip_memory_mb = not bash_memory_guard_enabled()
+            result = [
+                without_bash_headless_params(
+                    tool, strip_deliver=True, strip_memory_mb=strip_memory_mb
+                )
+                for tool in result
             ]
         return result
 
@@ -41709,19 +41735,19 @@ class Session:
         stack: list[tuple[Path, int]] = [(pad, 0)]
         scanned = 0
         turn_start_ns = int(self._turn_start_ns or 0)
-        while stack and scanned < 128:
+        while stack and scanned < 256:
             cur, depth = stack.pop()
             try:
                 with os.scandir(cur) as it:
                     for entry in it:
                         scanned += 1
-                        if scanned > 128:
+                        if scanned > 256:
                             break
                         try:
                             if entry.is_symlink():
                                 continue
                             if entry.is_dir(follow_symlinks=False):
-                                if depth < 2 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
+                                if depth < 4 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
                                     stack.append((Path(entry.path), depth + 1))
                                 continue
                             if not entry.is_file(follow_symlinks=False):

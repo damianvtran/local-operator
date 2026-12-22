@@ -51,14 +51,18 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import signal as process_signal
+import stat
 import subprocess
 import sys
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextvars import ContextVar
-from typing import Any, Awaitable, Callable, cast
+from pathlib import Path
+from typing import Any, Awaitable, Callable, NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -90,7 +94,7 @@ from local_operator.scratchpad import (
 )
 from local_operator.tools import shell_env
 from local_operator.tools.builtin import (
-    TOOL_OUTPUT_LIMIT_CHARS,
+    EXEC_OUTPUT_LIMIT_CHARS,
     TRACEBACK_TAIL_CHARS,
     _bash_output_summary,
     _display_target,
@@ -266,10 +270,307 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``IMAGE_INGEST_MAX_EDGE`` (``1024``) or ``IMAGE_SCREEN_MAX_EDGE`` (``1280``)
-#: for high-DPI/tall document renders.
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) or ``EVAL_IMAGE_TALL_DOC_EDGE``
+#: (``1024``) strictly for tall portrait text pages (``height > width`` and
+#: ``height >= 1300``).
 EVAL_IMAGE_MIN_EDGE = 256
+EVAL_IMAGE_DEFAULT_EDGE = 896
+EVAL_IMAGE_TALL_DOC_EDGE = 1024
 EVAL_IMAGE_MAX_COUNT = 4
+
+
+class _ResolvedPython(NamedTuple):
+    executable: str
+    version: tuple[int, int]
+    is_self: bool
+
+
+#: Process-wide bounded cache for probed external Python interpreters.
+#: Keyed by ``(os.path.abspath(candidate), st_mtime_ns, st_size)`` ->
+#: ``((major, minor), real_prefix)`` or ``None`` for invalid/unsupported/<3.10.
+_PYTHON_PROBE_CACHE: OrderedDict[tuple[str, int, int], tuple[tuple[int, int], str] | None] = (
+    OrderedDict()
+)
+_PYTHON_PROBE_CACHE_MAX = 64
+
+
+def _is_isolated_lop_install() -> bool:
+    """True when ``local_operator`` runs inside an isolated tool/generation venv.
+
+    Editable developer checkouts live outside ``site-packages`` and expect
+    ``eval`` to stay on the checkout's own ``.venv`` unless a distinct
+    workspace venv or ``LOCAL_OPERATOR_EVAL_PYTHON`` is active. Installed
+    ``uv tool``/``pipx``/wheel/generation builds run inside a private venv where
+    users never install packages, so matching the ambient shell Python makes
+    ``eval`` and ``bash python3`` see the exact same installed packages.
+    """
+    try:
+        from local_operator import update as _update
+
+        if _update._is_generation_install():
+            return True
+    except Exception:  # noqa: BLE001 — fail closed to non-isolated
+        pass
+    try:
+        real_prefix = os.path.realpath(sys.prefix)
+        real_base = os.path.realpath(sys.base_prefix)
+    except OSError:
+        return False
+    if real_prefix == real_base:
+        return False
+    import local_operator
+
+    pkg_file = getattr(local_operator, "__file__", None)
+    if not pkg_file:
+        return False
+    try:
+        real_pkg = os.path.realpath(pkg_file)
+    except OSError:
+        return False
+    parts = set(Path(real_pkg).parts)
+    return "site-packages" in parts or "dist-packages" in parts
+
+
+def _probe_python_interpreter(candidate: str) -> tuple[tuple[int, int], str] | None:
+    """Probe ``candidate`` once for ``(major, minor) >= (3, 10)`` and ``realpath(sys.prefix)``.
+
+    Never dereferences ``candidate`` before invoking it: invoking a venv's
+    ``bin/python`` symlink preserves ``sys.prefix == <venv>``, whereas invoking
+    ``realpath(candidate)`` would lose the virtualenv. Omits ``-P`` so Python
+    3.10 interpreters probe cleanly.
+    """
+    try:
+        abs_cand = os.path.abspath(candidate)
+        st = os.stat(abs_cand)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if os.name != "nt" and not os.access(abs_cand, os.X_OK):
+            return None
+        cache_key = (abs_cand, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+    if cache_key in _PYTHON_PROBE_CACHE:
+        _PYTHON_PROBE_CACHE.move_to_end(cache_key)
+        return _PYTHON_PROBE_CACHE[cache_key]
+
+    probe_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "LANG", "LC_ALL")
+    }
+    result: tuple[tuple[int, int], str] | None = None
+    try:
+        proc = subprocess.run(
+            [
+                abs_cand,
+                "-c",
+                (
+                    "import os, sys; "
+                    "print(sys.version_info[0], sys.version_info[1], os.path.realpath(sys.prefix))"
+                ),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+            env=probe_env,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if lines:
+                parts = lines[-1].split(None, 2)
+                if len(parts) == 3:
+                    major = int(parts[0])
+                    minor = int(parts[1])
+                    probed_prefix = parts[2].strip()
+                    if (major, minor) >= (3, 10) and probed_prefix:
+                        result = ((major, minor), probed_prefix)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = None
+
+    _PYTHON_PROBE_CACHE[cache_key] = result
+    _PYTHON_PROBE_CACHE.move_to_end(cache_key)
+    while len(_PYTHON_PROBE_CACHE) > _PYTHON_PROBE_CACHE_MAX:
+        _PYTHON_PROBE_CACHE.popitem(last=False)
+    return result
+
+
+def _venv_python_executable(venv_dir: str) -> str | None:
+    """Return the standard interpreter path inside ``venv_dir`` without dereferencing."""
+    if os.name == "nt":
+        cand = os.path.join(venv_dir, "Scripts", "python.exe")
+        return cand if os.path.isfile(cand) else None
+    for name in ("python", "python3"):
+        cand = os.path.join(venv_dir, "bin", name)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _is_untrusted_ambient_candidate(candidate: str, cwd: str) -> bool:
+    """Reject ambient ``PATH`` candidates inside ``cwd`` or group/world-writable."""
+    try:
+        cand_abs = os.path.abspath(candidate)
+        cand_real = os.path.realpath(cand_abs)
+    except OSError:
+        return True
+
+    if cwd:
+        try:
+            cwd_bases = {os.path.abspath(cwd), os.path.realpath(cwd)}
+        except OSError:
+            return True
+        for base in cwd_bases:
+            if not base or base == os.path.dirname(base):
+                continue
+            for check in (cand_abs, cand_real):
+                try:
+                    if os.path.commonpath([base, check]) == base:
+                        return True
+                except ValueError:
+                    continue
+
+    if os.name != "nt":
+        try:
+            st = os.stat(cand_abs)
+            if not stat.S_ISREG(st.st_mode):
+                return True
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return True
+            parent_dir = os.path.dirname(cand_abs)
+            if parent_dir:
+                pst = os.stat(parent_dir)
+                if pst.st_mode & stat.S_IWOTH:
+                    return True
+        except OSError:
+            return True
+
+    return False
+
+
+def _resolve_eval_python(cwd: str, child_env: Mapping[str, str]) -> _ResolvedPython:
+    """Resolve the Python interpreter for spawning ``eval_worker.py``.
+
+    Discovery order:
+      0. Opt-out: ``LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES`` -> ``sys.executable``.
+      1. Explicit override: ``LOCAL_OPERATOR_EVAL_PYTHON`` (absolute path).
+      2. Active ``VIRTUAL_ENV`` / ``CONDA_PREFIX`` in ``child_env``.
+      3. Workspace venv (``<cwd>/.venv``, ``<cwd>/venv``) requiring ``pyvenv.cfg``.
+      4. Ambient shell Python (ONLY when :func:`_is_isolated_lop_install` is True),
+         rejecting candidates inside ``cwd`` or group/world-writable binaries.
+      5. Fallback: ``sys.executable``.
+    """
+    self_version = (sys.version_info[0], sys.version_info[1])
+    self_fallback = _ResolvedPython(sys.executable, self_version, True)
+
+    opt_out_raw = (
+        child_env["LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES"]
+        if "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES" in child_env
+        else os.environ.get("LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES", "")
+    )
+    if str(opt_out_raw).strip().lower() in {"1", "true", "yes"}:
+        return self_fallback
+
+    try:
+        self_real_prefix = os.path.realpath(sys.prefix)
+    except OSError:
+        self_real_prefix = sys.prefix
+
+    def _same_prefix_dir(path: str) -> bool:
+        try:
+            return os.path.realpath(path) == self_real_prefix
+        except OSError:
+            return False
+
+    # 1. Explicit override (absolute path).
+    explicit_raw = (
+        child_env["LOCAL_OPERATOR_EVAL_PYTHON"]
+        if "LOCAL_OPERATOR_EVAL_PYTHON" in child_env
+        else os.environ.get("LOCAL_OPERATOR_EVAL_PYTHON", "")
+    )
+    explicit = str(explicit_raw or "").strip()
+    if explicit and os.path.isabs(explicit):
+        probed = _probe_python_interpreter(explicit)
+        if probed is not None:
+            ver, real_prefix = probed
+            if real_prefix == self_real_prefix:
+                return self_fallback
+            return _ResolvedPython(explicit, ver, False)
+
+    # 2. Active VIRTUAL_ENV / CONDA_PREFIX in child_env.
+    venv_env = str(child_env.get("VIRTUAL_ENV") or "").strip()
+    if venv_env and not _same_prefix_dir(venv_env):
+        has_venv_marker = (
+            os.path.isfile(os.path.join(venv_env, "pyvenv.cfg"))
+            or os.path.isfile(os.path.join(venv_env, "bin", "activate"))
+            or os.path.isfile(os.path.join(venv_env, "Scripts", "activate"))
+        )
+        if has_venv_marker:
+            cand = _venv_python_executable(venv_env)
+            if cand:
+                probed = _probe_python_interpreter(cand)
+                if probed is not None and probed[1] != self_real_prefix:
+                    return _ResolvedPython(cand, probed[0], False)
+
+    conda_env = str(child_env.get("CONDA_PREFIX") or "").strip()
+    if conda_env and not _same_prefix_dir(conda_env):
+        if os.path.isdir(os.path.join(conda_env, "conda-meta")):
+            cand = (
+                os.path.join(conda_env, "python.exe")
+                if os.name == "nt"
+                else os.path.join(conda_env, "bin", "python")
+            )
+            if os.path.isfile(cand):
+                probed = _probe_python_interpreter(cand)
+                if probed is not None and probed[1] != self_real_prefix:
+                    return _ResolvedPython(cand, probed[0], False)
+
+    # 3. Workspace venv (<cwd>/.venv, <cwd>/venv) — strictly requires pyvenv.cfg.
+    if cwd:
+        for venv_name in (".venv", "venv"):
+            venv_dir = os.path.join(cwd, venv_name)
+            if _same_prefix_dir(venv_dir):
+                continue
+            if not os.path.isfile(os.path.join(venv_dir, "pyvenv.cfg")):
+                continue
+            cand = _venv_python_executable(venv_dir)
+            if cand:
+                probed = _probe_python_interpreter(cand)
+                if probed is not None and probed[1] != self_real_prefix:
+                    return _ResolvedPython(cand, probed[0], False)
+
+    # 4. Ambient shell Python ONLY for isolated tool/generation installs.
+    if _is_isolated_lop_install():
+        ambient_candidates: list[str] = []
+        path_env = child_env.get("PATH")
+        w3 = shutil.which("python3", path=path_env)
+        if w3:
+            ambient_candidates.append(w3)
+        if os.name == "nt":
+            w_py = shutil.which("python", path=path_env)
+            if w_py:
+                ambient_candidates.append(w_py)
+        else:
+            if os.path.isfile("/usr/bin/python3"):
+                ambient_candidates.append("/usr/bin/python3")
+
+        seen_abs: set[str] = set()
+        for cand in ambient_candidates:
+            abs_cand = os.path.abspath(cand)
+            if abs_cand in seen_abs:
+                continue
+            seen_abs.add(abs_cand)
+            if _is_untrusted_ambient_candidate(cand, cwd):
+                continue
+            probed = _probe_python_interpreter(cand)
+            if probed is not None and probed[1] != self_real_prefix:
+                return _ResolvedPython(cand, probed[0], False)
+
+    # 5. Fallback to lop's own interpreter.
+    return self_fallback
 
 
 def _record_reset(key: str, reason: str) -> None:
@@ -839,16 +1140,6 @@ async def _spawn(
     # group kill in ``_close_kernel`` that depends on it, are unchanged), and
     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP on Windows.
     spawn_options.update(procstate.detached_popen_kwargs())
-    # Brand the worker on BOTH axes, together or not at all: the label is
-    # `argv[0]` (what `ps`/`top` show) exactly when `executable=` names the
-    # planted branded link, and where no link can be planted the pair is the
-    # bare interpreter with the label withheld — a labelled `argv[0]` empties
-    # the child's `sys.executable` on Linux, which is far worse than an unnamed
-    # row. See `procname.spawn_identity`.
-    from local_operator import procname
-
-    argv0, executable = procname.spawn_identity(procname.LABEL_EVAL, id=_label_id(session_key))
-
     # R1: a dedicated pipe the worker publishes its retrieved-secret values on,
     # so the parent can scrub the worker's REAL fd-2 tail on a crash. The
     # parent owns the read end for the kernel's life; the write end is handed
@@ -866,6 +1157,26 @@ async def _spawn(
     # pops it out of ``os.environ`` as soon as it has resolved it.
     scrub_read: int | None = None
     scrub_write: int | None = None
+    injections: dict[str, str] = {
+        # The scratchpad path rides the same three arms as the bash
+        # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
+        # session, CLEARED when the name is inherited and this session
+        # has none, omitted otherwise. The worker is long-lived and
+        # inherits the environment for its whole life, so an inherited
+        # path would outlive the session that set it.
+        **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
+        # Audit attribution for a `lop` the cell runs, on the bash
+        # tool's three arms. The worker is per session, so the id is
+        # this kernel's own for its whole life.
+        **session_id_env_injection(session_id),
+        # The bash tool's agent-descent marker, which the worker lacked:
+        # a cell's `subprocess.run(["lop", ...])` is as much an agent's
+        # call as a bash command, so every `in_agent_shell()` consumer
+        # (the exec/interactive refusals, the human-only owner-audit
+        # gate of `lop team-bridge holds`) must see it here too
+        # (#4251 security review S-1).
+        AGENT_SHELL_ENV: "1",
+    }
     try:
         scrub_read, scrub_write = os.pipe()
         os.set_inheritable(scrub_write, True)
@@ -874,30 +1185,7 @@ async def _spawn(
         # wasted syscalls and a window where a failure would leave the parent
         # reading a blocking fd inside the response path.
         os.set_blocking(scrub_read, False)
-        env = shell_env.child_environment(
-            injections={
-                "LOCAL_OPERATOR_EVAL_SCRUB_FD": str(scrub_write),
-                # The scratchpad path rides the same three arms as the bash
-                # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
-                # session, CLEARED when the name is inherited and this session
-                # has none, omitted otherwise. The worker is long-lived and
-                # inherits the environment for its whole life, so an inherited
-                # path would outlive the session that set it.
-                **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
-                # Audit attribution for a `lop` the cell runs, on the bash
-                # tool's three arms. The worker is per session, so the id is
-                # this kernel's own for its whole life.
-                **session_id_env_injection(session_id),
-                # The bash tool's agent-descent marker, which the worker lacked:
-                # a cell's `subprocess.run(["lop", ...])` is as much an agent's
-                # call as a bash command, so every `in_agent_shell()` consumer
-                # (the exec/interactive refusals, the human-only owner-audit
-                # gate of `lop team-bridge holds`) must see it here too
-                # (#4251 security review S-1).
-                AGENT_SHELL_ENV: "1",
-            },
-        )
-        spawn_options["env"] = env
+        injections["LOCAL_OPERATOR_EVAL_SCRUB_FD"] = str(scrub_write)
         # ``close_fds=False`` so the worker inherits the scrub-write fd; every
         # other fd the parent holds is already non-inheritable (PEP 446), so
         # this widens inheritance by exactly one fd and no more.
@@ -912,33 +1200,66 @@ async def _spawn(
                 os.close(scrub_write)
             scrub_write = None
 
-    # `executable=` follows from the same helper: the argv-only rung is safe
-    # precisely because the image is always supplied alongside the label.
-    spawn_options["executable"] = executable
+    env = shell_env.child_environment(injections=injections)
+    resolved = await asyncio.to_thread(_resolve_eval_python, cwd, env)
+    if resolved.is_self:
+        # Brand the worker on BOTH axes, together or not at all: the label is
+        # `argv[0]` (what `ps`/`top` show) exactly when `executable=` names the
+        # planted branded link, and where no link can be planted the pair is the
+        # bare interpreter with the label withheld — a labelled `argv[0]` empties
+        # the child's `sys.executable` on Linux, which is far worse than an unnamed
+        # row. See `procname.spawn_identity`.
+        from local_operator import procname
+
+        argv0, executable = procname.spawn_identity(procname.LABEL_EVAL, id=_label_id(session_key))
+        # ``SAFE_PATH_FLAG`` even though this worker is the one child that WANTS
+        # the cwd importable: this spawn passes ``cwd=`` explicitly, so without
+        # the flag a session whose directory is a checkout of this project would
+        # load the harness protocol module from that checkout and could speak a
+        # different protocol version than the parent. The worker restores its
+        # own cwd for USER code after its own imports have resolved — see
+        # ``eval_worker._enable_cwd_imports``, which is what keeps
+        # ``import my_module`` working in a cell.
+        # ``argv0`` above is the process LABEL and replaces only argv[0]; the
+        # flag must follow it, since interpreter options are recognised only
+        # before ``-m``. Both properties are required on this one spawn.
+        spawn_argv = [argv0, SAFE_PATH_FLAG, "-u", "-m", "local_operator.tools.eval_worker"]
+        spawn_options["executable"] = executable
+    else:
+        from local_operator.tools import eval_worker as _eval_worker_mod
+
+        worker_script = os.path.realpath(_eval_worker_mod.__file__)
+        lop_pkg_dir = os.path.dirname(os.path.dirname(worker_script))
+        # Pass ONLY the ``.../local_operator`` package directory (never
+        # ``site-packages/``) so ``_LopOnlyFinder`` resolves ``local_operator.*``
+        # without exposing lop's private C-extension ABI to the external Python.
+        env["LOCAL_OPERATOR_EVAL_PKG_DIR"] = lop_pkg_dir
+        # ``-P`` was introduced in Python 3.11; omit on Python 3.10 where
+        # script-path invocation never inserts ``cwd`` at ``sys.path[0]`` and
+        # ``_bootstrap_external_lop_finder`` strips ``.../local_operator/tools``.
+        flags = [SAFE_PATH_FLAG, "-u"] if resolved.version >= (3, 11) else ["-u"]
+        spawn_argv = [resolved.executable, *flags, worker_script]
+        spawn_options["executable"] = resolved.executable
+    spawn_options["env"] = env
+
     # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
-    with guard_spawned.spawning():
-        process = await asyncio.create_subprocess_exec(
-            # ``SAFE_PATH_FLAG`` even though this worker is the one child that WANTS
-            # the cwd importable: this spawn passes ``cwd=`` explicitly, so without
-            # the flag a session whose directory is a checkout of this project would
-            # load the harness protocol module from that checkout and could speak a
-            # different protocol version than the parent. The worker restores its
-            # own cwd for USER code after its own imports have resolved — see
-            # ``eval_worker._enable_cwd_imports``, which is what keeps
-            # ``import my_module`` working in a cell.
-            # ``argv0`` above is the process LABEL and replaces only argv[0]; the
-            # flag must follow it, since interpreter options are recognised only
-            # before ``-m``. Both properties are required on this one spawn.
-            argv0,
-            SAFE_PATH_FLAG,
-            "-u",
-            "-m",
-            "local_operator.tools.eval_worker",
-            **spawn_options,
-        )
-        # The kernel's spawning session, for the delete guard's holder attribution
-        # (review m1, PR #3987): every session's kernel shares the harness pid.
-        guard_spawned.record(process.pid, session_id, process)
+    try:
+        with guard_spawned.spawning():
+            process = await asyncio.create_subprocess_exec(
+                *spawn_argv,
+                **spawn_options,
+            )
+            # The kernel's spawning session, for the delete guard's holder attribution
+            # (review m1, PR #3987): every session's kernel shares the harness pid.
+            guard_spawned.record(process.pid, session_id, process)
+    except BaseException:
+        if scrub_read is not None:
+            with contextlib.suppress(OSError):
+                os.close(scrub_read)
+        if scrub_write is not None:
+            with contextlib.suppress(OSError):
+                os.close(scrub_write)
+        raise
     windows_job: int | None = None
     if procstate.is_windows():
         try:
@@ -1051,6 +1372,35 @@ def _drain_scrub_channel(kernel: _Kernel) -> list[str]:
     return kernel.scrub_values
 
 
+def _handle_secret_op_sync(secret_req: dict[str, Any], kernel: _Kernel) -> dict[str, Any]:
+    """Execute one encrypted-store lookup for an external Python worker lacking cryptography."""
+    op = secret_req.get("op")
+    name = secret_req.get("name")
+    try:
+        from local_operator.secrets.runtime import secrets as store_secrets
+
+        if op == "keys":
+            return {"ok": True, "keys": list(store_secrets.keys())}
+        if op == "contains":
+            if not isinstance(name, str):
+                return {"ok": True, "found": False}
+            return {"ok": True, "found": name in store_secrets}
+        if op == "get":
+            if not isinstance(name, str):
+                return {"ok": True, "found": False}
+            try:
+                val = store_secrets[name]
+            except KeyError:
+                return {"ok": True, "found": False}
+            raw_val = str(val)
+            if raw_val and raw_val not in kernel.scrub_values:
+                kernel.scrub_values.append(raw_val)
+            return {"ok": True, "found": True, "value": raw_val}
+        return {"ok": False, "error_type": "ValueError", "error": f"unsupported secret op: {op!r}"}
+    except Exception as exc:  # noqa: BLE001 — surface store errors cleanly to worker
+        return {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+
+
 async def _exchange(
     kernel: _Kernel,
     request: dict[str, Any],
@@ -1096,6 +1446,19 @@ async def _exchange(
         except (ValueError, UnicodeError):
             continue
         if not isinstance(response, dict) or response.get("id") != request_id:
+            continue
+        secret_req = response.get("secret_op")
+        if isinstance(secret_req, dict):
+            secret_result = await asyncio.to_thread(_handle_secret_op_sync, secret_req, kernel)
+            wire = json.dumps(
+                {
+                    "id": request_id,
+                    "call_id": secret_req.get("call_id"),
+                    "secret_result": secret_result,
+                }
+            )
+            stdin.write((wire + "\n").encode())
+            await stdin.drain()
             continue
         call = response.get("tool_call")
         if isinstance(call, dict):
@@ -1379,7 +1742,9 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
         parts.append(f"result: {result}")
     parts.append(f"--- stdout ---\n{stdout if stdout else '(empty)'}")
     parts.append(f"--- stderr ---\n{stderr if stderr else '(empty)'}")
-    text, _spill_details = spill_truncate("\n".join(parts), "eval", context)
+    text, _spill_details = spill_truncate(
+        "\n".join(parts), "eval", context, EXEC_OUTPUT_LIMIT_CHARS
+    )
     return text
 
 
@@ -1882,10 +2247,8 @@ def _process_eval_images(
 
     # Lazy imports: ordinary eval cells with zero images pay no media/Pillow load.
     from local_operator.imaging import (
-        IMAGE_INGEST_MAX_EDGE,
         IMAGE_MAX_EDGE,
         IMAGE_MAX_PIXELS,
-        IMAGE_SCREEN_MAX_EDGE,
         PNG_WIRE_COMPRESS_MIN_BYTES,
         bound_image_for_model,
         maybe_compress_opaque_png_to_jpeg,
@@ -1922,16 +2285,47 @@ def _process_eval_images(
         label = f"image {display_index}: {caption}" if caption else f"image {display_index}"
 
         data_b64 = entry.get("data_b64")
-        if not isinstance(data_b64, str) or not data_b64:
+        img_path = entry.get("path")
+        raw: bytes = b""
+        if isinstance(data_b64, str) and data_b64:
+            try:
+                raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError):
+                lines.append(  # i18n: ignore model-facing tool result
+                    f"[{label} error: invalid base64 image data]"
+                )
+                continue
+        elif isinstance(img_path, str) and img_path and os.path.isabs(img_path):
+            from local_operator.tools.eval_worker import IMAGE_SOURCE_MAX_BYTES
+
+            try:
+                real_img_path = os.path.realpath(img_path)
+                st = os.stat(real_img_path)
+                if not stat.S_ISREG(st.st_mode):
+                    lines.append(  # i18n: ignore model-facing tool result
+                        f"[{label} error: image path is not a regular file]"
+                    )
+                    continue
+                if st.st_size <= 0 or st.st_size > IMAGE_SOURCE_MAX_BYTES:
+                    lines.append(  # i18n: ignore model-facing tool result
+                        f"[{label} error: image file size out of bounds ({st.st_size} bytes)]"
+                    )
+                    continue
+                with open(real_img_path, "rb") as handle:
+                    raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
+                if len(raw) > IMAGE_SOURCE_MAX_BYTES:
+                    lines.append(  # i18n: ignore model-facing tool result
+                        f"[{label} error: image file exceeds {IMAGE_SOURCE_MAX_BYTES:,}-byte limit]"
+                    )
+                    continue
+            except OSError as exc:
+                lines.append(  # i18n: ignore model-facing tool result
+                    f"[{label} error: cannot read image file ({exc.strerror or exc})]"
+                )
+                continue
+        else:
             lines.append(  # i18n: ignore model-facing tool result
                 f"[{label} error: missing image data]"
-            )
-            continue
-        try:
-            raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
-        except (ValueError, UnicodeEncodeError):
-            lines.append(  # i18n: ignore model-facing tool result
-                f"[{label} error: invalid base64 image data]"
             )
             continue
         if not raw:
@@ -1953,17 +2347,15 @@ def _process_eval_images(
         elif (
             info.width is not None
             and info.height is not None
-            and (
-                (info.height > info.width and info.height >= 1300)
-                or max(info.width, info.height) >= 1600
-            )
+            and info.height > info.width
+            and info.height >= 1300
         ):
-            # Preserve legibility on high-DPI portrait document renders (e.g.
-            # 1034x1462 or 1654x2339 PDF pages) and >=1600px contact sheets
-            # without raising global IMAGE_INGEST_MAX_EDGE for ordinary crops.
-            clamped_edge = IMAGE_SCREEN_MAX_EDGE
+            # Preserve legibility on tall portrait document renders (e.g.
+            # 1034x1462 or 1654x2339 PDF pages) without escalating landscape
+            # slide decks past the 896px default.
+            clamped_edge = EVAL_IMAGE_TALL_DOC_EDGE
         else:
-            clamped_edge = IMAGE_INGEST_MAX_EDGE
+            clamped_edge = EVAL_IMAGE_DEFAULT_EDGE
 
         try:
             payload, wire_mime, summary = bound_image_for_model(raw, info, max_edge=clamped_edge)
@@ -2088,7 +2480,7 @@ def _build_render_result(
         notice.append(secret_line)
 
     def assemble(lead: list[str]) -> str:
-        if printed_failures and len("\n".join(notice + lead)) > TOOL_OUTPUT_LIMIT_CHARS:
+        if printed_failures and len("\n".join(notice + lead)) > EXEC_OUTPUT_LIMIT_CHARS:
             # About to be elided: say the printed failures up front after all.
             notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
         return "\n".join(notice + lead)
@@ -2102,7 +2494,7 @@ def _build_render_result(
             + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
-        text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
+        text, spill_details = spill_truncate(body, "eval", context, EXEC_OUTPUT_LIMIT_CHARS)
         details = spill_details
         if display:
             details = {**(details or {}), "display": display}
@@ -2133,7 +2525,7 @@ def _build_render_result(
             "re-run show_image() cleanly without the failing code to view.]"
         )
     body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
-    text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
+    text, spill_details = spill_truncate(body, "eval", context, EXEC_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
     if image_blocks:
@@ -2350,6 +2742,46 @@ def _describe_eval_approval(args: dict[str, Any], cwd: str) -> str:
     if len(first) > 80:
         first = first[:77] + "..."
     return f"eval: {_display_target(first)}"
+
+
+def without_eval_background_schema(parameters: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``eval``'s JSON schema with ``background`` removed.
+
+    Sessions without the ``jobs`` tool cannot observe or cancel detached
+    background kernels, so advertising ``background`` invites models to spawn
+    unreachable jobs and wastes schema prefix tokens.
+    """
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or "background" not in props:
+        return parameters
+    updated = dict(parameters)
+    new_props = {key: value for key, value in props.items() if key != "background"}
+    timeout_prop = new_props.get("timeout")
+    if isinstance(timeout_prop, dict) and isinstance(timeout_prop.get("description"), str):
+        desc = timeout_prop["description"]
+        semi_clause = f"; background=true allows up to {EVAL_MAX_BACKGROUND_TIMEOUT_SECONDS:.0f}s."
+        plain_clause = f"background=true allows up to {EVAL_MAX_BACKGROUND_TIMEOUT_SECONDS:.0f}s."
+        if semi_clause in desc:
+            trimmed = desc.replace(semi_clause, ".")
+        else:
+            trimmed = desc.replace(plain_clause, "").rstrip()
+        if trimmed != desc:
+            new_props["timeout"] = {**timeout_prop, "description": trimmed}
+    updated["properties"] = new_props
+    required = parameters.get("required")
+    if isinstance(required, list) and "background" in required:
+        updated["required"] = [name for name in required if name != "background"]
+    return updated
+
+
+def sync_eval_tool_background_schema(tool: AgentTool, *, allow_background: bool) -> AgentTool:
+    """Return ``tool`` with ``eval``'s ``background`` parameter omitted when disallowed."""
+    if tool.name != "eval" or allow_background:
+        return tool
+    stripped = without_eval_background_schema(tool.parameters)
+    if stripped is tool.parameters:
+        return tool
+    return tool.model_copy(update={"parameters": stripped})
 
 
 def build_eval_tool() -> AgentTool:

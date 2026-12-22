@@ -1235,7 +1235,7 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=101_000,  # 35k surviving -> 13.26 turns <= 14.0
+            measured_conversation_tokens=91_000,  # 25k surviving -> 9.47 turns <= 10.0
         )
         == "stale_frames_economic"
     )
@@ -1249,7 +1249,7 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
             max_request_images=200,
             model=sol_model,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=69_000,  # 24k surviving -> 13.33 turns <= 14.0
+            measured_conversation_tokens=62_000,  # 17k surviving -> 9.44 turns <= 10.0
         )
         == "stale_frames_economic"
     )
