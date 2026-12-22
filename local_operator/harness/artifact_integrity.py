@@ -35,6 +35,8 @@ All OOXML archive reads enforce ZIP-bomb and XXE defenses before XML parsing:
 from __future__ import annotations
 
 import ast
+import csv
+import hashlib
 import io
 import json
 import math
@@ -43,6 +45,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
 import urllib.parse
@@ -1614,24 +1617,31 @@ def _walk_pptx_sp_tree(
 
 
 def _extract_pptx_notes(notes_root: ET.Element) -> str:
+    """Extract speaker notes from all non-slide-number shapes (including grouped
+    shapes ``<p:grpSp>``) and tables (``<a:tbl>``) on a notes slide."""
     notes_lines: list[str] = []
-    for sp in notes_root.iter():
-        if _local_name(sp.tag) != "sp":
-            continue
-        # Skip slide-number placeholders in notes so page numbers don't appear as notes.
-        nv_sp_pr = next((c for c in sp if _local_name(c.tag) == "nvSpPr"), None)
-        ph_type = ""
-        if nv_sp_pr is not None:
-            nv_pr = next((c for c in nv_sp_pr if _local_name(c.tag) == "nvPr"), None)
-            if nv_pr is not None:
-                ph = next((c for c in nv_pr if _local_name(c.tag) == "ph"), None)
-                if ph is not None:
-                    ph_type = (ph.attrib.get("type") or "").strip().lower()
-        if ph_type == "sldnum":
-            continue
-        tx_body = next((c for c in sp if _local_name(c.tag) == "txBody"), None)
-        if tx_body is not None:
-            notes_lines.extend(_extract_txbody_paragraphs(tx_body))
+    for elem in notes_root.iter():
+        local = _local_name(elem.tag)
+        if local == "sp":
+            # Skip slide-number placeholders in notes so page numbers don't appear as notes.
+            nv_sp_pr = next((c for c in elem if _local_name(c.tag) == "nvSpPr"), None)
+            ph_type = ""
+            if nv_sp_pr is not None:
+                nv_pr = next((c for c in nv_sp_pr if _local_name(c.tag) == "nvPr"), None)
+                if nv_pr is not None:
+                    ph = next((c for c in nv_pr if _local_name(c.tag) == "ph"), None)
+                    if ph is not None:
+                        ph_type = (ph.attrib.get("type") or "").strip().lower()
+            if ph_type == "sldnum":
+                continue
+            tx_body = next((c for c in elem if _local_name(c.tag) == "txBody"), None)
+            if tx_body is not None:
+                notes_lines.extend(_extract_txbody_paragraphs(tx_body))
+        elif local == "tbl":
+            for row in _extract_pptx_table(elem):
+                row_text = " | ".join(cell for cell in row if cell)
+                if row_text:
+                    notes_lines.append(row_text)
     return "\n".join(notes_lines).strip()
 
 
@@ -1829,12 +1839,13 @@ def inspect_pptx(
                     )
                 )
 
-                # Leftover boilerplate check across slide text and tables.
+                # Leftover boilerplate check across slide text, tables, and speaker notes.
                 all_slide_text = "\n".join(
                     [
                         slide_title,
                         *paragraphs,
                         *(cell for tbl in tables for row in tbl for cell in row),
+                        notes_text,
                     ]
                 ).lower()
                 for phrase in _PPTX_BOILERPLATE_PHRASES:
@@ -3040,6 +3051,638 @@ def _check_markdown_audit_checklist(path_str: str, content: str) -> list[Integri
 
 
 # ---------------------------------------------------------------------------
+# Deterministic MLT, CSV/TSV, SQLite, and uncommitted-scratchpad checks
+# ---------------------------------------------------------------------------
+
+_MLT_MAX_BYTES = 16 * 1024 * 1024
+_MLT_GENERATOR_SERVICES: frozenset[str] = frozenset(
+    {
+        "color",
+        "colour",
+        "noise",
+        "count",
+        "qtext",
+        "kdenlivetitle",
+        "tone",
+        "xml",
+        "xml-string",
+        "black",
+        "blank",
+        "blipflash",
+        "pgm",
+    }
+)
+_MLT_TIMEWARP_PREFIX_RE = re.compile(r"^timewarp:[^:]+:", re.IGNORECASE)
+_MLT_TIMEWARP_SPEED_RE = re.compile(r"^-?\d+(?:\.\d+)?:")
+_MLT_MUTE_REQUEST_RE = re.compile(
+    r"\b(?:mute|muted|remove\s+audio|no\s+audio|silent|"
+    r"strip\s+audio|without\s+audio|drop\s+audio)\b",
+    re.IGNORECASE,
+)
+
+_CSV_MAX_BYTES = 2 * 1024 * 1024
+_CSV_MAX_ROWS = 10_000
+
+_SQLITE_MAX_BYTES = 100 * 1024 * 1024
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+_DELIVERABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".xlsx",
+        ".xlsm",
+        ".pptx",
+        ".docx",
+        ".pdf",
+        ".mlt",
+        ".csv",
+        ".tex",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".svg",
+        ".blend",
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+    }
+)
+_SCRATCH_EXCLUDED_EXTS: frozenset[str] = frozenset({".py", ".sh", ".log", ".txt"})
+_SCRATCH_EXCLUDED_STEM_RE = re.compile(
+    r"^(?:before_|orig_|stage|tmp|temp|preview|render|test_|debug_)"
+    r"|(?:_backup|_orig|_original|_before)$",
+    re.IGNORECASE,
+)
+_SCRATCH_REPAIRED_PREFIX_RE = re.compile(
+    r"^(?:repaired|fixed|updated|final|patched|new|out|output)[_-]?(.*)$",
+    re.IGNORECASE,
+)
+_SCRATCH_REPAIRED_SUFFIX_RE = re.compile(
+    r"^(.*?)[_-]?(?:repaired|fixed|updated|final|patched)$",
+    re.IGNORECASE,
+)
+_SCRATCH_GENERIC_REPAIRED_STEMS: frozenset[str] = frozenset({"repaired", "fixed", "final"})
+_INTENTIONALLY_SEPARATE_SCRATCH_RE = re.compile(
+    r"\b(?:intentionally\s+(?:left|kept)|kept\s+separate|separate\s+scratch\s+copy"
+    r"|left\s+in\s+scratchpad\s+intentionally)\b",
+    re.IGNORECASE,
+)
+_SCRATCH_HASH_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _mlt_producer_properties(elem: ET.Element) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for child in elem:
+        if _local_name(child.tag) == "property":
+            name = (child.attrib.get("name") or "").strip()
+            if name:
+                props[name] = (child.text or "").strip()
+    return props
+
+
+def _mlt_is_synthetic_producer(elem: ET.Element, props: Mapping[str, str]) -> bool:
+    prod_id = (elem.attrib.get("id") or "").strip().lower()
+    service = props.get("mlt_service", "").strip().lower()
+    resource = props.get("resource", "").strip()
+    if prod_id in ("black", "background"):
+        return True
+    if service in _MLT_GENERATOR_SERVICES or service.startswith("frei0r."):
+        return True
+    if resource.upper() == "BLACK" or resource in ("0", "<tractor>", "<playlist>", "<producer>"):
+        return True
+    if resource.startswith(("color:", "#", "0x", "<", "http://", "https://", "rtsp://", "rtmp://")):
+        return True
+    return False
+
+
+def _count_mlt_unmuted_audio_tracks(root: ET.Element) -> int:
+    """Count non-synthetic ``<track>`` elements that do not mute audio."""
+    synthetic_ids: set[str] = set()
+    for elem in root.iter():
+        tag = _local_name(elem.tag)
+        if tag in ("producer", "chain"):
+            prod_id = (elem.attrib.get("id") or "").strip()
+            if prod_id and _mlt_is_synthetic_producer(elem, _mlt_producer_properties(elem)):
+                synthetic_ids.add(prod_id)
+    count = 0
+    for elem in root.iter():
+        if _local_name(elem.tag) != "track":
+            continue
+        hide = (elem.attrib.get("hide") or "").strip().lower()
+        if hide in ("audio", "both"):
+            continue
+        producer_ref = (elem.attrib.get("producer") or "").strip()
+        if producer_ref.lower() in ("black", "background") or producer_ref in synthetic_ids:
+            continue
+        count += 1
+    return count
+
+
+def _check_mlt_integrity(
+    target: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    request_text: str = "",
+    backup_path: Path | None = None,
+) -> list[IntegrityFinding]:
+    """Validate an MLT/Shotcut XML project for corrupt XML, broken media paths,
+    and accidentally dropped audio tracks (pure stdlib, <= 16 MiB)."""
+    limit = min(max_file_bytes, _MLT_MAX_BYTES)
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if st.st_size <= 0 or st.st_size > limit:
+        return []
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return [
+            IntegrityFinding(
+                code="MLT_CORRUPT_XML",
+                severity="error",
+                path=str(target),
+                message=f"Cannot read MLT project: {exc}",
+                blocking=True,
+            )
+        ]
+    try:
+        root = safe_parse_xml_bytes(raw, context=target.name)
+    except (ET.ParseError, ValueError) as exc:
+        return [
+            IntegrityFinding(
+                code="MLT_CORRUPT_XML",
+                severity="error",
+                path=str(target),
+                message=f"MLT project XML is malformed: {exc}",
+                remediation_hint="Repair the XML syntax and re-verify the .mlt project.",
+                blocking=True,
+            )
+        ]
+
+    findings: list[IntegrityFinding] = []
+    mlt_root_attr = (root.attrib.get("root") or "").strip()
+    base_dir = target.parent
+    if mlt_root_attr:
+        cand_root = Path(mlt_root_attr).expanduser()
+        if cand_root.is_absolute():
+            base_dir = cand_root
+
+    broken_samples: list[str] = []
+    for elem in root.iter():
+        tag = _local_name(elem.tag)
+        if tag not in ("producer", "chain"):
+            continue
+        props = _mlt_producer_properties(elem)
+        service = props.get("mlt_service", "").strip().lower()
+        resource = props.get("resource", "").strip()
+        warp_resource = props.get("warp_resource", "").strip() if service == "timewarp" else ""
+        if not resource and not warp_resource:
+            continue
+        if service in _MLT_GENERATOR_SERVICES or service.startswith("frei0r."):
+            continue
+        if service == "loader" and resource.startswith(("http://", "https://")):
+            continue
+        if resource.upper() == "BLACK" or resource.startswith(
+            ("http://", "https://", "rtsp://", "rtmp://", "file://", "#", "0x", "<", "color:")
+        ):
+            continue
+        if resource == "0":
+            continue
+        cleaned = resource
+        if service == "timewarp":
+            # Native Shotcut timewarp producers store ``<speed>:<path>`` in
+            # ``resource`` and optionally the bare path in ``warp_resource``.
+            if warp_resource:
+                cleaned = warp_resource
+            else:
+                cleaned = _MLT_TIMEWARP_PREFIX_RE.sub("", cleaned).strip()
+                cleaned = _MLT_TIMEWARP_SPEED_RE.sub("", cleaned).strip()
+        for prefix in ("avformat-novalidate:", "avformat:", "framebuffer:"):
+            if cleaned.lower().startswith(prefix):
+                cleaned = cleaned[len(prefix) :].strip()
+        cleaned = _MLT_TIMEWARP_PREFIX_RE.sub("", cleaned).strip()
+        if (
+            not cleaned
+            or cleaned.upper() == "BLACK"
+            or cleaned.startswith(
+                ("http://", "https://", "rtsp://", "rtmp://", "file://", "#", "0x", "<", "color:")
+            )
+        ):
+            continue
+
+        res_path = Path(cleaned).expanduser()
+        if res_path.is_absolute():
+            exists = res_path.exists()
+            resolved_display = str(res_path)
+        else:
+            primary = base_dir / res_path
+            fallback = target.parent / res_path
+            exists = primary.exists() or fallback.exists()
+            resolved_display = str(primary)
+        if not exists:
+            prod_id = (elem.attrib.get("id") or "unknown").strip()
+            broken_samples.append(f"{tag} '{prod_id}' -> {resolved_display}")
+
+    if broken_samples:
+        shown = "; ".join(broken_samples[:MAX_FINDING_SAMPLES])
+        extra = (
+            f" (+{len(broken_samples) - MAX_FINDING_SAMPLES} more)"
+            if len(broken_samples) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="MLT_BROKEN_RESOURCE",
+                severity="error",
+                path=str(target),
+                location=broken_samples[0].split(" -> ", 1)[0],
+                message=f"MLT project references missing media resource(s): {shown}{extra}.",
+                remediation_hint=(
+                    'Update each producer/chain <property name="resource"> to an existing '
+                    "file path on disk and re-verify the .mlt project."
+                ),
+                blocking=True,
+            )
+        )
+
+    if (
+        backup_path is not None
+        and backup_path.is_file()
+        and _MLT_MUTE_REQUEST_RE.search(request_text or "") is None
+    ):
+        try:
+            pre_st = backup_path.stat()
+            if 0 < pre_st.st_size <= limit:
+                pre_root = safe_parse_xml_bytes(backup_path.read_bytes(), context=backup_path.name)
+                pre_audio = _count_mlt_unmuted_audio_tracks(pre_root)
+                post_audio = _count_mlt_unmuted_audio_tracks(root)
+                if pre_audio >= 1 and post_audio == 0:
+                    findings.append(
+                        IntegrityFinding(
+                            code="MLT_MISSING_AUDIO_TRACK",
+                            severity="error",
+                            path=str(target),
+                            location="tractor",
+                            message=(
+                                f"MLT project lost all unmuted audio tracks "
+                                f"(before: {pre_audio}, after: 0) "
+                                "without a mute/strip-audio request."
+                            ),
+                            remediation_hint=(
+                                "Restore the audio track(s) (ensure tracks are not hidden with "
+                                'hide="audio"/"both") and re-verify the .mlt project.'
+                            ),
+                            blocking=True,
+                        )
+                    )
+        except (OSError, ET.ParseError, ValueError):
+            pass
+
+    return findings
+
+
+def _check_csv_integrity(
+    target: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Check ``.csv`` / ``.tsv`` files for ragged rows (0% FP on multi-section
+    reports, comment preambles, or metadata banners; bounded <= 2 MiB / 10k rows)."""
+    limit = min(max_file_bytes, _CSV_MAX_BYTES)
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if st.st_size <= 0 or st.st_size > limit:
+        return []
+    try:
+        text = target.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    if not text.strip():
+        return []
+
+    delimiter = "\t" if target.suffix.lower() == ".tsv" else ","
+    # Skip files starting with a comment/metadata preamble line.
+    first_nonempty_line = ""
+    for line in text.splitlines():
+        if line.strip():
+            first_nonempty_line = line
+            break
+    if not first_nonempty_line or first_nonempty_line.lstrip().startswith("#"):
+        return []
+
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    header_cols: int | None = None
+    non_empty_rows = 0
+    saw_blank_after_header = False
+    offending: list[tuple[int, int]] = []
+    try:
+        for row_num, row in enumerate(reader, start=1):
+            if row_num > _CSV_MAX_ROWS:
+                break
+            is_blank = not row or all(not cell.strip() for cell in row)
+            if is_blank:
+                if header_cols is not None:
+                    saw_blank_after_header = True
+                continue
+            if header_cols is None:
+                if len(row) < 2:
+                    # Single-column file or key:value / title banner preamble.
+                    return []
+                header_cols = len(row)
+                non_empty_rows = 1
+                continue
+            non_empty_rows += 1
+            if saw_blank_after_header and len(row) != header_cols:
+                # Blank-line-separated multi-section report table — skip cleanly.
+                return []
+            saw_blank_after_header = False
+            if len(row) != header_cols:
+                offending.append((row_num, len(row)))
+    except csv.Error:
+        return []
+
+    if header_cols is None or header_cols < 2 or non_empty_rows < 2 or not offending:
+        return []
+
+    sample_text = ", ".join(f"row {r} ({w} cols)" for r, w in offending[:3])
+    extra = f" (+{len(offending) - 3} more)" if len(offending) > 3 else ""
+    return [
+        IntegrityFinding(
+            code="CSV_RAGGED_ROWS",
+            severity="error",
+            path=str(target),
+            location=f"row {offending[0][0]}",
+            message=(
+                f"Tabular file has inconsistent column widths: header has {header_cols} columns, "
+                f"but {len(offending)} row(s) differ ({sample_text}{extra})."
+            ),
+            remediation_hint=(
+                "Quote fields containing delimiters/newlines properly or fix missing/extra "
+                "columns so every data row matches the header width."
+            ),
+            blocking=True,
+        )
+    ]
+
+
+def _check_sqlite_integrity(
+    target: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Validate SQLite databases strictly read-only (``?mode=ro&immutable=1`` +
+    ``PRAGMA quick_check(1)``) with zero WAL/SHM creation and zero FP on non-SQLite ``.db``."""
+    limit = min(max_file_bytes, _SQLITE_MAX_BYTES)
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if st.st_size < len(_SQLITE_HEADER) or st.st_size > limit:
+        return []
+    try:
+        with target.open("rb") as fh:
+            header = fh.read(len(_SQLITE_HEADER))
+    except OSError:
+        return []
+    if header != _SQLITE_HEADER:
+        return []
+
+    resolved = target.resolve()
+    quoted = urllib.parse.quote(resolved.as_posix(), safe="/:")
+    uri = f"file:{quoted}?mode=ro&immutable=1"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = conn.execute("PRAGMA quick_check(1)").fetchall()
+        if rows != [("ok",)]:
+            detail = str(rows[0][0]) if rows and rows[0] else "quick_check failed"
+            return [
+                IntegrityFinding(
+                    code="SQLITE_CORRUPT",
+                    severity="error",
+                    path=str(target),
+                    location="PRAGMA quick_check(1)",
+                    message=f"SQLite database failed integrity check: {detail}.",
+                    remediation_hint=(
+                        "Rebuild or restore the SQLite database and re-run PRAGMA quick_check."
+                    ),
+                    blocking=True,
+                )
+            ]
+    except sqlite3.DatabaseError as exc:
+        return [
+            IntegrityFinding(
+                code="SQLITE_CORRUPT",
+                severity="error",
+                path=str(target),
+                location="PRAGMA quick_check(1)",
+                message=f"SQLite database is corrupt or unreadable: {exc}.",
+                remediation_hint=(
+                    "Rebuild or restore the SQLite database and re-run PRAGMA quick_check."
+                ),
+                blocking=True,
+            )
+        ]
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return []
+
+
+def _sha256_bounded(path: Path, *, max_bytes: int = _SCRATCH_HASH_MAX_BYTES) -> str | None:
+    try:
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _is_scratch_candidate_excluded(path: Path) -> bool:
+    if path.suffix.lower() in _SCRATCH_EXCLUDED_EXTS:
+        return True
+    if _SCRATCH_EXCLUDED_STEM_RE.search(path.stem):
+        return True
+    return False
+
+
+def _scratch_matches_target(
+    scratch_file: Path,
+    target_file: Path,
+    *,
+    targets_with_same_ext: int,
+) -> bool:
+    s_ext = scratch_file.suffix.lower()
+    t_ext = target_file.suffix.lower()
+    if not s_ext or s_ext != t_ext or s_ext not in _DELIVERABLE_EXTENSIONS:
+        return False
+    if scratch_file.name.lower() == target_file.name.lower():
+        return True
+    s_stem = scratch_file.stem.lower()
+    t_stem = target_file.stem.lower()
+    if targets_with_same_ext == 1 and s_stem in _SCRATCH_GENERIC_REPAIRED_STEMS:
+        return True
+    m_pre = _SCRATCH_REPAIRED_PREFIX_RE.match(s_stem)
+    if m_pre is not None and m_pre.group(1) == t_stem:
+        return True
+    m_suf = _SCRATCH_REPAIRED_SUFFIX_RE.match(s_stem)
+    if m_suf is not None and m_suf.group(1) == t_stem:
+        return True
+    return False
+
+
+def check_uncommitted_scratchpad_deliverables(
+    scratchpad_dir: Path | str | None,
+    target_paths: Sequence[Path],
+    *,
+    turn_start_ns: int,
+    final_text: str = "",
+) -> list[IntegrityFinding]:
+    """Detect finished repaired deliverables stranded in scratchpad without being
+    copied over their workspace target (strict 0%-FP conjunction, < 2 ms)."""
+    if not scratchpad_dir or not target_paths:
+        return []
+    if final_text and _INTENTIONALLY_SEPARATE_SCRATCH_RE.search(final_text) is not None:
+        return []
+    pad = Path(scratchpad_dir).expanduser()
+    try:
+        if not pad.is_dir():
+            return []
+        pad_real = Path(os.path.realpath(str(pad)))
+    except OSError:
+        return []
+
+    # Filter deliverable targets strictly outside scratchpad_dir.
+    valid_targets: list[tuple[Path, os.stat_result]] = []
+    ext_counts: Counter[str] = Counter()
+    seen_targets: set[str] = set()
+    for raw_t in target_paths:
+        t = Path(raw_t)
+        ext = t.suffix.lower()
+        if ext not in _DELIVERABLE_EXTENSIONS:
+            continue
+        try:
+            if t.is_symlink() or not t.is_file():
+                continue
+            t_real_str = os.path.realpath(str(t))
+            t_real = Path(t_real_str)
+            if t_real == pad_real or pad_real in t_real.parents:
+                continue
+            if t_real_str in seen_targets:
+                continue
+            st_t = t.stat()
+            if st_t.st_size <= 0 or st_t.st_size > _SCRATCH_HASH_MAX_BYTES:
+                continue
+        except OSError:
+            continue
+        seen_targets.add(t_real_str)
+        valid_targets.append((t, st_t))
+        ext_counts[ext] += 1
+
+    if not valid_targets:
+        return []
+
+    # Bounded walk of scratchpad_dir (depth <= 2, max 128 entries).
+    scratch_files: list[tuple[Path, os.stat_result]] = []
+    stack: list[tuple[Path, int]] = [(pad, 0)]
+    scanned = 0
+    while stack and scanned < 128:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > 128:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < 2:
+                                stack.append((Path(entry.path), depth + 1))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        p = Path(entry.path)
+                        if p.suffix.lower() not in _DELIVERABLE_EXTENSIONS:
+                            continue
+                        if _is_scratch_candidate_excluded(p):
+                            continue
+                        st_s = entry.stat(follow_symlinks=False)
+                        if (
+                            st_s.st_size <= 0
+                            or st_s.st_size > _SCRATCH_HASH_MAX_BYTES
+                            or (turn_start_ns > 0 and st_s.st_mtime_ns < turn_start_ns)
+                        ):
+                            continue
+                        scratch_files.append((p, st_s))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    if not scratch_files:
+        return []
+
+    # Sort newest scratch candidates first so each target matches its latest fix.
+    scratch_files.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
+    findings: list[IntegrityFinding] = []
+    flagged_targets: set[str] = set()
+    for s_path, st_s in scratch_files:
+        for t_path, st_t in valid_targets:
+            t_key = str(t_path)
+            if t_key in flagged_targets:
+                continue
+            if not _scratch_matches_target(
+                s_path,
+                t_path,
+                targets_with_same_ext=ext_counts[t_path.suffix.lower()],
+            ):
+                continue
+            # Strictly >= 1s newer than target AND different SHA-256 bytes.
+            if st_s.st_mtime_ns <= st_t.st_mtime_ns + 1_000_000_000:
+                continue
+            s_hash = _sha256_bounded(s_path)
+            t_hash = _sha256_bounded(t_path)
+            if not s_hash or not t_hash or s_hash == t_hash:
+                continue
+            flagged_targets.add(t_key)
+            findings.append(
+                IntegrityFinding(
+                    code="UNCOMMITTED_SCRATCHPAD_DELIVERABLE",
+                    severity="error",
+                    path=t_key,
+                    location=s_path.name,
+                    message=(
+                        f"A newer repaired deliverable '{s_path.name}' sits in scratchpad "
+                        f"with different contents than target '{t_path.name}'."
+                    ),
+                    remediation_hint=(
+                        f"Copy/move the finalized scratchpad file {s_path} into place over "
+                        f"{t_path}, then re-verify {t_path}."
+                    ),
+                    blocking=True,
+                )
+            )
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Public top-level integrity entry points
 # ---------------------------------------------------------------------------
 
@@ -3049,6 +3692,7 @@ def check_artifact_integrity(
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     request_text: str = "",
+    backup_path: Path | None = None,
 ) -> list[IntegrityFinding]:
     """Run deterministic integrity validation for one artifact path on disk."""
     target = Path(path)
@@ -3072,6 +3716,17 @@ def check_artifact_integrity(
         return inspect_docx(target, max_file_bytes=max_file_bytes).findings
     if suffix == ".pdf":
         return _check_pdf_integrity(target, max_file_bytes=max_file_bytes)
+    if suffix == ".mlt":
+        return _check_mlt_integrity(
+            target,
+            max_file_bytes=max_file_bytes,
+            request_text=request_text,
+            backup_path=backup_path,
+        )
+    if suffix in (".csv", ".tsv"):
+        return _check_csv_integrity(target, max_file_bytes=max_file_bytes)
+    if suffix in (".sqlite", ".sqlite3", ".db"):
+        return _check_sqlite_integrity(target, max_file_bytes=max_file_bytes)
 
     if suffix in TEXT_SYNTAX_EXTENSIONS or suffix == ".md":
         text_limit = min(max_file_bytes, DEFAULT_MAX_TEXT_BYTES)
@@ -3103,6 +3758,7 @@ def check_artifacts_batch(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_wall_ms: float = 250.0,
     request_text: str = "",
+    pre_mutation_backups: Mapping[str, Path] | None = None,
 ) -> list[IntegrityFinding]:
     """Validate up to ``max_files`` artifacts within a wall-clock budget (milliseconds)."""
     findings: list[IntegrityFinding] = []
@@ -3123,8 +3779,18 @@ def check_artifacts_batch(
         if key in seen:
             continue
         seen.add(key)
+        backup: Path | None = None
+        if pre_mutation_backups:
+            raw_backup = pre_mutation_backups.get(key) or pre_mutation_backups.get(str(p))
+            if raw_backup is not None:
+                backup = Path(raw_backup)
         findings.extend(
-            check_artifact_integrity(p, max_file_bytes=max_file_bytes, request_text=request_text)
+            check_artifact_integrity(
+                p,
+                max_file_bytes=max_file_bytes,
+                request_text=request_text,
+                backup_path=backup,
+            )
         )
         checked += 1
     return findings
@@ -5090,21 +5756,21 @@ def _wiped_slide_count(finding: Any) -> int:
 
 #: Default adaptive Step 2.25 request-budget ceiling for large multi-slide /
 #: multi-sheet structural repairs (e.g. 21-slide template restorations).
-INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 20
+INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 24
 
 
 def compute_step225_repair_budget(
     blocking_findings: Sequence[Any],
     *,
-    base_requests: int = 12,
+    base_requests: int = 16,
     max_requests: int = INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
 ) -> int:
     """Compute adaptive Step 2.25 repair request budget for structural wipes.
 
-    Keeps ``base_requests`` (12) for all normal findings (syntax errors, stale
+    Keeps ``base_requests`` (16) for all normal findings (syntax errors, stale
     caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
-    ``max_requests`` (20) only when multi-slide template wipes (3+ slides ->
-    14, 16, 18, 20) or >=2 distinct blocking structural findings (at least 16)
+    ``max_requests`` (24) only when multi-slide template wipes (3+ slides ->
+    18, 20, 22, 24) or >=2 distinct blocking structural findings (at least 20)
     require multi-step XML extraction and visual re-verification.
     """
     budget = base_requests

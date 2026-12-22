@@ -58,6 +58,7 @@ class ScopedRequestBudget:
         self.exhausted = False
         self.tool_calls_refused = 0
         self._wrapup_notice_sent = False
+        self._save_commit_grace_used = False
 
     @property
     def remaining(self) -> int:
@@ -88,15 +89,15 @@ class ScopedRequestBudget:
         return max(0, tool_cap - self.used)
 
     def consume_wrapup_notice(self) -> str | None:
-        """Return a one-shot wrap-up notice right before the final tool-executing request.
+        """Return a one-shot wrap-up notice before the tool-executing budget ends.
 
         Fires at most once per budget instance after at least one request has
-        run (``used >= 1``) when exactly one tool-executing request remains
-        (``remaining_tool_requests == 1``, i.e. ``used == max_requests - 3`` for
-        ``max_requests >= 4``). Firing here — while the next request is still
-        permitted to execute tools before :meth:`reserve_final_handoff_reached`
-        locks tools out — lets the model copy/save any completed fix to its
-        target path and then summarize cleanly on the following turn.
+        run (``used >= 1``):
+        * For ``max_requests >= 5``: fires when ``remaining_tool_requests == 2``
+          (giving the model 1 step to save/commit and 1 step to verify/recover
+          from a transient error before tools lock).
+        * For ``max_requests == 4``: preserves firing at
+          ``remaining_tool_requests == 1``.
 
         Never fires before request 1, on budgets with ``max_requests < 4``,
         after the budget hits 0, or more than once per budget instance. An
@@ -104,9 +105,23 @@ class ScopedRequestBudget:
         """
         if not self.enforced or self._wrapup_notice_sent:
             return None
-        if self.used < 1 or self.remaining_tool_requests != 1:
+        if self.used < 1 or self.max_requests < 4:
+            return None
+        target_remaining = 2 if self.max_requests >= 5 else 1
+        if self.remaining_tool_requests != target_remaining:
             return None
         self._wrapup_notice_sent = True
+        if target_remaining == 2:
+            if self.scope == "subagent":
+                return (  # i18n: ignore model-facing prompt
+                    "[Request budget notice: 2 tool requests remaining in this pass — "
+                    "finish your final tool steps now, then return your concise handoff.]"
+                )
+            return (  # i18n: ignore model-facing prompt
+                "[Verification budget notice: 2 tool requests remaining in this pass — "
+                "finalize/save any completed fix to its target path now, "
+                "then verify and summarize.]"
+            )
         if self.scope == "subagent":
             return (  # i18n: ignore model-facing prompt
                 "[Request budget notice: 1 tool request remaining in this pass — "
@@ -115,6 +130,32 @@ class ScopedRequestBudget:
         return (  # i18n: ignore model-facing prompt
             "[Verification budget notice: 1 tool request remaining in this pass — "
             "finalize/save any completed fix to its target path now, then summarize.]"
+        )
+
+    def grant_save_commit_grace(self, extra_requests: int = 2) -> bool:
+        """Grant a bounded one-time save-commit grace on an enforced budget.
+
+        Strictly a no-op returning ``False`` on unenforced budgets (#5622) or
+        after grace has already been granted once on this budget instance.
+        """
+        if (
+            not self.enforced
+            or self._save_commit_grace_used
+            or isinstance(extra_requests, bool)
+            or not isinstance(extra_requests, int)
+            or extra_requests < 1
+        ):
+            return False
+        self.max_requests += extra_requests
+        self._save_commit_grace_used = True
+        return True
+
+    def save_commit_grace_notice(self, extra_requests: int = 2) -> str:
+        """Model-facing reminder injected once after granting save-commit grace."""
+        return (  # i18n: ignore model-facing prompt
+            f"[Save-commit grace (+{extra_requests} requests): your last tool step errored "
+            "while a newer file sits in scratchpad — save it to the target "
+            "path now, then summarize.]"
         )
 
     def reserve_final_handoff_reached(self) -> bool:

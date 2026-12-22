@@ -3047,7 +3047,9 @@ def _is_dir_entry(path: str) -> bool:
         return True  # fail closed on unreadable entry
 
 
-def _unsafe_move_destination_reason(landed_path: str, prot: _Protected) -> str | None:
+def _unsafe_move_destination_reason(
+    landed_path: str, prot: _Protected, *, allow_own_pad_root: bool = False
+) -> str | None:
     """Return a HIGH reason when a ``mv`` destination lands inside ``.git/``,
     a credential directory, protected harness state/policy/secrets/install
     directories, or a protected system root; else ``None``."""
@@ -3056,8 +3058,12 @@ def _unsafe_move_destination_reason(landed_path: str, prot: _Protected) -> str |
     if landed_real is None:
         return "move destination could not be resolved"
     in_own_pad = any(
-        _under(landed_real, pad) and landed_real != pad for pad in prot.own_scratchpad
-    ) and any(_under(landed_norm, pad) and landed_norm != pad for pad in prot.own_scratchpad)
+        _under(landed_real, pad) and (allow_own_pad_root or landed_real != pad)
+        for pad in prot.own_scratchpad
+    ) and any(
+        _under(landed_norm, pad) and (allow_own_pad_root or landed_norm != pad)
+        for pad in prot.own_scratchpad
+    )
     for candidate in (landed_norm, landed_real):
         if _path_has_git_component(candidate):
             return "move destination is inside a .git directory"
@@ -3362,8 +3368,36 @@ def _rank_target(
         and not target.unpinned
     )
     # R6: ``$(mktemp …)`` names a fresh temp entry — not "unknown" in the sense
-    # that matters once CRITICAL ancestry was ruled out above.
+    # that matters once CRITICAL ancestry was ruled out above. When used as the
+    # source of a ``mv``, still check destination safety & clobbering so an
+    # interactive overwrite of an existing file or credential dir stays HIGH
+    # (never CRITICAL, and fast-allowed only when ephemeral_sandbox_deletes=True
+    # on non-sensitive targets).
     if target.temp and not has_opaque_mark:
+        if target.op == "move":
+            rel = target.move_relation
+            if rel is None:
+                return RankedTarget(
+                    target, Risk.HIGH, "; ".join(["move destination is unresolved", *notes])
+                )
+            dst_check = rel.landed_path or rel.destination_path
+            if dst_check is not None:
+                unsafe_dst = _unsafe_move_destination_reason(
+                    dst_check,
+                    prot,
+                    allow_own_pad_root=rel.destination_dir_resolved and rel.landed_path is None,
+                )
+                if unsafe_dst is not None:
+                    return RankedTarget(target, Risk.HIGH, "; ".join([unsafe_dst, *notes]))
+            if not rel.resolved and not (
+                rel.destination_dir_resolved and rel.destination_path is not None
+            ):
+                return RankedTarget(
+                    target, Risk.HIGH, "; ".join(["move destination is unresolved", *notes])
+                )
+            clobber_why = _clobbering_move_reason(target, prot, env)
+            if clobber_why is not None:
+                return RankedTarget(target, Risk.HIGH, "; ".join([clobber_why, *notes]))
         return RankedTarget(target, Risk.LOW, "fresh temporary path ($(mktemp))")
     if notes and not in_own_pad:
         return RankedTarget(target, Risk.HIGH, "; ".join(notes))

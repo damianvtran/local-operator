@@ -138,10 +138,11 @@ class TestPillar1BudgetWrapupAndCalibration:
                 finish()
                 assert b.consume_wrapup_notice() is None, (cap, idx)
 
-        # Caps 4, 6, 7, 12, 20 fire EXACTLY ONCE at used == cap - 3
-        # (remaining_tool_requests == 1) while the next request is STILL
-        # permitted to execute tools before reserve_final_handoff_reached locks out!
-        for cap in (4, 6, 7, 12, 20):
+        # Cap 4 fires at used == 1 (remaining_tool_requests == 1); caps >= 5
+        # fire EXACTLY ONCE at used == cap - 4 (remaining_tool_requests == 2)
+        # while the next 2 requests are STILL permitted to execute tools before
+        # reserve_final_handoff_reached locks out!
+        for cap in (4, 6, 7, 12, 16, 24):
             b = ScopedRequestBudget(cap, scope="artifact-integrity-gate")
             assert b.consume_wrapup_notice() is None
             fired_at: list[int] = []
@@ -151,23 +152,26 @@ class TestPillar1BudgetWrapupAndCalibration:
                 notice = b.consume_wrapup_notice()
                 if notice is not None:
                     assert "Verification budget notice" in notice
+                    expected_rem = "2 tool requests" if cap >= 5 else "1 tool request"
+                    assert expected_rem in notice
                     assert b.reserve_final_handoff_reached() is False
                     fired_at.append(idx)
                 # Calling a second time at the same step never fires twice.
                 assert b.consume_wrapup_notice() is None
-            assert fired_at == [cap - 3], (cap, fired_at)
+            expected_idx = cap - 4 if cap >= 5 else cap - 3
+            assert fired_at == [expected_idx], (cap, fired_at)
             # After exhaustion (remaining == 0), still None.
             assert b.remaining == 0
             assert b.consume_wrapup_notice() is None
 
-        # Subagent scope uses tailored handoff wording.
+        # Subagent scope uses tailored handoff wording (cap=5 -> fires at used=1, 2 remaining).
         sub = ScopedRequestBudget(5, scope="subagent")
-        for idx in range(2):
-            f, _ = sub.admit(f"s-{idx}")
-            f()
+        f, _ = sub.admit("s-0")
+        f()
         sub_notice = sub.consume_wrapup_notice()
         assert sub_notice is not None
         assert "Request budget notice" in sub_notice
+        assert "2 tool requests remaining" in sub_notice
         assert sub.consume_wrapup_notice() is None
 
     @pytest.mark.asyncio
@@ -208,10 +212,11 @@ class TestPillar1BudgetWrapupAndCalibration:
             await su.dispose()
         assert unbounded_seen_notices == []
 
-        # 2. Step 2.45 (cap=7): model runs 4 tool calls inside Step 2.45 ->
+        # 2. Step 2.45 (cap=7): model runs 3 tool calls inside Step 2.45 ->
         # receives ONE RENDERED_INJECTION_KEY=True wrap-up notice right after
-        # request 4 -> uses request 5 to save final_target.txt (ALLOWED!) ->
-        # summarizes cleanly on request 6 with 0 tool refusals & 0 budget_hit!
+        # request 3 (2 tool requests remaining!) -> uses request 4 to save
+        # final_target.txt (ALLOWED!) -> summarizes cleanly on request 5 with
+        # 0 tool refusals & 0 budget_hit!
         step = 0
         notice_steps: list[int] = []
         notice_payloads: list[dict[str, Any] | None] = []
@@ -235,11 +240,11 @@ class TestPillar1BudgetWrapupAndCalibration:
                 )
             if step == 2:
                 return _text_turn("Updated draft.txt. I haven't compared the two videos by eye.")
-            # Step 2.45 requests 1..4 (steps 3..6): exploratory reads.
-            if 3 <= step <= 6:
+            # Step 2.45 requests 1..3 (steps 3..5): exploratory reads.
+            if 3 <= step <= 5:
                 return _tool_turn("read", {"path": "src.txt"}, call_id=f"g-r{step}")
-            # Step 8 (request 6 of 7, right after save-final succeeded): summarize!
-            if step == 8:
+            # Step 7 (request 5 of 7, right after save-final succeeded): summarize!
+            if step == 7:
                 return _text_turn("Saved final_target.txt and verified cleanly.")
             raise AssertionError(f"Unexpected step {step}")
 
@@ -259,21 +264,21 @@ class TestPillar1BudgetWrapupAndCalibration:
         finally:
             await sg.dispose()
 
-        # Fired exactly once right before request 5 of 7 (step 7), with zero prefix wipe.
-        assert notice_steps == [7]
+        # Fired exactly once right before request 4 of 7 (step 6), with zero prefix wipe.
+        assert notice_steps == [6]
         assert notice_payloads == [{RENDERED_INJECTION_KEY: True}]
         assert (ws / "final_target.txt").read_text(
             encoding="utf-8"
         ) == "saved-on-penultimate-turn\n"
         tel = sg.completion_verification_telemetry
         assert tel["skipped_verification_triggered"] is True
-        assert tel["skipped_verification_requests"] == 6
+        assert tel["skipped_verification_requests"] == 5
         assert tel["skipped_verification_budget_hit"] is False
         assert tel["post_mutation_verify_triggered"] is False
 
     def test_gate_budget_constants_and_step225_ceiling_20(self) -> None:
         assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 7
-        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 20
+        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 24
         assert (
             compute_step225_repair_budget(
                 [
@@ -285,7 +290,7 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 20
+            == 24
         )
         assert (
             compute_step225_repair_budget(
@@ -298,13 +303,13 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 14
+            == 18
         )
         assert (
             compute_step225_repair_budget(
                 [IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")]
             )
-            == 12
+            == 16
         )
 
     @pytest.mark.parametrize(

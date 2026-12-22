@@ -7169,9 +7169,9 @@ class TestMatchedEvaluationHooks:
         [
             (
                 "integrity",
-                12,
+                16,
                 "integrity-gate-request-budget",
-                "Artifact integrity repair request budget reached (11 of 12 requests used)",
+                "Artifact integrity repair request budget reached (15 of 16 requests used)",
                 "integrity_gate_budget_hit",
                 "integrity_gate_requests",
             ),
@@ -7352,7 +7352,7 @@ class TestMatchedEvaluationHooks:
     @pytest.mark.parametrize(
         ("gate_kind", "expected_limit", "hit_key"),
         [
-            ("integrity", 12, "integrity_gate_budget_hit"),
+            ("integrity", 16, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
             ("skipped_verification", 7, "skipped_verification_budget_hit"),
         ],

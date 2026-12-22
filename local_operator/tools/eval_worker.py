@@ -50,8 +50,10 @@ importable without side effects.
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -1403,14 +1405,102 @@ def _split_trailing_expression(code: str) -> tuple[ast.Module, ast.Expression | 
     return head, ast.Expression(body=trailing.value)
 
 
+_WORKER_REALPATH = os.path.realpath(__file__)
+_SYSTEM_PYTHON_PATH = "/usr/bin/python3"
+_TOP_PKG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SYSTEM_PY_MOD_CACHE: dict[str, bool] = {}
+_WORKER_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _run_worker_coro(coro: Any) -> Any:
+    """Drive a top-level ``await`` cell coroutine on a lazy persistent loop.
+
+    The loop is created ONLY when a cell compiles with ``CO_COROUTINE`` so pure
+    sync cells pay 0 ms overhead and can call ``asyncio.run(...)`` unimpeded.
+    """
+    global _WORKER_ASYNC_LOOP
+    try:
+        if _WORKER_ASYNC_LOOP is None or _WORKER_ASYNC_LOOP.is_closed():
+            _WORKER_ASYNC_LOOP = asyncio.new_event_loop()
+        return _WORKER_ASYNC_LOOP.run_until_complete(coro)
+    except BaseException:
+        try:
+            coro.close()
+        except Exception:
+            pass
+        raise
+
+
+def _system_python_has_module(top_pkg: str) -> bool:
+    """Cached, bounded probe for whether ``top_pkg`` exists in ``/usr/bin/python3``."""
+    if not _TOP_PKG_RE.fullmatch(top_pkg):
+        return False
+    cached = _SYSTEM_PY_MOD_CACHE.get(top_pkg)
+    if cached is not None:
+        return cached
+    try:
+        if not os.path.isfile(_SYSTEM_PYTHON_PATH) or os.path.realpath(
+            _SYSTEM_PYTHON_PATH
+        ) == os.path.realpath(sys.executable):
+            _SYSTEM_PY_MOD_CACHE[top_pkg] = False
+            return False
+        proc = subprocess.run(
+            [
+                _SYSTEM_PYTHON_PATH,
+                "-c",
+                "import importlib.util, sys; "
+                "sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)",
+                top_pkg,
+            ],
+            capture_output=True,
+            timeout=0.3,
+            check=False,
+        )
+        found = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        found = False
+    _SYSTEM_PY_MOD_CACHE[top_pkg] = found
+    return found
+
+
+def _strip_internal_frames(tb: Any) -> Any:
+    """Drop leading internal ``eval_worker.py`` frames from a traceback chain.
+
+    Advances past leading ``eval_worker.py`` wrapper frames (and, when invoked
+    from an outer caller such as a test harness, advances straight to the
+    ``<eval>`` user frame if an ``eval_worker.py`` frame directly precedes it).
+    Always keeps at least the innermost frame so tracebacks are never empty.
+    """
+    while tb is not None and tb.tb_next is not None:
+        frame_file = tb.tb_frame.f_code.co_filename
+        if frame_file and os.path.realpath(frame_file) == _WORKER_REALPATH:
+            tb = tb.tb_next
+        else:
+            break
+    # If an outer caller frame sits above internal eval_worker.py -> <eval>,
+    # drop the wrapper chain down to the first <eval> frame.
+    cur = tb
+    saw_worker = False
+    while cur is not None and cur.tb_next is not None:
+        frame_file = cur.tb_frame.f_code.co_filename
+        if frame_file and os.path.realpath(frame_file) == _WORKER_REALPATH:
+            saw_worker = True
+        elif saw_worker and frame_file == _FILENAME:
+            return cur
+        cur = cur.tb_next
+    if saw_worker and cur is not None and cur.tb_frame.f_code.co_filename == _FILENAME:
+        return cur
+    return tb
+
+
 def _format_error(exc: BaseException) -> str:
     """One error string per failure kind.
 
     Compile errors get exception-only formatting: a traceback whose only
     frame is the worker's own ``exec`` adds noise, not information, and the
     model can fix a syntax error from the message alone. Runtime failures
-    keep the traceback — the frames name the user's own lines, which IS the
-    information the model needs.
+    keep the traceback — stripping leading ``eval_worker.py`` wrapper frames so
+    the frames name the user's own lines directly.
     """
     if isinstance(exc, SyntaxError):
         return "".join(traceback.format_exception_only(type(exc), exc)).strip()
@@ -1421,11 +1511,24 @@ def _format_error(exc: BaseException) -> str:
     # attribute is what the formatted output reflects. The whole context/cause
     # chain is walked because format_exception renders all of it.
     _redact_process_exception_chain(exc)
-    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+    tb = _strip_internal_frames(exc.__traceback__)
+    formatted = "".join(traceback.format_exception(type(exc), exc, tb)).strip()
+    if isinstance(exc, ModuleNotFoundError) and isinstance(exc.name, str) and exc.name:
+        top_pkg = exc.name.split(".", 1)[0]
+        if _system_python_has_module(top_pkg):
+            formatted += (
+                f"\n[Hint: '{top_pkg}' is not installed in eval's Python "
+                f"({sys.version_info.major}.{sys.version_info.minor}), but IS available "
+                "in /usr/bin/python3 — run via bash with /usr/bin/python3.]"
+            )
+    return formatted
 
 
 def _execute(namespace: dict[str, Any], code: str) -> str | None:
     """Run ``code`` in ``namespace``; return the trailing expression's repr.
+
+    Supports top-level ``await`` via ``ast.PyCF_ALLOW_TOP_LEVEL_AWAIT`` on a
+    lazily created worker-scoped event loop (zero overhead on pure sync cells).
 
     ``BaseException`` is deliberate: user code calling ``sys.exit()`` or
     raising ``KeyboardInterrupt`` is a reportable error, not a reason to tear
@@ -1434,10 +1537,17 @@ def _execute(namespace: dict[str, Any], code: str) -> str | None:
     path, and it says so honestly.)
     """
     head, trailing = _split_trailing_expression(code)
-    exec(compile(head, _FILENAME, "exec"), namespace)
+    head_code = compile(head, _FILENAME, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    if head_code.co_flags & inspect.CO_COROUTINE:
+        _run_worker_coro(eval(head_code, namespace))
+    else:
+        exec(head_code, namespace)
     if trailing is None:
         return None
-    value = eval(compile(trailing, _FILENAME, "eval"), namespace)
+    trailing_code = compile(trailing, _FILENAME, "eval", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    value = eval(trailing_code, namespace)
+    if (trailing_code.co_flags & inspect.CO_COROUTINE) and inspect.iscoroutine(value):
+        value = _run_worker_coro(value)
     if isinstance(value, _StepResults):
         # ``tool.steps(...)`` as the cell's last statement is the common way to
         # call it, and it has already printed its whole report (one line per

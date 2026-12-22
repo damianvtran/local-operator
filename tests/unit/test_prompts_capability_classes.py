@@ -228,21 +228,26 @@ def test_an_otherwise_empty_tail_keeps_the_fixed_arity_placeholder() -> None:
 
 def test_a_shell_only_session_keeps_the_filesystem_safety_rules() -> None:
     """``rm`` needs no file tool: the delete/overwrite rules ride
-    ``has_workspace`` (files OR shell), never ``has_files`` alone."""
+    ``has_workspace`` (files OR shell), never ``has_files`` alone.
+    Without ``ask``, TUI bang-mode and desktop deliverable callouts stay omitted."""
     head, inventory, _env, tail = _blocks(["bash"], host_has_console=False)
     for kept in (
         "Never delete or move user files, primary repos, credentials",
         "Treat unknown files as the user's work",
-        "(bang-mode)",
-        "Deliverables surface themselves.",
         "When the `console` tool is NOT in your tool list",
     ):
         assert kept in head, kept
+    assert "(bang-mode)" not in head
+    assert "Deliverables surface themselves." not in head
     assert "Guardrail rules: `<config_dir>/rules/*.md`; Rules only add restriction." in head
     for dropped in ("Edit, don't rewrite.", "### Resources", "guide://", "`read scratchpad://`"):
         assert dropped not in head, dropped
     assert "This session was not given the browser tool." in inventory
     assert "<guides>" not in tail
+    # With ``ask``, interactive TUI/desktop-host prose stays active.
+    interactive_head = _blocks(["bash", "ask"], host_has_console=False)[0]
+    assert "(bang-mode)" in interactive_head
+    assert "Deliverables surface themselves." in interactive_head
 
 
 @pytest.mark.parametrize("names", [["write"], ["grep"], _MCP_ONLY])

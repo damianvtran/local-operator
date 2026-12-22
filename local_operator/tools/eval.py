@@ -1682,7 +1682,12 @@ async def execute_eval(
             _write_marker, session_dir, kernel.generation
         )
     result = await _render(
-        tool_call_id, response or {}, context, on_update, code=params.code, reset=reset
+        tool_call_id,
+        response or {},
+        context,
+        on_update,
+        code=params.code,
+        reset=reset,
     )
     details: dict[str, Any] = {
         **(result.details or {}),
@@ -2355,8 +2360,8 @@ def build_eval_tool() -> AgentTool:
         description=(
             "Run Python in a persistent per-session kernel. State (variables, "
             "imports, functions) survives across calls — build on it instead of "
-            "recomputing. Cheaper and safer than bash one-shots for computation, "
-            "data transforms, and library checks. The trailing expression is "
+            "recomputing. Prefer over bash for computation, data transforms, "
+            "and library checks. Top-level await works; trailing expression is "
             "returned. display(value) shows user-only output, excluded from your "
             "context. show_image(source, caption='') returns images (path, bytes, "
             "PIL, or matplotlib, up to 4/call) directly to your context. In "

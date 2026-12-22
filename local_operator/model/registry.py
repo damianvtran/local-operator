@@ -1432,6 +1432,16 @@ _BEDROCK_GLOBAL_PRICE_OVERRIDES: Dict[str, Dict[str, float]] = {
     "claude-sonnet-5-5": {"cache_reads_price": 0.10},
 }
 
+#: Per-model OpenRouter price overrides where OpenRouter's live tariff differs
+#: from the first-party vendor row inherited by ``_registry_fallback``. Live
+#: OpenRouter wire receipts confirm ``anthropic/claude-sonnet-5.5`` bills cache
+#: reads at $0.10/MTok (25x write/read, ratio 0.04, matching Bedrock global),
+#: while first-party Anthropic keeps $0.20/MTok in ``anthropic_models``.
+_OPENROUTER_PRICE_OVERRIDES: Dict[str, Dict[str, float]] = {
+    "anthropic/claude-sonnet-5.5": {"cache_reads_price": 0.10},
+    "anthropic/claude-sonnet-5-5": {"cache_reads_price": 0.10},
+}
+
 _BEDROCK_PREFIX_RE = re.compile(r"^(?:(?:global|us|eu|apac|jp|au|us-gov|ca)\.)?anthropic\.")
 _BEDROCK_VERSION_SUFFIX_RE = re.compile(r"-v\d+(?::\d+)?$")
 

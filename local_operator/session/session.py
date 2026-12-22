@@ -738,9 +738,20 @@ def _needs_visual_audit(
 
 
 #: Step 2.25 deterministic artifact integrity gate bounds & request cap.
-# 12 requests gives complex multi-slide/workbook template restorations enough
+# 16 requests gives complex multi-slide/workbook template restorations enough
 # headroom to complete cleanly while costing 0 requests on clean runs.
-ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 12
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 16
+#: Completion-gate scopes eligible for the bounded one-time +2 save-commit grace
+#: when an enforced budget hits 0 remaining tool requests right after a failed
+#: tool batch while a newer repaired deliverable sits in scratchpad.
+_SAVE_COMMIT_GRACE_SCOPES: frozenset[str] = frozenset(
+    {
+        "artifact-integrity-gate",
+        "visual-inspection-gate",
+        "post-mutation-verify-gate",
+        "skipped-verification-gate",
+    }
+)
 ARTIFACT_INTEGRITY_GATE_MAX_FILES = 16
 ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES = 50 * 1024 * 1024
 ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
@@ -1151,6 +1162,7 @@ def _run_step225_checks_sync(
     request_text: str = "",
     final_text: str = "",
     pre_mutation_backups: Mapping[str, Any] | None = None,
+    scratchpad_dir: str | None = None,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1160,6 +1172,7 @@ def _run_step225_checks_sync(
         check_git_tracked_credentials,
         check_orphan_deliverable_renames,
         check_structural_preservation,
+        check_uncommitted_scratchpad_deliverables,
         check_xlsx_formula_cache,
         is_scratch_xlsx_for_cache_check,
     )
@@ -1173,6 +1186,11 @@ def _run_step225_checks_sync(
             max_file_bytes=ARTIFACT_INTEGRITY_GATE_MAX_FILE_BYTES,
             max_wall_ms=ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS,
             request_text=request_text,
+            pre_mutation_backups=(
+                {str(k): Path(v) for k, v in pre_mutation_backups.items()}
+                if pre_mutation_backups
+                else None
+            ),
         )
         # Filter raw XLSX_UNCACHED_FORMULAS from check_artifacts_batch in Step 2.25
         # (keeping inspect_xlsx intact for the read tool) so check_xlsx_formula_cache
@@ -1277,6 +1295,28 @@ def _run_step225_checks_sync(
         for finding in orphan_findings:
             if getattr(finding, "blocking", False):
                 struct_blocking.append(finding)
+
+    if scratchpad_dir:
+        scratch_targets: list[Path] = list(candidate_paths)
+        for raw_src in source_files_read:
+            resolved_src = _resolve_deterministic_gate_path(
+                str(raw_src),
+                cwd=str(cwd) if cwd is not None else None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=False,
+            )
+            if resolved_src is not None:
+                scratch_targets.append(resolved_src)
+        if scratch_targets:
+            uncommitted_findings = check_uncommitted_scratchpad_deliverables(
+                scratchpad_dir,
+                scratch_targets,
+                turn_start_ns=turn_start_ns,
+                final_text=final_text,
+            )
+            for finding in uncommitted_findings:
+                if getattr(finding, "blocking", False):
+                    integrity_blocking.append(finding)
 
     git_blocking: list[Any] = []
     cwd_git_root = _locate_git_root(cwd) if cwd is not None else None
@@ -8087,6 +8127,7 @@ class Session:
         self._turn_skipped_verification_uninstall: Callable[[], None] | None = None
         self._turn_skipped_verification_requests: int = 0
         self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
+        self._turn_delta_scan_cache: tuple[tuple[int, int, int], Any] | None = None
         self._turn_warm_verify_ran: bool = False
         self._turn_in_warm_verify: bool = False
         self._turn_warm_verify_budget: Any = None
@@ -22819,6 +22860,7 @@ class Session:
             "self_confession_fix_requests": (
                 self._self_confession_fix_completed_requests + active_self_confession_requests
             ),
+            "integrity_gate_triggered": self._integrity_gate_triggered_count > 0,
             "integrity_gate_triggered_count": self._integrity_gate_triggered_count,
             "integrity_gate_defects": list(self._integrity_gate_defects),
             "integrity_gate_requests": (
@@ -22828,6 +22870,7 @@ class Session:
                 self._integrity_gate_budget_hit
                 or _scoped_budget_hit(self._turn_integrity_gate_budget)
             ),
+            "visual_gate_triggered": self._visual_gate_triggered_count > 0,
             "visual_gate_triggered_count": self._visual_gate_triggered_count,
             "visual_gate_paths": list(self._visual_gate_paths),
             "visual_gate_requests": (
@@ -22991,11 +23034,91 @@ class Session:
                 return str(refusal)
         return None
 
+    def _last_tool_batch_had_error(self) -> bool:
+        """Whether the just-completed tool batch contained >= 1 error or non-zero bash exit."""
+        messages = self._context.messages
+        if not messages:
+            return False
+        saw_tool = False
+        for msg in reversed(messages):
+            if not isinstance(msg, Message):
+                break
+            if msg.role == "tool":
+                saw_tool = True
+                if msg.is_error:
+                    return True
+                payload = msg.provider_payload if isinstance(msg.provider_payload, Mapping) else {}
+                details = payload.get("details")
+                if isinstance(details, Mapping):
+                    exit_code = details.get("exit_code")
+                    if (
+                        isinstance(exit_code, int)
+                        and not isinstance(exit_code, bool)
+                        and exit_code != 0
+                    ):
+                        return True
+                continue
+            if saw_tool:
+                break
+            # AgentLoop may append harness-injected user notices (recovery
+            # nudge, autonomous checkpoint, unchanged-batch advisory) after the
+            # tool batch and before calling ``consume_budget_wrapup_notice``;
+            # skip those while still stopping on assistant or ordinary user
+            # messages.
+            if (
+                msg.role == "user"
+                and isinstance(msg.provider_payload, Mapping)
+                and msg.provider_payload.get(RENDERED_INJECTION_KEY)
+            ):
+                continue
+            break
+        return False
+
+    def _has_uncommitted_scratchpad_deliverable(self) -> bool:
+        """Fast (< 2 ms) check for a newer repaired deliverable sitting in scratchpad."""
+        scratchpad_dir = self._scratchpad_dir()
+        ledger = self._turn_artifact_ledger
+        if not scratchpad_dir or ledger is None:
+            return False
+        raw_paths: list[str] = [
+            *(str(p) for p in (getattr(ledger, "explicit_mutated_files", ()) or ())),
+            *(str(p) for p in (getattr(ledger, "source_files_read", ()) or ())),
+        ]
+        if self._turn_delta_scan_cache is not None:
+            cached_delta = self._turn_delta_scan_cache[1]
+            raw_paths.extend(str(p) for p in (getattr(cached_delta, "discovered_files", ()) or ()))
+        if not raw_paths:
+            return False
+        targets: list[Path] = []
+        for raw_path in raw_paths:
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=False,
+            )
+            if resolved is not None:
+                targets.append(resolved)
+        if not targets:
+            return False
+        from local_operator.harness.artifact_integrity import (
+            check_uncommitted_scratchpad_deliverables,
+        )
+
+        return bool(
+            check_uncommitted_scratchpad_deliverables(
+                scratchpad_dir,
+                targets,
+                turn_start_ns=self._turn_start_ns,
+                final_text="",
+            )
+        )
+
     def _consume_scoped_budget_wrapup_notice(self) -> str | None:
-        """Poll active scoped request budgets for a one-shot wrap-up notice.
+        """Poll active scoped request budgets for a wrap-up notice or save-commit grace.
 
         Called by ``AgentLoop`` at the post-tool-batch boundary when another
-        model call is about to run. O(1) no-op on unbounded turns.
+        model call is about to run. O(1) no-op on unbounded turns (#5622).
         """
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
         if not stream_budgets and not self._scoped_request_budgets:
@@ -23006,6 +23129,25 @@ class Session:
             if ident in seen:
                 continue
             seen.add(ident)
+            # Bounded 1-time +2 save-commit grace ONLY on enforced completion-gate
+            # budgets right at the tool-lock cliff after a failed tool batch with
+            # a newer repaired file sitting in scratchpad (never on subagents or
+            # unenforced #5622 budgets).
+            if (
+                bool(getattr(budget, "enforced", False))
+                and str(getattr(budget, "scope", "")) in _SAVE_COMMIT_GRACE_SCOPES
+                and int(getattr(budget, "remaining_tool_requests", 1)) == 0
+                and not bool(getattr(budget, "_save_commit_grace_used", False))
+                and callable(getattr(budget, "grant_save_commit_grace", None))
+                and self._last_tool_batch_had_error()
+                and self._has_uncommitted_scratchpad_deliverable()
+                and budget.grant_save_commit_grace(2)
+            ):
+                grace_notice_fn = getattr(budget, "save_commit_grace_notice", None)
+                if callable(grace_notice_fn):
+                    grace_notice = grace_notice_fn(2)
+                    if isinstance(grace_notice, str) and grace_notice:
+                        return grace_notice
             notice_fn = getattr(budget, "consume_wrapup_notice", None)
             if callable(notice_fn):
                 notice = notice_fn()
@@ -39883,6 +40025,7 @@ class Session:
         self._turn_skipped_verification_requests = 0
         self._skipped_verification_budget_hit = False
         self._turn_integrity_gate_checked_watermark = None
+        self._turn_delta_scan_cache = None
         self._turn_warm_verify_ran = False
         self._turn_in_warm_verify = False
         self._turn_warm_verify_budget = None
@@ -40948,6 +41091,68 @@ class Session:
             logger.debug("completion screenshot provider failed", exc_info=True)
         return None
 
+    @staticmethod
+    def _ledger_has_indirect_mutations(ledger: Any) -> bool:
+        """Return True when the turn ledger recorded mutations that may write untracked files.
+
+        Pure explicit file-mutation tools (``write``, ``edit``, etc.) already
+        record every exact path in ``explicit_mutated_files`` and never create
+        untracked indirect files; scoping delta scans to indirect mutations
+        (``bash``, ``eval``, background services, and GUI/desktop/browser
+        actions) avoids wasted I/O on pure ``write``/``edit`` turns and keeps
+        downstream Critic delta discovery intact.
+        """
+        explicit_flag = getattr(ledger, "has_indirect_mutations", None)
+        if isinstance(explicit_flag, bool):
+            return explicit_flag
+        return bool(
+            getattr(ledger, "mutating_commands", ())
+            or int(getattr(ledger, "gui_mutation_count", 0) or 0) > 0
+            or getattr(ledger, "has_gui_app_launch", False)
+        )
+
+    async def _snapshot_turn_workspace_delta_cached(
+        self,
+        ledger: Any,
+        *,
+        secrets: Sequence[str],
+    ) -> Any | None:
+        """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35.
+
+        Triggers only when indirect mutations occurred (``bash``/``eval``,
+        background services, or GUI/desktop/browser actions) and ``self._cwd``
+        is set so indirectly written deliverables are discovered without
+        scanning on pure ``write``/``edit`` turns, paying at most ONE bounded
+        off-loop scan per yield boundary.
+        """
+        if not (self._ledger_has_indirect_mutations(ledger) and self._cwd):
+            return None
+        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
+        watermark_key = (
+            int(getattr(ledger, "mutation_count", 0) or 0),
+            gui_mutations,
+            int(getattr(ledger, "step_seq", 0) or 0),
+        )
+        cached = self._turn_delta_scan_cache
+        if cached is not None and cached[0] == watermark_key:
+            return cached[1]
+        try:
+            delta = await asyncio.to_thread(
+                ledger.snapshot_workspace_delta,
+                self._cwd,
+                turn_start_ns=self._turn_start_ns or time.time_ns(),
+                git_start_head=self._turn_git_start_head,
+                secrets=secrets,
+                scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
+                git_timeout_s=0.1,
+                baseline_stats=(self._turn_baseline_stats or None),
+            )
+        except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
+            logger.debug("completion gate workspace delta scan failed", exc_info=True)
+            return None
+        self._turn_delta_scan_cache = (watermark_key, delta)
+        return delta
+
     async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
         """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate.
 
@@ -40955,7 +41160,7 @@ class Session:
         :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
         (strictly filtering to ``blocking=True`` findings for zero false
         positives) and, only when blocking structural defects exist, issues ONE
-        bounded warm continuation (``ScopedRequestBudget(12,
+        bounded warm continuation (``ScopedRequestBudget(16,
         scope="artifact-integrity-gate")``, hard 1/turn latch).
         """
         if self._completion_verification_mode == "off":
@@ -40982,6 +41187,7 @@ class Session:
         explicit_files: list[str] = list(getattr(ledger, "explicit_mutated_files", ()) or ())
         explicit_set = set(explicit_files)
         raw_candidates: list[str] = list(explicit_files)
+        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
         gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
         has_git_write_activity = bool(
             getattr(ledger, "has_git_write_activity", False)
@@ -41008,18 +41214,9 @@ class Session:
         ):
             return []
 
-        if gui_mutations > 0 and self._cwd:
-            try:
-                delta = await asyncio.to_thread(
-                    ledger.snapshot_workspace_delta,
-                    self._cwd,
-                    turn_start_ns=self._turn_start_ns or time.time_ns(),
-                    git_start_head=self._turn_git_start_head,
-                    secrets=secrets,
-                    scan_budget_ms=ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS,
-                    git_timeout_s=0.1,
-                    baseline_stats=(self._turn_baseline_stats or None),
-                )
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
+            delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta is not None:
                 raw_candidates.extend(getattr(delta, "discovered_files", ()) or ())
                 delta_git = getattr(delta, "git", None)
                 if delta_git is not None and (
@@ -41028,14 +41225,17 @@ class Session:
                     or getattr(delta_git, "pushed_refs", ())
                 ):
                     has_git_write_activity = True
-            except Exception:  # noqa: BLE001 — delta scan failure degrades gracefully
-                logger.debug("integrity gate workspace delta scan failed", exc_info=True)
             if self._completion_verify_forbidden() or (
                 self._signal is not None and self._signal.aborted
             ):
                 return []
 
-        if not raw_candidates and not has_git_write_activity:
+        source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
+        scratchpad_dir = self._scratchpad_dir()
+        has_scratchpad_check = bool(
+            scratchpad_dir and source_files_read and (file_mutation_count > 0 or gui_mutations > 0)
+        )
+        if not raw_candidates and not has_git_write_activity and not has_scratchpad_check:
             return []
 
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
@@ -41045,7 +41245,6 @@ class Session:
             if raw_candidates
             else ""
         )
-        scratchpad_dir = self._scratchpad_dir()
         candidate_entries: list[tuple[str, Path]] = []
         seen_real: set[str] = set()
         for raw_path in raw_candidates:
@@ -41069,7 +41268,7 @@ class Session:
             seen_real.add(key)
             candidate_entries.append((raw_path, resolved))
 
-        if not candidate_entries and not has_git_write_activity:
+        if not candidate_entries and not has_git_write_activity and not has_scratchpad_check:
             self._turn_integrity_gate_checked_watermark = watermark
             return []
 
@@ -41125,7 +41324,6 @@ class Session:
         effective_git_start_head = self._turn_git_start_head or getattr(
             ledger, "git_start_head", None
         )
-        source_files_read = tuple(getattr(ledger, "source_files_read", ()) or ())
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
         final_text = self._last_turn_assistant_text() or ""
         try:
@@ -41145,6 +41343,7 @@ class Session:
                 request_text=request_text,
                 final_text=final_text,
                 pre_mutation_backups=pre_mutation_backups,
+                scratchpad_dir=scratchpad_dir,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -41265,7 +41464,23 @@ class Session:
 
         raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
         explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
-        if not explicit_files:
+        explicit_set = set(explicit_files)
+        secrets = self._verification_secrets()
+        discovered_files: tuple[str, ...] = ()
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
+            delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta is not None:
+                discovered_files = tuple(
+                    str(p) for p in (getattr(delta, "discovered_files", ()) or ())
+                )
+            if self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            ):
+                return []
+        candidate_files: tuple[str, ...] = tuple(
+            dict.fromkeys((*explicit_files, *discovered_files))
+        )
+        if not candidate_files:
             return []
         raw_seqs = getattr(ledger, "mutated_file_seqs", None)
         mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
@@ -41285,15 +41500,19 @@ class Session:
         uninspected_paths: list[str] = []
         seen_real: set[str] = set()
 
-        for raw_path in explicit_files:
-            mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
-            if mutation_seq <= last_img_seq:
-                continue
+        for raw_path in candidate_files:
+            is_explicit = raw_path in explicit_set
+            if is_explicit:
+                mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
+                if mutation_seq <= last_img_seq:
+                    continue
             resolved = _resolve_deterministic_gate_path(
                 raw_path,
                 cwd=self._cwd or None,
                 scratchpad_dir=scratchpad_dir,
-                allow_xdg_templates=_is_xdg_template_explicitly_requested(raw_path, request_text),
+                allow_xdg_templates=(
+                    is_explicit and _is_xdg_template_explicitly_requested(raw_path, request_text)
+                ),
             )
             if resolved is None:
                 continue
@@ -41340,7 +41559,7 @@ class Session:
                 request_text=request_text,
                 has_final_screen=False,
                 cwd=self._cwd or None,
-                explicit_mutated_files=explicit_files,
+                explicit_mutated_files=candidate_files,
             )
             if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
                 try:
@@ -41360,7 +41579,6 @@ class Session:
         if not uninspected_paths:
             return []
 
-        secrets = self._verification_secrets()
         shown_paths = [
             scrub_secrets(path_str, secrets)
             for path_str in uninspected_paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED]
@@ -41471,26 +41689,43 @@ class Session:
 
         raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
         explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        explicit_set = set(explicit_files)
         raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
         explicit_write_file_seqs: Mapping[str, int] = (
             raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
+        )
+        secrets = self._verification_secrets()
+        discovered_files: tuple[str, ...] = ()
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
+            delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta is not None:
+                discovered_files = tuple(
+                    str(p) for p in (getattr(delta, "discovered_files", ()) or ())
+                )
+            if self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            ):
+                return []
+        candidate_files: tuple[str, ...] = tuple(
+            dict.fromkeys((*explicit_files, *discovered_files))
         )
 
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
         from local_operator.redaction_shapes import scrub_secrets
 
         deliverable_paths: list[str] = []
-        if explicit_files:
+        if candidate_files:
             request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
             scratchpad_dir = self._scratchpad_dir()
             seen_real: set[str] = set()
-            for raw_path in explicit_files:
+            for raw_path in candidate_files:
                 resolved = _resolve_deterministic_gate_path(
                     raw_path,
                     cwd=self._cwd or None,
                     scratchpad_dir=scratchpad_dir,
-                    allow_xdg_templates=_is_xdg_template_explicitly_requested(
-                        raw_path, request_text
+                    allow_xdg_templates=(
+                        raw_path in explicit_set
+                        and _is_xdg_template_explicitly_requested(raw_path, request_text)
                     ),
                 )
                 if resolved is None:
@@ -41518,7 +41753,6 @@ class Session:
                 seen_real.add(real_key)
                 deliverable_paths.append(rel_norm)
 
-        secrets = self._verification_secrets()
         shown_paths = [
             scrub_secrets(path_str, secrets)
             for path_str in deliverable_paths[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]

@@ -388,7 +388,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # entry that moved. eval carries no pin (context budget; see supplements.pins).
     # 308 -> 318: scoped QA jobs, offset by terser background guidance.
     # Measured with render_tool_doc/count_text_tokens on build_real_tools.
-    "bash": 318,
+    # 318 -> 320 (+2, Gen 19A PR #5634): char-neutral bash description update
+    # adding `edit` over `cat<<EOF` and batching guidance (offset by `eval` -2).
+    "bash": 320,
     # NEW (H5d, Team Bridge): the ``bridge`` doc — take-up's hash rule, the
     # claim lifecycle, and why "decide" is not an op. First measured at 572
     # tokens DELIBERATELY in the canonical (hermetic, tiktoken-exact) arm; every
@@ -686,7 +688,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # 763 -> 768 (+5, Gen 14 PR #5319 `show_image`): updated the wire eval
     # description to document `show_image(source, caption='')` while shrinking
     # total wire chars (-13 chars).
-    "eval": 768,
+    # 768 -> 766 (-2, Gen 19A PR #5634): tightened wire eval description
+    # (-2 chars) to document top-level `await` upfront instead of prepending
+    # a first-cell banner to eval output.
+    "eval": 766,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured

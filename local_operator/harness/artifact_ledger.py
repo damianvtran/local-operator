@@ -3828,6 +3828,9 @@ class ExecutionArtifactLedger:
                 canon = _canonical_backup_key(raw_key)
                 self._pre_mutation_backups[canon] = Path(backup_path)
         self._file_mutation_count: int = 0
+        # Shell/eval/service mutations that may write workspace files outside
+        # explicit tool path arguments (unlike pure write/edit tools).
+        self._indirect_mutation_count: int = 0
         self._gui_tool_calls: int = 0
         self._gui_mutation_count: int = 0
         self._has_gui_app_launch: bool = False
@@ -3902,6 +3905,7 @@ class ExecutionArtifactLedger:
         self._git_activity = None
         self._has_git_write_activity = False
         self._file_mutation_count = 0
+        self._indirect_mutation_count = 0
         self._gui_tool_calls = 0
         self._gui_mutation_count = 0
         self._has_gui_app_launch = False
@@ -3998,6 +4002,16 @@ class ExecutionArtifactLedger:
     def has_gui_app_launch(self) -> bool:
         """True when a shell or service command launched an interactive GUI app."""
         return self._has_gui_app_launch
+
+    @property
+    def has_indirect_mutations(self) -> bool:
+        """True when shell, eval, service, or GUI mutations may have written files indirectly."""
+        return (
+            self._indirect_mutation_count > 0
+            or bool(self._mutating_commands)
+            or self._gui_mutation_count > 0
+            or self._has_gui_app_launch
+        )
 
     @property
     def has_localhost_url(self) -> bool:
@@ -4552,6 +4566,7 @@ class ExecutionArtifactLedger:
             exit_status = _extract_exit_status(result_text, is_error)
             if is_mutating_cmd:
                 self._file_mutation_count += 1
+                self._indirect_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(command), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -4593,6 +4608,7 @@ class ExecutionArtifactLedger:
                 )
             if is_mutating_eval:
                 self._file_mutation_count += 1
+                self._indirect_mutation_count += 1
                 stored = scrub_secrets(_collapse_ws(code), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -4617,6 +4633,7 @@ class ExecutionArtifactLedger:
                     self._add_url(url)
             if not is_error:
                 self._file_mutation_count += 1
+                self._indirect_mutation_count += 1
             return
 
         # 5) GUI / desktop / browser action tools (checked before _PURE_READ_TOOLS so

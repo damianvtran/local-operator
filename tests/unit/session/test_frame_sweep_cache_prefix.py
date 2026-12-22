@@ -2115,9 +2115,9 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         compaction_settings=CompactionSettings(),
     )
     try:
-        # 250,800 - 10,800 = 240,000 wire growth vs 144,000 freed -> 96,000 surviving
-        # (breakeven ~8.33 turns at Sonnet 5.5 ratio=0.08 > 6.0) -> MUST defer.
-        session._last_usage = Usage(input_tokens=10, context_tokens=250_800)
+        # 335,000 - 10,800 = 324,200 wire growth vs 144,000 freed -> 180,200 surviving
+        # (breakeven ~15.64 turns at Sonnet 5.5 ratio=0.08 > 14.0) -> MUST defer.
+        session._last_usage = Usage(input_tokens=10, context_tokens=335_000)
         session._last_provider_request_ms = int(__import__("time").time() * 1000)
         flushed = await session._sweep_stale_outputs(
             compaction_api,
@@ -2128,7 +2128,7 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
         assert flushed is False
 
         # Control: with low wire growth (184,800 - 10,800 = 174,000 -> 30,000 surviving,
-        # breakeven ~2.60 turns <= 6.0), the exact same history flushes cleanly!
+        # breakeven ~2.60 turns <= 14.0), the exact same history flushes cleanly!
         session._last_usage = Usage(input_tokens=10, context_tokens=184_800)
         flushed_control = await session._sweep_stale_outputs(
             compaction_api,
@@ -2209,14 +2209,16 @@ async def test_session_forwards_cache_ratio_to_prune_tool_outputs_preventing_mid
 async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_frames(
     tmp_path, monkeypatch
 ) -> None:
-    """Gen 16 PR 1 end-to-end Session proof (t002 + t029 Sol):
+    """End-to-end Session proof for offline OpenRouter ``openai/gpt-6.2-sol``:
     1. When live OpenRouter discovery is unavailable (clock-shifted host),
        ``_stale_flush_cache_ratio`` and ``_wire_route_cache_ratio`` resolve
        0.04 via shipped ``openai/gpt-6.2-sol`` fallback, unlocking large-window
        ceilings (180 frames) instead of wiping at 24 frames (t002).
-    2. At 82 stale frames (~89k wire growth), OpenAI's calibrated 750 tok/img
-       and 120-frame large-window economic floor keep the warm cache intact
-       (t029), while hard ceilings (180 stale frames) still flush cleanly."""
+    2. Below the Gen 19A 50-frame large-window economic floor (30 and 49 stale
+       frames), warm cache stays intact. At 82 stale frames, profitable low
+       surviving wire growth (~89.4k, breakeven ~11.3 <= 14.0) flushes
+       economically, while high surviving wire growth (~144k, breakeven > 14.0)
+       still defers cleanly until the 180-frame hard ceiling."""
     from local_operator.compaction import api as compaction_api
     from local_operator.harness.types import CapturedFrame, Message
     from local_operator.model import configure as configure_mod
@@ -2284,7 +2286,7 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
         assert ratio_sync == pytest.approx(0.04)
         assert ratio_async == pytest.approx(0.04)
 
-        # t002 shape: 30 stale frames MUST NOT wipe cache (old bug wiped at 24).
+        # t002 shape: 30 and 49 stale frames (< 50-frame floor) MUST NOT wipe cache.
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
@@ -2294,7 +2296,35 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
             )
             is False
         )
-        # t029 shape: 82 stale frames (~89.4k wire growth) MUST NOT wipe cache.
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _capture_history(49),
+                only_if_due=True,
+            )
+            is False
+        )
+        # At 82 stale frames (~89.4k wire growth -> 61.5k freed, ~27.9k surviving,
+        # breakeven ~11.3 turns <= 14.0), Gen 19A's retuned economic gate flushes cleanly.
+        assert (
+            await session._sweep_stale_outputs(
+                compaction_api,
+                CompactionSettings(),
+                _capture_history(82),
+                only_if_due=True,
+            )
+            is True
+        )
+        # With high surviving wire growth (150k -> ~82.8k surviving, breakeven ~33.6 > 14.0),
+        # 82 stale frames MUST still defer until the hard ceiling (180 frames).
+        session._last_usage = Usage(
+            input_tokens=150_000,
+            cache_read_tokens=140_000,
+            context_tokens=150_000,
+            provider="openrouter",
+            model_id="openai/gpt-6.2-sol",
+        )
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,

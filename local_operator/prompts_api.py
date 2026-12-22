@@ -450,6 +450,13 @@ def _capability_layout_flags(seed: dict[str, Any]) -> dict[str, Any]:
         bool(seed["has_resources_catalog"] or has_deferred_mcps),
     )
     seed.setdefault("has_desktop_deliverables", bool(seed["has_workspace"]))
+    seed.setdefault("has_interactive_host", True)
+    seed.setdefault("no_interactive_host", not seed["has_interactive_host"])
+    if seed["has_interactive_host"] and seed["no_interactive_host"]:
+        raise ValueError(
+            "system.md: has_interactive_host and no_interactive_host cannot both be true — "
+            "that ships the interactive-host and headless arms together."
+        )
     return seed
 
 
@@ -1626,13 +1633,14 @@ def build_system_blocks(
     # suppress desktop-app browser/console absence notes (which otherwise claim
     # screenshots or terminals are unavailable) and desktop UI deliverable
     # callouts unless the caller explicitly requests absence notes.
+    has_interactive_host = bool(include_resources_catalog or gated_flags["has_ask"])
     effective_include_absence_notes = (
-        bool(include_resources_catalog or gated_flags["has_ask"])
-        if include_absence_notes is None
-        else bool(include_absence_notes)
+        has_interactive_host if include_absence_notes is None else bool(include_absence_notes)
     )
-    has_desktop_deliverables = bool(
-        gated_flags["has_workspace"] and (include_resources_catalog or gated_flags["has_ask"])
+    has_desktop_deliverables = bool(gated_flags["has_workspace"] and gated_flags["has_ask"])
+    has_bang_line = bool(gated_flags["has_ask"])
+    has_harness_line = bool(
+        has_interactive_host and (gated_flags["has_resources"] or gated_flags["has_workspace"])
     )
     instructions = render_template(
         "system.md",
@@ -1679,6 +1687,10 @@ def build_system_blocks(
             # Prose about one tool ships only with that tool (deferred counts);
             # see ``TOOL_GATED_PROSE_FLAGS`` for the why and the constraints.
             **gated_flags,
+            "has_interactive_host": has_interactive_host,
+            "no_interactive_host": not has_interactive_host,
+            "has_bang_line": has_bang_line,
+            "has_harness_line": has_harness_line,
             "has_desktop_deliverables": has_desktop_deliverables,
             "has_resources_catalog": has_resources_catalog,
             "has_deferred_mcps": effective_has_deferred_mcps,
@@ -1697,13 +1709,14 @@ def build_system_blocks(
     # instructions and approvals still bind. Rides EVERY session's head, so
     # its length is paid on every request of every session shape (wave 5 (g),
     # 646 -> ~330 chars).
-    instructions = instructions.rstrip("\n") + (
-        "\n\n## Session state updates\n\n"
-        "[session-state] records are host context, not a task or permission to "
-        "act. Each section replaces its earlier snapshot, even when empty; older "
-        "ones describe their own point in the conversation. Direct user "
-        "instructions and approval requirements still apply."
-    )
+    if has_interactive_host:
+        instructions = instructions.rstrip("\n") + (
+            "\n\n## Session state updates\n\n"
+            "[session-state] records are host context, not a task or permission to "
+            "act. Each section replaces its earlier snapshot, even when empty; older "
+            "ones describe their own point in the conversation. Direct user "
+            "instructions and approval requirements still apply."
+        )
     if repo_guidance.strip():
         # Same head-block, read-once discipline as user_instructions: the
         # files are part of the project's standing state, edited between

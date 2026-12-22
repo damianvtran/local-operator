@@ -4564,7 +4564,7 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     from local_operator.session.session import ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS
 
     del config_dir
-    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 12
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 16
 
     ws = tmp_path / "ws_step225_cap12"
     ws.mkdir()
@@ -4604,13 +4604,13 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
             )
         if step == 2:
             return _usage_text_turn("Wrote broken.py.")
-        # Step 2.25 requests 1..11 (steps 3..13): keep calling read; step 13 (11/12)
+        # Step 2.25 requests 1..15 (steps 3..17): keep calling read; step 17 (15/16)
         # triggers the reserve handoff refusal cue!
-        if 3 <= step <= 13:
+        if 3 <= step <= 17:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-r-{step}")
-        # Step 14 (request 12/12): honors refusal cue and returns final summary cleanly.
-        if step == 14:
-            return _usage_text_turn("Final repair summary at request 12 of 12.")
+        # Step 18 (request 16/16): honors refusal cue and returns final summary cleanly.
+        if step == 18:
+            return _usage_text_turn("Final repair summary at request 16 of 16.")
         raise AssertionError(f"Unexpected step {step}")
 
     sess = _make_session(
@@ -4644,13 +4644,14 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     finally:
         await sess.dispose()
 
-    assert step == 14
+    assert step == 18
     tel = sess.completion_verification_telemetry
+    assert tel["integrity_gate_triggered"] is True
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 12
+    assert tel["integrity_gate_requests"] == 16
     assert tel["integrity_gate_budget_hit"] is True
     assert any(
-        "Artifact integrity repair request budget reached (11 of 12 requests used)" in txt
+        "Artifact integrity repair request budget reached (15 of 16 requests used)" in txt
         for txt in seen_tool_texts
     )
     assert not any("Subagent request budget reached" in txt for txt in seen_tool_texts)
@@ -5073,11 +5074,11 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
             return _usage_tool_turn("write", {"path": "chart.png", "content": ""}, call_id="c-2")
         if step == 3:
             return _usage_text_turn("Wrote broken.py and chart.png.")
-        # Steps 4..14 (requests 1..11 of Step 2.25): keep reading until request 11 refuses.
-        if 4 <= step <= 14:
+        # Steps 4..18 (requests 1..15 of Step 2.25): keep reading until request 15 refuses.
+        if 4 <= step <= 18:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-{step}")
-        # Step 15 (request 12/12): honors refusal cue cleanly with stop_reason="stop".
-        if step == 15:
+        # Step 19 (request 16/16): honors refusal cue cleanly with stop_reason="stop".
+        if step == 19:
             return _usage_text_turn("Repair budget reached; concluding honestly.")
         raise AssertionError(f"Step 2.30 must not chain after Step 2.25 budget hit (step={step})")
 
@@ -5112,10 +5113,10 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
     finally:
         await sess.dispose()
 
-    assert step == 15
+    assert step == 19
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 12
+    assert tel["integrity_gate_requests"] == 16
     assert tel["integrity_gate_budget_hit"] is True
     assert tel["visual_gate_triggered_count"] == 0
     assert tel["visual_gate_requests"] == 0
@@ -5368,7 +5369,7 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
     try:
         await sess.prompt("Update Desktop/board_deck.pptx in place.")
         assert step == 4
-        assert observed_budget_limit == 16
+        assert observed_budget_limit == 20
         assert "Original pre-mutation template copy preserved at " in observed_gate_prompt
         assert str(backup_dir) in observed_gate_prompt
         assert observed_backup_bytes == pristine_bytes
