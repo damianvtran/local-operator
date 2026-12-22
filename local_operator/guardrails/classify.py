@@ -29,7 +29,6 @@ from __future__ import annotations
 import contextvars
 import dataclasses
 import enum
-import fnmatch
 import functools
 import re
 import sqlite3
@@ -594,7 +593,7 @@ def _pattern_reaches(pattern: str, protected: str, *, fold: bool = False) -> boo
     prot = [c for c in protected.split("/") if c]
     if len(pat) > len(prot):
         return False
-    return all(fnmatch.fnmatchcase(p, q) for p, q in zip(prot, pat, strict=False))
+    return all(hostpath.name_matches(p, q) for p, q in zip(prot, pat, strict=False))
 
 
 #: The files the provenance checks READ as evidence (``guardrails/evidence.py``,
@@ -623,7 +622,7 @@ _EVIDENCE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 def _is_evidence_name(name: str) -> bool:
     folded = name.casefold()
     return any(
-        fnmatch.fnmatchcase(folded, f + suffix)
+        hostpath.name_matches(folded, f + suffix)
         for f in _EVIDENCE_FILES
         for suffix in _EVIDENCE_SUFFIXES
     )
@@ -1047,7 +1046,7 @@ def _policy_by_pattern(pattern: str, state: str) -> bool:
     for root in (directory, policy):
         parts = [c for c in (root.casefold() if fold else root).split("/") if c]
         if len(pat) == len(parts) and all(
-            fnmatch.fnmatchcase(r, q) for r, q in zip(parts, pat, strict=True)
+            hostpath.name_matches(r, q) for r, q in zip(parts, pat, strict=True)
         ):
             return True
     return False
@@ -1382,7 +1381,7 @@ def _expand_glob_uncached(pattern: str, *, globstar: bool = False) -> list[tuple
             continue
         match_part = "*" if part == "**" else part
         for e in entries:
-            if fnmatch.fnmatchcase(e.name, match_part):
+            if hostpath.name_matches(e.name, match_part):
                 stack.append((e.path, k + 1, linked or e.is_symlink()))
     return found
 
@@ -1390,7 +1389,7 @@ def _expand_glob_uncached(pattern: str, *, globstar: bool = False) -> list[tuple
 def _component_matches(name: str, part: str) -> bool:
     if not any(ch in part for ch in "*?["):
         return name == part
-    return fnmatch.fnmatchcase(name, part)
+    return hostpath.name_matches(name, part)
 
 
 #: The reason for a glob past the expansion bounds. Unknowable, not a proven
@@ -1435,7 +1434,7 @@ def _pattern_hits(pattern: str, root: str, *, fold: bool = False) -> bool:
         pattern, root = pattern.casefold(), root.casefold()
     pat = [c for c in pattern.split("/") if c]
     prot = [c for c in root.split("/") if c]
-    return all(fnmatch.fnmatchcase(p, q) for p, q in zip(prot, pat, strict=False))
+    return all(hostpath.name_matches(p, q) for p, q in zip(prot, pat, strict=False))
 
 
 def _evidence_by_pattern(target: Target, prot: _Protected) -> str | None:
@@ -1450,7 +1449,7 @@ def _evidence_by_pattern(target: Target, prot: _Protected) -> str | None:
             pat = [c for c in target.pattern.split("/") if c]
             tmpl = [c for c in os.path.join(state, _SESSIONS_DIRNAME, "*", sample).split("/") if c]
             if len(pat) == len(tmpl) and all(
-                t == "*" or fnmatch.fnmatchcase(t, p) or p == "*"
+                t == "*" or hostpath.name_matches(t, p) or p == "*"
                 for p, t in zip(pat, tmpl, strict=True)
             ):
                 return f"glob {target.pattern} reaches session transcripts or lineage"
@@ -1475,7 +1474,7 @@ def _pattern_under_dir(pattern: str, directory: str, *, fold: bool = False) -> b
     for p, q in zip(prot, pat, strict=False):
         if p.startswith(".") and not q.startswith("."):
             return False
-        if not fnmatch.fnmatchcase(p, q):
+        if not hostpath.name_matches(p, q):
             return False
     return True
 
@@ -2934,7 +2933,7 @@ def _glob_reaches_git_dir(pattern: str) -> str | None:
     last = pattern.rstrip("/").rsplit("/", 1)[-1]
     # Casefolded: ``.GI*`` names ``.git`` on a case-insensitive volume; the
     # on-disk matches below decide whether it really exists.
-    if not last.startswith((".", "[")) or not fnmatch.fnmatchcase(".git", last.casefold()):
+    if not last.startswith((".", "[")) or not hostpath.name_matches(".git", last.casefold()):
         return None
     matches = _expand_glob(pattern)
     for match, _linked in matches or ():
@@ -4423,7 +4422,7 @@ _LITERAL_WORDS = re.compile(rf"{_LITERAL_RAW_WORD}(?:[ \t]+{_LITERAL_RAW_WORD})*
 _LITERAL_SEPARATORS = ("&&", ";", "\n", "")
 #: Only ordinary lowercase loop identifiers: Bash-maintained variables such
 #: as RANDOM do not necessarily expand to the literal assigned by the loop.
-_LITERAL_FOR = re.compile(r"for[ \t]+([a-z][a-z0-9_]*)[ \t]+in[ \t]+(.+)")
+_LITERAL_FOR = re.compile(r"for[ \t]+([a-z][a-z0-9_]*)[ \t]+in[ \t]++(.+)")
 _LITERAL_LOOP_SEPARATORS = (";", "\n")
 
 

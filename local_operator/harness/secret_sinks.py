@@ -1923,7 +1923,10 @@ def _stage_transforms(command: str, args: Sequence[str]) -> bool:
 #: shell, i.e. into this result (R1).
 _SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\]|\\.)*/[IM]*)"
 _SED_SAFE_COMMAND_RE = re.compile(
-    rf"\s*(?:{_SED_ADDRESS}(?:\s*,\s*{_SED_ADDRESS})?)?\s*!?\s*"
+    # Each run of blanks belongs to one place. Three optional ones in a row
+    # retried every split of it: 1,000 blanks took 2 s, and twice as many 8 times
+    # that.
+    rf"\s*+(?:{_SED_ADDRESS}(?:\s*+,\s*+{_SED_ADDRESS})?\s*+)?(?:!\s*+)?"
     r"(?:"
     r"s(?P<d>[^\\\n\s])(?:(?!(?P=d))[^\\]|\\.)*(?P=d)(?:(?!(?P=d))[^\\]|\\.)*(?P=d)[gIiMm0-9]*"
     r"|y(?P<y>[^\\\n\s])(?:(?!(?P=y))[^\\]|\\.)*(?P=y)(?:(?!(?P=y))[^\\]|\\.)*(?P=y)"

@@ -93,7 +93,45 @@ _EMBEDDED_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[A-Za-z]:(?=[\\/])|~(?=\\)|\\\\(?=[^\\\s'\"]))[^\s'\"`;|&<>(){}]*"
 )
 #: ``scheme://``. Two letters or more: ``C://x`` is a drive.
-_URL_RE = re.compile(r"\b([A-Za-z][\w+.-]+):/{2,}")
+#: Tried once per run of name characters, at its first ``\b`` letter (group 1
+#: is what precedes that): a search that starts again at every ``-`` and ``.``
+#: of a long word is quadratic.
+_URL_RE = re.compile(r"(?<![\w+.-])((?:(?!\b[A-Za-z])[\w+.-])*+)([A-Za-z][\w+.-]++):/{2,}")
+
+
+def _closed_brackets(pattern: str) -> str:
+    """``pattern`` with every ``[`` that never closes written as ``[[]``.
+
+    The same meaning: ``fnmatch`` reads an unclosed ``[`` as itself. But it finds
+    that out by reading to the end from each one, so 16,000 of them took 4 s.
+    """
+    if "[" not in pattern:
+        return pattern
+    last = pattern.rfind("]")
+    out: list[str] = []
+    at = 0
+    while (start := pattern.find("[", at)) != -1:
+        # ``fnmatch``'s own rule: a leading ``!`` and then a leading ``]`` are
+        # part of the set, so neither closes it.
+        body = start + 1
+        body += pattern.startswith("!", body)
+        body += pattern.startswith("]", body)
+        if last < body:
+            out += (pattern[at:start], "[[]")
+            at = start + 1
+        else:
+            end = pattern.index("]", body) + 1
+            out.append(pattern[at:end])
+            at = end
+    out.append(pattern[at:])
+    return "".join(out)
+
+
+def name_matches(name: str, pattern: str) -> bool:
+    """``fnmatch.fnmatchcase`` for a pattern a command wrote, of any length."""
+    return fnmatch.fnmatchcase(name, _closed_brackets(pattern))
+
+
 _GLUED_DRIVE_RE = re.compile(r"([A-Za-z0-9])([A-Za-z]:[\\/])")
 #: How ``cmd`` and PowerShell, which bash can start, write the home directory.
 _NATIVE_HOME_RE = re.compile(r"%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?", re.IGNORECASE)
@@ -844,7 +882,7 @@ def mention_texts(text: str) -> tuple[str, ...]:
     if _HOST is None:
         return (text,)
     # ``https://host/a`` is no path, but ``//host/a`` inside it is a share.
-    text = _URL_RE.sub(r"\1:///", text)
+    text = _URL_RE.sub(r"\1\2:///", text)
     anchored = _HOST.mentions(text)
     # ``-oC:/x`` and ``of=C:/x``: an option's value starts without a boundary.
     glued = _GLUED_DRIVE_RE.sub(r"\1 \2", text)
@@ -957,6 +995,7 @@ class _GuardEnvironment(dict[str, str]):
 def glob(pattern: str, *, recursive: bool = False) -> list[str]:
     """``glob.glob`` for a pattern in either spelling, matches in Guard's."""
     if _HOST is None:
+        pattern = "/".join(map(_closed_brackets, pattern.split("/")))
         return _glob.glob(pattern, recursive=recursive)
     return sorted(set(_expand(internal(pattern).split("/"), "", recursive)))
 
@@ -990,7 +1029,9 @@ def _expand(parts: list[str], here: str, recursive: bool) -> Iterator[str]:
     for entry in entries:
         if entry.name[:1] == "." and part[:1] != ".":
             continue
-        if not deep and not fnmatch.fnmatch(entry.name.casefold(), part.casefold()):
+        if not deep and not fnmatch.fnmatch(
+            entry.name.casefold(), _closed_brackets(part.casefold())
+        ):
             continue
         path = f"{here}{entry.name}"
         if not rest:

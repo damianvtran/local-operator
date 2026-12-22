@@ -319,9 +319,9 @@ _KEY_ONLY_JQ_AWS_JSON_RE = re.compile(
 _KEY_ONLY_SED_ENV_RE = re.compile(r"^s([/|#,:])=\.\*(?:\$)?\1\1g?$")
 
 #: Strict allowlist for key-only ``awk`` env extractors (``{print $1}``).
-_KEY_ONLY_AWK_ENV_RE = re.compile(r"^\{\s*print\s+\$1\s*;?\s*\}$")
+_KEY_ONLY_AWK_ENV_RE = re.compile(r"^\{\s*print\s+\$1\s*+;?\s*\}$")
 _KEY_ONLY_AWK_BEGIN_ENV_RE = re.compile(
-    r"^BEGIN\s*\{\s*FS\s*=\s*['\"]=['\"]\s*;?\s*\}\s*\{\s*print\s+\$1\s*;?\s*\}$"
+    r"^BEGIN\s*\{\s*FS\s*=\s*['\"]=['\"]\s*+;?\s*\}\s*\{\s*print\s+\$1\s*+;?\s*\}$"
 )
 
 #: ``jq``/``yq`` options consuming TWO following tokens (``--arg name value``).
