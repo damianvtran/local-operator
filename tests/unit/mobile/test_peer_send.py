@@ -2131,6 +2131,17 @@ def test_a_sole_cwd_exact_match_does_not_beat_a_stored_name(
     assert not peer_send.live_scan_found_nothing(error)
 
 
+def test_the_stored_clash_refusal_caps_the_ids_it_names(monkeypatch, tmp_path, fake_scan) -> None:
+    lane = _Record(20, conversation_name="other", cwd="/home/u/mobile")
+    fake_scan([(lane, "live")])
+    rows = [_StoredRow(f"id{n:010d}", f"[LOP-MOBILE] task {n}") for n in range(8)]
+    _stored(monkeypatch, rows, root=tmp_path)
+    record, candidates, error = peer_send.resolve_peer_target(target="mobile")
+    assert record is None and candidates == []
+    assert "+3 more" in error
+    assert sum(1 for row in rows if row.id in error) == 5
+
+
 def test_a_sole_cwd_exact_match_ignores_stored_rows_that_do_not_match(
     monkeypatch, tmp_path, fake_scan
 ) -> None:

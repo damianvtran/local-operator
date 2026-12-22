@@ -554,6 +554,10 @@ _EXACT_FIELD_LABELS = ("name", "session id", "cwd basename")
 #: picker, so it resolves only when it is the sole match — see the EXACT tier.
 _EXACT_WEAK_RANK = 2
 
+#: How many stored ids the weak-cwd clash refusal names before "+N more", so a
+#: common folder word cannot turn the error into a wall of ids.
+_STORED_CLASH_SHOWN = 5
+
 
 def exact_ignored_clause(count: int, field: str = "name") -> str:
     """The receipt's tail when an EXACT match passed substring matches over.
@@ -1069,13 +1073,17 @@ def resolve_peer_target(
                     needle_source, {rec.session_id for rec, _state in scanned}, role_words
                 )
                 if stored_ids:
+                    shown = ", ".join(stored_ids[:_STORED_CLASH_SHOWN])
+                    more = len(stored_ids) - _STORED_CLASH_SHOWN
+                    if more > 0:
+                        shown += f" +{more} more"
                     return (
                         None,
                         [],
                         (
                             f"{needle_source!r} is the working folder of live session "
                             f"{winner.session_id} (pid {winner.pid}) and also matches stored "
-                            f"session {', '.join(stored_ids)} (not running); "
+                            f"session {shown} (not running); "
                             f"pass {pid_hint} or {session_hint} to choose"
                         ),
                     )
