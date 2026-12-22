@@ -1911,7 +1911,9 @@ async def ensure_armed(
                 )
                 result = "armed"
             remember_cadence(root, [candidate])
-        if CADENCE_ID not in ids and not _cadence_allowed(root):
+        # On a worker: before the greeting settles, the gate reads every session's
+        # journal, and ``lop serve`` awaits this pass on its request loop at boot.
+        if CADENCE_ID not in ids and not await asyncio.to_thread(_cadence_allowed, root):
             # First run, greeting not yet delivered: the boot paths call this
             # on every launch, and arming here would schedule a headless 08:30
             # turn before she has met the user (audit A9). The delivery's own
