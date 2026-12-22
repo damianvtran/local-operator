@@ -465,6 +465,13 @@ def _spy_on_closes(pool: DesktopSessions) -> list[tuple[str, bool]]:
     return seen
 
 
+async def _retired(pool: DesktopSessions) -> None:
+    """Let the evicting open's tracked close finish (it no longer waits for it)."""
+    closing = list(pool._retiring_bridges.values())
+    if closing:
+        await asyncio.wait(closing, timeout=30)
+
+
 async def test_the_open_that_evicts_closes_the_victim_after_the_pool_lock(tmp_path):
     """The PRODUCTION composition, which the two cases above do not drive.
 
@@ -489,6 +496,7 @@ async def test_the_open_that_evicts_closes_the_victim_after_the_pool_lock(tmp_pa
         assert fresh in pool.bridges, "the new session has a working bridge"
         assert len(pool.bridges) == BRIDGE_COUNT, "and the pool is still at its cap"
 
+    await _retired(pool)
     assert len(seen) == 1, (
         "the open that forced the eviction must be the thing that closes the "
         "victim; a count of 0 means the close is not on the production path at all"
@@ -525,5 +533,54 @@ async def test_a_failed_open_still_closes_the_victim_it_evicted(tmp_path, monkey
         async with pool.session(fresh):
             pass  # pragma: no cover - the open never yields
 
+    await _retired(pool)
     assert len(seen) == 1, "the victim was closed even though the open failed"
     assert seen[0][1] is False, "and still after the pool lock, not inside it"
+
+
+async def test_an_open_past_the_cap_does_not_wait_for_the_victims_close(tmp_path):
+    """The evicted conversation's teardown is not the opened one's to pay for.
+
+    The victim's close is held on an event. The new conversation must open and be
+    served meanwhile; reopening the VICTIM, and closing the pool, must both wait.
+    """
+    pool, ids = await _pool_at_the_cap(tmp_path)
+    release = asyncio.Event()
+    closed: list[str] = []
+    for bridge in pool.bridges.values():
+        original = bridge.close
+        session_id = bridge.session_id
+
+        async def held(original: Any = original, session_id: str = session_id) -> None:
+            await release.wait()
+            await original()
+            closed.append(session_id)
+
+        bridge.close = held  # type: ignore[method-assign]
+
+    fresh = await pool.create(str(tmp_path))
+
+    async def open_fresh() -> None:
+        async with pool.session(fresh):
+            assert closed == [], "the victim was already closed, so this proves nothing"
+
+    # The bound only ends a deadlock (the old code waits here for ever).
+    await asyncio.wait_for(open_fresh(), timeout=30)
+    (victim,) = set(ids) - set(pool.bridges)
+
+    order: list[str] = []
+
+    async def reopen() -> None:
+        async with pool.session(victim) as bridge:
+            order.extend(closed)
+            assert bridge.session_id == victim
+
+    reopening = asyncio.create_task(reopen())
+    done, _ = await asyncio.wait({reopening}, timeout=0.5)
+    assert not done, "the victim was reopened while its old bridge was still closing"
+    release.set()
+    await asyncio.wait_for(reopening, timeout=30)
+    assert order[0] == victim, "the reopen must start after the old bridge has closed"
+
+    await pool.close()
+    assert not pool._retiring_bridges

@@ -10688,6 +10688,8 @@ class DesktopSessions:
         # Cached (canonical_root, root_key) for hot Computer session probes.
         self._canonical_root_key: tuple[Path, str] | None = None
         self.bridges: dict[str, DesktopSessionBridge] = {}
+        #: Evicted bridges still closing, by session id (:meth:`_retire_bridge`).
+        self._retiring_bridges: dict[str, asyncio.Task[None]] = {}
         self.lock = asyncio.Lock()
         #: Single shared 1 Hz attention coordinator for all local bridges in
         #: this pool (started lazily on first registration, closed in ``close``).
@@ -13120,6 +13122,40 @@ class DesktopSessions:
         del self.bridges[victim.session_id]
         return victim
 
+    def _retire_bridge(self, victim: DesktopSessionBridge) -> None:
+        """Close an evicted bridge in a tracked task. Never raises, never waits."""
+        session_id = victim.session_id
+        previous = self._retiring_bridges.get(session_id)
+
+        async def close() -> None:
+            if previous is not None:
+                await asyncio.wait({previous})
+            try:
+                await victim.close()
+            except (ConnectionError, RuntimeError):
+                pass  # the owner went first; there is nothing left to detach
+            except Exception:  # noqa: BLE001 — nobody awaits this for its result
+                logger.warning("evicted bridge for %s did not close", session_id, exc_info=True)
+
+        task = asyncio.create_task(close(), name=f"retire-bridge:{session_id}")
+        self._retiring_bridges[session_id] = task
+
+        def settled(done: asyncio.Task[None]) -> None:
+            if self._retiring_bridges.get(session_id) is done:
+                del self._retiring_bridges[session_id]
+
+        task.add_done_callback(settled)
+
+    async def _await_retired(self, session_id: str) -> None:
+        """Wait until no evicted bridge of ``session_id`` is still closing."""
+        while (task := self._retiring_bridges.get(session_id)) is not None:
+            # ``wait``, not ``await task``: a caller that gives up must not cancel
+            # the close, which is owed whoever asked.
+            await asyncio.wait({task})
+            if self._retiring_bridges.get(session_id) is task:
+                # Settled, with its done callback still queued behind this resume.
+                del self._retiring_bridges[session_id]
+
     def _make_room(self) -> DesktopSessionBridge | None:
         """Free one bridge slot, returning the bridge it dropped for the CALLER to close.
 
@@ -14017,6 +14053,11 @@ class DesktopSessions:
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
+            # Between building and attaching, so it covers both arms that build:
+            # this conversation's PREVIOUS bridge may have been evicted a moment
+            # ago, and two facades must never drive one session. The handout taken
+            # above keeps THIS bridge from being evicted while we wait.
+            await self._await_retired(session_id)
             if ingress_trace is not None:
                 await bridge.acquire(
                     read=read, control_only=control_only, ingress_trace=ingress_trace
@@ -14055,8 +14096,14 @@ class DesktopSessions:
                 #
                 # Closing is also what the bare ``del`` never did, on either path.
                 # For a dwelling victim it is what ends the dwell (``_evict_one``).
-                with contextlib.suppress(ConnectionError, RuntimeError):
-                    await evicted.close()
+                #
+                # NOT AWAITED HERE. The victim is another conversation, and its
+                # owner's teardown is up to seconds on a loaded host: every open
+                # past the cap paid that before its first byte. The task is
+                # tracked, so the close still always happens and is still waited
+                # for by the two that need it: a reopen of the VICTIM
+                # (:meth:`_await_retired`) and the pool's own :meth:`close`.
+                self._retire_bridge(evicted)
         try:
             yield bridge
         finally:
@@ -14439,6 +14486,9 @@ class DesktopSessions:
             bridge = self.bridges.pop(session_id, None)
             self._locate_flights.pop(session_id, None)
         self.bump_list_epoch()
+        # An evicted bridge of this id is as much an orphan as a resident one: the
+        # directory is gone, so its facade must be gone before this returns.
+        await self._await_retired(session_id)
         if bridge is None:
             return False
         await bridge.close(terminal_frame=terminal_frame)
@@ -14485,6 +14535,9 @@ class DesktopSessions:
             await asyncio.gather(*inflight, return_exceptions=True)
         await asyncio.gather(*(bridge.close() for bridge in self.bridges.values()))
         self.bridges.clear()
+        retiring = list(self._retiring_bridges.values())
+        if retiring:
+            await asyncio.wait(retiring)
         await self.attention_coordinator.close()
         # Every bridge is gone, so no open can await a build any more; drop the
         # queued ones rather than let the interpreter's exit join run them.
