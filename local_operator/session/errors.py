@@ -494,8 +494,9 @@ class RuntimeRetiring(ValueError, RuntimeError):
     REFUSED = "The message was not admitted"
     TAIL = "send it again once the session is running again."
     #: The tail for the departure that OWES A SUCCESSOR, reached on the refusal
-    #: paths: there was nowhere to spool the message (an unwritable inbox, an
-    #: attachment an inbox row cannot carry) or the exit was already committed.
+    #: paths: there was nowhere to spool the message (an unwritable inbox, a
+    #: recording, an image that could not be stored) or the exit was already
+    #: committed.
     #: The old tail — "send it again once the session is running again" — sent
     #: the operator to perform the one operation the refusal had just refused,
     #: and it is what the incident left them with for 1 h 40 m (memo §4.2 piece

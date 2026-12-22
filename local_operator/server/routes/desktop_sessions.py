@@ -2295,9 +2295,9 @@ async def _queue_or_refuse(
       older build, a TUI-hosted owner, a dead pid, or a conversation a mesh peer
       owns -- a row would sit until some later boot, and "queued" would promise a
       delivery nothing is going to make;
-    * the message carries attachments: an inbox row is text
-      (``inbox.InboxLine``), and dropping the pictures or files to queue the
-      words would answer a question the user did not ask;
+    * the message carries a recording, which ``inbox.InboxLine`` has no field for,
+      or an image or file this route cannot stage as a store reference: queueing
+      the words alone would answer a question the user did not ask;
     * the send pinned a delivery mode the spool cannot carry
       (``body.delivery`` is ``queue``/``both``): the row below writes
       ``InboxLine(mode='steer'|...)`` with NO delivery field, so the live
