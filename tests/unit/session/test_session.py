@@ -1865,6 +1865,65 @@ async def test_compaction_continuation_emits_one_run_boundary(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("works", "resumed"), [(True, 12), (False, 8)])
+async def test_post_compaction_resumes_are_limited_only_while_nothing_is_done(
+    tmp_path, monkeypatch, works: bool, resumed: int
+):
+    """The resume cap counts resumes that did no work, not a user turn's total.
+
+    Each run ends on a reply cut at the output limit and a compaction pass owes
+    it a resume. Twelve resumes that each execute a tool are one long job; the
+    same twelve without a tool call are the thrashing the cap exists to stop.
+    """
+    executed: list[int] = []
+
+    async def execute(tool_call_id, args, signal, on_update, context):
+        executed.append(args["n"])
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="step", content=[TextContent(text="ok")]
+        )
+
+    tool = AgentTool(
+        name="step",
+        parameters={"type": "object", "properties": {"n": {"type": "integer"}}},
+        execute=execute,
+    )
+    turns: list[list[Any]] = []
+    for n in range(13):
+        if works:
+            turns.append(
+                [
+                    StreamToolCallDelta(
+                        index=0, id=f"c{n}", name="step", argument_delta=json.dumps({"n": n})
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            )
+        turns.append([StreamTextDelta(delta=f"part {n}"), StreamEndEvent(stop_reason="length")])
+    stream = ScriptedStream(turns)
+    session = make_session(tmp_path, stream, tools=[tool], yolo=True)
+    owed = 12
+
+    async def fake_compact() -> None:
+        nonlocal owed
+        if owed:
+            owed -= 1
+            session._continuation_queue.append(Message.user("continue"))
+
+    monkeypatch.setattr(session, "_maybe_compact", fake_compact)
+    notices: list[str] = []
+    session.subscribe(
+        lambda event: notices.append(event.text) if isinstance(event, NoticeEvent) else None
+    )
+    await session.prompt("do the long job")
+
+    assert len(stream.requests) == (resumed + 1) * (2 if works else 1)
+    assert executed == (list(range(13)) if works else [])
+    assert any("ontinuation" in text for text in notices) is not works
+    await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_continuation_provider_usage_supersedes_compaction_estimate(tmp_path, monkeypatch):
     """Exercise the production boundary order: the first provider run ends,
     post-turn compaction stamps its estimate, and default auto-continuation runs

@@ -130,6 +130,7 @@ from local_operator.harness.loop import (
     AgentLoop,
     LoopContext,
     _materialize_asides,
+    is_executed_work,
 )
 
 # The custom-message markers this session journals, renders and allow-lists,
@@ -2054,9 +2055,11 @@ ATTENTION_BANNER_STAMP_CEILING_S: float = 1.0
 #: with host load, the graph does not). One literal, two spellings.
 _CONTINUATION_PROMPT = _chrome_prompts.CONTINUATION_AFTER_COMPACTION
 
-#: Cap on auto-continuation turns within one user turn
-#: MAX_PAUSED_TURN_CONTINUATIONS): a compaction pass that keeps clearing the
-#: recovery band must not re-prompt forever.
+#: Cap on CONSECUTIVE post-compaction resumes that execute no tool call (the same
+#: rule as ``LoopConfig.max_paused_turn_continuations``): a compaction pass that
+#: keeps clearing the recovery band must not re-prompt forever, but a user turn
+#: that works between resumes is not a runaway. Compaction in the middle of a run
+#: never comes through here; only a reply cut at the output limit owes a resume.
 _MAX_CONTINUATIONS = 8
 
 #: How many turns may be dropped as born-pre-aborted before the session says so
@@ -8014,6 +8017,7 @@ class Session:
         self._project_sync_checked_turn: bool = False
         self._turn_tool_args: dict[str, dict[str, Any]] = {}
         self._turn_work_signals: int = 0
+        self._turn_executed_work: bool = False
         self._turn_todos_completed: list[str] = []
         self._turn_project_written_since_work: bool = False
         self._turn_milestone_completed_bare: bool = False
@@ -30168,6 +30172,7 @@ class Session:
         self._project_sync_checked_turn = False
         self._turn_tool_args.clear()
         self._turn_work_signals = 0
+        self._turn_executed_work = False
         self._turn_todos_completed.clear()
         self._turn_project_written_since_work = False
         self._turn_milestone_completed_bare = False
@@ -32539,6 +32544,8 @@ class Session:
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
                         self._turn_executed_tool_calls += 1
+                    if is_executed_work(event.result):
+                        self._turn_executed_work = True
                     if event.tool_name == "todo":
                         self._turn_todo_calls += 1
                         self._session_todo_calls += 1
@@ -33441,9 +33448,9 @@ class Session:
 
     async def _drain_continuation(self) -> None:
         """Run queued auto-continuation prompts (post-compaction resume) as
-        sequential turns inside the same lock hold, capped at
-        ``_MAX_CONTINUATIONS`` — the remainder is dropped with a warning
-        notice so a thrashing recovery band cannot re-prompt forever."""
+        sequential turns inside the same lock hold. After ``_MAX_CONTINUATIONS``
+        in a row that execute no tool call, the remainder is dropped with a
+        warning notice so a thrashing recovery band cannot re-prompt forever."""
         if self._quiet_accepted_generation is not None:
             # Do not consume late work into an owner whose terminal boundary
             # has committed. Ordinary ingress owns the next admission.
@@ -33473,7 +33480,7 @@ class Session:
             message = self._continuation_queue.pop(0)
             self._reset_owed_reply_run()
             await self._run_turn([message], opener="continuation")
-            continuations += 1
+            continuations = 0 if self._turn_executed_work else continuations + 1
 
     def _spawn_background(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Route a fire-and-forget coroutine through the session task group
