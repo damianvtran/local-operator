@@ -83,6 +83,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Collection, Sequence
 
+from local_operator.harness.replay_bound import MEMORY_RECOVERY_KEY
 from local_operator.harness.types import (
     FAULT_INVALID_ARGUMENTS,
     FAULT_KEY,
@@ -2113,6 +2114,10 @@ def _is_invalid_arguments_error(message: Message) -> bool:
     if not message.tool_name:
         return False
     payload = _payload_of(message)
+    # Never blank privacy/secret refusals that anchor host recovery reminders
+    # to signed thinking on replay (see ``harness.replay_bound``).
+    if payload.get(MEMORY_RECOVERY_KEY) is True:
+        return False
     if payload.get("fault_kind") == FAULT_INVALID_ARGUMENTS:
         return True
     details = _details_of(message)
@@ -2129,8 +2134,10 @@ def _superseded_invalid_arg_error_indices(messages: Sequence[Message]) -> list[i
     ``invalid_arguments`` tool error AND the immediately following
     assistant+tool exchange calls the exact same ``tool_name`` with
     ``is_error is False`` (proving the model already consumed the schema error,
-    fixed its arguments, and succeeded). Callers still apply the cache-safe
-    sent-prefix guard (``idle`` or ``i >= sent_end``) and ``MIN_PRUNE_TOKENS``.
+    fixed its arguments, and succeeded). Sibling calls in the same tool batch
+    never qualify because the model has not yet observed ``messages[i]``.
+    Callers still apply the cache-safe sent-prefix guard (``idle`` or
+    ``i >= sent_end``) and ``MIN_PRUNE_TOKENS``.
     """
     n = len(messages)
     resolved: list[int] = []
@@ -2138,18 +2145,17 @@ def _superseded_invalid_arg_error_indices(messages: Sequence[Message]) -> list[i
         if not _is_invalid_arguments_error(message):
             continue
         target_tool = message.tool_name
-        # First check remaining tool results in the SAME assistant batch (enables
-        # immediate unsent-tail pruning at ``i >= sent_end`` when a later sibling
-        # call in the same batch already succeeded for the same tool).
+        # Skip remaining tool results from the same assistant batch; never
+        # blank an unseen error because a parallel sibling succeeded, and never
+        # blank any refusal belonging to a memory-write recovery group (the
+        # loop stamps ``MEMORY_RECOVERY_KEY`` on the last result of the batch).
         j = i + 1
-        same_batch_succeeded = False
+        batch_has_memory_recovery = False
         while j < n and messages[j].role == "tool":
-            sib = messages[j]
-            if sib.tool_name == target_tool and not sib.is_error:
-                same_batch_succeeded = True
+            if _payload_of(messages[j]).get(MEMORY_RECOVERY_KEY) is True:
+                batch_has_memory_recovery = True
             j += 1
-        if same_batch_succeeded:
-            resolved.append(i)
+        if batch_has_memory_recovery:
             continue
         if j >= n or messages[j].role != "assistant":
             continue

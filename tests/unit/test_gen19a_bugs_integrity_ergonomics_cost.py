@@ -1293,7 +1293,8 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
         is_error=False,
         content=[TextContent(text="ok")],
     )
-    # Unsent tail (i >= sent_end: same tool batch succeeded after invalid_arguments) -> pruned!
+    # Same-batch sibling success NEVER prunes an unseen invalid_arguments error
+    # (the model has not observed the error yet, even on flush=True).
     a_batch = Message.assistant(
         "",
         tool_calls=[
@@ -1302,10 +1303,63 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
         ],
     )
     msgs_unsent = [Message.user("go"), a_batch, e1.model_copy(deep=True), ok2]
-    pruned_u, changed_u = prune_tool_outputs(msgs_unsent, now_ms=1000, last_activity_ms=1000)
-    assert changed_u is True
-    assert pruned_u[2].text == INVALID_ARGUMENTS_NOTICE
-    assert pruned_u[2].tool_call_id == "tc1"
+    pruned_u, changed_u = prune_tool_outputs(
+        msgs_unsent, now_ms=1000, last_activity_ms=1000, flush=True
+    )
+    assert changed_u is False
+    assert pruned_u[2].text == big_err_text
+
+    # Privacy/secret recovery refusals (memory_write_recovery_v1=True) are
+    # NEVER pruned even when retried on the next turn with flush=True.
+    e_mem = Message(
+        role="tool",
+        tool_call_id="tc1",
+        tool_name="memory",
+        is_error=True,
+        content=[TextContent(text=big_err_text)],
+        provider_payload={
+            "details": {FAULT_KEY: FAULT_INVALID_ARGUMENTS},
+            "memory_write_recovery_v1": True,
+        },
+    )
+    ok_mem = Message(
+        role="tool",
+        tool_call_id="tc2",
+        tool_name="memory",
+        is_error=False,
+        content=[TextContent(text="ok")],
+    )
+    msgs_mem = [Message.user("go"), a1, e_mem, a2, ok_mem]
+    pruned_mem, changed_mem = prune_tool_outputs(
+        msgs_mem, now_ms=1000, last_activity_ms=1000, flush=True
+    )
+    assert changed_mem is False
+    assert pruned_mem[2].text == big_err_text
+
+    # Parallel-batch memory recovery: MEMORY_RECOVERY_KEY sits on the LAST tool
+    # message of the batch; earlier refusals in that batch must stay unpruned.
+    e_mem_first = Message(
+        role="tool",
+        tool_call_id="tc1",
+        tool_name="memory",
+        is_error=True,
+        content=[TextContent(text=big_err_text)],
+        provider_payload={"details": {FAULT_KEY: FAULT_INVALID_ARGUMENTS}},
+    )
+    ok_mem_tail = Message(
+        role="tool",
+        tool_call_id="tc1b",
+        tool_name="memory",
+        is_error=False,
+        content=[TextContent(text="ok")],
+        provider_payload={"memory_write_recovery_v1": True},
+    )
+    msgs_mem_par = [Message.user("go"), a_batch, e_mem_first, ok_mem_tail, a2, ok_mem]
+    pruned_mp, changed_mp = prune_tool_outputs(
+        msgs_mem_par, now_ms=1000, last_activity_ms=1000, flush=True
+    )
+    assert changed_mp is False
+    assert pruned_mp[2].text == big_err_text
 
     # Next-turn retry (i < sent_end, already sent on wire) -> cache-safe: NOT pruned
     # while cache is warm (flush=False), pruned cleanly when flush=True!
