@@ -212,10 +212,10 @@ class TestPillar1BudgetWrapupAndCalibration:
             await su.dispose()
         assert unbounded_seen_notices == []
 
-        # 2. Step 2.45 (cap=7): model runs 3 tool calls inside Step 2.45 ->
+        # 2. Step 2.45 (cap=5, tool_cap=3): model runs 1 exploratory tool call ->
         # receives ONE RENDERED_INJECTION_KEY=True wrap-up notice right after
-        # request 3 (2 tool requests remaining!) -> uses request 4 to save
-        # final_target.txt (ALLOWED!) -> summarizes cleanly on request 5 with
+        # request 1 (2 tool requests remaining!) -> uses request 2 to save
+        # final_target.txt (ALLOWED!) -> summarizes cleanly on request 3 with
         # 0 tool refusals & 0 budget_hit!
         step = 0
         notice_steps: list[int] = []
@@ -240,11 +240,11 @@ class TestPillar1BudgetWrapupAndCalibration:
                 )
             if step == 2:
                 return _text_turn("Updated draft.txt. I haven't compared the two videos by eye.")
-            # Step 2.45 requests 1..3 (steps 3..5): exploratory reads.
-            if 3 <= step <= 5:
-                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g-r{step}")
-            # Step 7 (request 5 of 7, right after save-final succeeded): summarize!
-            if step == 7:
+            # Step 2.45 request 1 (step 3): exploratory read.
+            if step == 3:
+                return _tool_turn("read", {"path": "src.txt"}, call_id="g-r3")
+            # Step 5 (request 3 of 5, right after save-final succeeded): summarize!
+            if step == 5:
                 return _text_turn("Saved final_target.txt and verified cleanly.")
             raise AssertionError(f"Unexpected step {step}")
 
@@ -264,20 +264,20 @@ class TestPillar1BudgetWrapupAndCalibration:
         finally:
             await sg.dispose()
 
-        # Fired exactly once right before request 4 of 7 (step 6), with zero prefix wipe.
-        assert notice_steps == [6]
+        # Fired exactly once right before request 2 of 5 (step 4), with zero prefix wipe.
+        assert notice_steps == [4]
         assert notice_payloads == [{RENDERED_INJECTION_KEY: True}]
         assert (ws / "final_target.txt").read_text(
             encoding="utf-8"
         ) == "saved-on-penultimate-turn\n"
         tel = sg.completion_verification_telemetry
         assert tel["skipped_verification_triggered"] is True
-        assert tel["skipped_verification_requests"] == 5
+        assert tel["skipped_verification_requests"] == 3
         assert tel["skipped_verification_budget_hit"] is False
         assert tel["post_mutation_verify_triggered"] is False
 
     def test_gate_budget_constants_and_step225_ceiling_20(self) -> None:
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 7
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
         assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 24
         assert (
             compute_step225_repair_budget(
@@ -506,12 +506,12 @@ class TestPillar2PkillAndForSleepLoopGuards:
 
 class TestPillar3OrderingAndNeutralStep235Audit:
     def test_constants_and_neutral_prompt_for_files_and_pure_gui(self) -> None:
-        assert POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS == 6
-        assert POST_MUTATION_VERIFY_MIN_TOOL_CALLS == 12
+        assert POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS == 8
+        assert POST_MUTATION_VERIFY_MIN_TOOL_CALLS == 10
         assert POST_MUTATION_VERIFY_MIN_MUTATIONS == 1
-        assert POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS == 20
-        assert POST_MUTATION_VERIFY_MIN_WALL_S == 180.0
-        assert POST_MUTATION_VERIFY_MIN_USD == 0.25
+        assert POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS == 18
+        assert POST_MUTATION_VERIFY_MIN_WALL_S == 120.0
+        assert POST_MUTATION_VERIFY_MIN_USD == 0.20
 
         with_paths = build_post_mutation_verify_prompt(["deck.pptx", "sheet.xlsx"])
         assert "deck.pptx, sheet.xlsx" in with_paths
@@ -581,84 +581,96 @@ class TestPillar3OrderingAndNeutralStep235Audit:
         ws.mkdir()
         (ws / "src.txt").write_text("source\n", encoding="utf-8")
 
-        # 19 read-only calls (0 mutations) -> Step 2.35 skips.
-        step19 = 0
+        # 17 read-only calls (0 mutations) -> Step 2.35 skips.
+        step17 = 0
 
-        def reply_19(_req: ChatRequest) -> list[Any]:
-            nonlocal step19
-            step19 += 1
-            if step19 <= 19:
-                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g19-{step19}")
-            return _text_turn("Finished 19-step workflow.")
+        def reply_17(_req: ChatRequest) -> list[Any]:
+            nonlocal step17
+            step17 += 1
+            if step17 <= 17:
+                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g17-{step17}")
+            return _text_turn("Finished 17-step workflow.")
 
-        s19 = Session(
+        s17 = Session(
             model=MODEL,
-            stream_fn=ForkableBudgetStream(reply_19),
+            stream_fn=ForkableBudgetStream(reply_17),
             tools=_make_tools(ws),
-            transcript=Transcript(tmp_path / "t_19"),
+            transcript=Transcript(tmp_path / "t_17"),
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s19.set_completion_verification("auto", strategy="deterministic")
+        s17.set_completion_verification("auto", strategy="deterministic")
         try:
-            await s19.prompt("Inspect workflow.")
+            await s17.prompt("Inspect workflow.")
         finally:
-            await s19.dispose()
-        assert step19 == 20
-        assert s19.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+            await s17.dispose()
+        assert step17 == 18
+        assert s17.completion_verification_telemetry["evidence_audit_ran"] is False
+        assert s17.completion_verification_telemetry["post_mutation_verify_triggered"] is False
 
-        # 20 read-only/GUI calls (0 file mutations) -> Step 2.35 fires once, 0 paths, 1 reply!
-        step20 = 0
+        # 18 read-only/GUI calls (0 file mutations) -> Step 2.35 runs Stage 1 warm fork;
+        # when Stage 1 returns a proof-gated VERIFY gap, Stage 2 fires once (0 paths)!
+        step18 = 0
         seen_gui_prompt = ""
 
-        def reply_20(req: ChatRequest) -> list[Any]:
-            nonlocal step20, seen_gui_prompt
-            step20 += 1
-            if step20 <= 20:
-                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g20-{step20}")
-            if step20 == 21:
+        def reply_18(req: ChatRequest) -> list[Any]:
+            nonlocal step18, seen_gui_prompt
+            if req.purpose == "evidence_audit":
+                return _text_turn(
+                    '{"verdict":"VERIFY","gaps":[{"requirement":"Verify submitted form",'
+                    '"status":"UNVERIFIED","evidence":"No post-submit confirmation screen '
+                    'appeared in tool output.","target":"web form","check":"check confirmation"}]}'
+                )
+            step18 += 1
+            if step18 <= 18:
+                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g18-{step18}")
+            if step18 == 19:
                 return _text_turn("Completed GUI workflow.")
-            if step20 == 22:
+            if step18 == 20:
                 seen_gui_prompt = req.messages[-1].text or ""
+                return _tool_turn("read", {"path": "src.txt"}, call_id="g18-verify")
+            if step18 == 21:
                 # Even if model confesses here, Step 2.45 does NOT stack after Step 2.35.
                 return _text_turn("Confirmed all GUI actions cleanly.")
-            raise AssertionError(f"Unexpected step {step20}")
+            raise AssertionError(f"Unexpected step {step18}")
 
-        s20 = Session(
+        s18 = Session(
             model=MODEL,
-            stream_fn=ForkableBudgetStream(reply_20),
+            stream_fn=ForkableBudgetStream(reply_18),
             tools=_make_tools(ws),
-            transcript=Transcript(tmp_path / "t_20"),
+            transcript=Transcript(tmp_path / "t_18"),
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s20.set_completion_verification("auto", strategy="deterministic")
-        s20.set_completion_verification_context(
-            remaining_wall_s_provider=lambda: 180.0,
-            remaining_usd_provider=lambda: 0.25,
+        s18.set_completion_verification("auto", strategy="deterministic")
+        s18.set_completion_verification_context(
+            remaining_wall_s_provider=lambda: 120.0,
+            remaining_usd_provider=lambda: 0.20,
         )
         try:
-            await s20.prompt("Complete web workflow.")
+            await s18.prompt("Complete web workflow.")
         finally:
-            await s20.dispose()
-        assert step20 == 22
-        assert "completed actions and deliverables" in seen_gui_prompt
-        tel20 = s20.completion_verification_telemetry
-        assert tel20["post_mutation_verify_triggered"] is True
-        assert tel20["post_mutation_verify_paths"] == []
-        assert tel20["post_mutation_verify_requests"] == 1
-        assert tel20["skipped_verification_triggered"] is False
+            await s18.dispose()
+        assert step18 == 21
+        assert "[UNVERIFIED]" in seen_gui_prompt
+        tel18 = s18.completion_verification_telemetry
+        assert tel18["evidence_audit_ran"] is True
+        assert tel18["evidence_audit_verdict"] == "VERIFY"
+        assert tel18["post_mutation_verify_triggered"] is True
+        assert tel18["post_mutation_verify_paths"] == []
+        assert tel18["post_mutation_verify_requests"] == 2
+        assert tel18["skipped_verification_triggered"] is False
 
-        # Exact headroom below threshold (179.9s or $0.24) blocks Step 2.35.
-        for lbl, wall_v, usd_v in (("wall_179", 179.9, 1.0), ("usd_024", 300.0, 0.24)):
+        # Exact headroom below threshold (119.9s or $0.19) blocks Step 2.35.
+        for lbl, wall_v, usd_v in (("wall_119", 119.9, 1.0), ("usd_019", 300.0, 0.19)):
             st = 0
 
             def reply_h(_req: ChatRequest, tag: str = lbl) -> list[Any]:
                 nonlocal st
                 st += 1
-                if st <= 11:
+                if st <= 9:
                     return _tool_turn("read", {"path": "src.txt"}, call_id=f"{tag}-r{st}")
-                if st == 12:
+                if st == 10:
                     return _tool_turn(
                         "write", {"path": f"{tag}.txt", "content": "ok\n"}, call_id=f"{tag}-w"
                     )
@@ -681,6 +693,7 @@ class TestPillar3OrderingAndNeutralStep235Audit:
                 await sh.prompt("Write output.")
             finally:
                 await sh.dispose()
+            assert sh.completion_verification_telemetry["evidence_audit_ran"] is False
             assert sh.completion_verification_telemetry["post_mutation_verify_triggered"] is False
 
 

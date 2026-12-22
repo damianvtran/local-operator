@@ -3134,6 +3134,47 @@ async def run_guest_worker(
             core_post_mutation_verify_budget_hit = bool(
                 core_cv_telemetry.get("post_mutation_verify_budget_hit", False)
             )
+            core_post_mutation_verify_zero_tool_yield = bool(
+                core_cv_telemetry.get("post_mutation_verify_zero_tool_yield", False)
+            )
+            core_evidence_audit_ran = bool(core_cv_telemetry.get("evidence_audit_ran", False))
+            raw_ea_verdict = core_cv_telemetry.get("evidence_audit_verdict")
+            core_evidence_audit_verdict = (
+                str(raw_ea_verdict)
+                if isinstance(raw_ea_verdict, str) and raw_ea_verdict.strip()
+                else None
+            )
+            raw_ea_outcome = core_cv_telemetry.get("evidence_audit_outcome")
+            core_evidence_audit_outcome = (
+                str(raw_ea_outcome)
+                if isinstance(raw_ea_outcome, str) and raw_ea_outcome.strip()
+                else None
+            )
+            raw_ea_gaps = core_cv_telemetry.get("evidence_audit_gap_count", 0)
+            core_evidence_audit_gap_count = (
+                int(raw_ea_gaps)
+                if isinstance(raw_ea_gaps, int) and not isinstance(raw_ea_gaps, bool)
+                else 0
+            )
+            raw_ea_share = core_cv_telemetry.get("evidence_audit_cache_read_share")
+            core_evidence_audit_cache_read_share = (
+                float(raw_ea_share)
+                if isinstance(raw_ea_share, (int, float))
+                and not isinstance(raw_ea_share, bool)
+                and math.isfinite(raw_ea_share)
+                else None
+            )
+            raw_ea_cost = core_cv_telemetry.get("evidence_audit_cost_usd", 0.0)
+            core_evidence_audit_cost_usd = (
+                float(raw_ea_cost)
+                if isinstance(raw_ea_cost, (int, float))
+                and not isinstance(raw_ea_cost, bool)
+                and math.isfinite(raw_ea_cost)
+                else 0.0
+            )
+            core_evidence_audit_nudge_sent = bool(
+                core_cv_telemetry.get("evidence_audit_nudge_sent", False)
+            )
             core_skipped_verification_triggered = bool(
                 core_cv_telemetry.get("skipped_verification_triggered", False)
             )
@@ -3260,6 +3301,14 @@ async def run_guest_worker(
                 "post_mutation_verify_paths": core_post_mutation_verify_paths,
                 "post_mutation_verify_requests": core_post_mutation_verify_requests,
                 "post_mutation_verify_budget_hit": core_post_mutation_verify_budget_hit,
+                "post_mutation_verify_zero_tool_yield": core_post_mutation_verify_zero_tool_yield,
+                "evidence_audit_ran": core_evidence_audit_ran,
+                "evidence_audit_verdict": core_evidence_audit_verdict,
+                "evidence_audit_outcome": core_evidence_audit_outcome,
+                "evidence_audit_gap_count": core_evidence_audit_gap_count,
+                "evidence_audit_cache_read_share": core_evidence_audit_cache_read_share,
+                "evidence_audit_cost_usd": core_evidence_audit_cost_usd,
+                "evidence_audit_nudge_sent": core_evidence_audit_nudge_sent,
                 "skipped_verification_triggered": core_skipped_verification_triggered,
                 "skipped_verification_snippets": core_skipped_verification_snippets,
                 "skipped_verification_requests": core_skipped_verification_requests,

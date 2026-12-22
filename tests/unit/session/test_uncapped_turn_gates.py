@@ -71,10 +71,10 @@ _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- h
 GATES = [
     Gate("artifact-integrity-gate", 16, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
-    Gate("post-mutation-verify-gate", 6, (("write", "notes.txt"), *_READS)),
+    Gate("post-mutation-verify-gate", 8, (("write", "notes.txt"), *_READS)),
     Gate(
         "skipped-verification-gate",
-        7,
+        5,
         (("write", "notes.txt"),),
         draft="No tickets were booked, and no payment was submitted.",
     ),
@@ -224,6 +224,15 @@ class GateRun:
 
     def _reply(self, request: ChatRequest) -> list[Any]:
         self.requests.append(request)
+        if request.purpose == "evidence_audit":
+            if self.gate.scope == "post-mutation-verify-gate":
+                return text_turn(
+                    '{"verdict":"REPAIR","gaps":[{"requirement":"Verify notes.txt",'
+                    '"status":"CONTRADICTED","evidence":"notes.txt still contains '
+                    'placeholder syntax error in tool output.","target":"notes.txt",'
+                    '"check":"read notes.txt and fix"}]}'
+                )
+            return text_turn('{"verdict":"PASS","gaps":[]}')
         if self._setup:
             name, path = self._setup.pop(0)
             if not self._setup and self.gate.strategy == "verified":
@@ -418,7 +427,7 @@ async def test_real_work_continues_after_the_skipped_verification_prompt(
     del config_dir
     gate = Gate(
         "skipped-verification-gate",
-        7,
+        5,
         (("write", "notes.txt"),),
         draft="No tickets were booked, and no payment was submitted.",
     )

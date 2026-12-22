@@ -365,7 +365,10 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             # anything the model reads. Same treatment, same reason: unlisted
             # means bookkeeping-dropped here, and the transcript row, the TUI
             # fold and replay carry it (see `harness/message_types.py`).
-            out.append(_injected_user_message(message.details.get("text", ""), message.id))
+            rendered = _injected_user_message(message.details.get("text", ""), message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
         elif message.custom_type == ASK_TIMEOUT_CUSTOM_TYPE:
             # A queued ask's DEADLINE (design docs/design/ask-nonblocking.md
             # §2.5). Unlike the approval row below this one DOES carry its own
@@ -375,7 +378,10 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             # once and this branch carries them through. It reports the wait and
             # says the ask stays answerable; it never says the user denied
             # anything, because nobody did.
-            out.append(_injected_user_message(message.details.get("text", ""), message.id))
+            rendered = _injected_user_message(message.details.get("text", ""), message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
         elif message.custom_type == ASK_RESPONSE_CUSTOM_TYPE:
             # A queued ask's ANSWER, late answer or DECLINE — one type, one row,
             # because all three settle the same ask and a second registration is
@@ -557,7 +563,10 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             # that was really sent, and none goes stale the way a todo list
             # does, so dropping an earlier one would only rewrite history the
             # provider has already cached.
-            out.append(_injected_user_message(message.details.get("text", ""), message.id))
+            rendered = _injected_user_message(message.details.get("text", ""), message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
         elif isinstance(message, CustomMessage) and message.custom_type in PEER_FAMILY_INPUT_TYPES:
             # THE A1-CLASS DEFENCE, and deliberately the LAST arm: every type
             # the session declares as family input (``harness/message_types.py``
@@ -567,7 +576,10 @@ def _default_convert_to_llm(messages: list[AgentMessage]) -> list[Message]:
             # bookkeeping, so the human sees a card and the model never does
             # (measured for a peer message before this file listed it). Types
             # OUTSIDE the family still drop — bookkeeping stays hidden.
-            out.append(_injected_user_message(message.details.get("text", ""), message.id))
+            rendered = _injected_user_message(message.details.get("text", ""), message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
     return out
 
 
