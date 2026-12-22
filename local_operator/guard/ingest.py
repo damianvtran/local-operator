@@ -650,14 +650,12 @@ def _valid_decision_optional_field(key: str, value: Any) -> bool:
 #: would change what users can select and what the session band prices, on the
 #: strength of a dashboard gap. This set changes ONLY which ids Guard will name.
 #:
-#: Entry bar (the privacy rule is unchanged): the id is published in the
-#: vendor's OWN catalogue, confirmed in two independent places -- the vendor's
-#: first-party listing on models.dev (``anthropic``, ``openai``, ``google`` and
-#: ``google-vertex`` keys, fetched 2026-12-08) plus either a product table that
-#: already ships it (``BEDROCK_1H_CACHE_EXTRA_ANTHROPIC_IDS`` for the two Claude
-#: ids) or the operator's measured sessions on it (``usage_daily``, 14 days).
-#: An id that only an aggregator lists is NOT eligible: ``deepseek-v4.1-flash``
-#: and ``kimi-k2`` have no first-party entry, so they stay out.
+#: Entry bar for this reviewed static supplement: the id is published in the
+#: vendor's OWN first-party models.dev listing plus a product table or measured
+#: session. New public models need no code release: canonical model resolution
+#: also reads the public models.dev model IDs already cached for pricing,
+#: including aggregator listings. Arbitrary private deployment/fine-tune strings
+#: still fail because they appear in no public catalogue.
 #:
 #: ``tests/unit/guard/test_guard_model_catalogue_drift.py`` fails when a row here
 #: is also in ``static_models`` (the registry caught up, delete it) and when a
@@ -675,26 +673,71 @@ _GUARD_PUBLIC_MODEL_SUPPLEMENT: Final[Mapping[str, frozenset[str]]] = {
 _DOTTED_VERSION_TO_DASH_RE: Final = re.compile(r"(?<=\d)\.(?=\d)")
 
 
-def _catalogue_ids(hosting: str) -> frozenset[str]:
-    """Every id Guard may name for ``hosting``: the registry's rows plus the supplement."""
+def _listed_model_ids_by_provider() -> Mapping[str, frozenset[str]]:
+    """Public models.dev IDs on disk, cached by the document's identity.
 
+    The price catalogue is already refreshed by the model picker and pricing
+    path. Reading its identity keeps Guard current when that document changes
+    without adding network I/O or a second cache lifecycle to the upload path.
+    """
+
+    from local_operator.model import prices
+
+    try:
+        identity = prices.models_dev_document_identity()
+    except Exception:  # noqa: BLE001 — optional public catalogue; absence fails closed
+        return {}
+    return _listed_model_ids_for_identity(identity)
+
+
+@lru_cache(maxsize=4)
+def _listed_model_ids_for_identity(
+    identity: tuple[str, int, int, int] | None,
+) -> Mapping[str, frozenset[str]]:
+    if identity is None:
+        return {}
+    from local_operator.model import prices
+
+    try:
+        return dict(prices.models_dev_listed_ids())
+    except Exception:  # noqa: BLE001 — optional public catalogue; absence fails closed
+        return {}
+
+
+def _catalogue_ids(
+    hosting: str, listed: Mapping[str, frozenset[str]] | None = None
+) -> frozenset[str]:
+    """Registry, reviewed supplement, and public models.dev ids for ``hosting``."""
+
+    from local_operator.model.prices import models_dev_catalogue_ids
     from local_operator.model.registry import static_models
 
-    return frozenset(static_models(hosting)) | _GUARD_PUBLIC_MODEL_SUPPLEMENT.get(
-        hosting, frozenset()
+    public_listed = _listed_model_ids_by_provider() if listed is None else listed
+    return (
+        frozenset(static_models(hosting))
+        | _GUARD_PUBLIC_MODEL_SUPPLEMENT.get(hosting, frozenset())
+        | models_dev_catalogue_ids(hosting, listed=public_listed)
     )
 
 
-@lru_cache(maxsize=1)
-def _shipped_model_ids() -> frozenset[str]:
+def _shipped_model_ids(
+    listed: Mapping[str, frozenset[str]] | None = None,
+) -> frozenset[str]:
     from local_operator.model.registry import STATIC_MODEL_HOSTINGS
 
+    public_listed = _listed_model_ids_by_provider() if listed is None else listed
     hostings = set(STATIC_MODEL_HOSTINGS) | set(_GUARD_PUBLIC_MODEL_SUPPLEMENT)
-    return frozenset(model for hosting in hostings for model in _catalogue_ids(hosting))
+    ids = {model for hosting in hostings for model in _catalogue_ids(hosting, public_listed)}
+    # Aggregator ids are already namespaced (``deepseek/deepseek-v4.1-flash``)
+    # and have no vendor-host row; apply the same public-catalogue rule to them.
+    for models in public_listed.values():
+        ids.update(models)
+    return frozenset(ids)
 
 
-@lru_cache(maxsize=1)
-def _gateway_namespace_catalogues() -> Mapping[str, frozenset[str]]:
+def _gateway_namespace_catalogues(
+    listed: Mapping[str, frozenset[str]] | None = None,
+) -> Mapping[str, frozenset[str]]:
     """Vendor namespace an aggregator uses (``openai``, ``x-ai``) -> that vendor's catalogue ids.
 
     Built from ``prices.OPENROUTER_NAMESPACE`` rather than a second hand-written
@@ -706,17 +749,20 @@ def _gateway_namespace_catalogues() -> Mapping[str, frozenset[str]]:
 
     from local_operator.model.prices import OPENROUTER_NAMESPACE
 
+    public_listed = _listed_model_ids_by_provider() if listed is None else listed
     merged: dict[str, set[str]] = {}
     for hosting, namespace in OPENROUTER_NAMESPACE.items():
-        merged.setdefault(namespace, set()).update(_catalogue_ids(hosting))
+        merged.setdefault(namespace, set()).update(_catalogue_ids(hosting, public_listed))
     return {namespace: frozenset(ids) for namespace, ids in merged.items()}
 
 
-def _gateway_catalogue_spellings(candidate: str) -> list[str]:
+def _gateway_catalogue_spellings(
+    candidate: str, listed: Mapping[str, frozenset[str]] | None = None
+) -> list[str]:
     """Catalogue ids a ``<vendor>/<model>`` aggregator spelling names, else ``[]``.
 
-    The RESULT is always an exact id from that vendor's own catalogue, so the set
-    of strings Guard can upload does not grow; only the accepted spellings do.
+    The result is always an exact id from that vendor's public catalogue, so a
+    guessed namespace cannot rename a model into another vendor's catalogue.
     That is what keeps ``openai/ft:...``, ``acme/gpt-6.2-sol``,
     ``openai/claude-sonnet-5-5`` (wrong vendor) and multi-segment paths out: each
     either has no namespace entry, is not in THAT vendor's catalogue, or carries
@@ -726,7 +772,7 @@ def _gateway_catalogue_spellings(candidate: str) -> list[str]:
     vendor, slash, model = candidate.partition("/")
     if not slash or "/" in model:
         return []
-    catalogue = _gateway_namespace_catalogues().get(vendor)
+    catalogue = _gateway_namespace_catalogues(listed).get(vendor)
     if catalogue is None:
         return []
     return [
@@ -737,7 +783,7 @@ def _gateway_catalogue_spellings(candidate: str) -> list[str]:
 
 
 def canonical_observability_model(raw: Any) -> str | None:
-    """Only advertise model IDs we can match to the shipped public catalogue."""
+    """Only advertise model IDs matched to a public catalogue (shipped or models.dev)."""
 
     if not isinstance(raw, str) or len(raw) > 192:
         return None
@@ -751,12 +797,14 @@ def canonical_observability_model(raw: Any) -> str | None:
         if version is not None and len(version) == 8:
             candidates.append(f"{base}-{version}")
         candidates.append(base)
+    listed = _listed_model_ids_by_provider()
     # Aggregators (OpenRouter, the Radient gateway) report ``<vendor>/<model>``.
-    # Upload the vendor's own catalogue id, never the namespaced spelling: that
-    # is the form the dashboard's label catalogue is keyed by.
-    candidates.extend(_gateway_catalogue_spellings(candidate))
-    for candidate in candidates:
-        if candidate in _shipped_model_ids() and _valid_trace_optional_field("model_id", candidate):
+    # Prefer the vendor's own catalogue id when the gateway namespace maps one;
+    # an aggregator-only public id falls back to the exact public spelling.
+    gateway = _gateway_catalogue_spellings(candidate, listed)
+    shipped = _shipped_model_ids(listed)
+    for candidate in [*gateway, *candidates]:
+        if candidate in shipped and _valid_trace_optional_field("model_id", candidate):
             return candidate
     return None
 

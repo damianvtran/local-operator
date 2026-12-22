@@ -965,6 +965,43 @@ def models_dev_providers(
         return None
 
 
+def models_dev_listed_ids(*, cache_dir: Path | None = None) -> Mapping[str, frozenset[str]]:
+    """Public model IDs in the disk-only models.dev projection, without repair or fetch.
+
+    Guard uses this read-only view to accept public models that shipped after a
+    release without turning telemetry into a free-text channel: only IDs present
+    in the public catalogue can pass, and an absent or unusable cache answers an
+    empty map rather than scheduling work from the upload path.
+    """
+    try:
+        providers = _usable(peek_listing(PRICE_CATALOGUE_KEY, cache_dir=cache_dir).payload)
+    except Exception:  # noqa: BLE001 — optional public catalogue; absence fails closed
+        return {}
+    if providers is None:
+        return {}
+    listed: dict[str, frozenset[str]] = {}
+    for key, rows in providers.items():
+        if not isinstance(key, str) or not isinstance(rows, Mapping):
+            continue
+        ids = frozenset(model for model in rows if isinstance(model, str) and model)
+        if ids:
+            listed[key] = ids
+    return listed
+
+
+def models_dev_catalogue_ids(
+    provider: str,
+    *,
+    listed: Mapping[str, frozenset[str]] | None = None,
+) -> frozenset[str]:
+    """Public models.dev ids mapped to one local provider hosting."""
+    keys = _PRICE_CATALOGUE_KEYS.get(provider, ())
+    if not keys:
+        return frozenset()
+    table = listed if listed is not None else models_dev_listed_ids()
+    return frozenset().union(*(table.get(key, frozenset()) for key in keys))
+
+
 def catalogue_effort_ladder(
     provider: str,
     model_id: str,
