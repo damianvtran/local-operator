@@ -24166,6 +24166,10 @@ class Session:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
+    def owner_turn_entry(self) -> str:
+        """Host-only: the id of the row :meth:`owner_turn_witness` would judge."""
+        return self._run_owner_entry_ids[-1] if self._run_owner_entry_ids else ""
+
     def _plugin_setup_authority(
         self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
     ) -> str:
@@ -34556,6 +34560,7 @@ class Session:
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,
+            owner_turn_entry=self.owner_turn_entry,
             register_profile_action=self._profile_actions.register,
             ask_user=self._ask_user,
             # THE QUEUED-ASK DOOR (design §2.1). ``None`` on the blocking path

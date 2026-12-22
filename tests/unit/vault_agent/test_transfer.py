@@ -1108,6 +1108,30 @@ async def test_actual_session_plain_request(relay, config_dir):
 
 
 @pytest.mark.asyncio
+async def test_a_vault_share_card_uses_the_message_up_for_transfer(relay, config_dir):
+    from local_operator.harness.types import Message
+    from local_operator.session.session import _APPROVAL_RUN
+    from local_operator.vault_agent import share_consent
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    session = _session(config_dir.parent, sid=relay.runtime.session_id)
+    owner = Message.user(PLAIN)
+    session._admit_owner_turn_input(owner, input_surface="desktop")
+    session._note_run_input(owner)
+    relay.context.owner_turn_witness = session.owner_turn_witness
+    relay.context.owner_turn_entry = session.owner_turn_entry
+    origin = _APPROVAL_RUN.set((session, None))
+    try:
+        assert share_consent.spend_for_card(relay.context)
+        result = await relay.run()
+        assert result.is_error and result.details["code"] == "transfer_already_attempted"
+        assert not any(p.endswith(("/seal", "/commit", "/publish")) for p in relay.paths)
+    finally:
+        _APPROVAL_RUN.reset(origin)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_actual_session_plain_request_refuses_a_label_shortening_a_colleague(
     relay, config_dir
 ):
