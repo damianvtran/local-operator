@@ -28,11 +28,8 @@ import pytest
 from local_operator.session.errors import TurnInFlight
 from local_operator.session.goal_judge import (
     GOAL_JUDGE_FAILURES,
-    MAX_GOAL_CONTINUATIONS,
     STALLED_BREAKER_NOTICE,
     STALLED_BREAKER_REASON,
-    STALLED_CAP_NOTICE,
-    STALLED_CAP_REASON,
     goal_continuation_prompt,
 )
 from local_operator.tui.app import OperatorApp
@@ -378,24 +375,28 @@ async def test_a_stall_is_announced_once_and_names_the_breaker() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cap_stall_is_announced_once_and_names_the_cap() -> None:
-    """The other bound, in the same one-word state: the receipt must say which.
+async def test_a_goal_an_older_build_stalled_runs_until_achieved() -> None:
+    """No turn limit on this host either, and an old cap stall is not a dead end.
 
-    A goal that stopped at the continuation cap and one the judge gave up on send
-    the user to two different places, and the reason on the record is what tells
-    them apart.
+    The restored record is the one a build before 2026-12-21 left behind at 12
+    continuations. One message restarts it, and 40 CONTINUE verdicts later it is
+    still working: only ACHIEVED ends it, with no stall announced on the way.
     """
-    session = _armed([CONTINUE] * (MAX_GOAL_CONTINUATIONS + 1))
+    session = _armed([CONTINUE] * 40 + [ACHIEVED])
+    session.note_goal_judge(state="stalled", run=12, reason="stopped after 12 continuations")
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _boot_settled(pilot, app, session)
         app.post_message(TurnEnded(aborted=False, error=None))
-        await _settle(pilot, 24)
+        await settle(
+            pilot,
+            lambda: session.goal_status == "done" and not app._interaction.goal.judge_in_flight,
+            what="the goal ran until its ACHIEVED verdict",
+        )
+        assert session.prompts == [goal_continuation_prompt(GOAL)] * 40
         assert session.goal_judge is not None
-        assert session.goal_judge["state"] == "stalled"
-        assert session.goal_judge["reason"] == STALLED_CAP_REASON
-        assert len(session.prompts) == MAX_GOAL_CONTINUATIONS
-        assert _stall_notices(app) == [STALLED_CAP_NOTICE]
+        assert session.goal_judge["run"] == 40
+        assert _stall_notices(app) == []
 
 
 @pytest.mark.asyncio

@@ -154,12 +154,11 @@ def _stalled_style() -> Style:
     return Style(color=theme_mod.semantic_color(_STALLED_TOKEN))
 
 
-def judge_line(judge: dict[str, Any] | None, *, cap: int) -> Text:
+def judge_line(judge: dict[str, Any] | None) -> Text:
     """The one line that says what the judge is doing, or why it stopped.
 
-    ``run``/``cap`` are printed as a LABELLED fraction (``run 2/12``): the cap
-    is the answer to "why did it stop" whenever the cap was the bound, and a
-    bare `2/12` left the reader asking "of what" (design D7 / UX U8).
+    ``run`` is a LABELLED plain count (``run 2``) with no denominator: a goal
+    continues until it finishes, so there is no total to show it against.
     ``reason`` is printed verbatim — it is the judge's own sentence for a stall
     (see ``session/goal_judge.py``) or the model's for a mark-done — joined with
     the em dash ALONE, because ` · ` before a sentence that already opens with
@@ -172,7 +171,7 @@ def judge_line(judge: dict[str, Any] | None, *, cap: int) -> Text:
     parts = [_t(_x.goal_panel_judge_line(words=words))]
     run = judge.get("run")
     if isinstance(run, int) and run:
-        parts.append(_t(_x.goal_panel_judge_run(run=str(run), cap=str(cap))))
+        parts.append(_t(_x.goal_panel_judge_run(run=str(run))))
     line = " · ".join(parts)
     reason = str(judge.get("reason") or "").strip()
     if reason:
@@ -218,7 +217,6 @@ def build_goal_body(
     judge: dict[str, Any] | None,
     history: list[dict[str, Any]],
     width: int,
-    cap: int,
     actions: bool = True,
     max_rows: int = MAX_HISTORY_ROWS,
     history_truncated: bool = False,
@@ -281,7 +279,7 @@ def build_goal_body(
         if done:
             out.append(done_suffix, style="dim")
     out.append("\n")
-    out.append_text(judge_line(judge, cap=cap))
+    out.append_text(judge_line(judge))
     out.append("\n\n")
     out.append(_t(_x.goal_panel_settled_heading()), style="bold")
     # `none yet` is a claim about the RECORD, so it is withheld when the record
@@ -444,7 +442,6 @@ class GoalPanel(Static):
         #: Whether this terminal may act on the record at all (see ``actions``
         #: on :func:`build_goal_body`).
         self._actions = True
-        self._cap = 0
         #: Whether the WIRE dropped settled goals from the frame this record came
         #: off (``frontend_state``'s ``goal_history_truncated``). The card owes the
         #: reader that statement too: the flag had no consumer anywhere under
@@ -465,7 +462,6 @@ class GoalPanel(Static):
         status: str,
         judge: dict[str, Any] | None,
         history: list[dict[str, Any]],
-        cap: int,
         owner_record: object | None = None,
         token: str = "",
         actions: bool = True,
@@ -492,7 +488,6 @@ class GoalPanel(Static):
         self._status = status or ""
         self._judge = judge
         self._history = list(history)
-        self._cap = cap
         self._actions = actions
         self._history_truncated = bool(history_truncated)
         self.display = True
@@ -583,7 +578,6 @@ class GoalPanel(Static):
             judge=self._judge,
             history=self._history,
             width=content_width,
-            cap=self._cap,
             actions=self._actions,
             max_rows=shown,
             history_truncated=self._history_truncated,

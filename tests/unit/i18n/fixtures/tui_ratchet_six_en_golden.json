@@ -5,7 +5,7 @@
   "tui.small.goal_panel.done_suffix": "  — done",
   "tui.small.goal_panel.judge_absent": "judge: —",
   "tui.small.goal_panel.judge_line": "judge: {words}",
-  "tui.small.goal_panel.judge_run": "run {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "run {run}",
   "tui.small.goal_panel.more_settled_indent": "  … {hidden} more settled",
   "tui.small.goal_panel.more_settled": "… {hidden} more settled",
   "tui.small.network_panel.relay_checking_indent": "  relay: checking…\n",

@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "tui.small",
+  "history_sha256": "28f99b4ba3993ad13c0ebb63db31ec9c55c6f0e50bfaf9928af052441cc4d49b",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "tui.small",
+      "source_sha256": "71aafa9936256ce866050a9df13fae80ee8369b3cb52194078890333e05a273d",
+      "target_sha256": "df633cd3165c1fdfee8fa74d5e10233fef1897981b9d6f20b6fc40b544bc66e7",
+      "context_sha256": "745d3c935f828952f915089a900deefbddae87624709e20acf7c5f4c2fc233bf",
+      "translator": {
+        "agent": "coder (lopdev team; session a2886126bbc8)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team; session 9ad9b86bbe06)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Delta audit of 1 changed key: tui.small.goal_panel.judge_run drops \"/{cap}\" because a goal has no turn limit; no other wording changed. Every other tui.small key is byte-identical to base 604117814c3, whose audit was current. Auditor verdict: 0 blocker / 0 major / 0 minor / 0 nit, placeholder set {run} everywhere.",
+      "keys_reviewed": [
+        "tui.small.goal_panel.judge_run"
+      ]
+    }
+  ]
+}
