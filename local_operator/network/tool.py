@@ -813,7 +813,7 @@ def _reap_when_it_exits(process: _ReapableChild) -> None:
         held = process
         if procstate.is_windows():
             transport = getattr(held, "_transport", None)
-            popen = held if transport is None else transport.get_extra_info("subprocess")
+            popen: Any = held if transport is None else transport.get_extra_info("subprocess")
             code = popen.wait() if popen is not None else None
             if code is not None:
                 level = logging.WARNING if code else logging.INFO
