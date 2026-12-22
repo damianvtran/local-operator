@@ -436,9 +436,7 @@ def _static_export_value(node: ast.AST, env: dict[str, object]) -> object:
             "sorted",
         }:
             items = (
-                _as_export_collection(_static_export_value(node.args[0], env))
-                if node.args
-                else []
+                _as_export_collection(_static_export_value(node.args[0], env)) if node.args else []
             )
             if func.id == "frozenset":
                 return frozenset(items)
