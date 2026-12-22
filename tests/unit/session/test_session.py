@@ -1865,15 +1865,24 @@ async def test_compaction_continuation_emits_one_run_boundary(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("works", "resumed"), [(True, 12), (False, 8)])
+@pytest.mark.parametrize(
+    ("working_runs", "resumed"),
+    [
+        pytest.param(range(41), 40, id="every-run"),
+        pytest.param((), 8, id="no-run"),
+        pytest.param((0,), 8, id="opening-run-only"),
+        pytest.param((3,), 3 + 8, id="third-resume-only"),
+    ],
+)
 async def test_post_compaction_resumes_are_limited_only_while_nothing_is_done(
-    tmp_path, monkeypatch, works: bool, resumed: int
+    tmp_path, monkeypatch, working_runs: Sequence[int], resumed: int
 ):
-    """The resume cap counts resumes that did no work, not a user turn's total.
+    """The resume cap counts resumes in a row that did no work themselves.
 
-    Each run ends on a reply cut at the output limit and a compaction pass owes
-    it a resume. Twelve resumes that each execute a tool are one long job; the
-    same twelve without a tool call are the thrashing the cap exists to stop.
+    Every run ends on a reply cut at the output limit and a compaction pass owes
+    it a resume, 40 in all. Run 0 opens the user turn; run N is the Nth resume.
+    Resumes that each execute a tool are one long job. Work done earlier in the
+    turn restarts the count once and must not excuse the idle resumes after it.
     """
     executed: list[int] = []
 
@@ -1889,8 +1898,8 @@ async def test_post_compaction_resumes_are_limited_only_while_nothing_is_done(
         execute=execute,
     )
     turns: list[list[Any]] = []
-    for n in range(13):
-        if works:
+    for n in range(41):
+        if n in working_runs:
             turns.append(
                 [
                     StreamToolCallDelta(
@@ -1902,7 +1911,7 @@ async def test_post_compaction_resumes_are_limited_only_while_nothing_is_done(
         turns.append([StreamTextDelta(delta=f"part {n}"), StreamEndEvent(stop_reason="length")])
     stream = ScriptedStream(turns)
     session = make_session(tmp_path, stream, tools=[tool], yolo=True)
-    owed = 12
+    owed = 40
 
     async def fake_compact() -> None:
         nonlocal owed
@@ -1917,9 +1926,9 @@ async def test_post_compaction_resumes_are_limited_only_while_nothing_is_done(
     )
     await session.prompt("do the long job")
 
-    assert len(stream.requests) == (resumed + 1) * (2 if works else 1)
-    assert executed == (list(range(13)) if works else [])
-    assert any("ontinuation" in text for text in notices) is not works
+    assert executed == list(working_runs)
+    assert len(stream.requests) == (resumed + 1) + len(working_runs)
+    assert any("ontinuation" in text for text in notices) is (resumed < 40)
     await session.dispose()
 
 

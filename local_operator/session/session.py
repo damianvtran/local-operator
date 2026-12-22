@@ -8017,7 +8017,9 @@ class Session:
         self._project_sync_checked_turn: bool = False
         self._turn_tool_args: dict[str, dict[str, Any]] = {}
         self._turn_work_signals: int = 0
-        self._turn_executed_work: bool = False
+        # Whether the current post-compaction resume executed a tool call. Owned by
+        # ``_drain_continuation``, its only reader, which clears it per resume.
+        self._resume_executed_work: bool = False
         self._turn_todos_completed: list[str] = []
         self._turn_project_written_since_work: bool = False
         self._turn_milestone_completed_bare: bool = False
@@ -30172,7 +30174,6 @@ class Session:
         self._project_sync_checked_turn = False
         self._turn_tool_args.clear()
         self._turn_work_signals = 0
-        self._turn_executed_work = False
         self._turn_todos_completed.clear()
         self._turn_project_written_since_work = False
         self._turn_milestone_completed_bare = False
@@ -32545,7 +32546,7 @@ class Session:
                         _guard_turn_tool_calls += 1
                         self._turn_executed_tool_calls += 1
                     if is_executed_work(event.result):
-                        self._turn_executed_work = True
+                        self._resume_executed_work = True
                     if event.tool_name == "todo":
                         self._turn_todo_calls += 1
                         self._session_todo_calls += 1
@@ -33479,8 +33480,11 @@ class Session:
                 return
             message = self._continuation_queue.pop(0)
             self._reset_owed_reply_run()
+            # Per resume, not per user turn: ``_run_turn`` skips the turn-start
+            # resets, so earlier work would otherwise excuse every later resume.
+            self._resume_executed_work = False
             await self._run_turn([message], opener="continuation")
-            continuations = 0 if self._turn_executed_work else continuations + 1
+            continuations = 0 if self._resume_executed_work else continuations + 1
 
     def _spawn_background(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Route a fire-and-forget coroutine through the session task group

@@ -7328,6 +7328,7 @@ class YieldProducers:
             get_follow_up_messages=self._producer("follow-up"),
             **config,
         )
+        last: Any = None
         async for event in AgentLoop().run([Message.user("go")], context, loop_config, None):
             last = event
         assert isinstance(last, AgentEndEvent)
