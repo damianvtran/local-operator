@@ -23,6 +23,13 @@ from local_operator.tools.builtin import build_bash_tool
 ACTOR = "b0123456789c"
 
 
+class RaisingSettledJobs(AsyncJobManager):
+    """A protocol-valid manager whose optional settlement accessor fails."""
+
+    def settled_event(self, job_id: str) -> asyncio.Event:
+        raise RuntimeError("optional settlement capability failed")
+
+
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
@@ -157,6 +164,23 @@ async def test_background_creation_is_recorded_after_job_settles(
 
 
 @pytest.mark.asyncio
+async def test_raising_settled_event_does_not_turn_launch_into_tool_error(
+    home_repo: tuple[Path, Path],
+) -> None:
+    _, repo = home_repo
+    jobs = RaisingSettledJobs()
+    try:
+        result, spawned = await _run_background(repo, jobs, "mkdir late-dir; sleep 5")
+        assert result.is_error is False, result.content
+        assert result.details and result.details.get("backgrounded") is True
+        assert not spawned
+        await jobs.cancel(result.details["job_id"])
+    finally:
+        await jobs.dispose()
+        await asyncio.sleep(0.3)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_background_job_never_grants_ownership(
     home_repo: tuple[Path, Path],
 ) -> None:
@@ -179,3 +203,4 @@ async def test_cancelled_background_job_never_grants_ownership(
         assert provenance.owned_record(str(worktree), ACTOR) is None
     finally:
         await jobs.dispose()
+        await asyncio.sleep(0.3)

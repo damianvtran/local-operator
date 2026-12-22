@@ -1976,39 +1976,49 @@ def _defer_guard_creations(pending: Any, tool_context: Any, result: Any) -> bool
     job manager's settled event instead; cancelled or failed jobs still record
     only directories that exist when they settle.
     """
-    details = getattr(result, "details", None)
-    if not isinstance(details, Mapping):
-        return False
-    job_id = details.get("job_id")
-    if not details.get("backgrounded") or not isinstance(job_id, str):
-        return False
-    jobs = getattr(tool_context, "jobs", None)
-    settled_event = getattr(jobs, "settled_event", None)
-    if not callable(settled_event):
-        return False
-    event = settled_event(job_id)
-    if event.is_set():
-        _commit_guard_creations(pending, tool_context)
-        return True
-
-    async def _commit_when_settled() -> None:
-        await event.wait()
-        _commit_guard_creations(pending, tool_context)
-
-    spawn = getattr(tool_context, "spawn_background", None)
-    if callable(spawn):
-        coro = _commit_when_settled()
-        try:
-            spawn(coro)
-        except Exception:  # noqa: BLE001 — keep the ledger best-effort
-            coro.close()
-            logger.debug("background creation waiter unavailable", exc_info=True)
+    try:
+        details = getattr(result, "details", None)
+        if not isinstance(details, Mapping):
             return False
+        job_id = details.get("job_id")
+        if not details.get("backgrounded") or not isinstance(job_id, str):
+            return False
+        jobs = getattr(tool_context, "jobs", None)
+        settled_event = getattr(jobs, "settled_event", None)
+        if not callable(settled_event):
+            return False
+        event = settled_event(job_id)
+        if not isinstance(event, asyncio.Event):
+            return False
+        if event.is_set():
+            _commit_guard_creations(pending, tool_context)
+            return True
+
+        async def _commit_when_settled() -> None:
+            try:
+                await event.wait()
+            except Exception:  # noqa: BLE001 — optional wait must not break the tool
+                logger.debug("background creation waiter failed", exc_info=True)
+                return
+            _commit_guard_creations(pending, tool_context)
+
+        spawn = getattr(tool_context, "spawn_background", None)
+        if callable(spawn):
+            coro = _commit_when_settled()
+            try:
+                spawn(coro)
+            except Exception:  # noqa: BLE001 — keep the ledger best-effort
+                coro.close()
+                logger.debug("background creation waiter unavailable", exc_info=True)
+                return False
+            return True
+        task = asyncio.create_task(_commit_when_settled())
+        _GUARD_CREATION_SETTLE_TASKS.add(task)
+        task.add_done_callback(_GUARD_CREATION_SETTLE_TASKS.discard)
         return True
-    task = asyncio.create_task(_commit_when_settled())
-    _GUARD_CREATION_SETTLE_TASKS.add(task)
-    task.add_done_callback(_GUARD_CREATION_SETTLE_TASKS.discard)
-    return True
+    except Exception:  # noqa: BLE001 — optional settlement must never fail the tool
+        logger.debug("background creation deferral unavailable", exc_info=True)
+        return False
 
 
 def _plan_guard_removals(item: _PlannedCall) -> tuple[Observation, ...]:
