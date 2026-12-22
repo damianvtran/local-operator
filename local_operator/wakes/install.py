@@ -62,6 +62,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -165,6 +166,12 @@ def log_path(config_dir: Path) -> Path:
 #: supervisor still catches the next occurrence, while an idle wake-free
 #: machine pays only ~96 short-lived reads of an empty directory a day.
 SELF_HEAL_INTERVAL_S = 900
+
+#: How long a plist without ``ProcessType`` stands before a wake persist puts the
+#: key back. It is the whole bound on the tug-of-war with sessions on builds that
+#: predate the key: each of their persists may strip it, and this side answers at
+#: most once per interval, so the supervisor reloads at most twice in one.
+PROCESS_TYPE_RESTORE_S = 600
 
 
 def is_supported() -> bool:
@@ -713,14 +720,15 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
                 current = plistlib.loads(path.read_bytes())
             except Exception:  # noqa: BLE001 — an unreadable plist is a stale one
                 current = None
-        if _lacks_only_process_type(current, wanted):
-            # A PLIST THAT LACKS ONLY ``ProcessType`` IS LEFT TO THE UPDATE PATH
-            # (``refresh_plist_if_stale``). This check runs on every persist of a
-            # session with schedules, and sessions on older builds run the same
-            # check against a plist without the key. If both sides rewrote on
-            # sight, every persist would undo the other's and reload the
-            # supervisor. One side standing down bounds that to one extra reload
-            # per update, until the older sessions are gone.
+        if _lacks_only_process_type(current, wanted) and not _may_restore_process_type(
+            path, config_dir
+        ):
+            # A PLIST THAT LACKS ONLY ``ProcessType`` IS NOT REPAIRED ON SIGHT.
+            # This check runs on every persist of a session with schedules, and
+            # sessions on older builds run the same check against a plist without
+            # the key. If both sides rewrote on sight, every persist would undo
+            # the other's and reload the supervisor. See
+            # ``_may_restore_process_type`` for when this side does answer.
             current = wanted
         addressable = _launchd_is_addressable()
         if current == wanted and not addressable:
@@ -1127,6 +1135,27 @@ def _lacks_only_process_type(current: dict[str, object] | None, wanted: dict[str
     if current is None or "ProcessType" in current:
         return False
     return {**current, "ProcessType": wanted["ProcessType"]} == wanted
+
+
+def _may_restore_process_type(path: Path, store: Path) -> bool:
+    """Put ``ProcessType`` back now, on a plist that lacks only that key?
+
+    WHY NOT LEAVE IT TO THE UPDATE (measured 2026-12-22). The 16:18 update had the
+    key; at 16:48:44 a session still on 0.130.6 saved a wake and rewrote the plist
+    without it, and nothing would have restored it before the next update. Every
+    session woken meanwhile runs in launchd's throttled class, at priority 20
+    instead of 31, which neither the runtime nor its children can leave from the
+    inside. On the same builds that day, preparing a model call took p50 0.45 s and
+    p90 4.4 s in that class against 0.12 s and 0.81 s outside it.
+
+    The file's own mtime is when it was last stripped, so no second record can
+    disagree with it. An mtime in the future counts as fresh.
+    """
+    if not _launchd_is_addressable():
+        return False
+    if time.time() - path.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
+        return False
+    return not _reload_would_end_sessions(path, store)
 
 
 def _reload_would_end_sessions(path: Path, store: Path) -> bool:
