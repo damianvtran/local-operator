@@ -419,7 +419,7 @@ constants in `session/goal.py` and `session/goal_judge.py`.
 
 * **Bare `/goal` has two shapes, one per kind of host.** A terminal that OWNS the
   session opens the goal card (`tui/widgets/goal_panel.py`) and prints nothing. The
-  card shows the objective, the judge line (`judge: <state> · run <n>/12`) and the
+  card shows the objective, the judge line (`judge: <state> · run <n>`) and the
   settled list. Its two keys are `d` (done) and `c` (clear, which takes two presses
   because there is no undo). A follower, the runtime and the desktop print
   `goal_report`'s one line instead: `goal: <text> — active`,

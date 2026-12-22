@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.small",
-  "history_sha256": "818aef3cdb351bd72c7544e78323d6b2f283645ffca495203467443ec1701c25",
+  "history_sha256": "1a3b99159b9f734ad9d6804da4e401eec6f8ebdc453701f189ed9a17b7a5fd3e",
   "entries": [
     {
       "locale": "vi",
@@ -24,6 +24,30 @@
       },
       "status": "passed",
       "note": "Delta audit of 1 changed key: tui.small.goal_panel.judge_run drops \"/{cap}\" because a goal has no turn limit; no other wording changed. Every other tui.small key is byte-identical to base 604117814c3, whose audit was current. Auditor verdict: 0 blocker / 0 major / 0 minor / 0 nit, placeholder set {run} everywhere.",
+      "keys_reviewed": [
+        "tui.small.goal_panel.judge_run"
+      ]
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.small",
+      "source_sha256": "71aafa9936256ce866050a9df13fae80ee8369b3cb52194078890333e05a273d",
+      "target_sha256": "7c26bf3789bfffed07c154636c880e1e29caa2e2fcdc8f37442b017cb853d4d7",
+      "context_sha256": "745d3c935f828952f915089a900deefbddae87624709e20acf7c5f4c2fc233bf",
+      "translator": {
+        "agent": "coder (lopdev team; session a2886126bbc8)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team; session 9ad9b86bbe06)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Same audit as the previous row (session 9ad9b86bbe06), recorded again to cite its committed evidence, which takes over the tui.small byte pin from cg1. Evidence: i18n/audits/evidence/vi/tui.small/goal-run-count-9ad9b86bbe06/record.json",
       "keys_reviewed": [
         "tui.small.goal_panel.judge_run"
       ]
