@@ -96,6 +96,29 @@ TRUST_CAUTION_DISCARD_7D_S = 7 * 86400.0
 _TRUST_TIERS = frozenset({"established", "active", "new", "caution", "untrusted"})
 _PROMPT_ADDRESSED_VALUES = frozenset({"direct", "thread", "everyone", "ambient"})
 _TRUST_LEDGER_BACKFILL_META_KEY = "trust_ledger_backfill_v10"
+#: ``(index name, table and columns)`` for the per-message lookups that
+#: :meth:`Store.compute_sender_trust_tier` and its one-time backfill make once
+#: PER RECEIPT, keyed on ``(owner_key, message_id)``.
+#:
+#: WHY THEY EXIST. Neither table had an index that reached ``message_id``: the
+#: reservation primary key puts ``conversation_id`` in between, so each lookup
+#: walked every reservation of the owner, and the attempts ledger had nothing
+#: usable, so each lookup scanned the whole table. That made one tier
+#: computation (receipts x table size), 24-35 s on a 71 MB store with 30,058
+#: attempts, on the connector's single event-loop thread and once per screened
+#: message. A backlog then never finished and no agent wake was delivered for
+#: hours. ``at`` is the third attempts column because those lookups take the
+#: newest row (``ORDER BY at DESC LIMIT 1``), which the index then answers
+#: without a sort.
+#:
+#: The names are fixed: at least one live store already carries exactly these.
+_TRUST_LOOKUP_INDEXES = (
+    ("body_reservations_message", "body_reservations (owner_key, message_id)"),
+    (
+        "idx_screening_attempts_owner_message_at",
+        "screening_attempts (owner_key, message_id, at)",
+    ),
+)
 
 SCHEMA_VERSION = 8
 # V7 changes durable key contents, not the table layout. V8 adds the
@@ -3141,6 +3164,7 @@ class Store:
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
         if version == str(SCHEMA_VERSION):
+            self._ensure_trust_lookup_indexes(conn)
             return
         try:
             # Serialise the rekey and stamp. Existing legacy upgrades may
@@ -3169,6 +3193,46 @@ class Store:
             )
         except sqlite3.Error as error:
             raise StoreRefused("state_unreadable", "conversation ref migration failed") from error
+        self._ensure_trust_lookup_indexes(conn)
+
+    @staticmethod
+    def _ensure_trust_lookup_indexes(conn: sqlite3.Connection) -> None:
+        """Create :data:`_TRUST_LOOKUP_INDEXES` on any store that lacks them.
+
+        WHY HERE and not in the schema scripts: a store already stamped
+        :data:`SCHEMA_VERSION` never re-runs those, so an index added there
+        reaches fresh stores only, and the slow stores are the old ones. Every
+        open path (fresh, migrated, current) ends in :meth:`_init`, so this is
+        the single definition for all three, and it precedes the trust backfill,
+        which makes the same lookups. An index changes no row and no column, so
+        NO STAMP MOVES: an older ``lop`` sharing the file keeps opening it, and
+        SQLite maintains the index for that build's writes too.
+
+        Runs only after :meth:`_init_layout` validated the store, so both tables
+        and every indexed column are known to exist; a damaged store has already
+        refused with no DDL. Steady state is one catalog read and no write lock.
+        """
+
+        present = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        for name, target in _TRUST_LOOKUP_INDEXES:
+            if name in present:
+                continue
+            in_transaction = conn.in_transaction
+            try:
+                conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+            except sqlite3.OperationalError as error:
+                if in_transaction:
+                    # The fresh stamp or a migration is still uncommitted, and
+                    # SQLite may have rolled it back with this statement.
+                    raise StoreRefused("state_unreadable", "trust index DDL failed") from error
+                # Another process holds the write lock, or the disk is full or
+                # read-only. The index only makes answers faster, so an open
+                # that worked before this build must not start refusing for want
+                # of it; the next open tries again.
+                logger.warning("team bridge index %s not created yet: %s", name, error)
+                return
 
     @staticmethod
     def _migrate_conversation_ref_keys(conn: sqlite3.Connection) -> None:
@@ -5396,13 +5460,17 @@ class Store:
             str(row[1]) for row in conn.execute("PRAGMA table_info(body_reservations)").fetchall()
         }
         if "conversation_id" in res_cols and "mention" in res_cols:
+            # ``ORDER BY b.rowid`` is what makes the planner use
+            # ``body_reservations_message`` here: the primary-key index covers a
+            # bare ``conversation_id`` lookup, so without it SQLite prefers that
+            # index and walks every reservation of the owner per receipt.
             conn.execute(
                 "UPDATE screening_receipts SET "
                 "conversation_id = COALESCE(conversation_id, ("
                 "  SELECT b.conversation_id FROM body_reservations b "
                 "  WHERE b.owner_key = screening_receipts.owner_key "
                 "    AND b.message_id = screening_receipts.message_id "
-                "  LIMIT 1"
+                "  ORDER BY b.rowid LIMIT 1"
                 ")), "
                 "prompt_addressed = COALESCE(prompt_addressed, ("
                 "  SELECT CASE WHEN b.mention = 1 THEN 'direct' ELSE 'ambient' END "

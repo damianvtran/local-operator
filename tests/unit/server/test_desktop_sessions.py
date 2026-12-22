@@ -2385,6 +2385,18 @@ async def test_an_interrupt_on_a_warm_session_with_nothing_to_stop_is_idle(tmp_p
             assert (result["children_running"], result["background_jobs"]) == (0, 1), result
             assert owner.ops == [], "the owner was dialled for a session with nothing to stop"
 
+            # A goal between two turns streams nothing either, but it is about
+            # to take another turn, so this press has something to stop.
+            for state, ops in (("waiting", 0), ("judging", 1), ("continuing", 2)):
+                judge = {"state": state, "run": 3, "verdict": "continue", "reason": ""}
+                _publish_roster(bridge, streaming=False, jobs=[], goal_judge=judge)
+                response = await client.post(
+                    f"/v1/desktop/sessions/{sid}/interrupt", json={"request_id": str(uuid.uuid4())}
+                )
+                assert response.status_code == 200, response.text
+                assert owner.ops == ["abort"] * ops, state
+            owner.ops.clear()
+
         # Same canonical idle roster, but a dedicated Computer owner can still
         # have a pending input acquisition or an independently running worker.
         computer_id = await pool.create(str(tmp_path), shape="computer")

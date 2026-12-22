@@ -232,6 +232,50 @@ def owns_the_session(session: Any) -> bool:
     return getattr(session, "runtime_locality", "unknown") == "this-process"
 
 
+#: The states in which the goal is being worked on between turns, so a stop has
+#: something to stop even though no turn is running.
+GOAL_WORKING_STATES = frozenset({"judging", "continuing"})
+
+
+def goal_is_working(state: Any) -> bool:
+    """Whether a PUBLISHED state says the goal is moving, turn or no turn.
+
+    For a surface deciding whether a stop is worth sending: between two turns of
+    a goal nothing streams, and a surface that asked only about streaming would
+    swallow the press. The owner decides what the stop then does.
+    """
+    judge = getattr(state, "goal_judge", None)
+    return isinstance(judge, dict) and judge.get("state") in GOAL_WORKING_STATES
+
+
+def hold_for_user_stop(record: Any) -> None:
+    """The USER stopped the work: keep the goal set, and stop continuing it.
+
+    Called ONLY from the paths a person's stop arrives on, never from
+    ``Session.abort``: the harness aborts through that too (a dispose, a wall
+    budget, a loop ending its own turn), and holding there would leave a goal
+    waiting for a person who never stopped it. ``lop stop`` is not here: it has
+    its own durable hold on the session (``wakes.store.is_held``), which already
+    tells a stop from a park.
+    """
+    judge = getattr(record, "goal_judge_state", None)
+    if judge is None or not record.goal or record.goal_status not in {"", "active"}:
+        return
+    record.note_goal_judge(state="waiting", held=True)
+
+
+def release_user_stop(record: Any) -> None:
+    """The user acted again, so the goal may continue from their turn's end.
+
+    Called where their message ARRIVES rather than where its turn starts: a
+    message sent before the stop can still run after it, and that one is not the
+    user coming back.
+    """
+    judge = getattr(record, "goal_judge_state", None)
+    if judge is not None and judge.held:
+        record.note_goal_judge(held=False)
+
+
 #: Nonterminal judge records that authorize a later recovery probe.
 GOAL_REARM_STATES = frozenset({"waiting", "continuing", "judging", "stalled"})
 
@@ -466,7 +510,14 @@ class GoalJudge:
         restore fold, which mints the token as it reads the status (agent review
         round 2, MAJOR-5).
         """
-        return bool(self.goal()) and self.status() in {"", "active"} and bool(self.token())
+        return (
+            bool(self.goal())
+            and self.status() in {"", "active"}
+            and bool(self.token())
+            # A user's stop. Read here because every step asks this question: the
+            # trigger, the recovery probe, and both sides of the judge call.
+            and not self.judge_state().held
+        )
 
     async def _run(self, goal: str, token: str, *, recovering: bool) -> None:
         """One judge call plus the decision it earns — and the chain it starts.

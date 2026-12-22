@@ -12653,6 +12653,7 @@ class Session:
         verdict: str | None = None,
         reason: str | None = None,
         failures: int | None = None,
+        held: bool | None = None,
     ) -> None:
         """Journal one judge transition and publish it — the judge's only writer.
 
@@ -12673,6 +12674,8 @@ class Session:
             judge.reason = reason
         if failures is not None:
             judge.failures = int(failures)
+        if held is not None:
+            judge.held = held
         self._persist_goal_record()
         self.refresh_frontend_state()
 
@@ -15496,6 +15499,7 @@ class Session:
         # ``AudioInputUnsupported``); it is the audio door's rung-6 honest
         # error. It is cheap for every OTHER prompt: the check is one truthiness
         # test when ``audio`` is empty, which is every send but the recording.
+        arrived_at_epoch = self._abort_epoch
         # A PERSON'S PROMPT IS VISIBLE FROM HERE UNTIL IT HOLDS THE LOCK, so a
         # Team Bridge body follow-up that wins the lock first (queued on the
         # FIFO before this acquire, or across the expansion's await) yields
@@ -15602,6 +15606,11 @@ class Session:
             # live stream, a background job's peek) reaches the model before the
             # request this prompt is about to build.
             await self._flush_shape_incidents()
+            if harness_injected and self._abort_epoch != arrived_at_epoch:
+                # Only a FRESH request supersedes an interrupt. This turn was the
+                # harness's own (a goal or loop continuation) and the stop landed
+                # while it waited above, so running it would undo the stop.
+                raise RuntimeError("stopped before this continuation started")
             # A fresh user prompt supersedes any earlier interrupt request.
             self._abort_requested = False
             # ...and any earlier boundary cancel, for the same reason: the
@@ -17835,6 +17844,31 @@ class Session:
         """
         self._request_approval = handler
 
+    def _user_answered_card(self, message: CustomMessage) -> bool:
+        """Whether the USER answered this card, so a goal they stopped may go on.
+
+        The row alone cannot say. The agent's ``ask_withdraw answered_in_chat`` is
+        recorded as an ordinary user answer, and it can file words from before the
+        stop. The queue's record names the surface that answered, and ``chat`` is
+        written by that tool alone.
+
+        With no readable record the stop stays in force. A real answer always has
+        one: the queue builds the row from it, and every answer stores a surface.
+        """
+        if message.custom_type != ASK_RESPONSE_MESSAGE_TYPE:
+            return False
+        # A LATE answer counts. ``ask_answer_is_person`` leaves it out for the
+        # highlights, but the user still acted and it still opens a turn.
+        if not (ask_answer_is_person(message) or message.details.get("status") == "late"):
+            return False
+        try:
+            record = self.ask_queue().find(str(message.details.get("ask_id") or ""))
+            surface = record["answered_by"]["surface"]
+        except Exception:  # noqa: BLE001 — a failed read must not lose the delivery
+            logger.warning("could not read who answered a card; a held goal stays held")
+            return False
+        return bool(surface) and surface != "chat"
+
     async def deliver_ask_messages(self, messages: list[CustomMessage]) -> None:
         """Hand queued-ask response/timeout rows to this session (design §2.3).
 
@@ -17862,6 +17896,13 @@ class Session:
         """
         if not messages or self._disposed:
             return
+        if any(self._user_answered_card(message) for message in messages):
+            # Answering a card is the user acting, like a typed message, so a goal
+            # they stopped may go on from here. A decline, a dismissal and a
+            # deadline notice are not a request for more work and leave it held.
+            from local_operator.session.goal_judge import release_user_stop
+
+            release_user_stop(self)
         if self._is_streaming:
             for message in messages:
                 self._courtesy_wake_count += 1

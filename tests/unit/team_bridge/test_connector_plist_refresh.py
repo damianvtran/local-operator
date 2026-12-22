@@ -171,6 +171,31 @@ def test_a_stale_plist_is_rewritten_and_the_connector_reloaded(
     assert calls[2] == ("bootstrap", f"gui/{os.getuid()}", str(path)), calls
 
 
+def test_a_plist_without_the_process_type_is_repaired_on_update(
+    calls: list[tuple[str, ...]], tmp_path: Path
+) -> None:
+    """An EXISTING install must leave launchd's default throttling too.
+
+    The key's absence is the only difference from what this build writes, which
+    is exactly the plist every install before it has on disk. The reload is part
+    of the assertion: launchd reads ``ProcessType`` at bootstrap, so a rewrite
+    alone would leave the running job throttled.
+    """
+
+    store = tmp_path / "config"
+    path = tmp_path / "connector.plist"
+    rendered = connector_install.render_plist(store)
+    assert rendered["ProcessType"] == "Interactive"
+    older = {key: value for key, value in rendered.items() if key != "ProcessType"}
+    path.write_bytes(plistlib.dumps(older))
+
+    outcome = connector_install.refresh_plist_if_stale()
+
+    assert outcome.kind == "repaired", outcome
+    assert plistlib.loads(path.read_bytes())["ProcessType"] == "Interactive"
+    assert [call[0] for call in calls] == ["bootout", "print", "bootstrap", "print"], calls
+
+
 def test_a_repair_creates_the_log_parent_launchd_will_write_to(
     calls: list[tuple[str, ...]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

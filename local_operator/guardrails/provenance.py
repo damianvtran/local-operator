@@ -73,6 +73,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from local_operator.guardrails import hostpath, spawned
+from local_operator.guardrails._cwd_scope import CWD_INSPECTION
 from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.repository_reach import git_reach
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
@@ -2546,7 +2547,7 @@ _CWD_INVENTORY_TIMEOUT_S = 20.0
 #: ``cd``s into the tree less than 30 s after an inventory is not seen; that is
 #: the same window a process starting right after the probe always had, and
 #: the owning-session check (``worktree_activity``) reads the session
-#: registry fresh on every call. Failures are never cached.
+#: registry fresh on every call. No failure enters this cache.
 _CWD_INVENTORY_TTL_S = 30.0
 
 
@@ -2609,6 +2610,13 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
     fail closed.
     """
     global _cwd_inventory_cache, _cwd_inventory_error, _cwd_unreadable
+    # Classification and review rebuild the same facts. Once lsof has timed
+    # out, neither an old inventory nor a fresh retry can establish that an
+    # observed holder exited: we have no readable snapshot to compare.
+    inspection = CWD_INSPECTION.get()
+    if inspection is not None and inspection.active and inspection.timeout:
+        _cwd_inventory_error = inspection.timeout
+        return None
     getuid = getattr(os, "getuid", None)
     if getuid is None:
         _cwd_inventory_error = (
@@ -2656,7 +2664,10 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            _cwd_inventory_error = f"lsof timed out after {_CWD_INVENTORY_TIMEOUT_S:g} s"
+            reason = f"lsof timed out after {_CWD_INVENTORY_TIMEOUT_S:g} s"
+            if inspection is not None and inspection.active:
+                inspection.timeout = reason
+            _cwd_inventory_error = reason
             return None
         except (OSError, subprocess.SubprocessError) as exc:
             _cwd_inventory_error = f"lsof unavailable ({exc})"

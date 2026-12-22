@@ -498,9 +498,16 @@ class GoalJudgeState:
     #: own counter, and publishing it would invite a surface to render a number
     #: whose only meaning is internal (``stalled`` is the state it produces).
     failures: int = 0
+    #: The USER pressed stop and has not acted since. Nothing continues the goal
+    #: while it is set: not a verdict in flight, not a queued continuation, not
+    #: the recovery probe. Kept HERE because it has exactly this record's life:
+    #: it survives a restart with it, and setting, editing or clearing the goal
+    #: builds a fresh record without it. Not a wire field: surfaces show
+    #: ``waiting``. Written only through ``goal_judge.hold_for_user_stop``.
+    held: bool = False
 
     def to_wire(self) -> dict[str, Any]:
-        """The four decided keys — ``failures`` deliberately does not ride."""
+        """The four decided keys — ``failures``/``held`` deliberately do not ride."""
         return {
             "state": self.state,
             "run": int(self.run),
@@ -515,9 +522,12 @@ class GoalJudgeState:
         it is what makes the breaker survive one — a resumed session that lost
         it would hand a broken provider a fresh three strikes every boot — while
         publishing it on the frame would invite a surface to render an internal
-        count. One deliberate difference between the two documents, stated once.
+        count. ``held`` survives for the same reason (a restart is not the user
+        coming back) and is written only when set, so an ordinary record keeps
+        its shape. Two deliberate differences between the documents, stated once.
         """
-        return {**self.to_wire(), "failures": int(self.failures)}
+        payload = {**self.to_wire(), "failures": int(self.failures)}
+        return {**payload, "held": True} if self.held else payload
 
     @classmethod
     def from_payload(cls, payload: Any) -> "GoalJudgeState":
@@ -546,6 +556,7 @@ class GoalJudgeState:
             verdict=verdict if isinstance(verdict, str) else "",
             reason=reason if isinstance(reason, str) else "",
             failures=int(failures) if isinstance(failures, int) else 0,
+            held=payload.get("held") is True,
         )
 
 
