@@ -44,6 +44,7 @@ from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.teams import Team, TeamMember, TeamRegistry
+from tests.discovery_record import record_settled
 
 from .test_session import MODEL, ScriptedStream
 
@@ -599,6 +600,9 @@ async def test_phone_rebind_keeps_history_but_not_the_former_owners_identity(reg
             app._session = _tui_owner(new)
             handle.rebind()
             await daemon.request(entry.record.pid, "snapshot")
+            # The scan reads the discovery FILE, which the runtime writes from its
+            # own thread: the snapshot reply does not mean it is on disk yet.
+            await record_settled(runtime)
             await daemon._scan_once()
             assert entry.record.session_id == new.session_id
             assert entry.record.pid == live["pid"]
