@@ -1,0 +1,4 @@
+{
+  "session.loaded_install.moving": "此会话正在切换到Local Operator的当前版本。正在进行的工作会在新版本中继续。如果刚刚运行了命令，请稍后重试。",
+  "session.loaded_install.missing": "此会话运行所依据的文件已被删除，且未找到可切换到的Local Operator已安装版本。请重新安装Local Operator，然后重试。"
+}
