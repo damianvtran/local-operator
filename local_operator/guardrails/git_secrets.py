@@ -39,19 +39,19 @@ DESIGN & CONSTRAINTS
 from __future__ import annotations
 
 import fnmatch
-import glob
 import math
-import os
 import re
-import selectors
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import redaction_shapes
-from local_operator.guardrails import git_launcher
+from local_operator.guardrails import git_launcher, hostpath, native_shell
+from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach, leaves_host
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
 from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
 
@@ -666,6 +666,19 @@ def _extract_git_actions(
         if not program:
             continue
 
+        native = native_shell.shell_name(hostpath.program_name(program))
+        if native is not None:
+            run = native_shell.command_text(native, [_unquote(t) for t in _words(rest)])
+            script = native_shell.translate(
+                run.text or "", powershell=native != "cmd", cwd=cur_dir, start_in=run.start_in
+            ).script
+            actions.extend(
+                _extract_git_actions(
+                    script, cur_dir, home, depth=depth + 1, _init_dirs=pending_init_dirs
+                )
+            )
+            continue
+
         if program in ("cd", "pushd"):
             tokens = _words(rest)
             target_tok: str | None = None
@@ -969,6 +982,12 @@ def _run_git(
     """
     if not os.path.isdir(cwd):
         return None
+    try:
+        start_in = git_reach(cwd, args)
+        located = ["--git-dir", git_reach(git_dir)] if git_dir else []
+        located += ["--work-tree", hostpath.reach(work_tree)] if work_tree else []
+    except OSError:
+        return None  # ``uncheckable_repository`` has rated the command for this
     cmd = [
         "-c",
         "core.quotePath=false",
@@ -978,12 +997,9 @@ def _run_git(
         "diff.relative=false",
         "-c",
         "diff.noprefix=false",
+        *located,
+        *args,
     ]
-    if git_dir:
-        cmd.extend(["--git-dir", git_dir])
-    if work_tree:
-        cmd.extend(["--work-tree", work_tree])
-    cmd.extend(args)
 
     sub_env = dict(os.environ)
     if env:
@@ -998,7 +1014,7 @@ def _run_git(
         )
         proc = subprocess.Popen(
             cmd,
-            cwd=cwd,
+            cwd=start_in,
             env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1019,58 +1035,58 @@ def _run_git(
         ) from exc
 
     chunks: list[bytes] = []
-    total = 0
     cap = MAX_DIFF_BYTES + 1
-    truncated = False
     deadline = time.monotonic() + timeout
     stdout = proc.stdout
     assert stdout is not None
-    sel = selectors.DefaultSelector()
-    try:
-        sel.register(stdout, selectors.EVENT_READ)
-        while total < cap:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc.kill()
-                proc.wait()
-                return None
-            events = sel.select(timeout=remaining)
-            if not events:
-                proc.kill()
-                proc.wait()
-                return None
-            chunk = os.read(stdout.fileno(), min(65536, cap - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total >= cap:
-            truncated = True
-            proc.terminate()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        else:
-            remaining = max(0.05, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                return None
-    except OSError as exc:
+    unreadable: list[OSError] = []
+
+    def _read() -> None:
+        # Owns the pipe, closing included: closing it from the caller while a
+        # read is blocked could hand that read a reused descriptor.
+        total = 0
+        try:
+            with stdout:
+                while total < cap and (chunk := os.read(stdout.fileno(), min(65536, cap - total))):
+                    chunks.append(chunk)
+                    total += len(chunk)
+        except OSError as exc:
+            unreadable.append(exc)
+
+    # A thread, not ``selectors``: ``select`` accepts only sockets on Windows, so
+    # registering a pipe raised, that read as "git failed", and every commit and
+    # push there went unscanned. A blocking read behind a timed join works the
+    # same on every host.
+    reader = threading.Thread(target=_read, name="guard-git-read", daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if unreadable:
         proc.kill()
         proc.wait()
         raise _Unscannable(
             f"git's output could not be read in {cwd}",
             "Check the changes with `git status` and `git diff` there yourself, then "
             "run the command again.",
-        ) from exc
-    finally:
-        sel.close()
-        stdout.close()
+        ) from unreadable[0]
+    if reader.is_alive():
+        proc.kill()
+        proc.wait()
+        return None
+    truncated = sum(map(len, chunks)) >= cap
+    if truncated:
+        proc.terminate()
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    else:
+        try:
+            proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None
 
     if truncated and fail_on_truncation:
         return None
@@ -1300,7 +1316,9 @@ def _scan_worktree_file(
 
     if budget[0] <= 0:
         return
-    full = Path(rel_path) if os.path.isabs(rel_path) else (Path(base_dir) / rel_path)
+    if hostpath.leads_out(os.path.join(base_dir, rel_path)):
+        return
+    full = hostpath.host_file(os.path.join(base_dir, rel_path))
     try:
         if not full.is_file() or full.is_symlink():
             return
@@ -1448,7 +1466,7 @@ def _load_gitignore_rules(dir_path: str, real_root: str) -> list[_GitignoreRule]
             return []
         if not _is_within_root(gi_path, real_root):
             return []
-        with open(gi_path, "rb") as fh:
+        with open(hostpath.reach(gi_path), "rb") as fh:
             raw = fh.read(_MAX_GITIGNORE_BYTES)
     except OSError:
         return []
@@ -1683,14 +1701,16 @@ def _expand_uninitialized_pathspec(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-") or limit <= 0:
         return []
+    if hostpath.leads_out(os.path.join(base_dir, spec)):
+        return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
     if has_glob:
         pattern = spec if os.path.isabs(spec) else os.path.join(base_dir, spec)
-        for matched in sorted(glob.glob(pattern, recursive=True))[:limit]:
-            candidates.append(Path(matched))
+        for matched in sorted(hostpath.glob(pattern, recursive=True))[:limit]:
+            candidates.append(hostpath.host_file(matched))
     else:
-        target = Path(spec) if os.path.isabs(spec) else (Path(base_dir) / spec)
+        target = hostpath.host_file(os.path.join(base_dir, spec))
         if target.exists() or target.is_symlink():
             candidates.append(target)
 
@@ -1823,14 +1843,16 @@ def _expand_pathspec_targets(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-"):
         return []
+    if hostpath.leads_out(os.path.join(base_dir, spec)):
+        return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
     if has_glob:
         pattern = spec if os.path.isabs(spec) else os.path.join(base_dir, spec)
-        for matched in sorted(glob.glob(pattern, recursive=True))[:limit]:
-            candidates.append(Path(matched))
+        for matched in sorted(hostpath.glob(pattern, recursive=True))[:limit]:
+            candidates.append(hostpath.host_file(matched))
     else:
-        target = Path(spec) if os.path.isabs(spec) else (Path(base_dir) / spec)
+        target = hostpath.host_file(os.path.join(base_dir, spec))
         if target.exists():
             candidates.append(target)
 
@@ -1938,7 +1960,7 @@ def _read_remote_merge_parents(
         return []
     mh_path = mh_rel if os.path.isabs(mh_rel) else os.path.join(effective_cwd, mh_rel)
     try:
-        with open(mh_path, encoding="utf-8", errors="replace") as fh:
+        with open(hostpath.reach(mh_path), encoding="utf-8", errors="replace") as fh:
             raw_lines = fh.read(_REMOTE_MERGE_MAX_PARENTS * 128).splitlines()[
                 :_REMOTE_MERGE_MAX_PARENTS
             ]
@@ -2563,6 +2585,33 @@ def _format_unscannable_refusal(op: str, why: str, instead: str) -> str:
     )
 
 
+def uncheckable_repository(
+    command: str, *, cwd: str | None, env: Mapping[str, str] | None = None
+) -> str:
+    """Why a commit or push in ``command`` cannot be scanned, or an empty string.
+
+    Every other failed scan lets the command through, because git itself will most
+    likely fail the same way. Here it would not: Guard declines to follow the
+    repository where git goes on. So the command is rated as unresolved instead.
+    """
+    if not hostpath.active() or not cwd or "git" not in command.lower():
+        return ""
+    home = hostpath.environment(env).get("HOME") if env else None
+    for action in _extract_git_actions(command, hostpath.internal(cwd), home):
+        places = (action.repo_dir, action.git_dir, action.work_tree)
+        adds = bool(
+            action.staged_by_earlier_add_all
+            or action.staged_by_earlier_add_dot
+            or action.staged_by_earlier_add_paths
+        )
+        if any(leaves_host(p, untracked=adds) for p in places if p):
+            return (
+                f"git {action.op} in a repository that uses a network share Guard does not "
+                "open, so it can't be checked for secrets"
+            )
+    return ""
+
+
 def check_git_secret_leak(
     command: str,
     *,
@@ -2580,7 +2629,10 @@ def check_git_secret_leak(
     if not cwd:
         return None
 
-    home = env.get("HOME") if env else None
+    # Bash runs the command, so ``/c/repo``, ``C:/repo`` and ``C:\\repo`` must all
+    # reach the repository: one Guard cannot find is one it does not scan.
+    home = hostpath.environment(env).get("HOME") if env else None
+    cwd = hostpath.settled(cwd)
     actions = _extract_git_actions(command, cwd, home)
     if not actions:
         return None

@@ -33,11 +33,14 @@ from __future__ import annotations
 
 import errno
 import functools
-import os
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
+
+from local_operator import procstate
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 
 
 class GitUnreadable(OSError):
@@ -167,7 +170,9 @@ def _git_programs(path: str) -> tuple[str, ...]:
     because the ``PATH`` is the caller's here, and one match is not enough.
     """
     folders = (folder.strip('"') for folder in path.split(os.pathsep))
-    found = (shutil.which(os.path.join(f, "git")) for f in folders if os.path.isabs(f))
+    found = (
+        shutil.which(hostpath.native(os.path.join(f, "git"))) for f in folders if os.path.isabs(f)
+    )
     return tuple(dict.fromkeys(program for program in found if program))
 
 
@@ -177,8 +182,16 @@ def _git_program(env: Mapping[str, str], reading: Sequence[str]) -> str:
     The search is cached per ``PATH`` value. Nothing cached is trusted: the program
     must still be there, and is weighed against this call's folders every time.
     """
-    path = env.get("PATH", os.defpath)
     avoid = {os.path.normcase(os.path.realpath(folder)) for folder in reading}
+    if "PATH" not in env:
+        # No PATH in the caller's environment: use the one this process runs with.
+        fallback = procstate.program_on_path("git")
+        if fallback is not None:
+            folder = os.path.normcase(os.path.realpath(os.path.dirname(fallback)))
+            if folder not in avoid:
+                return fallback
+        raise GitUnreadable(errno.ENOENT, "no git on PATH")
+    path = env["PATH"]
     for _ in range(2):
         for program in _git_programs(path):
             folder = os.path.normcase(os.path.realpath(os.path.dirname(program)))
@@ -190,7 +203,7 @@ def _git_program(env: Mapping[str, str], reading: Sequence[str]) -> str:
 
 def _directory(options: Sequence[str], cwd: str | None) -> str:
     """Where git ends up for ``-C`` options given in ``cwd``."""
-    where = cwd or os.curdir
+    where = cwd or "."
     for option, value in zip(options, options[1:], strict=False):
         if option == "-C":
             where = os.path.join(where, value)
@@ -264,6 +277,25 @@ def _settings_args(settings: Sequence[str]) -> list[str]:
     return [part for setting in settings for part in ("-c", setting)]
 
 
+def _native_options(options: Sequence[str]) -> list[str]:
+    """Global options with path values in the host's spelling for ``git``."""
+    out: list[str] = []
+    index = 0
+    while index < len(options):
+        item = options[index]
+        if item in ("-C", "--git-dir", "--work-tree") and index + 1 < len(options):
+            out += [item, hostpath.native(options[index + 1])]
+            index += 2
+        elif item.startswith(("--git-dir=", "--work-tree=")):
+            name, _, value = item.partition("=")
+            out.append(f"{name}={hostpath.native(value)}")
+            index += 1
+        else:
+            out.append(item)
+            index += 1
+    return out
+
+
 class _Repository(NamedTuple):
     """Where a settings read runs: the same place as the command it precedes."""
 
@@ -276,8 +308,13 @@ class _Repository(NamedTuple):
     def read(self, *args: str) -> tuple[int, str]:
         try:
             done = subprocess.run(
-                [self.program, *_settings_args(_SETTINGS), *self.options, *args],
-                cwd=self.cwd,
+                [
+                    self.program,
+                    *_settings_args(_SETTINGS),
+                    *_native_options(self.options),
+                    *args,
+                ],
+                cwd=None if self.cwd is None else hostpath.native(self.cwd),
                 env=dict(self.env),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -430,7 +467,7 @@ def prepare(
     options, subcommand, rest = _split(args)
     remote = subcommand in _REMOTE_COMMANDS
     env = _environment(base, remote=remote, keep_location=keep_location)
-    program = _git_program(env, [os.curdir, _directory(options, cwd)])
+    program = _git_program(env, [".", _directory(options, cwd)])
     settings = [*_SETTINGS, *(_REMOTE_SETTINGS if remote else ())]
     env_settings: list[tuple[str, str]] = []
     if _uses_drivers(subcommand, rest):
@@ -456,7 +493,7 @@ def prepare(
             env[f"GIT_CONFIG_KEY_{index}"] = key
             env[f"GIT_CONFIG_VALUE_{index}"] = value
     # The caller's own ``-c`` come after ours and therefore still win.
-    argv = [program, *_settings_args(settings), *options, subcommand]
+    argv = [program, *_settings_args(settings), *_native_options(options), subcommand]
     return [*argv, *_FLAGS.get(subcommand, ()), *rest], env
 
 
@@ -470,4 +507,5 @@ def run(
 ) -> subprocess.CompletedProcess[Any]:
     """``subprocess.run`` for ``git <args>``, through :func:`prepare`."""
     argv, env = prepare(args, cwd=cwd, base=base, timeout=timeout)
-    return subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, **kwargs)
+    run_cwd = None if cwd is None else hostpath.native(cwd)
+    return subprocess.run(argv, cwd=run_cwd, env=env, timeout=timeout, **kwargs)

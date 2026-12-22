@@ -247,6 +247,15 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Unlinks only the .lop-spawn-stamp-* mkstemp FILE this call just created in the "
         "temp dir; unlink rejects directories.",
     ),
+    # Guard's Windows ``os`` facade. It decides nothing about WHAT to remove: a
+    # guard module that calls ``os.remove(x)`` is scanned at its own call site,
+    # and this forwards the same call with the path spelled for Win32.
+    (
+        "local_operator/guardrails/hostpath.py::WindowsOS.remove",
+        "<path>.remove",
+        "Forwards os.remove for guard modules on Windows with the path respelled; the "
+        "deciding call site is scanned itself, and remove rejects directories.",
+    ),
     # Build output is the one `lop disk reclaim` category the module deletes
     # itself: no tool owns the removal of a `target`/`.next`/`build`/`dist`
     # tree, and the module docstring documents the single guarded remover that

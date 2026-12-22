@@ -71,12 +71,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +213,7 @@ def session_tree(state_root: str | os.PathLike[str], session_id: str) -> list[st
         return []
     from local_operator.guardrails.provenance import legacy_lineage_cutoff, read_lineage
 
-    sessions = Path(state_root) / "sessions"
+    sessions = hostpath.host_file(state_root) / "sessions"
     cutoff = legacy_lineage_cutoff(state_root)
     registry: dict[str, list[str]] = {}
     for child, row in read_lineage(state_root).items():
@@ -492,7 +494,7 @@ def _b1(ev: Evidence, anchor: str, env: Mapping[str, str], *, worktree: bool = F
         return False
     from local_operator.guardrails.resolve import resolve_command
 
-    home = env.get("HOME") or os.path.expanduser("~")
+    home = hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
     try:
         res = resolve_command(ev.command, cwd=None, env=env, home=home)
     except Exception:  # noqa: BLE001
@@ -545,7 +547,7 @@ def _made_link(ev: Evidence, link: str, env: Mapping[str, str]) -> bool:
     birth = getattr(st, "st_birthtime", None)
     if not _in_window(float(birth) if birth is not None else float(st.st_ctime), ev):
         return False
-    home = env.get("HOME") or os.path.expanduser("~")
+    home = hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
     try:
         res = resolve_command(ev.command, cwd=None, env=env, home=home)
     except Exception:  # noqa: BLE001
@@ -575,7 +577,7 @@ def _vouches_for_clone(ev: Evidence, repo: str, env: Mapping[str, str]) -> bool:
     from local_operator.guardrails.provenance import clone_state
     from local_operator.guardrails.resolve import resolve_command
 
-    home = env.get("HOME") or os.path.expanduser("~")
+    home = hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
     try:
         res = resolve_command(ev.command, cwd=None, env=env, home=home)
     except Exception:  # noqa: BLE001
@@ -749,8 +751,8 @@ def _git_below(real: str) -> bool:
 def _names_full_path(output: str, anchor: str, env: Mapping[str, str]) -> bool:
     if not output:
         return False
-    home = (env.get("HOME") or os.path.expanduser("~")).rstrip("/")
-    spellings = {anchor}
+    home = hostpath.internal(env.get("HOME") or os.path.expanduser("~")).rstrip("/")
+    spellings = hostpath.spellings(anchor)
     if anchor.startswith(home + "/"):
         spellings.add("~" + anchor[len(home) :])
     return any(
@@ -848,7 +850,7 @@ def gather(
     try:
         from local_operator.paths import config_dir
 
-        root = Path(state_root) if state_root is not None else config_dir()
+        root = hostpath.host_file(state_root) if state_root is not None else config_dir()
         stop = list(stop)
         # A transcript last written before the OLDEST candidate directory was
         # born cannot hold the call that created it: skip reading it.

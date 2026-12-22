@@ -86,6 +86,8 @@ _HARMLESS: dict[str, str] = {
     # unqualified id already falls back to the creating user, so an inherited
     # value changes which principal a task NAMES, and the task arm refuses a
     # store outside the real profile long before it can register one.
+    "COMPUTERNAME": "this machine's own name, so Guard reads \\\\NAME\\C$ as drive C; compared as "
+    "text on Windows only, never opened or contacted",
     "USERNAME": "current-user identity for the task logon trigger / portal account key",
     "USERDOMAIN": "current-user domain, same as USERNAME; best-effort, falls back to the creator",
     # `settings_io._looks_executable` on Windows: does a bare path resolve to a

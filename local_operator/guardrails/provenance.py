@@ -58,7 +58,6 @@ import itertools
 import json
 import logging
 import math
-import os
 import re
 import signal
 import sqlite3
@@ -73,8 +72,10 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from local_operator import procstate
-from local_operator.guardrails import git_launcher, spawned
+from local_operator.guardrails import git_launcher, hostpath, spawned
 from local_operator.guardrails._cwd_scope import CWD_INSPECTION
+from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
@@ -199,7 +200,7 @@ def _is_read_only_proposition(text: str) -> bool:
     """True when ``text`` describes a read/inspect-only action, never a mutation."""
     if _READ_ONLY_ASK_RE.search(text):
         return True
-    prose = _PATHISH.sub(" ", text)
+    prose = _PATHISH.sub(" ", hostpath.prose(text))
     return bool(_READ_VERB_RE.search(prose)) and not _MUTATING_VERB_RE.search(prose)
 
 
@@ -228,7 +229,7 @@ _HUMAN_ORIGINS = frozenset({"fork"})
 def lineage_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     from local_operator.paths import config_dir
 
-    root = Path(state_root) if state_root is not None else config_dir()
+    root = hostpath.host_file(state_root) if state_root is not None else config_dir()
     return root / LEDGER_DIRNAME / LINEAGE_FILENAME
 
 
@@ -243,9 +244,8 @@ def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
 
     before = None
     if sys.platform == "win32":
-        import msvcrt
-
         import _winapi
+        import msvcrt
 
         # OPEN_REPARSE_POINT opens the link itself, not its target. fstat below
         # must check the attribute: a reparse handle can report S_IFREG.
@@ -253,7 +253,7 @@ def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
         share_read_write_delete = 0x7
         open_reparse_point = 0x00200000
         handle = _winapi.CreateFile(
-            os.fspath(path),
+            hostpath.reach(os.fspath(path), follow=False),
             _winapi.GENERIC_READ,
             share_read_write_delete,
             _winapi.NULL,
@@ -406,7 +406,7 @@ def guard_live_at() -> float | None:
         entries = []
     for entry in entries:
         try:
-            if not any(Path(entry.path).glob(_GUARD_MODULE_GLOB)):
+            if not any(hostpath.host_file(entry.path).glob(_GUARD_MODULE_GLOB)):
                 continue
             st = entry.stat(follow_symlinks=False)
         except OSError:
@@ -490,7 +490,7 @@ def read_lineage(
 def ledger_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     from local_operator.paths import config_dir
 
-    root = Path(state_root) if state_root is not None else config_dir()
+    root = hostpath.host_file(state_root) if state_root is not None else config_dir()
     return root / LEDGER_DIRNAME / LEDGER_FILENAME
 
 
@@ -627,6 +627,9 @@ def _read_records(
       That never matches by itself, but the good ``dev``/``ino`` must survive
       so a worktree's ``.git`` witness is still asked. Voiding them dropped
       another session's hold on its live worktree (review M1, PR #5604).
+
+    Rows hold the HOST's spelling of a path (other packages read them, and
+    ``_stat`` must reach the file); the record handed out holds Guard's.
     """
     records: list[tuple[str, CreationRecord]] = []
     for (
@@ -650,10 +653,44 @@ def _read_records(
         except sqlite3.DataError:
             logger.debug("guardrail ledger row for %s has a damaged stamp", path)
             stamp = None
+        path = hostpath.internal(path)
         records.append(
             (owner, CreationRecord(path, dev, ino, created_at, creator, kind, command, stamp))
         )
     return records
+
+
+def _real(path: str) -> str:
+    """``path`` resolved, as the ledger functions compare it."""
+    return hostpath.internal(os.path.realpath(hostpath.native(path)))
+
+
+def _gitfile(path: str) -> str:
+    """``<path>/.git``, as the ledger functions compare it."""
+    return hostpath.internal(os.path.join(path, ".git"))
+
+
+def _stat(path: str) -> os.stat_result:
+    return os.stat(hostpath.native(path))
+
+
+def _lstat(path: str) -> os.stat_result:
+    return os.lstat(hostpath.native(path))
+
+
+def _path_column(*paths: str) -> str:
+    """The ``path`` column, as SQL that finds the rows for ``paths``.
+
+    Guard folds the server and share of a network path, which Windows compares
+    without case, but a row holds whatever case it was written with. The index
+    is on exact text, so only a lookup on a share pays for the scan.
+    """
+    return "path COLLATE NOCASE" if any(map(hostpath.on_share, paths)) else "path"
+
+
+def _ledger_sep() -> str:
+    """The separator of the paths ledger ROWS hold, for range scans over them."""
+    return getattr(os, "host_sep", os.sep)
 
 
 _SCHEMA = (
@@ -711,12 +748,16 @@ def write_records(
     command: str,
     state_root: str | os.PathLike[str] | None = None,
 ) -> list[str]:
-    """Record ``(realpath, kind)`` entries for every owner; returns what was written."""
+    """Record ``(realpath, kind)`` entries for every owner; returns what was written.
+
+    Written, and returned, in the host's spelling (:func:`_read_records`).
+    """
     owners = [o for o in dict.fromkeys(owners) if o]
     rows: list[tuple[Any, ...]] = []
     written: list[str] = []
     now = time.time()
     for path, kind in entries:
+        path = hostpath.native(path)
         try:
             # A link row identifies the link ENTRY, so it is lstat'ed: its
             # pointee may be an old directory nobody here made.
@@ -807,20 +848,23 @@ def owned_record(
     if not session_id or not path:
         return None
     try:
-        real = os.path.realpath(path)
+        real = _real(path)
         prefixes = _covering_paths(real)
         # Family lookup is path-bounded, unlike the caller-only ledger scan on
         # main. Include each covering directory's .git companion so a root
         # ctime change keeps #3987's generation proof available on Linux.
-        prefixes += [os.path.join(prefix, ".git") for prefix in prefixes]
+        prefixes += [_gitfile(prefix) for prefix in prefixes]
         conn = _connect(ledger_path(state_root), create=False)
         if conn is None:
             return None
         try:
             rows = _read_records(
                 conn,
-                _RECORD_SELECT + " WHERE path IN (" + ",".join("?" * len(prefixes)) + ")",
-                prefixes,
+                _RECORD_SELECT
+                + f" WHERE {_path_column(real)} IN ("
+                + ",".join("?" * len(prefixes))
+                + ")",
+                [hostpath.native(prefix) for prefix in prefixes],
             )
         finally:
             conn.close()
@@ -855,7 +899,7 @@ def owned_record(
         if not (real == rec.path or real.startswith(rec.path.rstrip("/") + "/")):
             continue
         try:
-            st = os.stat(rec.path)
+            st = _stat(rec.path)
         except OSError:
             continue
         if (st.st_dev, st.st_ino) != (rec.dev, rec.ino):
@@ -907,13 +951,17 @@ def exact_record(
     if not session_id or not path:
         return None
     try:
-        real = os.path.realpath(path)
-        gitfile = os.path.join(real, ".git")
+        real = _real(path)
+        gitfile = _gitfile(real)
         conn = _connect(ledger_path(state_root), create=False)
         if conn is None:
             return None
         try:
-            rows = _read_records(conn, _RECORD_SELECT + " WHERE path IN (?, ?)", (real, gitfile))
+            rows = _read_records(
+                conn,
+                _RECORD_SELECT + f" WHERE {_path_column(real)} IN (?, ?)",
+                (hostpath.native(real), hostpath.native(gitfile)),
+            )
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
@@ -944,7 +992,7 @@ def exact_record(
                 continue
         try:
             if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
-                st = os.lstat(gitfile)
+                st = _lstat(gitfile)
                 if stat.S_ISREG(st.st_mode) and rec.stamp is not None:
                     if (st.st_dev, st.st_ino, creation_stamp(st)) == (
                         rec.dev,
@@ -953,7 +1001,7 @@ def exact_record(
                     ):
                         return rec
             elif rec.path == real and rec.kind not in ("symlink", WORKTREE_GITFILE_KIND):
-                st = os.stat(real)
+                st = _stat(real)
                 if (st.st_dev, st.st_ino) != (rec.dev, rec.ino):
                     continue
                 if not worktree_generation and rec.stamp is not None:
@@ -1068,7 +1116,8 @@ def _foreign_query(paths: Iterable[str]) -> tuple[str, list[str]]:
     ranges: list[str] = []
     path_max = _path_max()
     for real in paths:
-        ends = [1] if real.startswith("/") else []  # "/" itself
+        # "/" itself, which on Windows is no directory a row could name.
+        ends = [1] if real.startswith("/") and not hostpath.active() else []
         ends += [i for i, ch in enumerate(real) if ch == "/" and 0 < i <= path_max]
         if len(real) <= path_max:
             ends.append(len(real))
@@ -1076,19 +1125,22 @@ def _foreign_query(paths: Iterable[str]) -> tuple[str, list[str]]:
         for end in dict.fromkeys(ends):
             if kept >= _MAX_ANCESTORS:
                 break
-            if _bindable(node := real[:end]):
+            if _bindable(node := hostpath.native(real[:end])):
                 ancestors[node] = None
                 kept += 1
-        prefix = real.rstrip("/") + "/"
+        # The range bounds follow the separator the ROWS use.
+        sep = _ledger_sep()
+        prefix = hostpath.native(real).rstrip(sep) + sep
         # Rows under the target: only when the target itself was bound (not
         # past PATH_MAX or the cap, and encodable), so beyond the bound means
         # no foreign info for the whole subtree, consistently.
-        if real in ancestors:
-            ranges += [prefix, prefix[:-1] + "0"]
+        if hostpath.native(real) in ancestors:
+            ranges += [prefix, prefix[:-1] + chr(ord(sep) + 1)]
+    column = _path_column(*ancestors)
     clauses = []
     if ancestors:
-        clauses.append(f"path IN ({','.join('?' * len(ancestors))})")
-    clauses += ["(path >= ? AND path < ?)"] * (len(ranges) // 2)
+        clauses.append(f"{column} IN ({','.join('?' * len(ancestors))})")
+    clauses += [f"({column} >= ? AND {column} < ?)"] * (len(ranges) // 2)
     sql = (
         _RECORD_SELECT + " WHERE kind NOT IN ('symlink', 'worktree-gitfile')"
         f" AND ({' OR '.join(clauses) or '0'})"
@@ -1198,7 +1250,7 @@ class ForeignCreations:
     def _live(self, path: str) -> tuple[int, int, int] | None:
         if path not in self._identity:
             try:
-                st = os.stat(path)
+                st = _stat(path)
             except OSError:
                 self._identity[path] = None
             else:
@@ -1234,12 +1286,12 @@ class ForeignCreations:
         """
         if rec.kind != "worktree":
             return False
-        gitfile = os.path.join(rec.path, ".git")
+        gitfile = _gitfile(rec.path)
         try:
             companions = _read_records(
                 conn,
-                _RECORD_SELECT + " WHERE path = ? AND kind = ? AND owner = ?",
-                (gitfile, WORKTREE_GITFILE_KIND, owner),
+                _RECORD_SELECT + f" WHERE {_path_column(gitfile)} = ? AND kind = ? AND owner = ?",
+                (hostpath.native(gitfile), WORKTREE_GITFILE_KIND, owner),
             )
         except (sqlite3.Error, ValueError):
             return False
@@ -1290,14 +1342,14 @@ class ForeignCreations:
         if kinds != {"worktree"} or os.path.basename(clean) != ".worktrees":
             return False
         try:
-            st = os.lstat(clean)
+            st = _lstat(clean)
         except (OSError, ValueError):
             return False
         if not stat.S_ISDIR(st.st_mode):
             return False
-        git_entry = os.path.join(clean, ".git")
+        git_entry = _gitfile(clean)
         try:
-            os.lstat(git_entry)
+            _lstat(git_entry)
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -1308,8 +1360,8 @@ class ForeignCreations:
             return False
         try:
             row = conn.execute(
-                "SELECT 1 FROM created WHERE path = ? AND kind = ? LIMIT 1",
-                (git_entry, WORKTREE_GITFILE_KIND),
+                f"SELECT 1 FROM created WHERE {_path_column(git_entry)} = ? AND kind = ? LIMIT 1",
+                (hostpath.native(git_entry), WORKTREE_GITFILE_KIND),
             ).fetchone()
         except (sqlite3.Error, ValueError):
             return False
@@ -1325,7 +1377,7 @@ class ForeignCreations:
         dereferencing into the pointee.
         """
         resolve = os.path.realpath if follow_symlinks else link_path
-        reals = sorted({resolve(p).rstrip("/") or "/" for p in paths if p})
+        reals = sorted({hostpath.internal(resolve(p)).rstrip("/") or "/" for p in paths if p})
         live = self._live_rows(reals)
         if live is None:
             return None
@@ -1375,7 +1427,7 @@ class ForeignCreations:
         that creator's finished work, already covered by the proof, so they
         do not object. Unreadable ledger: ``None`` (as :meth:`match`).
         """
-        real = os.path.realpath(root).rstrip("/") or "/"
+        real = _real(root).rstrip("/") or "/"
         live = self._live_rows([real])
         if live is None:
             if strict:
@@ -1463,10 +1515,10 @@ def _gitfile_generation_holds(rec: CreationRecord, gitfiles: Mapping[str, Creati
     """
     if rec.kind != "worktree":
         return False
-    gitfile = os.path.join(rec.path, ".git")
+    gitfile = _gitfile(rec.path)
     companion = gitfiles.get(gitfile)
     try:
-        st = os.lstat(gitfile)
+        st = _lstat(gitfile)
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
@@ -1479,6 +1531,12 @@ def _gitfile_generation_holds(rec: CreationRecord, gitfiles: Mapping[str, Creati
         ) == (companion.dev, companion.ino, companion.stamp)
     return _gitfile_predates_row(rec, gitfile, st)
 
+
+#: ``created_at`` is a float of seconds, some 240 ns coarse at today's dates, so a
+#: row can read as just older than a file whose clock tick it shares (Windows
+#: ticks are coarse enough for that to happen half the time). Only rounding is
+#: forgiven: replacing a file takes far longer than this.
+_ROW_TIME_ROUNDING_NS = 1_000
 
 #: How much of a ``.git`` file is read to confirm it is a gitdir pointer.
 _GITFILE_READ_MAX = 4096
@@ -1517,10 +1575,15 @@ def _gitfile_predates_row(rec: CreationRecord, gitfile: str, st: os.stat_result)
     ``.git`` look older; that needs root, which this guard does not defend
     against.
     """
-    if st.st_dev != rec.dev or st.st_ctime_ns > int(rec.created_at * 1_000_000_000):
+    written = st.st_ctime_ns
+    if hostpath.active():
+        # Windows reports the CREATION time here, and NTFS hands a file made in
+        # place of one just deleted the old file's. Its last write is its own.
+        written = max(written, st.st_mtime_ns)
+    if st.st_dev != rec.dev or written > int(rec.created_at * 1e9) + _ROW_TIME_ROUNDING_NS:
         return False
     try:
-        with open(gitfile, "rb") as fh:
+        with open(hostpath.reach(gitfile), "rb") as fh:
             head = fh.read(_GITFILE_READ_MAX)
     except OSError:
         return False
@@ -1531,12 +1594,12 @@ def link_path(path: str) -> str:
     """The canonical path of the link ENTRY at ``path``: its parent resolved, its
     own last component kept, so the link itself is never followed."""
     parent, name = os.path.split(os.path.abspath(path))
-    return os.path.join(os.path.realpath(parent), name)
+    return hostpath.internal(os.path.join(os.path.realpath(parent), name))
 
 
 def _link_identity(path: str) -> tuple[int, int, int] | None:
     try:
-        st = os.lstat(path)
+        st = _lstat(path)
     except OSError:
         return None
     return (st.st_dev, st.st_ino, creation_stamp(st))
@@ -1572,8 +1635,9 @@ def owned_link(
         try:
             rows = _read_records(
                 conn,
-                _RECORD_SELECT + " WHERE owner = ? AND path = ? AND kind = 'symlink'",
-                (session_id, canonical),
+                _RECORD_SELECT
+                + f" WHERE owner = ? AND {_path_column(canonical)} = ? AND kind = 'symlink'",
+                (session_id, hostpath.native(canonical)),
             )
         finally:
             conn.close()
@@ -1689,7 +1753,10 @@ def _foreign_inside(
         if conn is None:
             return False
         try:
-            rows = conn.execute("SELECT path, owner, creator FROM created").fetchall()
+            rows = [
+                (hostpath.internal(p), o, c)
+                for p, o, c in conn.execute("SELECT path, owner, creator FROM created")
+            ]
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
@@ -1713,7 +1780,7 @@ def _foreign_inside(
     while stack:
         directory, depth = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            entries = list(os.scandir(hostpath.native(directory)))
         except OSError:
             continue
         seen += len(entries)
@@ -1722,7 +1789,7 @@ def _foreign_inside(
             return _foreign_repository_below(real, own)
         for entry in entries:
             if entry.name == ".git":
-                if os.path.realpath(directory) not in own:
+                if _real(directory) not in own:
                     return True
                 continue
             if depth < _WALK_DEPTH and entry.is_dir(follow_symlinks=False):
@@ -1758,14 +1825,14 @@ def _foreign_repository_below(real: str, own: set[str]) -> bool:
     while stack:
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = list(os.scandir(hostpath.native(current)))
         except OSError:
             return True
         seen += len(entries)
         if seen > _MERGED_WALK_ENTRIES:
             return True
         names = {child.name.casefold() for child in entries}
-        if (".git" in names or bare_markers <= names) and os.path.realpath(current) not in own:
+        if (".git" in names or bare_markers <= names) and _real(current) not in own:
             return True
         for child in entries:
             if child.name.casefold() == ".git":
@@ -1830,7 +1897,7 @@ def plan_creations(
                 pending.exact.append((created.kind, created.path, top))
         elif created.parent and created.pattern:
             before = frozenset(
-                _glob.glob(os.path.join(_glob.escape(created.parent), created.pattern))
+                hostpath.glob(os.path.join(_glob.escape(created.parent), created.pattern))
             )
             pending.patterned.append((created.parent, created.pattern, before))
     return pending or None
@@ -1847,7 +1914,8 @@ def _recordable(
     )
 
     prot = _protected(env, scratchpad, session_id)
-    if real == "/":
+    real = hostpath.internal(real)
+    if hostpath.is_root(real):
         return False
     roots = [
         *prot.homes,
@@ -1877,6 +1945,7 @@ def commit_creations(
     try:
         entries: list[tuple[str, str]] = []
         for kind, path, top in pending.exact:
+            path, top = hostpath.native(path), hostpath.native(top)
             if not os.path.isdir(path) or not os.path.isdir(top):
                 continue
             entries.append((os.path.realpath(top), kind))
@@ -1893,7 +1962,7 @@ def commit_creations(
                     (os.path.join(os.path.realpath(path), ".git"), WORKTREE_GITFILE_KIND)
                 )
         for parent, pattern, before in pending.patterned:
-            now = _glob.glob(os.path.join(_glob.escape(parent), pattern))
+            now = hostpath.glob(os.path.join(_glob.escape(parent), pattern))
             for match in now:
                 if match not in before and os.path.isdir(match):
                     entries.append((os.path.realpath(match), "mktemp"))
@@ -1949,7 +2018,7 @@ def _git_proc(
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         return git_launcher.run(
-            ["-C", cwd, *args],
+            ["-C", git_reach(cwd, args), *args],
             base=_env_without_git(),
             capture_output=True,
             text=True,
@@ -3234,7 +3303,7 @@ def worktree_state(
         return "unknown"
     if interrupted_cleanup or delegated_deletions:
         top = _git(["rev-parse", "--show-toplevel"], real)
-        if not top or top.rstrip("\n") != real:
+        if not top or hostpath.internal(top.rstrip("\n")) != real:
             return "unknown"
     dirs = _git(["rev-parse", "--absolute-git-dir", "--git-common-dir"], real)
     if dirs is None:
@@ -3247,7 +3316,7 @@ def worktree_state(
     if git_dir == common or os.path.dirname(git_dir) != os.path.join(common, "worktrees"):
         return "not-linked"
     try:
-        with open(os.path.join(git_dir, "gitdir"), encoding="utf-8") as fh:
+        with open(hostpath.reach(os.path.join(git_dir, "gitdir")), encoding="utf-8") as fh:
             back = fh.read().strip()
     except (OSError, UnicodeError):
         return "unknown" if interrupted_cleanup or delegated_deletions else "not-linked"
@@ -3314,7 +3383,7 @@ def worktree_state(
         )
     stale_initializing = False
     try:
-        with open(lock, encoding="utf-8") as fh:
+        with open(hostpath.reach(lock), encoding="utf-8") as fh:
             reason = fh.read().strip()
         # One hour is the operator's explicit stale-add policy, not a measured
         # probe timeout. Never unlock or mutate this record from the guard.
@@ -3458,7 +3527,7 @@ def _cleanup_registration(
     args = ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]
     if root is not None:
         args.append("--show-toplevel")
-    lines = (_git(args, path) or "").splitlines()
+    lines = [hostpath.internal(ln) for ln in (_git(args, path) or "").splitlines()]
     if os.path.realpath(path) != path or len(lines) != (3 if root is not None else 2):
         return None
     git_dir, common = lines[:2]
@@ -3468,7 +3537,7 @@ def _cleanup_registration(
         if os.path.realpath(git_dir) != git_dir:
             return None
         primary = _git(["rev-parse", "--absolute-git-dir", "--show-toplevel"], root)
-        if (primary or "").splitlines() != [common, root]:
+        if [hostpath.internal(ln) for ln in (primary or "").splitlines()] != [common, root]:
             return None
     if os.path.dirname(git_dir) != os.path.join(common, "worktrees"):
         return None
@@ -3486,7 +3555,7 @@ def _cleanup_registration(
             if not (stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)):
                 return None
             items.append((name, st.st_dev, st.st_ino, creation_stamp(st)))
-        with open(back, encoding="utf-8") as fh:
+        with open(hostpath.reach(back), encoding="utf-8") as fh:
             if os.path.realpath(os.path.join(git_dir, fh.read().rstrip("\n"))) != dotgit:
                 return None
         if root is not None:
@@ -3659,6 +3728,7 @@ def _shared_dependencies_link(
     common = (_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], real) or "").rstrip(
         "\n"
     )
+    common = hostpath.internal(common)
     if common != os.path.join(root, ".git") or os.path.realpath(root) != root:
         return False
     try:
@@ -3939,7 +4009,7 @@ def _self_ignore_file(path: str) -> bool:
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode) or os.path.getsize(path) > 4096:
             return False
-        with open(path, "rb") as fh:
+        with open(hostpath.reach(path), "rb") as fh:
             lines = [ln.strip() for ln in fh.read().splitlines()]
     except OSError:
         return False
@@ -4014,7 +4084,7 @@ def _tool_shaped_cache(physical: str, name: str) -> bool:
                 continue
         elif name == ".pytest_cache" and is_file and child.name == "README.md":
             try:
-                with open(child.path, "rb") as fh:
+                with open(hostpath.reach(child.path), "rb") as fh:
                     if fh.read(len(_PYTEST_README_HEAD)) == _PYTEST_README_HEAD:
                         continue
             except OSError:
@@ -4858,7 +4928,7 @@ def _tracked_python_cache(key: str, sources: set[str]) -> bool:
 
 
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
-    tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    tracked_dirs = {hostpath.internal(os.fspath(p)) for name in tracked for p in Path(name).parents}
     required_packages: set[str] = set()
     pending_bins: set[str] = set()
     package_dirs: set[str] = set()
@@ -5641,13 +5711,13 @@ def _common_dir(root: str) -> str | None:
             return os.path.realpath(dotgit)
         if not stat.S_ISREG(mode):
             return None
-        with open(dotgit, encoding="utf-8") as fh:
+        with open(hostpath.reach(dotgit), encoding="utf-8") as fh:
             first = fh.readline().strip()
         if not first.startswith("gitdir:"):
             return None
         git_dir = os.path.join(root, first[len("gitdir:") :].strip())
         try:
-            with open(os.path.join(git_dir, "commondir"), encoding="utf-8") as fh:
+            with open(hostpath.reach(os.path.join(git_dir, "commondir")), encoding="utf-8") as fh:
                 return os.path.realpath(os.path.join(git_dir, fh.read().strip()))
         except FileNotFoundError:
             return os.path.realpath(git_dir)
@@ -5665,7 +5735,7 @@ def _registered_worktrees(common: str) -> list[str]:
         return roots
     for entry in entries:
         try:
-            with open(os.path.join(entry.path, "gitdir"), encoding="utf-8") as fh:
+            with open(hostpath.reach(os.path.join(entry.path, "gitdir")), encoding="utf-8") as fh:
                 back = fh.read().strip()
         except (OSError, UnicodeError):
             continue
@@ -5835,15 +5905,17 @@ def recorded_creators(
     session's ``owned_record`` cannot say. Display only, never ownership.
     """
     try:
-        real = os.path.realpath(path)
+        real = _real(path)
         conn = _connect(ledger_path(state_root), create=False)
         if conn is None:
             return []
         try:
-            st = os.stat(real)
+            st = _stat(real)
             stamp = creation_stamp(st)
             creators = set()
-            rows = _read_records(conn, _RECORD_SELECT + " WHERE path = ?", (real,))
+            rows = _read_records(
+                conn, _RECORD_SELECT + f" WHERE {_path_column(real)} = ?", (hostpath.native(real),)
+            )
             for owner, rec in rows:
                 if (rec.dev, rec.ino) == (st.st_dev, st.st_ino) and (
                     rec.stamp == stamp
@@ -5860,7 +5932,11 @@ def recorded_creators(
 def recorded_descendant_paths(
     roots: Iterable[str], *, state_root: Path | None = None, limit: int
 ) -> list[str]:
-    """Read a bounded index prefix; callers still verify each directory generation."""
+    """Read a bounded index prefix; callers still verify each directory generation.
+
+    ``roots`` and the answer are in the host's spelling, as the rows are.
+    """
+    sep = _ledger_sep()
     try:
         conn = _connect(ledger_path(state_root), create=False)
         if conn is None:
@@ -5870,16 +5946,16 @@ def recorded_descendant_paths(
             for root in roots:
                 if len(paths) >= limit:
                     break
-                prefix = root.rstrip(os.sep)
+                prefix, column = hostpath.native(root).rstrip(sep), _path_column(root)
                 # SQLite's binary order puts every longer key with the native
                 # separator in this interval. The strict lower bound excludes
                 # the root itself even when its canonical spelling ends in sep.
                 paths.extend(
                     path
                     for (path,) in conn.execute(
-                        "SELECT DISTINCT path FROM created WHERE path > ? AND path < ?"
+                        f"SELECT DISTINCT path FROM created WHERE {column} > ? AND {column} < ?"
                         " AND kind NOT IN ('symlink', 'worktree-gitfile') ORDER BY path LIMIT ?",
-                        (prefix + os.sep, prefix + chr(ord(os.sep) + 1), limit - len(paths)),
+                        (prefix + sep, prefix + chr(ord(sep) + 1), limit - len(paths)),
                     )
                 )
             return paths
@@ -6477,14 +6553,15 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
                 raise OSError("creation ledger could not be opened")
         if conn is not None:
             try:
-                st = os.stat(real) if strict else None
+                st = _stat(real) if strict else None
                 generation = _sqlite_generation(st) if st else ()
                 creators = {
                     str(r[0])
                     for r in conn.execute(
-                        "SELECT DISTINCT creator FROM created WHERE path=? AND kind='worktree'"
+                        f"SELECT DISTINCT creator FROM created WHERE {_path_column(real)}=?"
+                        " AND kind='worktree'"
                         + (" AND dev=? AND ino=? AND stamp=?" if strict else ""),
-                        (real, *generation),
+                        (hostpath.native(real), *generation),
                     )
                 }
             finally:
@@ -6974,6 +7051,7 @@ def _creators_inside(real: str) -> set[str] | None:
     Range scan on the indexed ``path`` column (``real + "/"`` up to
     ``real + "0"``, the next byte after ``/``), so no LIKE escaping.
     """
+    root, sep, column = hostpath.native(real), _ledger_sep(), _path_column(real)
     try:
         conn = _connect(ledger_path(), create=False)
         if conn is None:
@@ -6982,8 +7060,8 @@ def _creators_inside(real: str) -> set[str] | None:
             return {
                 str(r[0])
                 for r in conn.execute(
-                    "SELECT DISTINCT creator FROM created WHERE path > ? AND path < ?",
-                    (real + os.sep, real + chr(ord(os.sep) + 1)),
+                    f"SELECT DISTINCT creator FROM created WHERE {column} > ? AND {column} < ?",
+                    (root + sep, root + chr(ord(sep) + 1)),
                 )
             }
         finally:
@@ -7190,7 +7268,9 @@ def _git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
     here).
     """
     try:
-        argv, env = git_launcher.prepare(["-C", cwd, *args], base=_env_without_git())
+        argv, env = git_launcher.prepare(
+            ["-C", git_reach(cwd, args), *args], base=_env_without_git()
+        )
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -7830,7 +7910,7 @@ def verified_ask(
         from local_operator.asks import store
         from local_operator.paths import config_dir
 
-        root = Path(state_root) if state_root is not None else config_dir()
+        root = hostpath.host_file(state_root) if state_root is not None else config_dir()
         directory = store.session_dir(root, session_id)
         if not directory.is_dir():
             return None
@@ -8206,6 +8286,7 @@ def _names_question_path(answer: str, question: str) -> bool:
     something specific); so does a question path's basename as a whole word
     ("Remove all but es" for ``…/.worktrees/es``).
     """
+    answer, question = hostpath.prose(answer), hostpath.prose(question)
     if _PATHISH.search(answer):
         return True
     for m in _PATHISH.finditer(question):
@@ -8391,7 +8472,7 @@ def lineage_asks(
         from local_operator.asks import store
         from local_operator.paths import config_dir
 
-        root = Path(state_root) if state_root is not None else config_dir()
+        root = hostpath.host_file(state_root) if state_root is not None else config_dir()
         lineage, _ = session_lineage(session_id, state_root=root)
         now = now_ms if now_ms is not None else store.now_ms()
     except Exception:  # noqa: BLE001 — no lineage, no extra consent
@@ -8587,7 +8668,7 @@ def unanswered_asks(
         from local_operator.asks.surfaces import APP_SIGNATURE_PROOF
         from local_operator.paths import config_dir
 
-        root = Path(state_root) if state_root is not None else config_dir()
+        root = hostpath.host_file(state_root) if state_root is not None else config_dir()
         lineage = session_family(session_id, state_root=root)
         now = now_ms if now_ms is not None else store.now_ms()
     except Exception:  # noqa: BLE001 — unreadable: nothing extra to report
@@ -8788,7 +8869,7 @@ def session_lineage(
     """
     from local_operator.paths import config_dir
 
-    root = Path(state_root) if state_root is not None else config_dir()
+    root = hostpath.host_file(state_root) if state_root is not None else config_dir()
     registry = read_lineage(root, strict=strict)
     lineage: list[str] = []
     queue = [session_id, *ancestors]
@@ -8829,7 +8910,7 @@ def session_family(
     """
     from local_operator.paths import config_dir
 
-    root = Path(state_root) if state_root is not None else config_dir()
+    root = hostpath.host_file(state_root) if state_root is not None else config_dir()
     lineage, _ = session_lineage(session_id, state_root=root)
     family = list(lineage or [session_id])
     registry = read_lineage(root)
@@ -8879,7 +8960,7 @@ def subagent_ancestors(
     """
     from local_operator.paths import config_dir
 
-    root = Path(state_root) if state_root is not None else config_dir()
+    root = hostpath.host_file(state_root) if state_root is not None else config_dir()
     registry = read_lineage(root)
     valid = re.compile(r"[A-Za-z0-9_-]{1,64}")
     seen: list[str] = []
@@ -9129,7 +9210,7 @@ def _path_readings(text: str) -> list[tuple[str, bool]]:
     never names ``or.env`` (review round 4, MINOR-2).
     """
     out: list[tuple[str, bool]] = []
-    for match in _PATHISH.finditer(_expand_prose_braces(text)):
+    for match in _PATHISH.finditer(_expand_prose_braces(hostpath.prose(text))):
         raw = match.group(1)
         out.append((raw.rstrip("/.:"), True))
         stripped = raw[:-1].rstrip("/.:") if raw[-1:] in _PROSE_END else ""
@@ -9190,16 +9271,16 @@ def ask_reach(
 
     Case (review R1-m1): macOS volumes are case-insensitive by default, so
     ``rm -rf ~/Workspace/Harness-Cost-Bench`` deletes the tree an ask spelled
-    ``~/workspace/harness-cost-bench``. On Darwin every spelling is compared
-    casefolded. On a case-SENSITIVE Darwin volume that can over-match two
-    distinct paths; that may lift only the escalation it added, never take a
-    target below its base rank.
+    ``~/workspace/harness-cost-bench``. On Darwin (and on Windows, where NTFS
+    is the same) every spelling is compared casefolded. On a case-SENSITIVE
+    volume that can over-match two distinct paths; that may lift only the
+    escalation it added, never take a target below its base rank.
     """
     if not text or not path:
         return None
     protected = tuple(protected)
     spellings = list(dict.fromkeys([os.path.realpath(path), os.path.normpath(path)]))
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" or hostpath.active():
         text = text.casefold()
         home = home.casefold()
         cwd = cwd.casefold() if cwd else cwd
@@ -9251,7 +9332,7 @@ def broad_ask_dir(named: str, *, home: str) -> bool:
     """
     norm = os.path.normpath(named)
     homes = {os.path.normpath(home), os.path.realpath(home)}
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" or hostpath.active():
         norm = norm.casefold()
         homes = {h.casefold() for h in homes}
     if os.path.dirname(norm) in homes:
