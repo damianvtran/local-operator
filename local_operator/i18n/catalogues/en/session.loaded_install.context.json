@@ -1,0 +1,12 @@
+{
+  "session.loaded_install.moving": {
+    "role": "error",
+    "tone": "calm and factual",
+    "note": "Shown when a running session needs a part of Local Operator that is no longer on disk because its installed version was removed. It replaces a raw import error, so it can stand alone (a turn that stopped) or follow a prefix such as 'Couldn't switch to {model}:'. The move is automatic and nothing was lost: do not suggest reinstalling or restarting. Preserve the product name Local Operator."
+  },
+  "session.loaded_install.missing": {
+    "role": "error",
+    "tone": "clear, factual and actionable",
+    "note": "The same failure as session.loaded_install.moving, when there is no other installed version to move to. Nothing will happen on its own, so the sentence must name the one thing the person can do. Preserve the product name Local Operator."
+  }
+}

@@ -3932,6 +3932,28 @@ class ServingSessionHandle(SessionHandle):
             return SPOOL_RECEIPT_PROMPT
         return SPOOL_RECEIPT_WAKE if wake else SPOOL_RECEIPT_NOTE
 
+    async def queue_interrupted_work(self) -> None:
+        """Leave the successor a turn that continues the one this runtime gave up.
+
+        The ordinary successor spool, with the ordinary resume wording: the next
+        runtime's boot drain runs it, the wake supervisor starts one if nobody is
+        watching, and ``harness_injected`` keeps it from being painted as the user's
+        own words. Nothing about the interrupted turn travels in the row, because the
+        transcript already holds every step that finished.
+        """
+        from local_operator.session.bulk_resume import DEFAULT_RESUME_MESSAGE
+        from local_operator.session.runtime.inbox import SOURCE_USER
+
+        await self._spool_for_successor(
+            DEFAULT_RESUME_MESSAGE,
+            mode="mailbox",
+            wake=True,
+            sender=_owner_sender(True),
+            source=SOURCE_USER,
+            command_id=str(uuid.uuid4()),
+            harness_injected=True,
+        )
+
     async def _forget_spooled_owner_row(self, command_id: str) -> None:
         """Drop the spooled copy of an owner message that is now durable elsewhere.
 

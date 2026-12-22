@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "session.loaded_install",
+  "history_sha256": "27abe825b7468559406d8dca23ec92a4ce6f25b7007503e7f6e00e6dfbf579c9",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "6113293d9919eea3defab001c1cb5e37fbd5601b5f93405b9e504d7f18f60ff5",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "tú register; sesión/versión/comando; reinstalar. NIT moving 'continuará allí' (allí for a version) accepted: idiomatic and unambiguous. 2/2 keys, no placeholders, renders alone and after a 'Couldn't switch to…:' prefix."
+    }
+  ]
+}

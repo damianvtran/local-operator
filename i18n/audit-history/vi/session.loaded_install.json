@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "session.loaded_install",
+  "history_sha256": "2ea4f038af5c78d400394654090693f150ea11899f7d21bb4afa8a30ea9dc557",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "a8d62eb07c737b17c0b1c1010af738b7cc54f0d280e308bd5de6a4abdceb976d",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "bạn at first contact only; phiên/phiên bản/lệnh; xóa NFC. NIT: missing 'tệp chương trình' adds 'chương trình' — accepted, it is the app's own files. 2/2 keys, no placeholders."
+    }
+  ]
+}
