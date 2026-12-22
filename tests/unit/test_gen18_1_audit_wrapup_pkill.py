@@ -252,6 +252,8 @@ class TestPillar1BudgetWrapupAndCalibration:
             system_blocks_provider=lambda: ["stable", "env"],
         )
         sg.set_completion_verification("auto", strategy="deterministic")
+        # A caller-installed cap: only then are the check budgets enforced.
+        sg.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
         try:
             await sg.prompt("Update draft and finalize target.")
         finally:
