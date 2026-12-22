@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import signal
@@ -81,6 +82,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+from local_operator import procstate
 
 #: A STABLE name, not ``__name__``. This module is the LaunchAgent's
 #: ``python -m`` target, so ``__name__`` is ``__main__`` in the one process
@@ -1238,10 +1241,15 @@ async def _reap_probe(proc: Any) -> None:
     The wait is shielded: on the cancellation path a second cancel arriving
     mid-wait must not leave a zombie (or a still-running tool call) behind.
     """
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        pass
+    if procstate.is_windows():
+        if not procstate.terminate_process_tree(proc.pid, force=True):
+            with contextlib.suppress(ProcessLookupError):  # it exited first
+                proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
         await asyncio.shield(proc.wait())
     except asyncio.CancelledError:
@@ -1282,6 +1290,11 @@ def _sweep_probe_group(pid: int) -> None:
     keeps stdio children in it (``detach_stdio=False``), so the group is
     exactly the probe's tree. ``ESRCH`` (nothing left) is the normal answer.
     """
+    if procstate.is_windows():
+        # Windows keeps no group to address once its leader has exited, and a tree
+        # walk needs a live root. Without this the AttributeError escaped after
+        # every probe, and no closed session's monitor could wake it.
+        return
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:

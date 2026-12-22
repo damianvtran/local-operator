@@ -1535,7 +1535,7 @@ def _ecosystem_instruction_targets(home_dir: Path) -> list[Path]:
     raw = os.environ.get(ECOSYSTEM_INSTRUCTIONS_ENV)
     if raw is None:
         return [home_dir / rel for rel in ECOSYSTEM_INSTRUCTION_PATHS]
-    return [Path(part).expanduser() for part in raw.split(":") if part.strip()]
+    return [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
 
 
 def _installed_skill_roots(config_dir: Path, home_dir: Path) -> list[Path]:
@@ -1550,7 +1550,7 @@ def _installed_skill_roots(config_dir: Path, home_dir: Path) -> list[Path]:
             if cand.is_dir():
                 roots.append(cand)
     else:
-        for part in raw_extra.split(":"):
+        for part in raw_extra.split(os.pathsep):
             if not part.strip():
                 continue
             cand = Path(part).expanduser()

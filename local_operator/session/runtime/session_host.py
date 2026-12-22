@@ -56,6 +56,7 @@ raises :class:`SessionHostUnavailable`, which ``launch`` turns into a typed
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -287,6 +288,10 @@ class HostedProcess:
 
 def _connect(path: Path, timeout_s: float) -> socket.socket:
     """One connection attempt; raises ``OSError`` on failure."""
+    if not hasattr(socket, "AF_UNIX"):
+        # Windows Python. An ``OSError`` reads as "no host answers", which lets
+        # ``ensure_session_host`` reach the installer's own honest refusal.
+        raise OSError(errno.EAFNOSUPPORT, "unix sockets are not available on this platform")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(timeout_s)

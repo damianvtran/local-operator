@@ -19,7 +19,6 @@ run".
 from __future__ import annotations
 
 import contextlib
-import errno
 import json
 import logging
 import os
@@ -33,6 +32,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from local_operator.hub_sync.provenance import hub_root, now_iso
+
+# The one lock primitive with a Windows arm (``fcntl`` does not exist there).
+from local_operator.wakes.lock import _try_lock, _unlock
 
 logger = logging.getLogger(__name__)
 
@@ -167,29 +169,16 @@ class StatusStore:
         fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
-            import fcntl
-
             deadline = time.monotonic() + LOCK_WAIT_S
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
+            while not (acquired := _try_lock(fd)):
+                if time.monotonic() >= deadline:
                     break
-                except OSError as exc:
-                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                        raise
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.05)
+                time.sleep(0.05)
             yield acquired
         finally:
             if acquired:
-                try:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                with contextlib.suppress(OSError):
+                    _unlock(fd)
             os.close(fd)
 
     def mutate(self, fn: Callable[[dict[str, Any]], None]) -> bool:

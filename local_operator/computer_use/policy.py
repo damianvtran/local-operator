@@ -35,6 +35,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from local_operator.atomic_files import set_descriptor_mode
 from local_operator.computer_use.protocol import (
     ErrorCode,
     Node,
@@ -542,7 +543,7 @@ def _atomic_write_0600(path: Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o600)
+        set_descriptor_mode(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()

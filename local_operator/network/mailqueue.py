@@ -87,6 +87,13 @@ logger = logging.getLogger(__name__)
 
 QUEUE_DIRNAME = "mailqueue"
 
+#: Why nothing is queued where :func:`queue_supported` is false, for the person
+#: whose message was not held.
+QUEUE_UNSUPPORTED = (
+    "holding a message for a device that is offline is not supported on this platform yet; "
+    "send it again when the device is back"
+)
+
 #: Names the relay instance whose flusher is running. The CLI queues ONLY when
 #: this matches the live relay's ``instance_id``: an older relay (no flusher)
 #: would otherwise strand a message the receipt promised to deliver.
@@ -229,6 +236,18 @@ def peer_queue_dir(device_id: str, root: Path | None = None) -> Path:
     return queue_dir(root) / _device_dirname(device_id)
 
 
+def queue_supported() -> bool:
+    """Whether this platform can hold messages for an offline device (not Windows).
+
+    Every access here is confined by an open DIRECTORY descriptor (``dir_fd``), which
+    Windows does not offer: opening a directory there raises ``PermissionError``,
+    and that escaped from the look-up every ``lop send --peer`` makes first. A path-based
+    version would drop the symlink confinement (review S2), so the queue says it is
+    unsupported instead. A send to a device that answers is not affected.
+    """
+    return os.open in os.supports_dir_fd
+
+
 def _open_subdir(parent_fd: int, name: str, *, create: bool) -> int:
     """A REAL directory ``name`` under ``parent_fd``, opened without following a link.
 
@@ -260,6 +279,10 @@ def _open_queue(root: Path | None, *, create: bool) -> int | None:
     be made safely (a symlink in its place); a reader treats every failure as
     "nothing queued" and logs the unsafe case.
     """
+    if not queue_supported():
+        if create:
+            raise MeshRefusal("queue_unsupported", QUEUE_UNSUPPORTED)
+        return None
     if create:
         ensure_network_root(root)
     try:
@@ -1462,6 +1485,8 @@ STOP_JOIN_S = 5.0
 
 
 def _start(server: RelayServer) -> _Flusher | None:
+    if not queue_supported():
+        return None  # nothing can be queued, so there is nothing to flush
     with _FLUSHERS_LOCK:
         stop = getattr(server, "_stop", None)
         if stop is not None and stop.is_set():

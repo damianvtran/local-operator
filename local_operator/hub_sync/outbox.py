@@ -32,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import errno
 import json
 import logging
 import os
@@ -46,6 +45,9 @@ import httpx
 
 from local_operator.hub_sync.budget import OperationBudget, OperationDeadlineExceeded
 from local_operator.hub_sync.provenance import hub_root, now_iso
+
+# The one lock primitive with a Windows arm (``fcntl`` does not exist there).
+from local_operator.wakes.lock import _try_lock, _unlock
 
 logger = logging.getLogger(__name__)
 
@@ -190,27 +192,16 @@ class Outbox:
         fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
-            import fcntl
-
             deadline = time.monotonic() + LOCK_WAIT_S
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
+            while not (acquired := _try_lock(fd)):
+                if time.monotonic() >= deadline:
                     break
-                except OSError as exc:
-                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                        raise
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.05)
+                time.sleep(0.05)
             yield acquired
         finally:
             if acquired:
                 with contextlib.suppress(OSError):
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _unlock(fd)
             os.close(fd)
 
     @contextlib.contextmanager
@@ -221,24 +212,17 @@ class Outbox:
         only this operation while a network call is in flight, allowing recovery
         to distinguish a dead owner from another active dispatcher.
         """
-        import fcntl
-
         path = self._path(operation_id)
         self.dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(path.with_suffix(".operation.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-            except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                    raise
+            acquired = _try_lock(fd)
             yield acquired
         finally:
             if acquired:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    _unlock(fd)
             os.close(fd)
 
     def _atomic_write(self, record: OutboxRecord) -> None:

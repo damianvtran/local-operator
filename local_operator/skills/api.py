@@ -20,7 +20,7 @@ default 3) so grouped skill libraries are found; a directory holding a
 ``SKILL.md`` is never descended into. The builtin catalog stays flat, so it
 is discovered under every legal value of that cap.
 ``LOCAL_OPERATOR_SKILL_EXTRA_ROOTS`` replaces that ecosystem set
-(colon-separated absolute paths; an empty value disables it); it does NOT
+(``os.pathsep``-separated absolute paths; an empty value disables it); it does NOT
 affect the packaged root, which is not part of the set it replaces.
 Earlier roots win name collisions in :func:`discover_skills`, which is what
 makes native roots authoritative over imported ones.
@@ -123,7 +123,7 @@ def _ecosystem_roots(home: Path) -> list[Path]:
     if raw is None:
         candidates = [home / subdir for subdir in _ECOSYSTEM_SKILL_SUBDIRS]
     else:
-        candidates = [Path(part).expanduser() for part in raw.split(":") if part.strip()]
+        candidates = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
     return [candidate for candidate in candidates if candidate.is_dir()]
 
 

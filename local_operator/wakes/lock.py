@@ -134,8 +134,25 @@ def _try_lock(fd: int) -> bool:
         raise
 
 
+def _lock(fd: int) -> None:
+    """Wait for the exclusive lock, however long its holder keeps it.
+
+    For a hold that is one small read and write, by a caller with no busy answer to
+    give; anything else wants the bounded :class:`WakeWriteLock`. Windows is polled
+    because its own blocking mode (``LK_LOCK``) gives up after ten one-second tries.
+    """
+    if os.name == "nt":  # pragma: no cover - platform specific
+        while not _try_lock(fd):
+            time.sleep(0.02)
+        return
+
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 def _unlock(fd: int) -> None:
-    """Release a lock taken by :func:`_try_lock`."""
+    """Release a lock taken by :func:`_try_lock` or :func:`_lock`."""
     if os.name == "nt":  # pragma: no cover - platform specific
         import msvcrt
 

@@ -27,6 +27,7 @@ from typing import Any, Iterator, NoReturn
 from local_operator.network import store
 from local_operator.network.credentials import consent, placement
 from local_operator.network.types import MeshRefusal
+from local_operator.procstate import O_BINARY
 
 LIMIT = 262144
 MAX_RECORDS = 64
@@ -66,8 +67,9 @@ def _read(path: Path, limit: int) -> Any:
         _refuse()
     try:
         # O_NOFOLLOW also closes the race between the preceding metadata probe
-        # and opening a file replaced by a symlink. No values are logged.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # and opening a file replaced by a symlink, except on Windows, which has no
+        # such flag and keeps the probe alone. No values are logged.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | O_BINARY)
         with os.fdopen(fd, "rb") as stream:
             raw = stream.read(limit + 1)
         if len(raw) > limit:
@@ -238,11 +240,7 @@ class Journal:
         store._write_private_json(path, row)
         with path.open("rb") as stream:
             os.fsync(stream.fileno())
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        store.sync_renamed_entry(path.parent)
         if _read(path, LIMIT) != row:
             _refuse()
 

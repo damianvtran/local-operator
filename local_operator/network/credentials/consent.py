@@ -257,13 +257,7 @@ class ConsentDocument:
         store._write_private_json(self.path, candidate)
         # The shared writer fsyncs the staged file; authority also needs the
         # renamed directory entry durable before placement can be reduced.
-        import os
-
-        fd = os.open(self.path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        store.sync_renamed_entry(self.path.parent)
         # Read back through the same strict reader; a write is not evidence of
         # successful authority publication until the actual persisted shape holds.
         if self.load() != candidate:

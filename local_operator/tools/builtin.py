@@ -36359,6 +36359,8 @@ def _write_network_body(data: bytes, context: ToolContext | None) -> dict[str, A
     this function can report. A failure removes the file it created and never
     returns a path to material it could not secure.
     """
+    from local_operator.atomic_files import set_descriptor_mode
+    from local_operator.operator.trust import private_path_refusal
     from local_operator.scratchpad import ensure_scratchpad_dir, scratchpad_dir_of
 
     directory = ensure_scratchpad_dir(scratchpad_dir_of(context))
@@ -36367,10 +36369,12 @@ def _write_network_body(data: bytes, context: ToolContext | None) -> dict[str, A
     fd, name = tempfile.mkstemp(prefix="network-request-", suffix=".body", dir=directory)
     path = Path(name)
     try:
-        os.fchmod(fd, 0o600)
+        set_descriptor_mode(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        if path.stat().st_mode & 0o777 != 0o600:
+        # The mode proves it on POSIX. Windows has no such mode, so there the file's
+        # own access list is read instead of refusing every body.
+        if private_path_refusal("network body file", path) is not None:
             raise OSError("private network body file permissions could not be verified")
     except BaseException:
         try:

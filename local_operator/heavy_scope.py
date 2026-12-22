@@ -104,7 +104,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Callable, Mapping, NoReturn, Sequence
 
-from local_operator import heavy_lease
+from local_operator import heavy_lease, procstate
 
 #: ``LOCAL_OPERATOR_HEAVY_SCOPE``: ``require`` refuses to run uncontained
 #: (exit :data:`EXIT_NO_SCOPE`); ``off`` skips the scope on purpose, for
@@ -1588,6 +1588,11 @@ class _GroupTracker:
             pass
 
     def kill(self) -> None:
+        if not hasattr(os, "killpg"):
+            # Windows: there is no SIGKILL to name. This is the run that outlived
+            # its bound, so it must really stop, children included.
+            procstate.terminate_process_tree(self.pgid, force=True)
+            return
         self.signal(signal.SIGKILL)
 
     def forget(self) -> None:

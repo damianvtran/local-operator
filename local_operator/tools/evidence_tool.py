@@ -236,6 +236,14 @@ def write_evidence(root: str, path: str, content: str) -> tuple[str, int, str]:
 
     Raises :class:`EvidenceRefused` naming the rule on any refusal.
     """
+    if os.open not in os.supports_dir_fd:
+        # The confinement below IS the directory descriptors; without them there is
+        # no safe write to fall back to, and ``dir_fd`` raises NotImplementedError.
+        raise EvidenceRefused(
+            "this tool is not supported on this platform (it needs directory descriptors, "
+            "which Windows does not have). Put the receipt text in your report and the PR "
+            "owner can add the file."
+        )
     data = content.encode("utf-8")
     if len(data) > MAX_EVIDENCE_BYTES:
         raise EvidenceRefused(

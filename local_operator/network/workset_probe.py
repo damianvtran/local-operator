@@ -70,6 +70,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from local_operator import procstate
+
 logger = logging.getLogger(__name__)
 
 #: 2 (review round 1): rows are keyed by ``remote_url`` and carry no path or branch
@@ -448,10 +450,15 @@ def _git(args: list[str], *, env: Mapping[str, str], cwd: str | None = None) -> 
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    if procstate.is_windows():
+        # No process groups there, and no ``os.killpg``: ``taskkill /T`` walks the tree.
+        if not procstate.terminate_process_tree(process.pid, force=True):
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     try:
         process.communicate(timeout=5)
     except (subprocess.TimeoutExpired, OSError, ValueError):

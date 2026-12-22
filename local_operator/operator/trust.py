@@ -528,6 +528,13 @@ _WINDOWS_WRITE_MASK = (
     | 0x4000_0000  # GENERIC_WRITE
 )
 
+#: What lets a trustee READ an object, on top of :data:`_WINDOWS_WRITE_MASK`
+#: (which already covers ``GENERIC_ALL`` and ``MAXIMUM_ALLOWED``).
+_WINDOWS_READ_MASK = 0x0000_0001 | 0x8000_0000  # FILE_READ_DATA/LIST_DIRECTORY, GENERIC_READ
+#: ``OWNER RIGHTS``: stands for whoever owns the object. CPython's
+#: ``mkdir(mode=0o700)`` grants exactly SYSTEM, Administrators and this one.
+_WINDOWS_OWNER_RIGHTS = "S-1-3-4"
+
 #: ACE types that only DENY. Every other type in a DACL is read as granting
 #: (fail closed: an ACE layout this module does not know is refused below).
 _WINDOWS_DENY_ACE_TYPES = frozenset({1, 6, 10, 12})
@@ -584,6 +591,89 @@ def windows_acl_refusal(what: str, security: WindowsSecurity) -> str | None:
         if ace.sid not in _WINDOWS_TRUSTED_SIDS and ace.mask & _WINDOWS_WRITE_MASK:
             return f"the {what} is writable by {ace.sid} (access mask {ace.mask:#x})"
     return None
+
+
+def windows_privacy_refusal(what: str, security: WindowsSecurity, user: str) -> str | None:
+    """Why someone besides ``user`` may read or change this object, or ``None``.
+
+    THE WINDOWS COUNTERPART OF ``not mode & 0o077``. ``st_mode`` cannot answer
+    there: Windows always reports group and other bits, whatever the access list
+    says, so a mode test refuses every file and proves nothing about any of them.
+    SYSTEM and Administrators are allowed because, like root, they can read the file
+    whatever it says. Pure over a value for the same reason as
+    :func:`windows_acl_refusal`, and as strict about entries it cannot read.
+    """
+    trusted = _WINDOWS_TRUSTED_SIDS | {user}
+    if security.owner not in trusted:
+        return f"the {what} is owned by {security.owner}, not by this account"
+    if security.aces is None:
+        return f"the {what} has no access list, so everyone may read it"
+    for ace in security.aces:
+        if ace.flags & _INHERIT_ONLY_ACE:
+            continue
+        if ace.ace_type not in _WINDOWS_SIMPLE_ACE_TYPES:
+            return f"the {what} carries an access entry of a kind the runtime does not read"
+        if ace.ace_type in _WINDOWS_DENY_ACE_TYPES or ace.sid in trusted | {_WINDOWS_OWNER_RIGHTS}:
+            continue
+        if ace.mask & (_WINDOWS_READ_MASK | _WINDOWS_WRITE_MASK):
+            return f"the {what} is open to {ace.sid} (access mask {ace.mask:#x})"
+    return None
+
+
+def private_path_refusal(what: str, path: Path) -> str | None:
+    """Why ``path`` is not private to this account on THIS platform, or ``None``.
+
+    One question for callers that hold a file nobody else may read. It judges the
+    permissions only: whether ``path`` is a link, or the kind of file the caller
+    expects, stays the caller's check.
+    """
+    if not _on_windows():
+        mode = path.lstat().st_mode
+        return f"the {what} is open to other accounts" if mode & 0o077 else None
+    user = windows_user_sid()
+    security = _windows_security(path)
+    if user is None or security is None:
+        return f"the {what}'s owner and access list could not be read"
+    return windows_privacy_refusal(what, security, user)
+
+
+def windows_user_sid() -> str | None:
+    """The process token's user, not a username or a shared default owner group.
+
+    Never raises, for the reason :func:`_windows_security` gives.
+    """
+    try:
+        return _read_windows_user_sid()
+    except Exception:  # noqa: BLE001 — fail closed on ANY reader fault
+        return None
+
+
+def _read_windows_user_sid() -> str | None:  # pragma: no cover — Windows only
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = getattr(ctypes, "WinDLL")("advapi32")
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32")
+    # GetCurrentProcessToken() is an inline SDK function (processthreadsapi.h),
+    # not an exported symbol. This query-only pseudo-handle needs no CloseHandle.
+    token = wintypes.HANDLE(-4)
+    token_user = 1
+    size = wintypes.DWORD()
+    advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+    if not size.value:
+        return None
+    user = ctypes.create_string_buffer(size.value)
+    if not advapi32.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
+        return None
+    # TOKEN_USER begins with SID_AND_ATTRIBUTES.Sid, pointing into this buffer.
+    sid = ctypes.c_void_p.from_buffer(user)
+    text = wintypes.LPWSTR()
+    if not sid.value or not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        return None
+    try:
+        return text.value
+    finally:
+        kernel32.LocalFree(text)
 
 
 def _windows_security(target: Path | int) -> WindowsSecurity | None:

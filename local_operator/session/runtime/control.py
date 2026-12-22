@@ -744,31 +744,9 @@ async def _identity_by_start_time(record: SessionRecord) -> tuple[bool, str]:
 
 def _windows_user_sid() -> str | None:
     """The process token's user, not a username or a shared default owner group."""
-    import ctypes
-    from ctypes import wintypes
+    from local_operator.operator.trust import windows_user_sid
 
-    advapi32 = getattr(ctypes, "WinDLL")("advapi32")
-    kernel32 = getattr(ctypes, "WinDLL")("kernel32")
-    # GetCurrentProcessToken() is an inline SDK function (processthreadsapi.h),
-    # not an exported symbol. This query-only pseudo-handle needs no CloseHandle.
-    token = wintypes.HANDLE(-4)
-    token_user = 1
-    size = wintypes.DWORD()
-    advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
-    if not size.value:
-        return None
-    user = ctypes.create_string_buffer(size.value)
-    if not advapi32.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
-        return None
-    # TOKEN_USER begins with SID_AND_ATTRIBUTES.Sid, pointing into this buffer.
-    sid = ctypes.c_void_p.from_buffer(user)
-    text = wintypes.LPWSTR()
-    if not sid.value or not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
-        return None
-    try:
-        return text.value
-    finally:
-        kernel32.LocalFree(text)
+    return windows_user_sid()
 
 
 def _record_owned_by_user(fd: int) -> bool:

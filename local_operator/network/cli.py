@@ -10116,6 +10116,8 @@ def _queue_unanswered(
     target, why = mailqueue.send_authority(root, silent.device_id or peer)
     if target is None:
         raise refuse(why, "no_authority")
+    if not mailqueue.queue_supported():
+        raise refuse(mailqueue.QUEUE_UNSUPPORTED, "unsupported")
     if not mailqueue.flusher_live(root):
         raise refuse(
             "this device's relay is not running a send-queue flusher (it is older than the "

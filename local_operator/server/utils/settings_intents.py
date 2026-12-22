@@ -2259,8 +2259,12 @@ def _try_apply_cold_local(
         fd = os.open(transcript_path, flags)
         try:
             st = os.fstat(fd)
-            if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
-                encoded = b"\n" + encoded
+            # Not ``os.pread``: Windows has none. ``O_APPEND`` writes go to the end
+            # wherever this leaves the position.
+            if st.st_size > 0:
+                os.lseek(fd, st.st_size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    encoded = b"\n" + encoded
             view = memoryview(encoded)
             written = 0
             while written < len(view):

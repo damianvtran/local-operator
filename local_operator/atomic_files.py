@@ -31,7 +31,7 @@ CONSTRAINTS.
 - No durability change: ``fsync`` happens only when the caller asks, i.e. only
   at sites that already fsynced.
 - ``mode`` is the temp's mode FROM CREATION (``os.open`` with the mode, then
-  ``fchmod`` so the umask cannot change it), never write-then-chmod: a secret
+  :func:`set_descriptor_mode` so the umask cannot change it), never write-then-chmod: a secret
   is never readable by anyone else for even a moment. ``os.replace`` keeps it.
   ``mode=None`` is ``open(path, "w")``'s ``0o666 & ~umask``.
 - On ANY failure (including ``KeyboardInterrupt``) the temp is removed and the
@@ -51,13 +51,17 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
+
+from local_operator import procstate
 
 __all__ = [
     "atomic_symlink",
     "atomic_write_bytes",
     "atomic_write_text",
     "discard_temp",
+    "set_descriptor_mode",
     "unique_temp",
     "unique_token",
 ]
@@ -96,6 +100,45 @@ def discard_temp(temp: str | os.PathLike[str]) -> None:
         pass
 
 
+def set_descriptor_mode(fd: int, mode: int) -> None:
+    """``os.fchmod`` where a mode is a permission; nothing on Windows.
+
+    Windows Python has no ``os.fchmod`` before 3.13, so a bare call raised
+    ``AttributeError`` out of every private write there. From 3.13 it exists and
+    can only flip the read-only flag, which restricts no reader and would make a
+    ``0o400`` file impossible to replace, so it is skipped by platform rather than
+    by ``hasattr``. What protects a file there is the access list it inherits from
+    its directory; a caller that must VERIFY that asks
+    :func:`local_operator.operator.trust.private_path_refusal`.
+    """
+    if not procstate.is_windows():
+        os.fchmod(fd, mode)
+
+
+#: Windows refuses to rename over a file that anything else has open at that moment:
+#: another writer, an indexer, a virus scanner. Ceilings, not measurements -- the same
+#: five tries over ~0.15 s the roster sidecar uses (``session._replace_roster_sidecar``).
+_REPLACE_ATTEMPTS = 5
+_REPLACE_BACKOFF_S = 0.01
+
+
+def _replace(temp: Path, target: str | os.PathLike[str]) -> None:
+    """``os.replace``, waiting out a momentary Windows sharing violation.
+
+    Two sessions saving one file at once lost one of the writes there. On POSIX a
+    ``PermissionError`` is a real answer, so it is raised at once; a lasting refusal
+    on Windows is raised too, after the last try.
+    """
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temp, target)
+            return
+        except PermissionError:
+            if not procstate.is_windows() or attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+        time.sleep(_REPLACE_BACKOFF_S * 2**attempt)
+
+
 def atomic_write_bytes(
     target: str | os.PathLike[str],
     data: bytes,
@@ -113,15 +156,18 @@ def atomic_write_bytes(
     try:
         # O_EXCL: the name is unique, so an existing file there is never ours to
         # overwrite -- fail rather than write through someone else's inode.
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode)
+        # Windows reads only the owner-write bit of a mode, as "read-only file", and
+        # then nothing can replace that file again: the next write would be refused.
+        create = 0o666 if mode is None or procstate.is_windows() else mode
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create)
         with os.fdopen(fd, "wb") as handle:
             if mode is not None:
-                os.fchmod(handle.fileno(), mode)
+                set_descriptor_mode(handle.fileno(), mode)
             handle.write(data)
             if fsync:
                 handle.flush()
                 os.fsync(handle.fileno())
-        os.replace(temp, target)
+        _replace(temp, target)
     except BaseException:
         discard_temp(temp)
         raise
@@ -159,7 +205,7 @@ def atomic_symlink(
     temp = unique_temp(link, hidden=hidden, marker=marker)
     try:
         os.symlink(source, temp, target_is_directory=target_is_directory)
-        os.replace(temp, link)
+        _replace(temp, link)
     except BaseException:
         discard_temp(temp)
         raise

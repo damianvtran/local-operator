@@ -340,10 +340,32 @@ def _write_private_json(target: Path, payload: Any) -> Path:
         return _stage_private(target, emit)
 
 
-def _sync_private_directory(directory: Path) -> None:
-    """Strict opt-in directory durability; legacy writers deliberately do not call it."""
+def sync_renamed_entry(directory: Path) -> None:
+    """Make a rename into ``directory`` survive a power loss, where that is possible.
+
+    Windows has no directory fsync: opening one raises ``PermissionError``, and the
+    writers that did it bare had already replaced their file, so every credential
+    share there was written and then reported as failed. The replace itself is as
+    durable as Windows gets, and each caller still reads its file back.
+    """
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _require_directory_durability() -> None:
+    """Refuse where a directory entry cannot be proven durable (Windows)."""
     if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
         raise OSError("file_device_durability_unavailable")
+
+
+def _sync_private_directory(directory: Path) -> None:
+    """Strict opt-in directory durability; legacy writers deliberately do not call it."""
+    _require_directory_durability()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -397,6 +419,7 @@ def _read_private_json_durable(target: Path, *, max_bytes: int | None = None) ->
     """
     import stat
 
+    _require_directory_durability()
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)

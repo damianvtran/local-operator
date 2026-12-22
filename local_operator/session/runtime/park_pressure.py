@@ -60,6 +60,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -113,10 +114,11 @@ def _swap_file_bytes() -> int | None:
 
 def _free_bytes(path: str) -> int | None:
     try:
-        stat = os.statvfs(path)
+        # The same ``f_bavail * f_frsize`` on POSIX, and an answer on Windows, which
+        # has no ``os.statvfs`` at all.
+        return shutil.disk_usage(path).free
     except OSError:
         return None
-    return stat.f_bavail * stat.f_frsize
 
 
 def measure_disk_pressure(

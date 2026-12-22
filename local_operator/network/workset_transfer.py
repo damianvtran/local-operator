@@ -85,6 +85,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from local_operator import procstate
 from local_operator.network.workset import Excluded, Recipe
 
 logger = logging.getLogger(__name__)
@@ -1379,10 +1380,15 @@ def _run_clone(
         except BaseException:
             # The clone runs in its own session: kill its whole group (git, its
             # remote helper, ssh) by that exact id, then reap.
-            try:
-                os.killpg(proc.pid, 9)
-            except OSError:
-                pass
+            if procstate.is_windows():
+                # No groups there: ``taskkill /T`` walks the same tree by parent.
+                if not procstate.terminate_process_tree(proc.pid, force=True):
+                    proc.kill()
+            else:
+                try:
+                    os.killpg(proc.pid, 9)
+                except OSError:
+                    pass
             proc.wait()
             raise
         if proc.returncode != 0:

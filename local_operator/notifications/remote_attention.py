@@ -1565,7 +1565,7 @@ def origin_baselines_ms(root: Path, device_ids: Iterable[str]) -> dict[str, int]
     backfill this file exists to skip.
 
     CROSS-PROCESS (R1-4): the TUI and ``lop serve`` both run the watcher, so the
-    read-merge-replace runs under an ``fcntl.flock`` on a sidecar lock file (the
+    read-merge-replace runs under a file lock on a sidecar lock file (the
     ``network/approvals.py`` pattern) as well as the in-process lock, and a
     device already in the file keeps its EARLIEST value — two writers can never
     move a baseline later and silently swallow the notices in between.
@@ -1584,14 +1584,16 @@ def origin_baselines_ms(root: Path, device_ids: Iterable[str]) -> dict[str, int]
     if not wanted:
         return {}
     try:
-        import fcntl
+        # Not a bare ``fcntl``: its absence on Windows was swallowed below, so every
+        # poll there answered "now" and no remote notice was ever new.
+        from local_operator.wakes.lock import _lock, _unlock
 
         with _baselines_lock:
             path = Path(root) / BASELINES_FILE
             path.parent.mkdir(parents=True, exist_ok=True)
             lock_fd = os.open(path.with_name(f".{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                _lock(lock_fd)
                 try:
                     try:
                         known = json.loads(path.read_text(encoding="utf-8"))
@@ -1611,7 +1613,7 @@ def origin_baselines_ms(root: Path, device_ids: Iterable[str]) -> dict[str, int]
                         )
                     return {d: int(known[d]) for d in wanted}
                 finally:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    _unlock(lock_fd)
             finally:
                 os.close(lock_fd)
     except Exception:  # noqa: BLE001 — see the docstring: unknown is "now"

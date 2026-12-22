@@ -4613,16 +4613,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # INSIDE a session (title/goal/attachment sidecars, tail anchor, mesh stamp,
     # eval marker, scratchpad ``bin/lop`` shim) replace that FILE entry only.
     (
-        "local_operator/atomic_files.py::atomic_write_bytes",
+        "local_operator/atomic_files.py::_replace",
         "os.replace",
-        "this call's own unique_temp FILE -> the caller's target FILE; a directory "
-        "target fails (EISDIR) instead of being displaced",
-    ),
-    (
-        "local_operator/atomic_files.py::atomic_symlink",
-        "os.replace",
-        "this call's own unique_temp SYMLINK -> the caller's link path; a directory "
-        "target fails instead of being displaced",
+        "the one rename of both writers: this call's own unique_temp FILE or SYMLINK -> "
+        "the caller's target; a directory target fails (EISDIR) instead of being displaced",
     ),
     (
         "local_operator/atomic_files.py::discard_temp",

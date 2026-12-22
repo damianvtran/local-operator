@@ -30,8 +30,9 @@ Contract, mirroring the skills loader deliberately:
   has two byte-identical sources; paying context for both, on every cached
   request of every session, would be the worst possible outcome of adding this.
 - :data:`ECOSYSTEM_INSTRUCTIONS_ENV` replaces the default set with a
-  colon-separated path list, and an EMPTY value disables the feature outright —
-  the same override shape as ``LOCAL_OPERATOR_SKILL_EXTRA_ROOTS``, which gives
+  colon-separated path list (``;`` on Windows, where a path contains a colon),
+  and an EMPTY value disables the feature outright — the same override
+  shape as ``LOCAL_OPERATOR_SKILL_EXTRA_ROOTS``, which gives
   "point it somewhere else" and "turn it off" in one variable instead of two.
 
 Why ``~/.agents/AGENTS.md`` and nothing else by default. There is no standard
@@ -138,7 +139,7 @@ def ecosystem_instruction_files() -> list[Path]:
     if raw is None:
         candidates = [Path.home() / relative for relative in ECOSYSTEM_INSTRUCTION_PATHS]
     else:
-        candidates = [Path(part).expanduser() for part in raw.split(":") if part.strip()]
+        candidates = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
     return [candidate for candidate in candidates if candidate.is_file()]
 
 
@@ -170,7 +171,11 @@ def _read_bounded(path: Path) -> tuple[str, bool]:
     ``S_ISREG`` refuses it. Regular files are unaffected: ``O_NONBLOCK`` has no
     meaning for them, and the read below returns the same bytes either way.
     """
-    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    # ``O_NONBLOCK`` does not exist on Windows (nor do the FIFOs it is for), and
+    # ``O_BINARY`` exists only there: without it the C runtime rewrites line endings
+    # under the byte cap below.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError(f"not a regular file: {path}")

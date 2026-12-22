@@ -1474,6 +1474,15 @@ def run_installer(
 def _reap_installer(process: subprocess.Popen[bytes]) -> None:
     from local_operator.tools import group_reaper
 
+    if procstate.is_windows():
+        # No groups there. A finished installer has nothing left to address (its pid
+        # may already be someone else's); an unfinished one is stopped with its tree.
+        if process.poll() is None:
+            if not procstate.terminate_process_tree(process.pid, force=True):
+                process.kill()
+            process.wait(timeout=5)
+        group_reaper.unregister_group(process.pid)
+        return
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
