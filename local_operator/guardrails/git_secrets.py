@@ -1327,13 +1327,14 @@ def _worktree_context_loader(
     return load
 
 
-def _index_context_loader(
+def _object_context_loader(
     action: _GitAction,
     effective_cwd: str,
     env: Mapping[str, str] | None,
     failures: list[int],
+    object_spec: Callable[[str], str],
 ) -> Callable[[str, int], str | None]:
-    """Lazily read staged (index) file context for an added line."""
+    """Lazily read a git object's lines before an added line."""
     cache: dict[str, list[str] | None] = {}
 
     def load(rel_path: str, line_no: int) -> str | None:
@@ -1341,7 +1342,7 @@ def _index_context_loader(
             return ""
         if rel_path not in cache:
             raw = _run_git(
-                ["show", f":{rel_path}"],
+                ["show", object_spec(rel_path)],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
@@ -1360,6 +1361,31 @@ def _index_context_loader(
         return prior[-_SCAN_CONTEXT_CHARS:]
 
     return load
+
+
+def _index_context_loader(
+    action: _GitAction,
+    effective_cwd: str,
+    env: Mapping[str, str] | None,
+    failures: list[int],
+) -> Callable[[str, int], str | None]:
+    """Lazily read staged (index) file context for an added line."""
+    return _object_context_loader(
+        action, effective_cwd, env, failures, lambda rel_path: f":{rel_path}"
+    )
+
+
+def _commit_context_loader(
+    action: _GitAction,
+    effective_cwd: str,
+    env: Mapping[str, str] | None,
+    commit: str,
+    failures: list[int],
+) -> Callable[[str, int], str | None]:
+    """Lazily read file context at the outgoing commit that contains an added line."""
+    return _object_context_loader(
+        action, effective_cwd, env, failures, lambda rel_path: f"{commit}:{rel_path}"
+    )
 
 
 def _scan_unified_diff(
@@ -2663,16 +2689,28 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
         _scan_filenames(names_out, findings)
 
     if len(findings) < MAX_FINDINGS_REPORTED:
-        diff_out = _run_git(
-            ["show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", *commits],
-            cwd=effective_cwd,
-            git_dir=action.git_dir,
-            work_tree=action.work_tree,
-            env=env,
-            failures=failures,
-        )
-        if diff_out:
-            _scan_unified_diff(diff_out, findings)
+        # Scan each outgoing commit against its own file content: a later commit
+        # in the same push may have moved or closed the call containing the
+        # added line, so the worktree/index cannot supply its context.
+        for commit in commits:
+            diff_out = _run_git(
+                ["show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", commit],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+                failures=failures,
+            )
+            if diff_out:
+                _scan_unified_diff(
+                    diff_out,
+                    findings,
+                    context_loader=_commit_context_loader(
+                        action, effective_cwd, env, commit, failures
+                    ),
+                )
+            if len(findings) >= MAX_FINDINGS_REPORTED:
+                break
     if not findings:
         _refuse_missing_objects(action, effective_cwd, env, failures)
 
