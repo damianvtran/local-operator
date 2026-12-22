@@ -825,7 +825,8 @@ def _call_target(
         return modules.get(func.value.id, func.value.id), func.attr
     if isinstance(func, ast.Name) and func.id in functions:
         return functions[func.id]
-    return ast.unparse(func).rpartition(".")[::2]
+    module, _, name = ast.unparse(func).rpartition(".")
+    return module, name
 
 
 def _unlaunched(source: str) -> list[int]:
