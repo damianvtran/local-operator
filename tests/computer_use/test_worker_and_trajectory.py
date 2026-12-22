@@ -2722,3 +2722,166 @@ async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_securit
         mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
         await controller.dispose()
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 MAJOR #3: human steer(widen_desktop_scope=True) arriving during in-flight
+    bootstrap lease_acquire must never be overwritten by bootstrap re-pinning record.target."""
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.tools.builtin import ToolContext
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def apps_dispatch(path: str, env: dict[str, Any]) -> dict[str, Any]:
+        if path == "/apps":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 2001,
+                            "active": True,
+                            "frontmost": True,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                                    "focused": True,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.tinyspeck.slackmacgap",
+                            "name": "Slack",
+                            "pid": 2002,
+                            "active": False,
+                            "frontmost": False,
+                            "windows": [
+                                {
+                                    "window_id": "222",
+                                    "app_id": "com.tinyspeck.slackmacgap",
+                                    "title": "Slack - general",
+                                    "bounds": {"x": 50, "y": 50, "width": 1100, "height": 750},
+                                    "focused": False,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = apps_dispatch  # type: ignore[method-assign]
+    lease_in_flight = asyncio.Event()
+    allow_lease_finish = asyncio.Event()
+    turn_gate = asyncio.Event()
+
+    async def holding_stream(request: ChatRequest, signal: Any):
+        del request, signal
+        await turn_gate.wait()
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-steer-boot-race"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=holding_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+
+    real_lease_acquire = controller.client.lease_acquire
+
+    async def gated_lease_acquire(**kwargs: Any) -> Any:
+        lease_in_flight.set()
+        await allow_lease_finish.wait()
+        return await real_lease_acquire(**kwargs)
+
+    monkeypatch.setattr(controller.client, "lease_acquire", gated_lease_acquire)
+
+    try:
+        # Start a 1-app desktop worker (the exact shape where bootstrap would normally
+        # seed record.target = lease_target from local normalized_apps).
+        start_task = asyncio.create_task(
+            controller.start(
+                goal="Check Steam",
+                app_ids=["com.valvesoftware.steam.helper"],
+                lease_mode="input",
+                cursor_scope="desktop",
+                max_steps=6,
+            )
+        )
+        await asyncio.wait_for(lease_in_flight.wait(), timeout=5.0)
+        assert len(controller._workers) == 1
+        worker_id = next(iter(controller._workers))
+
+        # Direct human user steer lands WHILE bootstrap's lease_acquire is in flight!
+        await controller.steer(
+            worker_id,
+            command="instruct",
+            instruction="Go to Slack instead",
+            widen_desktop_scope=True,
+        )
+        record = controller._workers[worker_id]
+        assert record.app_ids is None
+        assert record.target is None
+        assert record.generation == 1
+
+        # Now let bootstrap's lease_acquire complete.
+        allow_lease_finish.set()
+        started = await asyncio.wait_for(start_task, timeout=5.0)
+        assert started.worker_id == worker_id
+        assert started.lease is not None
+        assert started.app_ids is None
+        # CRITICAL: bootstrap MUST NOT re-pin record.target to Steam!
+        assert started.target is None
+
+        # And the worker can immediately observe Slack without being trapped on Steam!
+        ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id=session.session_id,
+            config_dir=mock_computer_host.config_root,
+        )
+        worker_tool = build_computer_tool(
+            ctx,
+            worker_mode=True,
+            worker_record=started,
+            controller_override=controller,
+        )
+        assert worker_tool is not None
+        slack_obs = await worker_tool.execute(
+            "w-race-obs-slack",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert slack_obs.is_error is False, slack_obs.text
+    finally:
+        allow_lease_finish.set()
+        turn_gate.set()
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()

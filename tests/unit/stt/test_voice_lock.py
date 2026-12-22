@@ -2581,3 +2581,119 @@ async def test_s5_empty_fallback_candidates_preserves_voiceprint_attempts_no_409
     detail = resp.json()["detail"]
     assert detail["code"] == CODE_PERSONAL_AUTH_REQUIRED
     assert "model_audio" not in detail
+
+
+@pytest.mark.asyncio
+async def test_desktop_fail_open_preserves_only_provider_pinning_both_directions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 MAJOR #2: desktop Voice Lock fail-open strictly preserves `only=` provider pinning."""
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(_WAV_BYTES)
+    store = FakeStore(
+        {"radient": "synthetic-radient", "elevenlabs": "synthetic-el"},
+        oauth_access=_personal_oauth(),
+    )
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+
+    radient_calls: list[dict[str, Any]] = []
+    el_calls: list[dict[str, Any]] = []
+    radient_mode = {"fail_voiceprint": True, "fail_plain": False}
+    el_mode = {"fail": False}
+
+    def fake_radient(self: Any, **kwargs: Any) -> RadientTranscriptionResponseData:
+        radient_calls.append(kwargs)
+        if kwargs.get("speaker_isolation") == "voiceprint" and radient_mode["fail_voiceprint"]:
+            raise APIError(
+                "isolation unavailable",
+                status_code=503,
+                body='{"code":"isolation_unavailable"}',
+            )
+        if radient_mode["fail_plain"]:
+            raise APIError("radient down", status_code=503, body='{"code":"upstream_error"}')
+        return RadientTranscriptionResponseData(
+            text="radient plain ok",
+            provider="elevenlabs",
+            status="completed",
+        )
+
+    async def fake_elevenlabs(*args: Any, **kwargs: Any) -> Any:
+        el_calls.append(kwargs)
+        if el_mode["fail"]:
+            raise APIError("elevenlabs down", status_code=502, body='{"code":"upstream_error"}')
+        return cascade._RungResult(text="elevenlabs plain ok", provider="elevenlabs")
+
+    monkeypatch.setattr(RadientClient, "create_transcription", fake_radient)
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", fake_elevenlabs)
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    # 1a) only=PROVIDER_STT_ELEVENLABS succeeds on ElevenLabs and NEVER calls Radient.
+    out_el = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_ELEVENLABS,
+        voice_lock=vl,
+        voice_lock_fail_open=True,
+    )
+    assert out_el.text == "elevenlabs plain ok"
+    assert out_el.path == AudioPath.PROVIDER_STT_ELEVENLABS
+    assert len(el_calls) == 1
+    assert len(radient_calls) == 0
+
+    # 1b) only=PROVIDER_STT_ELEVENLABS failing STILL NEVER crosses into or bills Radient.
+    el_calls.clear()
+    el_mode["fail"] = True
+    with pytest.raises(cascade.SttUnavailable) as exc_el:
+        await cascade.transcribe_audio(
+            audio,
+            config_dir=tmp_path,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+            voice_lock=vl,
+            voice_lock_fail_open=True,
+        )
+    assert exc_el.value.fallback_exhausted is True
+    assert len(el_calls) == 1
+    assert len(radient_calls) == 0
+    el_mode["fail"] = False
+
+    # 2a) only=PROVIDER_STT_RADIENT fails over from Voice Lock to Radient unfiltered STT,
+    #     and NEVER calls ElevenLabs.
+    el_calls.clear()
+    radient_calls.clear()
+    out_rad = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_RADIENT,
+        voice_lock=vl,
+        voice_lock_fail_open=True,
+    )
+    assert out_rad.text == "radient plain ok"
+    assert out_rad.path == AudioPath.PROVIDER_STT_RADIENT
+    assert len(radient_calls) == 2
+    assert radient_calls[0].get("speaker_isolation") == "voiceprint"
+    assert "speaker_isolation" not in radient_calls[1]
+    assert len(el_calls) == 0
+
+    # 2b) only=PROVIDER_STT_RADIENT failing on both Voice Lock and plain Radient STILL
+    #     NEVER crosses into or bills ElevenLabs!
+    radient_calls.clear()
+    radient_mode["fail_plain"] = True
+    with pytest.raises(cascade.SttUnavailable) as exc_rad:
+        await cascade.transcribe_audio(
+            audio,
+            config_dir=tmp_path,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_RADIENT,
+            voice_lock=vl,
+            voice_lock_fail_open=True,
+        )
+    assert exc_rad.value.fallback_exhausted is True
+    assert len(radient_calls) == 2
+    assert len(el_calls) == 0

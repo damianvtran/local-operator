@@ -2957,19 +2957,30 @@ class ComputerUseWorkerController:
                         preacquired=True,
                     )
                     orphan_lease_id: str | None = None
-                    async with record._lease_lock:
-                        if _is_aborted():
-                            orphan_lease_id = lease.lease_id
-                        else:
-                            record.lease = lease
-                            # Only seed record.target when unset (never pin a
-                            # caller-unpinned worker to a single window_id).
-                            if (
-                                record.target is None
-                                and normalized_apps is not None
-                                and len(normalized_apps) == 1
-                            ):
-                                record.target = lease_target
+                    # Acquire self._lock before record._lease_lock (matching
+                    # steer()'s canonical lock order) so a direct human steer
+                    # arriving while lease_acquire is in flight cannot be
+                    # overwritten by bootstrap re-pinning record.target from
+                    # stale local normalized_apps.
+                    async with self._lock:
+                        async with record._lease_lock:
+                            if _is_aborted():
+                                orphan_lease_id = lease.lease_id
+                            else:
+                                record.lease = lease
+                                live_apps = record.app_ids
+                                # Only seed record.target when unset AND live
+                                # record.app_ids is still a single narrowed app
+                                # matching lease_target (never pin a caller-
+                                # unpinned or human-steered desktop worker).
+                                if (
+                                    record.target is None
+                                    and live_apps is not None
+                                    and len(live_apps) == 1
+                                    and normalize_app_id(lease_target.app_id)
+                                    in {normalize_app_id(a) for a in live_apps}
+                                ):
+                                    record.target = lease_target
                     if orphan_lease_id is not None:
                         with contextlib.suppress(Exception):
                             await self._client.lease_release(
@@ -3002,7 +3013,7 @@ class ComputerUseWorkerController:
                     if lease_target.window_id:
                         lease_parts.append(f"window_id={lease_target.window_id}")
                     lease_parts.append(f"cursor_scope={record.cursor_scope}")
-                    if desired_app_norm is not None:
+                    if desired_app_norm is not None and record.app_ids is not None:
                         lines.append(
                             f"Pre-acquired active lease ({', '.join(lease_parts)}). "
                             "Do NOT call apps(list) or lease_acquire — act directly on Turn 1!"
@@ -3217,7 +3228,7 @@ class ComputerUseWorkerController:
         if (
             desired_app_norm is None
             and record.cursor_scope == "desktop"
-            and normalized_apps is None
+            and record.app_ids is None
             and supports_images
             and not images
             and not any_denied_onscreen

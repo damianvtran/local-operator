@@ -3826,3 +3826,184 @@ async def test_observe_scope_display_without_app_id_and_un_narrowed_desktop_work
     )
     assert res_denied.is_error is True and res_denied.details is not None
     assert res_denied.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+
+
+@pytest.mark.asyncio
+async def test_pinned_desktop_worker_cannot_escape_target_via_lease_acquire(env) -> None:
+    """Wave 1 MAJOR #1: target-pinned desktop workers cannot escape window/app via lease_acquire."""
+    from local_operator.computer_use.worker import ComputerLease
+
+    host, controller, _tool, ctx = env
+
+    # 1) Pinned desktop worker with a t=0 pre-acquired lease on (APP_A, w1):
+    #    MUST NOT switch to (APP_A, w2) or APP_B via lease_acquire!
+    pinned = ComputerUseWorkerRecord(
+        worker_id="wrk-pinned-desk",
+        session_id=controller.session_id,
+        goal="Pinned desktop worker",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-pinned-desk", controller.session_id
+        ),
+        target=Target(app_id=APP_A, window_id="w1"),
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    pre_lease = ComputerLease(
+        lease_id="lease-pinned-pre-1",
+        mode="input",
+        target=Target(app_id=APP_A, window_id="w1"),
+        cursor_scope="desktop",
+        turn_id=None,
+        preacquired=True,
+    )
+    pinned.lease = pre_lease
+    pinned_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=pinned,
+        controller_override=controller,
+    )
+    assert pinned_tool is not None
+
+    before = len(host.requests)
+    res_w2 = await pinned_tool.execute(
+        "c-pin-la-w2",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w2", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_w2.is_error is True and res_w2.details is not None
+    assert res_w2.details["code"] in (ErrorCode.DESKTOP_BUSY.value, ErrorCode.POLICY_DENIED.value)
+    assert pinned.lease is pre_lease
+
+    res_b = await pinned_tool.execute(
+        "c-pin-la-b",
+        {"op": "lease_acquire", "app_id": APP_B, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_b.is_error is True and res_b.details is not None
+    assert res_b.details["code"] in (ErrorCode.DESKTOP_BUSY.value, ErrorCode.POLICY_DENIED.value)
+    assert pinned.lease is pre_lease
+    assert len(host.requests) == before
+
+    # Even with lease cleared (post-release), pinned window_id="w1" still blocks w2!
+    pinned.lease = None
+    res_w2_no_lease = await pinned_tool.execute(
+        "c-pin-la-w2-nolease",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w2", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_w2_no_lease.is_error is True and res_w2_no_lease.details is not None
+    assert res_w2_no_lease.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+
+    # 2) Contrast: an UNPINNED desktop worker (target=None) with a pre-acquired lease
+    #    on APP_A CAN switch cleanly to allowed APP_B via lease_acquire.
+    unpinned = ComputerUseWorkerRecord(
+        worker_id="wrk-unpinned-desk",
+        session_id=controller.session_id,
+        goal="Unpinned desktop worker",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-unpinned-desk", controller.session_id
+        ),
+        target=None,
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    unpinned.lease = ComputerLease(
+        lease_id="lease-unpinned-pre-1",
+        mode="input",
+        target=Target(app_id=APP_A, window_id=None),
+        cursor_scope="desktop",
+        turn_id=None,
+        preacquired=True,
+    )
+    unpinned_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=unpinned,
+        controller_override=controller,
+    )
+    assert unpinned_tool is not None
+    res_switch = await unpinned_tool.execute(
+        "c-unpin-la-b",
+        {"op": "lease_acquire", "app_id": APP_B, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_switch.is_error is False, res_switch.text
+    assert unpinned.lease is not None
+    assert unpinned.lease.target.app_id == APP_B
+
+
+@pytest.mark.asyncio
+async def test_observe_mode_ocr_scope_display_requires_display_id_and_real_client_validation(
+    env,
+) -> None:
+    """Wave 1 MAJOR #4: observe(mode='ocr', scope='display') without display_id returns
+    structured invalid_request (never raw Pydantic ValidationError in ObserveParams)."""
+    host, _controller, tool, ctx = env
+    before = len(host.requests)
+
+    # 1) mode="ocr" + scope="display" WITHOUT display_id -> structured invalid_request, 0 RPCs!
+    res_no_disp = await tool.execute(
+        "c-ocr-scope-no-disp",
+        {"op": "observe", "mode": "ocr", "scope": "display", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_no_disp.is_error is True and res_no_disp.details is not None
+    assert res_no_disp.details["code"] == ErrorCode.INVALID_REQUEST.value
+    assert len(host.requests) == before
+
+    # 2) mode="ocr" + scope="display" WITH display_id="primary" -> succeeds via real client!
+    res_with_disp = await tool.execute(
+        "c-ocr-scope-with-disp",
+        {
+            "op": "observe",
+            "mode": "ocr",
+            "scope": "display",
+            "display_id": "primary",
+            "cursor_scope": "desktop",
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res_with_disp.is_error is False, res_with_disp.text
+
+    # 3) scope="display" (mode omitted -> screenshot) -> succeeds cleanly via real client!
+    res_disp_shot = await tool.execute(
+        "c-shot-scope-disp",
+        {"op": "observe", "scope": "display", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_disp_shot.is_error is False, res_disp_shot.text
+
+
+def test_extract_missing_permissions_for_scope_display_observe() -> None:
+    """Wave 1 MINOR #5: observe(scope='display') maps to screen_recording permission handoff."""
+    from local_operator.computer_use.tool import (
+        ComputerParams,
+        _extract_missing_permissions,
+    )
+
+    assert _extract_missing_permissions({}, ComputerParams(op="observe", scope="display")) == [
+        "screen_recording"
+    ]
+    assert _extract_missing_permissions(
+        {}, ComputerParams(op="observe", app_id="com.apple.Notes")
+    ) == ["accessibility"]

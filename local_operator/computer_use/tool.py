@@ -911,7 +911,10 @@ def _extract_missing_permissions(
     single = exc_details.get("permission")
     if isinstance(single, str) and single.strip():
         return [single.strip()]
-    if params.op == "observe" and params.mode in ("window_screenshot", "screenshot", "ocr"):
+    if params.op == "observe" and (
+        params.mode in ("window_screenshot", "screenshot", "ocr")
+        or (params.mode is None and params.scope == "display" and params.app_id is None)
+    ):
         return ["screen_recording"]
     if params.op in ("ground", "record_start", "record_stop", "record_status"):
         return ["screen_recording"]
@@ -1368,14 +1371,12 @@ class _OpContext:
                 and (params.window_id is None or lease.target.window_id == params.window_id)
             )
             can_switch_preacquired_desktop = (
-                worker is not None
+                self._is_desktop_worker_foreground()
                 and lease is not None
                 and lease.preacquired
                 and lease.mode == "input"
                 and lease.cursor_scope == "desktop"
-                and self.cursor_scope == "desktop"
                 and requested_mode == "input"
-                and params.lease_id is None
                 and params.capture_stream is None
             )
             if (
@@ -1442,10 +1443,7 @@ class _OpContext:
         display_observe_mode = (
             params.mode == "screenshot"
             or (params.mode is None and params.scope == "display")
-            or (
-                params.mode == "ocr"
-                and (bool((params.display_id or "").strip()) or params.scope == "display")
-            )
+            or (params.mode == "ocr" and bool((params.display_id or "").strip()))
         )
         is_desktop_display_observe = (
             (worker is None or (is_desktop_worker_fg and self.effective_allowed_apps is None))
@@ -2874,7 +2872,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             "window_id requires app_id.",
         )
     display_scoped_allowed = obs_mode == "screenshot" or (
-        obs_mode == "ocr" and (bool((params.display_id or "").strip()) or params.scope == "display")
+        obs_mode == "ocr" and bool((params.display_id or "").strip())
     )
     requested_app_id: str | None = None
     target: Target | None = None
@@ -4824,17 +4822,17 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
                 "reused": True,
             },
         )
-    # If a desktop-scope worker holds a pre-acquired t=0 lease for a different
-    # app/window and explicitly requests lease_acquire for another allowed target,
-    # release the pre-acquired lease cleanly first (already inside _lease_lock).
+    # If an unpinned desktop-scope worker holds a pre-acquired t=0 lease for a
+    # different app/window and explicitly requests lease_acquire for another
+    # allowed target, release the pre-acquired lease cleanly first (already
+    # inside _lease_lock). Target-pinned workers (worker.target is not None)
+    # are excluded by _is_desktop_worker_foreground().
     if (
-        oc.worker_record is not None
+        oc._is_desktop_worker_foreground()
         and oc.lease is not None
         and oc.lease.preacquired
         and oc.lease.mode == lease_mode == "input"
         and oc.lease.cursor_scope == "desktop"
-        and oc.cursor_scope == "desktop"
-        and params.lease_id is None
         and params.capture_stream is None
     ):
         old_pre_id = oc.lease.lease_id

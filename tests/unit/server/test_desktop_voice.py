@@ -3613,3 +3613,50 @@ async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admi
         assert ok_response.status_code == 200, ok_response.text
         assert ok_response.json()["result"]["text"] == transcript_text
         assert len(rig.pool.remote.admissions) == 1
+
+
+@pytest.mark.asyncio
+async def test_desktop_voice_fail_open_fallback_preserves_pinned_only_provider(
+    rig: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 MAJOR #2: _transcribe fallback retry preserves caller's pinned `only` provider."""
+    from local_operator import settings_io
+    from local_operator.stt import AudioPath, SttOutcome
+    from local_operator.stt.voice_lock import (
+        CODE_ISOLATION_UNAVAILABLE,
+        VoiceLockRejection,
+    )
+
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
+    )
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    seen_calls: list[dict[str, Any]] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) == 1:
+            raise VoiceLockRejection(
+                code=CODE_ISOLATION_UNAVAILABLE,
+                status_code=503,
+                detail="verifier down",
+            )
+        return SttOutcome(
+            text="pinned radient fallback ok",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+    resp = await _recording(rig)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"]["text"] == "pinned radient fallback ok"
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert seen_calls[1]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert seen_calls[1]["voice_lock"].mode == "off"

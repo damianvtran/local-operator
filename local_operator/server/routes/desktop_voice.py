@@ -1085,7 +1085,7 @@ async def _transcribe(
                         store=store,
                         correlation_session_id=session_id,
                         include_groq=True,
-                        only=None,
+                        only=only,
                         voice_lock=VoiceLockConfig(mode="off"),
                         attended_composer=False,
                     )

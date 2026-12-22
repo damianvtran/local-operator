@@ -1207,23 +1207,14 @@ async def transcribe_audio(
         )
 
         walkable = (*STT_RUNG_PATHS, GROQ_STT_RUNG) if include_groq else STT_RUNG_PATHS
-        if fail_open_desktop and fallback_degraded_reason is not None:
-            # Desktop fail-open tries the caller's chosen provider first without
-            # Voice Lock, then falls forward across the remaining available
-            # cascade rungs so a Radient outage/auth gap still transcribes.
-            available_walkable = [
-                rung.path for rung in resolution.rungs if rung.available and rung.path in walkable
-            ]
-            if only is not None and only in available_walkable:
-                candidates = [only, *[p for p in available_walkable if p != only]]
-            else:
-                candidates = available_walkable
-        else:
-            candidates = [
-                rung.path
-                for rung in resolution.rungs
-                if rung.available and rung.path in walkable and (only is None or rung.path == only)
-            ]
+        # Always preserve caller provider pinning (`only=`): when `only` is set,
+        # fail-open retries ONLY that pinned provider without Voice Lock and
+        # never crosses into or bills a different STT provider.
+        candidates = [
+            rung.path
+            for rung in resolution.rungs
+            if rung.available and rung.path in walkable and (only is None or rung.path == only)
+        ]
         if not candidates:
             if fallback_degraded_reason is not None and fallback_origin is not None:
                 # S-5: when best-effort fallback finds no executable fallback
