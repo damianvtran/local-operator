@@ -1319,6 +1319,88 @@ def test_attestation_is_keyed_by_the_answering_base_and_downgrades_clear(env) ->
     )
 
 
+def _contract_check(kind: str, contract: dict[str, int], source: str) -> chk.ItemCheck:
+    return chk.ItemCheck(
+        kind,  # type: ignore[arg-type]
+        f"{kind}-1",
+        kind,
+        "h1",
+        "t1",
+        "up-to-date",
+        remote_revision='"rev-1"',
+        sync_contract=contract,
+        served_by=source,
+    )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ("skill", "agent", "team"),
+        ("agent", "team", "skill"),
+        ("agent", "skill", "team"),
+    ],
+)
+def test_agent_and_team_checks_never_clear_the_skill_attestation(env, order) -> None:
+    """ENG-4410: agent/team responses omit the skill-family fields by design.
+
+    The concurrent runner folds checks in completion order, so an agent or team
+    check finishing after a skill check used to overwrite ``skills`` and
+    ``skill_bundles`` with zeros (wire-freeze ``omitempty``). Whatever the order,
+    the source keeps the skill attestation -- and revision_cas is still folded
+    from every family.
+    """
+
+    ctx, _hub, _agents, _t, root = env
+    identity, _record = _org_record(root, kind="skill")
+    source = identity.hub_source
+    contracts = {
+        "skill": {"revision_cas": 1, "skills": 1, "skill_bundles": 1},
+        "agent": {"revision_cas": 1},
+        "team": {"revision_cas": 1},
+    }
+    svc.record_checks(ctx, [_contract_check(kind, contracts[kind], source) for kind in order])
+
+    entry = st.StatusStore(root).load()["server"]["sources"][source]
+    assert entry["revision_cas"] == 1
+    assert entry["skills"] == 1
+    assert entry["skill_bundles"] == 1
+
+
+def test_a_skill_family_observation_still_clears_a_downgraded_field(env) -> None:
+    """Non-monotone FOR THE SKILL FAMILY: a skill response without bundles clears it."""
+
+    ctx, _hub, _agents, _t, root = env
+    identity, _record = _org_record(root, kind="skill")
+    source = identity.hub_source
+
+    svc.record_checks(
+        ctx,
+        [_contract_check("skill", {"revision_cas": 1, "skills": 1, "skill_bundles": 1}, source)],
+    )
+    svc.record_checks(ctx, [_contract_check("skill", {"revision_cas": 1, "skills": 1}, source)])
+
+    entry = st.StatusStore(root).load()["server"]["sources"][source]
+    assert entry["revision_cas"] == 1
+    assert entry["skills"] == 1
+    assert entry["skill_bundles"] == 0
+
+
+def test_an_agent_check_on_an_untouched_source_seeds_zero_skill_defaults(env) -> None:
+    """A new entry created by an agent observation records revision_cas only."""
+
+    ctx, _hub, _agents, _t, root = env
+    _identity, _record = _org_record(root)
+    source = "https://hub.test/v1"
+
+    svc.record_checks(ctx, [_contract_check("agent", {"revision_cas": 1}, source)])
+
+    entry = st.StatusStore(root).load()["server"]["sources"][source]
+    assert entry["revision_cas"] == 1
+    assert entry["skills"] == 0
+    assert entry["skill_bundles"] == 0
+
+
 def test_auto_apply_holds_a_merge_that_would_empty_text_the_hub_has(env) -> None:
     """Q5: complementary removals that empty a field are HELD for review (auto).
 
