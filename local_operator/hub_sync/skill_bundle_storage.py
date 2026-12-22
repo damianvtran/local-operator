@@ -502,7 +502,20 @@ class ManagedBundleStorage:
                     with self.journal.claim(transaction.operation_id) as claimed:
                         if claimed:
                             self._recover_one(transaction)
-                except (LinkError, TransactionError, ValueError, OSError):
+                except OSError as exc:
+                    # A folder held while an interrupted swap is put back (a scanner or
+                    # antivirus) is momentary, not a damaged record. Blocking it would
+                    # close the only automatic repair and hide the skill until someone
+                    # edits the journal by hand. Leave it pending for the next read;
+                    # recovery aimed at THIS local id still re-raises.
+                    logger.warning(
+                        "will retry bundle transaction %s after %s",
+                        transaction.operation_id,
+                        exc,
+                    )
+                    if local_id is not None:
+                        raise
+                except (LinkError, TransactionError, ValueError):
                     logger.warning(
                         "could not recover bundle transaction %s", transaction.operation_id
                     )

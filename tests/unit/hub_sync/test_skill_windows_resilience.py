@@ -160,3 +160,42 @@ def test_a_short_hold_is_waited_out_and_the_edit_succeeds(tmp_path: Path, monkey
     storage.author(first.name, second, first.fingerprint)
     assert holds["left"] == 0
     assert SkillDocument.from_directory(storage.path(first.name)) == second
+
+
+def test_a_held_folder_during_recovery_leaves_the_record_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A momentary OSError in recovery is retried, not closed as an unreadable record."""
+    storage = ManagedSkillStorage(tmp_path / "profile")
+    first = _doc()
+    storage.author(first.name, first, None)
+    second = _doc("# second\n")
+
+    def crash(phase: str) -> None:
+        if phase == "old-renamed":
+            raise RuntimeError("synthetic crash")
+
+    with pytest.raises(RuntimeError, match="synthetic crash"):
+        storage.author(first.name, second, first.fingerprint, checkpoint=crash)
+    pending = storage.journal.pending(kind="skill")
+    assert [record.phase for record in pending] == ["prepared"]
+    destination, _staged, backup = storage._locations(pending[0])
+
+    real_replace = os.replace
+    refused = []
+
+    def held_once(source, target, *args, **kw):
+        if Path(source) == backup and Path(target) == destination and not refused:
+            refused.append(True)
+            raise PermissionError(13, "folder held by another program")
+        return real_replace(source, target, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", held_once)
+    storage.recover()
+    record = storage.journal.read(pending[0].operation_id)
+    assert record is not None and record.phase == "prepared"
+    assert not destination.exists()
+    storage.recover()
+    assert SkillDocument.from_directory(storage.path(first.name)) == first
+    record = storage.journal.read(pending[0].operation_id)
+    assert record is not None and record.phase == "aborted"

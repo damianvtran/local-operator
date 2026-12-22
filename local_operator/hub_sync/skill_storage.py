@@ -1404,7 +1404,20 @@ class ManagedSkillStorage:
                                 self._recover_adoption(transaction)
                             else:
                                 self._recover_one(transaction)
-                except (LinkError, TransactionError, SkillValidationError, OSError, ValueError):
+                except OSError as exc:
+                    # A folder held while an interrupted swap is put back (a scanner or
+                    # antivirus) is momentary, not a damaged record. Blocking it would
+                    # close the only automatic repair and hide the skill until someone
+                    # edits the journal by hand. Leave it pending for the next read;
+                    # recovery aimed at THIS local id still re-raises.
+                    logger.warning(
+                        "will retry skill transaction %s after %s",
+                        transaction.operation_id,
+                        exc,
+                    )
+                    if local_id is not None:
+                        raise
+                except (LinkError, TransactionError, SkillValidationError, ValueError):
                     # A record naming a name or path this OS cannot use is closed on its
                     # own; every other skill stays readable. Recovery aimed at THIS local
                     # id still refuses, so a forged alias cannot be reported as settled.
