@@ -101,7 +101,10 @@ script was holding.
   :data:`SMALL_JOB_MB` on it: the caller declared one (``memory_mb``), or the
   classifier proved the run narrow (:data:`_NARROW_REASONS`), in which case the
   lane imposes it. A wrong "narrow" verdict therefore costs that one command its
-  run, never the host its memory. An auto-sized ceiling is never small, however
+  run. The cap covers the group AND the descendants that left it, for as long as
+  their parent link holds; a child re-parented to pid 1 is no longer counted, so
+  a line that visibly detaches or starts a browser is never small
+  (:data:`_DETACHES`). An auto-sized ceiling is never small, however
   little a starved host grants, so exhaustion cannot turn a build into one.
 * WHAT ADMITS A SMALL JOB is one inequality, :func:`_fits`: memory available NOW
   covers its cap plus all the growth every live holder is still allowed (cap
@@ -146,7 +149,7 @@ import stat
 import time
 import tomllib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
     Any,
@@ -293,6 +296,9 @@ class HeavyClass:
     #: runs in its own process group, outside this call's cap, so the line is
     #: never small whatever it declares.
     nests_lease: bool = False
+    #: The line detaches a process or starts a browser (:data:`_DETACHES`), so a
+    #: child may end up where the cap cannot follow it: never small.
+    detaches: bool = field(default=False, compare=False)
 
     def small_mb(self, declared_mb: float | None, ceiling_mb: int | None) -> int | None:
         """The enforced cap this job may use the lane under, or None if not small.
@@ -301,7 +307,9 @@ class HeavyClass:
         off: with nothing enforcing a cap there is no small job. A small AUTO
         ceiling does not count (module docstring).
         """
-        if self.long_lived or self.nests_lease or not ceiling_mb or ceiling_mb <= 0:
+        if self.long_lived or self.nests_lease or self.detaches:
+            return None
+        if not ceiling_mb or ceiling_mb <= 0:
             return None
         if declared_mb is not None and 0 < declared_mb <= SMALL_JOB_MB:
             return min(int(ceiling_mb), SMALL_JOB_MB)
@@ -1033,7 +1041,66 @@ def _classify_go_test(args: list[str], assignments: Sequence[str]) -> str:
 
 
 #: The opening of a here-document: ``<<EOF``, ``<<-'EOF'``, ``<<\\EOF``.
-_HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\2")
+_HEREDOC = re.compile(r"<<-?[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def _heredoc_openings(line: str, quotes: list[str]) -> list[re.Match[str]] | None:
+    """The here-documents ``line`` really opens, or None when that is unclear.
+
+    ``<<EOF`` inside quotes or a comment opens nothing. Reading it as an opening
+    swallowed the lines up to the next real ``EOF``, a build among them, and so
+    called a heavy command light (PR #5654 round 1, m2). ``quotes`` is the open
+    quoting carried from line to line: ``'``, ``"``, or ``(`` for a ``$(``.
+    """
+    found: list[re.Match[str]] = []
+    index = 0
+    if re.search(r"\bcase\b", line) and ("(" in quotes or "$(" in line):
+        return None  # an arm's lone ")" would close the substitution early
+    while index < len(line):
+        char = line[index]
+        state = quotes[-1] if quotes else ""
+        if state == "'":
+            if char == "'":
+                quotes.pop()
+        elif char == "\\":
+            index += 1
+        elif char == "`":
+            return None
+        elif line.startswith("$(", index):
+            quotes.append("(")
+            index += 1
+        elif char == '"':
+            if state == '"':
+                quotes.pop()
+            else:
+                quotes.append('"')
+        elif state != '"':
+            if char == "'":
+                if line[index - 1 : index] == "$":
+                    return None  # $'...' has its own escapes
+                quotes.append("'")
+            elif char == "(":
+                quotes.append("(")
+            elif char == ")":
+                if not state:
+                    return None  # a `case` arm, or a line this does not follow
+                quotes.pop()
+            elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+                break
+            elif line.startswith("<<<", index):
+                index += 2
+            elif line.startswith("<<", index):
+                opening = _HEREDOC.match(line, index)
+                if opening is None:
+                    return None
+                found.append(opening)
+                index = opening.end() - 1
+        index += 1
+    return found
+
+
+#: Interpreters whose own language a here-document would be, given by any path.
+_NOT_A_SHELL = re.compile(r"(?:python|node|ruby|perl)[\d.]*")
 #: Words that may run a here-document's text as shell commands, wherever in the
 #: line they stand (``gtimeout 60 bash x.sh``), besides :data:`_SHELLS`.
 _MAY_RUN_TEXT = frozenset({"source", ".", "eval", "ssh", "xargs", "parallel", "make", "sudo"}) | {
@@ -1054,8 +1121,9 @@ def _drop_heredoc_data(command: str) -> str:
     rule clears 86 of them, 18 of which had been refused after 900 s.
 
     A body is data only when nothing left on the line could execute it: no
-    shell-like word, no ``*.sh`` argument, no program given by path or variable.
-    Any doubt keeps the old reading, as does a delimiter that never closes. The
+    shell-like word, no program named by a variable, and no program or ``*.sh``
+    file the line may have written itself, which it would mention twice. Any
+    doubt keeps the old reading, as does a delimiter that never closes. The
     substitutions in an unquoted body do run, so those stay.
     """
     if "<<" not in command:
@@ -1065,11 +1133,15 @@ def _drop_heredoc_data(command: str) -> str:
     substituted: list[str] = []
     found = False
     index = 0
+    quotes: list[str] = []
     while index < len(lines):
         line = lines[index]
         rest.append(line)
         index += 1
-        for opening in _HEREDOC.finditer(line):
+        openings = _heredoc_openings(line, quotes)
+        if openings is None:
+            return command
+        for opening in openings:
             body: list[str] = []
             while index < len(lines) and lines[index].strip("\t\r") != opening.group(3):
                 body.append(lines[index])
@@ -1082,19 +1154,29 @@ def _drop_heredoc_data(command: str) -> str:
                 # Quotes mean nothing in a here-document: `'$(x)'` still runs x.
                 text = "\n".join(body).replace("'", "")
                 substituted.extend(_mask_substitutions(text)[1])
-    if not found:
+    if not found or quotes:
         return command
     kept = "\n".join(rest)
     masked, bodies = _mask_substitutions(kept)
+    files: list[str] = []
     for segment in [*_segments(masked), *(t for b in bodies for t in _segments(b))]:
         words = _strip_wrappers(list(segment))
         if not words:
             continue
         if "/" in words[0] or words[0].startswith("$") or _SUBST in words[0]:
-            return command
-        for word in words:
-            if os.path.basename(word) in _SHELLS | _MAY_RUN_TEXT or word.endswith(".sh"):
+            files.append(os.path.basename(words[0]) if "/" in words[0] else "")
+        for position, word in enumerate(words):
+            if os.path.basename(word) in _SHELLS | _MAY_RUN_TEXT:
                 return command
+            if word.endswith(".sh") and (position or "/" not in word):
+                files.append(os.path.basename(word))
+    for name in files:
+        if _NOT_A_SHELL.fullmatch(name):
+            continue
+        if not re.fullmatch(r"[\w.-]+", name):
+            return command  # named by a variable or a pattern
+        if len(re.findall(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", command)) > files.count(name):
+            return command
     return "\n".join([kept, *substituted])
 
 
@@ -1664,7 +1746,11 @@ def is_heavy(
     is heavy regardless.
     """
     if memory_mb is not None and memory_mb >= HEAVY_MEMORY_MB_THRESHOLD:
-        return HeavyClass(f"memory_mb={int(memory_mb)}", nests_lease=nests_lease(command))
+        return HeavyClass(
+            f"memory_mb={int(memory_mb)}",
+            nests_lease=nests_lease(command),
+            detaches=_DETACHES.search(command) is not None,
+        )
     reason, long_lived = _unpack(_classify_command(command, cwd, 0))
     if reason is None:
         return None
@@ -1674,7 +1760,20 @@ def is_heavy(
         polls_lease=polls_lease(command),
         narrow=reason in _NARROW_REASONS,
         nests_lease=nests_lease(command),
+        detaches=_DETACHES.search(command) is not None,
     )
+
+
+#: Words that leave the command's process tree or usually start a browser, whose
+#: launcher detaches it. The lane's cap follows a child that left the GROUP by its
+#: parent link; one whose parent then exits is re-parented to pid 1 and lost, and
+#: a double fork can do that between two samples. Best effort: a browser started
+#: from inside a script is only covered while its parent lives.
+_DETACHES = re.compile(
+    r"(?<![\w-])(?:setsid|nohup|disown|daemonize|launchctl|playwright|puppeteer|cypress"
+    r"|chrom(?:e|ium)|chromedriver|geckodriver|selenium)(?![\w-])",
+    re.IGNORECASE,
+)
 
 
 #: A command that takes the lease itself, or a nested runtime whose tools do.
@@ -3025,6 +3124,7 @@ def _try_admit(
     memory_mb: int | None,
     small_mb: int | None,
     force: bool = False,
+    measure_mb: Callable[[], int | None] | None = None,
 ) -> _Try:
     """Admit this waiter if it is its turn. Blocking (file locks, maybe ``ps``).
 
@@ -3063,14 +3163,18 @@ def _try_admit(
             for slot in range(_LANE_BASE, _LANE_BASE + _LANE_SLOTS)
             if _slot_locked(directory, slot)
         }
+        open_slot = not all(_slot_locked(directory, slot) for slot in range(max(1, slots)))
+        if measure_mb is not None and open_slot and not ahead:
+            memory_mb = measure_mb()
         room = not lane_locked or (lane_locked <= described and _fits(memory_mb, lane))
-        if not ahead and room:
+        # A slot freed since `open_slot` was read waits for the next poll: taking it
+        # now would run, and record, a cap measured while it was still held.
+        if not ahead and room and (open_slot or measure_mb is None):
             lease = take(False, memory_mb)
             if lease is not None:
                 return _Try(lease=lease, place=place)
         if not small_turn or not alone:
             return _Try(place=place, soon=not ahead and room)
-        open_slot = not all(_slot_locked(directory, slot) for slot in range(max(1, slots)))
         if ahead and open_slot and not line[0].small:
             return _Try(place=place)
         for slot in range(_LANE_BASE + _LANE_SLOTS):
@@ -3113,6 +3217,7 @@ async def acquire(
     small_mb: int | None = None,
     ticket: Ticket | None = None,
     foreground_seconds: float | None = None,
+    measure_mb: Callable[[], int | None] | None = None,
 ) -> Lease | InheritedLease | Refusal | Queued | None:
     """Wait in line, up to ``wait_seconds`` from arrival, for a slot.
 
@@ -3125,7 +3230,9 @@ async def acquire(
     ``lease.memory_mb``. ``foreground_seconds`` returns :class:`Queued` after
     that long instead of waiting on, so the caller can carry on and resume the
     same wait later by passing its ``ticket``, with its place and its waited
-    time intact.
+    time intact. ``measure_mb`` replaces ``memory_mb`` with a cap measured when a
+    full slot is free: under the admission lock, so the record other waiters
+    charge is the cap the job runs with.
 
     Re-entrant: when this process verifiably runs under an ancestor's slot
     (:func:`inherited_lease`, read from ``environ``, default this process's
@@ -3189,6 +3296,7 @@ async def acquire(
                     memory_mb=memory_mb,
                     small_mb=small_mb,
                     force=force,
+                    measure_mb=measure_mb,
                 )
             )
             try:

@@ -956,6 +956,43 @@ def test_a_heredoc_that_may_run_is_still_a_build(command: str) -> None:
     assert heavy_lease.is_heavy(command) is not None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Quoted or commented, `<<EOF` opens nothing: the build after it is real
+        # (PR #5654 round 1, m2).
+        f"grep -n '<<EOF' f\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f'grep -n "<<EOF" f\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF',
+        f"ls  # see <<EOF\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f"echo 'two\n<<EOF'\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f"echo \\<<EOF\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF".replace("\\<<", "\\<\\<"),
+    ],
+)
+def test_a_quoted_heredoc_marker_hides_no_build(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "heavy"),
+    [
+        # A program or script the line only names once was there before it.
+        (f"cat > $S/c.md <<'EOF'\n{_NOTE}EOF\n~/.local/bin/forge-agent comment $S/c.md", False),
+        (f"cat > c.md <<'EOF'\n{_NOTE}EOF\n.venv/bin/python scripts/post.py c.md", False),
+        (f"git add scripts/x.sh && git commit -F - <<'EOF'\n{_NOTE}EOF", False),
+        # One it may have written is run with the text in it.
+        (f"cat > $S/run <<'EOF'\n{_NOTE}EOF\nchmod +x $S/run; $S/run", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\ncp a b; ./b", True),
+        (f"cat > x.sh <<'EOF'\n{_NOTE}EOF\nrunner x.sh", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\n$RUNNER a", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\n./a*", True),
+    ],
+)
+def test_a_program_by_path_keeps_the_text_only_if_the_line_wrote_it(
+    command: str, heavy: bool
+) -> None:
+    assert (heavy_lease.is_heavy(command) is not None) is heavy
+
+
 _PR_NOTE = "### Agent review\n\nRan:\n\npytest tests/\npytest tests/unit -n 8\n"
 
 

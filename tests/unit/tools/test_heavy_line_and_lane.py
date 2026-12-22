@@ -678,3 +678,118 @@ def test_a_small_call_runs_beside_a_large_one_under_the_lane_cap(
     declared, narrow = asyncio.run(run())
     assert "cap=1024 lease=4:" in declared and "small job" not in declared
     assert "cap=1024 lease=" in narrow and "ran as a small job under a 1024 MB" in narrow
+
+
+@pytest.mark.parametrize("small", [True, False])
+def test_the_lane_cap_follows_a_child_that_left_the_group(
+    lease_env: Path, tmp_path: Path, host: Host, small: bool
+) -> None:
+    """A detached child (how Playwright starts its browser) held 420 MB under a
+    200 MB cap beside a large job, and the call ended "exit 0"."""
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "detached.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "child = 'import os,sys,time; open(sys.argv[1],\"w\").write(str(os.getpid()));'\\\n"
+        "        'b = bytearray(os.urandom(1 << 20)) * 300; time.sleep(8)'\n"
+        "sys.exit(subprocess.run([sys.executable, '-c', child, sys.argv[1]],\n"
+        "                        start_new_session=True).returncode)\n"
+    )
+    command = f"{sys.executable} {script} {pid_file}"
+    if small:
+        # Heavy by what it runs, small by what it declares.
+        command = f"go() {{ {command}; }}; go test ./a -run TestX"
+
+    async def run() -> ToolResult:
+        context = ToolContext(cwd=str(tmp_path), session_id="s1", jobs=AsyncJobManager())
+        held = _large(lease_env) if small else None
+        args = {"command": command, "memory_mb": 150 if small else 2048, "timeout": 60}
+        result = await builtin.execute_bash("t", args, None, None, context)
+        if held is not None:
+            held.release()
+        return result
+
+    text = _text(asyncio.run(run()))
+    pid = int(pid_file.read_text())
+    if small:
+        assert "MEMORY LIMIT EXCEEDED" in text
+        asyncio.run(_until(lambda: not heavy_lease._pid_alive(pid), 10))
+    else:
+        assert "exit code: 0" in text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "setsid go test ./a -run TestX",
+        "nohup go test ./a -run TestX",
+        "npx playwright test a.spec.ts",
+        "go test ./a -run TestX; chrome --headless",
+    ],
+)
+def test_a_line_that_detaches_or_starts_a_browser_is_never_small(command: str) -> None:
+    heavy = heavy_lease.is_heavy(command, 1024)
+    assert heavy is not None and heavy.small_mb(1024, 1024) is None
+
+
+def test_an_automatic_cap_is_measured_when_the_slot_comes(
+    lease_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sized while the job ahead held its memory, it stayed that small."""
+    ceiling = [1976]
+    sized: list[float | None] = []
+    real = builtin._configured_memory_budget
+
+    def budget(override: float | None) -> Any:
+        sized.append(override)
+        return real(override if override is not None else ceiling[0])
+
+    monkeypatch.setattr(builtin, "_configured_memory_budget", budget)
+
+    async def run() -> tuple[str, int | None]:
+        jobs = AsyncJobManager()
+        context = ToolContext(cwd=str(tmp_path), session_id="s1", jobs=jobs)
+        held = _large(lease_env)
+        show = 'go() { echo "cap=$LOCAL_OPERATOR_RESOLVED_MEMORY_MB"; sleep 1; }; go build ./...'
+        result = await builtin.execute_bash("t", {"command": show}, None, None, context)
+        assert result.details is not None
+        job = jobs.get(result.details["job_id"])
+        assert job is not None
+        await _until(lambda: len(sized) >= 2)  # the job's own pass, now waiting too
+        ceiling[0] = 2100
+        held.release()
+        await _until(lambda: heavy_lease.read_holders(lease_env))
+        recorded = heavy_lease.read_holders(lease_env)[0].memory_mb
+        await _until(lambda: job.status != "running")
+        await jobs.dispose()
+        return job.result_text or "", recorded
+
+    text, recorded = asyncio.run(run())
+    assert "cap=2100" in text and recorded == 2100
+
+
+def test_a_slot_freed_mid_attempt_is_not_taken_with_a_stale_cap(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = _large(tmp_path)
+    real, freed = heavy_lease._slot_locked, []
+
+    def locked(directory: Path, slot: int) -> bool:
+        answer = real(directory, slot)
+        if slot == 0 and answer:
+            held.release()  # right after it was read as taken
+            freed.append(slot)
+        return answer
+
+    monkeypatch.setattr(heavy_lease, "_slot_locked", locked)
+
+    async def run() -> heavy_lease.Lease:
+        lease = await heavy_lease.acquire(
+            tmp_path, 1, wait_seconds=20, reason="r", memory_mb=1976, measure_mb=lambda: 9216
+        )
+        assert isinstance(lease, heavy_lease.Lease)
+        return lease
+
+    lease = asyncio.run(run())
+    assert freed and heavy_lease.read_holders(tmp_path)[0].memory_mb == 9216
+    lease.release()

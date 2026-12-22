@@ -3266,6 +3266,7 @@ async def _acquire_heavy_lease(
     memory_budget: memory_guard.Budget,
     *,
     queued: _QueuedBash | None = None,
+    measured: list[memory_guard.Budget] | None = None,
     foreground_seconds: float | None = None,
 ) -> heavy_lease.Lease | heavy_lease.InheritedLease | heavy_lease.Queued | ToolResult | None:
     """Queue a heavy command for the machine-wide slot; None for everything else.
@@ -3298,6 +3299,11 @@ async def _acquire_heavy_lease(
     call gives up only its turn, not its place: it gets a
     :class:`heavy_lease.Queued` back and :func:`_queue_as_job` waits on.
     ``queued`` is that second half, bounded by ``background_wait_seconds``.
+
+    ``measured`` receives the budget a full slot was admitted with, when the cap
+    is automatic. It is taken at admission, not before the wait: a cap sized
+    while the job ahead still held its memory gave 1976 MB on a host with 30 GB
+    free at the start (PR #5654 round 1, m1).
 
     Re-entrant: a runtime that itself runs inside a leased command (a ``lop
     exec`` or nested lop launched from one) gets a
@@ -3367,6 +3373,13 @@ async def _acquire_heavy_lease(
             )
 
     enforced_mb = None if memory_budget.source == "disabled" else memory_budget.ceiling_mb
+
+    def _measure() -> int | None:
+        fresh = _configured_memory_budget(None)
+        assert measured is not None
+        measured[:] = [fresh]
+        return None if fresh.source == "disabled" else fresh.ceiling_mb
+
     result = await heavy_lease.acquire(
         heavy_lease.lease_dir(),
         settings.slots,
@@ -3381,6 +3394,7 @@ async def _acquire_heavy_lease(
         # The ceiling this command runs under, for the audit trail; None when
         # the memory cap is off (there is no ceiling to record).
         memory_mb=enforced_mb,
+        measure_mb=_measure if measured is not None else None,
         small_mb=heavy.small_mb(params.memory_mb, enforced_mb),
         ticket=queued.ticket if queued is not None else None,
         foreground_seconds=foreground_seconds,
@@ -3437,9 +3451,10 @@ def _queue_as_job(
 
     Nothing has been spawned yet, so unlike ``_detach_to_job`` there is no
     process to hand over: the job runs :func:`_execute_bash` again from the top
-    with the call's own arguments, its place in line and the job's signal. That
-    repeats every check of the first pass on the machine as it is when the slot
-    comes, and leaves one implementation of running a command.
+    with the call's own arguments, its place in line and the job's signal, which
+    leaves one implementation of running a command. Its checks are repeated when
+    the job is created, BEFORE it waits; only the automatic memory cap is measured
+    again when the slot comes (``measured`` in :func:`_acquire_heavy_lease`).
     """
     from local_operator.guardrails.removals import CURRENT_SETTLEMENT
 
@@ -3484,6 +3499,11 @@ def _queue_as_job(
         )
     except Exception:  # noqa: BLE001 - no job slot free: wait in the foreground instead
         return None
+    # A subagent or `lop exec` is disposed when its turn ends, which would cancel
+    # this job before it ever ran: such a host waits for it first.
+    hold = getattr(context.jobs, "hold_turn_for", None)
+    if callable(hold):
+        hold(job_id)
     if removal is not None:
         removal.deferred = True
     place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
@@ -3498,10 +3518,21 @@ def _queue_as_job(
         "bash",
         f"job {job_id}: QUEUED, not started yet. It is a heavy job ({heavy.reason}): {place}"
         f"behind {heavy_lease.describe_holders(queued.holders)}. It starts by itself when "
-        "admitted and its result auto-delivers. Do other work; do not run it again. "
+        "admitted, on the files as they are then, and its result auto-delivers. Do other "
+        "work; do not run it again. "
         f"jobs(op='cancel') withdraws it.{hint}\ncommand: {params.command}",
         details={"job_id": job_id, "backgrounded": True, "heavy_job_queued": True},
     )
+
+
+def _stop_escaped(guard: memory_guard.Guard) -> None:
+    """Kill what left the command's group; never raises (a stop path)."""
+    from local_operator.procstate import hard_kill_signal
+
+    signum = hard_kill_signal()
+    if signum is not None:
+        with contextlib.suppress(Exception):
+            guard.stop_escaped(signum)
 
 
 def _release_heavy_lease_on_exit(
@@ -6385,6 +6416,8 @@ async def _execute_bash(
         and context.jobs is not None
         and not getattr(context, "monitor_check", False)
     )
+    remeasured: list[memory_guard.Budget] = []
+    auto_cap = params.memory_mb is None and memory_budget.source != "disabled"
     heavy = await _acquire_heavy_lease(
         tool_call_id,
         params,
@@ -6394,6 +6427,7 @@ async def _execute_bash(
         heavy_class,
         memory_budget,
         queued=_queued,
+        measured=remeasured if auto_cap else None,
         foreground_seconds=(
             None if not can_queue else 0.0 if params.background else HEAVY_QUEUE_FOREGROUND_SECONDS
         ),
@@ -6413,6 +6447,7 @@ async def _execute_bash(
             heavy_class,
             memory_budget,
             queued=_QueuedBash(heavy.ticket, None, ""),
+            measured=remeasured if auto_cap else None,
         )
         assert not isinstance(heavy, heavy_lease.Queued)  # no foreground bound this time
     if isinstance(heavy, ToolResult):
@@ -6421,6 +6456,13 @@ async def _execute_bash(
         # The lane admitted this cap, not the one resolved above.
         memory_budget = _configured_memory_budget(heavy.memory_mb)
         env[memory_guard.RESOLVED_MEMORY_MB_ENV] = str(memory_budget.ceiling_mb)
+    elif isinstance(heavy, heavy_lease.Lease) and remeasured:
+        memory_budget = remeasured[-1]
+        env[memory_guard.RESOLVED_MEMORY_MB_ENV] = str(memory_budget.ceiling_mb)
+    if _queued is not None and _queued.jobs is not None:
+        started = getattr(_queued.jobs, "note_held_start", None)
+        if callable(started):
+            started(_queued.job_id)
     heavy_slot: heavy_lease.Lease | heavy_lease.InheritedLease | None = heavy
     spawn_options: dict[str, Any] = dict(detached_popen_kwargs())
     lease_fd = heavy_slot.fileno() if heavy_slot is not None else None
@@ -6889,9 +6931,18 @@ async def _execute_bash(
     # host) is the pre-guard behaviour. The guard can only ever read and kill
     # THIS pgid: it never discovers a group of its own, so it cannot touch the
     # runtime or a sibling session (F5).
+    in_lane = isinstance(heavy_slot, heavy_lease.Lease) and heavy_slot.lane
     guard: memory_guard.Guard | None = None
     if spawned_pgid is not None and memory_budget.source != "disabled":
-        guard = memory_guard.Guard(spawned_pgid, memory_budget)
+        # A lane job runs beside a large one on the strength of its cap, so its
+        # cap also covers children that left the group (Playwright starts its
+        # browser detached): one held 420 MB under a 200 MB cap, unseen (PR #5654
+        # round 1, M2). Elsewhere the slot itself keeps such jobs apart.
+        guard = (
+            memory_guard.Guard(spawned_pgid, memory_budget, descendants=True)
+            if in_lane
+            else memory_guard.Guard(spawned_pgid, memory_budget)
+        )
     elif memory_budget.source == "disabled":
         # One line, once, on the reason the guard is not protecting this
         # command. Logged rather than streamed: a per-command advisory would be
@@ -7096,6 +7147,10 @@ async def _execute_bash(
             # it signals nothing, so the keeper stays the one stop authority.
             tool_stops.append(_tool_stop_reason())
             return
+        if in_lane and guard is not None:
+            # Before the group: a detached child's parent link is the only proof
+            # it is ours, and it is gone once its parent dies.
+            _stop_escaped(guard)
         terminate_process_tree(process.pid, force=True)
         # Which stop this was, for the lease's release row: read from the
         # flag each stop path sets BEFORE calling here. Recorded once per
@@ -41447,6 +41502,9 @@ async def execute_jobs(
                 except Exception:  # noqa: BLE001 — a stop must not fail over evidence
                     stamp = None
             cancelled = await jobs.cancel(effective_id)
+            release_hold = getattr(jobs, "release_turn_hold", None)
+            if cancelled and callable(release_hold):
+                release_hold(effective_id)  # the model asked for it, so it knows
             if not cancelled:
                 # Belt-and-braces: the row passed the status check but the manager
                 # still refused (it settled in the window between). Undo both halves.

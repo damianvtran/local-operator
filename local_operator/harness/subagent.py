@@ -3498,6 +3498,15 @@ def _make_runner(
                 # Upward, on every settle (completed, failed, cancelled): what
                 # the child read reaches the parent with its result.
                 _propagate_child_profile_taint(parent_session, child)
+            unrun = getattr(child, "unrun_held_commands", None)
+            lines = unrun() if callable(unrun) else []
+            if isinstance(lines, list) and lines:
+                # The parent reads only this string, and must not take a command
+                # that was cut off in the queue for one that ran.
+                key = "error" if final["error"] else "text"
+                final[key] = "\n\n".join(
+                    [str(final[key] or ""), "[" + " ".join(lines) + "]"]
+                ).strip()
             if final["error"]:
                 # The child's loop reported a provider/turn error; the job
                 # must settle failed with it, not completed with the partial
