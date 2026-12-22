@@ -368,9 +368,9 @@ the one the desktop client reads): nothing is rolled back, the
 
   A press that stops a turn, a loop or a goal between two turns also holds the
   standing goal: it stays set, its judge state reads `waiting`, and neither the judge
-  nor the recovery check continues it until the user sends a message or sets the goal
-  again. The hold survives a restart. An abort the harness makes for itself does not
-  hold the goal.
+  nor the recovery check continues it until the user sends a message, answers a
+  question card, or sets the goal again. The hold survives a restart. An abort the
+  harness makes for itself does not hold the goal.
 
   The runtime op it maps to is the existing `abort` control frame
   (`AttachedSession.interrupt` → `AttachedSession.abort` → `ServingSessionHandle

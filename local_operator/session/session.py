@@ -17844,6 +17844,31 @@ class Session:
         """
         self._request_approval = handler
 
+    def _user_answered_card(self, message: CustomMessage) -> bool:
+        """Whether the USER answered this card, so a goal they stopped may go on.
+
+        The row alone cannot say. The agent's ``ask_withdraw answered_in_chat`` is
+        recorded as an ordinary user answer, and it can file words from before the
+        stop. The queue's record names the surface that answered, and ``chat`` is
+        written by that tool alone.
+
+        With no readable record the stop stays in force. A real answer always has
+        one: the queue builds the row from it, and every answer stores a surface.
+        """
+        if message.custom_type != ASK_RESPONSE_MESSAGE_TYPE:
+            return False
+        # A LATE answer counts. ``ask_answer_is_person`` leaves it out for the
+        # highlights, but the user still acted and it still opens a turn.
+        if not (ask_answer_is_person(message) or message.details.get("status") == "late"):
+            return False
+        try:
+            record = self.ask_queue().find(str(message.details.get("ask_id") or ""))
+            surface = record["answered_by"]["surface"]
+        except Exception:  # noqa: BLE001 — a failed read must not lose the delivery
+            logger.warning("could not read who answered a card; a held goal stays held")
+            return False
+        return bool(surface) and surface != "chat"
+
     async def deliver_ask_messages(self, messages: list[CustomMessage]) -> None:
         """Hand queued-ask response/timeout rows to this session (design §2.3).
 
@@ -17871,16 +17896,7 @@ class Session:
         """
         if not messages or self._disposed:
             return
-        if any(
-            ask_answer_is_person(message)
-            # A LATE answer is one too. That helper leaves it out for the
-            # highlights, but the user still acted and it still opens a turn.
-            or (
-                message.custom_type == ASK_RESPONSE_MESSAGE_TYPE
-                and message.details.get("status") == "late"
-            )
-            for message in messages
-        ):
+        if any(self._user_answered_card(message) for message in messages):
             # Answering a card is the user acting, like a typed message, so a goal
             # they stopped may go on from here. A decline, a dismissal and a
             # deadline notice are not a request for more work and leave it held.

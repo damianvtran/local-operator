@@ -946,7 +946,10 @@ async def test_answering_a_card_lets_a_stopped_goal_continue(tmp_path, when):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["decline", "dismiss", "withdraw", "deadline"])
+@pytest.mark.parametrize(
+    "ending",
+    ["decline", "dismiss", "withdraw", "deadline", "agent files a chat answer", "agent files late"],
+)
 async def test_a_card_nobody_answered_leaves_a_stopped_goal_held(tmp_path, ending):
     directory = tmp_path / "sess"
     stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
@@ -963,6 +966,16 @@ async def test_a_card_nobody_answered_leaves_a_stopped_goal_held(tmp_path, endin
         elif ending == "withdraw":
             assert queue.withdraw(ask_id, reason="moot")["ok"] is True
             await queue.reconcile()
+        elif ending.startswith("agent files"):
+            # The agent's own tool, recorded as a user answer. The words can be
+            # from before the stop, so they are not the user coming back.
+            if ending == "agent files late":
+                await _pass_the_deadline(queue)
+            words = {"q0": ["yes"]}
+            filed = session.withdraw_ask(ask_id, reason="answered_in_chat", answers=words)
+            assert filed["ok"] is True, filed
+            await queue.reconcile()
+            await wait_for(lambda: stream.turn_calls == 2)
         else:
             await _pass_the_deadline(queue)
         await asyncio.sleep(0.05)
@@ -970,6 +983,26 @@ async def test_a_card_nobody_answered_leaves_a_stopped_goal_held(tmp_path, endin
         assert session.goal_judge_state.held
         assert len(stream.judge_calls) == 1
         assert goal_continuation_prompt("Ship it") not in _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_an_answer_whose_record_cannot_be_read_keeps_the_stop(tmp_path, monkeypatch):
+    """The answer is still delivered; only the user's stop is not lifted by it."""
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(tmp_path / "sess", stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        queue, ask_id = _queue_card(session)
+        await _stop_while_judging(session, handle, stream)
+        assert session.respond_ask(ask_id, {"q0": ["yes"]}, by="desktop")["ok"] is True
+        monkeypatch.setattr(queue, "find", lambda *_args: None)
+        await queue.reconcile()
+        await wait_for(lambda: stream.turn_calls == 2)
+        assert session.goal_judge_state.held
     finally:
         await handle.dispose()
         await session.dispose()
