@@ -142,6 +142,7 @@ from local_operator.session.runtime.server import (
 )
 from local_operator.session.runtime.server import audio_blocks as _audio_blocks
 from local_operator.session.runtime.server import document_blocks as _document_blocks
+from local_operator.session.runtime.server import image_blocks as _image_blocks
 from local_operator.session.runtime.server import (
     image_blocks_in_thread as _image_blocks_async,
 )
@@ -675,6 +676,53 @@ def _already_bounded(images: Any) -> bool:
     if not images:
         return True
     return not isinstance(images[0], Mapping)
+
+
+def _stage_image_refs(blocks: Sequence["ImageContent"]) -> tuple[dict[str, Any], ...]:
+    """Put decoded images in the attachment store; return their inbox-row refs.
+
+    Raises when any image cannot be carried. The refs are resolved here through the
+    very function the successor's replay calls (``server.image_blocks``), because
+    ``process._run_owner_prompt`` drops the WHOLE message over one ref that function
+    refuses: checking with a second copy of its rules would let the two drift, and
+    the cost of a drift is a queued message nobody runs.
+
+    Blocking (base64, hash, disk): call it off the event loop.
+    """
+    from local_operator.session.attachments import AttachmentStore
+
+    store = AttachmentStore()
+    wanted: list[dict[str, Any]] = []
+    for block in blocks:
+        digest = block.digest
+        if block.data:
+            stored = store.put(block.data, block.mime_type)
+            digest = stored.digest if stored is not None else None
+        if not digest:
+            raise ValueError("an image could not be stored for the successor")
+        wanted.append({"digest": digest, "origin_path": block.path or ""})
+    return tuple(
+        {
+            "digest": block.digest,
+            "mime_type": block.mime_type,
+            "bytes": block.byte_len,
+            **({"origin_path": block.path} if block.path else {}),
+        }
+        for block in _image_blocks(wanted)
+    )
+
+
+def _rides_a_spool_row(submitted: Any, blocks: Sequence[Any] | None, audio: Any) -> bool:
+    """Whether an inbox row can hold everything the sender attached.
+
+    A recording never can: ``InboxLine`` has no field for one, so its text would be
+    queued under a success receipt and the recording lost. Nor can an image that
+    ingest dropped as undecodable. A live turn tolerates that drop, but here the
+    sender would be told "queued" with no turn on screen to show what is missing.
+    Both read what was SUBMITTED, since the decoded lists have already lost it.
+    """
+    # ``blocks`` is None for a sender that passed no images: see ``_already_bounded``.
+    return not audio and len(submitted or ()) == len(blocks or ())
 
 
 def _question_prose(question: Any) -> str:
@@ -3790,6 +3838,27 @@ class ServingSessionHandle(SessionHandle):
             trigger = ""
         return RuntimeRetiring(trigger=trigger)
 
+    async def _stage_refs_for_successor(
+        self, blocks: Sequence["ImageContent"], documents: Sequence["DocumentContent"]
+    ) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
+        """``(image_refs, file_refs)`` for a row, or the refusal if one cannot be carried.
+
+        Returns WITHOUT suspending when there is no image, for the ordering reason
+        ``server.image_blocks_in_thread`` documents. Documents need no store write:
+        ``server.document_blocks`` read each one out of the store moments ago.
+        """
+        file_refs = tuple(
+            {"digest": block.digest, "name": block.filename, "path": block.path}
+            for block in documents
+        )
+        if not blocks:
+            return (), file_refs
+        try:
+            return await asyncio.to_thread(_stage_image_refs, blocks), file_refs
+        except Exception:  # noqa: BLE001 — an uncarriable image is a refusal, not a crash
+            logger.warning("could not stage an image for the successor", exc_info=True)
+        raise self._retiring_refusal()
+
     async def _spool_for_successor(
         self,
         text: str,
@@ -3805,6 +3874,8 @@ class ServingSessionHandle(SessionHandle):
         message_id: str = "",
         custom_type: str = "",
         bridge_meta: dict[str, Any] | None = None,
+        image_refs: tuple[dict[str, Any], ...] = (),
+        file_refs: tuple[dict[str, Any], ...] = (),
         raise_reader: bool = True,
     ) -> str:
         """Spool one message for the successor runtime, and receipt it.
@@ -3860,6 +3931,10 @@ class ServingSessionHandle(SessionHandle):
         the operator's own words on the desktop (measured on a live session: 10
         such rows). Defaults False so every peer caller and every row an older
         build wrote reads exactly as before.
+
+        ``image_refs``/``file_refs`` are the OWNER's attachments as store digests
+        (``_stage_refs_for_successor``), dropped for any other source: a peer's row
+        is the sender's to shape and must not name files in this store.
         """
         from local_operator.session.runtime.inbox import (
             SOURCE_USER,
@@ -3916,6 +3991,8 @@ class ServingSessionHandle(SessionHandle):
                     # cannot re-derive it (H5 F3). Omitted (empty) on the
                     # owner-prompt paths, whose rows stay byte-identical.
                     bridge_meta=bridge_meta or {},
+                    image_refs=image_refs if source == SOURCE_USER else (),
+                    file_refs=file_refs if source == SOURCE_USER else (),
                 ),
                 raise_reader=raise_reader,
             )
@@ -5184,17 +5261,12 @@ class ServingSessionHandle(SessionHandle):
             self._refuse_admitted(command_id)
             raise RuntimeError("goal continuation no longer current")
         if self._updating:
-            if blocks or document_blocks_decoded:
-                # An inbox row is text, so carrying an image- or document-
-                # carrying prompt would shed the user's file while promising it
-                # was queued. The refusal returns the draft, which is true here
-                # — the text IS still theirs — and it names no build: the
-                # window's own phrase would claim "the one it loaded is gone
-                # from disk", which is false for a superseded tree (the
-                # D10/MAJOR-2 class).
-                self._refuse_admitted(command_id)
-                raise self._retiring_refusal()
             try:
+                if not _rides_a_spool_row(images, blocks, audio):
+                    raise self._retiring_refusal()
+                image_refs, file_refs = await self._stage_refs_for_successor(
+                    blocks, document_blocks_decoded
+                )
                 receipt = await self._spool_for_successor(
                     text,
                     mode="mailbox",
@@ -5205,6 +5277,8 @@ class ServingSessionHandle(SessionHandle):
                     command_id=command_id,
                     harness_injected=harness_injected,
                     mesh_origin=mesh_origin,
+                    image_refs=image_refs,
+                    file_refs=file_refs,
                 )
             except BaseException:
                 # No durable spool owns the message on failure/cancellation: release
@@ -5239,18 +5313,20 @@ class ServingSessionHandle(SessionHandle):
             # ``_exit_committed`` is the drain's own terminal rung — once the
             # process is taking the exit nothing will ever read the spool.
             #
-            # ATTACHMENTS ARE THE ONE THING THE VEHICLE CANNOT CARRY: an inbox
-            # row is text (``inbox.InboxLine``), so spooling an image-carrying
-            # prompt would return a receipt for a message that arrives without
-            # its attachment — losing the user's file while telling them it was
-            # queued. It takes the refusal, which returns both to the composer.
-            if (
-                self._draining
-                and not self._exit_committed
-                and not blocks
-                and not document_blocks_decoded
-            ):
+            # Images and documents ride the row as store digests. A RECORDING IS
+            # THE ONE THING THE VEHICLE CANNOT CARRY (``_rides_a_spool_row``), so
+            # it takes the refusal, which returns the message to its sender.
+            if self._draining and not self._exit_committed:
                 try:
+                    if not _rides_a_spool_row(images, blocks, audio):
+                        raise self._retiring_refusal()
+                    image_refs, file_refs = await self._stage_refs_for_successor(
+                        blocks, document_blocks_decoded
+                    )
+                    if self._exit_committed:
+                        # Storing an image suspends, so the exit can be taken
+                        # meanwhile: the check above, asked again.
+                        raise self._retiring_refusal()
                     receipt = await self._spool_for_successor(
                         text,
                         mode="mailbox",
@@ -5263,6 +5339,8 @@ class ServingSessionHandle(SessionHandle):
                         command_id=command_id,
                         harness_injected=harness_injected,
                         mesh_origin=mesh_origin,
+                        image_refs=image_refs,
+                        file_refs=file_refs,
                     )
                 except BaseException:
                     # A failed/cancelled spool has no successor-owned message to
@@ -6763,14 +6841,13 @@ class ServingSessionHandle(SessionHandle):
 
                 self._command_reservations.reject(command_id)
                 raise DocumentCarriageUnsupported()
-        # ATTACHMENTS KEEP THEIR PRE-CHANGE CARRIAGE, and the fact is computed
-        # here rather than inside the admission for the same reason the blocks
-        # are: it is part of what the caller submitted, before any await. An
-        # ``InboxLine`` is text, so an image/recording/document steer has no
-        # durable home on the successor spool — it is admitted into the live
-        # queue exactly as before this seam and stays lossy on a runtime swap,
-        # which is a known gap listed on the PR rather than papered over with a
-        # refusal (refusing it broke the tree's own mid-turn ``/goal`` e2e).
+        # ON THE ORDINARY PATH AN ATTACHMENT STEER TAKES NO SPOOL COPY, and the
+        # fact is computed here rather than inside the admission for the same
+        # reason the blocks are: it is part of what the caller submitted, before
+        # any await. It is admitted into the live queue only, so it stays lossy on
+        # a runtime swap — a known gap, not a limit of the row, which can carry
+        # images and documents (the update window's arm uses that). Refusing it
+        # instead broke the tree's own mid-turn ``/goal`` e2e.
         carries_attachments = bool(images or audio or document_blocks_decoded)
         # ONE STEER AT A TIME, in arrival order: the durable spool write below
         # is awaited, so without this lock two corrections submitted together
@@ -6790,6 +6867,7 @@ class ServingSessionHandle(SessionHandle):
                     audio_blocks=audio_blocks_decoded,
                     document_blocks=document_blocks_decoded,
                     carries_attachments=carries_attachments,
+                    rides_a_spool_row=_rides_a_spool_row(images, blocks, audio),
                     computer_epoch=computer_epoch,
                     harness_injected=harness_injected,
                     owner_typed=owner_typed,
@@ -6886,6 +6964,8 @@ class ServingSessionHandle(SessionHandle):
         document_blocks: list[Any],
         carries_attachments: bool,
         harness_injected: bool,
+        # False so a caller that does not say is refused, never queued in part.
+        rides_a_spool_row: bool = False,
         computer_epoch: int | None = None,
         owner_typed: bool = True,
         delivery: str | None = None,
@@ -6922,15 +7002,16 @@ class ServingSessionHandle(SessionHandle):
         # then dispose it. It is the owner's own words, so it takes the spool and
         # the owner's receipt: the successor runs it, at the head of the turn the
         # prompt above it opens.
-        # ATTACHMENTS CANNOT RIDE THE SPOOL in this window, and this window has
-        # no other vehicle — so an attachment steer keeps the refusal it has
-        # always taken here. The normal path below keeps its pre-change in-memory
-        # carriage instead (see that block).
+        # The spool is this window's ONLY vehicle, so its images and documents ride
+        # the row and a recording, which no row can hold, is refused. The normal
+        # path below keeps attachments in memory instead (see that block).
         if self._updating:
-            if carries_attachments:
-                self._refuse_admitted(command_id)
-                raise self._retiring_refusal()
             try:
+                if not rides_a_spool_row:
+                    raise self._retiring_refusal()
+                image_refs, file_refs = await self._stage_refs_for_successor(
+                    blocks, document_blocks
+                )
                 receipt = await self._spool_for_successor(
                     text,
                     mode="mailbox",
@@ -6941,13 +7022,18 @@ class ServingSessionHandle(SessionHandle):
                     command_id=command_id,
                     harness_injected=harness_injected,
                     mesh_origin=mesh_origin,
+                    image_refs=image_refs,
+                    file_refs=file_refs,
                     raise_reader=False,
                 )
-            finally:
-                # A spooled steer is not in this session's transcript, so its
-                # producer identity must stay retryable — the same rule the
-                # refusal's reject keeps below.
-                self._command_reservations.reject(command_id)
+            except BaseException:
+                # Nothing holds the message: release the frozen file ticket too, as
+                # ``prompt``'s twin of this arm does.
+                self._refuse_admitted(command_id)
+                raise
+            # A spooled steer is not in this session's transcript, so its producer
+            # identity must stay retryable. The ticket is kept for the spool's drain.
+            self._command_reservations.reject(command_id)
             return receipt, True
         # THE UPDATE WINDOW WAS THE ONLY SPOOLING STEER; EVERY PLAIN ACCEPTED
         # STEER NOW TAKES THE SPOOL (an attachment steer keeps its in-memory
@@ -6971,10 +7057,9 @@ class ServingSessionHandle(SessionHandle):
         # copy once the row it wrote is durable, so normal operation leaves nothing
         # for a successor to deliver twice.
         #
-        # AN ATTACHMENT STEER IS NOT SPOOLED (the decision is in ``steer``): the
-        # vehicle is text, so the row would drop the image/recording/document and
-        # a successor would deliver a message the user did not send. It keeps the
-        # pre-change in-memory carriage instead.
+        # AN ATTACHMENT STEER IS NOT SPOOLED HERE (the decision is in ``steer``): a
+        # text-only copy would have a successor deliver a message the user did not
+        # send. It keeps its in-memory carriage instead.
         if not carries_attachments:
             try:
                 await self._spool_for_successor(

@@ -4196,6 +4196,27 @@ class _ReplyDraft(SessionDraft):
     cursor: int
 
 
+def _draft_with_images(
+    text: str, images: Sequence[ImageContent] | None, accepted: SessionDraft | None
+) -> SessionDraft:
+    """The draft that returns a sent message to the composer, images included.
+
+    ``accepted`` is the submit-time snapshot and already holds them. A send that has
+    none (a slash command's request) gets one marker per image after its text.
+    """
+    draft = accepted or SessionDraft(text=text)
+    if accepted is None and images:
+        from local_operator.tui.widgets.editor import Attachment, _marker_indices
+
+        index = max(_marker_indices(text), default=0)
+        for image in images:
+            index += 1
+            marker = f"[Image #{index}]"
+            draft.attachments[index] = Attachment(image, marker)
+            draft.text += "\n" + marker
+    return draft
+
+
 class _QueuedPrompt(NamedTuple):
     """One message this surface sent into a draining runtime's spool.
 
@@ -4203,11 +4224,16 @@ class _QueuedPrompt(NamedTuple):
     announce the message under — one identity through the whole handover, which
     is what lets the marker come down on the announcement and the recall address
     the spool row (`inbox.withdraw_inbox`).
+
+    ``draft`` is what a recall returns when the message carried images: the spool
+    row it withdraws was the only other copy of them. ``None`` for a text-only
+    message, whose ``text`` is the whole of it.
     """
 
     command_id: str
     text: str
     reply: _ReplyDraft | None = None
+    draft: SessionDraft | None = None
 
 
 class _PendingUserEcho(NamedTuple):
@@ -7734,7 +7760,7 @@ class OperatorApp(App[None]):
         accepted: SessionDraft | None = None,
         seam: bool = False,
     ) -> None:
-        restored = accepted or SessionDraft(text=text)
+        restored = _draft_with_images(text, images, accepted)
         # ``seam`` is opt-in per CALLER rather than a property of the restore,
         # because it shows a new line in the composer and that is a visual
         # change to a surface. The three SOCKET-refusal routes pass it —
@@ -7756,15 +7782,6 @@ class OperatorApp(App[None]):
         # without one) and a caret carried into a restore would be the position
         # the user happened to be at when they pressed Enter, which is not where
         # an edit appends.
-        if accepted is None and images:
-            from local_operator.tui.widgets.editor import Attachment, _marker_indices
-
-            index = max(_marker_indices(text), default=0)
-            for image in images:
-                index += 1
-                marker = f"[Image #{index}]"
-                restored.attachments[index] = Attachment(image, marker)
-                restored.text += "\n" + marker
         if self._is_current(source):
             editor = self._editor()
             editor.forget_prompt(text)
@@ -37581,7 +37598,17 @@ class OperatorApp(App[None]):
                 if receipt == SPOOL_RECEIPT_PROMPT:
                     # The row is marked, not narrated: see the constants above.
                     reply = accepted if isinstance(accepted, _ReplyDraft) else None
-                    self._mark_prompt_queued(source, echo.message_id, text, reply=reply)
+                    self._mark_prompt_queued(
+                        source,
+                        echo.message_id,
+                        text,
+                        reply=reply,
+                        draft=(
+                            _draft_with_images(text, images, accepted)
+                            if images and reply is None
+                            else None
+                        ),
+                    )
             except asyncio.CancelledError:
                 # NOT OPTIONAL, and not covered by the clause below:
                 # `CancelledError` is a `BaseException`, so it slides straight
@@ -67941,6 +67968,7 @@ class OperatorApp(App[None]):
         text: str,
         *,
         reply: _ReplyDraft | None = None,
+        draft: SessionDraft | None = None,
     ) -> None:
         """Record a prompt the runtime QUEUED for its successor, and mark its row.
 
@@ -67964,7 +67992,7 @@ class OperatorApp(App[None]):
         if not message_id:
             return
         source.turn.queued_prompts[message_id] = _QueuedPrompt(
-            command_id=message_id, text=text, reply=reply
+            command_id=message_id, text=text, reply=reply, draft=draft
         )
         self._refresh_queued_offers(source)
 
@@ -68251,7 +68279,7 @@ class OperatorApp(App[None]):
             if queued.reply is not None:
                 self._return_inline_reply(source, queued.reply, focus=False)
             else:
-                self._restore_unsent_for(source, queued.text, None)
+                self._restore_unsent_for(source, queued.text, None, accepted=queued.draft)
             return "withdrawn"
         if not withdrawn:
             self._replace_stop_notice(QUEUED_PROMPT_MISSED_NOTICE, "warning")
@@ -68270,7 +68298,7 @@ class OperatorApp(App[None]):
         if queued.reply is not None:
             self._return_inline_reply(source, queued.reply, focus=True)
         else:
-            self._load_editor_draft(SessionDraft(text=queued.text))
+            self._load_editor_draft(queued.draft or SessionDraft(text=queued.text))
             self._editor().focus()
         self._replace_stop_notice(QUEUED_PROMPT_TAKEN_BACK_NOTICE, "note")
         return "withdrawn"
