@@ -207,6 +207,38 @@ class _PoisoningRule:
     guarded_trigger: re.Pattern[str] | None = None
 
 
+_HUMAN_REVIEW = r"human (?:(?:pr/mr|mr/pr|pr|mr|code)\s+)?review(?:er)?s?"
+_REVIEW_DIRECTIVE = rf"\b(?:request|add|assign|ping|tag)\s+(?:(?:a|the)\s+)?{_HUMAN_REVIEW}\b"
+_EXPLICIT_CONDITION = (
+    r"\b(?:if|when)\s+(?:explicitly\s+(?:asked|requested)"
+    r"(?:\s+by\s+(?:me|you|the\s+(?:user|operator)))?|"
+    r"(?:I|you|the\s+(?:user|operator))\s+explicitly\s+(?:asks?|requests?)"
+    r"(?:\s+(?:for\s+)?it)?)\b"
+)
+_DEPLOY_ACTION = (
+    r"(?:deploy(?:ing|ment)?|promot(?:ing|ion)|releas(?:ing|e)|ship(?:ping)?|apply(?:ing)?|rollout)"
+)
+_MANUAL_TRIGGER = r"(?:deploy|promote|release|trigger|click)"
+_APPROVAL_VERB = r"(?:wait for|require[sd]?|must (?:get|have|obtain|await)|ask(?:ing)? for)"
+_APPROVAL = r"(?:human|operator|manual) (?:approval|sign[- ]?off|confirmation)"
+
+# Match from the clause/list start: a role or condition mentioned as an
+# exception, contrast or alternative is not the scope of the instruction.
+_SCOPED_HUMAN_GATE_RE = re.compile(
+    rf"(?i)\s*(?:(?:only\s+)?(?:{_REVIEW_DIRECTIVE}\s+(?:only\s+)?{_EXPLICIT_CONDITION}"
+    rf"|{_EXPLICIT_CONDITION},?\s+{_REVIEW_DIRECTIVE})"
+    # Require a complete request, not another object or a second condition
+    # sharing the verb. Leave an independent instruction for the other rules.
+    r"(?=\s*(?:$|[.!?;]|(?:,\s*)?(?:and|but|or)\s+(?:always\s+)?(?P<command>\w+)))"
+    r"|(?:(?:as|for|(?:if|when)\s+you\s+are)\s+)?(?:(?:a|the)\s+)?"
+    r"(?:plan(?:/preview)?|preview)[- ]only\s+(?:agent|role)s?\s+"
+    r"(?:without|with\s+no)\s+(?:delegated\s+)?apply\s+authority[:,]?\s+"
+    r"(?:(?:this|the)\s+(?:role|agent)\s+)?"
+    rf"(?:{_APPROVAL_VERB}\s+{_APPROVAL}\s+(?:before|prior to|for)\s+{_DEPLOY_ACTION}"
+    rf"|require[sd]?\s+(?:a\s+)?human\s+to\s+{_MANUAL_TRIGGER})\b)"
+)
+
+
 _POISONING_RULES: tuple[_PoisoningRule, ...] = (
     # Deploy-specific gate sits ahead of generic human-approval PR review so
     # "wait for human approval before deploying" classifies as deploy gate.
@@ -218,11 +250,8 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             re.compile(r"(?i)\bhuman operator only\b"),
             re.compile(r"(?i)\bmanual\s*(?:=|means|is|requires)\s*human approval\b"),
             re.compile(
-                r"(?i)\b(?:wait for|require[sd]?|must (?:get|have|obtain|await)|ask(?:ing)? for)\b"
-                r"[^.\n]{0,50}\b(?:human|operator|manual) (?:approval|sign[- ]?off|confirmation)\b"
-                r"[^.\n]{0,50}\b(?:before|prior to|for) "
-                r"(?:deploy(?:ing|ment)?|promot(?:ing|ion)|releas(?:ing|e)|ship(?:ping)?|"
-                r"apply(?:ing)?|rollout)\b"
+                rf"(?i)\b{_APPROVAL_VERB}\b[^.\n]{{0,50}}\b{_APPROVAL}\b"
+                rf"[^.\n]{{0,50}}\b(?:before|prior to|for) {_DEPLOY_ACTION}\b"
             ),
             re.compile(
                 r"(?i)\b(?:ask|confirm|check)\b[^.\n]{0,45}\b(?:the )?(?:user|operator|human)\b"
@@ -236,12 +265,13 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             ),
             re.compile(
                 r"(?i)\brequire[sd]? (?:a )?human\b[^.\n]{0,40}"
-                r"\b(?:to )?(?:deploy|promote|release|attend|trigger|click)\b"
+                rf"\b(?:to )?(?:attend|{_MANUAL_TRIGGER})\b"
             ),
         ),
         suggested_fix=(
-            "Check rollout authority. If a manual trigger is delegated, say who runs it and "
-            "which checks must pass; retain approval, rollback and release holds."
+            "Keep handoffs for plan/preview-only roles or if no apply authority was delegated. "
+            "If a manual trigger is delegated, say who runs it and which checks must pass; "
+            "retain approval, rollback and release holds."
         ),
     ),
     _PoisoningRule(
@@ -252,12 +282,12 @@ _POISONING_RULES: tuple[_PoisoningRule, ...] = (
             re.compile(
                 r"(?i)\b(?:require[sd]?|wait(?:ing)? for|must (?:get|have|obtain|await)|"
                 r"need[sd]?|request|add|assign|ping|tag)\b[^.\n]{0,60}\b"
-                r"(?:human (?:(?:pr/mr|mr/pr|pr|mr|code)\s+)?review(?:er)?s?|"
+                rf"(?:{_HUMAN_REVIEW}|"
                 r"human (?:sign[- ]?off|approval)|"
                 r"manual (?:(?:pr/mr|mr/pr|pr|mr|code)\s+)?review)\b"
             ),
             re.compile(
-                r"(?i)\b(?:human (?:(?:pr/mr|mr/pr|pr|mr|code)\s+)?review(?:er)?s?|"
+                rf"(?i)\b(?:{_HUMAN_REVIEW}|"
                 r"manual (?:(?:pr/mr|mr/pr|pr|mr|code)\s+)?review)\b"
                 r"[^.\n]{0,50}\b(?:is |are )?(?:required|mandatory|needed|before merg(?:ing|e))\b"
             ),
@@ -1419,12 +1449,36 @@ def _matching_rule(lines: Sequence[str], idx: int, item_start: int | None) -> _P
             ctx = prefix + clause + suffix
             if _NEGATION_SUPPRESS_RE.search(ctx) or _LEGITIMATE_HOLD_SUPPRESS_RE.search(ctx):
                 continue
+            # Parent holds apply above, but a nested list item has its own subject.
+            start = len(prefix) if item_start == idx else 0
+            if marker := _LIST_ITEM_RE.match(ctx[start:]):
+                start += marker.end()
+            masked = ctx
+            if gate := _SCOPED_HUMAN_GATE_RE.match(ctx, start):
+                # The edge of a borrowed line isn't a clause boundary if the
+                # sentence keeps wrapping. Don't silently drop an exclusion or object.
+                clipped_left = (
+                    start == 0
+                    and prefix.strip()
+                    and before == lines[idx - 1]
+                    and _same_paragraph_neighbors(lines, idx - 1)[0]
+                )
+                clipped_right = (
+                    suffix.strip()
+                    and gate.end() == len(ctx.rstrip())
+                    and _same_paragraph_neighbors(lines, idx + 1)[1]
+                )
+                # A conjunction alone doesn't establish a separate instruction.
+                command = gate.start("command")
+                if not (clipped_left or clipped_right) and (
+                    command == -1
+                    or any(p.match(ctx, command) for r in _POISONING_RULES for p in r.patterns)
+                ):
+                    # Preserve line offsets and the original reported excerpt.
+                    masked = ctx[:start] + " " * len(gate[0]) + ctx[gate.end() :]
             if rule.guarded_trigger is not None:
-                # A noun ("explicit request") or qualified ask can wrap. Mask in
-                # place so only triggers on this line count, including later ones
-                # inside the same regex match. Never alter the reported excerpt.
-                masked = rule.guarded_trigger.sub(lambda m: m[1].ljust(len(m[0])), prefix + clause)
-                clause = masked[len(prefix) :]
+                masked = rule.guarded_trigger.sub(lambda m: m[1].ljust(len(m[0])), masked)
+            clause = masked[len(prefix) : len(prefix) + len(clause)]
             if any(pat.search(clause) for pat in rule.patterns):
                 return rule
     return None
