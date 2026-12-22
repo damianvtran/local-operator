@@ -104,7 +104,7 @@ from local_operator.atomic_files import (
     unique_temp,
 )
 from local_operator.config import CONFIG_FILE_NAME, ConfigManager
-from local_operator.guardrails import interrupted_worktree_add
+from local_operator.guardrails import git_launcher, interrupted_worktree_add
 from local_operator.guardrails import spawned as guard_spawned
 from local_operator.harness.approval import (
     APPROVAL_UNAVAILABLE_NOTICE,
@@ -14028,18 +14028,16 @@ def _is_git_ignored(repo_root: Path, path: Path, *, timeout_s: float = 2.0) -> b
         if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
     }
     env["GIT_CONFIG_SYSTEM"] = "/dev/null"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = "/bin/false"
     try:
         resolved_path = path.resolve()
         rel_arg = resolved_path.relative_to(repo_root).as_posix()
     except (OSError, ValueError):
         rel_arg = str(path)
     try:
-        completed = subprocess.run(
-            ["git", "check-ignore", "-q", "--", rel_arg],
+        completed = git_launcher.run(
+            ["check-ignore", "-q", "--", rel_arg],
             cwd=str(repo_root),
-            env=env,
+            base=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -16376,9 +16374,9 @@ def _rg_binary() -> str | None:
     """Absolute ripgrep path when usable, else None (cached)."""
     global _RG_PATH, _RG_RESOLVED
     if not _RG_RESOLVED:
-        import shutil
+        from local_operator import procstate
 
-        _RG_PATH = shutil.which("rg")
+        _RG_PATH = procstate.program_on_path("rg")
         _RG_RESOLVED = True
     return _RG_PATH
 

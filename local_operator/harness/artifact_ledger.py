@@ -3639,13 +3639,14 @@ def _run_git(cwd: Path, args: Sequence[str], *, timeout_s: float) -> str | None:
         for key, val in os.environ.items()
         if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
     }
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = "/bin/false"
+    # Imported here: the package is heavy, and a session has it loaded already.
+    from local_operator.guardrails import git_launcher
+
     try:
-        completed = subprocess.run(
-            ["git", *args],
+        completed = git_launcher.run(
+            args,
             cwd=str(cwd),
-            env=env,
+            base=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

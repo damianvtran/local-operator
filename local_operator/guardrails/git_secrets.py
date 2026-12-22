@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import redaction_shapes
-from local_operator.guardrails import hostpath, native_shell
+from local_operator.guardrails import git_launcher, hostpath, native_shell
 from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.repository_reach import git_reach, leaves_host
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
@@ -963,8 +963,13 @@ def _run_git(
     env: Mapping[str, str] | None = None,
     timeout: float = GIT_SUBPROCESS_TIMEOUT_S,
     fail_on_truncation: bool = False,
+    failures: list[int] | None = None,
 ) -> bytes | None:
-    """Run one stream-capped read-only git command; fail-open on errors/timeouts.
+    """Run one stream-capped read-only git command.
+
+    Raises :class:`_Unscannable` when git cannot start or its settings cannot be
+    switched off, so a refused read is never mistaken for an empty diff.
+    Fail-open on other errors/timeouts.
 
     Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false -c
     diff.relative=false -c diff.noprefix=false`` so non-ASCII paths and diff
@@ -972,7 +977,8 @@ def _run_git(
     bytes via ``Popen`` so giant binary diffs cannot exhaust memory. When
     ``fail_on_truncation`` is True, returns ``None`` if stdout exceeded
     ``MAX_DIFF_BYTES`` so security-sensitive set-exclusion callers never act on
-    an incomplete result.
+    an incomplete result. ``failures`` collects the exit code when git itself
+    reported an error, as opposed to a timeout.
     """
     if not os.path.isdir(cwd):
         return None
@@ -983,7 +989,6 @@ def _run_git(
     except OSError:
         return None  # ``uncheckable_repository`` has rated the command for this
     cmd = [
-        "git",
         "-c",
         "core.quotePath=false",
         "-c",
@@ -1001,11 +1006,12 @@ def _run_git(
         for key in ("PATH", "HOME", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             if key in env:
                 sub_env[key] = env[key]
-    sub_env["GIT_TERMINAL_PROMPT"] = "0"
-    sub_env["GIT_ASKPASS"] = "/bin/false"
     sub_env["LC_ALL"] = "C"
 
     try:
+        cmd, sub_env = git_launcher.prepare(
+            cmd, cwd=cwd, base=sub_env, keep_location=True, timeout=timeout
+        )
         proc = subprocess.Popen(
             cmd,
             cwd=start_in,
@@ -1014,8 +1020,19 @@ def _run_git(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-    except OSError:
-        return None
+    except git_launcher.GitUnreadable as exc:
+        raise _Unscannable(
+            f"{cwd} has git settings this check cannot switch off, so it cannot "
+            "read the changes to scan",
+            "Check the changes with `git status` and `git diff` there yourself, and "
+            "remove the repository setting that names a program, then run the command again.",
+        ) from exc
+    except OSError as exc:
+        raise _Unscannable(
+            f"git could not be started to read the changes in {cwd}",
+            "Check the changes with `git status` and `git diff` there yourself, then "
+            "run the command again.",
+        ) from exc
 
     chunks: list[bytes] = []
     cap = MAX_DIFF_BYTES + 1
@@ -1043,7 +1060,15 @@ def _run_git(
     reader = threading.Thread(target=_read, name="guard-git-read", daemon=True)
     reader.start()
     reader.join(timeout)
-    if reader.is_alive() or unreadable:
+    if unreadable:
+        proc.kill()
+        proc.wait()
+        raise _Unscannable(
+            f"git's output could not be read in {cwd}",
+            "Check the changes with `git status` and `git diff` there yourself, then "
+            "run the command again.",
+        ) from unreadable[0]
+    if reader.is_alive():
         proc.kill()
         proc.wait()
         return None
@@ -1066,8 +1091,66 @@ def _run_git(
     if truncated and fail_on_truncation:
         return None
     if not truncated and proc.returncode != 0:
+        if failures is not None:
+            failures.append(proc.returncode)
         return None
     return b"".join(chunks)[:MAX_DIFF_BYTES]
+
+
+class _Unscannable(Exception):
+    """There is something to scan, but not without trusting the repository.
+
+    Carries ``(why, what to do instead)``. Refusing is the only answer this check
+    has besides passing, and a pass would mean "scanned and clean".
+    """
+
+
+def _refuse_unnamed_bare(
+    action: _GitAction, effective_cwd: str, env: Mapping[str, str] | None
+) -> None:
+    """Raise when git finds a repository here only because it is laid out as a bare one."""
+
+    def found(*settings: str) -> bool:
+        probe = _run_git(
+            [*settings, "rev-parse", "--git-dir"],
+            cwd=effective_cwd,
+            git_dir=action.git_dir,
+            work_tree=action.work_tree,
+            env=env,
+        )
+        return probe is not None
+
+    if not found() and found("-c", "safe.bareRepository=all"):
+        raise _Unscannable(
+            f"{effective_cwd} is laid out as a bare repository, which this check reads "
+            "only when the command names it",
+            f"Name it and run the command again: `git --git-dir=<path> {action.op} ...`.",
+        )
+
+
+def _refuse_missing_objects(
+    action: _GitAction,
+    effective_cwd: str,
+    env: Mapping[str, str] | None,
+    failures: Sequence[int],
+) -> None:
+    """Raise when a content read failed in a partial clone.
+
+    This check does not download, so an object only the remote holds ends the read.
+    """
+    if failures and _run_git(
+        ["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+        cwd=effective_cwd,
+        git_dir=action.git_dir,
+        work_tree=action.work_tree,
+        env=env,
+    ):
+        read = "git diff HEAD" if action.op == "commit" else "git log -p HEAD --not --remotes"
+        raise _Unscannable(
+            f"{effective_cwd} is a partial clone without some of the file versions to compare, "
+            "and this check does not download",
+            f"Fetch them by running `{read}` there, then run the command again.",
+        )
 
 
 def _parse_null_paths(raw: bytes | None) -> list[str] | None:
@@ -2199,6 +2282,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             remote_merge_parents,
             findings,
         )
+    failures: list[int] = []
     if not handled_remote_merge:
         staged_names = _run_git(
             ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
@@ -2206,8 +2290,11 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            failures=failures,
         )
         if staged_names is None:
+            _refuse_unnamed_bare(action, effective_cwd, env)
+            _refuse_missing_objects(action, effective_cwd, env, failures)
             # Not an initialized git repo yet (or git timed out): when preceded by
             # ``git init`` or carrying same-command ``git add`` / commit pathspecs,
             # walk the working tree directly; otherwise fail-open cleanly.
@@ -2222,6 +2309,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
                 env=env,
+                failures=failures,
             )
             if staged_diff:
                 _scan_unified_diff(staged_diff, findings)
@@ -2234,22 +2322,25 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         or action.staged_by_earlier_add_dot
         or action.staged_by_earlier_add_update
     ) and len(findings) < MAX_FINDINGS_REPORTED:
+        # ``dirty``: edits inside a submodule are not part of this commit.
         wt_names = _run_git(
-            ["diff", "--name-only", "--diff-filter=ACMRT"],
+            ["diff", "--name-only", "--diff-filter=ACMRT", "--ignore-submodules=dirty"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            failures=failures,
         )
         if wt_names:
             _scan_filenames(wt_names, findings)
         if len(findings) < MAX_FINDINGS_REPORTED:
             wt_diff = _run_git(
-                ["diff", "--unified=0", "--no-color", "--no-ext-diff"],
+                ["diff", "--unified=0", "--no-color", "--ignore-submodules=dirty"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
                 work_tree=action.work_tree,
                 env=env,
+                failures=failures,
             )
             if wt_diff:
                 _scan_unified_diff(wt_diff, findings)
@@ -2316,6 +2407,8 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             if len(findings) >= MAX_FINDINGS_REPORTED:
                 break
 
+    if not findings:
+        _refuse_missing_objects(action, effective_cwd, env, failures)
     return findings
 
 
@@ -2380,9 +2473,11 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
         return []
     commits = _collect_push_commits(action, env)
     if not commits:
+        _refuse_unnamed_bare(action, effective_cwd, env)
         return []
 
     findings: list[SecretFinding] = []
+    failures: list[int] = []
     # Check added/modified filenames across outgoing commits (catches binary keystores too).
     names_out = _run_git(
         ["show", "--format=", "--name-only", "--diff-filter=ACMRT", *commits],
@@ -2390,6 +2485,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
         git_dir=action.git_dir,
         work_tree=action.work_tree,
         env=env,
+        failures=failures,
     )
     if names_out:
         _scan_filenames(names_out, findings)
@@ -2401,9 +2497,12 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            failures=failures,
         )
         if diff_out:
             _scan_unified_diff(diff_out, findings)
+    if not findings:
+        _refuse_missing_objects(action, effective_cwd, env, failures)
 
     return findings
 
@@ -2478,6 +2577,14 @@ def format_secret_leak_refusal(op: str, findings: Sequence[SecretFinding]) -> st
     )
 
 
+def _format_unscannable_refusal(op: str, why: str, instead: str) -> str:
+    return (
+        f"BLOCKED by guardrail [{PRE_PUSH_SECRET_LEAK_RULE}]: refused `git {op}` because its "
+        f"changes could not be checked for credentials: {why}.\n"
+        f"Nothing was run. {instead}"
+    )
+
+
 def uncheckable_repository(
     command: str, *, cwd: str | None, env: Mapping[str, str] | None = None
 ) -> str:
@@ -2531,11 +2638,15 @@ def check_git_secret_leak(
         return None
 
     for action in actions:
-        findings = (
-            _scan_commit_action(action, env)
-            if action.op == "commit"
-            else _scan_push_action(action, env)
-        )
+        try:
+            findings = (
+                _scan_commit_action(action, env)
+                if action.op == "commit"
+                else _scan_push_action(action, env)
+            )
+        except _Unscannable as exc:
+            why, instead = exc.args
+            return _format_unscannable_refusal(action.op, why, instead), why
         if findings:
             targets = "; ".join(
                 f"{f.path}:{f.line} ({f.shape})" if f.line is not None else f"{f.path} ({f.shape})"

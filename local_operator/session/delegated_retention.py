@@ -1297,12 +1297,15 @@ def _git_env() -> dict[str, str]:
 
 
 def _git(repo: str, *args: str, timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 — fixed argv, no shell
-        ["git", "-C", repo, *args],
+    # Imported here: the package is heavy, and a session has it loaded already.
+    from local_operator.guardrails import git_launcher
+
+    return git_launcher.run(
+        ["-C", repo, *args],
+        base=_git_env(),
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=_git_env(),
         check=False,
     )
 

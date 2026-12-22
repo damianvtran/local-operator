@@ -41,7 +41,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from local_operator.guardrails import expansion_tripwire, git_secrets, hostpath
+from local_operator.guardrails import (
+    expansion_tripwire,
+    git_launcher,
+    git_secrets,
+    hostpath,
+)
 from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.repository_reach import git_reach
 from local_operator.guardrails.resolve import (
@@ -1881,24 +1886,6 @@ def _tsbuildinfo_file(full: str) -> bool:
     )
 
 
-def _git_env() -> dict[str, str]:
-    """Environment for the guard's own read-only git calls: no inherited
-    repository overrides, no prompts, no optional locks (#4536 R1 m4)."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
-    }
-    # GIT_NO_LAZY_FETCH (2026-11-25): ~/local-operator-ui is a blob:none
-    # partial clone, so ``cat-file --batch-check`` on a blob it lacks asks the
-    # promisor remote, ~30 s per object; a remnant with 1,164 foreign blobs ran
-    # into the timeout. A guard check must not touch the network, and an
-    # object only the remote holds is not "already in Git here": missing is
-    # the fail-closed answer.
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
-    return env
-
-
 #: Reason for a LOW whose deletion loses nothing Git does not already hold
 #: (:func:`_removed_worktree_remnant`). ``check`` keys on this prefix: an
 #: ask about such a path that timed out, was withdrawn, or was answered from
@@ -1956,12 +1943,11 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
         ):
             return None
         try:
-            listed = subprocess.run(
-                ["git", "-C", git_reach(repo), "worktree", "list", "--porcelain"],
+            listed = git_launcher.run(
+                ["-C", git_reach(repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=10,
-                env=_git_env(),
             )
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
@@ -2282,22 +2268,19 @@ def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _Tra
     tip's ``<tip>^{tree}`` returns the raw trees (a few hundred bytes each); the
     entry names are compared through the case/normalization-folding key.
     """
-    env = _git_env()
     try:
         common = git_reach(os.path.join(repo, ".git"))
-        refs = subprocess.run(
-            ["git", "--git-dir", common, "for-each-ref", "--format=%(objectname)"],
+        refs = git_launcher.run(
+            ["--git-dir", common, "for-each-ref", "--format=%(objectname)"],
             capture_output=True,
             text=True,
             timeout=_REMNANT_SHED_GIT_TIMEOUT_S,
-            env=env,
         )
-        trees = subprocess.run(
-            ["git", "--git-dir", common, "worktree", "list", "--porcelain"],
+        trees = git_launcher.run(
+            ["--git-dir", common, "worktree", "list", "--porcelain"],
             capture_output=True,
             text=True,
             timeout=_REMNANT_SHED_GIT_TIMEOUT_S,
-            env=env,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -2311,12 +2294,11 @@ def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _Tra
             tips.add(row[5:].strip())
     queries = [f"{tip}^{{tree}}" for tip in sorted(tips)]
     try:
-        batch = subprocess.run(
-            ["git", "--git-dir", common, "cat-file", "--batch"],
+        batch = git_launcher.run(
+            ["--git-dir", common, "cat-file", "--batch"],
             input=("\n".join(queries) + "\n").encode(),
             capture_output=True,
             timeout=_REMNANT_SHED_GIT_TIMEOUT_S,
-            env=env,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -2529,7 +2511,6 @@ def _remnant_shed_entries(
         return None
     mounts: frozenset[str] | None = None
     survivors: list[str] = []
-    env = _git_env()
     for name in candidates:
         if name == ".git" or name in _REMNANT_OS_METADATA:
             continue
@@ -2549,9 +2530,8 @@ def _remnant_shed_entries(
                     continue
             else:
                 continue
-            ignored = subprocess.run(
+            ignored = git_launcher.run(
                 [
-                    "git",
                     "--git-dir",
                     git_reach(os.path.join(repo, ".git")),
                     "--work-tree",
@@ -2564,7 +2544,6 @@ def _remnant_shed_entries(
                 ],
                 capture_output=True,
                 timeout=_REMNANT_SHED_GIT_TIMEOUT_S,
-                env=env,
             )
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
@@ -2804,7 +2783,6 @@ def _remnant_proof_uncached(path: str) -> str | None:
     ):
         return complete()
     _REMNANT_MEMO.pop(real, None)
-    env = _git_env()
     # Field case 2026-11-24 (UI leftovers, load 33-54 during disk recovery):
     # hashing 11,941 committed files took 28.8 s of I/O wait, so a flat 30 s
     # timed out and three lossless leftovers stayed held. Scale with the file
@@ -2812,24 +2790,22 @@ def _remnant_proof_uncached(path: str) -> str | None:
     # holds the folder (fail closed).
     budget = min(900.0, 30.0 + len(files) * 0.03)
     try:
-        hashed = subprocess.run(
-            ["git", "-C", git_reach(repo), "hash-object", "--no-filters", "--stdin-paths"],
+        hashed = git_launcher.run(
+            ["-C", git_reach(repo), "hash-object", "--no-filters", "--stdin-paths"],
             input="\n".join(hostpath.native(name) for name in files) + "\n",
             capture_output=True,
             text=True,
             timeout=budget,
-            env=env,
         )
         oids = hashed.stdout.split()
         if hashed.returncode != 0 or len(oids) != len(files):
             return None
-        checked = subprocess.run(
-            ["git", "-C", git_reach(repo), "cat-file", "--batch-check=%(objecttype)"],
+        checked = git_launcher.run(
+            ["-C", git_reach(repo), "cat-file", "--batch-check=%(objecttype)"],
             input="\n".join(oids) + "\n",
             capture_output=True,
             text=True,
             timeout=budget,
-            env=env,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

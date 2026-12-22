@@ -62,6 +62,7 @@ from collections.abc import Iterable
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from local_operator.atomic_files import stat_is_link
+from local_operator.guardrails import git_launcher
 from local_operator.harness.types import AgentTool, ToolResult
 from local_operator.tools.builtin import _error, _text, _validation_error
 
@@ -100,16 +101,14 @@ class EvidenceParams(BaseModel):
 
 
 def _git(root: str, *argv: str) -> str | None:
-    # No credential helper or prompt can be reached by these read-only
-    # plumbing calls, but pin it anyway: this runs at child build, unattended.
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    # Unattended (this runs at child build), so through the launcher: it starts
+    # nothing the repository names and reaches no prompt.
     try:
-        done = subprocess.run(
-            ["git", "-C", root, *argv],
+        done = git_launcher.run(
+            ["-C", root, *argv],
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_S,
-            env=env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
