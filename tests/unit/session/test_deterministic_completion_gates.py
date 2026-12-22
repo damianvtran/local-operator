@@ -235,7 +235,7 @@ async def test_step225_xlsx_uncached_formulas_triggers_recalc_hint_and_fixes_cle
     ws.mkdir()
     xlsx_path = ws / "model.xlsx"
 
-    secret_token = "sk-live-secret-integrity-99999"
+    secret_token = "sk-placeholder-xlsx-recalc"
     uncached_rows = (
         '<row r="1">' '<c r="A1"><v>10</v></c>' '<c r="B1"><f>SUM(A1:A1)</f></c>' "</row>"
     )
@@ -4040,6 +4040,8 @@ async def test_gen16_warm_verify_budget_hit_latches_true_at_handoff_reserve(
         cwd=ws,
     )
     sess.set_completion_verification("auto", strategy="verified")
+    # A caller-installed cap: only then are the check budgets enforced.
+    sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     orig_monotonic = time.monotonic
     base_now = orig_monotonic()
     monkeypatch.setattr(
@@ -4635,6 +4637,8 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
         cwd=ws,
     )
     sess.set_completion_verification("auto")
+    # A caller-installed cap: only then are the check budgets enforced.
+    sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     try:
         await sess.prompt("Create broken.py.")
     finally:
@@ -5012,7 +5016,7 @@ async def test_gen16_1_step245_skipped_verification_gate_real_admissions_zero_fp
     assert aux_off == []
 
     # 6. Secret scrubbing inside Step 2.45 prompt and telemetry.
-    secret_val = "sk-live-step245-secret-98765"
+    secret_val = "sk-placeholder-skipped-check"
     steps_sec, prompt_sec, tel_sec, _aux, _no_ask = await _run_summary(
         "secret_scrub",
         f"I didn't check the rendered PDF for token {secret_val}.",
@@ -5101,6 +5105,8 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
         cwd=ws,
     )
     sess.set_completion_verification("auto")
+    # A caller-installed cap: only then are the check budgets enforced.
+    sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     try:
         await sess.prompt("Create broken.py and chart.png.")
     finally:

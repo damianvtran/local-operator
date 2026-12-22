@@ -40,13 +40,19 @@ class ScopedRequestBudget:
     always run first and stay dominant, while a scoped budget stops runaway tool
     loops in one turn or delegated subtree and propagates across ``fork()`` to
     every descendant spawned inside that scope.
+
+    ``enforced=False`` makes the budget a pure counter: requests are still
+    charged so telemetry stays truthful, but it never refuses a request or a
+    tool call, never asks the model to wrap up, and never reads as spent. The
+    session uses it for automatic completion checks on runs nobody capped.
     """
 
-    def __init__(self, max_requests: int, *, scope: str) -> None:
+    def __init__(self, max_requests: int, *, scope: str, enforced: bool = True) -> None:
         if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
             raise ValueError("max_requests must be a positive integer")
         self.max_requests = max_requests
         self.scope = scope
+        self.enforced = enforced
         self.used = 0
         self.in_flight = 0
         self.exhausted = False
@@ -55,6 +61,10 @@ class ScopedRequestBudget:
 
     @property
     def remaining(self) -> int:
+        # An unenforced budget never runs down: report the full allowance so no
+        # caller can mistake a high request count for a spent budget.
+        if not self.enforced:
+            return self.max_requests
         return max(0, self.max_requests - self.used)
 
     @property
@@ -73,6 +83,8 @@ class ScopedRequestBudget:
             tool_cap = 1
         else:
             tool_cap = 0
+        if not self.enforced:
+            return tool_cap
         return max(0, tool_cap - self.used)
 
     def consume_wrapup_notice(self) -> str | None:
@@ -87,9 +99,10 @@ class ScopedRequestBudget:
         target path and then summarize cleanly on the following turn.
 
         Never fires before request 1, on budgets with ``max_requests < 4``,
-        after the budget hits 0, or more than once per budget instance.
+        after the budget hits 0, or more than once per budget instance. An
+        unenforced budget has no final request to warn about, so it never fires.
         """
-        if self._wrapup_notice_sent:
+        if not self.enforced or self._wrapup_notice_sent:
             return None
         if self.used < 1 or self.remaining_tool_requests != 1:
             return None
@@ -113,6 +126,8 @@ class ScopedRequestBudget:
         avoid starving single-step tool work and gate tools once ``used >= max_requests``
         so no tool side effect runs when zero requests remain to read its output.
         """
+        if not self.enforced:
+            return False
         if self.used >= self.max_requests:
             return True
         return self.max_requests >= 3 and self.used >= self.max_requests - 1
@@ -187,7 +202,7 @@ class ScopedRequestBudget:
           the provider request is ever dispatched.
         """
         del request_id
-        if self.used >= self.max_requests:
+        if self.enforced and self.used >= self.max_requests:
             self.exhausted = True
             raise ScopedRequestBudgetExceeded(
                 f"{self.scope} request budget exhausted ({self.used}/{self.max_requests})",

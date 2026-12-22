@@ -5768,7 +5768,13 @@ class SessionStreamFn:
         child._observation_root = getattr(self, "_observation_root", None) or self
         # Inherit active scoped request budgets so any descendant spawned during
         # a bounded repair turn or budgeted subagent shares the same atomic cap.
-        child._scoped_request_budgets = list(getattr(self, "_scoped_request_budgets", ()))
+        # Unenforced ones only count the parent's own check: the child keeps this
+        # list for life, long after the parent uninstalls that check.
+        child._scoped_request_budgets = [
+            budget
+            for budget in getattr(self, "_scoped_request_budgets", ())
+            if getattr(budget, "enforced", True)
+        ]
         if inherit_route_state:
             parent_selector = self._primary_selector
             if (
