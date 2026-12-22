@@ -1586,7 +1586,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="status", blurb="Host status, permissions, displays, lease."),
             ToolDocOp(
                 op="apps",
-                blurb="List/focus/launch/move/resize/minimize/zoom/close.",
+                blurb="List/focus/launch/window ops (or Dock/Spotlight).",
                 fields=(
                     "operation",
                     "app_id",
@@ -1601,7 +1601,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="observe",
-                blurb="AX (ax, ax_diff), OCR, or screenshot.",
+                blurb="AX (auto-screenshots sparse AX), OCR, or screenshot.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1705,8 +1705,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="worker_status",
-                blurb="Worker state/trajectory.",
-                fields=("worker_id", "from_step", "to_step", "tail", "after_seq"),
+                blurb="Worker state/trajectory (wait_s awaits change).",
+                fields=("worker_id", "wait_s", "from_step", "to_step", "tail", "after_seq"),
             ),
             ToolDocOp(
                 op="worker_steer",
@@ -1735,13 +1735,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             '- wait/wait_until: {"kind":"wait","duration_ms":250} | '
             '{"kind":"wait_until","until":"ax_change"|"window_title"|"element_present"'
             '|"visual_change"|"motion_stop"}\n'
-            "Rules: Never bypass browser denials. Foreground calls auto-acquire input lease; "
+            "Rules: Never bypass browser denials. Foreground auto-acquires input lease; "
             "cursor_scope='desktop' crosses apps; return_screenshot=True returns updated frame "
-            "(deduped if unchanged). hover/mouse_down/mouse_up default settle='none'. "
-            "Background needs background_ax (AX press/set_value & waits only). Ordinary System "
+            "(deduped). hover/mouse_down/mouse_up default settle='none'. "
+            "Background needs background_ax (AX press/set_value & waits). Ordinary System "
             "Settings panes allowed; Privacy/TCC/Passwords/Touch ID/FileVault/Users & Groups, "
-            "SecurityAgent, Keychain, password vaults, UAC/polkit, secure fields, and user "
-            "blocklist are denied; `app_ids` narrows."
+            "SecurityAgent, Keychain, password vaults, UAC/polkit, secure fields, and "
+            "blocklist denied; `app_ids` narrows."
         ),
     ),
     # -- overview -----------------------------------------------------------

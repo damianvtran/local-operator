@@ -207,17 +207,17 @@ class ComputerParams(BaseModel):
     # Target / apps fields
     operation: AppsOperation | None = Field(
         default=None,
-        description="apps: list, focus, launch, move, resize, minimize, zoom, or close.",
+        description="App/window sub-op (apps).",
     )
     app_id: str | None = Field(
         default=None,
         description="Target app bundle/process id.",
     )
     window_id: str | None = Field(default=None, description="Window id within app_id.")
-    x: int | None = Field(default=None, description="Window x coordinate (apps move).")
-    y: int | None = Field(default=None, description="Window y coordinate (apps move).")
-    width: int | None = Field(default=None, gt=0, description="Window width px (apps resize).")
-    height: int | None = Field(default=None, gt=0, description="Window height px (apps resize).")
+    x: int | None = Field(default=None, description="Window x (apps move).")
+    y: int | None = Field(default=None, description="Window y (apps move).")
+    width: int | None = Field(default=None, gt=0, description="Width px (apps resize).")
+    height: int | None = Field(default=None, gt=0, description="Height px (apps resize).")
     # Observe / lease fields
     mode: str | None = Field(
         default=None,
@@ -249,12 +249,10 @@ class ComputerParams(BaseModel):
     wait_ms: int | None = Field(
         default=None, ge=0, le=30_000, description="Long-poll wait ms (stream_frames)."
     )
-    include_ocr: bool | None = Field(
-        default=None, description="Include on-device Vision OCR text boxes (observe)."
-    )
+    include_ocr: bool | None = Field(default=None, description="Add Vision OCR boxes (observe).")
     lease_mode: LeaseMode | None = Field(
         default=None,
-        description="Lease/worker mode: background, input, or stream.",
+        description="Lease/worker mode.",
     )
     capture_stream: dict[str, Any] | None = Field(
         default=None,
@@ -279,11 +277,11 @@ class ComputerParams(BaseModel):
     )
     return_diff: bool = Field(
         default=False,
-        description="Include post-action AX diff (act/batch).",
+        description="Post-action AX diff (act/batch).",
     )
     return_screenshot: bool = Field(
         default=False,
-        description="Include post-action screenshot inline (act/batch).",
+        description="Inline post-action screenshot (act/batch).",
     )
     # Permissions guide
     permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
@@ -307,7 +305,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=0.0,
         le=30.0,
-        description="Wait up to N seconds for worker state/step change (worker_status).",
+        description="Wait up to N s for state/step change (worker_status).",
     )
     command: Literal["instruct", "pause", "resume", "cancel"] | None = Field(
         default=None, description="Steer command (worker_steer)."
@@ -354,19 +352,19 @@ class ComputerParams(BaseModel):
     )
     scope: RecordScope | None = Field(
         default=None,
-        description="window or display (record_start).",
+        description="Capture scope (record_start).",
     )
     fps: int | None = Field(
         default=None,
         ge=RECORD_MIN_FPS,
         le=RECORD_MAX_FPS,
-        description="Target fps 5-60, default 30 (record_start).",
+        description="FPS 5-60, default 30 (record_start).",
     )
     max_width: int | None = Field(
         default=None,
         ge=RECORD_MIN_WIDTH,
         le=RECORD_MAX_WIDTH,
-        description="Max even width 480-3840, default 1920 (record_start).",
+        description="Max width 480-3840, default 1920 (record_start).",
     )
     show_cursor: bool | None = Field(
         default=None,
@@ -376,7 +374,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=RECORD_MIN_TIMEOUT_S,
         le=RECORD_MAX_TIMEOUT_S,
-        description="Auto-stop ceiling s, 1-600, default 300 (record_start).",
+        description="Auto-stop s 1-600, default 300 (record_start).",
     )
     max_bytes: int | None = Field(
         default=None,
@@ -386,7 +384,7 @@ class ComputerParams(BaseModel):
     )
     record_events: bool | None = Field(
         default=None,
-        description="Write .events.jsonl timeline, default true (record_start).",
+        description="Write events log, default true (record_start).",
     )
     recording_id: str | None = Field(
         default=None,
@@ -5432,14 +5430,12 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via the Local Operator Computer companion "
-            "(AX-first observation, single-shot window screenshots, semantic AX and "
-            "pointer/keyboard actions, verified batches, leases, and steerable background "
-            "workers with optional executive_session_id and worker ask_executive escalation). "
-            "Use `browser` first for web work; never bypass denial. Use "
-            "`bash`/`console` for terminals. Choose background for one-window AX without "
-            "activation; input for foreground control. Cursor: app only unless deliberately "
-            "crossing apps. Keep `i` public. Playbook: `guide://computer`."
+            "Drive native desktop apps via Computer companion (AX-first + sparse-AX "
+            "auto-screenshot, pointer/keyboard actions, batches, leases, and steerable "
+            "workers with executive_session_id/ask_executive). Use `browser` for web "
+            "(never bypass denial) and `bash`/`console` for terminals. "
+            "background=one-window AX; input=foreground. Cursor: app unless crossing apps. "
+            "Keep `i` public. Playbook: `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",
