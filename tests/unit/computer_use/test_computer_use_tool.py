@@ -1057,3 +1057,226 @@ async def test_proto1_cursor_state_long_poll_and_voice_onset_backwards_compat(
     assert onset_ev.voice_metrics is not None
     assert onset_ev.voice_metrics.onset_detect_ms == pytest.approx(14.2)
     assert onset_ev.voice_metrics.trim_saved_ms == pytest.approx(120.5)
+
+
+@pytest.mark.asyncio
+async def test_apps_list_omits_foreign_focused_window_id_when_filtered(
+    mock_host: MockComputerHostServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 2: apps(list) must never leak another app's focused_window_id after filtering."""
+    orig_dispatch = mock_host._dispatch
+
+    def custom_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.lemon.lvoverseas",
+                            "name": "CapCut",
+                            "pid": 1111,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "3582",
+                                    "app_id": "com.lemon.lvoverseas",
+                                    "title": "CapCut",
+                                    "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800},
+                                    "focused": False,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.other.App",
+                            "name": "Other",
+                            "pid": 2222,
+                            "active": True,
+                            "windows": [
+                                {
+                                    "window_id": "3583",
+                                    "app_id": "com.other.App",
+                                    "title": "Other",
+                                    "bounds": {"x": 50, "y": 50, "width": 600, "height": 400},
+                                    "focused": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "3583",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    monkeypatch.setattr(mock_host, "_dispatch", custom_dispatch)
+    controller = ComputerUseWorkerController(
+        session_id="sess-foreign-win", config_dir=mock_host.config_root
+    )
+    ctx = ToolContext(session_id="sess-foreign-win", memory_config_dir=str(mock_host.config_root))
+    narrow_tool = build_computer_tool(
+        ctx, controller_override=controller, allowed_app_ids=["com.lemon.lvoverseas"]
+    )
+    wide_tool = build_computer_tool(ctx, controller_override=controller)
+    assert narrow_tool is not None and wide_tool is not None
+
+    try:
+        # 1. Narrowed scope (CapCut only): foreign focused_window_id=3583 must be cleared.
+        r_narrow = await narrow_tool.execute(
+            "apps-narrow", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert not r_narrow.is_error and r_narrow.details is not None
+        assert r_narrow.details["focused_window_id"] is None
+        assert "focused_window=" not in r_narrow.text
+        assert "window_id=3582" in r_narrow.text
+        assert "3583" not in r_narrow.text
+
+        # 2. Policy-blocked foreign app: same leak protection when unrestricted caller lists apps.
+        controller.policy_store.block_app("com.other.App")
+        r_blocked = await wide_tool.execute(
+            "apps-blocked", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert not r_blocked.is_error and r_blocked.details is not None
+        assert r_blocked.details["focused_window_id"] is None
+        assert "focused_window=" not in r_blocked.text
+
+        # 3. Unblocked app owning focused_window_id keeps focused_window=3583 intact.
+        controller.policy_store.unblock_app("com.other.App")
+        r_wide = await wide_tool.execute(
+            "apps-wide", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert not r_wide.is_error and r_wide.details is not None
+        assert r_wide.details["focused_window_id"] == "3583"
+        assert "focused_window=3583" in r_wide.text
+    finally:
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_observe_ax_sparse_tree_auto_attaches_window_screenshot_and_swallows_errors(
+    mock_host: MockComputerHostServer,
+) -> None:
+    """Fix 3: sparse GPU/canvas AX observation auto-attaches a window screenshot inline."""
+    from local_operator.harness.types import ImageContent
+
+    controller = ComputerUseWorkerController(
+        session_id="sess-sparse-ax", config_dir=mock_host.config_root
+    )
+    ctx = ToolContext(session_id="sess-sparse-ax", memory_config_dir=str(mock_host.config_root))
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+    capcut = "com.lemon.lvoverseas"
+    sparse_tree = {
+        "kind": "full",
+        "base_observation_id": None,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "CapCut",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800},
+                "actions": ["raise"],
+                "redacted": False,
+            }
+        ],
+        "removed": [],
+        "truncated": False,
+    }
+
+    try:
+        # 1. Foreground observe(mode="ax") returning 1 bare AXWindow -> auto window_screenshot!
+        mock_host.next_observe_overrides.append({"tree": sparse_tree})
+        before = len(mock_host.requests)
+        res = await tool.execute(
+            "obs-sparse-1",
+            {"op": "observe", "app_id": capcut, "window_id": "3582", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert not res.is_error and res.details is not None
+        assert any(isinstance(b, ImageContent) for b in res.content)
+        assert "sparse AX (1 nodes); auto-attached window screenshot" in res.text
+        assert res.details.get("frame") is not None
+        obs_reqs = [r for r in mock_host.requests[before:] if r["path"] == "/observe"]
+        assert [r["envelope"]["params"]["mode"] for r in obs_reqs] == ["ax", "window_screenshot"]
+        assert obs_reqs[1]["envelope"]["params"]["format"] == "jpeg"
+        assert obs_reqs[1]["envelope"]["params"]["max_edge"] <= 1280
+        assert controller.get_cached_frame(res.details["observation_id"]) is not None
+
+        # 2. Screen Recording denied on auto-screenshot -> gracefully returns AX observation!
+        mock_host.next_observe_overrides.append({"tree": sparse_tree})
+        orig_dispatch = mock_host._dispatch
+        call_seen = {"shot_failed": False}
+
+        def fail_shot_once(path: str, env: dict[str, Any]):
+            if (
+                path == "/observe"
+                and (env.get("params") or {}).get("mode") == "window_screenshot"
+                and not call_seen["shot_failed"]
+            ):
+                call_seen["shot_failed"] = True
+                return mock_host._err(
+                    403, str(env.get("request_id", "req")), "permission_denied", "no screen rec"
+                )
+            return orig_dispatch(path, env)
+
+        mock_host._dispatch = fail_shot_once  # type: ignore[method-assign]
+        try:
+            res_perm = await tool.execute(
+                "obs-sparse-perm",
+                {"op": "observe", "app_id": capcut, "window_id": "3582", "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert not res_perm.is_error
+            assert not any(isinstance(b, ImageContent) for b in res_perm.content)
+            assert "CapCut" in res_perm.text
+        finally:
+            mock_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+
+        # 3. Background observe(mode="ax") NEVER triggers auto-screenshot!
+        mock_host.next_observe_overrides.append({"tree": sparse_tree})
+        before_bg = len(mock_host.requests)
+        res_bg = await tool.execute(
+            "obs-sparse-bg",
+            {
+                "op": "observe",
+                "app_id": capcut,
+                "window_id": "3582",
+                "mode": "ax",
+                "lease_mode": "background",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert not res_bg.is_error
+        assert not any(isinstance(b, ImageContent) for b in res_bg.content)
+        bg_obs_reqs = [r for r in mock_host.requests[before_bg:] if r["path"] == "/observe"]
+        assert [r["envelope"]["params"]["mode"] for r in bg_obs_reqs] == ["ax"]
+
+        # 4. Secure Input active on AX observation NEVER triggers auto-screenshot!
+        mock_host.next_observe_overrides.append({"tree": sparse_tree, "secure_input": True})
+        before_sec = len(mock_host.requests)
+        res_sec = await tool.execute(
+            "obs-sparse-sec",
+            {"op": "observe", "app_id": capcut, "window_id": "3582", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert not res_sec.is_error
+        assert not any(isinstance(b, ImageContent) for b in res_sec.content)
+        sec_obs_reqs = [r for r in mock_host.requests[before_sec:] if r["path"] == "/observe"]
+        assert [r["envelope"]["params"]["mode"] for r in sec_obs_reqs] == ["ax"]
+    finally:
+        await controller.dispose()
