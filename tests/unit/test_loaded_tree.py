@@ -8,6 +8,7 @@ missing module must still be reported by its own name.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import shutil
 import sys
 from pathlib import Path
