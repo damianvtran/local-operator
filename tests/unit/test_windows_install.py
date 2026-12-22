@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from local_operator import install_transaction as tx
-from local_operator import procstate, update, windows_install
+from local_operator import cli, procstate, update, windows_install
 
 WINDOWS = procstate.is_windows()
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -37,6 +37,12 @@ import json, os, subprocess, sys
 VERSION = "@"
 
 def main():
+    from importlib import metadata
+    sys.path.append(os.environ["LOP_CHECKOUT"])
+    from local_operator.windows_install import release_launcher
+    metadata.version("local-operator")  # opens lop.exe, as an import in the real one may
+    release_launcher()  # what cli.main does first
+    metadata.version("local-operator")
     if sys.argv[1] == "version":
         print(VERSION)
     elif sys.argv[1] == "wait":
@@ -46,7 +52,6 @@ def main():
         update(json.loads(sys.argv[2]))
 
 def update(case):
-    sys.path.append(case["checkout"])
     from pathlib import Path
     from local_operator import install_transaction, windows_install
     root, calls = Path(sys.prefix), []
@@ -118,6 +123,7 @@ class Machine:
             "UV_TOOL_BIN_DIR": str(self.bin),
             "UV_CACHE_DIR": str(base / "cache"),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "LOP_CHECKOUT": str(CHECKOUT),
         }
         self.uv = ["uv", "tool", "install", "--force", "--offline", "--no-index"]
         self.uv += ["--python", sys.executable, "--find-links", str(wheels)]
@@ -137,7 +143,6 @@ class Machine:
             "second": second,
             "uv": self.uv,
             "stable": str(self.stable),
-            "checkout": str(CHECKOUT),
         }
         return json.loads(self.run("update", json.dumps(case)).splitlines()[-1])
 
@@ -234,6 +239,33 @@ def test_every_uv_route_goes_through_the_safe_one(
     else:
         meshupdate._install_classic("9.9.9", runner=None, update_mod=update)
     assert seen == [(tmp_path, "9.9.9")]
+
+
+@pytest.mark.skipif(not WINDOWS, reason="pip and pipx update in place elsewhere")
+@pytest.mark.parametrize("kind", [update.InstallKind.PIP, update.InstallKind.PIPX])
+def test_installers_without_a_way_back_are_refused_with_the_command(
+    kind: update.InstallKind, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[Any] = []
+    monkeypatch.setattr(tx, "run_installer", lambda *a, **k: ran.append(a))
+    commands = r"pipx upgrade local-operator|-m pip install -U local-operator"
+    with pytest.raises(update.UpdateError, match=commands):
+        update.perform_upgrade(target="9.9.9", kind=kind)
+    with pytest.raises(update.UpdateError, match=commands):
+        update._repair_in_place_tree(kind, tmp_path, target="")
+    assert ran == []
+
+
+@pytest.mark.skipif(not WINDOWS, reason="only Windows starts lop from an .exe on sys.path")
+def test_lop_lets_go_of_its_launcher_before_anything_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = str(tmp_path / "lop.exe")
+    monkeypatch.setattr(sys, "path", [launcher, *sys.path])
+    monkeypatch.setattr(sys, "argv", ["lop", "--version"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert launcher not in sys.path
 
 
 @pytest.fixture

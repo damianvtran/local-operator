@@ -85,9 +85,7 @@ from local_operator.helpers import retention_label
 # a stdlib-only module; every existing consumer of the name here is unaffected.
 # The ``as`` spelling is what marks this as a deliberate re-export rather than
 # an unused import.
-from local_operator.install_defaults import (
-    DEFAULT_AUTO_PRUNE_GENERATIONS,
-)
+from local_operator.install_defaults import DEFAULT_AUTO_PRUNE_GENERATIONS
 from local_operator.install_defaults import (
     DEFAULT_KEEP_GENERATIONS as DEFAULT_KEEP_GENERATIONS,
 )
@@ -4373,8 +4371,7 @@ def generation_layout_refusal() -> str:
         "writes those entries as <entry>.exe besides, so the second half of the layout "
         "cannot be built and `lop` on PATH would keep running the previous install while "
         "`current` had already moved.\n"
-        "Use `uv tool install --force local-operator` instead: it updates this machine in "
-        "place, which is how it has always updated here."
+        "Use `lop update` instead: it updates this machine in place."
     )
 
 
@@ -8060,6 +8057,7 @@ def _repair_in_place_tree(
     executable: str | None = None,
 ) -> Any:
     """Run eager no-cache rescue repair (plus pip ``--force-reinstall`` fallback) and verify."""
+    _refuse_unsafe_windows_installer(detected)
     if detected is InstallKind.UV_TOOL and procstate.is_windows():
         replace_running_windows_install(root, version=target)
         return _verify_in_place_install(root)
@@ -8297,6 +8295,24 @@ def unknown_refusal(
 
 def git_snapshot_notice() -> str:
     return "this runtime was built from git; " "lop update will replace it with the PyPI wheel"
+
+
+def _refuse_unsafe_windows_installer(kind: InstallKind) -> None:
+    """pip and pipx cannot replace a running lop on Windows and have no way back.
+
+    Measured on windows-latest: pip stopped at the open ``lop.exe`` partway through and
+    left no importable package behind. The uv route is the one with a rollback.
+    """
+    if not procstate.is_windows() or kind is InstallKind.UV_TOOL:
+        return
+    command = "pipx upgrade local-operator"
+    if kind is InstallKind.PIP:
+        command = f'& "{sys.executable}" -m pip install -U local-operator'
+    raise UpdateError(
+        f"on Windows lop cannot update a {kind.value} install while it is running, so "
+        "nothing was changed. Close every lop window and background service, then run "
+        f"this in PowerShell:\n  {command}"
+    )
 
 
 def replace_running_windows_install(
@@ -8677,9 +8693,8 @@ def perform_upgrade(
         # the update itself works. The alternative is a launcher that needs no
         # symlink; until that exists this is a documented degradation rather
         # than a half-adopted layout (see :func:`generation_layout_supported`).
-        # Not a warning: the refusal's advice is for commands that need the layout,
-        # and it told people to run by hand the update that was about to run.
-        logger.info("not using the generation layout on this platform")
+        # Not on screen: the update is about to run, and nothing here needs doing.
+        logger.debug("not using the generation layout on this platform")
     if run is None and upgrade_runs_in_generation(detected):
         # ``target`` is the PyPI version just installed, and this path is always
         # a PyPI wheel unless the caller passed ``source`` (a git snapshot):
@@ -8731,6 +8746,7 @@ def perform_upgrade(
     else:
         # Mutable legacy installers cannot prepare beside current; retain the
         # transaction across their whole write and refuse busy admission first.
+        _refuse_unsafe_windows_installer(detected)
         with install_transaction.transaction(stable_root(), operation="legacy in-place upgrade"):
             _admit_install()
             # THE IN-PLACE INSTALL IS THE ONE HAZARD THIS FUNCTION STILL COMMITS, and

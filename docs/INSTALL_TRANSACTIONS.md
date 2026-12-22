@@ -6,10 +6,12 @@ The permanent `install.lock` inode is never removed or replaced. Opening is
 no-follow and directory-descriptor anchored; nonregular, foreign-owned,
 multiply-linked, writable-by-others or changed lock/root identities refuse
 before metadata writes. Unsafe observer names are not followed either. A bounded
-nonblocking POSIX flock and a process-local mutex protect pointer changes,
+nonblocking kernel lock (flock; a byte range of the same file on Windows) and a process-local mutex protect pointer changes,
 launcher/shim changes, candidate registration/discard, migration/rollback and
 pruning. Nested primitives reuse and validate the actual held descriptor; they
 do not open a second lock. Unsupported locking platforms refuse before writes.
+Windows takes a kernel byte-range lock on the same file and reads the access list
+where POSIX reads the owner and mode.
 This does not exclude older installers or other noncooperating processes.
 
 ## Preparation and promotion
@@ -54,6 +56,10 @@ Both preparation and promotion of a MUTABLE (pip/pipx, in-place) install require
 no busy session in the configured and locally discoverable session namespaces.
 Missing/unreadable/incompletely parsed records fail closed; a wedged busy record
 is not idle. There is no force bypass.
+On Windows, which has no generations, a uv-tool install is tried in a separate
+directory first; then the running files are renamed aside, the install repeated in
+place, and the old files renamed back if anything fails (`windows_install.py`). pip and
+pipx have no such way back there, so `lop update` prints the command to run instead.
 This census is **not** an exclusion protocol for a session becoming busy after
 it is sampled, nor a promise to discover an unregistered arbitrary profile.
 Immutable generations do NOT take this gate at all: a promotion lands in its own

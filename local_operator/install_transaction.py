@@ -1553,7 +1553,9 @@ def run_installer(
                     "birth_token": procstate.birth_token(process.pid),
                 }
                 path.write_text(json.dumps(record), encoding="utf-8")
-        group_reaper.register_group(process.pid, "install candidate")
+        if not procstate.is_windows():
+            # No groups there, and saying so on every update helps nobody.
+            group_reaper.register_group(process.pid, "install candidate")
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise InstallTransactionError(
@@ -1586,7 +1588,6 @@ def _reap_installer(process: subprocess.Popen[bytes]) -> None:
             if not procstate.terminate_process_tree(process.pid, force=True):
                 process.kill()
             process.wait(timeout=5)
-        group_reaper.unregister_group(process.pid)
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)

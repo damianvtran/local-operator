@@ -19866,6 +19866,10 @@ def main() -> int:
     # macOS half (which needs a re-exec) is deferred until after the parse, for
     # the cost reason documented at `_maybe_brand_process`.
     procname.set_process_name()
+    if os.name == "nt":
+        from local_operator.windows_install import release_launcher
+
+        release_launcher()
 
     # FIRST, before anything else can log. `helpers.py` used to configure the
     # root logger as an import side effect; now the entry point owns it, which

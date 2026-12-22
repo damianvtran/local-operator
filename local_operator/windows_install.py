@@ -49,6 +49,18 @@ def manual_command(version: str) -> str:
     return f"uv tool install --force --refresh-package local-operator local-operator{pin}"
 
 
+def release_launcher() -> None:
+    """Stop this process from keeping ``lop.exe`` open; called first by ``cli.main``.
+
+    ``lop.exe`` starts Python with itself as ``sys.path[0]``, for the one ``__main__``
+    already running. ``importlib.metadata`` looks for packages there too, and then holds
+    the file open for as long as the process lives. An open file cannot be renamed, so
+    any running lop would stop every update.
+    """
+    sys.path[:] = [entry for entry in sys.path if not entry.lower().endswith(".exe")]
+    importlib.invalidate_caches()  # drops a handle that an import already took
+
+
 def _advice(version: str) -> str:
     return (
         "Close every lop window and background service, then run:\n"
@@ -86,6 +98,7 @@ def replace_running_install(
             )
         argv = _rehearse(attempt / "new", attempts, install, check)
     except (OSError, ValueError, InstallTransactionError) as exc:
+        shutil.rmtree(attempt, ignore_errors=True)
         raise InstallTransactionError(
             f"could not prepare the new version, so nothing was changed: {exc}\n"
             f"{_advice(version)}"
@@ -103,6 +116,7 @@ def replace_running_install(
     except _NotRestored:
         raise
     except (OSError, InstallTransactionError) as exc:
+        shutil.rmtree(attempt, ignore_errors=True)
         raise InstallTransactionError(
             f"could not replace the running install, so the previous version was put back: "
             f"{exc}\n{_advice(version)}"
