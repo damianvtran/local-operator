@@ -2109,6 +2109,37 @@ def test_a_sole_cwd_exact_match_still_resolves(fake_scan) -> None:
     assert candidates == [] and error == ""
 
 
+def test_a_sole_cwd_exact_match_does_not_beat_a_stored_name(
+    monkeypatch, tmp_path, fake_scan
+) -> None:
+    """A live folder named like the target must not shadow a stored session's name.
+
+    Seen live: ``send target="Rotom"`` went to a lane working in a ``rotom``
+    folder instead of the stored session "Chief of staff - Rotom". The refusal
+    names both and is not the live-miss text, so the stored fallback stays shut.
+    """
+    lane = _Record(20, conversation_name="[LOP-MOBILE] Send button", cwd="/home/u/rotom")
+    fake_scan([(lane, "live")])
+    _stored(
+        monkeypatch,
+        [_StoredRow("abc123def456", "Chief of staff - Rotom")],
+        root=tmp_path,
+    )
+    record, candidates, error = peer_send.resolve_peer_target(target="Rotom")
+    assert record is None and candidates == []
+    assert "pid 20" in error and "abc123def456" in error
+    assert not peer_send.live_scan_found_nothing(error)
+
+
+def test_a_sole_cwd_exact_match_ignores_stored_rows_that_do_not_match(
+    monkeypatch, tmp_path, fake_scan
+) -> None:
+    lane = _Record(20, conversation_name="other", cwd="/home/u/rotom")
+    fake_scan([(lane, "live")])
+    _stored(monkeypatch, [_StoredRow("abc123def456", "unrelated chat")], root=tmp_path)
+    assert peer_send.resolve_peer_target(target="rotom")[0] is lane
+
+
 def test_an_ignored_substring_match_leaves_a_resolvable_needle(fake_scan) -> None:
     """An exact hit on one record and a substring hit on another: the exact one
     wins, and the OTHER stays addressable by its own full name afterwards."""

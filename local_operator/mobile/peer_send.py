@@ -1058,6 +1058,27 @@ def resolve_peer_target(
             == 1
         )
         if rank < _EXACT_WEAK_RANK or sole:
+            if rank == _EXACT_WEAK_RANK:
+                # The weak cwd arm sees LIVE names only, so it would shut a STORED
+                # session's name out (the stored fallback runs only when the live
+                # scan finds nothing): `send target="rotom"` landed in a live
+                # lane working in a `rotom` folder instead of the stored session
+                # named "Chief of staff - Rotom". Ask the store before resolving,
+                # and refuse naming both so the caller picks.
+                stored_ids = _stored_name_clash(
+                    needle_source, {rec.session_id for rec, _state in scanned}, role_words
+                )
+                if stored_ids:
+                    return (
+                        None,
+                        [],
+                        (
+                            f"{needle_source!r} is the working folder of live session "
+                            f"{winner.session_id} (pid {winner.pid}) and also matches stored "
+                            f"session {', '.join(stored_ids)} (not running); "
+                            f"pass {pid_hint} or {session_hint} to choose"
+                        ),
+                    )
             if exact_ignored is not None:
                 exact_ignored.extend(
                     rec
@@ -1449,6 +1470,28 @@ def _stored_withheld_label(needle: str, rows: "Sequence[StoredCandidate]") -> st
     if len(rows) == 1:
         return f"the only stored match for {needle!r} (session {rows[0].session_id!r})"
     return f"{len(rows)} stored matches for {needle!r}"
+
+
+def _stored_name_clash(
+    needle: str,
+    live_ids: "set[str]",
+    role_words: "Mapping[str, Sequence[str]] | Iterable[str] | None",
+) -> "list[str]":
+    """Stored session ids whose NAME answers to ``needle`` (empty when none).
+
+    Used by the live resolver's weak cwd-basename arm: a bare folder name must
+    not beat a stored conversation name that contains the same word. Discovery
+    never refuses a send, so a failed scan reads as no clash.
+    """
+    try:
+        stored_id, candidates, _error = resolve_stored_target(
+            needle, live_ids=live_ids, role_words=role_words
+        )
+    except Exception:  # noqa: BLE001 - the clash check must never break resolution
+        return []
+    if stored_id:
+        return [stored_id]
+    return [candidate.session_id for candidate in candidates]
 
 
 def resolve_stored_target(
