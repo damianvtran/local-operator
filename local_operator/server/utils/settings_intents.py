@@ -338,7 +338,12 @@ class IntentStore:
             hit = cache.get(cache_key)
             if hit is not None and hit[0] == stamp:
                 cache.move_to_end(cache_key)
-                return copy.deepcopy(hit[1])
+            else:
+                hit = None
+        if hit is not None:
+            # Copied outside the lock (one lock for every session): a cached
+            # document is replaced, never edited, so the reference is enough.
+            return copy.deepcopy(hit[1])
         if stamp is None:
             empty = {"schema": SCHEMA, "generation": 0, "slots": {}, "seen": {}}
             with lock:
@@ -825,13 +830,17 @@ class SettingsApplier:
         arrives after everything was pruned is accepted as a new pick, which is
         the same answer it got before this record existed.
         """
-        state = self._state(session_id)
-        async with state.lock:
-            document = await self._load(session_id)
+
+        def record() -> tuple[bool, dict[str, Any], dict[str, Any], list[str]]:
+            # ONE worker call for the read, the decision and the fsynced write.
+            # Each hop waits for a free thread, and on a loaded host that wait was
+            # most of what the user saw between the pick and its 202. ``save`` is
+            # durable by default, so the 202 still follows the fsync.
+            document = self.store.load(session_id)
             slots = document["slots"]
             existing = slots.get(kind)
             if existing is not None and existing.get("request_id") == request_id:
-                return False, existing, slots
+                return False, existing, slots, []
             if request_id in document["seen"]:
                 raise RequestReplaced(request_id)
             document["seen"][request_id] = kind
@@ -880,12 +889,41 @@ class SettingsApplier:
                 # because the slot is gone.
                 del slots["effort"]
                 dropped.append("effort")
-            await self._save(session_id, document)
-        for gone in dropped:
-            self._emit(session_id, gone, None)
-        self._emit(session_id, kind, slot)
-        self._kick(session_id)
-        return True, slot, slots
+            self.store.save(session_id, document)
+            return True, slot, slots, dropped
+
+        state = self._state(session_id)
+
+        def announce(outcome: tuple[bool, dict[str, Any], dict[str, Any], list[str]]) -> None:
+            created, slot, _slots, dropped = outcome
+            if not created:
+                return
+            for gone in dropped:
+                self._emit(session_id, gone, None)
+            self._emit(session_id, kind, slot)
+            self._kick(session_id)
+
+        def announce_abandoned(done: asyncio.Future[Any]) -> None:
+            if not done.cancelled() and done.exception() is None:
+                announce(done.result())
+
+        # THE WRITE OWNS THE LOCK UNTIL IT ENDS. A thread cannot be cancelled, so
+        # a caller cancelled mid-write under ``async with`` freed the lock while
+        # ``record`` still ran, and its older pick could then land over a newer
+        # accepted one. A pick that reached the disk is still announced and applied.
+        # Acquired HERE and not inside a task: a model pick and the effort pick sent
+        # right after it are applied as one attempt only while the second queues for
+        # the lock ahead of the worker the first one woke.
+        await state.lock.acquire()
+        writing = asyncio.ensure_future(asyncio.to_thread(record))
+        writing.add_done_callback(lambda _done: state.lock.release())
+        try:
+            outcome = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            writing.add_done_callback(announce_abandoned)
+            raise
+        announce(outcome)
+        return outcome[:3]
 
     async def dismiss(self, session_id: str, kind: str, generation: int) -> bool | None:
         """Remove slot ``kind``: ``True`` done, ``False`` generation moved, ``None`` absent.
@@ -909,6 +947,23 @@ class SettingsApplier:
     async def seen_request(self, session_id: str, request_id: str) -> bool:
         """Whether ``request_id`` was accepted while this session's slots lived."""
         return request_id in (await self._load(session_id))["seen"]
+
+    async def admission(
+        self, session_id: str, request_id: str
+    ) -> tuple[bool, dict[str, dict[str, Any]], bool]:
+        """``(local, slots, seen)``: what a POST asks before it validates, in one hop.
+
+        ``local`` is :meth:`IntentStore.local`; when it is ``False`` the rest is
+        empty, because a peer's namespace opens only once its owner is proven.
+        """
+
+        def read() -> tuple[bool, dict[str, dict[str, Any]], bool]:
+            if not self.store.local(session_id):
+                return False, {}, False
+            document = self.store.load(session_id)
+            return True, document["slots"], request_id in document["seen"]
+
+        return await asyncio.to_thread(read)
 
     async def snapshot(self, session_id: str | None = None) -> dict[str, dict[str, Any]]:
         if session_id is not None:
@@ -1181,7 +1236,8 @@ class SettingsApplier:
         use_warm = False
         if callable(is_warm_probe):
             try:
-                use_warm = bool(is_warm_probe(session_id, kind))
+                # Off the loop: it stats the journal and probes the owner's pid.
+                use_warm = bool(await asyncio.to_thread(is_warm_probe, session_id, kind))
             except Exception:  # noqa: BLE001
                 use_warm = False
         semaphore = self._warm_limit if use_warm else self._limit

@@ -240,6 +240,8 @@ from local_operator.server.routes.desktop_sessions import prompt as messages_rou
 from local_operator.server.routes.desktop_sessions import receipts, reply
 from local_operator.server.utils.desktop_receipts import DesktopReceipts
 from local_operator.server.utils.desktop_sessions import DesktopSessions
+from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.shared_reads import shared_reads
 from local_operator.server.utils.voice_spend import emit_voice_spend
 from local_operator.stt import AudioPath, SpeakerIsolationResult, VoiceLockConfig
 from local_operator.stt import audio as stt_audio
@@ -469,17 +471,28 @@ async def voice_status(
     from local_operator.tts import cascade as tts_cascade
 
     config_dir = _config_dir(request)
-    speaking = {
-        name: await tts_cascade.resolve_voice_path(
-            config_dir=config_dir,
-            base_url=env_config.radient_api_base_url,
-            store=store,
-            only=speech_provider.PINNED_TTS[name],
+    base_url = env_config.radient_api_base_url
+
+    async def probe() -> Any:
+        speaking = {
+            name: await tts_cascade.resolve_voice_path(
+                config_dir=config_dir,
+                base_url=base_url,
+                store=store,
+                only=speech_provider.PINNED_TTS[name],
+            )
+            for name in speech_provider.PROVIDERS
+        }
+        hearing = await stt_cascade.resolve_audio_path(
+            config_dir=config_dir, base_url=base_url, store=store
         )
-        for name in speech_provider.PROVIDERS
-    }
-    hearing = await stt_cascade.resolve_audio_path(
-        config_dir=config_dir, base_url=env_config.radient_api_base_url, store=store
+        return speaking, hearing
+
+    # Every open window polls this, and one probe is about ten credential reads.
+    # Shared, but never with a probe that began before this request: a login is
+    # followed at once by a re-read, which must see it.
+    speaking, hearing = await shared_reads(request.app).run(
+        ("voice-status", str(config_dir), base_url), probe
     )
     heard_by = {rung.path: rung for rung in hearing.rungs}
 
@@ -495,8 +508,10 @@ async def voice_status(
         return VoiceProviderState(ready=True, reason=None)
 
     byok = speaking["elevenlabs"]
-    return reply(
-        VoiceStatus(
+
+    def assemble() -> VoiceStatus:
+        # The slot file and three config reads, each a fresh parse by contract.
+        return VoiceStatus(
             active=_active(config_dir),
             settings=VoiceSettings(max_spoken_chars=_max_spoken_chars(config_manager)),
             byok=VoiceByok(
@@ -507,8 +522,9 @@ async def voice_status(
             provider=speech_provider.configured_provider(config_dir),
             providers=VoiceProviders(radient=state("radient"), elevenlabs=state("elevenlabs")),
             voice_lock_live_supported=_live_supported(config_manager),
-        ),
-    )
+        )
+
+    return reply(await run_interactive(request.app, assemble))
 
 
 # -- POST /v1/desktop/voice ----------------------------------------------------

@@ -44,7 +44,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,6 +81,8 @@ _SKIP_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
 _UNINIT_SKIP_WALK_DIRS = _SKIP_WALK_DIRS | frozenset({".cache", "dist", "build"})
 #: Bounded byte read cap per ``.gitignore`` file during uninitialized worktree walks.
 _MAX_GITIGNORE_BYTES = 64 * 1024
+#: Rolling source context passed to line scans for open-call verification.
+_SCAN_CONTEXT_CHARS = 16 * 1024
 
 #: Explicit high-precision allowlist of labels from
 #: :data:`local_operator.redaction_shapes.CREDENTIAL_SHAPES`.
@@ -512,8 +514,13 @@ def is_secret_filename(path: str) -> bool:
     return any(fnmatch.fnmatchcase(base, pattern) for pattern in _SECRET_BASENAME_GLOBS)
 
 
-def scan_line_for_secret_shapes(line: str) -> list[str]:
-    """Return deduplicated secret shape names matched in ``line`` (never raw values)."""
+def scan_line_for_secret_shapes(line: str, *, context: str = "") -> list[str]:
+    """Return deduplicated secret shape names matched in ``line`` (never raw values).
+
+    ``context`` is optional source text immediately before ``line``. The vendor
+    keyword guard uses it to verify an open call across lines; without context the
+    guard fails closed and only same-line calls can release.
+    """
     if not line or not line.strip():
         return []
     shapes: dict[str, None] = {}
@@ -532,7 +539,14 @@ def scan_line_for_secret_shapes(line: str) -> list[str]:
     # ordinary source code and never mask issuer tokens before their own rule.
     if redaction_shapes.has_shape_anchor(line):
         for shape in _HIGH_PRECISION_SHAPES:
-            for match in shape.pattern.finditer(line):
+            vendor_context = (
+                context if shape.label == "vendor-prefixed-token" and "=" in line else ""
+            )
+            haystack = vendor_context + line if vendor_context else line
+            start = len(vendor_context)
+            for match in shape.pattern.finditer(haystack, start):
+                if match.start() >= start + len(line):
+                    break
                 if shape.guard is not None and not shape.guard(match):
                     continue
                 value = redaction_shapes._hit_value(shape, match)
@@ -1273,11 +1287,98 @@ def _collect_added_diff_lines(diff_bytes: bytes) -> list[tuple[str, int, str]]:
     return list(_iter_added_diff_lines(diff_bytes))
 
 
-def _scan_unified_diff(diff_bytes: bytes, findings: list[SecretFinding]) -> None:
+def _worktree_context_loader(
+    action: _GitAction, effective_cwd: str, env: Mapping[str, str] | None
+) -> Callable[[str, int], str | None]:
+    """Stream final worktree lines before an added line, relative to repo top."""
+    top: list[str | None] = []
+
+    def load(rel_path: str, line_no: int) -> str | None:
+        if line_no <= 1:
+            return ""
+        if not top:
+            out = _run_git(
+                ["rev-parse", "--show-toplevel"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            top.append(out.decode("utf-8", errors="replace").strip() if out else None)
+        root = top[0]
+        if not root or hostpath.leads_out(os.path.join(root, rel_path)):
+            return None
+        full = hostpath.host_file(os.path.join(root, rel_path))
+        try:
+            if not full.is_file() or full.is_symlink():
+                return None
+            tail = ""
+            seen = 0
+            with full.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    seen += 1
+                    if seen >= line_no:
+                        break
+                    tail = (tail + line)[-_SCAN_CONTEXT_CHARS:]
+            return tail if seen >= line_no else None
+        except OSError:
+            return None
+
+    return load
+
+
+def _index_context_loader(
+    action: _GitAction,
+    effective_cwd: str,
+    env: Mapping[str, str] | None,
+    failures: list[int],
+) -> Callable[[str, int], str | None]:
+    """Lazily read staged (index) file context for an added line."""
+    cache: dict[str, list[str] | None] = {}
+
+    def load(rel_path: str, line_no: int) -> str | None:
+        if line_no <= 1:
+            return ""
+        if rel_path not in cache:
+            raw = _run_git(
+                ["show", f":{rel_path}"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+                failures=failures,
+            )
+            cache[rel_path] = (
+                raw.decode("utf-8", errors="replace").splitlines() if raw is not None else None
+            )
+        lines = cache[rel_path]
+        if lines is None or line_no > len(lines):
+            return None
+        prior = "\n".join(lines[: line_no - 1])
+        if prior:
+            prior += "\n"
+        return prior[-_SCAN_CONTEXT_CHARS:]
+
+    return load
+
+
+def _scan_unified_diff(
+    diff_bytes: bytes,
+    findings: list[SecretFinding],
+    *,
+    context_loader: Callable[[str, int], str | None] | None = None,
+) -> None:
     """Scan added lines in a unified or combined diff without exposing raw secret text."""
     seen: set[tuple[str, int | None, str]] = {(f.path, f.line, f.shape) for f in findings}
     for path, line_no, added_text in _iter_added_diff_lines(diff_bytes):
-        for shape in scan_line_for_secret_shapes(added_text):
+        context = ""
+        if (
+            context_loader is not None
+            and "=" in added_text
+            and redaction_shapes.has_shape_anchor(added_text)
+        ):
+            context = context_loader(path, line_no) or ""
+        for shape in scan_line_for_secret_shapes(added_text, context=context):
             key = (path, line_no, shape)
             if key not in seen:
                 seen.add(key)
@@ -1330,14 +1431,16 @@ def _scan_worktree_file(
     budget[0] -= len(data)
     if b"\x00" in data[:4096]:
         return  # Skip binary files.
+    context = ""
     for line_no, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), start=1):
-        for shape in scan_line_for_secret_shapes(line):
+        for shape in scan_line_for_secret_shapes(line, context=context):
             key = (display_path, line_no, shape)
             if key not in seen:
                 seen.add(key)
                 findings.append(SecretFinding(path=display_path, line=line_no, shape=shape))
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     return
+        context = (context + line + "\n")[-_SCAN_CONTEXT_CHARS:]
 
 
 @dataclass(frozen=True)
@@ -2312,7 +2415,11 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 failures=failures,
             )
             if staged_diff:
-                _scan_unified_diff(staged_diff, findings)
+                _scan_unified_diff(
+                    staged_diff,
+                    findings,
+                    context_loader=_index_context_loader(action, effective_cwd, env, failures),
+                )
 
     # 2. ``git commit -a`` or preceding ``git add -A / . / -u`` in the same command:
     #    scan unstaged modifications to tracked files too.
@@ -2343,7 +2450,11 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 failures=failures,
             )
             if wt_diff:
-                _scan_unified_diff(wt_diff, findings)
+                _scan_unified_diff(
+                    wt_diff,
+                    findings,
+                    context_loader=_worktree_context_loader(action, effective_cwd, env),
+                )
 
     # 3. Preceding ``git add -A`` (repo-wide from top-level) or ``git add .``
     #    (from current working directory) in the same command: scan untracked
@@ -2402,10 +2513,71 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 if rel not in seen_paths:
                     seen_paths.add(rel)
                     expanded.append(rel)
-        for rel in expanded:
-            _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
-            if len(findings) >= MAX_FINDINGS_REPORTED:
-                break
+        if expanded:
+            # ``git commit -- <path>`` keeps its existing whole-file scan: an
+            # explicit commit operand is reviewed in full even outside the delta.
+            commit_expanded: set[str] = set()
+            for spec in action.commit_paths:
+                remaining = _MAX_UNTRACKED_FILES - len(commit_expanded)
+                if remaining <= 0:
+                    break
+                commit_expanded.update(
+                    _expand_pathspec_targets(
+                        effective_cwd, spec, action=action, env=env, limit=remaining
+                    )
+                )
+            # For same-command ``git add <path> && git commit``, a tracked file's
+            # unchanged lines are already in git history and are not added by the
+            # commit; full-scanning them made an unrelated change fail on an old
+            # line. Scan working-tree additions for those tracked paths and keep
+            # the full scan for untracked paths.
+            tracked_out = _run_git(
+                ["ls-files", "-z", "--", *expanded],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            tracked_paths = (
+                set(_parse_null_paths(tracked_out) or []) if tracked_out is not None else None
+            )
+            diff_paths: list[str] = []
+            for rel in expanded:
+                if rel in commit_expanded:
+                    _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                elif tracked_paths is not None and rel in tracked_paths:
+                    diff_paths.append(rel)
+                else:
+                    _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                if len(findings) >= MAX_FINDINGS_REPORTED:
+                    break
+            if diff_paths and len(findings) < MAX_FINDINGS_REPORTED:
+                wt_diff = _run_git(
+                    [
+                        "diff",
+                        "HEAD",
+                        "--unified=0",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--",
+                        *diff_paths,
+                    ],
+                    cwd=effective_cwd,
+                    git_dir=action.git_dir,
+                    work_tree=action.work_tree,
+                    env=env,
+                )
+                if wt_diff is None:
+                    for rel in diff_paths:
+                        _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                        if len(findings) >= MAX_FINDINGS_REPORTED:
+                            break
+                elif wt_diff:
+                    _scan_unified_diff(
+                        wt_diff,
+                        findings,
+                        context_loader=_worktree_context_loader(action, effective_cwd, env),
+                    )
 
     if not findings:
         _refuse_missing_objects(action, effective_cwd, env, failures)

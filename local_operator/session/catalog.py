@@ -33,6 +33,7 @@ from local_operator.session.creation import (
     session_category,
     session_created_at,
 )
+from local_operator.session.shared_calls import SharedCalls
 from local_operator.session.unreadable_rows import warn_unreadable_row
 
 logger = logging.getLogger(__name__)
@@ -2238,6 +2239,17 @@ def subagent_population(directory: Path) -> int:
     return len(_scan_sessions(directory)[1])
 
 
+_Ranked = tuple[
+    list[CatalogEntry],
+    dict[str, tuple[str, float, str, bool, bool]],
+    set[str],
+    dict[str, dict[str, Any]],
+]
+
+#: Rankings under way, so requests that arrive together share one.
+_RANKINGS: SharedCalls[_Ranked] = SharedCalls()
+
+
 def _ranked_candidates(
     directory: Path,
     *,
@@ -2245,12 +2257,44 @@ def _ranked_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
-) -> tuple[
-    list[CatalogEntry],
-    dict[str, tuple[str, float, str, bool, bool]],
-    set[str],
-    dict[str, dict[str, Any]],
-]:
+) -> _Ranked:
+    """:func:`_rank_candidates`, run once for all the callers waiting on the same ask.
+
+    The sidebar, its scoped pages, the feed and every other window ask for the
+    same ranking at the same moment, and it is a stat or more per session plus a
+    row build over the WHOLE store in pure Python: concurrent copies only took
+    turns on the GIL and starved the event loop. No caller is handed a ranking
+    that began before it asked (:mod:`local_operator.session.shared_calls`), so
+    this is not a cache and has nothing to invalidate.
+    """
+    options: dict[str, Any] = {
+        "include_subagents": include_subagents,
+        "include_archived": include_archived,
+        "include_temporary": include_temporary,
+        "pinned_hidden_ids": tuple(pinned_hidden_ids),
+    }
+    ranked, source, hidden, attention = _RANKINGS.run(
+        (os.fspath(directory), *options.values()),
+        lambda: _rank_candidates(directory, **options),
+    )
+    # The entries and scan tuples are immutable; the containers are not, and each
+    # caller slices, filters and hydrates its own.
+    return (
+        list(ranked),
+        dict(source),
+        set(hidden),
+        {session_id: dict(state) for session_id, state in attention.items()},
+    )
+
+
+def _rank_candidates(
+    directory: Path,
+    *,
+    include_subagents: bool = False,
+    include_archived: bool = False,
+    include_temporary: bool = False,
+    pinned_hidden_ids: Sequence[str] = (),
+) -> _Ranked:
     """Scan, decorate and rank: the catalogue's MIDDLE, and its only implementation.
 
     Extracted from :func:`load_catalog` WITHOUT a behaviour change -- the proof is

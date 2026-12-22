@@ -820,6 +820,148 @@ def test_blocks_compound_git_init_add_commit_push_and_initialized_repo_add_all(
     assert secret not in hit_init_add_path[0]
 
 
+def test_same_command_add_commit_skips_unchanged_tracked_lines(tmp_path: Path) -> None:
+    """An unchanged line already in HEAD cannot block an unrelated commit."""
+    repo = _init_repo(tmp_path / "tracked_add")
+    benign = "            rk_" + "sec1=" + "local_" + "x,\n"
+    app = repo / "app.py"
+    original = "def f():\n    return call(\n" + benign + "    )\n"
+    app.write_text(original, encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    modified = original + "# unrelated change\n"
+    app.write_text(modified, encoding="utf-8")
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "unrelated change"', cwd=str(repo))
+        is None
+    )
+
+    secret = "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    app.write_text(modified + 'KEY = "' + secret + '"\n', encoding="utf-8")
+    hit = check_git_secret_leak('git add app.py && git commit -m "add secret"', cwd=str(repo))
+    assert hit is not None
+    assert "app.py:" in hit[0]
+    assert secret not in hit[0]
+
+
+def test_same_command_add_commit_diffs_tracked_paths_against_head(tmp_path: Path) -> None:
+    """A staged removal restored in the worktree must not look like a new line."""
+    repo = _init_repo(tmp_path / "tracked_head_diff")
+    secret = "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    app = repo / "app.py"
+    app.write_text('mode = 1\nKEY = "' + secret + '"\n', encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text("mode = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    app.write_text('mode = 2\nKEY = "' + secret + '"\n', encoding="utf-8")
+
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "unrelated"', cwd=str(repo)) is None
+    )
+
+
+def test_same_command_add_commit_releases_multiline_keyword_in_new_file(tmp_path: Path) -> None:
+    """A new source file's multiline Python keyword reference stays readable."""
+    repo = _init_repo(tmp_path / "new_keyword")
+    source = "def f():\n" "    return call(\n" "        rk_" + "sec1=" + "local_" + "x,\n" "    )\n"
+    (repo / "new.py").write_text(source, encoding="utf-8")
+    assert check_git_secret_leak('git add new.py && git commit -m "add"', cwd=str(repo)) is None
+
+
+def test_same_command_add_commit_releases_keyword_added_to_existing_call(
+    tmp_path: Path,
+) -> None:
+    """An added keyword inside an unchanged call uses the final file's open call."""
+    repo = _init_repo(tmp_path / "existing_call")
+    app = repo / "app.py"
+    app.write_text("def f():\n    return call(\n        old,\n    )\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "add keyword"', cwd=str(repo))
+        is None
+    )
+
+
+def test_same_command_add_commit_masks_non_call_assignment_with_closed_call(
+    tmp_path: Path,
+) -> None:
+    """A real file's closed call must not inherit a false open call from diff lines."""
+    repo = _init_repo(tmp_path / "closed_call")
+    app = repo / "app.py"
+    app.write_text("old_call(\n)\nif enabled:\n    pass\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "new_call(\n)\nif enabled:\n    rk_" + "sec1=" + "local_" + "x,\n",
+        encoding="utf-8",
+    )
+    hit = check_git_secret_leak('git add app.py && git commit -m "change"', cwd=str(repo))
+    assert hit is not None
+    assert "app.py:" in hit[0]
+
+
+def test_same_command_add_commit_resolves_context_from_repo_top_in_subdir(
+    tmp_path: Path,
+) -> None:
+    """Diff paths are repo-relative even when the command runs from a subdirectory."""
+    repo = _init_repo(tmp_path / "subdir_context")
+    sub = repo / "sub"
+    sub.mkdir()
+    app = sub / "app.py"
+    app.write_text("def f():\n    return call(\n        old,\n    )\n", encoding="utf-8")
+    _git(repo, "add", "sub/app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    for command in (
+        'git add app.py && git commit -m "change"',
+        'git commit -am "change"',
+        'git add -A && git commit -m "change"',
+    ):
+        assert check_git_secret_leak(command, cwd=str(sub)) is None, command
+
+
+def test_same_command_add_commit_streams_context_past_untracked_cap(tmp_path: Path) -> None:
+    """A large tracked file's line context is streamed, not cut at the file cap."""
+    repo = _init_repo(tmp_path / "large_context")
+    app = repo / "app.py"
+    padding = "".join(f"# pad {i:05d} {'x' * 40}\n" for i in range(9000))
+    original = padding + "def f():\n    return call(\n        old,\n    )\n"
+    assert len(original.encode("utf-8")) > 256 * 1024
+    app.write_text(original, encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        padding
+        + "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    assert check_git_secret_leak('git add app.py && git commit -m "large"', cwd=str(repo)) is None
+
+
 def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
     tmp_path: Path,
 ) -> None:

@@ -32,7 +32,10 @@ _MAX_FILES = 1_000
 _MAX_TREE_ENTRIES = 10_000
 
 _LINE_RE = re.compile(
-    r'\s*(?:\[\s*([\w.-]+)(?:[^\]"]|"(?:\\.|[^"\\])*")*\])?\s*(?:([A-Za-z][\w-]*)\s*=(.*))?', re.S
+    # Possessive: a ``[`` that never closes is read once, not once per split of
+    # the name. The file belongs to the repository, not to the user.
+    r'\s*(?:\[\s*([\w.-]++)(?:[^\]"]|"(?:\\.|[^"\\])*+")*+\])?\s*(?:([A-Za-z][\w-]*)\s*=(.*))?',
+    re.S,
 )
 #: Sections that say where to push and fetch. Only a command that contacts a
 #: remote opens those, and the user's own file server is an ordinary remote.

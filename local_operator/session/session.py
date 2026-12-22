@@ -738,9 +738,10 @@ def _needs_visual_audit(
 
 
 #: Step 2.25 deterministic artifact integrity gate bounds & request cap.
-# 16 requests gives complex multi-slide/workbook template restorations enough
-# headroom to complete cleanly while costing 0 requests on clean runs.
-ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 16
+# Tightened from 16 -> 10 in Gen 20B (adaptive up to 14 on large multi-slide
+# template wipes via ``compute_step225_repair_budget``, with +2 save-commit
+# grace on commit cliffs; uncapped interactive runs remain unenforced via #5622).
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 10
 #: Completion-gate scopes eligible for the bounded one-time +2 save-commit grace
 #: when an enforced budget hits 0 remaining tool requests right after a failed
 #: tool batch while a newer repaired deliverable sits in scratchpad.
@@ -772,6 +773,11 @@ VISUAL_INSPECTION_GATE_MAX_REQUESTS = 6
 VISUAL_INSPECTION_GATE_MIN_WALL_S = 30.0
 VISUAL_INSPECTION_GATE_MIN_USD = 0.08
 VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED = 5
+
+#: Gen 20B one-shot mid-turn advisory hint thresholds for repetitive pure-GUI
+#: loops. Advisory-only (ZERO tool-call caps or blocks, preserving #5622).
+GUI_THRASH_HINT_MIN_UI_CALLS = 35
+GUI_THRASH_HINT_MAX_PROGRAMMATIC_CALLS = 1
 
 
 def _has_runtime_subpath(dir_parts: tuple[str, ...]) -> bool:
@@ -1448,7 +1454,10 @@ def _build_artifact_integrity_gate_prompt(
     lines: list[str] = [
         (  # i18n: ignore model-facing prompt
             "Artifact integrity check found blocking structural defect(s) in your mutated "
-            "deliverable(s). Fix each issue below and re-verify before answering:"
+            "deliverable(s). Fix each issue below and re-verify before answering. "
+            "Apply structural restoration in one concise script/batch, then re-verify that "
+            "every updated metric, label, table value, and narrative requested by the user "
+            "survived intact (no stale template values reverted):"
         )
     ]
     shown = list(findings)[:ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED]
@@ -1489,7 +1498,9 @@ def _build_visual_inspection_gate_prompt(
     prompt = (  # i18n: ignore model-facing prompt
         f"Before concluding, visually inspect your updated deliverable(s): {joined}.\n"
         "Use read(path=..., visual=True) or eval show_image(...) to check layout, "
-        "charts, and readability, then fix any visual defect before answering."
+        "charts, readability, and semantic correspondence (every label, callout, "
+        "arrow, and legend points to the right entity/speaker/series), then fix any "
+        "visual defect before answering."
     )
     if has_high_res_image:
         prompt = f"{prompt}\n{VISUAL_INSPECTION_HIGH_RES_CROP_HINT}"
@@ -7836,6 +7847,9 @@ class Session:
         #: untouched: different id space, different rows, and the ask lane's
         #: exactly-once guard depends on it (design note C/E).
         self._peer_inflight_ids: set[str] = set()
+        #: Ids whose wake turn is spawned but may not have written the row yet
+        #: (see :meth:`_spawn_peer_wake`).
+        self._peer_waking_ids: set[str] = set()
         self._abort_requested = False  # sticky across the continuation gap
         # Turns dropped back-to-back because they were born pre-aborted. Reset
         # by any turn that actually runs, so the honest "I am dropping these"
@@ -8131,6 +8145,7 @@ class Session:
         self._turn_visual_gate_uninstall: Callable[[], None] | None = None
         self._turn_visual_gate_requests: int = 0
         self._turn_post_mutation_verify_attempted: bool = False
+        self._turn_post_mutation_verify_triggered: bool = False
         self._turn_in_post_mutation_verify: bool = False
         self._turn_post_mutation_verify_budget: Any = None
         self._turn_post_mutation_verify_uninstall: Callable[[], None] | None = None
@@ -8143,6 +8158,7 @@ class Session:
         self._turn_skipped_verification_budget: Any = None
         self._turn_skipped_verification_uninstall: Callable[[], None] | None = None
         self._turn_skipped_verification_requests: int = 0
+        self._turn_gui_thrash_hint_sent: bool = False
         self._turn_integrity_gate_checked_watermark: tuple[int, int, bool] | None = None
         self._turn_delta_scan_cache: tuple[tuple[int, int, int], Any] | None = None
         self._turn_warm_verify_ran: bool = False
@@ -17575,7 +17591,11 @@ class Session:
         incoming = message_id if valid_peer_message_id(message_id) else None
         if incoming is not None:
             committed = self._transcript.has_entry(incoming)
-            if committed or incoming in self._peer_inflight_ids:
+            if (
+                committed
+                or incoming in self._peer_inflight_ids
+                or incoming in self._peer_waking_ids
+            ):
                 return PeerReceiveDetail(
                     "duplicate — this message is already delivered",
                     {
@@ -17777,9 +17797,7 @@ class Session:
             # A peer is a person at the other end of `lop send`: the run keeps
             # prompt provenance, so a cut-off of it is an error even before a
             # provider round-trip (see ``_attention_run_has_evidence``).
-            self._spawn_background(
-                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
-            )
+            self._spawn_peer_wake(message, incoming)
             return receipt("delivered (opened a turn)")
         # mode == "mailbox"
         body_waiter = self._pending_body_followup_task
@@ -17810,9 +17828,7 @@ class Session:
             await self._emit_peer_receipt(message, sender)
             self._peer_arrival.mark()
             # Same provenance as the idle-steer arm above: a person's words.
-            self._spawn_background(
-                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
-            )
+            self._spawn_peer_wake(message, incoming)
             return receipt("delivered and woke the session")
         # Record-only (idle without wake, or busy): persist durably NOW so the
         # human sees it and a crash cannot lose it, and make it visible to the
@@ -17877,6 +17893,24 @@ class Session:
             # ordinary fallback), so the sender is told what actually happens.
             return receipt("delivered and woke the session")
         return receipt("delivered to the mailbox (will be read on the next turn)")
+
+    def _spawn_peer_wake(self, message: CustomMessage, incoming: str | None) -> None:
+        """Open a turn for a peer message, owning its id until that turn is over.
+
+        The turn writes the row, and first it has to get the turn lock. Until then
+        the id is in neither the transcript nor ``_peer_inflight_ids``, so a
+        re-send in that gap was taken as new and opened a second turn. Once the
+        row is written the transcript answers; if the turn ends without writing
+        it, the id is free again and a re-send is accepted.
+        """
+
+        task = self._spawn_background(
+            self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
+        )
+        if task is None or incoming is None:
+            return
+        self._peer_waking_ids.add(incoming)
+        task.add_done_callback(lambda _task: self._peer_waking_ids.discard(incoming))
 
     async def _emit_peer_receipt(self, message: CustomMessage, sender: dict[str, Any]) -> None:
         """Fire the live receipt so the attached TUI paints the indicator now.
@@ -23186,45 +23220,74 @@ class Session:
             )
         )
 
+    def _has_programmatic_tools(self) -> bool:
+        """Whether this session currently exposes ``eval`` or ``bash``."""
+        held = {
+            str(getattr(tool, "name", "") or "").strip().lower()
+            for tool in (getattr(self, "_tools", ()) or ())
+        }
+        return bool({"eval", "bash"} & held)
+
     def _consume_scoped_budget_wrapup_notice(self) -> str | None:
-        """Poll active scoped request budgets for a wrap-up notice or save-commit grace.
+        """Poll active scoped request budgets and one-shot mid-turn workflow advisories.
 
         Called by ``AgentLoop`` at the post-tool-batch boundary when another
-        model call is about to run. O(1) no-op on unbounded turns (#5622).
+        model call is about to run. Active scoped-budget cliff/wrap-up notices
+        take priority; otherwise (including on uncapped interactive turns where
+        no scoped budget is active, preserving #5622), emits the one-shot
+        GUI-thrash workflow advisory once per turn when pure-GUI actions reach
+        :data:`GUI_THRASH_HINT_MIN_UI_CALLS` with at most
+        :data:`GUI_THRASH_HINT_MAX_PROGRAMMATIC_CALLS` shell/eval calls.
         """
         stream_budgets = getattr(self._stream_fn, "_scoped_request_budgets", ()) or ()
-        if not stream_budgets and not self._scoped_request_budgets:
-            return None
-        seen: set[int] = set()
-        for budget in (*stream_budgets, *self._scoped_request_budgets):
-            ident = id(budget)
-            if ident in seen:
-                continue
-            seen.add(ident)
-            # Bounded 1-time +2 save-commit grace ONLY on enforced completion-gate
-            # budgets right at the tool-lock cliff after a failed tool batch with
-            # a newer repaired file sitting in scratchpad (never on subagents or
-            # unenforced #5622 budgets).
+        if stream_budgets or self._scoped_request_budgets:
+            seen: set[int] = set()
+            for budget in (*stream_budgets, *self._scoped_request_budgets):
+                ident = id(budget)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                # Bounded 1-time +2 save-commit grace ONLY on enforced completion-gate
+                # budgets right at the tool-lock cliff after a failed tool batch with
+                # a newer repaired file sitting in scratchpad (never on subagents or
+                # unenforced #5622 budgets).
+                if (
+                    bool(getattr(budget, "enforced", False))
+                    and str(getattr(budget, "scope", "")) in _SAVE_COMMIT_GRACE_SCOPES
+                    and int(getattr(budget, "remaining_tool_requests", 1)) == 0
+                    and not bool(getattr(budget, "_save_commit_grace_used", False))
+                    and callable(getattr(budget, "grant_save_commit_grace", None))
+                    and self._last_tool_batch_had_error()
+                    and self._has_uncommitted_scratchpad_deliverable()
+                    and budget.grant_save_commit_grace(2)
+                ):
+                    grace_notice_fn = getattr(budget, "save_commit_grace_notice", None)
+                    if callable(grace_notice_fn):
+                        grace_notice = grace_notice_fn(2)
+                        if isinstance(grace_notice, str) and grace_notice:
+                            return grace_notice
+                notice_fn = getattr(budget, "consume_wrapup_notice", None)
+                if callable(notice_fn):
+                    notice = notice_fn()
+                    if isinstance(notice, str) and notice:
+                        return notice
+        # Advisory-only 1-shot mid-turn GUI-thrash hint (fires on both capped
+        # and uncapped turns; ZERO caps, ZERO blocks).
+        if not self._turn_gui_thrash_hint_sent:
+            ledger = getattr(self, "_turn_artifact_ledger", None)
             if (
-                bool(getattr(budget, "enforced", False))
-                and str(getattr(budget, "scope", "")) in _SAVE_COMMIT_GRACE_SCOPES
-                and int(getattr(budget, "remaining_tool_requests", 1)) == 0
-                and not bool(getattr(budget, "_save_commit_grace_used", False))
-                and callable(getattr(budget, "grant_save_commit_grace", None))
-                and self._last_tool_batch_had_error()
-                and self._has_uncommitted_scratchpad_deliverable()
-                and budget.grant_save_commit_grace(2)
+                ledger is not None
+                and int(getattr(ledger, "gui_tool_calls", 0) or 0) >= GUI_THRASH_HINT_MIN_UI_CALLS
+                and int(getattr(ledger, "programmatic_tool_calls", 0) or 0)
+                <= GUI_THRASH_HINT_MAX_PROGRAMMATIC_CALLS
+                and self._has_programmatic_tools()
             ):
-                grace_notice_fn = getattr(budget, "save_commit_grace_notice", None)
-                if callable(grace_notice_fn):
-                    grace_notice = grace_notice_fn(2)
-                    if isinstance(grace_notice, str) and grace_notice:
-                        return grace_notice
-            notice_fn = getattr(budget, "consume_wrapup_notice", None)
-            if callable(notice_fn):
-                notice = notice_fn()
-                if isinstance(notice, str) and notice:
-                    return notice
+                from local_operator.harness.completion_gate import (
+                    GUI_THRASH_ADVISORY_HINT,
+                )
+
+                self._turn_gui_thrash_hint_sent = True
+                return GUI_THRASH_ADVISORY_HINT
         return None
 
     def materialize_declared_tools(self) -> tuple[str, ...]:
@@ -40085,6 +40148,7 @@ class Session:
         self._turn_visual_gate_requests = 0
         self._visual_gate_budget_hit = False
         self._turn_post_mutation_verify_attempted = False
+        self._turn_post_mutation_verify_triggered = False
         self._turn_in_post_mutation_verify = False
         self._turn_post_mutation_verify_budget = None
         self._turn_post_mutation_verify_uninstall = None
@@ -40099,6 +40163,7 @@ class Session:
         self._turn_skipped_verification_uninstall = None
         self._turn_skipped_verification_requests = 0
         self._skipped_verification_budget_hit = False
+        self._turn_gui_thrash_hint_sent = False
         self._turn_integrity_gate_checked_watermark = None
         self._turn_delta_scan_cache = None
         self._turn_warm_verify_ran = False
@@ -41827,8 +41892,8 @@ class Session:
           messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
           immediately (0 main-loop turns).
         * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
-          ``ScopedRequestBudget(8, scope="post-mutation-verify-gate")`` via
-          ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
+          ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
+          via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
           counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
           handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
           run during Stage 2.
@@ -41871,13 +41936,14 @@ class Session:
             EVIDENCE_AUDIT_MAX_SCRATCHPAD_FILES,
             EVIDENCE_AUDIT_MAX_TOKENS,
             EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
-            POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
             POST_MUTATION_VERIFY_MAX_PATHS_RENDERED,
             POST_MUTATION_VERIFY_MIN_MUTATIONS,
             POST_MUTATION_VERIFY_MIN_TOOL_CALLS,
             POST_MUTATION_VERIFY_MIN_USD,
             POST_MUTATION_VERIFY_MIN_WALL_S,
             POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,
+            POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS,
+            POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS,
             build_evidence_audit_handoff_prompt,
             build_evidence_audit_manifest,
             build_evidence_audit_prompt,
@@ -42224,11 +42290,17 @@ class Session:
         self._evidence_audit_verdict = audit_result.verdict
         self._evidence_audit_outcome = audit_result.verdict.lower()
         self._evidence_audit_gap_count = len(audit_result.gaps)
+        self._turn_post_mutation_verify_triggered = True
         self._post_mutation_verify_triggered = True
         self._post_mutation_verify_paths.extend(shown_paths)
 
+        stage2_max_requests = (
+            POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS
+            if audit_result.verdict == "REPAIR"
+            else POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS
+        )
         verify_budget, uninstall = self._install_completion_check_budget(
-            POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
+            stage2_max_requests,
             scope="post-mutation-verify-gate",
         )
         self._turn_post_mutation_verify_budget = verify_budget
@@ -42250,15 +42322,18 @@ class Session:
         ]
 
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
-        """Step 2.45 of ``_guardrail_continuations``: laser-precision skipped-verification gate.
+        """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate.
 
-        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.30
+        Runs under ``strategy == "deterministic"`` ONLY (right after Step 2.35
         and before Step 2.5) with a hard 1/turn latch and
         ``ScopedRequestBudget(SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
-        scope="skipped-verification-gate")``. Fires ONLY on mutating or GUI
-        turns when the final summary explicitly admits skipping an observable
-        check, stopping on a preview/import dialog, or (in no-ask sessions)
-        abandoning a requested booking/order/payment.
+        scope="skipped-verification-gate")``. Skipped whenever Step 2.35 Stage 2
+        actually ran in this turn (zero double-gating), while still acting as a
+        $0 regex fallback when Stage 1 returned ``PASS``, failed open, or the
+        turn stayed below Stage 1's tool-count threshold. Fires ONLY on
+        mutating or GUI turns when the final summary admits stopping on a
+        preview/import dialog, leaving a save blocked/stranded, or (in no-ask
+        sessions) abandoning a requested booking/order/payment.
         """
         if self._completion_verification_mode == "off":
             return []
@@ -42273,7 +42348,7 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
-            or self._turn_post_mutation_verify_attempted
+            or self._turn_post_mutation_verify_triggered
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit
@@ -43340,12 +43415,12 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
-        skipped_check = await self._skipped_verification_continuation()
-        if skipped_check:
-            return skipped_check
         post_mutation_verify = await self._post_mutation_verify_continuation()
         if post_mutation_verify:
             return post_mutation_verify
+        skipped_check = await self._skipped_verification_continuation()
+        if skipped_check:
+            return skipped_check
         confession_fix = await self._self_confession_continuation()
         if confession_fix:
             return confession_fix

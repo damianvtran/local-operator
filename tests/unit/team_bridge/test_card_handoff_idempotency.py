@@ -172,6 +172,30 @@ def test_replay_while_receiver_holds_the_id_in_flight_stays_owed(tmp_path, monke
     assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is not None
 
 
+@pytest.mark.parametrize("landed", [True, False])
+def test_unanswered_first_send_ends_as_exactly_one_card(tmp_path, monkeypatch, landed):
+    """The sender cannot tell a late landing from a loss, so both must end as one card."""
+
+    owner, config_dir, server, receiver = _rig(tmp_path, monkeypatch)
+    real_engage = receiver.engage
+
+    async def no_answer(*args, **kwargs):
+        if landed:
+            await real_engage(*args, **kwargs)
+        raise TimeoutError()
+
+    monkeypatch.setattr(launch, "engage_runtime", no_answer)
+    outcome = _handle(owner, config_dir, server)
+    assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is None
+    assert outcome["action"] == "hold" and outcome["code"] == "card_unconfirmed"
+    bound = _handoff_ids(config_dir)[rig.MESSAGE_ID]
+
+    monkeypatch.setattr(launch, "engage_runtime", real_engage)
+    assert _handle(owner, config_dir, server)["action"] == "delivered"
+    assert receiver.accepted == [bound]
+    assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is not None
+
+
 def test_invalid_explicit_id_refuses_before_any_dispatch(monkeypatch):
     calls = []
 

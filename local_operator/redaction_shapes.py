@@ -2589,6 +2589,83 @@ _VENDOR_TAIL_IS_A_NAME = re.compile(r"[a-z]+(?:[-_/][a-z]+)+(?:/|=\S*)?")
 #: token" bet #1399 took, with the same feedback-loop risk, now covered by the
 #: marker-introduction note in ``edit``/``write``.
 _VENDOR_TAIL_IS_ONE_WORD = re.compile(r"[a-z]{8,15}")
+#: Rolling source context retained for the vendor guard's open-call check.
+_SHAPE_LINE_CONTEXT_CHARS = 16 * 1024
+
+
+def _has_open_call_context(prefix: str) -> bool:
+    """Whether ``prefix`` leaves an unmatched ``(`` open in Python tokens."""
+    if "(" not in prefix:
+        return False
+    import io
+    import tokenize
+
+    depth = 0
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(prefix).readline):
+            if token.type == tokenize.OP:
+                if token.string == "(":
+                    depth += 1
+                elif token.string == ")":
+                    depth = max(0, depth - 1)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return depth > 0
+
+
+def _is_vendor_identifier_keyword_argument(match: Match[str]) -> bool:
+    """Whether the match is a Python keyword argument whose value is a reference.
+
+    Field case (2026-12-22, session 7cbba8fd9620): a seven-character Python
+    keyword name starts with a vendor prefix and its value is a bare local
+    variable, so the pair contains no literal credential. ``_VENDOR_PATTERN``
+    allows ``=`` in the tail to catch env assignments, so it read the keyword
+    pair as one token and blocked unrelated commits and reads of source.
+
+    Release only identifier-to-identifier pairs in unambiguous call syntax: a
+    same-line argument after an opening parenthesis or comma inside an open
+    call, a multiline argument line whose only prefix is indentation and whose
+    value is followed by its comma while an earlier line leaves a call open, or
+    an identical self-assignment. A real env value or a non-call assignment has
+    no verified open call and stays masked; quoted values are outside the pattern
+    and still handled by the assignment rules.
+    """
+    token = match.group(0)
+    if "=" not in token:
+        return False
+    name, _, value = token.partition("=")
+    if not (name.isidentifier() and value.isidentifier()):
+        return False
+    if name == value:
+        return True
+    text = match.string
+    start = match.start()
+    end = match.end()
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    start -= line_start
+    end -= line_start
+    index = start - 1
+    while index >= 0 and line[index] in " \t":
+        index -= 1
+    if (
+        index >= 0
+        and line[index] in "(,"
+        and line[: index + 1].count("(") > line[: index + 1].count(")")
+    ):
+        return True
+    before = line[:start]
+    after = line[end:]
+    return (
+        before.strip() == ""
+        and bool(before)
+        and before[0] in " \t"
+        and after.lstrip().startswith(",")
+        and _has_open_call_context(text[:line_start])
+    )
 
 
 def _vendor_tail_guard(match: Match[str]) -> bool:
@@ -2608,6 +2685,8 @@ def _vendor_tail_guard(match: Match[str]) -> bool:
     ``npm``/``pypi`` spell it in the pattern: a name is a name under either, and
     the fixed table was the same defect left half-fixed.
     """
+    if _is_vendor_identifier_keyword_argument(match):
+        return False
     tail = match.group(0)
     for prefix in _VENDOR_SEPARATED_PREFIXES:
         if tail.lower().startswith(prefix.lower()):
@@ -7440,13 +7519,16 @@ def _scrub_table_with_hits(
     # Then line by line, gated per line: the rules that remain are line-anchored
     # by construction, and ordinary lines never reach them.
     scrubbed_lines: list[str] = []
+    context = ""
     for line in text.splitlines(keepends=True):
         if not has_shape_anchor(line):
             scrubbed_lines.append(line)
+            context = (context + line)[-_SHAPE_LINE_CONTEXT_CHARS:]
             continue
         line_hits: list[ShapeHit] = []
-        scrubbed_lines.append(_run_shapes(_LINE_SHAPES, line, line_hits, reject))
+        scrubbed_lines.append(_run_shapes(_LINE_SHAPES, line, line_hits, reject, context=context))
         hits.extend(line_hits)
+        context = (context + line)[-_SHAPE_LINE_CONTEXT_CHARS:]
     text = "".join(scrubbed_lines)
     return text, _only_fully_masked(hits, text)
 
@@ -8362,11 +8444,13 @@ def _run_shapes(
     text: str,
     hits: list[ShapeHit],
     reject: "Callable[[str, str, Match[str]], bool] | None" = None,
+    context: str = "",
 ) -> str:
     """Apply one group of rules, in table order."""
     for shape in shapes:
         if shape.guard is not None:
-            text = _apply_guarded(shape, text, hits, reject)
+            shape_context = context if shape.label == "vendor-prefixed-token" else ""
+            text = _apply_guarded(shape, text, hits, reject, context=shape_context)
             continue
         # ``__post_init__`` guarantees one of the two is present; the checker
         # cannot see through that, so the assertion states it here as well.
@@ -8542,6 +8626,7 @@ def _apply_guarded(
     text: str,
     hits: list[ShapeHit],
     reject: "Callable[[str, str, Match[str]], bool] | None" = None,
+    context: str = "",
 ) -> str:
     """Run one guarded rule: the pattern proposes, the guard decides.
 
@@ -8564,11 +8649,13 @@ def _apply_guarded(
 
     pieces: list[str] = []
     cursor = 0
-    search_from = 0
+    base = len(context)
+    haystack = context + text
+    search_from = base
     matched = False
     while True:
-        match = shape.pattern.search(text, search_from)
-        if match is None:
+        match = shape.pattern.search(haystack, search_from)
+        if match is None or match.start() >= base + len(text):
             break
         if not guard(match):
             search_from = match.start() + 1
@@ -8586,7 +8673,9 @@ def _apply_guarded(
         # Keep everything before the credential, mask the credential: an
         # assignment keeps its name and separator, a URL-valued name keeps the
         # name, and the credential inside the value is what goes.
-        pieces.append(text[cursor : match.start()])
+        start = match.start() - base
+        end = match.end() - base
+        pieces.append(text[cursor:start])
         # Keep the text AFTER the credential too: a rule may end its match on a
         # delimiter it must not eat (the closing quote of a JSON value). Dropping it
         # silently unquoted the output (`…[redacted], "other": "value"}`).
@@ -8596,7 +8685,7 @@ def _apply_guarded(
             + REDACTION_MARKER
             + matched[match.end(group) - match.start(0) :]
         )
-        cursor = match.end()
+        cursor = end
         search_from = match.end()
         matched = True
     if not matched:

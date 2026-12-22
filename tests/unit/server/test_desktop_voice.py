@@ -25,6 +25,7 @@ Q10): the route module owns no rung or client, and every cascade call passes
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 import uuid
 from pathlib import Path
@@ -3660,3 +3661,50 @@ async def test_desktop_voice_fail_open_fallback_preserves_pinned_only_provider(
     assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
     assert seen_calls[1]["only"] == AudioPath.PROVIDER_STT_RADIENT
     assert seen_calls[1]["voice_lock"].mode == "off"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_status_reads_share_a_probe_but_never_an_older_one(
+    rig: Any, cascades: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six windows polling at once cost two probes, and a login made while the
+    first is under way is visible to every request that followed it."""
+    from local_operator.tts.cascade import RungAvailability, VoicePathResolution
+    from local_operator.voice import provider as speech_provider
+
+    signed_in = False
+    gate = asyncio.Event()
+    runs = 0
+
+    async def resolve(**kwargs: Any) -> VoicePathResolution:
+        nonlocal runs
+        path = kwargs["only"]
+        if path == speech_provider.PINNED_TTS["radient"]:
+            runs += 1
+        answer = signed_in
+        await gate.wait()
+        rung = RungAvailability(path, answer, "why")
+        return VoicePathResolution(path=path, reason="why", rungs=(rung,), servable=answer)
+
+    monkeypatch.setattr("local_operator.tts.cascade.resolve_voice_path", resolve)
+
+    async def ready() -> bool:
+        body = (await rig.client.get("/v1/desktop/voice")).json()["result"]
+        return bool(body["byok"]["ready"])
+
+    async def until(predicate: Any) -> None:
+        for _ in range(2000):
+            if predicate():
+                return
+            await asyncio.sleep(0.005)
+        raise AssertionError("never happened")
+
+    first = asyncio.create_task(ready())
+    await until(lambda: runs == 1)
+    signed_in = True
+    later = [asyncio.create_task(ready()) for _ in range(5)]
+    await until(lambda: bool(rig.app.state.shared_reads._queued))
+    gate.set()
+    await first
+    assert await asyncio.gather(*later) == [True] * 5
+    assert runs == 2

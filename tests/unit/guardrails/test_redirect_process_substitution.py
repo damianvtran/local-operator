@@ -410,6 +410,8 @@ def test_reader_finds_whole_redirect_bodies(text: str, bodies: list[str]) -> Non
         ("case $(ls > >(case x in x) tee a;; esac)) in *) :;; esac", ["case x in x) tee a;; esac"]),
         ("cat <(ls > >(( cd s; tee a )))", ["( cd s; tee a )"]),
         ("echo $(( $(ls > >(tee a; tee b)) ))", ["tee a; tee b"]),
+        # read as commands, then as arithmetic: the body is still reported once
+        ("echo $(( 1 + $(( $(ls > >(tee a; tee b)) )) ))", ["tee a; tee b"]),
         ("echo ${x:-$(ls > >(tee a; tee b))}", ["tee a; tee b"]),
         ('echo "$(ls > >(tee a; tee b))"', ["tee a; tee b"]),
         # ``$((`` that is not arithmetic: a command substitution opening a subshell.

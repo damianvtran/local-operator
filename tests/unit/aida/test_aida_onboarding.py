@@ -157,6 +157,23 @@ async def test_ensure_armed_waits_for_the_greeting_on_a_first_run_install(
 
 
 @pytest.mark.asyncio
+async def test_the_first_run_gate_does_not_walk_the_store_on_the_event_loop(
+    isolated_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``lop serve`` awaits this at boot, on the loop that answers every request."""
+    from tests.unit.server.loop_probe import LoopProbe
+
+    _root_with_session(isolated_root)
+    probe = LoopProbe()
+    monkeypatch.setattr(
+        onboarding, "cadence_allowed", probe.wrap("gate", onboarding.cadence_allowed)
+    )
+    assert await proactive.ensure_armed(isolated_root, SESSION_ID) == "waiting"
+    assert probe.names() == {"gate"}
+    assert probe.blocked == []
+
+
+@pytest.mark.asyncio
 async def test_an_existing_install_is_never_greeted_and_keeps_its_cadence(
     isolated_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

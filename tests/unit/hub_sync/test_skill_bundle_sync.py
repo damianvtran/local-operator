@@ -31,7 +31,7 @@ from local_operator.hub_sync.identity import LinkError
 from local_operator.hub_sync.skill_bundle import build_bundle, tree_hash_of
 from local_operator.providers.radient_credentials import configured_radient_base_url
 
-HUB_ID = "sk-bundle-1"
+HUB_ID = "00000000-0000-4000-8000-000000000001"
 NAME = "pdf-forms"
 PUBLISHER = {"account_id": "acct-9", "name": "Ada"}
 
@@ -635,6 +635,120 @@ def test_the_cli_push_uploads_the_new_archive_then_publishes(
     assert transport.commit_calls[0]["document"]["bundle"]["hash"] == newer.bundle.hash
     assert transport.preview_calls == []
     assert json.loads(captured.out)["verified"] is True
+
+
+class _ConditionalSkillRemote(RemoteBundle):
+    """A skill client whose conditional read answers 304 (no body, so no contract).
+
+    That is the state the live ENG-4410 bug leaves behind: the link already holds
+    the row's revision, so the next skill check sends If-None-Match and receives
+    no ``sync_contract`` -- a zeroed skill attestation could never heal by checking.
+    """
+
+    def get_skill(self, skill_id: str, **kw: Any) -> dict[str, Any]:
+        if kw.get("if_none_match"):
+            from local_operator.clients._http import NotModified
+
+            raise NotModified(etag=str(kw["if_none_match"]))
+        return super().get_skill(skill_id, **kw)
+
+
+def test_the_cli_push_heals_a_clobbered_bundle_attestation_with_one_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ENG-4410: a store clobbered to ``{revision_cas:1, skills:0, skill_bundles:0}`` pushes.
+
+    The 304 skill check carries no contract, so the push itself must observe the
+    deployed server's contract once and then proceed with the upload and commit.
+    """
+
+    from local_operator import cli
+    from local_operator.hub_sync.skill_bundle import bundle_manifest_from_directory
+    from tests.unit.hub_sync.test_push import FakeTransport
+
+    root, base, _built, remote = _rig(tmp_path)
+    ctx = _ctx(root, remote)
+    result = _install(ctx, base, confirm=True)
+    record = prov.read_baseline(root, "skill", result["link"]["local_id"])
+    assert record is not None and record.identity is not None
+    # The store as the old fold left it: revision_cas attested, skill family zeroed.
+    svc.record_server_capabilities(ctx, {"revision_cas": 1}, source=base)
+    assert _server_sources(ctx)[base]["skill_bundles"] == 0
+    conditional = _ConditionalSkillRemote(base, remote.document, remote.data)
+    assert conditional.contract == {"revision_cas": 1, "skills": 1, "skill_bundles": 1}
+
+    (root / "skills" / NAME / "references" / "guide.md").write_text("v2\n", encoding="utf-8")
+    newer = bundle_manifest_from_directory(root / "skills" / NAME)
+
+    class LandingTransport(FakeTransport):
+        async def commit(self, **kw: Any) -> Any:
+            result = await super().commit(**kw)
+            conditional.document = {**conditional.document, **dict(kw["document"])}
+            return result
+
+    transport = LandingTransport(accepted=newer.to_json())
+    monkeypatch.setattr(
+        "local_operator.hub_sync.service.build_clients_sync",
+        lambda _cm: (lambda _t: conditional, "ok"),
+    )
+    monkeypatch.setattr(
+        "local_operator.hub_sync.service.push_transport", lambda _ctx, _rec: (transport, None)
+    )
+
+    code = cli.skills_command(
+        __import__("argparse").Namespace(skills_command="push", name=NAME, yes=True, json=True),
+        root,
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert conditional.probe_calls == 1
+    assert len(conditional.uploads) == 1
+    assert hashlib.sha256(conditional.uploads[0]).hexdigest() == newer.bundle.hash
+    assert transport.commit_calls[0]["document"]["bundle"]["hash"] == newer.bundle.hash
+    assert json.loads(captured.out)["verified"] is True
+    assert _server_sources(ctx)[base]["skill_bundles"] == 1
+
+
+def test_the_cli_push_still_refuses_when_the_probe_has_no_bundle_carrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The single observation does not invent a carrier the deployed server lacks."""
+
+    from local_operator import cli
+    from tests.unit.hub_sync.test_push import FakeTransport
+
+    root, base, _built, remote = _rig(tmp_path)
+    ctx = _ctx(root, remote)
+    result = _install(ctx, base, confirm=True)
+    record = prov.read_baseline(root, "skill", result["link"]["local_id"])
+    assert record is not None and record.identity is not None
+    svc.record_server_capabilities(ctx, {"revision_cas": 1}, source=base)
+    conditional = _ConditionalSkillRemote(
+        base, remote.document, remote.data, contract={"revision_cas": 1, "skills": 1}
+    )
+    (root / "skills" / NAME / "references" / "guide.md").write_text("v2\n", encoding="utf-8")
+    transport = FakeTransport()
+    monkeypatch.setattr(
+        "local_operator.hub_sync.service.build_clients_sync",
+        lambda _cm: (lambda _t: conditional, "ok"),
+    )
+    monkeypatch.setattr(
+        "local_operator.hub_sync.service.push_transport", lambda _ctx, _rec: (transport, None)
+    )
+
+    code = cli.skills_command(
+        __import__("argparse").Namespace(skills_command="push", name=NAME, yes=True, json=True),
+        root,
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["code"] == "bundle-unsupported-server"
+    assert conditional.probe_calls == 1
+    assert conditional.uploads == []
+    assert transport.commit_calls == []
+    assert _server_sources(ctx)[base]["skill_bundles"] == 0
 
 
 @pytest.mark.parametrize("json_output", [False, True])

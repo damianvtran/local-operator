@@ -363,7 +363,13 @@ def record_checks(
             # to (eligibility still requires served_by == identity.hub_source, so
             # a mismatch simply earns no credit).
             if c.sync_contract is not None and c.served_by:
-                _fold_capability(doc, c.sync_contract, c.served_by)
+                # FAMILY-AWARE (ENG-4410): the contract is folded under the kind
+                # of the response that carried it. Agent/team responses omit the
+                # skill-family fields by design (wire-freeze), so letting their
+                # absence overwrite the source's skill attestation used to clear
+                # ``skills``/``skill_bundles`` to 0 whenever an agent/team check
+                # finished after a skill check.
+                _fold_capability(doc, c.sync_contract, c.served_by, kind=c.kind)
         if live is not None:
             st.prune_items(doc, live, confirmed_gone)
 
@@ -3040,14 +3046,29 @@ def _capability_auto_push(doc: Mapping[str, Any], identity: LinkIdentity) -> boo
     return True
 
 
-def _fold_capability(doc: dict[str, Any], capabilities: Mapping[str, Any], source: str) -> None:
+def _fold_capability(
+    doc: dict[str, Any],
+    capabilities: Mapping[str, Any],
+    source: str,
+    *,
+    kind: str | None = None,
+) -> None:
     """Merge one observed ``sync_contract`` into the per-source attestation store.
 
-    LAST OBSERVATION WINS per source and per field (round-2 R14): attestation is
-    a fact about the DEPLOYED server, so a deployment that no longer advertises
-    revision-CAS must be able to CLEAR it -- a monotone max() could only ever
-    ratchet up and made a downgraded source permanently "proven". The legacy flat
-    mirror is kept for any older reader of ``server.revision_cas``.
+    LAST OBSERVATION WINS per source, per field, SCOPED TO THE FAMILY THAT
+    ANSWERED (ENG-4410). ``revision_cas`` is carried by every family, so every
+    observation folds it -- a deployment that no longer advertises revision-CAS
+    must still be able to CLEAR it there (a monotone max() could only ever
+    ratchet up and made a downgraded source permanently "proven").
+
+    ``skills`` and ``skill_bundles`` are SKILL-family facts: the server omits
+    them from agent/team responses by design (wire-freeze, ``omitempty``), so
+    their absence there is not a downgrade -- an agent or team check must never
+    clear the skill attestation a real skill response (or the probe, ``kind is
+    None``) established. A SKILL-family observation still overwrites both
+    fields non-monotonically, so a genuine skill-family downgrade clears them.
+
+    The legacy flat mirror is kept for any older reader of ``server.revision_cas``.
     """
 
     revision_cas = _attested(capabilities.get("revision_cas"))
@@ -3062,8 +3083,15 @@ def _fold_capability(doc: dict[str, Any], capabilities: Mapping[str, Any], sourc
     entries = server.setdefault("sources", {})
     entry = entries.setdefault(str(source), {})
     entry["revision_cas"] = revision_cas
-    entry["skills"] = skills
-    entry["skill_bundles"] = skill_bundles
+    if kind is None or kind == "skill":
+        entry["skills"] = skills
+        entry["skill_bundles"] = skill_bundles
+    else:
+        # Another family answered: its response cannot speak for the skill
+        # routes. Seed the defaults for a NEW entry only; never touch an
+        # existing skill attestation.
+        entry.setdefault("skills", 0)
+        entry.setdefault("skill_bundles", 0)
     entry["attested_at"] = prov.now_iso()
 
 
@@ -3139,6 +3167,24 @@ def observe_skill_capabilities(
         return {}
     record_server_capabilities(ctx, contract, source=source)
     return dict(contract)
+
+
+def ensure_skill_bundle_attestation(ctx: HubSyncContext, identity: LinkIdentity) -> bool:
+    """Whether THIS source is attested for bundles, observing ONCE if it is not.
+
+    SELF-HEAL for stores already clobbered by the old fold (ENG-4410): agent/team
+    checks used to overwrite a source's skill attestation with zeros, and the
+    next skill check can answer HTTP 304 (no body, so no contract) -- the stale
+    zero would never heal. When the store lacks the attestation, this performs
+    the same single honest observation as ``preview_skill_publication`` (the real
+    probe client, credited only to the base that answered) and re-reads the
+    store. An already-attested source returns True without sending anything.
+    """
+
+    if _capability_bundle(ctx.store().load(), identity):
+        return True
+    observe_skill_capabilities(ctx, tenant_id=identity.tenant_id, source=identity.hub_source)
+    return _capability_bundle(ctx.store().load(), identity)
 
 
 def _eligibility(
@@ -6598,7 +6644,14 @@ def _push_expected_revision(record: prov.BaselineRecord) -> str:
 
 
 def preview_link_push(ctx: HubSyncContext, *, link_id: str) -> dict[str, Any]:
-    """The reviewed proposal for republishing one linked skill. SENDS NOTHING.
+    """The reviewed proposal for republishing one linked skill.
+
+    Sends nothing, with ONE deliberate exception: a bundle link whose source has
+    no ``skill_bundles`` attestation yet (a fresh machine, or a store whose
+    attestation an agent/team check clobbered -- ENG-4410) observes the server's
+    contract once, because otherwise the bundle could never be pushed. A
+    document link, or a bundle whose source is already attested, never probes;
+    a failed probe leaves the refusal in place.
 
     Writes exactly one file: the preview receipt. ``can_confirm`` is False with a
     named ``reason`` when the push could not succeed (no credential, nothing
@@ -6651,7 +6704,7 @@ def preview_link_push(ctx: HubSyncContext, *, link_id: str) -> dict[str, Any]:
         reason = "no-changes"
     elif transport is None:
         reason = str(refused or "no-credential")
-    elif is_bundle and not _capability_bundle(ctx.store().load(), identity):
+    elif is_bundle and not ensure_skill_bundle_attestation(ctx, identity):
         reason = "bundle-unsupported-server"
     elif not (expected_remote or outbound.remote_revision):
         reason = "no-remote-revision"
@@ -6851,7 +6904,8 @@ def confirm_link_push(ctx: HubSyncContext, *, link_id: str, preview_receipt: str
             raise changed("the proposal differs from the one reviewed")
 
         is_bundle = "bundle" in (record.fields or {})
-        if is_bundle and not _capability_bundle(ctx.store().load(), identity):
+        bundle_attested = not is_bundle or ensure_skill_bundle_attestation(ctx, identity)
+        if is_bundle and not bundle_attested:
             raise LinkError("bundle-unsupported-server", "the hub does not support bundles yet")
         transport, refused = push_transport(ctx, record)
         if transport is None:
@@ -6877,7 +6931,7 @@ def confirm_link_push(ctx: HubSyncContext, *, link_id: str, preview_receipt: str
                 document_builder=lambda f: publish_document(
                     "skill", ctx.config_dir, check.local_id, f
                 ),
-                bundle_attested=not is_bundle or _capability_bundle(ctx.store().load(), identity),
+                bundle_attested=bundle_attested,
                 bundle_upload=(bundle_upload_hook(ctx, identity, record) if is_bundle else None),
                 org_skill=identity.visibility == "org",
                 base_revision=outbound.remote_revision or "",

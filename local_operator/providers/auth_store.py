@@ -7960,13 +7960,24 @@ class AuthStore:
                 or env_key_names(storage)
                 or (definition.legacy_store_keys if definition is not None else ())
             )
-            for name in names:
-                value = provider_secret_value(name, base=self._config_dir)
-                # The same per-name gate the environment leg applies
-                # (``ProviderDefinition.env_key_gates``).
-                if value and env_key_value_accepted(provider, name, value):
-                    return value
-            return None
+
+            def stored_value() -> str | None:
+                for name in names:
+                    value = provider_secret_value(name, base=self._config_dir)
+                    # The same per-name gate the environment leg applies
+                    # (``ProviderDefinition.env_key_gates``).
+                    if value and env_key_value_accepted(provider, name, value):
+                        return value
+                return None
+
+            # OFF THE LOOP: this reaches the secret broker over a blocking socket
+            # (liveness ping, possibly a spawn, then the read) and shares one
+            # budget of many seconds when the broker is busy or rolling. Awaited
+            # on the server's loop it froze every other request for that long.
+            # The caller's identity carries over: the broker keys on this PROCESS
+            # and the session id is read from its environment, and ``to_thread``
+            # copies the context besides.
+            return await asyncio.to_thread(stored_value) if names else None
         except Exception:  # noqa: BLE001 - a probe must never take its caller down
             logger.warning("persisted-credential read for %s failed; reporting none", provider)
             return None

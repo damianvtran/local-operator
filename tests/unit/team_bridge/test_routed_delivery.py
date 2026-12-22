@@ -10,6 +10,7 @@ untouched.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import closing
 from pathlib import Path
@@ -428,6 +429,47 @@ def test_the_sweep_hands_a_stale_routed_row_back_and_is_throttled(tmp_path, monk
 
     # Throttled: a second call inside the minute does nothing at all.
     assert loop_mod._sweep_routed(owner, config_dir, now=later + 5) == 0
+
+
+def test_a_retry_after_the_sweep_goes_to_the_designated_session(tmp_path, monkeypatch) -> None:
+    """The routed session never confirmed, then its row was handed back.
+
+    It cannot read that body any more, so a retry there would settle the card on
+    a session that has nothing to read.
+    """
+
+    from types import SimpleNamespace
+
+    from local_operator.mobile.peer_send import DELIVERY_UNCONFIRMED
+
+    owner, config_dir, store, calls = _setup(tmp_path, monkeypatch)
+    _asked(config_dir, ASKER, ago_s=40, owner=owner, message_id="bcmsg_ask00001")
+    answered = conversation_mod.deliver_wake
+
+    async def unconfirmed(*args: Any, **kwargs: Any) -> str:
+        detail = await answered(*args, **kwargs)
+        handoff = CARD_HANDOFF.get()
+        assert handoff is not None
+        handoff.outcome = SimpleNamespace(state=DELIVERY_UNCONFIRMED)
+        return detail
+
+    monkeypatch.setattr(conversation_mod, "deliver_wake", unconfirmed)
+    with pytest.raises(AssertionError, match="the wake did not go out"):
+        _run(owner, config_dir)  # the rig makes a held card loud
+    row = _reservation(store, owner)
+    assert row["card_posted_at"] is None and row["routed_session"] == ASKER
+    later = row["created_at"] + routing.ROUTED_RECLAIM_AFTER_S + 120
+    assert loop_mod._sweep_routed(owner, config_dir, now=later) == 1
+
+    monkeypatch.setattr(conversation_mod, "deliver_wake", answered)
+    asyncio.run(
+        coalesce_mod.CONNECTOR_COALESCER.flush_due(
+            deliver=loop_mod._coalesced_deliver, now=later, config_dir=config_dir
+        )
+    )
+    assert [c["session"] for c in calls] == [ASKER, DESIGNATED]
+    assert calls[0]["handoff"] == calls[1]["handoff"]
+    assert _reservation(store, owner)["card_posted_at"] is not None
 
 
 def test_the_sweep_leaves_a_row_a_live_turn_has_claimed(tmp_path, monkeypatch) -> None:

@@ -1007,8 +1007,9 @@ async def deliver_wake(
         # Only a confirmed non-delivery is retryable. Returning its detail as
         # success would let the conversation caller mark its card posted and
         # discard the feed ref, permanently losing the message on replay.
-        # Mailbox/unconfirmed outcomes may already have landed: keep their
-        # existing handoff semantics rather than risking a duplicate resend.
+        # Mailbox/unconfirmed outcomes may already have landed, so they return
+        # here and the caller judges the typed outcome on the handoff: a card
+        # keeps an unconfirmed one owed and re-sends it under the same id.
         # The read is STRICT on purpose: an outcome shape that cannot report
         # its state is drift, and in a delivery path unknown must never read as
         # delivered — the AttributeError lands in the handler's hold arm, so

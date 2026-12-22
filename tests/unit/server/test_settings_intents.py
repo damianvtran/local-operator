@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1247,3 +1248,103 @@ async def test_validate_model_accepts_auto_on_radient_auto_over_a_cached_row(mon
     with pytest.raises(HTTPException) as refused:
         await desktop_settings_intents._validate_model("radient/auto", "turbo")
     assert refused.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_pick_does_no_disk_work_on_the_event_loop(api, monkeypatch) -> None:
+    """The door's checks, the durable record and the warm probe all leave the loop."""
+    from tests.unit.server.loop_probe import LoopProbe
+
+    client, app, driver = api
+    applier = app.state.settings_applier
+    probe = LoopProbe()
+    for name in ("local", "load", "save"):
+        monkeypatch.setattr(applier.store, name, probe.wrap(name, getattr(applier.store, name)))
+    monkeypatch.setattr(
+        driver, "is_warm", probe.wrap("is_warm", lambda _sid, _kind: True), raising=False
+    )
+    answer = await client.post(
+        f"/v1/desktop/sessions/{SID}/settings-intents",
+        json={"request_id": "r1", "kind": "model", "value": "a/one"},
+    )
+    assert answer.status_code == 202, answer.text
+    await _until(lambda: "is_warm" in probe.names(), limit=30)
+    assert {"local", "load", "save"} <= probe.names()
+    assert probe.blocked == []
+
+
+@pytest.mark.asyncio
+async def test_a_pick_is_durable_before_its_202_and_racing_picks_keep_order(
+    tmp_path, monkeypatch
+) -> None:
+    from local_operator.server.utils import settings_intents
+
+    _session(tmp_path)
+    driver = FakeDriver()
+    driver.gate = asyncio.Event()
+    applier = _applier(tmp_path, driver, FakeClock())
+    synced: list[int] = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(
+        settings_intents.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1]
+    )
+    try:
+        created, slot, _ = await _submit(applier, "model", "a/zero", "r0")
+        assert created and slot["generation"] == 1
+        assert synced, "submit answered before the record reached the disk"
+        picks = await asyncio.gather(
+            *(_submit(applier, "model", f"a/m{n}", f"p{n}") for n in range(8))
+        )
+        assert sorted(slot["generation"] for _, slot, _ in picks) == list(range(2, 10))
+        newest = max(picks, key=lambda pick: pick[1]["generation"])[1]
+        stored = applier.store.load(SID)
+        assert stored["slots"]["model"]["request_id"] == newest["request_id"]
+        assert set(stored["seen"]) == {"r0", *(f"p{n}" for n in range(8))}
+        replayed, _, _ = await _submit(applier, "model", "x/y", newest["request_id"])
+        assert replayed is False
+    finally:
+        driver.gate.set()
+        await applier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_pick_cannot_land_over_a_newer_one(tmp_path, monkeypatch) -> None:
+    """The write runs in a thread, which goes on after its request is cancelled."""
+    _session(tmp_path)
+    driver = FakeDriver()
+    driver.gate = asyncio.Event()
+    applier = _applier(tmp_path, driver, FakeClock())
+    writing, release, written = threading.Event(), threading.Event(), threading.Event()
+    save = applier.store.save
+
+    def held_save(session_id: str, document: Any, **kwargs: Any) -> None:
+        if writing.is_set():
+            return save(session_id, document, **kwargs)
+        writing.set()
+        assert release.wait(30)
+        save(session_id, document, **kwargs)
+        written.set()
+
+    monkeypatch.setattr(applier.store, "save", held_save)
+    try:
+        older = asyncio.create_task(_submit(applier, "model", "a/old", "old"))
+        assert await asyncio.to_thread(writing.wait, 30)
+        older.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await older
+        newer = asyncio.create_task(_submit(applier, "model", "a/new", "new"))
+        # Long enough for an unguarded newer pick to be accepted out of order.
+        await asyncio.wait({newer}, timeout=1)
+        release.set()
+        created, slot, _ = await asyncio.wait_for(newer, 30)
+        assert await asyncio.to_thread(written.wait, 30)
+        assert created and slot["generation"] == 2
+        stored = applier.store.load(SID)
+        assert stored["slots"]["model"]["request_id"] == "new"
+        assert set(stored["seen"]) == {"old", "new"}
+        # The abandoned pick was recorded, so it was announced too, and first.
+        assert [f[2]["value"] for f in applier.frames if f[2]][:2] == ["a/old", "a/new"]
+    finally:
+        release.set()
+        driver.gate.set()
+        await applier.close()

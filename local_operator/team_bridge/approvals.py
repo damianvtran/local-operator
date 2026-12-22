@@ -121,6 +121,7 @@ read, poll, boundary or unrelated batch — re-sends a decision on its own.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -543,11 +544,18 @@ def conflicting_selection(
     ]
 
 
-async def _settle_and_cancel(config_dir: Path, ask: BridgeAsk) -> bool:
-    settled = settle_ask(config_dir, ask)
-    if settled:
-        from local_operator.asks.dismiss import _cancel_deadline_wake
+async def _cancel_deadline_wakes(config_dir: Path, settled: Sequence[BridgeAsk]) -> None:
+    """Drop the deadline rows of asks :func:`settle_ask` has just retired.
 
+    Split from the settle because only this half is async: the settle itself is
+    blocking file work and runs inside the callers' worker-thread halves, in item
+    order, so a later item of the same ask still re-reads a settled log.
+    """
+    if not settled:
+        return
+    from local_operator.asks.dismiss import _cancel_deadline_wake
+
+    for ask in settled:
         try:
             # The ask's hidden deadline row would otherwise fire an
             # ask_timeout turn for a request that is already decided.
@@ -555,7 +563,6 @@ async def _settle_and_cancel(config_dir: Path, ask: BridgeAsk) -> bool:
         except Exception:  # noqa: BLE001 — the decision stands; a stale
             # wake row only fires a notice for a withdrawn ask
             logger.warning("approvals: deadline wake not cancelled", exc_info=True)
-    return settled
 
 
 def _receipt_status(intent: Any) -> str | None:
@@ -566,43 +573,26 @@ def _receipt_status(intent: Any) -> str | None:
     return _str_or_none(receipt.get("status")) if isinstance(receipt, Mapping) else None
 
 
-async def decide_selection(
-    client: Any,
-    selection: Sequence[Selection],
-    *,
-    config_dir: Path,
-    owner: Any,
-    access: Any,
-    expected_account_id: str,
-    batch_ref: str,
-) -> dict[str, list[dict[str, Any]]]:
-    """Decide the human's explicit selection; per-item results in submitted order.
+def _prepare_selection(
+    selection: Sequence[Selection], *, config_dir: Path, owner: Any, batch_ref: str
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, tuple[BridgeAsk, Any]],
+    list[BridgeAsk],
+]:
+    """:func:`decide_selection`'s local half: verify, fence and record each item.
 
-    The CALLER (the desktop route, behind the desktop bearer) has already
-    refused the whole batch on a conflicting re-selection
-    (:func:`conflicting_selection`). No presence proof is checked: ordinary
-    approvals never prompt (decision a-856f, module docstring). Returns
-    ``{"results"}``. Each result is ``{message_id, decision, sent,
-    ask_settled, status|error}``: ``status`` is the hub's ``approved|denied``;
-    ``error`` is a hub code, or a LOCAL refusal (``no_open_ask``,
-    ``answered_on_card``, ``owner_changed``, ``not_designated``,
-    ``feature_off``, ``consent_revoked``, ``earlier_decision_unconfirmed``) for
-    an item that was never sent. ``sent`` is True for every item that went out,
-    including one the hub's answer omitted (review R1-2: it may be committed).
+    SYNCHRONOUS and run whole on a worker thread: per item it folds a session's
+    ask log, reads the bridge store and commits an intent row, all of which used
+    to run on the server's event loop. It stays ONE call so nothing new can
+    interleave between an item's checks and its record.
 
-    EXACTLY the selected pairs go out (B1/B3). There is no ``recovered`` list
-    any more: an earlier unconfirmed batch word is never carried by a batch
-    that does not name it (S-7/R2-1); it is re-sent only when the human
-    selects it again, with the same word.
+    Returns ``(results, outgoing, settled)``; ``settled`` names the asks retired
+    here, whose deadline wakes the caller still owes a cancel.
     """
 
     from .authority import authority_fence, scope_matches_runtime
-    from .client import BridgeRefusal, BridgeSignInRequired
-    from .decide import (
-        HUMAN_DECISION_WORDS,
-        decide_batch_from_human_selection,
-        human_decision,
-    )
+    from .decide import HUMAN_DECISION_WORDS
     from .decide_intents import DecideIntents
 
     asks = bridge_asks_by_message(config_dir)
@@ -612,6 +602,7 @@ async def decide_selection(
     results: dict[str, dict[str, Any]] = {}
     # message_id -> (ask, intent) for everything that goes out.
     outgoing: dict[str, tuple[BridgeAsk, Any]] = {}
+    settled: list[BridgeAsk] = []
     for item in selection:
         result: dict[str, Any] = {
             "message_id": item.message_id,
@@ -669,7 +660,9 @@ async def decide_selection(
                 result["status"] = status
             else:
                 result["error"] = str(intent.error_code or "request_already_decided")
-            result["ask_settled"] = await _settle_and_cancel(config_dir, ask)
+            result["ask_settled"] = settle_ask(config_dir, ask)
+            if result["ask_settled"]:
+                settled.append(ask)
             continue
         if not created and intent.word != item.word:
             # BACKSTOP ONLY. The route refuses a conflicting re-selection WHOLE
@@ -680,12 +673,27 @@ async def decide_selection(
             result["error"] = "earlier_decision_unconfirmed"
             continue
         outgoing[item.message_id] = (ask, intent)
+    return results, outgoing, settled
 
-    # RE-CHECK THE FOLD BETWEEN RECORD AND POST (design (c), exit 8). A card
-    # answer can land after the per-item check above; if it did, its word
-    # stands and this item must not reach the hub. The row is refused so it
-    # never sits in the unsent pool either. The residual window (a card append
-    # landing after THIS check) is the race named in the module docstring.
+
+def _refuse_answered_on_card(
+    config_dir: Path,
+    intents: Any,
+    outgoing: dict[str, tuple[BridgeAsk, Any]],
+    results: Mapping[str, dict[str, Any]],
+) -> None:
+    """RE-CHECK THE FOLD BETWEEN RECORD AND POST (design (c), exit 8).
+
+    A card answer can land after :func:`_prepare_selection`'s per-item check; if
+    it did, its word stands and this item must not reach the hub, so it is
+    dropped from ``outgoing``. The row is refused so it never sits in the unsent
+    pool either. The residual window (a card append landing after THIS check) is
+    the race named in the module docstring.
+
+    Synchronous file work for a worker thread, and the LAST step before the hub
+    call: any wait placed after it widens that window by its own length.
+    """
+
     for message_id in list(outgoing):
         ask, intent = outgoing[message_id]
         code, _scope = _verified_ask(config_dir, ask, message_id)
@@ -693,6 +701,51 @@ async def decide_selection(
             intents.mark_refused(intent.intent_id, "answered_on_card")
             results[message_id]["error"] = "answered_on_card"
             del outgoing[message_id]
+
+
+async def decide_selection(
+    client: Any,
+    selection: Sequence[Selection],
+    *,
+    config_dir: Path,
+    owner: Any,
+    access: Any,
+    expected_account_id: str,
+    batch_ref: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Decide the human's explicit selection; per-item results in submitted order.
+
+    The CALLER (the desktop route, behind the desktop bearer) has already
+    refused the whole batch on a conflicting re-selection
+    (:func:`conflicting_selection`). No presence proof is checked: ordinary
+    approvals never prompt (decision a-856f, module docstring). Returns
+    ``{"results"}``. Each result is ``{message_id, decision, sent,
+    ask_settled, status|error}``: ``status`` is the hub's ``approved|denied``;
+    ``error`` is a hub code, or a LOCAL refusal (``no_open_ask``,
+    ``answered_on_card``, ``owner_changed``, ``not_designated``,
+    ``feature_off``, ``consent_revoked``, ``earlier_decision_unconfirmed``) for
+    an item that was never sent. ``sent`` is True for every item that went out,
+    including one the hub's answer omitted (review R1-2: it may be committed).
+
+    EXACTLY the selected pairs go out (B1/B3). There is no ``recovered`` list
+    any more: an earlier unconfirmed batch word is never carried by a batch
+    that does not name it (S-7/R2-1); it is re-sent only when the human
+    selects it again, with the same word.
+    """
+
+    from .client import BridgeRefusal, BridgeSignInRequired
+    from .decide import decide_batch_from_human_selection, human_decision
+    from .decide_intents import DecideIntents
+
+    intents = DecideIntents(config_dir)
+    results, outgoing, settled = await asyncio.to_thread(
+        _prepare_selection, selection, config_dir=config_dir, owner=owner, batch_ref=batch_ref
+    )
+    # BEFORE the re-check, never between it and the POST: this can wait seconds on
+    # the wake lock, and a card "deny" landing meanwhile must still win.
+    await _cancel_deadline_wakes(config_dir, settled)
+    if outgoing:
+        await asyncio.to_thread(_refuse_answered_on_card, config_dir, intents, outgoing, results)
 
     if not outgoing:
         return {"results": [results[item.message_id] for item in selection]}
@@ -710,8 +763,9 @@ async def decide_selection(
             access=access,
         )
     except BridgeSignInRequired:
-        for _ask, intent in outgoing.values():
-            intents.mark_signin(intent.intent_id)
+        await asyncio.to_thread(
+            lambda: [intents.mark_signin(intent.intent_id) for _ask, intent in outgoing.values()]
+        )
         raise
     except BridgeRefusal as exc:
         # Whole-call failure (unreachable, timeout, a whole-batch refusal): the
@@ -720,10 +774,35 @@ async def decide_selection(
         # stays decidable with its frozen word (``unsent_decision``) until the
         # human selects it again. Nothing re-sends it on its own.
         code = str(getattr(exc, "code", "") or "bridge_unreachable")
-        for _ask, intent in outgoing.values():
-            intents.mark_transient(intent.intent_id, code)
+        await asyncio.to_thread(
+            lambda: [
+                intents.mark_transient(intent.intent_id, code) for _ask, intent in outgoing.values()
+            ]
+        )
         raise
 
+    settled = await asyncio.to_thread(
+        _record_outcomes, config_dir, intents, answer, outgoing, results
+    )
+    await _cancel_deadline_wakes(config_dir, settled)
+    return {"results": [results[item.message_id] for item in selection]}
+
+
+def _record_outcomes(
+    config_dir: Path,
+    intents: Any,
+    answer: Mapping[str, Any],
+    outgoing: Mapping[str, tuple[BridgeAsk, Any]],
+    results: Mapping[str, dict[str, Any]],
+) -> list[BridgeAsk]:
+    """Write the hub's per-item answers to the intent ledger and settle their asks.
+
+    Synchronous for the same reason as :func:`_prepare_selection`, and ONE call:
+    a request cancelled meanwhile cannot lose an answer the hub already gave,
+    because the worker thread finishes the whole batch. Returns the asks settled.
+    """
+
+    settled: list[BridgeAsk] = []
     answered: set[str] = set()
     for outcome in answer.get("results") or ():
         if not isinstance(outcome, Mapping):
@@ -751,7 +830,9 @@ async def decide_selection(
                 intents.mark_transient(intent.intent_id, str(error or "messaging_unavailable"))
                 continue
         if ask.status in _DECIDABLE_STATUSES:
-            result["ask_settled"] = await _settle_and_cancel(config_dir, ask)
+            result["ask_settled"] = settle_ask(config_dir, ask)
+            if result["ask_settled"]:
+                settled.append(ask)
     for message_id in outgoing:
         if message_id in answered:
             continue
@@ -760,7 +841,7 @@ async def decide_selection(
         result = results[message_id]
         result["sent"] = True
         result["error"] = "messaging_unavailable"
-    return {"results": [results[item.message_id] for item in selection]}
+    return settled
 
 
 async def reconcile_with_ledger(
@@ -777,6 +858,16 @@ async def reconcile_with_ledger(
     sent with the ledger row as its receipt. Returns the settled message ids.
     """
 
+    settled = await asyncio.to_thread(_settle_from_ledger, config_dir, owner, ledger_items)
+    await _cancel_deadline_wakes(config_dir, [ask for _request_id, ask in settled])
+    return [request_id for request_id, _ask in settled]
+
+
+def _settle_from_ledger(
+    config_dir: Path, owner: Any, ledger_items: Sequence[Any]
+) -> list[tuple[str, BridgeAsk]]:
+    """:func:`reconcile_with_ledger`'s blocking half: the ``(request_id, ask)`` settled."""
+
     from .decide_intents import DecideIntents
 
     tenant_id = str(owner.tenant_id)
@@ -784,7 +875,7 @@ async def reconcile_with_ledger(
     intents = DecideIntents(config_dir)
     owner_key = _owner_key(owner)
     pending = {intent.question_id: intent for intent in _batch_leftovers(intents, owner_key)}
-    settled: list[str] = []
+    settled: list[tuple[str, BridgeAsk]] = []
     for item in ledger_items:
         if not isinstance(item, Mapping):
             continue
@@ -809,8 +900,8 @@ async def reconcile_with_ledger(
                 intent.intent_id,
                 {"message_id": request_id, "status": _str_or_none(item.get("state"))},
             )
-        if await _settle_and_cancel(config_dir, ask):
-            settled.append(request_id)
+        if settle_ask(config_dir, ask):
+            settled.append((request_id, ask))
     return settled
 
 
