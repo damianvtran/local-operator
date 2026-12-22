@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "session.loaded_install",
+  "history_sha256": "f3d497af4b00143583e04eddd63aa75a095cab7b0b3febef39ab9cf09629e80f",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "22a411784d14207d21f2e95b48780183167be665843f8d8e42d9f9307da16097",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "你 register; no Latin spacing; 会话/版本/命令; 请 once at clause head. MINOR missing '可切换到的Local Operator已安装版本' stacks modifiers (suggest 且没有已安装的Local Operator版本可供切换); NIT 运行所依据 formal — accepted."
+    }
+  ]
+}

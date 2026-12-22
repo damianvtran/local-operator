@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "session.loaded_install",
+  "history_sha256": "ee16cd570dc18f60da463cdd963840d115c934cb250a006549b28dc96b5a5b0b",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "session.loaded_install",
+      "source_sha256": "58aec00d2b0bf6eac4ee6422f197d88d29a27a9ee39c9eaec6ed996226197392",
+      "target_sha256": "43ebe361d785ab798f66b154962b19a45ddc585dec7845d234bed767983595f1",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        "date": "2026-12-22",
+        "fallback": "none"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-22",
+        "fallback": "primary anthropic/claude-opus-5-6 failed: provider auth HTTP 401",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "آپ register; سیشن/ورژن/کمانڈ; ۔ ، punctuation, no manual bidi controls, Latin Local Operator island kept. 2/2 keys, no placeholders; storage order logical in render."
+    }
+  ]
+}
