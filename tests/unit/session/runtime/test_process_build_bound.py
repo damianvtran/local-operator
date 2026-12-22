@@ -541,6 +541,7 @@ async def test_files_gone_drains_even_with_no_newer_stamp(disk, monkeypatch, tmp
     monkeypatch.setenv("LOP_SESSION_GRACE_S", "60")
     monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.02")
     disk["build"] = OLD  # the stamp reads exactly what this process loaded
+    monkeypatch.setattr(child_mod, "_successor_install_ready", lambda: True)
     monkeypatch.setattr(child_mod, "_tree_is_replaceable", lambda: True)
     monkeypatch.setattr(
         child_mod,
@@ -558,6 +559,112 @@ async def test_files_gone_drains_even_with_no_newer_stamp(disk, monkeypatch, tmp
     handle._busy = False
     await _run_until(stop)
     assert stop.is_set() and handle.disposed
+    await task
+
+
+class _WorkingSession:
+    """A session with a live turn that never reaches a step boundary."""
+
+    turn_owed_to_successor = False
+    graceful_cancel_requested = False
+    cause = ""
+
+    def disposal_cuts_a_turn(self) -> bool:
+        return True
+
+    def note_cut_off(self, cause: str) -> None:
+        self.cause = cause
+
+    def request_graceful_cancel(self, _reason: str) -> None:
+        self.graceful_cancel_requested = True
+
+
+def _latched(handle: FakeHandle, *, files_gone: bool) -> Any:
+    handle.drained = True
+    return child_mod._Drain(
+        detail="", to="", reason="retiring", stagger_until=0.0, files_gone=files_gone
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_lost_install_is_never_abandoned(monkeypatch) -> None:
+    """A runtime with no files has nothing to go back to serving.
+
+    The same busy session on both sides: an ordinary build handover past its dwell
+    still gives up and keeps the build it loaded, while one whose install is gone asks
+    the turn to stop at its boundary, waits its own bound, then leaves with the rest
+    of the work queued.
+    """
+    abandoned: list[Any] = []
+
+    async def abandon(drain: Any, *_a: Any, **_k: Any) -> None:
+        abandoned.append(drain)
+
+    monkeypatch.setattr(child_mod, "_abandon_move", abandon)
+    monkeypatch.setattr(child_mod, "_successor_install_ready", lambda: True)
+    begun = 1_000.0
+    past_every_bound = begun + 10 * child_mod.BUILD_DRAIN_DWELL_S
+
+    kept = FakeHandle(busy=True)
+    ordinary = _latched(kept, files_gone=False)
+    stop = asyncio.Event()
+    for at in (begun, past_every_bound):
+        assert not await child_mod._drain_for(ordinary, kept, FakeRegistrant(), stop, now=at)
+    assert abandoned == [ordinary] and not stop.is_set() and not kept.disposed
+
+    abandoned.clear()
+    queued: list[bool] = []
+
+    class Leaving(FakeHandle):
+        async def queue_interrupted_work(self) -> None:
+            queued.append(self.disposed)
+
+    handle = Leaving(busy=True)
+    handle._session = _WorkingSession()
+    lost = _latched(handle, files_gone=True)
+    inside = begun + child_mod.GONE_INSTALL_DRAIN_S - 1
+    for at in (begun, inside):
+        assert not await child_mod._drain_for(lost, handle, FakeRegistrant(), stop, now=at)
+    assert handle._session.graceful_cancel_requested
+    assert handle._session.cause == "runtime-retired", "or the end reads as the user's own stop"
+    assert await child_mod._drain_for(lost, handle, FakeRegistrant(), stop, now=past_every_bound)
+    assert stop.is_set() and handle.disposed
+    assert queued == [False], "queued exactly once, and before the disposal"
+    assert abandoned == []
+
+
+@pytest.mark.asyncio
+async def test_a_lost_install_waits_for_somewhere_to_go(
+    disk, monkeypatch, tmp_path, caplog
+) -> None:
+    """No current install: say so once, start no departure, and move when one appears."""
+    monkeypatch.setattr(child_mod, "REAP_CHECK_S", 0.01)
+    monkeypatch.setattr(child_mod, "BUILD_CHECK_S", 0.02)
+    monkeypatch.setattr(child_mod.random, "uniform", lambda _a, _b: 0.0)
+    monkeypatch.setenv("LOP_SESSION_GRACE_S", "60")
+    monkeypatch.setenv("LOP_BUILD_SETTLE_S", "0.02")
+    disk["build"] = OLD
+    monkeypatch.setattr(child_mod, "_tree_is_replaceable", lambda: True)
+    monkeypatch.setattr(child_mod, "_loaded_tree_paths", lambda: (tmp_path / "gone.py",))
+    asked: list[bool] = []
+    ready = False
+
+    def successor() -> bool:
+        asked.append(ready)
+        return ready
+
+    monkeypatch.setattr(child_mod, "_successor_install_ready", successor)
+    handle = FakeHandle()
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(_reaper(handle, FakeRegistrant(boot=OLD), stop))
+    assert await _wait_for(lambda: len(asked) >= 5), "it stopped asking"
+    assert not handle.drained and not handle.disposed
+    said = [r for r in caplog.records if "reinstall Local Operator" in r.getMessage()]
+    assert len(said) == 1
+
+    ready = True
+    await _run_until(stop)
+    assert stop.is_set() and handle.drained and handle.disposed
     await task
 
 

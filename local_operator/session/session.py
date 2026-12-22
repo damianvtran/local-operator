@@ -77,6 +77,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
+from local_operator import loaded_tree
 from local_operator.compaction.carry import (
     is_carried_tier,
     read_recent_decisions,
@@ -6111,6 +6112,9 @@ class Session:
         _process_boot_build()
         self._attention: dict[str, Any] = {}
         self._attention_outcome: AgentEndEvent | None = None
+        #: Whether the last turn stopped only because this runtime has to leave, so
+        #: its successor owes it a continuation (``_publish_attention_outcome``).
+        self.turn_owed_to_successor = False
         # Pipeline-local terminal latch. Reset only on admission, not internal
         # _run_turn continuations sharing the same externally visible owner.
         self._quiet_accepted_generation: int | None = None
@@ -26935,6 +26939,14 @@ class Session:
         if id(exc) in self._journalled_turn_failures:
             return False
         self._journalled_turn_failures.add(id(exc))
+        if isinstance(exc, loaded_tree.LoadedTreeGone):
+            # The exception already carries the sentence to show, so no exception name
+            # goes in front of it. While the runtime is moving this is not a failure
+            # of the turn, which goes with it: recorded as the retirement it is.
+            cause = "runtime-retired" if exc.moving else ""
+            self._cut_off_cause = cause or self._cut_off_cause
+            await self._publish_failed_run_outcome(str(exc), cut_off_cause=cause)
+            return await self.journal_incident(str(exc), rendered=str(exc))
         from local_operator.session.runtime import build_skew
 
         if build_skew.is_store_skew(exc):
@@ -26957,7 +26969,7 @@ class Session:
         await self._publish_failed_run_outcome(rendered)
         return journalled
 
-    async def _publish_failed_run_outcome(self, rendered: str) -> None:
+    async def _publish_failed_run_outcome(self, rendered: str, *, cut_off_cause: str = "") -> None:
         """Settle a run that died before its end event as ``error``, so she is notified.
 
         A turn that raises never emits ``AgentEndEvent``: the pipeline's
@@ -26972,7 +26984,9 @@ class Session:
         ):
             return
         try:
-            self._attention_outcome = AgentEndEvent(messages=[], error=rendered)
+            self._attention_outcome = AgentEndEvent(
+                messages=[], error=rendered, cut_off_cause=cut_off_cause
+            )
             await self._publish_attention_outcome()
         except Exception:  # noqa: BLE001 — the incident row above still stands
             logger.debug("could not publish the failed run's outcome", exc_info=True)
@@ -28550,6 +28564,12 @@ class Session:
         # turn was cut and why. Every other cut keeps ``error``.
         if kind == "error" and cut_off and self._cut_off_cause == "runtime-retired":
             kind = "retired"
+        # Read by ``process._drain_for`` when a runtime leaves a removed install. The
+        # second term is a turn that died of the missing module by a route that
+        # flattened the exception into a message (a provider adapter does).
+        self.turn_owed_to_successor = kind == "retired" or (
+            kind == "error" and loaded_tree.import_failed()
+        )
         # §14.3: the run's ONE notify value, read off the end event the session
         # already stamped (``_emit``) — never re-derived here. A synthesised end
         # (the disposal rung) never passed ``_emit``, and its kinds are

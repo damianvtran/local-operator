@@ -874,6 +874,16 @@ BUILD_DRAIN_PROGRESS_S = 15 * 60.0
 #: still has to be readable beside the one that does.
 BUILD_DRAIN_DWELL_S = 30 * 60.0
 
+#: How long a runtime whose INSTALL IS GONE waits for its work to reach a step
+#: boundary before it hands over anyway (``process._leave_gone_install``).
+#:
+#: Unlike the two bounds above, this one ends in an exit: those give up on a move and
+#: go back to serving a build that still exists, and here there is none. It is
+#: therefore short. The turn has been asked to stop at its next boundary, so what is
+#: left is one running step, and the cost of cutting that step is a repeat of it on
+#: the successor. The same two minutes ``SIGNAL_DRAIN_S`` allows for silence.
+GONE_INSTALL_DRAIN_S = 120.0
+
 
 def bound_text(seconds: float) -> str:
     """One bound, as a person reads it: ``2 min``, ``2.5 min``, ``30s``.
