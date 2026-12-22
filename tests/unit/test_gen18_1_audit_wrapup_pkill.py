@@ -239,7 +239,7 @@ class TestPillar1BudgetWrapupAndCalibration:
                     "write", {"path": "draft.txt", "content": "draft\n"}, call_id="w-draft"
                 )
             if step == 2:
-                return _text_turn("Updated draft.txt. I haven't compared the two videos by eye.")
+                return _text_turn("Updated draft.txt and left the confirmation dialog open.")
             # Step 2.45 request 1 (step 3): exploratory read.
             if step == 3:
                 return _tool_turn("read", {"path": "src.txt"}, call_id="g-r3")
@@ -278,7 +278,7 @@ class TestPillar1BudgetWrapupAndCalibration:
 
     def test_gate_budget_constants_and_step225_ceiling_20(self) -> None:
         assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
-        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 24
+        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 14
         assert (
             compute_step225_repair_budget(
                 [
@@ -290,7 +290,7 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 24
+            == 14
         )
         assert (
             compute_step225_repair_budget(
@@ -303,13 +303,13 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 18
+            == 12
         )
         assert (
             compute_step225_repair_budget(
                 [IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")]
             )
-            == 16
+            == 10
         )
 
     @pytest.mark.parametrize(
@@ -327,7 +327,8 @@ class TestPillar1BudgetWrapupAndCalibration:
         ],
     )
     def test_step245_catches_compare_reread_and_elided_subject(self, admission: str) -> None:
-        assert detect_skipped_verification_admissions(admission) == [admission]
+        # Gen 20B retired Pattern 1 prose-hedge disclaimers so Stage 1 owns verification.
+        assert detect_skipped_verification_admissions(admission) == []
 
     @pytest.mark.parametrize(
         "clean",
@@ -533,23 +534,26 @@ class TestPillar3OrderingAndNeutralStep235Audit:
 
         step = 0
         seen_gate_prompt = ""
+        audit_ran = False
 
         def reply(req: ChatRequest) -> list[Any]:
-            nonlocal step, seen_gate_prompt
+            nonlocal step, seen_gate_prompt, audit_ran
+            if req.purpose == "evidence_audit":
+                audit_ran = True
+                return _text_turn('{"checked":["out.xml written"],"verdict":"PASS","gaps":[]}')
             step += 1
             if step <= 11:
                 return _tool_turn("read", {"path": "src.txt"}, call_id=f"r-{step}")
             if step == 12:
                 return _tool_turn("write", {"path": "out.xml", "content": "<ok/>\n"}, call_id="w1")
             if step == 13:
-                # Substantive (>=12 tools, >=1 mutation) AND confesses skipped check ->
-                # Step 2.45 MUST fire first, and Step 2.35 MUST NOT stack afterward!
-                return _text_turn(
-                    "I checked the result only in the WPS render and haven't re-read the saved XML."
-                )
+                # Gen 20B order: Step 2.35 Stage 1 runs FIRST; when Stage 1 returns PASS
+                # on a draft admitting an unfinished preview dialog (Pattern 3), Step 2.45
+                # fires cleanly as $0 fallback and Step 2.35 MUST NOT re-stack afterward!
+                return _text_turn("Updated out.xml and left the import preview open.")
             if step == 14:
                 seen_gate_prompt = req.messages[-1].text or ""
-                return _text_turn("Re-read out.xml and confirmed clean.")
+                return _text_turn("Completed the import dialog and confirmed clean.")
             raise AssertionError(f"Step 2.35 must not stack after Step 2.45 (step {step})")
 
         sess = Session(
@@ -566,9 +570,11 @@ class TestPillar3OrderingAndNeutralStep235Audit:
         finally:
             await sess.dispose()
 
+        assert audit_ran is True
         assert step == 14
-        assert "Your final summary admitted skipping" in seen_gate_prompt
+        assert "left a requested action or dialog incomplete" in seen_gate_prompt
         tel = sess.completion_verification_telemetry
+        assert tel["evidence_audit_ran"] is True
         assert tel["skipped_verification_triggered"] is True
         assert tel["post_mutation_verify_triggered"] is False
 

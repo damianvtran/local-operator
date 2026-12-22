@@ -3832,6 +3832,7 @@ class ExecutionArtifactLedger:
         # explicit tool path arguments (unlike pure write/edit tools).
         self._indirect_mutation_count: int = 0
         self._gui_tool_calls: int = 0
+        self._programmatic_tool_calls: int = 0
         self._gui_mutation_count: int = 0
         self._has_gui_app_launch: bool = False
         self._has_localhost_url: bool = False
@@ -3910,6 +3911,7 @@ class ExecutionArtifactLedger:
         self._file_mutation_count = 0
         self._indirect_mutation_count = 0
         self._gui_tool_calls = 0
+        self._programmatic_tool_calls = 0
         self._gui_mutation_count = 0
         self._has_gui_app_launch = False
         self._has_localhost_url = False
@@ -3997,6 +3999,11 @@ class ExecutionArtifactLedger:
     def gui_tool_calls(self) -> int:
         """Total desktop/GUI/browser tool executions observed in this turn."""
         return self._gui_tool_calls
+
+    @property
+    def programmatic_tool_calls(self) -> int:
+        """Total programmatic shell/eval tool executions observed in this turn."""
+        return self._programmatic_tool_calls
 
     @property
     def gui_mutation_count(self) -> int:
@@ -4537,6 +4544,7 @@ class ExecutionArtifactLedger:
 
         # 3) Shell execution (``bash`` / ``shell``).
         if name in {"bash", "shell"}:
+            self._programmatic_tool_calls += 1
             command = arguments.get("command") or arguments.get("cmd")
             if not isinstance(command, str) or not command.strip():
                 return
@@ -4608,6 +4616,7 @@ class ExecutionArtifactLedger:
 
         # 4) Python ``eval`` execution.
         if name == "eval":
+            self._programmatic_tool_calls += 1
             code = arguments.get("code") or arguments.get("script") or arguments.get("expression")
             if not isinstance(code, str) or not code.strip():
                 return

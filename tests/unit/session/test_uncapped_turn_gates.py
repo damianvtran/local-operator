@@ -69,7 +69,7 @@ _TWO_WRITES = (("write", "a.txt"), ("write", "b.txt"), ("read", "a.txt"))
 _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- holds 1"
 
 GATES = [
-    Gate("artifact-integrity-gate", 16, (("write", "broken.py"),)),
+    Gate("artifact-integrity-gate", 10, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
     Gate("post-mutation-verify-gate", 8, (("write", "notes.txt"), *_READS)),
     Gate(

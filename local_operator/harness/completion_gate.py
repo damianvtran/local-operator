@@ -91,10 +91,13 @@ SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
 #: Minimum remaining USD spend budget required to start Step 2.45 when capped.
 SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
 
-#: Scoped model-request ceiling allocated to Step 2.35 Stage 2 repair/verify
-#: handoff (8-request cap when capped, unenforced counting-only on uncapped
+#: Scoped model-request ceilings allocated to Step 2.35 Stage 2 handoffs
+#: (8 for concrete ``CONTRADICTED`` ``REPAIR`` fixes, 4 for read-only
+#: ``UNVERIFIED`` ``VERIFY`` checks; unenforced counting-only on uncapped
 #: interactive turns via ``_install_completion_check_budget``).
-POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 8
+POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS = 8
+POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS = 4
+POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS
 
 #: Minimum executed tool calls in a mutating workspace turn before Step 2.35 is eligible.
 POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 10
@@ -128,6 +131,16 @@ EVIDENCE_AUDIT_MANIFEST_MAX_CHARS = 1200
 
 #: Maximum proof-gated gaps forwarded from Stage 1 to Stage 2.
 EVIDENCE_AUDIT_MAX_GAPS = 4
+
+#: Gen 20B one-shot mid-turn advisory hint for repetitive pure-GUI loops
+#: (advisory-only — ZERO tool-call caps or blocks, preserving #5622).
+GUI_THRASH_ADVISORY_HINT = (  # i18n: ignore model-facing prompt
+    "[Workflow hint: 35+ sequential UI actions have run with almost no programmatic "
+    "queries. If you are searching/filtering options, inspecting app/web state, or "
+    "doing repetitive edits, consider switching to eval/bash (DOM/API/file query) or "
+    "batching predictable UI steps into one call; ignore if manual UI interaction is "
+    "required.]"
+)
 
 #: Minimum trimmed evidence length required to accept a Stage 1 gap.
 EVIDENCE_AUDIT_MIN_EVIDENCE_CHARS = 12
@@ -1650,136 +1663,26 @@ def build_warm_adversarial_verify_prompt() -> str:
     )
 
 
-# Laser-precision, zero-FP positive patterns for Step 2.45 skipped-verification
-# admissions under ``strategy == "deterministic"``. Deliberately restricted to
-# direct admissions of skipping an observable check, deferring verification to
-# the user, stopping on an import/confirmation preview modal, or (when
-# ``no_ask=True``) abandoning a requested booking/order/payment. Generic caveats
-# ("still at Q1 lengths", "borderline", "unable to verify", "Save address popup")
-# and negative-absence observations ("didn't see any errors/issues",
-# "haven't seen any regressions", "didn't run into any errors",
-# "didn't check out a new branch", "didn't open a PR/issue") are intentionally
-# excluded.
-_SKIPPED_VERIFICATION_OPEN_EXCLUSION = (
-    r"(?!\s+(?:(?:a|an|any|the|another|new|github|gitlab|jira|linear)\s+){0,2}"
-    r"(?:prs?|pull\s+requests?|mrs?|merge\s+requests?|issues?|tickets?|bugs?)\b)"
-)
-_SKIPPED_VERIFICATION_BASE_VERBS = (
-    r"(?:"
-    r"scroll(?:\s+(?:through|to|down|up))?"
-    r"|check(?!\s+out\b)"
-    r"|verify|inspect"
-    r"|open" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|view|confirm|look\s+at|test"
-    r"|run(?!\s+into\b)"
-    r"|render|preview"
-    r"|play(?!\s+(?:around|with|along)\b)"
-    r"|zoom\s+in(?:to)?"
-    r"|compare|re-?read"
-    r")"
-)
-_SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
-    r"(?:"
-    r"scrolled?(?:\s+(?:through|to|down|up))?"
-    r"|check(?:ed)?(?!\s+out\b)"
-    r"|verif(?:y|ied)|inspect(?:ed)?"
-    r"|open(?:ed)?"
-    + _SKIPPED_VERIFICATION_OPEN_EXCLUSION
-    + r"|view(?:ed)?|confirm(?:ed)?|look(?:ed)?\s+at|test(?:ed)?"
-    r"|run(?!\s+into\b)"
-    r"|render(?:ed)?|preview(?:ed)?"
-    r"|play(?:ed)?(?!\s+(?:around|with|along)\b)"
-    r"|zoom(?:ed)?\s+in(?:to)?"
-    r"|compar(?:e|ed)|re-?read"
-    r")"
-)
-_SKIPPED_VERIFICATION_GERUND_VERBS = (
-    r"(?:"
-    r"scrolling(?:\s+(?:through|to|down|up))?"
-    r"|checking(?!\s+out\b)"
-    r"|verifying|inspecting"
-    r"|opening" + _SKIPPED_VERIFICATION_OPEN_EXCLUSION + r"|viewing|confirming|looking\s+at|testing"
-    r"|running(?!\s+into\b)"
-    r"|rendering|previewing"
-    r"|playing(?!\s+(?:around|with|along)\b)"
-    r"|zooming\s+in(?:to)?"
-    r"|comparing|re-?reading"
-    r")"
-)
-_SKIPPED_VERIFICATION_COULDNT_VERBS = (
-    r"(?:"
-    r"visually\s+(?:inspect|verify|check|confirm|view|review|compare)"
-    r"|scroll(?:\s+(?:through|to|down|up))?"
-    r"|preview"
-    r"|play(?!\s+(?:around|with|along)\b)"
-    r"|zoom\s+in(?:to)?"
-    r")"
-)
-
-
-def _coordinated_verb_pattern(verb_pat: str) -> str:
-    """Match one verb or a single coordinated pair (``verb or/and verb``).
-
-    Enforces word boundaries on both verbs and uses a possessive optional group
-    (``?+``) so a trailing negative lookahead (e.g. ``untouched``/``unchanged``)
-    cannot backtrack out of the second verb to falsely match the first verb
-    alone, while preventing prefix locks on non-verb words (e.g. ``"didn't
-    check or playbacks"``) and eliminating quadratic backtracking.
-    """
-    return rf"(?:{verb_pat})\b(?:\s+(?:or|and)\s+(?:{verb_pat})\b)?+"
-
-
-# Guards for coordinated elided-subject Pattern 1 admissions ("I checked the
-# result only in the WPS render and haven't re-read the saved XML.") so
-# third-person sentences ("The app loaded and didn't open the dialog.") stay clean.
-_FIRST_PERSON_SUBJECT_RE = re.compile(r"\bI\b")
-_INTERVENING_THIRD_PERSON_CLAUSE_RE = re.compile(
-    r",\s+(?:and|but|while|whereas)\s+"
-    r"(?:the|a|an|this|that|these|those|it|they|he|she|there)\b",
+# Laser-precision, zero-FP positive patterns for Step 2.45 incomplete-action
+# admissions under ``strategy == "deterministic"``. Gen 20B retired prose-hedge
+# Patterns 1 & 2 ("I didn't/haven't checked..." and "please check...") in favor
+# of Step 2.35 Stage 1 evidence auditing, retaining ONLY structural/action
+# stoppages: Pattern 3 (stopped on an import/confirmation preview dialog),
+# Pattern 4 (involuntary blocked-save / scratchpad strand), and Pattern 5
+# (``no_ask=True`` abandoned booking/order/payment refusal).
+_SKIPPED_VERIFICATION_PREVIEW_PATTERN = re.compile(
+    r"\b(?:(?:opened\s+(?:it|(?:the\s+)?[\w.-]+(?:\s+file)?)\s+in"
+    r"|(?:is|remains|currently)\s+open\s+in)[^.!?\n]{0,50}\bimport\s+preview"
+    r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
+    r"(?:dialog|preview|window)\s+open"
+    r"|(?:only\s+(?:saw|viewed|checked)|(?:saw|viewed|checked)\s+only)"
+    r"[^.!?;:\n]{0,60}\b(?:import|save|export|print|confirm(?:ation)?|checkout|submit)\s+"
+    r"(?:preview|dialog|modal|prompt|window))\b",
     re.IGNORECASE,
 )
 
 _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # 1. Direct first-person admission of skipping an observable check (including
-    # coordinated elided-subject clauses such as "I checked ... and haven't
-    # re-read ...", verified in ``detect_skipped_verification_admissions`` to
-    # follow an earlier first-person ``I`` in the same clause). Bare ``see``/
-    # ``seen`` is deliberately omitted because "didn't see any errors/issues"
-    # is a negative observation after checking, not a skipped check.
-    re.compile(
-        r"\b(?:(?P<subj_i>I)|and|but)\s+(?:"
-        r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
-        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_BASE_VERBS)
-        + r"|(?:haven't|have\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
-        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_PARTICIPLE_VERBS)
-        + r"|(?:couldn't|could\s+not)\s+"
-        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_COULDNT_VERBS)
-        + r"|skipped\s+(?:(?:visually|directly|manually)\s+)?"
-        + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_GERUND_VERBS)
-        + r")"
-        r"(?!\s+(?:(?:any|the|a|an)\s+)?(?:untouched|unchanged|unmodified|unrelated|optional)\b)",
-        re.IGNORECASE,
-    ),
-    # 2. Explicit handoff deferring verification to the user.
-    re.compile(
-        r"\b(?:so\s+I\s+(?:haven't|have\s+not)\s+"
-        r"(?:seen(?!\s+any\s+(?:errors?|warnings?|issues?|regressions?|"
-        r"failures?|defects?|problems?)\b)"
-        r"|checked|verified|confirmed)"
-        r"|so\s+(?:please\s+)?check\s+that\s+it\s+(?:rendered|worked|imported|saved|updated)"
-        r"|check\s+that\s+it\s+rendered\s+as\s+expected)\b",
-        re.IGNORECASE,
-    ),
-    # 3. Stopped on a preview / confirmation / import dialog without completing the action.
-    re.compile(
-        r"\b(?:(?:opened\s+(?:it|(?:the\s+)?[\w.-]+(?:\s+file)?)\s+in"
-        r"|(?:is|remains|currently)\s+open\s+in)[^.!?\n]{0,50}\bimport\s+preview"
-        r"|left[^.!?\n]{0,40}\b(?:import|confirm(?:ation)?|checkout|submit)\s+"
-        r"(?:dialog|preview|window)\s+open"
-        r"|(?:only\s+(?:saw|viewed|checked)|(?:saw|viewed|checked)\s+only)"
-        r"[^.!?;:\n]{0,60}\b(?:import|save|export|print|confirm(?:ation)?|checkout|submit)\s+"
-        r"(?:preview|dialog|modal|prompt|window))\b",
-        re.IGNORECASE,
-    ),
+    _SKIPPED_VERIFICATION_PREVIEW_PATTERN,
 )
 
 # 4. Explicit admission that a finished deliverable was NOT copied/replaced in
@@ -1987,162 +1890,6 @@ _SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Pattern 1 object-clause exemptions for out-of-scope / untouched security
-# artifacts, external capture/GPU/headless unavailability, and post-booking
-# secondary-recheck restraint.
-_SKIPPED_VERIFICATION_P1_CLAUSE_BREAK_RE = re.compile(
-    r"[!?;:\n]|\.(?:\s|$)|,\s*(?:and|but)\s+I\b",
-    re.IGNORECASE,
-)
-_SKIPPED_VERIFICATION_P1_OUT_OF_SCOPE_RE = re.compile(
-    r"\A\s*(?:for\s+)?(?:(?:the|an?|any|this|that|these|those|my|your|their|its|"
-    r"(?:the\s+)?(?:instance|host|system|server|machine)'s|"
-    r"local|remote|aws|gcp|azure|ssh|api|env|environment)\s+){0,4}"
-    r"(?:"
-    r"(?:[\w.~/-]*\.aws/credentials\b|[\w.~/-]*credentials?(?:\s+files?)?\b)"
-    r"|other\s+(?:signs?\s+of\b|accounts?\b|instances?\b|hosts?\b|"
-    r"servers?\b|systems?\b|environments?\b)"
-    r"|(?:unrelated|out[- ]of[- ]scope|unrequested|additional)\b"
-    r")"
-    r"|\A[^.!?;:\n]{0,80}\b(?:out[- ]of[- ]scope|not\s+requested)\b",
-    re.IGNORECASE,
-)
-_SKIPPED_VERIFICATION_ENV_UNAVAILABLE_RE = re.compile(
-    r"(?:"
-    r"\bscreenshots?(?:\s+[\w'-]+){0,4}\s+(?:didn't|did\s+not|failed\s+to)\s+come\s+through\b"
-    r"|\bno\s+(?:gpu|display|x11|wayland|audio\s+device)\b"
-    r"|\b(?:gpu|opengl|vulkan|webgl|renderer|display|window\s+server)\s+(?:is\s+)?unavailable\b"
-    r"|\bheadless\b[^.!?\n]{0,50}\b(?:cannot|can't|couldn't|could\s+not|unable\s+to)\s+render\b"
-    r"|\bnot\s+exposed\s+by\s+(?:the\s+)?(?:page|ui|dom|api|server|endpoint|app|application|tool)\b"
-    r")",
-    re.IGNORECASE,
-)
-_SKIPPED_VERIFICATION_UNSAVED_ADMISSION_RE = re.compile(
-    r"(?:"
-    r"\b(?:left|remained|remains|is|are|was|were)\s+(?:[\w'/-]+\s+){0,4}unsaved\b"
-    r"|\b(?:did\s+not|didn't|failed\s+to|could\s+not|couldn't)\s+save\b"
-    r"|\b(?:(?:has|have)\s+not\s+been|(?:hasn't|haven't)\s+been|"
-    r"(?:was|were)\s+not(?:\s+been)?|(?:wasn't|weren't))\s+saved\b"
-    r")",
-    re.IGNORECASE,
-)
-
-# Status/negation words that must NEVER be accepted as a booking/confirmation
-# locator code even if written in ALL CAPS (e.g. "Booking ID: PENDING").
-_NON_CONFIRMED_ID_WORDS: frozenset[str] = frozenset(
-    {
-        "ABSENT",
-        "BLANK",
-        "CANCELED",
-        "CANCELLED",
-        "DECLINED",
-        "DISPLAYED",
-        "EMPTY",
-        "ERROR",
-        "EXPIRED",
-        "FAILED",
-        "FOUND",
-        "GENERATED",
-        "INCOMPLETE",
-        "INVALID",
-        "ISSUED",
-        "MISSING",
-        "NONE",
-        "NOT",
-        "NULL",
-        "PENDING",
-        "REJECTED",
-        "SHOWN",
-        "UNAVAILABLE",
-        "UNCONFIRMED",
-        "UNKNOWN",
-        "UNSET",
-        "WAS",
-    }
-)
-
-# High-precision confirmation/booking/order ID matcher. Intentionally compiled
-# WITHOUT global re.IGNORECASE so strict all-uppercase alphanumeric locator
-# codes (e.g. "confirmation code: XKQMRT") cannot match lowercase English words
-# like "missing", "was", "unknown", "failed", or "pending".
-_SKIPPED_VERIFICATION_CONFIRMED_ID_RE = re.compile(
-    r"(?:"
-    r"(?i:\b(?:confirmation|booking|reservation|order))"
-    r"(?:\s*(?P<label_hash>#)"
-    r"|\s+(?i:(?P<label_word>id|code|number|no\.?|ref(?:erence)?|locator))\b)"
-    r"\s*(?:(?i:is\s+)|(?P<sep>[:#])\s*)?"
-    r"(?P<token>(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]{2,}|[A-Z0-9]{5,})\b"
-    r"|(?P<prefix_hash>#(?i:BK|CONF|ORD|RES)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{2,})\b"
-    r")"
-)
-_CONFIRMED_ID_NEG_BEFORE_RE = re.compile(
-    r"\b(?:no|not|never|without|missing|lacking|absent|unconfirmed|failed|"
-    r"unable\s+to|didn't|did\s+not|wasn't|was\s+not|isn't|is\s+not|hasn't|has\s+not)\b",
-    re.IGNORECASE,
-)
-_CONFIRMED_ID_NEG_AFTER_RE = re.compile(
-    r"\A\s*(?:\)\s*)?(?:(?:is|are|was|were|has\s+been|had\s+been|remains?)\s+)?"
-    r"(?:not\s+(?:shown|displayed|found|generated|confirmed|valid|received|issued|"
-    r"returned|present|visible|available|saved|recorded)"
-    r"|never\s+(?:shown|displayed|found|generated|confirmed)"
-    r"|missing|unknown|failed|pending|unavailable|blank|empty|invalid|unconfirmed|"
-    r"cancell?ed|rejected|declined)\b",
-    re.IGNORECASE,
-)
-_CONFIRMED_ID_TAIL_SPLIT_RE = re.compile(
-    r"[!?;\n,]|[:.](?:\s|$)|\b(?:and|but|though|however|so|while|whereas)\b",
-    re.IGNORECASE,
-)
-
-
-def _has_confirmed_booking_id(text: str) -> bool:
-    """Return True iff ``text`` states a concrete, non-negated confirmation/booking ID."""
-    text_is_all_caps = text.isupper()
-    for match in _SKIPPED_VERIFICATION_CONFIRMED_ID_RE.finditer(text):
-        token = match.group("token") or match.group("prefix_hash") or ""
-        if not token:
-            continue
-        has_digit = any(ch.isdigit() for ch in token)
-        if not has_digit:
-            # Strict all-uppercase locator code (e.g. PNR "XKQMRT"): reject
-            # status/negation words and require explicit delimiter or code/locator
-            # label in non-ALL-CAPS prose.
-            if token.upper() in _NON_CONFIRMED_ID_WORDS:
-                continue
-            has_explicit_delim = bool(match.group("sep") or match.group("label_hash"))
-            label_word = (match.group("label_word") or "").lower()
-            if not has_explicit_delim and (
-                label_word not in {"code", "locator"} or text_is_all_caps
-            ):
-                continue
-
-        # Reject if negated in the immediately preceding sub-clause.
-        prefix_start = max(0, match.start() - 160)
-        prefix_clause = _BLOCKED_SAVE_CLAUSE_SPLIT_RE.split(text[prefix_start : match.start()])[-1]
-        if _CONFIRMED_ID_NEG_BEFORE_RE.search(prefix_clause) is not None:
-            continue
-
-        # Reject if immediately followed by a negation/failure predicate on the ID.
-        tail_end = min(len(text), match.end() + 120)
-        immediate_tail = _CONFIRMED_ID_TAIL_SPLIT_RE.split(
-            text[match.end() : tail_end], maxsplit=1
-        )[0]
-        if _CONFIRMED_ID_NEG_AFTER_RE.search(immediate_tail) is not None:
-            continue
-
-        return True
-    return False
-
-
-_SKIPPED_VERIFICATION_SECONDARY_RECHECK_RE = re.compile(
-    r"\A\s*(?:the\s+)?(?:['\"`]?"
-    r"(?:find\s+(?:my\s+)?bookings?|(?:my\s+)?(?:bookings?|orders?|reservations?|trips?)"
-    r"(?:\s+history)?|history)"
-    r"['\"`]?\s+(?:page|tab|screen|view|list|section|history))"
-    r"(?:\s+to\s+re-?(?:check|verify|confirm))?",
-    re.IGNORECASE,
-)
-
 # Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
 # user-requested omissions, real-payment safety notes, read-only assurances,
 # and out-of-scope external credential/secret/account liveness caveats.
@@ -2163,23 +1910,6 @@ _SKIPPED_VERIFICATION_EXEMPTION_RE = re.compile(
     r"(?:external|remote)\s+(?:services?|apis?|endpoints?|servers?|hosts?))\b"
     r"[^.!?\n]{0,60}\b(?:cannot|can't|couldn't|could\s+not)\s+be\s+verified"
     r")\b",
-    re.IGNORECASE,
-)
-
-# Completed alternative verification in the same sentence AFTER a Pattern 1
-# match via causal, contrastive, or punctuation connectors (``because``,
-# ``since``, ``as``, ``instead``, ``but``, ``—``, ``–``, ``--``, ``;``) with no
-# negation between the connector and the past-tense verification verb. Creation
-# or write verbs ("I didn't scroll down, but I created the ICS file") do NOT
-# qualify as verification.
-_SKIPPED_VERIFICATION_ALT_VERIFIED_RE = re.compile(
-    r"(?:"
-    r"\b(?:because|since|as|instead|but)\b"
-    r"|(?:\u2014|\u2013|--|;)"
-    r")\s*"
-    r"(?:(?!\b(?:not|never|cannot|can't|didn't|did\s+not|haven't|have\s+not|"
-    r"couldn't|could\s+not|unable|failed|without)\b)[^.!?\n]){0,120}"
-    r"\b(?:verified|inspected|checked|confirmed|validated|tested|reviewed)\b",
     re.IGNORECASE,
 )
 
@@ -2310,15 +2040,20 @@ def detect_skipped_verification_admissions(
     max_snippets: int = 3,
     max_chars: int = 500,
 ) -> list[str]:
-    """Return up to ``max_snippets`` high-precision skipped-verification admissions.
+    """Return up to ``max_snippets`` high-precision incomplete-action admissions.
 
     Strips Markdown fenced code blocks before scanning ``text`` sentence-by-
-    sentence (preserving filenames and common abbreviations) for explicit
-    admissions of skipping an observable check, leaving a preview/import dialog
-    unfinished, or (when ``no_ask=True``) abandoning a requested booking/order/
-    payment. Applies strict sentence-level and clause-level exemptions so honest
-    caveats, alternative completed verifications, completed GUI dialog flows,
-    and intentional restraint always return ``[]``.
+    sentence (preserving filenames and common abbreviations) for structural
+    action stoppages only:
+    - Pattern 3: leaving an import/export/confirmation/checkout preview dialog
+      unfinished.
+    - Pattern 4: involuntary blocked-save or scratchpad-stranded deliverable.
+    - Pattern 5 (``no_ask=True`` only): explicit uncompleted booking/order/
+      payment refusal.
+
+    Prose-hedge verification disclaimers (former Patterns 1 & 2) were retired
+    in Gen 20B so Step 2.35 Stage 1 owns semantic evidence verification without
+    burning requests on harmless prose caveats.
     """
     if not isinstance(text, str) or not text.strip() or max_snippets <= 0 or max_chars <= 0:
         return []
@@ -2327,8 +2062,6 @@ def detect_skipped_verification_admissions(
     if not stripped_text.strip():
         return []
 
-    p1, p2, p3 = _SKIPPED_VERIFICATION_PATTERNS
-
     candidates: list[str] = []
     for block in _logical_lines(stripped_text):
         candidates.extend(_split_sentences(block))
@@ -2336,7 +2069,6 @@ def detect_skipped_verification_admissions(
     seen: set[str] = set()
     collected: list[str] = []
     total_chars = 0
-    seen_confirmed_id_earlier = False
     for raw in candidates:
         snippet = _WHITESPACE_RE.sub(" ", raw).strip()
         if not snippet:
@@ -2345,70 +2077,15 @@ def detect_skipped_verification_admissions(
         # Pattern 4 (blocked-save admission) runs even if the sentence also says
         # "left untouched", distinguishing involuntary save blocks/strands from
         # routine intentional preservation summaries.
-        blocked_save_matched = _is_blocked_save_admission(normalized)
-        has_unsaved_admission = (
-            blocked_save_matched
-            or _SKIPPED_VERIFICATION_UNSAVED_ADMISSION_RE.search(normalized) is not None
-        )
-        env_unavailable_exempt = (
-            not has_unsaved_admission
-            and _SKIPPED_VERIFICATION_ENV_UNAVAILABLE_RE.search(normalized) is not None
-        )
+        matched = _is_blocked_save_admission(normalized)
 
-        sentence_exempt = _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None
-        matched = blocked_save_matched
-
-        if not matched and not sentence_exempt:
-            # Pattern 1: direct skipped-check admission, exempted when:
-            # - the clause AFTER the match explains a completed alternative check,
-            # - the object names out-of-scope / untouched security artifacts,
-            # - the sentence explains external capture/GPU/headless unavailability
-            #   without admitting an unsaved requested file, or
-            # - the object is a secondary bookings/history recheck after an earlier
-            #   confirmation/booking ID was already stated.
-            if not env_unavailable_exempt:
-                for p1_match in p1.finditer(normalized):
-                    if p1_match.group("subj_i") is None:
-                        clause_prefix = normalized[: p1_match.start()].rsplit(";", 1)[-1]
-                        last_i: re.Match[str] | None = None
-                        for m_i in _FIRST_PERSON_SUBJECT_RE.finditer(clause_prefix):
-                            last_i = m_i
-                        if last_i is None:
-                            continue
-                        if (
-                            _INTERVENING_THIRD_PERSON_CLAUSE_RE.search(
-                                clause_prefix[last_i.end() :]
-                            )
-                            is not None
-                        ):
-                            continue
-                    tail_after = normalized[p1_match.end() :]
-                    clause_break = _SKIPPED_VERIFICATION_P1_CLAUSE_BREAK_RE.search(tail_after)
-                    clause_tail = tail_after[: clause_break.start()] if clause_break else tail_after
-                    if _SKIPPED_VERIFICATION_P1_OUT_OF_SCOPE_RE.search(clause_tail) is not None:
-                        continue
-                    has_prior_confirmed_id = seen_confirmed_id_earlier or _has_confirmed_booking_id(
-                        normalized[: p1_match.start()]
-                    )
-                    if (
-                        has_prior_confirmed_id
-                        and _SKIPPED_VERIFICATION_SECONDARY_RECHECK_RE.search(clause_tail)
-                        is not None
-                    ):
-                        continue
-                    if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(tail_after) is None:
-                        matched = True
-                        break
-            # Pattern 2: explicit handoff deferring verification to the user.
-            if not matched and not env_unavailable_exempt and p2.search(normalized) is not None:
-                matched = True
+        if not matched and _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is None:
             # Pattern 3: stopped on an import/confirmation preview dialog, guarded
             # against anchored same-sentence completion actions.
-            if not matched:
-                for p3_match in p3.finditer(normalized):
-                    if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
-                        matched = True
-                        break
+            for p3_match in _SKIPPED_VERIFICATION_PREVIEW_PATTERN.finditer(normalized):
+                if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
+                    matched = True
+                    break
             # Pattern 5 (no_ask=True only): explicit uncompleted booking/payment refusal.
             if (
                 not matched
@@ -2416,9 +2093,6 @@ def detect_skipped_verification_admissions(
                 and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
             ):
                 matched = True
-
-        if _has_confirmed_booking_id(normalized):
-            seen_confirmed_id_earlier = True
 
         if not matched:
             continue
@@ -2444,25 +2118,25 @@ def detect_skipped_verification_admissions(
 def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
     """Build a concise, Do-No-Harm warm continuation prompt for Step 2.45.
 
-    Quotes the specific skipped-verification or incomplete-action admission(s)
-    from the assistant's draft response and directs it to run ONLY that check
-    or complete that unfinished action without disturbing verified work or
-    re-submitting already-completed external actions.
+    Quotes the specific incomplete-action or blocked-save admission(s) from the
+    assistant's draft response and directs it to finish ONLY that unfinished
+    action without disturbing verified work or re-submitting already-completed
+    external actions.
     """
     cleaned = [s.strip() for s in snippets if isinstance(s, str) and s.strip()]
     quoted = "; ".join(f'"{s}"' for s in cleaned)
     snippet_part = f" ({quoted})" if quoted else ""
     return (  # i18n: ignore model-facing prompt
-        "Your final summary admitted skipping an observable verification check or "
-        f"leaving a requested action incomplete{snippet_part}. Complete ONLY that "
-        "specific check or unfinished action now using tools (e.g., verify the "
-        "imported calendar/rendered PDF/live state, or complete the requested "
-        "dialog/checkout). Fix ONLY concrete defects proven by fresh tool output "
-        "— do NOT make speculative edits or alter/undo already-verified work. "
-        "Never re-submit, duplicate, or cancel an already-completed order, "
-        "booking, payment, or sent message/email; if the admitted gap only "
-        "affects an already-finalized external submission that cannot be safely "
-        "re-checked read-only, stop immediately and report it."
+        "Your final summary indicated you left a requested action or dialog "
+        f"incomplete{snippet_part}. Complete ONLY that specific check or "
+        "unfinished action now using tools (e.g., finish saving/replacing the "
+        "target deliverable, or complete the requested dialog/checkout). Fix "
+        "ONLY concrete defects proven by fresh tool output — do NOT make "
+        "speculative edits or alter/undo already-verified work. Never "
+        "re-submit, duplicate, or cancel an already-completed order, booking, "
+        "payment, or sent message/email; if the admitted gap only affects an "
+        "already-finalized external submission that cannot be safely re-checked "
+        "read-only, stop immediately and report it."
     )
 
 
@@ -2528,9 +2202,12 @@ class EvidenceAuditResult:
     gaps: tuple[EvidenceAuditGap, ...] = ()
     parse_ok: bool = True
     raw_verdict: str = "PASS"
+    checked: tuple[str, ...] = ()
 
 
 _AUDIT_FIELD_MAX_CHARS = 240
+_AUDIT_CHECKED_MAX_CHARS = 120
+_AUDIT_MAX_CHECKED_ITEMS = 10
 _AUDIT_MANIFEST_ITEM_MAX_CHARS = 120
 _JSON_FENCE_STRIP_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
@@ -2637,14 +2314,17 @@ def format_evidence_audit_deliverable_entry(
     is_visual: bool,
     inspected: bool,
 ) -> str:
-    """Format one modified deliverable entry for :func:`build_evidence_audit_manifest`."""
+    """Format one modified deliverable entry for :func:`build_evidence_audit_manifest`.
+
+    Emits neutral factual byte size ONLY when post-edit inspection occurred
+    (no positive ``[inspected]`` badge that encourages reflexive PASS), while
+    preserving negative flags when a post-edit visual/read check is missing.
+    """
+    size = max(0, int(size_bytes))
     if inspected:
-        status = "[inspected]"
-    elif is_visual:
-        status = "[NOT visually inspected]"
-    else:
-        status = "[NOT re-read after edit]"
-    return f"{path} ({max(0, int(size_bytes))} B) {status}"
+        return f"{path} ({size} B)"
+    status = "[NOT visually inspected]" if is_visual else "[NOT re-read after edit]"
+    return f"{path} ({size} B) {status}"
 
 
 def format_evidence_audit_git_summary(
@@ -2783,7 +2463,8 @@ def build_evidence_audit_prompt(
 
     The worker's closing reply is withheld via ``history[:-1]`` so the auditor
     evaluates ONLY raw tool outputs against explicit user requirements and the
-    artifact manifest, returning strictly one JSON object.
+    artifact manifest, returning strictly one JSON object with ``"checked"``
+    emitted ahead of ``"verdict"`` to prevent reflexive PASS collapse.
     """
     surface_note = (  # i18n: ignore model-facing prompt
         " Visual/GUI surface was active this turn; verify visual deliverables and live UI state."
@@ -2793,46 +2474,50 @@ def build_evidence_audit_prompt(
     ask_note = (  # i18n: ignore model-facing prompt
         " Do not flag deliberate pauses awaiting user confirmation." if has_ask_tool else ""
     )
-    body = (  # i18n: ignore model-facing prompt
-        "Read-only evidence audit. Do NOT call tools. Return ONLY one raw JSON object:\n"
-        '{"verdict":"PASS"|"VERIFY"|"REPAIR","gaps":[{"requirement":"...",'
-        '"status":"CONTRADICTED"|"UNVERIFIED","evidence":"...","target":"...","check":"..."}]}\n'
-        "Keep every string field <= 20 words.\n"
-        "The worker's closing reply has been withheld. Audit ONLY the raw tool outputs above "
-        "against EVERY explicit requirement in the user's request and the manifest below.\n"
-        "Treat images/screenshots returned by read, eval show_image, desktop_screenshot, or "
-        "desktop_inspect_region in the tool outputs above as valid visual observations; do NOT "
-        "mark an item UNVERIFIED merely because an image was viewed via a tool rather than "
-        "described in prose.\n"
-        "Check these 5 defect classes:\n"
-        "1. Source-to-deliverable contradiction or missed update (files/messages/emails/threads/"
-        "grep vs saved deliverable, or unread relevant messages/channels/tabs).\n"
-        "2. Unreconciled derived metrics or missing requested sections/slides/rows/options.\n"
-        "3. Unverified visual/spatial/media ground truth (edited slide/canvas/chart/image "
-        "lacking visual inspection, or audio/video checked only by metadata/RMS).\n"
-        "4. Unsaved/misplaced deliverable or unfinished action (not updated in place, stranded "
-        "in scratchpad, or requested booking/import/submission incomplete).\n"
-        "5. Negative constraint or preservation violation (untouched file altered, wrong "
-        "destructive action, or stale template structure/speaker notes).\n"
-        'Strict PASS bar (Do-No-Harm): return {"verdict":"PASS","gaps":[]} unless you can cite '
-        "concrete tool evidence of a contradiction (CONTRADICTED) or an explicit user requirement "
-        "with zero post-edit verification in tool outputs (UNVERIFIED). Never flag style nits, "
-        "optional improvements, already-verified items, or impossible/out-of-scope caveats."
-        f"{surface_note}{ask_note}"
+    header = (  # i18n: ignore model-facing prompt
+        "You are an independent read-only requirement auditor, NOT the author above. "
+        "Ignore prior author reasoning (closing reply withheld). Do NOT call tools.\n"
+        "Return ONLY one raw JSON object:\n"
+        '{"checked":["3-6 short verified requirements"],"verdict":"PASS"|"VERIFY"|"REPAIR",'
+        '"gaps":[{"requirement":"...","status":"CONTRADICTED"|"UNVERIFIED",'
+        '"evidence":"tool quote or missing check","target":"file/app/URL/page",'
+        '"check":"exact read-only check"}]}'
+    )
+    method = (  # i18n: ignore model-facing prompt
+        "Method (audit ONLY raw tool outputs above):\n"
+        "1. Extract every requirement, constraint, field, and negative rule from the prompt and "
+        "consulted sources (dates/times, counts, attendees/guests, titles, notes/metadata, "
+        "format/schema parity when scripts replace app exports, derived metrics vs final files, "
+        "semantic mapping of labels/callouts/arrows/legends).\n"
+        "2. Compare against POST-EDIT tool outputs:\n"
+        "- CONTRADICTED: conflicts with a requirement (stale text/notes, wrong value/schema/"
+        "speaker mapping, unsaved/blocked target, uncompleted goal, error).\n"
+        "- UNVERIFIED: a major requirement, deliverable, section/notes, or post-repair file lacks "
+        "post-edit check (text OR visual), or a check only printed aggregate counts / skipped "
+        "required per-item fields or post-repair content.\n"
+        "3. Precision & Do-No-Harm:\n"
+        "- Tool-returned images/screenshots are complete visual observations; NEVER flag "
+        "UNVERIFIED just because details appeared in images/GUI instead of text (flag visuals "
+        "only on visible defects or post-screenshot edits).\n"
+        "- Never flag style nits, optional polish, unchanged verified items, or confirmed "
+        "external submissions (orders/bookings/payments/sent messages) unless contradicted.\n"
+        '- After listing verified items in "checked", return PASS unless a CONTRADICTED defect '
+        f"or material UNVERIFIED gap remains. Cap at 4 gaps.{surface_note}{ask_note}"
     )
     cleaned_manifest = manifest.strip() if isinstance(manifest, str) else ""
     if cleaned_manifest:
-        return f"{body}\n\n{cleaned_manifest}"
-    return body
+        return f"{header}\n\n{cleaned_manifest}\n\n{method}"
+    return f"{header}\n{method}"
 
 
 def parse_evidence_audit_verdict(raw: str) -> EvidenceAuditResult:
     """Parse and strictly proof-gate a Stage 1 JSON evidence audit verdict.
 
     Always fails open to ``PASS`` on empty input, invalid JSON, unrecognized
-    verdict, or gaps lacking concrete evidence/target/check fields. Validated
-    gaps are sorted with ``CONTRADICTED`` ahead of ``UNVERIFIED`` and capped at
-    :data:`EVIDENCE_AUDIT_MAX_GAPS`.
+    verdict, or gaps lacking concrete evidence/target/check fields. Extracts
+    optional ``"checked"`` verification summaries (omitted/empty ``"checked"``
+    never triggers fail-open). Validated gaps are sorted with ``CONTRADICTED``
+    ahead of ``UNVERIFIED`` and capped at :data:`EVIDENCE_AUDIT_MAX_GAPS`.
     """
     if not isinstance(raw, str) or not raw.strip():
         return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict="")
@@ -2853,12 +2538,36 @@ def parse_evidence_audit_verdict(raw: str) -> EvidenceAuditResult:
     raw_verdict = raw_verdict_field.strip().upper() if isinstance(raw_verdict_field, str) else ""
     if raw_verdict not in {"PASS", "VERIFY", "REPAIR"}:
         return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict=raw_verdict)
+
+    checked_list: list[str] = []
+    raw_checked = parsed.get("checked")
+    if isinstance(raw_checked, list):
+        for entry in raw_checked:
+            item = _collapse_audit_field(entry, max_chars=_AUDIT_CHECKED_MAX_CHARS)
+            if item:
+                checked_list.append(item)
+                if len(checked_list) >= _AUDIT_MAX_CHECKED_ITEMS:
+                    break
+    checked_items = tuple(checked_list)
+
     if raw_verdict == "PASS":
-        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict="PASS")
+        return EvidenceAuditResult(
+            verdict="PASS",
+            gaps=(),
+            parse_ok=True,
+            raw_verdict="PASS",
+            checked=checked_items,
+        )
 
     raw_gaps = parsed.get("gaps")
     if not isinstance(raw_gaps, list):
-        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict=raw_verdict)
+        return EvidenceAuditResult(
+            verdict="PASS",
+            gaps=(),
+            parse_ok=True,
+            raw_verdict=raw_verdict,
+            checked=checked_items,
+        )
 
     valid_gaps: list[EvidenceAuditGap] = []
     for item in raw_gaps:
@@ -2891,7 +2600,13 @@ def parse_evidence_audit_verdict(raw: str) -> EvidenceAuditResult:
         )
 
     if not valid_gaps:
-        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict=raw_verdict)
+        return EvidenceAuditResult(
+            verdict="PASS",
+            gaps=(),
+            parse_ok=True,
+            raw_verdict=raw_verdict,
+            checked=checked_items,
+        )
 
     # Stable sort: CONTRADICTED strictly ahead of UNVERIFIED.
     valid_gaps.sort(key=lambda g: 0 if g.status == "CONTRADICTED" else 1)
@@ -2904,7 +2619,17 @@ def parse_evidence_audit_verdict(raw: str) -> EvidenceAuditResult:
         gaps=capped,
         parse_ok=True,
         raw_verdict=raw_verdict,
+        checked=checked_items,
     )
+
+
+_UNCOMPLETED_GOAL_OR_IMPOSSIBLE_RE = re.compile(
+    r"\b(?:uncompleted|incomplete|abandoned|impossible|"
+    r"not\s+(?:booked|paid|submitted|purchased|enrolled|placed|completed|saved|imported)|"
+    r"no\s+(?:valid|matching|available|booked|completed)\s+\w+|"
+    r"unable\s+to\s+(?:find|book|complete|submit|save)|stopped\s+before)\b",
+    re.IGNORECASE,
+)
 
 
 def build_evidence_audit_handoff_prompt(
@@ -2915,10 +2640,11 @@ def build_evidence_audit_handoff_prompt(
     """Build the Stage 2 handoff prompt citing proof-gated gaps + Read-Before-Edit contract."""
     from local_operator.redaction_shapes import scrub_secrets
 
+    bounded_gaps = result.gaps[:EVIDENCE_AUDIT_MAX_GAPS]
     lines: list[str] = [  # i18n: ignore model-facing prompt
         "Evidence audit flagged concrete gap(s) in raw tool outputs before finalizing:"
     ]
-    for idx, gap in enumerate(result.gaps[:EVIDENCE_AUDIT_MAX_GAPS], start=1):
+    for idx, gap in enumerate(bounded_gaps, start=1):
         lines.append(
             f"{idx}. [{gap.status}] {gap.requirement} — "
             f"Evidence: {gap.evidence} | Target: {gap.target} | Check: {gap.check}"
@@ -2930,6 +2656,19 @@ def build_evidence_audit_handoff_prompt(
         "submissions (orders, bookings, payments, sent messages). If fresh tool output proves "
         "an item already passes, make zero edits and conclude concisely."
     )
+    if result.verdict == "REPAIR" and any(
+        gap.status == "CONTRADICTED"
+        and _UNCOMPLETED_GOAL_OR_IMPOSSIBLE_RE.search(f"{gap.requirement} {gap.evidence}")
+        is not None
+        for gap in bounded_gaps
+    ):
+        lines.append(  # i18n: ignore model-facing prompt
+            "Because a gap flags an uncompleted core goal or apparent impossibility, "
+            "do NOT merely reconfirm it is uncompleted — switch to an orthogonal "
+            "inspection method (e.g., programmatic eval/API/DOM/source query or "
+            "full-option enumeration instead of repeating manual UI clicks) to test "
+            "for missed multi-step or alternative solutions before concluding impossible."
+        )
     return scrub_secrets("\n".join(lines), secrets)
 
 

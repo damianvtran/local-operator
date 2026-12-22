@@ -19,6 +19,8 @@ from local_operator.harness.completion_gate import (
     POST_MUTATION_VERIFY_MIN_USD,
     POST_MUTATION_VERIFY_MIN_WALL_S,
     POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,
+    POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS,
+    POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS,
     build_evidence_audit_handoff_prompt,
     build_evidence_audit_manifest,
     build_evidence_audit_prompt,
@@ -912,6 +914,8 @@ async def test_runs_after_clean_step225_and_step230_but_skips_on_budget_hit_or_s
 def test_constants_manifest_prompt_refinements_and_handoff() -> None:
     assert EVIDENCE_AUDIT_FORK_TIMEOUT_S == 120.0
     assert EVIDENCE_AUDIT_MAX_TOKENS == 4096
+    assert POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS == 8
+    assert POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS == 4
     assert POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS == 8
     assert POST_MUTATION_VERIFY_MIN_TOOL_CALLS == 10
     assert POST_MUTATION_VERIFY_MIN_MUTATIONS == 1
@@ -924,7 +928,7 @@ def test_constants_manifest_prompt_refinements_and_handoff() -> None:
         sources=[f"docs/notes_{secret}.md", "https://example.com/report"],
         deliverables=[
             "Desktop/q1_deck.pptx (48120 B) [NOT visually inspected]",
-            "Desktop/summary.md (1200 B) [inspected]",
+            "Desktop/summary.md (1200 B)",
         ],
         scratchpad_files=["scratchpad://repaired.pptx (49000 B)"],
         git_activity="branch=main; 1 commit(s); 2 dirty",
@@ -934,6 +938,8 @@ def test_constants_manifest_prompt_refinements_and_handoff() -> None:
     assert len(manifest) <= 1200
     assert secret not in manifest
     assert "Desktop/q1_deck.pptx (48120 B) [NOT visually inspected]" in manifest
+    assert "Desktop/summary.md (1200 B)" in manifest
+    assert "[inspected]" not in manifest
     assert "scratchpad://repaired.pptx (49000 B)" in manifest
     assert "Git activity: branch=main; 1 commit(s); 2 dirty" in manifest
 
@@ -948,16 +954,17 @@ def test_constants_manifest_prompt_refinements_and_handoff() -> None:
     assert len(huge_manifest) <= 1200
 
     prompt = build_evidence_audit_prompt(manifest, has_visual_surface=True, has_ask_tool=False)
-    # Mandatory replay refinements #2 and #3:
-    assert "Keep every string field <= 20 words" in prompt
+    # Gen 20B G20_CAL2: anti-author persona, "checked" before "verdict", no "<= 20 words",
+    # and complete visual-observation clause.
+    assert "NOT the author above" in prompt
+    assert '"checked":[' in prompt
+    assert "Keep every string field <= 20 words" not in prompt
     assert (
-        "Treat images/screenshots returned by read, eval show_image, desktop_screenshot, or "
-        "desktop_inspect_region in the tool outputs above as valid visual observations; do NOT "
-        "mark an item UNVERIFIED merely because an image was viewed via a tool rather than "
-        "described in prose."
+        "Tool-returned images/screenshots are complete visual observations; NEVER flag "
+        "UNVERIFIED just because details appeared in images/GUI instead of text"
     ) in prompt
-    # Instructions part (before manifest) stays ultra-compact (<= 420 tokens / ~1680 chars).
-    instructions_only = prompt.split("[Turn Artifact Manifest]", 1)[0]
+    # Instructions part (without manifest) stays ultra-compact (<= 420 tokens / <= 330 words).
+    instructions_only = build_evidence_audit_prompt("", has_visual_surface=True, has_ask_tool=True)
     assert len(instructions_only.split()) <= 330
 
     parsed = parse_evidence_audit_verdict(
@@ -1067,9 +1074,10 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
     finally:
         await sess_a.dispose()
 
-    assert "helper.py (5 B) [inspected]" in seen_audit_prompt_a
+    assert "helper.py (5 B)" in seen_audit_prompt_a
+    assert "helper.py (5 B) [NOT" not in seen_audit_prompt_a
     assert "indirect_out.csv (8 B) [NOT re-read after edit]" in seen_audit_prompt_a
-    assert "indirect_out.csv (8 B) [inspected]" not in seen_audit_prompt_a
+    assert "[inspected]" not in seen_audit_prompt_a
 
     # Case B: bash("python3 helper.py") creates indirect_out.csv, THEN read("indirect_out.csv")
     # inspects it afterward -> indirect_out.csv MUST be [inspected]!
@@ -1129,7 +1137,9 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
     finally:
         await sess_b.dispose()
 
-    assert "indirect_out.csv (8 B) [inspected]" in seen_audit_prompt_b
+    assert "indirect_out.csv (8 B)" in seen_audit_prompt_b
+    assert "indirect_out.csv (8 B) [NOT" not in seen_audit_prompt_b
+    assert "[inspected]" not in seen_audit_prompt_b
 
     # Case C: Indirect visual files — one written BEFORE last_image_inspection_ns
     # ([inspected]) and one written AFTER last_image_inspection_ns ([NOT visually inspected]),
@@ -1190,6 +1200,8 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
     finally:
         await sess_v.dispose()
 
-    assert "before.png (32 B) [inspected]" in seen_visual_prompt
+    assert "before.png (32 B)" in seen_visual_prompt
+    assert "before.png (32 B) [NOT" not in seen_visual_prompt
+    assert "[inspected]" not in seen_visual_prompt
     assert "after.png (32 B) [NOT visually inspected]" in seen_visual_prompt
     assert "explicit_zero.png (32 B) [NOT visually inspected]" in seen_visual_prompt

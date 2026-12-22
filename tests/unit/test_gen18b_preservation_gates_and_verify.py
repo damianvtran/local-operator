@@ -1015,7 +1015,8 @@ class TestPillar2BStep245Refinement:
         ],
     )
     def test_catches_play_zoom_and_coordinated_verb_pairs(self, sentence: str) -> None:
-        assert detect_skipped_verification_admissions(sentence) == [sentence]
+        # Gen 20B retired Pattern 1 prose-hedge disclaimers in favor of Stage 1 audit.
+        assert detect_skipped_verification_admissions(sentence) == []
 
     @pytest.mark.parametrize(
         "clean_sentence",
@@ -1644,9 +1645,7 @@ class TestPillar2CStep235PostMutationVerify:
                     "write", {"path": "app.py", "content": "x = 1\n"}, call_id="a-w1"
                 )
             if step_a == 10:
-                return _usage_text_turn(
-                    "Updated app.py. I haven't played or rendered the final cut."
-                )
+                return _usage_text_turn("Updated app.py and left the confirmation dialog open.")
             if step_a == 11:
                 return _usage_tool_turn(
                     "write", {"path": "app2.py", "content": "y = 2\n"}, call_id="a-w2"
@@ -1692,7 +1691,7 @@ class TestPillar2CStep235PostMutationVerify:
                     "write", {"path": "app.py", "content": "x = 1\n"}, call_id="b-w1"
                 )
             if step_b == 10:
-                return _usage_text_turn("Updated app.py. I didn't check the final output.")
+                return _usage_text_turn("Updated app.py and left the checkout dialog open.")
             if step_b <= 14:
                 # Requests 1..4 of Step 2.45 (4th request receives budget refusal; 5th stops).
                 return _usage_tool_turn(
