@@ -167,11 +167,12 @@ commands and the follow-up schedule, is in
 | [GHSA-q32x-jc47-67mm](https://github.com/damianvtran/local-operator/security/advisories/GHSA-q32x-jc47-67mm) | High | 2026-11-20 | 0.108.0 (desktop app 0.58.3) | [@mappygrid](https://github.com/mappygrid), [@cooliscool](https://github.com/cooliscool) |
 | [GHSA-p7wx-ww96-267m](https://github.com/damianvtran/local-operator/security/advisories/GHSA-p7wx-ww96-267m) | Medium | 2026-11-20 | browser extension 0.1.28 | [@mappygrid](https://github.com/mappygrid), [@cooliscool](https://github.com/cooliscool) |
 | [GHSA-qpfw-qw4q-544v](https://github.com/damianvtran/local-operator/security/advisories/GHSA-qpfw-qw4q-544v) | Low | 2026-11-20 | 0.108.0 | [@mappygrid](https://github.com/mappygrid), [@cooliscool](https://github.com/cooliscool) |
+| [GHSA-cfrm-77rq-mj57](https://github.com/damianvtran/local-operator/security/advisories/GHSA-cfrm-77rq-mj57) | High | 2026-12-22 | 0.130.9 | Local Operator maintainers |
 
-If you are on a version earlier than 0.108.0, upgrade:
+If you are on a version earlier than 0.130.9, upgrade:
 
 ```sh
-pip install --upgrade 'local-operator>=0.108.0'
+pip install --upgrade 'local-operator>=0.130.9'
 ```
 
 Browser-extension fixes arrive through the Chrome Web Store automatically.
