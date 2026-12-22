@@ -92,6 +92,29 @@ async def test_a_secret_is_caught_before_commit_and_before_push(repo: Path, tmp_
     ] * 2
 
 
+@pytest.mark.asyncio
+async def test_a_secret_is_caught_through_a_native_shell(repo: Path, tmp_path: Path) -> None:
+    """``cmd`` and PowerShell start the same ``git``, so the same scan applies."""
+    commits = [
+        ("cmd //c 'git commit -m x'", repo),
+        (f"cmd //c 'cd /d \"{repo}\" && git commit -m x'", tmp_path),
+        ("powershell -NoProfile -Command 'git commit -m x'", repo),
+        (f"pwsh -c 'Set-Location \"{repo}\"; git commit -m x'", tmp_path),
+        ("powershell -c '& git.exe commit -m x'", repo),
+    ]
+    (repo / "b.py").write_text("name = 'x'\n", encoding="utf-8")
+    _git(repo, "add", "b.py")
+    assert [_refused(await _check(command, cwd)) for command, cwd in commits] == [None] * 5
+    (repo / "b.py").write_text(f"token = '{_SECRET}'\n", encoding="utf-8")
+    _git(repo, "add", "b.py")
+    assert [_refused(await _check(command, cwd)) for command, cwd in commits] == [
+        PRE_PUSH_SECRET_LEAK_RULE
+    ] * 5
+    _git(repo, "commit", "-q", "-m", "x")
+    for command in ("cmd //c 'git push origin main'", "pwsh -c 'git push'"):
+        assert _refused(await _check(command, repo)) == PRE_PUSH_SECRET_LEAK_RULE, command
+
+
 def test_the_reader_keeps_its_cap_and_its_deadline(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -307,7 +307,7 @@ def _hook_commands(text: str) -> str:
 
 def _current_text(path: str) -> str | None:
     try:
-        with open(hostpath.native(path), encoding="utf-8", errors="replace") as handle:
+        with open(hostpath.reach(path), encoding="utf-8", errors="replace") as handle:
             return handle.read(_FACT_READ_BYTES)
     except (OSError, ValueError):
         return None

@@ -124,7 +124,7 @@ def test_no_guard_module_goes_around_the_boundary() -> None:
                 func, arg = node.func, ast.unparse(node.args[0])
                 if isinstance(func, ast.Name) and func.id == "open":
                     # ``/proc`` exists on Linux only, where both spellings are one.
-                    if not arg.startswith(("hostpath.native(", "'/proc/", "f'/proc/")) and (
+                    if not arg.startswith(("hostpath.reach(", "'/proc/", "f'/proc/")) and (
                         "proc_dir" not in arg
                     ):
                         wrong.append(f"{where} open({arg})")

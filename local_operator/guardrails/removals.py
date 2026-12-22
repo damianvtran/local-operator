@@ -340,7 +340,8 @@ def claim(observations: Iterable[Observation], *, state_root: Path | None = None
                 identity = (row_path, encode_stat(dev), encode_stat(ino), encode_stat(birth))
                 active = conn.execute(
                     "SELECT token, claim_group, pid FROM removal_claims AS active"
-                    " WHERE path=? AND dev=? AND ino=? AND birth=? AND NOT EXISTS"
+                    f" WHERE {prov._path_column(obs.path)}=? AND dev=? AND ino=? AND birth=?"
+                    " AND NOT EXISTS"
                     " (SELECT 1 FROM removed WHERE claim_group=active.claim_group)",
                     identity,
                 ).fetchall()
@@ -515,7 +516,7 @@ def history(path: str | Path, *, state_root: Path | None = None) -> list[dict[st
         for row in conn.execute(
             "SELECT path, removed_at, acting_session, subagent_label, creating_owner,"
             " dirty, untracked, guard_decision, source FROM removed"
-            " WHERE path IN (?, ?) ORDER BY id DESC",
+            f" WHERE {prov._path_column(target, real)} IN (?, ?) ORDER BY id DESC",
             (hostpath.native(target), hostpath.native(real)),
         ):
             entry = dict(row)

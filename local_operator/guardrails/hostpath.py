@@ -33,6 +33,13 @@ THE BOUNDARY.
   return Guard's, and whose filesystem calls reach the real file. So a call
   site written for POSIX is correct on Windows without knowing about it.
 
+NETWORK SHARES. Rating a command must not contact a host the command names: the
+lookup can stall for 20 s, and Windows offers the user's credentials to the
+server that answers. So the facade never opens a share unless this session
+already lives on it (:meth:`WindowsPaths.foreign`). Everything else on a share
+is text: ``exists`` says no, ``realpath`` resolves ``..`` alone, and a call that
+must open something raises :class:`OffHost`.
+
 INVARIANT: on macOS and Linux :data:`os` IS the standard module and the
 converters return their argument, so nothing here can change a verdict there.
 ``tests/unit/guardrails/test_windows_guard_paths.py`` pins that, the table
@@ -81,6 +88,8 @@ _NOT_ONE_PATH_RE = re.compile(r"['\"`\n\r;|&<>]")
 _EMBEDDED_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[A-Za-z]:(?=[\\/])|~(?=\\)|\\\\(?=[^\\\s'\"]))[^\s'\"`;|&<>(){}]*"
 )
+#: ``scheme://``. Two letters or more: ``C://x`` is a drive.
+_URL_RE = re.compile(r"\b([A-Za-z][\w+.-]+):/{2,}")
 _GLUED_DRIVE_RE = re.compile(r"([A-Za-z0-9])([A-Za-z]:[\\/])")
 #: How ``cmd`` and PowerShell, which bash can start, write the home directory.
 _NATIVE_HOME_RE = re.compile(r"%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?", re.IGNORECASE)
@@ -88,6 +97,10 @@ _NATIVE_HOME_RE = re.compile(r"%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?", 
 #: opted in to long paths. A guard that cannot stat a deep path must not
 #: conclude the path is absent.
 _LONG_PATH = 240
+
+
+class OffHost(PermissionError):
+    """A path on a network share Guard does not open; ``filename`` is its text."""
 
 
 class Anchored(NamedTuple):
@@ -104,6 +117,29 @@ class WindowsPaths:
 
     def __init__(self, raw: Any = _host_os) -> None:
         self.raw = raw
+        self._settled: set[str] = set()
+
+    # -- network shares -----------------------------------------------------
+    @staticmethod
+    def _share_of(text: str) -> str | None:
+        """The share an internal path is on, or None for a path on a drive."""
+        share = _UNC_INTERNAL_RE.match(text)
+        return None if share is None else share.group(0).casefold()
+
+    def settle(self, path: str) -> None:
+        """Record that this session works in ``path``, so its share may be opened."""
+        if (share := self._share_of(self.internal(path))) is not None:
+            self._settled.add(share)
+
+    def foreign(self, path: str) -> bool:
+        """Is ``path`` on a share this session does not already live on?"""
+        share = self._share_of(self.internal(path))
+        if share is None or share in self._settled:
+            return False
+        env = self.raw.environ
+        lived = [env.get(n) for n in ("USERPROFILE", "HOME", "LOCAL_OPERATOR_CONFIG_DIR")]
+        lived.append(self.raw.getcwd())
+        return share not in {self._share_of(self.internal(p)) for p in lived if p}
 
     # -- facts about the host ----------------------------------------------
     def _drive(self) -> str:
@@ -112,7 +148,9 @@ class WindowsPaths:
 
     def _is_this_host(self, server: str) -> bool:
         name = server.casefold()
-        return name in {"localhost", "127.0.0.1", "::1", "0--1.ipv6-literal.net", "."} or (
+        if re.fullmatch(r"127(?:\.\d{1,3}){3}", name):
+            return True  # all of 127/8 is this machine
+        return name in {"localhost", "::1", "0--1.ipv6-literal.net", "."} or (
             name == self.raw.environ.get("COMPUTERNAME", "").casefold() != ""
         )
 
@@ -265,17 +303,24 @@ class WindowsPaths:
             if part != "..":
                 here += f"/{part}"
                 continue
+            if self.foreign(here):
+                here = posixpath.dirname(here).rstrip("/")
+                continue
             found = self.native(here or f"/{self._drive()}")
             if not self.raw.path.isdir(found):
                 raise FileNotFoundError(errno.ENOENT, "a component before '..' is missing", text)
-            here = posixpath.dirname(self.internal(self.raw.path.realpath(found))).rstrip("/")
+            real = self.internal(self.raw.path.realpath(found)).rstrip("/")
+            here = posixpath.dirname(real).rstrip("/")
         return here or "/"
 
     def fs(self, path: Any) -> Any:
         """``path`` for a Win32 call: native, and past MAX_PATH extended."""
         if isinstance(path, (int, bytes)) or path is None:
             return path
-        text = self.native(self._landing(self.internal(self.raw.fspath(path))))
+        landed = self._landing(self.internal(self.raw.fspath(path)))
+        if self.foreign(landed):
+            raise OffHost(errno.EACCES, "Guard does not open this network share", landed)
+        text = self.native(landed)
         if len(text) < _LONG_PATH or text.startswith("\\\\?\\"):
             return text
         if ".." in text.split("\\") or not re.match(r"[A-Z]:\\|\\\\", text):
@@ -421,18 +466,25 @@ class _WindowsPathModule:
             return "/" if text else self._host.internal(self._raw.realpath("", strict=strict))
         try:
             native = self._host.fs(text)
+        except OffHost as exc:
+            if strict:
+                raise
+            return exc.filename
         except FileNotFoundError:
             if strict:
                 raise
             native = self._host.native(text)
-        return self._host.internal(self._raw.realpath(native, strict=strict))
+        real = self._host.internal(self._raw.realpath(native, strict=strict))
+        # A mapped drive or an existing link led there, so it is open already.
+        self._host.settle(real)
+        return real
 
     def _probe(self, name: str, path: Any) -> bool:
         if not isinstance(path, (int, bytes)) and self._text(path) in ("/", UNC_ROOT):
             return name not in ("isfile", "islink", "isjunction")
         try:
             return getattr(self._raw, name)(self._host.fs(path))
-        except FileNotFoundError:
+        except (FileNotFoundError, OffHost):
             return False
 
     def exists(self, path: Any) -> bool:
@@ -578,6 +630,30 @@ def native(path: str) -> str:
     return path if _HOST is None else _HOST.native(path)
 
 
+def settled(path: str) -> str:
+    """:func:`internal` for a directory this session already works in.
+
+    Only for what the harness or the user's settings chose. A path the command
+    names must not come through here: it would allow opening that share.
+    """
+    if _HOST is None:
+        return path
+    _HOST.settle(path)
+    return _HOST.internal(path)
+
+
+def foreign(path: str) -> bool:
+    """Is ``path`` on a network share Guard will not open to look?"""
+    return _HOST is not None and _HOST.foreign(path)
+
+
+def reach(path: str) -> str:
+    """:func:`native` for a call that will OPEN ``path``: ``open``, ``git -C``."""
+    if foreign(path):
+        raise OffHost(errno.EACCES, "Guard does not open this network share", internal(path))
+    return native(path)
+
+
 def active() -> bool:
     """Is this a host whose own path spelling differs from Guard's?"""
     return _HOST is not None
@@ -586,6 +662,27 @@ def active() -> bool:
 def host_file(path: str | _host_os.PathLike[str]) -> Path:
     """``path`` as a :class:`~pathlib.Path` the host's own calls accept."""
     return Path(native(_host_os.fspath(path)))
+
+
+def on_share(path: str) -> bool:
+    """Is ``path`` on a network share, this session's own included?"""
+    return _HOST is not None and _HOST._share_of(_HOST.internal(path)) is not None
+
+
+#: One of Guard's own paths inside a message. ``cmd /c rd`` and ``s/a/b/`` are not.
+_SHOWN_RE = re.compile(
+    r"(?<![\w.:/\\~$%*?\[\]-])/(?:unc/[^/\s'\"`;,()]+(?=/)|[a-z](?=/))[^\s'\"`;|&<>(),]*"
+)
+
+
+def shown(text: str) -> str:
+    """``text`` for a person or the model: every path as Windows spells it.
+
+    Applied where a message leaves Guard, so no rule has to remember it.
+    """
+    if _HOST is None:
+        return text
+    return _SHOWN_RE.sub(lambda match: native(match.group(0)), text)
 
 
 def prose(text: str) -> str:
@@ -635,6 +732,8 @@ def mention_texts(text: str) -> tuple[str, ...]:
     """
     if _HOST is None:
         return (text,)
+    # ``https://host/a`` is no path, but ``//host/a`` inside it is a share.
+    text = _URL_RE.sub(r"\1:///", text)
     anchored = _HOST.mentions(text)
     # ``-oC:/x`` and ``of=C:/x``: an option's value starts without a boundary.
     glued = _GLUED_DRIVE_RE.sub(r"\1 \2", text)
@@ -733,6 +832,8 @@ def environment(env: Mapping[str, str]) -> Mapping[str, str]:
             continue
         found = _HOST.anchor(value)
         out[name] = value if found is None else found.text
+        if name.upper() in ("HOME", "USERPROFILE", "LOCAL_OPERATOR_CONFIG_DIR"):
+            settled(value)
     if not out.get("HOME"):
         out["HOME"] = internal(env.get("USERPROFILE") or _HOST.raw.path.expanduser("~"))
     return out
@@ -744,6 +845,8 @@ class _GuardEnvironment(dict[str, str]):
 
 def glob(pattern: str, *, recursive: bool = False) -> list[str]:
     """``glob.glob`` for a pattern in either spelling, matches in Guard's."""
+    if foreign(pattern):
+        return []
     return [internal(match) for match in _glob.glob(native(pattern), recursive=recursive)]
 
 

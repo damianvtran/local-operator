@@ -113,7 +113,7 @@ _OUTPUT_REDACTOR: ContextVar[Callable[[str], str] | None] = ContextVar(
 
 
 def _home(env: Mapping[str, str]) -> str:
-    return hostpath.internal(env.get("HOME") or os.path.expanduser("~"))
+    return hostpath.settled(env.get("HOME") or os.path.expanduser("~"))
 
 
 def credential_path_masks(env: Mapping[str, str]) -> list[tuple[re.Pattern[str], str]]:
@@ -361,7 +361,7 @@ def read_settings(
     # restart, since boot-time contents are never attributed).
     rules_dirs: tuple[Path, ...] = (default_rules,)
     if isinstance(rules_raw, str) and rules_raw:
-        extra = hostpath.host_file(os.path.expanduser(rules_raw))
+        extra = hostpath.host_file(hostpath.settled(os.path.expanduser(rules_raw)))
         if extra != default_rules:
             rules_dirs = (default_rules, extra)
     return GuardSettings(
@@ -419,7 +419,7 @@ class CallContext:
         for name in ("cwd", "scratchpad"):
             value = getattr(self, name)
             if value:
-                object.__setattr__(self, name, hostpath.internal(value))
+                object.__setattr__(self, name, hostpath.settled(value))
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -512,10 +512,13 @@ def _targets_text(
                 "variable; value masked)"
             )
         else:
-            parts.append(f"{t.shown or _review_path(t)} ({t.reason})")
+            label = t.shown or _review_path(t)
+            # Whole, so a name with a blank in it is converted whole too.
+            label = hostpath.native(label) if label == t.path else label
+            parts.append(f"{label} ({t.reason})")
     if len(flagged) > 6:
         parts.append(f"… and {len(flagged) - 6} more")
-    return ("; ".join(parts) or "an unresolvable target") + _cleared_text(verdict)
+    return hostpath.shown(("; ".join(parts) or "an unresolvable target") + _cleared_text(verdict))
 
 
 def _cleared_text(verdict: Verdict) -> str:
@@ -3835,11 +3838,11 @@ async def check_tool_call(
             system1=_PrivateSystem1(system1) if system1 is not None else None,
         )
         if outcome is not None:
-            outcome.text = _safe_text(outcome.text)
+            outcome.text = _safe_text(hostpath.shown(outcome.text))
             if outcome.blocked:
                 outcome.text = stamp_guard_version(outcome.text)
             outcome.rule = _safe_text(outcome.rule)
-            outcome.warnings = [_safe_text(warning) for warning in outcome.warnings]
+            outcome.warnings = [_safe_text(hostpath.shown(w)) for w in outcome.warnings]
         return outcome
     except Exception as exc:
         # Secret-safe diagnostic: log ONLY exception class, rule/tool name, and

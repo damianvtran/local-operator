@@ -12,11 +12,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from local_operator.guardrails import classify, hostpath, provenance
+from local_operator.guardrails import classify, git_secrets, hostpath, provenance
 from tests.unit.guardrails import windows_host as wh
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="real Windows paths and bash")
@@ -207,3 +208,60 @@ def test_which_scripts_move_the_shell_that_runs_them(home: str) -> None:
     assert moved(f"{policy} './move.ps1; (Get-Location).Path'")
     assert not moved(f"{policy} './move.bat; (Get-Location).Path'")
     assert moved("cmd //c 'call move.bat & cd'")
+
+
+@pytest.mark.parametrize("command", wh.REVIEWED)
+def test_a_reviewed_bypass_ranks_as_bash_does(home: str, command: str) -> None:
+    assert wh.verdict(command.replace("{H}", home), home).risk.name == wh.REVIEWED[command]
+
+
+def test_everyday_development_stays_low(home: str) -> None:
+    ranks = {c: wh.verdict(c, home).risk.name for c in wh.DEVELOPMENT}
+    assert {c: rank for c, rank in ranks.items() if rank != "LOW"} == {}
+    assert {wh.verdict(c, home).risk.name for c in wh.DEVELOPMENT_UNRESOLVED} == {"HIGH"}
+
+
+#: Overwrites the first version missed, each aimed at ``victim.txt``.
+_OVERWRITES = [
+    "cmd //c 'copy /y nul victim.txt'",
+    "cmd //c 'del /s /q victim.*'",
+    "powershell -NoProfile -c 'New-Item -Path victim.txt -ItemType File -Force'",
+    "powershell -NoProfile -c '\"y\" | Tee-Object -FilePath victim.txt'",
+    "powershell -NoProfile -c 'Get-Process | Export-Csv victim.txt'",
+    "powershell -NoProfile -c '$p = @{ Path = \"victim.txt\" }; Remove-Item @p'",
+    "cmd //c 'if exist victim.txt @del /q victim.txt'",
+]
+
+
+@pytest.mark.parametrize("command", _OVERWRITES)
+def test_a_reviewed_form_really_destroys_the_file(home: str, command: str) -> None:
+    victim = Path(home, "work", "proj", "victim.txt")
+    victim.write_text("precious")
+    ran = _bash(command, home)
+    assert not victim.exists() or b"precious" not in victim.read_bytes(), ran.stderr
+
+
+@pytest.mark.parametrize("command", wh.REMOTE)
+def test_rating_does_not_wait_for_a_server(home: str, command: str) -> None:
+    """Opening a share on an address nobody answers takes Windows some 20 s."""
+    command = command.replace("server.example", "192.0.2.1")
+    started = time.monotonic()
+    wh.verdict(command, home)
+    git_secrets.check_git_secret_leak(command, cwd=home + "\\work\\proj", env={"HOME": home})
+    assert time.monotonic() - started < 5
+
+
+def test_a_gitfile_replaced_after_the_row_is_not_the_recorded_one(home: str) -> None:
+    tree = Path(home, "work", "tree")
+    tree.mkdir()
+    gitfile = tree / ".git"
+    gitfile.write_text("gitdir: elsewhere\n")
+    st = gitfile.stat()
+    row = provenance.CreationRecord(
+        str(tree), st.st_dev, st.st_ino, time.time(), wh.SID, "worktree", "", None
+    )
+    assert provenance._gitfile_predates_row(row, str(gitfile), gitfile.stat())
+    time.sleep(0.05)  # past one tick of the coarse clock
+    gitfile.unlink()
+    gitfile.write_text("gitdir: elsewhere\n")
+    assert not provenance._gitfile_predates_row(row, str(gitfile), gitfile.stat())

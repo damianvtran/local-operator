@@ -2419,6 +2419,8 @@ class Resolution:
 
 
 #: Interpreters whose first positional word is a script FILE they run.
+#: ``py -3``, ``py -3.12``, ``py -3-64``, ``py -V:3.13``: which Python to start.
+_PY_LAUNCHER_VERSION_RE = re.compile(r"-(?:\d[\d.]*(?:-(?:32|64|arm64))?|V:\S+)")
 _INTERPRETER_RE = re.compile(r"(?:node|python(?:3(?:\.\d+)?)?)")
 #: An option naming an output: ``-o``, ``--out``, ``--output``, ``--outfile``,
 #: ``--write``, ``--write-to``… alone (value in the next word) or glued, and
@@ -2856,6 +2858,12 @@ def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
         if not words:
             return words, stdin_fed
         name = hostpath.program_name(words[0].text)
+        if name == "py" and hostpath.active():
+            # The Python launcher every Windows install puts on PATH. Elsewhere
+            # ``py`` is whatever the user called that, so it stays unknown.
+            version = len(words) > 1 and _PY_LAUNCHER_VERSION_RE.fullmatch(words[1].text)
+            words = [dataclasses.replace(words[0], text="python3"), *words[2 if version else 1 :]]
+            return words, stdin_fed
         if name not in WRAPPER_WORDS and name not in _EXTRA_WRAPPERS:
             return words, stdin_fed
         if name == "xargs":
@@ -7788,6 +7796,9 @@ class _Walker:
             script, unresolved = native_shell.translate(
                 text, powershell=shell != "cmd", cwd=self.state.cwd, start_in=run.start_in
             )
+            if any(w.opaque for w in args) and native_shell.DELETE_WORD_RE.search(segment):
+                # As for ``bash -c "$(cat …)"``. What can be read is still walked.
+                unresolved = unresolved or f"{shell} with an unresolvable script"
             if stdin_fed and native_shell.DELETE_WORD_RE.search(text):
                 unresolved = unresolved or f"{shell} deletes what xargs feeds it (not resolved)"
             if unresolved:

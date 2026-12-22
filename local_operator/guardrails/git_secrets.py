@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import redaction_shapes
-from local_operator.guardrails import hostpath
+from local_operator.guardrails import hostpath, native_shell
 from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
 from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
@@ -665,6 +665,19 @@ def _extract_git_actions(
         if not program:
             continue
 
+        native = native_shell.shell_name(hostpath.program_name(program))
+        if native is not None:
+            run = native_shell.command_text(native, [_unquote(t) for t in _words(rest)])
+            script = native_shell.translate(
+                run.text or "", powershell=native != "cmd", cwd=cur_dir, start_in=run.start_in
+            ).script
+            actions.extend(
+                _extract_git_actions(
+                    script, cur_dir, home, depth=depth + 1, _init_dirs=pending_init_dirs
+                )
+            )
+            continue
+
         if program in ("cd", "pushd"):
             tokens = _words(rest)
             target_tok: str | None = None
@@ -960,7 +973,7 @@ def _run_git(
     ``MAX_DIFF_BYTES`` so security-sensitive set-exclusion callers never act on
     an incomplete result.
     """
-    if not os.path.isdir(cwd):
+    if not os.path.isdir(cwd) or any(hostpath.foreign(p) for p in (git_dir, work_tree) if p):
         return None
     cmd = [
         "git",
@@ -974,9 +987,9 @@ def _run_git(
         "diff.noprefix=false",
     ]
     if git_dir:
-        cmd.extend(["--git-dir", hostpath.native(git_dir)])
+        cmd.extend(["--git-dir", hostpath.reach(git_dir)])
     if work_tree:
-        cmd.extend(["--work-tree", hostpath.native(work_tree)])
+        cmd.extend(["--work-tree", hostpath.reach(work_tree)])
     cmd.extend(args)
 
     sub_env = dict(os.environ)
@@ -991,7 +1004,7 @@ def _run_git(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=hostpath.native(cwd),
+            cwd=hostpath.reach(cwd),
             env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1216,6 +1229,8 @@ def _scan_worktree_file(
 
     if budget[0] <= 0:
         return
+    if hostpath.foreign(os.path.join(base_dir, rel_path)):
+        return
     full = hostpath.host_file(os.path.join(base_dir, rel_path))
     try:
         if not full.is_file() or full.is_symlink():
@@ -1364,7 +1379,7 @@ def _load_gitignore_rules(dir_path: str, real_root: str) -> list[_GitignoreRule]
             return []
         if not _is_within_root(gi_path, real_root):
             return []
-        with open(hostpath.native(gi_path), "rb") as fh:
+        with open(hostpath.reach(gi_path), "rb") as fh:
             raw = fh.read(_MAX_GITIGNORE_BYTES)
     except OSError:
         return []
@@ -1599,6 +1614,8 @@ def _expand_uninitialized_pathspec(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-") or limit <= 0:
         return []
+    if hostpath.foreign(os.path.join(base_dir, spec)):
+        return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
     if has_glob:
@@ -1739,6 +1756,8 @@ def _expand_pathspec_targets(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-"):
         return []
+    if hostpath.foreign(os.path.join(base_dir, spec)):
+        return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
     if has_glob:
@@ -1854,7 +1873,7 @@ def _read_remote_merge_parents(
         return []
     mh_path = mh_rel if os.path.isabs(mh_rel) else os.path.join(effective_cwd, mh_rel)
     try:
-        with open(hostpath.native(mh_path), encoding="utf-8", errors="replace") as fh:
+        with open(hostpath.reach(mh_path), encoding="utf-8", errors="replace") as fh:
             raw_lines = fh.read(_REMOTE_MERGE_MAX_PARENTS * 128).splitlines()[
                 :_REMOTE_MERGE_MAX_PARENTS
             ]
@@ -2475,7 +2494,7 @@ def check_git_secret_leak(
     # Bash runs the command, so ``/c/repo``, ``C:/repo`` and ``C:\\repo`` must all
     # reach the repository: one Guard cannot find is one it does not scan.
     home = hostpath.environment(env).get("HOME") if env else None
-    cwd = hostpath.internal(cwd)
+    cwd = hostpath.settled(cwd)
     actions = _extract_git_actions(command, cwd, home)
     if not actions:
         return None

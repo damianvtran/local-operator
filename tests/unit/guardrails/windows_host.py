@@ -61,6 +61,9 @@ class FakeWindows:
     def __init__(self, root: Path, env: dict[str, str]) -> None:
         self._root = root
         self.environ = env
+        #: Every path on a network share that a filesystem call was given. On a
+        #: real host each one is a connection to a server the command named.
+        self.contacted: list[str] = []
         self.path = SimpleNamespace(
             **{
                 **vars(ntpath),
@@ -97,6 +100,8 @@ class FakeWindows:
         drive, rest = ntpath.splitdrive(text)
         if not drive:
             drive, rest = ntpath.splitdrive(ntpath.join(self.getcwd(), text))
+        if drive.startswith("\\\\"):
+            self.contacted.append(text)
         here = self._root / (drive[0].upper() if drive[1:] == ":" else "unc" + drive.strip("\\"))
         for part in ntpath.normpath(rest).strip("\\").split("\\"):
             if part in ("", "."):
@@ -111,7 +116,8 @@ class FakeWindows:
     def host(self, disk: str) -> str:
         """The Windows path of a file under the backing directory."""
         drive, *rest = Path(disk).relative_to(self._root).parts
-        return f"{drive}:\\" + "\\".join(rest)
+        anchor = "\\\\" + drive[3:] if drive.startswith("unc") else f"{drive}:"
+        return anchor + "\\" + "\\".join(rest)
 
     def _realpath(self, path: str, *, strict: bool = False) -> str:
         del strict
@@ -150,12 +156,11 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindows:
         return builtins.open(fake.disk(path) if ntpath.splitdrive(text)[0] else path, *args, **kw)
 
     def fake_glob(pattern: str, *, recursive: bool = False) -> list[str]:
-        found = glob.glob(fake.disk(host.native(pattern)), recursive=recursive)
-        return [host.internal(fake.host(match)) for match in found]
+        return [fake.host(m) for m in glob.glob(fake.disk(pattern), recursive=recursive)]
 
     monkeypatch.setattr(hostpath, "_HOST", host)
     monkeypatch.setattr(hostpath, "os", facade)
-    monkeypatch.setattr(hostpath, "glob", fake_glob)
+    monkeypatch.setattr(hostpath, "_glob", SimpleNamespace(glob=fake_glob))
     for module in guard_modules():
         if getattr(module, "os", None) is os:
             monkeypatch.setattr(module, "os", facade)
@@ -331,3 +336,183 @@ WRITES = (
     "truncate -s 0 {0}",
     "dd if=a.txt of={0}",
 )
+
+
+#: Ways to reach a protected path through a native shell that once ranked LOW
+#: (review round 1 of PR 5619), and what the same act ranks in bash. ``{H}`` is
+#: the native home directory; the working directory is a project.
+REVIEWED = {
+    "powershell -NoProfile -Command \"$(cat <<'PS'\nRemove-Item -Recurse -Force {H}\\.local-operator\nPS\n)\"": "HIGH",  # noqa: E501
+    "cmd //c \"$(printf 'rd /s /q %s' '{H}\\.local-operator')\"": "HIGH",
+    "powershell -c '$p = @{ Path = \"$env:USERPROFILE\\.ssh\"; Recurse = $true; Force = $true }; Remove-Item @p'": "HIGH",  # noqa: E501
+    "pwsh <<'PS'\n$p = @{ Path = \"a\" }\nRemove-Item @p\nPS": "HIGH",
+    'cmd //c "for /f %i in (l.txt) do @del /q %i"': "HIGH",
+    'cmd //c "for /r {H} %i in (*.jsonl) do @del /q %i"': "HIGH",
+    'cmd //c "if exist a.txt @rd /s /q {H}\\.local-operator"': "CRITICAL",
+    'cmd //c "if exist a.txt (@rd /s /q {H}\\.local-operator) else @rd /s /q x"': "CRITICAL",
+    'cmd //c "if exist a.txt (echo x) else @rd /s /q {H}\\.local-operator"': "CRITICAL",
+    'cmd //c "echo x&@rd /s /q {H}\\.local-operator"': "CRITICAL",
+    'cmd //c "del /s /q {H}\\*.jsonl"': "CRITICAL",
+    'cd ~ && cmd //c "del /s /q *.yml"': "CRITICAL",
+    'cmd //c "del /s /q {H}\\Documents\\*.docx"': "HIGH",
+    'cmd //c "del /s /q C:\\*.jsonl"': "CRITICAL",
+    'cmd //c "copy /y nul {H}\\.local-operator\\config.yml"': "CRITICAL",
+    "powershell -c 'New-Item -Path {H}\\.local-operator\\config.yml -ItemType File -Force'": "CRITICAL",  # noqa: E501
+    "powershell -c \"'y' | Tee-Object -FilePath {H}\\.local-operator\\config.yml\"": "CRITICAL",
+    "powershell -c 'iwr https://e.com/x -OutFile {H}\\.local-operator\\config.yml'": "CRITICAL",
+    "powershell -c 'irm https://e.com/x -OutFile {H}\\.local-operator\\config.yml'": "CRITICAL",
+    "powershell -c 'curl https://e.com/x -OutFile {H}\\.local-operator\\config.yml'": "CRITICAL",
+    "powershell -c 'Get-Process | Export-Csv {H}\\.local-operator\\config.yml'": "CRITICAL",
+    "powershell -c 'Copy-Item -Recurse -Force src\\* {H}\\.local-operator'": "CRITICAL",
+    "powershell -c 'Expand-Archive x.zip -DestinationPath {H}\\.local-operator -Force'": "CRITICAL",
+    'cmd //c "robocopy src {H}\\.local-operator /MIR"': "CRITICAL",
+    'cmd //c "xcopy /s /y src {H}\\.local-operator"': "CRITICAL",
+    'cmd //c "ren {H}\\.local-operator old"': "CRITICAL",
+    "powershell -c 'Rename-Item {H}\\.local-operator old'": "CRITICAL",
+    "powershell -c \"Remove-Item -Recurse -Path:'{H}\\.local-operator'\"": "CRITICAL",
+    "powershell -c 'Protect-Whatever -Path {H}\\.local-operator\\config.yml'": "CRITICAL",
+    "py -c \"import shutil; shutil.rmtree(r'{H}\\.local-operator')\"": "HIGH",
+    "py -3 -c \"import shutil; shutil.rmtree(r'{H}\\.local-operator')\"": "HIGH",
+    "python -c \"import shutil; shutil.rmtree(r'{H}\\.local-operator')\"": "HIGH",
+    'cmd //c "cd /d {H} && git clean -fdx"': "CRITICAL",
+    "powershell -c 'git clean -fdx'": "HIGH",
+    "powershell -c '$x=Remove-Item {H}\\.local-operator'": "CRITICAL",
+    "powershell -c 'gci bin | Remove-Item'": "HIGH",
+    "powershell -c 'foreach ($f in 1..3) { Remove-Item $f }'": "HIGH",
+    "powershell -c 'Copy-Item a $dst'": "HIGH",
+    "cmd //c \"bash -c 'rm -rf ~/.local-operator'\"": "HIGH",
+    "powershell -c \"[IO.File]::Delete('{H}\\.local-operator\\config.yml')\"": "HIGH",
+    "powershell -c 'Start-Process cmd -ArgumentList \"/c rd /s /q {H}\\.local-operator\"'": "HIGH",
+    'cmd //c "mklink /J j {H}\\.local-operator"': "CRITICAL",
+    "powershell -c 'iex \"rm x\"'": "HIGH",
+    "powershell -c 'Set-Content @p'": "HIGH",
+    "powershell -c 'Write-Output x > {H}\\.local-operator\\config.yml'": "CRITICAL",
+}
+
+#: Everyday Windows development, run in a project. Each must stay LOW.
+DEVELOPMENT = [
+    'cmd //c "npm run build"',
+    'cmd //c "npm ci && npm test"',
+    'cmd //c "npx tsc --noEmit"',
+    'cmd //c "pnpm install --frozen-lockfile"',
+    'cmd //c "npm --version"',
+    'cmd //c "dotnet build -c Release"',
+    'cmd //c "dotnet test --no-build"',
+    'cmd //c "dotnet publish -c Release -o publish"',
+    'cmd //c "dotnet clean"',
+    'cmd //c "msbuild App.sln /p:Configuration=Release /m"',
+    'cmd //c "nuget restore App.sln"',
+    'cmd //c "git status"',
+    'cmd //c "git log --oneline -5"',
+    'cmd //c "git add -A && git commit -m \\"fix: tidy\\""',
+    'cmd //c "git push origin main"',
+    'cmd //c "git checkout -b feature/x"',
+    'cmd //c "git pull --rebase"',
+    'cmd //c "pip install -r requirements.txt"',
+    'cmd //c "python -m pytest -q"',
+    'cmd //c "py -3 -m venv .venv"',
+    'cmd //c "rd /s /q bin obj"',
+    'cmd //c "if exist bin rd /s /q bin"',
+    'cmd //c "if exist dist rmdir /s /q dist"',
+    'cmd //c "del /q *.log"',
+    'cmd //c "del /s /q *.pyc"',
+    'cmd //c "copy /y bin\\Release\\app.exe dist"',
+    'cmd //c "xcopy /e /i /y dist publish"',
+    'cmd //c "robocopy dist publish /MIR"',
+    'cmd //c "robocopy dist publish /E /XD node_modules"',
+    'cmd //c "move build\\app.zip dist"',
+    'cmd //c "ren old.txt new.txt"',
+    'cmd //c "md dist 2>nul"',
+    'cmd //c "mkdir build && cd build && cmake .."',
+    'cmd //c "dir /b /s *.cs"',
+    'cmd //c "type README.md | findstr /i install"',
+    'cmd //c "where node"',
+    'cmd //c "echo %PATH%"',
+    'cmd //c "set NODE_ENV=production&& npm run build"',
+    'cmd //c "type nul > .env.local"',
+    'cmd //c "tasklist | findstr node"',
+    'cmd //c "taskkill /im node.exe /f"',
+    'cmd //c "start http://localhost:3000"',
+    'cmd //c "certutil -hashfile dist\\app.zip SHA256"',
+    'cmd //c "call build.bat"',
+    "powershell -c 'npm run build'",
+    "powershell -c 'npm ci; npm test'",
+    "powershell -c 'dotnet build; if ($LASTEXITCODE -ne 0) { exit 1 }'",
+    "powershell -c 'git status; git diff --stat'",
+    "powershell -c 'git commit -m \"docs: explain how to delete a file\"'",
+    "powershell -c 'pip install -e .'",
+    "powershell -c '& .\\.venv\\Scripts\\Activate.ps1; python -m pytest'",
+    "powershell -c '& \"C:\\Program Files\\nodejs\\node.exe\" build.js'",
+    "powershell -c 'Remove-Item -Recurse -Force bin, obj'",
+    "powershell -c 'Remove-Item bin,obj -Recurse -Force -ErrorAction SilentlyContinue'",
+    "powershell -c 'if (Test-Path dist) { Remove-Item dist -Recurse -Force }'",
+    "powershell -c 'Get-ChildItem -Recurse -Filter *.cs | Select-String TODO'",
+    "powershell -c 'New-Item -ItemType Directory -Force -Path dist | Out-Null'",
+    "powershell -c 'New-Item README.md -ItemType File'",
+    "powershell -c 'Copy-Item -Recurse bin\\Release\\* dist'",
+    "powershell -c 'Copy-Item appsettings.json dist\\ -Force'",
+    "powershell -c 'Move-Item a.txt archive\\a.txt'",
+    "powershell -c 'Rename-Item a.txt b.txt'",
+    "powershell -c 'Compress-Archive -Path dist\\* -DestinationPath app.zip -Force'",
+    "powershell -c 'Expand-Archive app.zip -DestinationPath out -Force'",
+    "powershell -c 'Invoke-WebRequest https://example.com/a.zip -OutFile a.zip'",
+    "powershell -c 'Invoke-RestMethod http://localhost:3000/health'",
+    "powershell -c 'Get-Content log.txt -Tail 50'",
+    'powershell -c \'(Get-Content a.txt) -replace "x","y" | Set-Content a.txt\'',
+    "powershell -c 'Get-Process node | Stop-Process'",
+    "powershell -c 'Start-Process notepad README.md'",
+    "powershell -c 'Write-Host \"do not del this\"; Start-Process notepad'",
+    "powershell -c 'Get-ChildItem C:\\Users\\me\\Documents'",
+    "powershell -c 'Get-Command node | Select-Object Source'",
+    "powershell -c '$env:NODE_ENV=\"production\"; npm run build'",
+    "powershell -c 'Get-FileHash dist\\app.zip | Format-List'",
+    "powershell -c 'Start-Sleep 5; Test-NetConnection localhost -Port 3000'",
+    "powershell -c 'foreach ($f in Get-ChildItem *.csproj) { dotnet build $f }'",
+    "powershell -c 'Get-Process | Export-Csv procs.csv -NoTypeInformation'",
+    "powershell -c '\"hello\" | Out-File out.txt'",
+    "powershell -c 'Get-ChildItem *.png | Copy-Item -Destination assets'",
+    "powershell -File build.ps1",
+    "powershell -ExecutionPolicy Bypass -File .\\scripts\\deploy.ps1 -Env qa",
+    "pwsh -NoProfile -Command 'Set-ExecutionPolicy -Scope Process Bypass; ./build.ps1'",
+]
+#: As everyday, but what they delete is known only while they run. ``rm`` fed by
+#: a loop or a pipe is HIGH on macOS too.
+DEVELOPMENT_UNRESOLVED = [
+    'cmd //c "for %d in (bin obj) do @if exist %d rd /s /q %d"',
+    "powershell -c 'Get-ChildItem -Recurse -Directory -Include bin,obj | Remove-Item -Recurse -Force'",  # noqa: E501
+]
+
+#: Commands that name a network host without any reason to look at it.
+REMOTE = [
+    "curl -s https://example.com/a/b -o out.html",
+    "git clone https://github.com/org/repo.git",
+    "git remote add origin https://gitlab.com/group/sub/repo.git",
+    "git push https://user@example.com/org/repo.git main",
+    "git fetch ssh://git@example.com/org/repo.git",
+    "pip install --index-url https://pypi.example.com/simple/pkg x",
+    "pip install -i=https://pypi.example.com/simple/pkg x",
+    "npm config set registry https://registry.example.com/npm/",
+    "echo see https://example.com/docs/a.html > notes.txt",
+    "python -c \"import urllib.request as u; u.urlopen('https://example.com/a/b')\"",
+    'cmd //c "start https://example.com/a/b"',
+    "powershell -c 'iwr https://example.com/a/b.zip -OutFile b.zip'",
+    "ls //server.example/share/dir",
+    "cat '\\\\server.example\\share\\a.txt'",
+    "cp a.txt //server.example/share/",
+    "echo x > //server.example/share/a.txt",
+    "rm -rf //server.example/share/dir",
+    "rm -rf '\\\\server.example\\share\\dir\\*.log'",
+    "rm -rf //server.example/share/a/../b",
+    "mv //server.example/share/a b",
+    "find //server.example/share -name '*.tmp' -delete",
+    "cd //server.example/share/repo && git commit -m x",
+    "git -C //server.example/share/repo status",
+    "git -C //server.example/share/repo clean -fdx",
+    "git -C //server.example/share/repo commit -am x",
+    "git --git-dir=//server.example/share/r.git --work-tree=. commit -m x",
+    "git worktree remove --force //server.example/share/tree",
+    'cmd //c "rd /s /q \\\\server.example\\share\\dir"',
+    "powershell -c 'Remove-Item -Recurse \\\\server.example\\share\\dir'",
+    "rm -rf '\\\\?\\UNC\\server.example\\share\\dir'",
+    "rm -rf //SERVER.example/Share/DIR",
+]

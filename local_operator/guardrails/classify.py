@@ -347,7 +347,7 @@ def _case_insensitive(probe: str) -> bool:
         if parts is None:
             break
         path = parts[0]
-    return sys.platform == "darwin"
+    return sys.platform == "darwin" or hostpath.active()
 
 
 def _under_evidence(path: str, root: str) -> bool:
@@ -1868,7 +1868,7 @@ def _tsbuildinfo_file(full: str) -> bool:
     try:
         if os.path.getsize(full) > 64 * 1024 * 1024:
             return False
-        with open(hostpath.native(full), "rb") as fh:
+        with open(hostpath.reach(full), "rb") as fh:
             data = json.loads(fh.read())
     except (OSError, ValueError, RecursionError, MemoryError):
         # #4550 R1-m2: deeply nested JSON raises RecursionError; hold, quietly.
@@ -1956,7 +1956,7 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
             return None
         try:
             listed = subprocess.run(
-                ["git", "-C", hostpath.native(repo), "worktree", "list", "--porcelain"],
+                ["git", "-C", hostpath.reach(repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1975,7 +1975,7 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
     try:
         if not stat.S_ISREG(os.lstat(marker).st_mode):
             return None
-        with open(hostpath.native(marker), encoding="utf-8") as fh:
+        with open(hostpath.reach(marker), encoding="utf-8") as fh:
             text = fh.read(4097)
     except (OSError, ValueError):
         return None
@@ -2282,8 +2282,8 @@ def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _Tra
     entry names are compared through the case/normalization-folding key.
     """
     env = _git_env()
-    common = hostpath.native(os.path.join(repo, ".git"))
     try:
+        common = hostpath.reach(os.path.join(repo, ".git"))
         refs = subprocess.run(
             ["git", "--git-dir", common, "for-each-ref", "--format=%(objectname)"],
             capture_output=True,
@@ -2812,7 +2812,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
     budget = min(900.0, 30.0 + len(files) * 0.03)
     try:
         hashed = subprocess.run(
-            ["git", "-C", hostpath.native(repo), "hash-object", "--no-filters", "--stdin-paths"],
+            ["git", "-C", hostpath.reach(repo), "hash-object", "--no-filters", "--stdin-paths"],
             input="\n".join(hostpath.native(name) for name in files) + "\n",
             capture_output=True,
             text=True,
@@ -2823,7 +2823,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         if hashed.returncode != 0 or len(oids) != len(files):
             return None
         checked = subprocess.run(
-            ["git", "-C", hostpath.native(repo), "cat-file", "--batch-check=%(objecttype)"],
+            ["git", "-C", hostpath.reach(repo), "cat-file", "--batch-check=%(objecttype)"],
             input="\n".join(oids) + "\n",
             capture_output=True,
             text=True,
@@ -5666,8 +5666,8 @@ def _classify_bash_text(
 ) -> Verdict:
     """The resolver's ranking of ``command`` (``classify_bash`` minus its final checks)."""
     env = hostpath.environment(env)
-    cwd = hostpath.internal(cwd) if cwd else cwd
-    scratchpad = hostpath.internal(scratchpad) if scratchpad else scratchpad
+    cwd = hostpath.settled(cwd) if cwd else cwd
+    scratchpad = hostpath.settled(scratchpad) if scratchpad else scratchpad
     home = env.get("HOME") or os.path.expanduser("~")
     # The process chdir()s to ``cwd`` as given, so a ``..`` in it lands
     # physically (``abspath`` would collapse it lexically, hence the plain
