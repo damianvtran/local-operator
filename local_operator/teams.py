@@ -2979,8 +2979,8 @@ def _backup_row_id(path: Path) -> str | None:
     match = re.fullmatch(r"\.([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.backup\..+", path.name)
     if match is None:
         return None
-    mode = path.lstat().st_mode
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+    info = path.lstat()
+    if stat_is_link(info) or not stat.S_ISDIR(info.st_mode):
         return None
     try:
         return validate_team_id(match.group(1))

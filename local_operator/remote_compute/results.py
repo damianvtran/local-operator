@@ -772,7 +772,7 @@ def _carries_link(root: Path) -> bool:
         return True
     for directory, subdirectories, files in os.walk(root, followlinks=False):
         for name in (*subdirectories, *files):
-            if (Path(directory) / name).is_symlink():
+            if is_link(Path(directory) / name):
                 return True
     return False
 

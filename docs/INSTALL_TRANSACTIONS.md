@@ -65,7 +65,7 @@ right before the first move. If the process is killed partway, `lop.cmd` stands 
 the command. A plain `lop` script does the same in Git Bash, which does not look for
 `.cmd` files. `scripts/install.ps1` starts with the same repair. pip and
 pipx have no such way back there, so `lop update` prints the command to run instead.
-Two cmd.exe limits apply while `lop.cmd` stands in: a quoted `"lop"` leaves `%~dp0` as the current folder and only prints the manual command, and PowerShell cuts a `.cmd` argument at an unquoted `&` with no space (so `lop update --check 'x&whoami'` runs `whoami`). Type plain `lop`, and pass such arguments in separate quotes.
+Two cmd.exe limits apply while `lop.cmd` stands in: a quoted `"lop"` leaves `%~dp0` as the current folder, so the repair does not run and only the printed manual command remains; and PowerShell hands an argument containing `&` to cmd, which cuts it there unless the `&` is surrounded by spaces (so `lop update --check 'x&whoami'` passes `x` and runs `whoami`). Type plain `lop` while a repair is pending.
 This census is **not** an exclusion protocol for a session becoming busy after
 it is sampled, nor a promise to discover an unregistered arbitrary profile.
 Immutable generations do NOT take this gate at all: a promotion lands in its own

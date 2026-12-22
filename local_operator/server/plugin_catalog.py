@@ -297,7 +297,7 @@ def install_desktop_plugin(plugin_id: str, cwd: str, config_root: Path) -> Deskt
     with mcp_config_write_transaction(store.config_root):
         # The discovery read is deliberately tolerant. A mutation must not
         # treat a damaged or linked state file as permission to replace it.
-        if is_link(store.state_path) or (store.config_root / "mcp.json").is_symlink():
+        if is_link(store.state_path) or is_link(store.config_root / "mcp.json"):
             raise MCPRefusal("write_failed")
         try:
             state = PluginsState.model_validate_json(store.state_path.read_bytes())

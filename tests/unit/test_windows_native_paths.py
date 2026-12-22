@@ -324,36 +324,13 @@ def test_an_open_access_list_is_refused_and_an_inherited_private_one_is_not() ->
 
 
 @pytest.mark.skipif(not WINDOWS, reason="directory sharing handles are Windows-only")
-def test_a_held_folder_cannot_be_swapped_or_attribute_written(tmp_path: Path) -> None:
-    """Without write sharing, Windows refuses both a swap and FILE_WRITE_ATTRIBUTES."""
-    import ctypes
-
+def test_a_pinned_folder_cannot_be_renamed_while_held(tmp_path: Path) -> None:
+    """A held folder is not renamed until the holder lets go."""
     from local_operator.network import _windows_files
 
     folder, moved = tmp_path / "held", tmp_path / "moved"
     folder.mkdir()
-    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    ]
-    kernel.CreateFileW.restype = ctypes.c_void_p
     with _windows_files.held_directory(folder):
         with pytest.raises(PermissionError):
-            kernel.CreateFileW(
-                str(folder),
-                0x100,  # FILE_WRITE_ATTRIBUTES
-                0x7,  # FILE_SHARE_READ | WRITE | DELETE
-                None,
-                3,  # OPEN_EXISTING
-                0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-                None,
-            )
-        with pytest.raises(PermissionError):
             os.replace(folder, moved)
-    os.replace(folder, moved)  # released: the same call now works
+    os.replace(folder, moved)

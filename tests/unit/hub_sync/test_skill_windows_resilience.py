@@ -1,12 +1,11 @@
 """Windows skill names and damage resilience: one record or program cannot break all skills."""
 
-import json
 import os
 from pathlib import Path
 
 import pytest
 
-from local_operator import atomic_files
+from local_operator import procstate
 from local_operator.hub_sync import skill_bundle, skill_storage
 from local_operator.hub_sync.identity import LinkError, LinkIdentity
 from local_operator.hub_sync.skill_document import (
@@ -91,7 +90,8 @@ def test_one_unreadable_record_does_not_block_every_skill(tmp_path: Path) -> Non
         payload={"adapter": "managed-skill", "local_alias": "../escape", "raw_before": None},
     )
     storage.recover()
-    assert journal.read(bad.operation_id).phase == "blocked"
+    record = journal.read(bad.operation_id)
+    assert record is not None and record.phase == "blocked"
     assert storage.author(good.name, _doc("# edited\n"), good.fingerprint).changed
 
 
@@ -142,13 +142,11 @@ def test_a_busy_new_copy_restores_the_old_folder_and_retries(tmp_path: Path, mon
 
 
 def test_a_short_hold_is_waited_out_and_the_edit_succeeds(tmp_path: Path, monkeypatch) -> None:
-    from local_operator import atomic_files
-
     storage = ManagedSkillStorage(tmp_path / "profile")
     first = _doc()
     storage.author(first.name, first, None)
     second = _doc("# second\n")
-    monkeypatch.setattr(atomic_files.procstate, "is_windows", lambda: True)
+    monkeypatch.setattr(procstate, "is_windows", lambda: True)
     real_replace = os.replace
     holds = {"left": 2}
 

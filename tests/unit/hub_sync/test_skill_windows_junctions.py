@@ -6,12 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.hub_sync import skill_storage
 from local_operator.hub_sync.identity import LinkError, LinkIdentity
 from local_operator.hub_sync.provenance import make_record
 from local_operator.hub_sync.skill_document import SkillDocument, SkillValidationError
 from local_operator.hub_sync.skill_storage import ManagedSkillStorage
-from local_operator.hub_sync.transactions import TransactionJournal, TransactionError
+from local_operator.hub_sync.transactions import TransactionError
 
 from .test_skill_document import manifest
 
@@ -25,10 +24,9 @@ def _doc(body: str = "# Body\n") -> SkillDocument:
 
 
 def _junction(link: Path, target: Path) -> None:
-    import _winapi
-
     link.parent.mkdir(parents=True, exist_ok=True)
-    _winapi.CreateJunction(str(target), str(link))
+    create = getattr(__import__("_winapi"), "CreateJunction")
+    create(str(target), str(link))
 
 
 def _linked(tmp_path: Path):
@@ -51,7 +49,8 @@ def _linked(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "where", ["root", "alias", "inside", "hub", "staging", "backups", "transactions", "leases"]
+    "where",
+    ["root", "alias", "inside", "hub", "staging", "backups", "transactions", "transaction-leases"],
 )
 def test_a_junction_never_redirects_a_skill_write(tmp_path: Path, where: str) -> None:
     outside = tmp_path / "outside"
@@ -87,13 +86,13 @@ def test_a_junction_never_redirects_a_skill_write(tmp_path: Path, where: str) ->
     assert sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*")) == before
 
 
-@pytest.mark.parametrize("operation", ["remove", "unpull", "backups"])
-def test_remove_and_unpull_refuse_a_junction_folder(tmp_path: Path, operation: str) -> None:
+@pytest.mark.parametrize("variant", ["local-cleanup", "linked-cleanup", "backup-folder"])
+def test_cleanup_refuses_a_linked_skill_folder(tmp_path: Path, variant: str) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     config = tmp_path / "profile"
-    if operation == "backups":
-        storage, identity, _document = _linked(tmp_path)
+    if variant == "backup-folder":
+        storage, identity, document = _linked(tmp_path)
         backups = config / "hub" / "backups"
         if backups.exists():
             import shutil
@@ -102,40 +101,23 @@ def test_remove_and_unpull_refuse_a_junction_folder(tmp_path: Path, operation: s
         _junction(backups, outside)
         with pytest.raises((LinkError, OSError)):
             storage.unpull(identity.local_id)
-        assert storage.path(identity.local_alias).is_dir()
-    else:
+        assert storage.path(document.name).is_dir()
+    elif variant == "local-cleanup":
         storage = ManagedSkillStorage(config)
         document = _doc()
         storage.author(document.name, document, None)
-        if operation == "remove":
-            for child in storage.path(document.name).rglob("*"):
-                if child.is_file():
-                    child.unlink()
-            for child in sorted(storage.path(document.name).rglob("*"), reverse=True):
-                if child.is_dir():
-                    child.rmdir()
-            storage.path(document.name).rmdir()
-            _junction(storage.path(document.name), outside)
-            with pytest.raises(LinkError):
-                storage.remove_local(document.name)
-        else:
-            identity = LinkIdentity(
-                "skill",
-                "immutable-local",
-                "https://example.invalid/v1",
-                "org",
-                "tenant-1",
-                "remote",
-            )
-            baseline = replace(
-                make_record(
-                    "skill", identity.local_id, identity.hub_id, "tenant-1", document.to_json(), "pull"
-                ),
-                identity=identity,
-                local_alias=document.name,
-            )
-            storage.apply(identity, document.name, document, baseline, expected_fingerprint=None)
-            _junction(storage.path(document.name), outside)
-            with pytest.raises(LinkError):
-                storage.unpull(identity.local_id)
+        import shutil
+
+        shutil.rmtree(storage.path(document.name))
+        _junction(storage.path(document.name), outside)
+        with pytest.raises(LinkError):
+            storage.remove_local(document.name)
+    else:
+        storage, identity, document = _linked(tmp_path)
+        import shutil
+
+        shutil.rmtree(storage.path(document.name))
+        _junction(storage.path(document.name), outside)
+        with pytest.raises(LinkError):
+            storage.unpull(identity.local_id)
     assert list(outside.iterdir()) == []

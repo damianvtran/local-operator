@@ -1391,13 +1391,13 @@ class ManagedSkillStorage:
                 adapter = transaction.payload.get("adapter")
                 if adapter not in ("managed-skill", "managed-skill-adopt"):
                     continue
-                if not self._projection_supported():
-                    if adapter == "managed-skill-adopt":
-                        self._require_projection_support()
-                    self._require_projection_absent(
-                        validate_name(transaction.payload.get("local_alias"))
-                    )
                 try:
+                    if not self._projection_supported():
+                        if adapter == "managed-skill-adopt":
+                            self._require_projection_support()
+                        self._require_projection_absent(
+                            validate_name(transaction.payload.get("local_alias"))
+                        )
                     with self.journal.claim(transaction.operation_id) as claimed:
                         if claimed:
                             if adapter == "managed-skill-adopt":

@@ -2814,7 +2814,7 @@ def _apply_validated_plan(
                     attachments_root,
                     name,
                     facts=facts,
-                    is_link=name in source_links,
+                    link_member=name in source_links,
                     scope=scope,
                 )
                 justified[name] = declared
@@ -2826,7 +2826,7 @@ def _apply_validated_plan(
                 dest_dir,
                 attachments_root,
                 name,
-                is_link=name in source_links,
+                link_member=name in source_links,
                 scope=scope,
             )
             if actual != declared:
@@ -3085,7 +3085,7 @@ def _require_reported_member_unchanged(
     name: str,
     *,
     facts: tuple[int, int, int, int],
-    is_link: bool,
+    link_member: bool,
     scope: _WriteScope,
 ) -> None:
     """Refuse unless member ``name`` here is still the file the held report measured.
@@ -3110,7 +3110,7 @@ def _require_reported_member_unchanged(
     # A REFUSED PATH IS NOT AN ABSENT MEMBER. ``_assert_contained`` answers an escaping or
     # link-mediated path with ``unknown_item``, and that propagates unchanged: converting
     # it into "gone here" would hand the peer a retry it can never satisfy.
-    _assert_contained(scope, target, leaf_link=is_link)
+    _assert_contained(scope, target, leaf_link=link_member)
     try:
         current = os.lstat(target)
     except (FileNotFoundError, NotADirectoryError):
@@ -3132,7 +3132,7 @@ def _held_member_digest_now(
     attachments_root: Path,
     name: str,
     *,
-    is_link: bool,
+    link_member: bool,
     scope: _WriteScope,
 ) -> str:
     """The digest of one plan member as it exists here NOW, or ``""`` if it does not.
@@ -3156,8 +3156,8 @@ def _held_member_digest_now(
     # A REFUSED PATH IS NOT AN ABSENT MEMBER: ``_assert_contained`` raises
     # ``unknown_item`` for a name that escapes or is mediated by a link, and it has to
     # reach the caller as that refusal rather than as a retry.
-    _assert_contained(scope, target, leaf_link=is_link)
-    if is_link:
+    _assert_contained(scope, target, leaf_link=link_member)
+    if link_member:
         if not is_link(target):
             return ""
         try:

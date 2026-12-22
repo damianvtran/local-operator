@@ -798,7 +798,7 @@ def test_a_damaged_repair_still_says_what_to_run(machine: Machine, damage: str) 
     """The stand-in prints the manual command before it starts, whatever got damaged."""
     for shell in ("cmd", "powershell", "git-bash"):
         machine.reinstall()
-        machine.killed_update("old/bin/:2")
+        machine.killed_update("old/env:1")
         attempt = next((machine.stable / windows_install.WORK_DIRNAME).iterdir())
         code = attempt / "code"
         journal = attempt / "swap.json"
@@ -879,7 +879,7 @@ def test_a_file_held_at_the_first_move_is_waited_for(
     refused = []
 
     def briefly_held(source: Any, target: Any) -> None:
-        if not refused and "old/bin" in str(target):
+        if not refused and Path(target).parent.name == "bin":
             refused.append(True)
             raise PermissionError(13, "a file is held")
         return real(source, target)

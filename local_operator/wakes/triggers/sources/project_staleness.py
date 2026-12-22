@@ -42,7 +42,6 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from local_operator.atomic_files import is_link
 from local_operator.wakes import triggers as _triggers
 from local_operator.wakes.triggers import TriggerContext, TriggerInstance
 
@@ -151,6 +150,8 @@ def _read_rows(root: Path) -> list[dict[str, Any]]:
         # Absent store (never written) and unreadable store are both "no
         # candidates": harness-only installs pay one stat.
         return out
+    from local_operator.atomic_files import is_link
+
     ranked: list[tuple[int, str, Path]] = []
     for child in children:
         # The same neighbourhood rules ProjectRegistry._load applies: dot

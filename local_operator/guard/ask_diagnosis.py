@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from local_operator.asks import store as ask_store
+from local_operator.atomic_files import stat_is_link
 from local_operator.ecosystem_instructions import (
     ECOSYSTEM_INSTRUCTION_PATHS,
     ECOSYSTEM_INSTRUCTIONS_ENV,
@@ -841,7 +842,7 @@ def _read_safe_regular_bytes(
                 for part in rel.parts:
                     current = current / part
                     try:
-                        if stat.S_ISLNK(os.lstat(current).st_mode):
+                        if stat_is_link(os.lstat(current)):
                             return None
                     except OSError:
                         return None

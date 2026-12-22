@@ -185,9 +185,9 @@ def _leaf_fd(
 def held_directory(path: Path) -> Iterator[None]:
     """Hold ``path``, a real folder and no link, so another program can't swap it.
 
-    A read-access handle without write sharing is enough: Windows refuses another
-    program's rename or delete of the folder, and refuses even FILE_WRITE_ATTRIBUTES.
-    What a caller opens inside by path is then inside.
+    A read-access handle without write sharing makes Windows refuse another program's
+    rename or delete of the folder until this handle closes. What a caller opens
+    inside by path is then inside.
     """
     if not valid_component(path.name):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))

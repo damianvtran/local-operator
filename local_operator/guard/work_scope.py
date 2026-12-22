@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from local_operator.atomic_files import is_link
+
 from ._sqlite import open_store
 
 logger = logging.getLogger(__name__)
@@ -143,7 +145,7 @@ def handoff_lock(config_dir: Path | str, *, require_process: bool = False) -> It
     proc_lock = _process_lock(config_dir)
     with proc_lock:
         lock_file = _handoff_lock_path(config_dir)
-        if require_process and (not hasattr(os, "O_NOFOLLOW") or lock_file.parent.is_symlink()):
+        if require_process and (not hasattr(os, "O_NOFOLLOW") or is_link(lock_file.parent)):
             raise OSError("cannot verify handoff root")
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(lock_file.parent, 0o700)
@@ -310,7 +312,7 @@ def _load_verified_team_org_owners(
     owners: dict[str, str] = {}
     unreadable_ids: set[str] = set()
     directory = prov.baselines_dir(config_dir)
-    if directory.is_symlink():
+    if is_link(directory):
         return owners, unreadable_ids, True
     if not directory.exists():
         return owners, unreadable_ids, False
@@ -328,7 +330,7 @@ def _load_verified_team_org_owners(
         local_id = name[len("team-") : -len(".json")]
         if not local_id:
             continue
-        if path.is_symlink() or not path.is_file():
+        if is_link(path) or not path.is_file():
             unreadable_ids.add(local_id)
             continue
         try:

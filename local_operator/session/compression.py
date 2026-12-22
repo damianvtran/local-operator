@@ -204,8 +204,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 
-from local_operator.atomic_files import is_link
-
 try:  # PEP 784 — Python 3.14+. The only codec import that may be absent.
     # The 3.12/3.13 typeshed the repo type-checks against has no ``compression.zstd``
     # symbol; the branch is real and CI's 3.14 leg executes it.
@@ -2623,6 +2621,8 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
     # 3. Read-model files inside cache/transcript_index/read-models/<sid>/
     #    Keep ``.build.lock`` intact so concurrent read-model builders never hit
     #    an unlink-under-flock inode race (``index_read_model._try_build_flock``).
+    from local_operator.atomic_files import is_link
+
     rm_dir = index_dir / "read-models" / sid
     try:
         if rm_dir.is_dir() and not is_link(rm_dir):

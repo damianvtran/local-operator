@@ -434,7 +434,7 @@ def _stat_source(path: Path, name: str, *, executable_as_data: bool = False) -> 
     except OSError:
         raise _refuse("bundle-invalid", "source", f"cannot read source entry {name!r}") from None
     mode = info.st_mode
-    if stat.S_ISLNK(mode):
+    if stat_is_link(info):
         raise _refuse("bundle-invalid", "source", f"source entry {name!r} is a symlink")
     if stat.S_ISDIR(mode):
         raise _refuse("bundle-invalid", "source", f"source entry {name!r} changed while walking")

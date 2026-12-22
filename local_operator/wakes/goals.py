@@ -103,11 +103,13 @@ def backfill_goal_index(config_dir: Path) -> None:
     except OSError:
         return
     active_ids: set[str] = set()
+    from local_operator.atomic_files import is_link
+
     try:
         for goal_file in sessions_dir.glob(f"*/{GOAL_SIDECAR_NAME}"):
             session_dir = goal_file.parent
             sid = session_dir.name
-            if not _valid_goal_session_id(sid) or session_dir.is_symlink():
+            if not _valid_goal_session_id(sid) or is_link(session_dir):
                 continue
             record = read_goal_record(session_dir)
             if record and record.get("status") == "active":
@@ -240,12 +242,13 @@ def permits_wake(directory: Path, due: int) -> bool:
 
 def _candidate_row(directory: Path, index: Mapping[str, Any]) -> tuple[str, str, int] | None:
     """Evaluate one session directory against authoritative ``goal.json``."""
+    from local_operator.atomic_files import is_link
     from local_operator.resume import read_goal_record
     from local_operator.session.compression import has_transcript
     from local_operator.wakes.store import is_held
 
     entry = index.get(directory.name) or {}
-    if not isinstance(entry, dict) or is_held(entry) or directory.is_symlink():
+    if not isinstance(entry, dict) or is_held(entry) or is_link(directory):
         return None
     try:
         if (due := retry_at(directory)) is None or not has_transcript(directory):

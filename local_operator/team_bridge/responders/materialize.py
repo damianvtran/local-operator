@@ -44,6 +44,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from local_operator.atomic_files import is_link
+
 #: The one GitHub org whose repositories a responder may read (design §4).
 RADIENT_ORG = "radient-ml"
 
@@ -179,7 +181,7 @@ def materialize_repo(
     # a gitfile pointing elsewhere, would put a non-radient tree (say
     # ``~/minervaai/core``) into the run under a radient name, and the
     # attestation records only (entry, commit).
-    if clone.is_symlink() or (clone / ".git").is_symlink():
+    if is_link(clone) or is_link(clone / ".git"):
         raise MaterializeError(f"{clone} is a symlink; only a real clone is materialized")
     if not clone.is_dir():
         raise MaterializeError(f"no local clone of {entry} at {clone}")
@@ -195,7 +197,7 @@ def materialize_repo(
         if (clone / ".git" / redirect).exists():
             raise MaterializeError(f"{clone} redirects its repository through .git/{redirect}")
     dest = dest_root / name
-    if dest.exists() or dest.is_symlink():
+    if dest.exists() or is_link(dest):
         raise MaterializeError(f"{dest} already exists")
 
     commit = _git(
