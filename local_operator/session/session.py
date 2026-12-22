@@ -41056,6 +41056,26 @@ class Session:
             logger.debug("completion screenshot provider failed", exc_info=True)
         return None
 
+    @staticmethod
+    def _ledger_has_indirect_mutations(ledger: Any) -> bool:
+        """Return True when the turn ledger recorded mutations that may write untracked files.
+
+        Pure explicit file-mutation tools (``write``, ``edit``, etc.) already
+        record every exact path in ``explicit_mutated_files`` and never create
+        untracked indirect files; scoping delta scans to indirect mutations
+        (``bash``, ``eval``, background services, and GUI/desktop/browser
+        actions) avoids wasted I/O on pure ``write``/``edit`` turns and keeps
+        downstream Critic delta discovery intact.
+        """
+        explicit_flag = getattr(ledger, "has_indirect_mutations", None)
+        if isinstance(explicit_flag, bool):
+            return explicit_flag
+        return bool(
+            getattr(ledger, "mutating_commands", ())
+            or int(getattr(ledger, "gui_mutation_count", 0) or 0) > 0
+            or getattr(ledger, "has_gui_app_launch", False)
+        )
+
     async def _snapshot_turn_workspace_delta_cached(
         self,
         ledger: Any,
@@ -41064,15 +41084,15 @@ class Session:
     ) -> Any | None:
         """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35.
 
-        Triggers whenever ``(file_mutation_count > 0 or gui_mutations > 0)`` and
-        ``self._cwd`` is set so deliverables written indirectly by ``bash``/``eval``
-        scripts are discovered alongside GUI mutations, paying at most ONE
-        bounded off-loop scan per yield boundary.
+        Triggers only when indirect mutations occurred (``bash``/``eval``,
+        background services, or GUI/desktop/browser actions) and ``self._cwd``
+        is set so indirectly written deliverables are discovered without
+        scanning on pure ``write``/``edit`` turns, paying at most ONE bounded
+        off-loop scan per yield boundary.
         """
-        file_mutations = int(getattr(ledger, "file_mutation_count", 0) or 0)
-        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
-        if not ((file_mutations > 0 or gui_mutations > 0) and self._cwd):
+        if not (self._ledger_has_indirect_mutations(ledger) and self._cwd):
             return None
+        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
         watermark_key = (
             int(getattr(ledger, "mutation_count", 0) or 0),
             gui_mutations,
@@ -41159,7 +41179,7 @@ class Session:
         ):
             return []
 
-        if (file_mutation_count > 0 or gui_mutations > 0) and self._cwd:
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
             delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
             if delta is not None:
                 raw_candidates.extend(getattr(delta, "discovered_files", ()) or ())
@@ -41412,9 +41432,7 @@ class Session:
         explicit_set = set(explicit_files)
         secrets = self._verification_secrets()
         discovered_files: tuple[str, ...] = ()
-        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
-        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
-        if (file_mutation_count > 0 or gui_mutations > 0) and self._cwd:
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
             delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
             if delta is not None:
                 discovered_files = tuple(
@@ -41643,8 +41661,7 @@ class Session:
         )
         secrets = self._verification_secrets()
         discovered_files: tuple[str, ...] = ()
-        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
-        if (file_mutation_count > 0 or gui_mutations > 0) and self._cwd:
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
             delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
             if delta is not None:
                 discovered_files = tuple(

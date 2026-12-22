@@ -17,9 +17,10 @@ Tests:
       speaker-notes extraction, boilerplate scan, and protected notes under
       16 KiB truncation.
 - 1E: ``eval`` top-level ``await``, stripped ``eval_worker.py`` traceback frames,
-      cached ``/usr/bin/python3`` ``ModuleNotFoundError`` hint, 1-line first-call
-      dynamic capability note, and confinement-safe ``scratchpad://`` in ``grep``
-      and ``glob``.
+      cached ``/usr/bin/python3`` ``ModuleNotFoundError`` hint, char-neutral
+      ``build_eval_tool()`` description documenting top-level ``await`` without
+      polluting first-cell output, and confinement-safe ``scratchpad://`` in
+      ``grep`` and ``glob``.
 - 1F: OpenRouter ``anthropic/claude-sonnet-5.5`` ``cache_reads_price=0.10``
       override (first-party Anthropic ``0.20`` intact), retuned economic
       stale-frame flush (50 / 35k / 14.0), ``eval`` image reclamation, and
@@ -361,6 +362,131 @@ async def test_1a_indirect_bash_write_uses_single_cached_delta_scan_and_emits_bo
     assert tel["integrity_gate_triggered_count"] == 0
     assert tel["visual_gate_triggered"] is True
     assert tel["visual_gate_triggered_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_1a_pure_write_turn_skips_workspace_delta_scan_while_indirect_eval_runs_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pure ``write``/``edit`` turns already record every exact path in
+    ``explicit_mutated_files`` and must perform 0 ``snapshot_workspace_delta``
+    scans across Steps 2.25/2.30/2.35, whereas an indirect ``eval`` mutation
+    performs exactly 1 cached delta scan."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_1a_scope"))
+    from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+
+    # 1) Pure write turn -> 0 workspace delta scans.
+    ws_write = tmp_path / "ws_1a_write"
+    ws_write.mkdir()
+
+    async def write_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        p = ws_write / str(args["path"])
+        p.write_text(str(args["content"]), encoding="utf-8")
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="write",
+            content=[TextContent(text="ok")],
+        )
+
+    w_step = 0
+
+    def reply_write(_req: ChatRequest) -> list[Any]:
+        nonlocal w_step
+        w_step += 1
+        if w_step == 1:
+            return _tool_turn("write", {"path": "notes.txt", "content": "v1\n"}, call_id="w1")
+        if w_step == 2:
+            # Writing the same path twice still has 0 indirect mutations.
+            return _tool_turn("write", {"path": "notes.txt", "content": "v2\n"}, call_id="w2")
+        return _text_turn("Updated notes.txt.")
+
+    write_scans = 0
+    orig_snapshot = ExecutionArtifactLedger.snapshot_workspace_delta
+
+    def count_write_scans(self_ledger: ExecutionArtifactLedger, *a: Any, **kw: Any) -> Any:
+        nonlocal write_scans
+        write_scans += 1
+        return orig_snapshot(self_ledger, *a, **kw)
+
+    monkeypatch.setattr(ExecutionArtifactLedger, "snapshot_workspace_delta", count_write_scans)
+    sess_write = Session(
+        model=MODEL,
+        stream_fn=_ScopedStream(reply_write),
+        tools=[AgentTool(name="write", description="write", execute=write_exec)],
+        transcript=Transcript(tmp_path / "t_1a_write"),
+        cwd=str(ws_write),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_write.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_write.prompt("Update notes.txt twice.")
+    finally:
+        await sess_write.dispose()
+    assert write_scans == 0
+
+    # 2) Indirect eval mutation writing a PNG -> exactly 1 cached delta scan!
+    ws_eval = tmp_path / "ws_1a_eval"
+    ws_eval.mkdir()
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    async def eval_exec(
+        tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+    ) -> ToolResult:
+        del args
+        (ws_eval / "plot.png").write_bytes(png_bytes)
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="eval",
+            content=[TextContent(text="result: None")],
+        )
+
+    e_step = 0
+    eval_visual_prompts: list[str] = []
+
+    def reply_eval(req: ChatRequest) -> list[Any]:
+        nonlocal e_step
+        e_step += 1
+        last = req.messages[-1].text if req.messages else ""
+        if "visual" in last.lower() and "plot.png" in last:
+            eval_visual_prompts.append(last)
+            return _text_turn("Inspected plot.png.")
+        if e_step == 1:
+            return _tool_turn(
+                "eval",
+                {"code": "from pathlib import Path\nPath('tmp_name').write_bytes(b'x')"},
+                call_id="ev1",
+            )
+        return _text_turn("Rendered plot.")
+
+    eval_scans = 0
+
+    def count_eval_scans(self_ledger: ExecutionArtifactLedger, *a: Any, **kw: Any) -> Any:
+        nonlocal eval_scans
+        eval_scans += 1
+        return orig_snapshot(self_ledger, *a, **kw)
+
+    monkeypatch.setattr(ExecutionArtifactLedger, "snapshot_workspace_delta", count_eval_scans)
+    sess_eval = Session(
+        model=MODEL,
+        stream_fn=_ScopedStream(reply_eval),
+        tools=[AgentTool(name="eval", description="eval", execute=eval_exec)],
+        transcript=Transcript(tmp_path / "t_1a_eval"),
+        cwd=str(ws_eval),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_eval.set_completion_verification("auto", strategy="deterministic")
+    try:
+        await sess_eval.prompt("Render plot via eval.")
+    finally:
+        await sess_eval.dispose()
+    assert eval_scans == 1
+    assert eval_visual_prompts, "Step 2.30 must discover plot.png from indirect eval mutation"
 
 
 # ---------------------------------------------------------------------------
@@ -964,8 +1090,13 @@ def test_1e_eval_worker_top_level_await_and_tracebacks(
 async def test_1e_eval_ergonomics_and_scratchpad_grep_glob(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 3. 1-line dynamic capability note on first eval call only (0 static schema growth),
+    # 3. eval tool schema advertises top-level await & show_image upfront, and
+    # first eval cell output has NO prepended `[eval env:` banner (preserving
+    # exact stdout / `result:` formatting for browser steps and other callers),
     # plus real worker subprocess top-level await verification.
+    eval_desc = eval_tool.build_eval_tool().description
+    assert "top-level await" in eval_desc.lower()
+    assert "show_image" in eval_desc
     session_dir = tmp_path / "sess_1e"
     session_dir.mkdir()
     ctx = ToolContext(cwd=str(tmp_path), session_id="eval-1e-note", session_dir=str(session_dir))
@@ -978,12 +1109,12 @@ async def test_1e_eval_ergonomics_and_scratchpad_grep_glob(
             ctx,
         )
         assert not r1.is_error
-        assert "[eval env: Python" in r1.text
-        assert "top-level await supported" in r1.text
-        assert "result: 2" in r1.text
+        assert "[eval env:" not in r1.text
+        assert r1.text.startswith("result: 2")
         r2 = await eval_tool.execute_eval("e2", {"code": "2 + 2"}, None, None, ctx)
         assert not r2.is_error
-        assert "[eval env: Python" not in r2.text
+        assert "[eval env:" not in r2.text
+        assert r2.text.startswith("result: 4")
     finally:
         await eval_tool.close_session_kernel("eval-1e-note")
 

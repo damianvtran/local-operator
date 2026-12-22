@@ -792,11 +792,25 @@ def test_bridge_clause_is_membership_gated_and_costs_nothing_when_absent() -> No
 def test_the_system_prompt_names_user_run_bang_receipts() -> None:
     """The model must be able to tell a command the USER ran (bang-mode) from
     one it issued itself: a `! <command>` user message + bash call + result is
-    user-produced context, never the model's own earlier action."""
+    user-produced context, never the model's own earlier action.
+
+    Bang-mode receipts only arise on interactive operator hosts (where ``ask``
+    is in the session's tool set); headless/child tool lists without ``ask``
+    omit the rule.
+    """
+    interactive_blocks = build_system_blocks(
+        [*TOOLS, _tool("ask", "Ask the user.")],
+        SKILLS,
+        ENV,
+        DATE,
+        interactive=True,
+        channel=CHANNEL_ASK,
+    )
+    assert "bang-mode" in interactive_blocks[0]
+    assert "the USER ran directly" in interactive_blocks[0]
+
     blocks = build_system_blocks(TOOLS, SKILLS, ENV, DATE, interactive=True, channel=CHANNEL_ASK)
-    head = blocks[0]
-    assert "bang-mode" in head
-    assert "the USER ran directly" in head
+    assert "bang-mode" not in blocks[0]
     instructions, inventory, env_block, skills = blocks
 
     # block 0: stable instructions only
