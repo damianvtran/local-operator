@@ -23,8 +23,9 @@ from typing import Any
 
 import pytest
 
+from local_operator import cli
 from local_operator import install_transaction as tx
-from local_operator import cli, procstate, update, windows_install
+from local_operator import procstate, update, windows_install
 
 WINDOWS = procstate.is_windows()
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -239,6 +240,20 @@ def test_every_uv_route_goes_through_the_safe_one(
     else:
         meshupdate._install_classic("9.9.9", runner=None, update_mod=update)
     assert seen == [(tmp_path, "9.9.9")]
+
+
+@pytest.mark.skipif(not WINDOWS, reason="a uv install elsewhere has generations")
+def test_the_services_step_does_not_point_at_another_install(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It said to run the update "from the install that owns them": this is that one."""
+    monkeypatch.setattr(update, "install_kind", lambda **_: update.InstallKind.UV_TOOL)
+    monkeypatch.setattr(update, "_live_serve_records", lambda: {1: object()})
+    monkeypatch.setattr("local_operator.services._serves_current_build", lambda *_: False)
+    update._run_services_tail(services=True, installed=True)
+    said = capsys.readouterr().err
+    assert "the install that owns them" not in said
+    assert said.strip(), "a daemon was left on the old version and nothing said so"
 
 
 @pytest.mark.skipif(not WINDOWS, reason="pip and pipx update in place elsewhere")

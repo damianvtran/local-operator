@@ -11606,7 +11606,7 @@ def _services_stage(
             kind = install_kind()
         except Exception:  # noqa: BLE001 — an unreadable kind keeps the plain refusal
             kind = InstallKind.UNKNOWN
-        if kind in (InstallKind.PIPX, InstallKind.PIP):
+        if _updates_in_place(kind):
             _advise_inplace_daemons(kind, installed=installed)
             return StageReport()
         print(
@@ -12080,8 +12080,15 @@ def _incomplete_daemons(report: StageReport) -> list[dict[str, str]]:
     return rows
 
 
+def _updates_in_place(kind: InstallKind) -> bool:
+    """Whether an update replaces this install where it is, with no pointer to follow."""
+    if kind is InstallKind.UV_TOOL:
+        return procstate.is_windows()
+    return kind in (InstallKind.PIPX, InstallKind.PIP)
+
+
 def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> None:
-    """After a pipx or pip upgrade, say how running daemons reach the new build.
+    """After a pipx, pip or Windows upgrade, say how running daemons reach the new build.
 
     Those installs have no generation pointer, so the services stage refuses (see
     :func:`_services_refusal`) and its own sentence — "run the update from the
@@ -12104,7 +12111,7 @@ def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> No
       replaced the install (``installed``); a run that installed nothing cannot have
       left a plist-only daemon behind.
     """
-    if kind not in (InstallKind.PIPX, InstallKind.PIP):
+    if not _updates_in_place(kind):
         return
     try:
         from local_operator.services import _serves_current_build
