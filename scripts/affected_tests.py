@@ -129,6 +129,8 @@ GUARD_TESTS: tuple[str, ...] = (
     "tests/unit/test_ambient_env_isolation.py",
     "tests/unit/test_pydantic_annotation_shadowing.py",
     "tests/unit/test_no_select_select.py",
+    # Names Windows Python lacks (os.fchmod, fcntl, SIGKILL), wherever they are.
+    "tests/unit/test_windows_posix_calls.py",
     # Shipping contracts: package-data globs cover the files a wheel needs.
     "tests/unit/i18n/test_package_data.py",
     "tests/unit/skills/test_builtin_package_data.py",

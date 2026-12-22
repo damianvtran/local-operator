@@ -162,6 +162,12 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/test_windows_functional_smoke.py",
         "tests/unit/network/test_windows_file_pull.py",
         "tests/unit/network/test_windows_control_approvals.py",
+        "tests/unit/guardrails/test_windows_path_walk.py",
+        "tests/unit/network/test_missing_path_ancestry.py",
+        "tests/unit/test_sqlite_file_identity.py",
+        "tests/unit/session/test_deep_search.py",
+        "tests/unit/test_windows_native_paths.py",
+        "tests/unit/test_windows_posix_calls.py",
         # The receiver's native Windows step (`Verify the Team Bridge receiver's
         # Windows arm`): a test-only change to it must still reach Windows.
         "tests/unit/team_bridge/test_connector_platforms.py",
@@ -291,6 +297,8 @@ WINDOWS_PYTHON_PREFIXES: tuple[str, ...] = (
     "local_operator/tools/",
     "local_operator/guardrails/",
     "local_operator/harness_import/",
+    "local_operator/hub_sync/",
+    "local_operator/wakes/",
 )
 WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
     {
@@ -304,6 +312,12 @@ WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
         "local_operator/exec_startup.py",
         "local_operator/session_factory.py",
         "local_operator/session/runtime/control.py",
+        # The shared private-file writer and process helpers every store and stop
+        # path goes through, and the two stores the native step reads for real.
+        "local_operator/atomic_files.py",
+        "local_operator/procstate.py",
+        "local_operator/sqlite_file_identity.py",
+        "local_operator/session/deep_search.py",
     }
 )
 
