@@ -632,6 +632,18 @@ def test_qualified_requests_do_not_hide_blanket_commands() -> None:
 @pytest.mark.parametrize(
     ("text", "expected_lines"),
     [
+        ("Only request human review when explicitly asked.", []),
+        ("Request human PR review only if explicitly requested.", []),
+        ("Request human review only when the user explicitly asks for it.", []),
+        ("If the operator explicitly requests it, add the human reviewers.", []),
+        ("When explicitly asked to deploy, request human review.", [1]),
+        ("Request human review when explicitly asked to deploy.", [1]),
+        ("- Only request human review\n  if explicitly requested.", []),
+        ("- Request human review only when\n  explicitly asked.", []),
+        ("Only once the agent rounds are clean, add the human reviewers.", [1]),
+        ("Only request human review when checks pass.", [1]),
+        ("Only request human review when explicitly asked, but always add human reviewers.", [1]),
+        ("Require human review and request human review only if explicitly requested.", [1]),
         ("Always make an explicit request for human sign-off.", [1]),
         ("For each PR, submit an explicit request for human review.", [1]),
         ("- Make an explicit\n  request for human review.", [2]),
@@ -675,6 +687,50 @@ def test_review_directives_and_protected_scope(text: str, expected_lines: list[i
     assert [(hit.line, hit.rule_id) for hit in hits] == [
         (line, "stale_human_pr_review") for line in expected_lines
     ]
+
+
+def test_authority_limits_qualify_only_the_scoped_gate() -> None:
+    preview = "As a preview-only agent without apply authority, "
+    plan = "As a plan-only agent with no delegated apply authority, "
+    approval = "wait for human approval before applying"
+    trigger = "this role requires a human to trigger deployment"
+    text = "\n".join(
+        [
+            preview + approval + ".",
+            plan + trigger + ".",
+            "- " + plan + "\n  " + trigger + ".",
+            preview + approval + ", but always request human review.",
+            plan + trigger + ", but every release requires a human to click Apply.",
+            preview + "inspect the plan, then " + approval + ".",
+            "A plan-only agent has no apply authority. Every release requires a human to click.",
+            "Only request human review when explicitly asked, but " + approval + ".",
+            "Only request human review when explicitly asked; "
+            "ask the operator to run `gh auth login`.",
+            plan + "this role requires a human to attend all meetings.",
+            "As a preview-only agent with apply authority, " + approval + ".",
+        ]
+    )
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == [
+        (5, "stale_human_pr_review"),
+        (6, "stale_manual_deploy_gate"),
+        (7, "stale_manual_deploy_gate"),
+        (8, "stale_manual_deploy_gate"),
+        (9, "stale_manual_deploy_gate"),
+        (10, "offload_legwork_to_operator"),
+        (11, "stale_manual_deploy_gate"),
+        (12, "stale_manual_deploy_gate"),
+    ]
+    advice = {hit.line: hit.suggested_fix for hit in hits}
+    assert "plan/preview-only" in advice[8] and "apply authority" in advice[8]
+    assert "interactive sign-in, MFA and consent" in advice[10]
 
 
 def test_negative_controls_zero_false_positives_on_legitimate_holds_and_real_agents_md(
