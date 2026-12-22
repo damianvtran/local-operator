@@ -1040,7 +1040,7 @@ _DEFAULT_REGISTRY_SCAN = scan
 
 
 def find_runtime_record(
-    config_dir: Path, session_id: str, *, check_zombie: bool = True
+    config_dir: Path, session_id: str, *, check_zombie: bool = True, full_scan: bool = True
 ) -> tuple[SessionRecord | None, int | None]:
     """Locate the discovery record of the live process hosting ``session_id``.
 
@@ -1062,6 +1062,14 @@ def find_runtime_record(
     path, and only the former can afford to defer the proof: there the owner
     answer can only cause a wait, while an attach turns it into a refusal the
     user sees.
+
+    ``full_scan=False`` answers from the owner's OWN record path alone. Between
+    a runtime taking its owner marker and publishing its record, that path is
+    absent and the fallback below parses and probes EVERY record in the run
+    directory to learn nothing new (119.6 ms median over 29 records on a loaded
+    host), which the engage loop's dense grid repeated on every pass. That grid
+    passes ``False`` and still asks for the full scan about once a second, so a
+    record under any other path is found. Every other caller keeps the default.
     """
     from local_operator.resume import live_runtime_pid
 
@@ -1093,6 +1101,10 @@ def find_runtime_record(
             age = max(0.0, now - direct.heartbeat_at)
             if age <= HEARTBEAT_TIMEOUT_S and _registry.pid_alive(owner, check_zombie=False):
                 return (direct, owner) if direct.protocol >= 2 else (None, owner)
+        # Inside the same branch as the direct read: with ``scan`` replaced, the
+        # scan is the only reader and skipping it would answer from nothing.
+        if not full_scan:
+            return None, owner
     best: SessionRecord | None = None
     fallback: SessionRecord | None = None
     try:

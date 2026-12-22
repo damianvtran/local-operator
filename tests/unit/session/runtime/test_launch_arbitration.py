@@ -1868,3 +1868,54 @@ def test_spawn_runtime_never_hands_the_desktop_bearer_to_a_session_runtime(
     assert recorded, "the real spawn path ran"
     assert "LOCAL_OPERATOR_DESKTOP_TOKEN" not in recorded[0]
     assert "sentinel-desktop-bearer" not in recorded[0].values()
+
+
+@pytest.mark.asyncio
+async def test_the_dense_window_does_not_rescan_every_record_each_pass(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An owner marker with no record yet must not cost a full scan per pass.
+
+    The holder below is live and never publishes: exactly the pre-publish window.
+    Each full scan reads and probes every other session's record, so the grid may
+    take one on entry and then at most one a second.
+    """
+    from local_operator.mobile import attach_client
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    session_dir = tmp_path / "sessions" / SESSION_ID
+    session_dir.mkdir(parents=True, exist_ok=True)
+    holder = acquire_session_lease(session_dir)
+    (session_dir / ".session.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    scans: list[float] = []
+    lookups: list[bool] = []
+    real_scan = attach_client._DEFAULT_REGISTRY_SCAN
+    real_find = attach_client.find_runtime_record
+
+    def counting_scan(config_dir):
+        scans.append(time.monotonic())
+        return real_scan(config_dir)
+
+    def counting_find(config_dir, session_id, **probe):
+        lookups.append(probe.get("full_scan", True))
+        return real_find(config_dir, session_id, **probe)
+
+    # BOTH names, so the direct read stays in play (it runs only for the real scan).
+    monkeypatch.setattr(attach_client, "scan", counting_scan)
+    monkeypatch.setattr(attach_client, "_DEFAULT_REGISTRY_SCAN", counting_scan)
+    monkeypatch.setattr(attach_client, "find_runtime_record", counting_find)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await engage_runtime(
+                SESSION_ID, str(tmp_path), WarmErrand(), config_dir=tmp_path, deadline_s=1.5
+            )
+    finally:
+        holder.release()
+    elapsed = time.monotonic() - started
+
+    assert scans, "the owner marker was not seen, so this proves nothing"
+    # The entry pass, then one per second of whatever this host made the wait take.
+    assert len(scans) <= 2 + int(elapsed), f"{len(scans)} scans in {elapsed:.2f}s"
+    assert lookups.count(False) > len(scans), "the dense passes still take the full scan"
