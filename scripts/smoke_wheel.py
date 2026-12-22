@@ -84,6 +84,7 @@ import urllib.error
 import urllib.request
 import venv
 from pathlib import Path
+from typing import Any, cast
 
 INDEX_URL = "https://pypi.org/simple"
 DEFAULT_SERVER_TIMEOUT = 90
@@ -447,7 +448,11 @@ def _static_export_value(node: ast.AST, env: dict[str, object]) -> object:
             if func.id == "list":
                 return items
             try:
-                return sorted(items)
+                # The values are compared with ``<`` at runtime and a TypeError
+                # makes the table unknown below; the cast only tells the checker
+                # that this is the heterogeneous list ``sorted`` is being asked to
+                # order.
+                return sorted(cast("list[Any]", items))
             except TypeError as exc:
                 raise _UnknownExport("unsortable table") from exc
         if (
