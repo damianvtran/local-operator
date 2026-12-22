@@ -1225,3 +1225,41 @@ async def test_sender_notified_neutralizes_case_and_spaced_closing_tags(tmp_path
         assert wrapped.endswith("</peer-session-message>")
     finally:
         await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_resend_is_a_duplicate_while_its_wake_turn_waits_for_the_lock(tmp_path):
+    """An idle wake writes its row inside the turn, and the turn may have to queue.
+
+    A Team Bridge retry arriving in that gap used to be taken as a new message and
+    opened a second turn for the same card.
+    """
+    session = make_session(tmp_path, ScriptedStream([[]]))
+    message_id = "peer-" + "c" * 32
+    opened = []
+    real = session._prompt_messages
+
+    async def counted(initial, **kwargs):
+        opened.append([message.id for message in initial])
+        await real(initial, **kwargs)
+
+    session._prompt_messages = counted
+    await session._turn_lock.acquire()
+    try:
+        first = await session.receive_peer_message("card", wake=True, message_id=message_id)
+        await asyncio.sleep(0)
+        assert first.delivery["duplicate"] is False
+        assert not session._transcript.has_entry(message_id)
+        again = await session.receive_peer_message("card", wake=True, message_id=message_id)
+        await asyncio.sleep(0)
+        assert again.delivery["duplicate"] is True and again.delivery["committed"] is False
+        assert opened == [[message_id]]
+    finally:
+        session._turn_lock.release()
+    for _ in range(500):
+        if not session._peer_waking_ids:
+            break
+        await asyncio.sleep(0.01)
+    late = await session.receive_peer_message("card", wake=True, message_id=message_id)
+    assert late.delivery["duplicate"] is True and late.delivery["committed"] is True
+    assert opened == [[message_id]]
