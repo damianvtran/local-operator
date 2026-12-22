@@ -7822,6 +7822,9 @@ class Session:
         #: untouched: different id space, different rows, and the ask lane's
         #: exactly-once guard depends on it (design note C/E).
         self._peer_inflight_ids: set[str] = set()
+        #: Ids whose wake turn is spawned but may not have written the row yet
+        #: (see :meth:`_spawn_peer_wake`).
+        self._peer_waking_ids: set[str] = set()
         self._abort_requested = False  # sticky across the continuation gap
         # Turns dropped back-to-back because they were born pre-aborted. Reset
         # by any turn that actually runs, so the honest "I am dropping these"
@@ -17537,7 +17540,11 @@ class Session:
         incoming = message_id if valid_peer_message_id(message_id) else None
         if incoming is not None:
             committed = self._transcript.has_entry(incoming)
-            if committed or incoming in self._peer_inflight_ids:
+            if (
+                committed
+                or incoming in self._peer_inflight_ids
+                or incoming in self._peer_waking_ids
+            ):
                 return PeerReceiveDetail(
                     "duplicate — this message is already delivered",
                     {
@@ -17739,9 +17746,7 @@ class Session:
             # A peer is a person at the other end of `lop send`: the run keeps
             # prompt provenance, so a cut-off of it is an error even before a
             # provider round-trip (see ``_attention_run_has_evidence``).
-            self._spawn_background(
-                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
-            )
+            self._spawn_peer_wake(message, incoming)
             return receipt("delivered (opened a turn)")
         # mode == "mailbox"
         body_waiter = self._pending_body_followup_task
@@ -17772,9 +17777,7 @@ class Session:
             await self._emit_peer_receipt(message, sender)
             self._peer_arrival.mark()
             # Same provenance as the idle-steer arm above: a person's words.
-            self._spawn_background(
-                self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
-            )
+            self._spawn_peer_wake(message, incoming)
             return receipt("delivered and woke the session")
         # Record-only (idle without wake, or busy): persist durably NOW so the
         # human sees it and a crash cannot lose it, and make it visible to the
@@ -17839,6 +17842,24 @@ class Session:
             # ordinary fallback), so the sender is told what actually happens.
             return receipt("delivered and woke the session")
         return receipt("delivered to the mailbox (will be read on the next turn)")
+
+    def _spawn_peer_wake(self, message: CustomMessage, incoming: str | None) -> None:
+        """Open a turn for a peer message, owning its id until that turn is over.
+
+        The turn writes the row, and first it has to get the turn lock. Until then
+        the id is in neither the transcript nor ``_peer_inflight_ids``, so a
+        re-send in that gap was taken as new and opened a second turn. Once the
+        row is written the transcript answers; if the turn ends without writing
+        it, the id is free again and a re-send is accepted.
+        """
+
+        task = self._spawn_background(
+            self._prompt_messages([message], carried_prompt=True, opener="peer_wake")
+        )
+        if task is None or incoming is None:
+            return
+        self._peer_waking_ids.add(incoming)
+        task.add_done_callback(lambda _task: self._peer_waking_ids.discard(incoming))
 
     async def _emit_peer_receipt(self, message: CustomMessage, sender: dict[str, Any]) -> None:
         """Fire the live receipt so the attached TUI paints the indicator now.

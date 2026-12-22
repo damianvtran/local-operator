@@ -156,22 +156,36 @@ def test_failed_handoff_remains_owed_and_retries_once(tmp_path, monkeypatch, cap
     assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is not None
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        peer_send.DELIVERY_DELIVERED,
-        peer_send.DELIVERY_MAILBOX,
-        peer_send.DELIVERY_UNCONFIRMED,
-    ],
-)
-def test_accepted_or_uncertain_handoff_is_not_resent(tmp_path, monkeypatch, state):
-    """An unknown old posted marker is not evidence of non-delivery: never reopen it."""
+@pytest.mark.parametrize("state", [peer_send.DELIVERY_DELIVERED, peer_send.DELIVERY_MAILBOX])
+def test_accepted_handoff_is_not_resent(tmp_path, monkeypatch, state):
+    """An accepted hand-off settles the card: a replay never dispatches again."""
     _owner, config_dir, attempts, accepted, handle = _setup(tmp_path, monkeypatch, [state])
     assert handle()["action"] == "delivered"  # handoff, not a claim of model execution
     assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is not None
     assert handle()["action"] == "duplicate"
     assert handle()["action"] == "duplicate"
     assert len(attempts) == len(accepted) == 1
+
+
+def test_unconfirmed_first_send_stays_owed_and_resends_the_same_id(tmp_path, monkeypatch, caplog):
+    """The lost wake: a first send nobody answered used to be marked posted."""
+    _owner, config_dir, attempts, _accepted, handle = _setup(
+        tmp_path, monkeypatch, [peer_send.DELIVERY_UNCONFIRMED, peer_send.DELIVERY_MAILBOX]
+    )
+    with caplog.at_level(logging.INFO):
+        outcome = handle()
+    assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is None
+    assert outcome["action"] == "hold" and outcome["code"] == "card_unconfirmed"
+    assert "bridge: card first send code=unconfirmed" in caplog.text
+    assert attempts[0]["message_id"] not in caplog.text
+    assert "PRIVATE-TRANSPORT-DETAIL" not in caplog.text
+
+    assert handle()["action"] == "delivered"
+    assert handle()["action"] == "duplicate"
+    assert len(attempts) == 2
+    assert attempts[0]["message_id"] == attempts[1]["message_id"]
+    assert attempts[0]["text"] == attempts[1]["text"]
+    assert rig._reservation_rows(config_dir)[0]["card_posted_at"] is not None
 
 
 def test_coalesced_failed_handoff_recovers_after_connector_restart(tmp_path, monkeypatch):

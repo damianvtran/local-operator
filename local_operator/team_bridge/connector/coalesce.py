@@ -557,7 +557,9 @@ class WakeCoalescer:
                 group.items = failed_items
                 # From the END of the pass so far: ``now`` was read before the
                 # attempt, and a wait shorter than the attempt would already be over.
-                self._back_off(group, now=now + (time.monotonic() - pass_started), unanswered=unanswered)
+                self._back_off(
+                    group, now=now + (time.monotonic() - pass_started), unanswered=unanswered
+                )
                 _persist_holds(group, retry_at=self._ready_at(group) + _HOLD_GRACE_S)
                 continue
             del self._groups[key]
