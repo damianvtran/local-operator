@@ -97,8 +97,8 @@ def goal_panel_judge_line(*, words: str) -> Msg:
     return Msg("tui.small.goal_panel.judge_line", {"words": words})
 
 
-def goal_panel_judge_run(*, run: str, cap: str) -> Msg:
-    return Msg("tui.small.goal_panel.judge_run", {"run": run, "cap": cap})
+def goal_panel_judge_run(*, run: str) -> Msg:
+    return Msg("tui.small.goal_panel.judge_run", {"run": run})
 
 
 def goal_panel_more_settled(*, hidden: str) -> Msg:

@@ -1,7 +1,7 @@
 """The goal judge's policy, with no app, no provider and no event loop scaffolding.
 
 Every collaborator the driver needs is a callable, so this file can drive the
-whole lifecycle — judge, continuation, breaker, cap, staleness, re-arm — through
+whole lifecycle — judge, continuation, breaker, staleness, re-arm — through
 one recording harness, and each assertion below names the rule it pins rather than
 the mechanism it happens to use.
 
@@ -14,9 +14,8 @@ The three rules worth reading the tests for:
 * **The staleness guard drops a verdict whose context moved**, and the driver
   re-judges instead of leaving the goal inert — a foreign turn's own end was
   swallowed by ``in_flight``, so nothing else would re-arm it.
-* **The cap and the breaker are distinguishable by their reason**, because a
-  surface that reported one for the other would send the user chasing a provider
-  problem that does not exist.
+* **A goal has no turn limit**: a readable CONTINUE always earns another turn, so
+  only ACHIEVED, the user, or the unreadable-verdict breaker ends a streak.
 """
 
 from __future__ import annotations
@@ -30,12 +29,9 @@ import pytest
 from local_operator.session.goal import GoalJudgeState
 from local_operator.session.goal_judge import (
     GOAL_JUDGE_FAILURES,
-    MAX_GOAL_CONTINUATIONS,
     MAX_GOAL_REJUDGES,
     STALLED_BREAKER_NOTICE,
     STALLED_BREAKER_REASON,
-    STALLED_CAP_NOTICE,
-    STALLED_CAP_REASON,
     STALLED_UNKNOWN_NOTICE,
     GoalJudge,
     goal_continuation_prompt,
@@ -45,6 +41,11 @@ from local_operator.session.goal_judge import (
 ACHIEVED = "VERDICT: ACHIEVED\nAll the work is done"
 CONTINUE = "VERDICT: CONTINUE\nThere is more to do"
 UNREADABLE = "I think it is probably done, maybe?"
+
+#: Well past 12, the count builds before 2026-12-21 stopped at.
+LONG_STREAK = 40
+#: The reason those builds persisted, in the bytes an old ``goal.json`` holds.
+LEGACY_CAP_REASON = "stopped after 12 continuations"
 
 
 class Harness:
@@ -200,7 +201,7 @@ async def test_a_readable_continuation_publishes_continuing_with_its_reason():
     )
 
 
-# --- the breaker and the cap --------------------------------------------------
+# --- the breaker, and no turn limit -------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -234,41 +235,90 @@ async def test_a_readable_verdict_clears_the_strike_count():
 
 
 @pytest.mark.asyncio
-async def test_the_continuation_cap_stalls_with_the_caps_own_reason():
-    h = Harness(answers=[CONTINUE] * (MAX_GOAL_CONTINUATIONS + 4))
+async def test_a_goal_continues_until_achieved_with_no_turn_limit():
+    """Operator decision, 2026-12-21: a cap nobody asked for must not end a goal."""
+    h = Harness(answers=[CONTINUE] * LONG_STREAK + [ACHIEVED])
     h.on_prompt = lambda _h: _continue_then_achieved(_h)
     await _judge_all(h)
+    assert len(h.prompts) == LONG_STREAK
+    # `run` is a plain count: one step per continuation, never held or reset.
+    assert [f["run"] for f in h.changed if "run" in f] == list(range(1, LONG_STREAK + 1))
+    assert "stalled" not in [f.get("state") for f in h.changed]
+    assert h.state.state == "done"
+    assert h.settled == ["All the work is done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["turn stopped", "goal cleared", "goal marked done"])
+async def test_a_user_stop_ends_a_long_streak(stop):
+    """With no cap, the user's own stop is what ends a healthy streak early."""
+    stop_at = 30
+    h = Harness(answers=[CONTINUE] * LONG_STREAK)
+
+    def on_prompt(h):
+        h.serial_value += 1
+        if len(h.prompts) < stop_at:
+            return
+        if stop == "turn stopped":
+            # Both hosts raise out of ``prompt`` when the turn ends aborted.
+            h.prompt_error = RuntimeError("goal continuation aborted")
+        elif stop == "goal cleared":
+            h.goal_text = h.token_value = ""
+        else:
+            h.status_value = "done"
+
+    h.on_prompt = on_prompt
+    await _judge_all(h)
+    assert len(h.prompts) == len(h.judge_calls) == stop_at
+    assert h.state.state == ("waiting" if stop == "turn stopped" else "continuing")
+    assert h.settled == []
+
+
+@pytest.mark.asyncio
+async def test_the_breaker_still_stalls_after_a_long_streak():
+    """Removing the turn limit leaves the unreadable-verdict bound in force."""
+    h = Harness(answers=[CONTINUE] * LONG_STREAK + [UNREADABLE] * GOAL_JUDGE_FAILURES)
+    h.on_prompt = lambda _h: _continue_then_achieved(_h)
+    await _judge_all(h)
+    for _ in range(GOAL_JUDGE_FAILURES - 1):
+        assert h.state.state == "waiting"
+        await h.build().rearm_on_resume()
     assert h.state.state == "stalled"
-    assert h.state.run == MAX_GOAL_CONTINUATIONS
-    assert len(h.prompts) == MAX_GOAL_CONTINUATIONS
-    assert h.state.reason == STALLED_CAP_REASON
-    # The cap's reason, NOT the breaker's: a surface that mixed them up would send
-    # the user looking for a provider problem that does not exist.
-    assert STALLED_BREAKER_REASON not in h.state.reason
+    assert h.state.reason == STALLED_BREAKER_REASON
+    assert len(h.prompts) == LONG_STREAK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["message", "recovery"])
+async def test_a_goal_an_older_build_stalled_at_its_cap_resumes(trigger):
+    """The persisted record is not a dead end: either edge restarts the work."""
+    h = Harness(
+        answers=[CONTINUE] * LONG_STREAK + [ACHIEVED],
+        judge_state=GoalJudgeState(
+            state="stalled", run=12, verdict="continue", reason=LEGACY_CAP_REASON
+        ),
+    )
+    h.on_prompt = lambda _h: _continue_then_achieved(_h)
+    h.release_judge.set()
+    if trigger == "message":
+        await h.build().on_turn_end(error=False, aborted=False, serial=0)
+    else:
+        await h.build().rearm_on_resume()
+    assert h.changed[0]["run"] == 0
+    assert len(h.prompts) == LONG_STREAK
+    assert h.state.state == "done"
+    assert LEGACY_CAP_REASON not in [f.get("reason") for f in h.changed]
 
 
 # --- the stall's announcement (design round 1, D2) ----------------------------
 
 
-def test_the_stall_notice_names_the_bound_that_fired():
-    """The two bounds are one state and two sentences, and they must not mix.
-
-    A surface that reported the cap's stop as the breaker's would send the user
-    looking for a provider problem that does not exist — the same argument the
-    two reason constants make, one layer up.
-    """
+def test_the_stall_notice_names_the_breaker():
     assert (
         goal_stalled_notice({"state": "stalled", "reason": STALLED_BREAKER_REASON})
         == STALLED_BREAKER_NOTICE
     )
-    assert (
-        goal_stalled_notice({"state": "stalled", "reason": STALLED_CAP_REASON})
-        == STALLED_CAP_NOTICE
-    )
-    # Each sentence carries its OWN bound's words and not the other's, which is
-    # the whole of what "names which bound fired" means to a reader.
-    assert STALLED_CAP_REASON not in STALLED_BREAKER_NOTICE
-    assert STALLED_BREAKER_REASON not in STALLED_CAP_NOTICE
+    assert STALLED_BREAKER_REASON in STALLED_BREAKER_NOTICE
 
 
 def test_only_a_move_INTO_stalled_is_an_announceable_edge():
@@ -280,16 +330,20 @@ def test_only_a_move_INTO_stalled_is_an_announceable_edge():
     announce. Neither may a move to any other state, nor an empty diff.
     """
     assert goal_stalled_notice({"run": 0}) is None
-    assert goal_stalled_notice({"state": "stalled", "reason": STALLED_CAP_REASON}) is not None
+    assert goal_stalled_notice({"state": "stalled", "reason": STALLED_BREAKER_REASON}) is not None
     assert goal_stalled_notice({"state": "waiting"}) is None
     assert goal_stalled_notice({"state": "judging"}) is None
     assert goal_stalled_notice({}) is None
 
 
 def test_a_stall_reason_this_build_cannot_name_still_says_something():
-    """A newer writer's cause must not leave a stall unannounced."""
+    """Another writer's cause, newer or older, must not leave a stall unannounced."""
     assert goal_stalled_notice({"state": "stalled", "reason": "a newer cause"}) == (
         STALLED_UNKNOWN_NOTICE
+    )
+    assert (
+        goal_stalled_notice({"state": "stalled", "reason": LEGACY_CAP_REASON})
+        == STALLED_UNKNOWN_NOTICE
     )
     assert goal_stalled_notice({"state": "stalled"}) == STALLED_UNKNOWN_NOTICE
 
@@ -316,15 +370,6 @@ async def test_the_breaker_announces_once_across_its_whole_episode():
         2,
         GOAL_JUDGE_FAILURES,
     ]
-
-
-@pytest.mark.asyncio
-async def test_the_cap_announces_once_across_its_whole_episode():
-    h = Harness(answers=[CONTINUE] * (MAX_GOAL_CONTINUATIONS + 4))
-    h.on_prompt = lambda _h: _continue_then_achieved(_h)
-    await _judge_all(h)
-    announced = [notice for notice in map(goal_stalled_notice, h.changed) if notice]
-    assert announced == [STALLED_CAP_NOTICE]
 
 
 @pytest.mark.asyncio
@@ -370,28 +415,17 @@ async def test_a_settled_goal_announces_no_stall():
 
 
 @pytest.mark.asyncio
-async def test_the_cap_lets_the_last_continuation_be_judged_first():
-    """A goal that finishes on its final continuation is DONE, not stalled."""
-    h = Harness(answers=[CONTINUE] * (MAX_GOAL_CONTINUATIONS - 1) + [ACHIEVED])
-    h.on_prompt = lambda _h: _continue_then_achieved(_h)
-    await _judge_all(h)
-    assert h.state.state == "done"
-    assert h.settled == ["All the work is done"]
-
-
-@pytest.mark.asyncio
 async def test_the_streak_resets_when_a_foreign_turn_ends():
-    """RULINGS R4: the cap is per-streak, not a lifetime budget."""
+    """RULINGS R4: `run` counts the work since somebody last spoke."""
     h = Harness(
         answers=[CONTINUE, ACHIEVED],
-        judge_state=GoalJudgeState(state="waiting", run=MAX_GOAL_CONTINUATIONS - 1),
+        judge_state=GoalJudgeState(state="waiting", run=LONG_STREAK),
     )
     h.on_prompt = lambda _h: _continue_then_achieved(_h)
     await _judge_all(h)
     assert h.state.state == "done"
     assert {"run": 0} in h.changed
-    # The reset is what let this continuation happen at all.
-    assert len(h.prompts) == 1
+    assert len(h.prompts) == h.state.run == 1
 
 
 # --- the guards ---------------------------------------------------------------
@@ -653,16 +687,16 @@ async def test_rearm_on_resume_judges_only_a_nonterminal_state():
 
 @pytest.mark.asyncio
 async def test_rearm_on_resume_continues_the_streak_rather_than_resetting_it():
-    """A restart is not a user-authored turn: the cap must survive it."""
+    """A restart is not a user-authored turn: the count must survive it."""
     h = Harness(
-        answers=[ACHIEVED],
-        judge_state=GoalJudgeState(state="continuing", run=MAX_GOAL_CONTINUATIONS),
+        answers=[CONTINUE, ACHIEVED],
+        judge_state=GoalJudgeState(state="continuing", run=LONG_STREAK),
     )
+    h.on_prompt = lambda _h: _continue_then_achieved(_h)
     h.release_judge.set()
     await h.build().rearm_on_resume()
-    # The persisted streak is respected: at the cap, so this continuation is the
-    # last thing the judge may admit, and an achieved verdict still settles.
     assert {"run": 0} not in h.changed
+    assert h.state.run == LONG_STREAK + 1
     assert h.state.state == "done"
 
 
