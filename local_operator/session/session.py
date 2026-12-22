@@ -6788,6 +6788,11 @@ class Session:
         #: runs whose one-shot declaration is skipped on purpose (their turns are
         #: the run's work, not teardown leftovers).
         self._headless_host = False
+        #: Whether this session lives on after a turn, so a command queued in one
+        #: can finish later (:meth:`declare_outlives_turn`). False unless the host
+        #: says so: most hosts dispose with the turn, and one that forgets to
+        #: declare then waits for the command instead of losing it.
+        self._outlives_turn = False
         self._job_label = job_label
         #: Hooks keep the launch key (including ``team:<name>`` and ``task``).
         self._agent_type = agent_type
@@ -38625,6 +38630,20 @@ class Session:
         """
         self._headless_host = True
 
+    def declare_outlives_turn(self) -> None:
+        """Declare that this session stays open between turns.
+
+        Only for a host that keeps it running with nobody waiting on the turn:
+        the session runtime and the headless REPL. A command queued for the
+        heavy-job slot then finishes after the turn and its result opens a new
+        one. Every other host is assumed to dispose the session with its turn,
+        and keeps the turn open instead (:meth:`_wait_for_held_jobs`).
+
+        The default is the safe side on purpose. The first two attempts listed
+        the hosts that dispose, and each list missed some (PR #5654, M1).
+        """
+        self._outlives_turn = True
+
     def retire_job_deliveries_to_transcript(self) -> None:
         """From now on, a settled job's result is durable and opens NO turn.
 
@@ -43286,11 +43305,11 @@ class Session:
     async def _wait_for_held_jobs(self) -> None:
         """Keep this turn open while a command it queued has not finished.
 
-        Only where the session is disposed with its turn: a subagent, or a
-        headless ``lop exec``. Its dispose cancels every job, so a heavy command
-        told "you are queued, it starts by itself" never ran, behind an answer
-        that read as a success (PR #5654 round 1, M1). An interactive session
-        outlives its turn and is told by the ordinary job delivery instead.
+        Everywhere except in a session that :meth:`declare_outlives_turn`. The
+        others are disposed with their turn, which cancels every job, so a heavy
+        command told "you are queued, it starts by itself" never ran, behind an
+        answer that read as a success (PR #5654 round 1, M1). A session that
+        lives on is told by the ordinary job delivery instead.
 
         The model is not blocked meanwhile: it has done all it wanted to, and a
         steer, a note from the parent or an abort ends the wait at once. ALL held
@@ -43299,7 +43318,7 @@ class Session:
         own limit plus the command's timeout. The results reach the model
         through ``_deferred_job_results`` at the drain that follows this hook.
         """
-        if self._job_id is None and not self._headless_host:
+        if self._outlives_turn:
             return
         while self.jobs.turn_holds():
             for job_id in self.jobs.turn_holds():
@@ -43324,12 +43343,13 @@ class Session:
                 return
             await asyncio.sleep(_HELD_JOB_POLL_S)
 
-    def unrun_held_commands(self) -> list[str]:
+    def take_unrun_commands(self) -> list[str]:
         """What this ending session queued and will now cancel, one line each.
 
         Read by the hosts that dispose after a turn, BEFORE the dispose: an
         abort, an error or a spent budget can end the turn while a command still
-        waits, and that must be said rather than left to be assumed.
+        waits, and that must be said rather than left to be assumed. Each is
+        returned once, so :meth:`dispose` logs only what no host has reported.
         """
         lines: list[str] = []
         for job_id, started in self.jobs.turn_holds().items():
@@ -43340,6 +43360,7 @@ class Session:
             what = "was stopped before it finished" if started else "did not run"
             why = "" if started else ": it was still waiting for the heavy-job slot"
             lines.append(f"{job.label} {what}{why}.")
+            self.jobs.release_turn_hold(job_id)
         return lines
 
     async def _guardrail_continuations(self) -> list[AgentMessage]:
@@ -57482,6 +57503,14 @@ class Session:
             # running (on purpose); the receipt is what carries the attribution
             # across the restart, via the boot reconcile pass.
             teardown_stamps = self._stamp_teardown_attribution()
+            # The backstop for a host that reports nothing itself. A count, not
+            # the command lines, which may hold values a log should not keep.
+            if not self._outlives_turn and (unrun := self.take_unrun_commands()):
+                logger.warning(
+                    "session %s ended before %d command(s) it queued had finished",
+                    self.session_id,
+                    len(unrun),
+                )
             await self.jobs.dispose()
             # SECOND handed-tab pass (review R1). The first ran in
             # ``_close_browser_surface`` above, but ``jobs.dispose`` is what

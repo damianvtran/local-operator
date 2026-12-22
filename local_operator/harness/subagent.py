@@ -152,7 +152,11 @@ from local_operator.harness.intent import (
     delegated_input_from,
     tool_activity,
 )
-from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY, effort_fallback_clause
+from local_operator.harness.jobs import (
+    TRAJECTORY_SEQ_KEY,
+    effort_fallback_clause,
+    take_unrun_commands,
+)
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
@@ -3498,9 +3502,7 @@ def _make_runner(
                 # Upward, on every settle (completed, failed, cancelled): what
                 # the child read reaches the parent with its result.
                 _propagate_child_profile_taint(parent_session, child)
-            unrun = getattr(child, "unrun_held_commands", None)
-            lines = unrun() if callable(unrun) else []
-            if isinstance(lines, list) and lines:
+            if lines := take_unrun_commands(child):
                 # The parent reads only this string, and must not take a command
                 # that was cut off in the queue for one that ran.
                 key = "error" if final["error"] else "text"

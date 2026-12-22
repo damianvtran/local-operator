@@ -1,12 +1,15 @@
 """A queued heavy command is never lost behind a finished turn (PR #5654, M1).
 
-``lop exec`` and a subagent are disposed when their turn ends, and dispose cancels
-background jobs. Each case drives the real CLI in its own HOME against a scripted
-loopback model while THIS process holds the one heavy-job slot.
+Most hosts dispose the session when its turn ends, and dispose cancels background
+jobs. Each case runs in its own HOME against a scripted loopback model while THIS
+process holds the one heavy-job slot: ``lop exec`` and a subagent through the real
+CLI, a scheduled run, a chat request and an SDK session through their own classes.
 """
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
 import os
 import re
@@ -23,6 +26,7 @@ from typing import Any
 import pytest
 
 from local_operator import heavy_lease
+from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
 from tests.e2e.harness import NO_NOTIFY_ENV
 
@@ -291,3 +295,193 @@ def test_a_child_stopped_while_queued_runs_nothing(rig: Started) -> None:
     assert status == 0 and not state.marker.exists()
     assert "cancelled" in state.wires[-1]
     assert not heavy_lease.waiting_line(heavy_lease.lease_dir())
+
+
+# -- hosts that run in this process
+
+
+async def _scheduled(root: Path, tmp: Path) -> str:
+    """One scheduled run, through the job ledger its caller reads."""
+    from datetime import datetime, timedelta, timezone
+
+    from local_operator.console import VerbosityLevel
+    from local_operator.env import EnvConfig
+    from local_operator.jobs import JobManager
+    from local_operator.scheduler_service import SchedulerService
+    from local_operator.types import OperatorType, Schedule, ScheduleUnit
+
+    registry, agent = _agent(root)
+    jobs = JobManager()
+    service = SchedulerService(
+        agent_registry=registry,
+        config_manager=ConfigManager(root),
+        env_config=EnvConfig(),
+        operator_type=OperatorType.CLI,
+        verbosity_level=VerbosityLevel.QUIET,
+        job_manager=jobs,
+    )
+    schedule = Schedule(
+        agent_id=agent.id,
+        prompt="QUEUE_FIXTURE",
+        interval=1,
+        unit=ScheduleUnit.HOURS,
+        start_time_utc=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+    state = registry.load_agent_state(agent.id)
+    state.schedules.append(schedule)
+    registry.save_agent_state(agent.id, state)
+    await service._trigger_agent_task(str(agent.id), str(schedule.id), schedule.prompt)
+    job = await jobs.get_job(str(schedule.id))
+    assert job.result is not None
+    return f"{job.status.value}: {job.result.response or job.result.error}"
+
+
+async def _chat(root: Path, tmp: Path) -> str:
+    """One chat request, through the operator every chat route builds."""
+    from local_operator.env import get_env_config
+    from local_operator.server.utils.operator import create_operator
+
+    registry, _ = _agent(root)
+    operator = create_operator("", "", ConfigManager(root), registry, get_env_config())
+    try:
+        _, answer = await operator.handle_user_input("QUEUE_FIXTURE")
+    except RuntimeError as exc:
+        return f"failed: {exc}"
+    return f"completed: {answer}"
+
+
+async def _sdk(root: Path, tmp: Path) -> str:
+    """An SDK program, which declares nothing: the default must be the safe side."""
+    from local_operator.harness.types import AgentEndEvent, Message
+    from local_operator.sdk import (
+        ApprovalPolicy,
+        SessionRoots,
+        SessionSpec,
+        open_session,
+    )
+
+    roots = SessionRoots(config_dir=root, agent_home=root.parent, cwd=tmp, allow_volatile=True)
+    spec = SessionSpec(
+        hosting="openai-compatible", model="m", approvals=ApprovalPolicy.declared(["bash", "jobs"])
+    )
+    ends: list[AgentEndEvent] = []
+    async with open_session(spec, roots=roots) as session:
+        session.subscribe(lambda e: ends.append(e) if isinstance(e, AgentEndEvent) else None)
+        await session.prompt("QUEUE_FIXTURE")
+    return "completed: " + str([m.text for m in ends[-1].messages if isinstance(m, Message)][-1])
+
+
+def _agent(root: Path) -> tuple[AgentRegistry, Any]:
+    from tests.unit.test_session_factory import _agent_fields
+
+    registry = AgentRegistry(root)
+    fields = _agent_fields("queued").model_copy(
+        update={"hosting": "openai-compatible", "model": "m"}
+    )
+    return registry, registry.create_agent(fields)
+
+
+Host = Callable[[Path, Path], Any]
+
+
+async def _release_once_idle(state: Rig) -> None:
+    """Free the slot well after the model's last word, as in the CLI cases."""
+    assert await asyncio.to_thread(state.idle.wait, 90)
+    await asyncio.sleep(2)
+    assert not state.marker.exists()
+    state.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [_scheduled, _chat, _sdk])
+async def test_every_other_host_waits_for_the_command_too(rig: Started, host: Host) -> None:
+    state, _ = rig
+    releasing = asyncio.create_task(_release_once_idle(state))
+    answer = await host(heavy_lease.lease_dir().parents[1], state.tmp)
+    await releasing
+    assert answer.endswith("The tests ran, exit 0") and answer.startswith("completed: ")
+    assert state.marker.read_text() == "payload\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [_scheduled, _chat])
+async def test_a_host_names_the_command_its_failed_turn_left_behind(
+    rig: Started, host: Host
+) -> None:
+    state, _ = rig
+    state.fail_after_queueing = True
+    answer = await host(heavy_lease.lease_dir().parents[1], state.tmp)
+    assert answer.startswith("failed: ") and not state.marker.exists()
+    assert "did not run: it was still waiting for the heavy-job slot" in answer
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_that_times_out_names_the_command(
+    rig: Started, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = rig
+
+    def _once_idle(self: Any) -> float:
+        return 25.0
+
+    from local_operator.scheduler_service import SchedulerService
+
+    monkeypatch.setattr(SchedulerService, "_run_timeout_seconds", _once_idle)
+    answer = await _scheduled(heavy_lease.lease_dir().parents[1], state.tmp)
+    assert state.idle.is_set() and not state.marker.exists()
+    assert answer.startswith("failed: ") and "timed out" in answer
+    assert "did not run: it was still waiting for the heavy-job slot" in answer
+
+
+@pytest.mark.asyncio
+async def test_only_a_host_that_declares_it_outlives_the_turn_is_not_held(
+    rig: Started, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default waits; the session runtime and the headless REPL opt out."""
+    from local_operator import cli
+    from local_operator.session.runtime.serving import spawn_owned_session
+
+    state, _ = rig
+    root = heavy_lease.lease_dir().parents[1]
+    config, registry = ConfigManager(root), AgentRegistry(root)
+    args = argparse.Namespace(
+        hosting=None, model=None, agent_name=None, agent_id=None, yolo=True, train=False
+    )
+    built: list[Any] = []
+    create = cli.create_session
+
+    async def _create(*a: Any, **kw: Any) -> Any:
+        built.append(await create(*a, **kw))
+        return built[-1]
+
+    async def _held(session: Any) -> bool:
+        async def _never(*_: Any) -> str:
+            await asyncio.sleep(3600)
+            return ""
+
+        session.jobs.hold_turn_for(session.jobs.register("bash", "bash: x", _never))
+        try:
+            await asyncio.wait_for(session._wait_for_held_jobs(), 1)
+        except asyncio.TimeoutError:
+            return True
+        return False
+
+    plain = await create(args, config, registry)
+    try:
+        assert await _held(plain)
+    finally:
+        await plain.dispose()
+
+    handle = await spawn_owned_session(asyncio.get_running_loop(), cwd=str(state.tmp))
+    try:
+        assert not await _held(handle._session)
+    finally:
+        await handle.dispose()
+
+    def _eof(_: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr(cli, "create_session", _create)
+    monkeypatch.setattr("builtins.input", _eof)
+    await cli._run_headless_repl(args, config, registry)
+    assert built[0]._outlives_turn

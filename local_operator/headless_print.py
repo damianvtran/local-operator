@@ -561,10 +561,9 @@ class PrintRenderer:
 
 def _report_unrun_commands(session: Any, renderer: PrintRenderer) -> bool:
     """Name each queued command the coming dispose cancels; True if any."""
-    unrun = getattr(session, "unrun_held_commands", None)
-    lines = unrun() if callable(unrun) else []
-    if not isinstance(lines, list):  # a test double
-        return False
+    from local_operator.harness.jobs import take_unrun_commands
+
+    lines = take_unrun_commands(session)
     for line in lines:
         renderer.console.print(line, style="yellow", highlight=False, markup=False, soft_wrap=True)
     return bool(lines)
@@ -661,7 +660,6 @@ async def run_print_mode(
     declare_headless = getattr(session, "declare_headless_host", None)
     if callable(declare_headless):
         declare_headless()
-    unrun_reported = False
     try:
         for message in messages:
             # A handler may REPORT a failed turn rather than raise, because the
@@ -679,7 +677,6 @@ async def run_print_mode(
                 renderer.failed = True
         # A turn waits for the commands it queued, so any left here were cut off
         # with it. Exit non-zero: the caller asked for work that did not happen.
-        unrun_reported = True
         if _report_unrun_commands(session, renderer):
             renderer.failed = True
         if not json_mode and not renderer.output_contract_failed:
@@ -697,8 +694,8 @@ async def run_print_mode(
     finally:
         if callable(unsubscribe):
             unsubscribe()
-        if not unrun_reported:  # an interrupt raised past the check above
-            _report_unrun_commands(session, renderer)
+        # For an interrupt raised past the check above; each is told only once.
+        _report_unrun_commands(session, renderer)
         # THE ONE-SHOT EXIT CLOSES THE DOOR BEFORE ITS DISPOSE (664a234ec561,
         # 2026-09-28): run_print_mode is how exec ends, and no departure rung
         # covers that path — ``begin_drain``/``begin_retire`` install these

@@ -592,6 +592,28 @@ def test_a_queued_call_returns_a_job_that_starts_by_itself(
     assert os.listdir(lease_env / "queue") == []
 
 
+@pytest.mark.parametrize("command, offered", [("pnpm build", True), ("nohup pnpm build", False)])
+def test_a_small_cap_is_suggested_only_where_the_lane_would_take_it(
+    lease_env: Path, tmp_path: Path, command: str, offered: bool
+) -> None:
+    """Following the hint costs the place in line, so it must be able to help."""
+
+    async def run() -> str:
+        jobs = AsyncJobManager()
+        context = ToolContext(cwd=str(tmp_path), session_id="s1", jobs=jobs)
+        held = _large(lease_env)
+        result = await builtin.execute_bash(
+            "t", {"command": command, "background": True}, None, None, context
+        )
+        await jobs.dispose()  # still queued, so nothing is ever built
+        held.release()
+        return _text(result)
+
+    text = asyncio.run(run())
+    assert "QUEUED, not started yet" in text
+    assert ("pass memory_mb=" in text) is offered
+
+
 def test_cancelling_a_queued_job_leaves_the_line_and_runs_nothing(
     lease_env: Path, tmp_path: Path
 ) -> None:

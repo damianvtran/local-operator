@@ -967,6 +967,17 @@ def _guard_note_job_settled(job: AsyncJob) -> None:
     note_job_settled(job)
 
 
+def take_unrun_commands(session: Any) -> list[str]:
+    """``session.take_unrun_commands()`` for a host about to dispose it.
+
+    Hosts are typed on ``SessionProtocol`` and driven by partial test doubles, so
+    a session without the method, or a mock of it, has nothing to report.
+    """
+    take = getattr(session, "take_unrun_commands", None)
+    lines = take() if callable(take) else []
+    return lines if isinstance(lines, list) else []
+
+
 class AsyncJobManager:
     """Registers and tracks background jobs with registrant-scoped delivery.
 
@@ -1690,7 +1701,7 @@ class AsyncJobManager:
     # -- turn holds ---------------------------------------------------------
 
     def hold_turn_for(self, job_id: str) -> None:
-        """Ask a host that is disposed with its turn to wait for ``job_id`` first.
+        """Ask a session that is disposed with its turn to wait for ``job_id``.
 
         For a command that was only told to wait (``bash``'s heavy-job queue): the
         caller meant to run it now, and a subagent or ``lop exec`` that ended its

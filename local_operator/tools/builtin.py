@@ -3499,8 +3499,8 @@ def _queue_as_job(
         )
     except Exception:  # noqa: BLE001 - no job slot free: wait in the foreground instead
         return None
-    # A subagent or `lop exec` is disposed when its turn ends, which would cancel
-    # this job before it ever ran: such a host waits for it first.
+    # Most hosts dispose the session when its turn ends, which would cancel this
+    # job before it ever ran: such a session waits for it first.
     hold = getattr(context.jobs, "hold_turn_for", None)
     if callable(hold):
         hold(job_id)
@@ -3509,7 +3509,9 @@ def _queue_as_job(
     place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
     hint = (
         ""
-        if heavy.narrow or params.memory_mb is not None or heavy.nests_lease
+        if heavy.narrow
+        or params.memory_mb is not None
+        or heavy.small_mb(heavy_lease.SMALL_JOB_MB, heavy_lease.SMALL_JOB_MB) is None
         else f"\nA command that needs at most {heavy_lease.SMALL_JOB_MB} MB can start sooner: "
         f"cancel this and pass memory_mb={heavy_lease.SMALL_JOB_MB} (enforced)."
     )
