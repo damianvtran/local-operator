@@ -130,6 +130,7 @@ from local_operator.harness.loop import (
     AgentLoop,
     LoopContext,
     _materialize_asides,
+    is_executed_work,
 )
 
 # The custom-message markers this session journals, renders and allow-lists,
@@ -2054,9 +2055,11 @@ ATTENTION_BANNER_STAMP_CEILING_S: float = 1.0
 #: with host load, the graph does not). One literal, two spellings.
 _CONTINUATION_PROMPT = _chrome_prompts.CONTINUATION_AFTER_COMPACTION
 
-#: Cap on auto-continuation turns within one user turn
-#: MAX_PAUSED_TURN_CONTINUATIONS): a compaction pass that keeps clearing the
-#: recovery band must not re-prompt forever.
+#: Cap on CONSECUTIVE post-compaction resumes that execute no tool call (the same
+#: rule as ``LoopConfig.max_paused_turn_continuations``): a compaction pass that
+#: keeps clearing the recovery band must not re-prompt forever, but a user turn
+#: that works between resumes is not a runaway. Compaction in the middle of a run
+#: never comes through here; only a reply cut at the output limit owes a resume.
 _MAX_CONTINUATIONS = 8
 
 #: How many turns may be dropped as born-pre-aborted before the session says so
@@ -8014,6 +8017,9 @@ class Session:
         self._project_sync_checked_turn: bool = False
         self._turn_tool_args: dict[str, dict[str, Any]] = {}
         self._turn_work_signals: int = 0
+        # Whether the current post-compaction resume executed a tool call. Owned by
+        # ``_drain_continuation``, its only reader, which clears it per resume.
+        self._resume_executed_work: bool = False
         self._turn_todos_completed: list[str] = []
         self._turn_project_written_since_work: bool = False
         self._turn_milestone_completed_bare: bool = False
@@ -12647,6 +12653,7 @@ class Session:
         verdict: str | None = None,
         reason: str | None = None,
         failures: int | None = None,
+        held: bool | None = None,
     ) -> None:
         """Journal one judge transition and publish it — the judge's only writer.
 
@@ -12667,6 +12674,8 @@ class Session:
             judge.reason = reason
         if failures is not None:
             judge.failures = int(failures)
+        if held is not None:
+            judge.held = held
         self._persist_goal_record()
         self.refresh_frontend_state()
 
@@ -15490,6 +15499,7 @@ class Session:
         # ``AudioInputUnsupported``); it is the audio door's rung-6 honest
         # error. It is cheap for every OTHER prompt: the check is one truthiness
         # test when ``audio`` is empty, which is every send but the recording.
+        arrived_at_epoch = self._abort_epoch
         # A PERSON'S PROMPT IS VISIBLE FROM HERE UNTIL IT HOLDS THE LOCK, so a
         # Team Bridge body follow-up that wins the lock first (queued on the
         # FIFO before this acquire, or across the expansion's await) yields
@@ -15596,6 +15606,11 @@ class Session:
             # live stream, a background job's peek) reaches the model before the
             # request this prompt is about to build.
             await self._flush_shape_incidents()
+            if harness_injected and self._abort_epoch != arrived_at_epoch:
+                # Only a FRESH request supersedes an interrupt. This turn was the
+                # harness's own (a goal or loop continuation) and the stop landed
+                # while it waited above, so running it would undo the stop.
+                raise RuntimeError("stopped before this continuation started")
             # A fresh user prompt supersedes any earlier interrupt request.
             self._abort_requested = False
             # ...and any earlier boundary cancel, for the same reason: the
@@ -17829,6 +17844,31 @@ class Session:
         """
         self._request_approval = handler
 
+    def _user_answered_card(self, message: CustomMessage) -> bool:
+        """Whether the USER answered this card, so a goal they stopped may go on.
+
+        The row alone cannot say. The agent's ``ask_withdraw answered_in_chat`` is
+        recorded as an ordinary user answer, and it can file words from before the
+        stop. The queue's record names the surface that answered, and ``chat`` is
+        written by that tool alone.
+
+        With no readable record the stop stays in force. A real answer always has
+        one: the queue builds the row from it, and every answer stores a surface.
+        """
+        if message.custom_type != ASK_RESPONSE_MESSAGE_TYPE:
+            return False
+        # A LATE answer counts. ``ask_answer_is_person`` leaves it out for the
+        # highlights, but the user still acted and it still opens a turn.
+        if not (ask_answer_is_person(message) or message.details.get("status") == "late"):
+            return False
+        try:
+            record = self.ask_queue().find(str(message.details.get("ask_id") or ""))
+            surface = record["answered_by"]["surface"]
+        except Exception:  # noqa: BLE001 — a failed read must not lose the delivery
+            logger.warning("could not read who answered a card; a held goal stays held")
+            return False
+        return bool(surface) and surface != "chat"
+
     async def deliver_ask_messages(self, messages: list[CustomMessage]) -> None:
         """Hand queued-ask response/timeout rows to this session (design §2.3).
 
@@ -17856,6 +17896,13 @@ class Session:
         """
         if not messages or self._disposed:
             return
+        if any(self._user_answered_card(message) for message in messages):
+            # Answering a card is the user acting, like a typed message, so a goal
+            # they stopped may go on from here. A decline, a dismissal and a
+            # deadline notice are not a request for more work and leave it held.
+            from local_operator.session.goal_judge import release_user_stop
+
+            release_user_stop(self)
         if self._is_streaming:
             for message in messages:
                 self._courtesy_wake_count += 1
@@ -32539,6 +32586,8 @@ class Session:
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
                         self._turn_executed_tool_calls += 1
+                    if is_executed_work(event.result):
+                        self._resume_executed_work = True
                     if event.tool_name == "todo":
                         self._turn_todo_calls += 1
                         self._session_todo_calls += 1
@@ -33441,9 +33490,9 @@ class Session:
 
     async def _drain_continuation(self) -> None:
         """Run queued auto-continuation prompts (post-compaction resume) as
-        sequential turns inside the same lock hold, capped at
-        ``_MAX_CONTINUATIONS`` — the remainder is dropped with a warning
-        notice so a thrashing recovery band cannot re-prompt forever."""
+        sequential turns inside the same lock hold. After ``_MAX_CONTINUATIONS``
+        in a row that execute no tool call, the remainder is dropped with a
+        warning notice so a thrashing recovery band cannot re-prompt forever."""
         if self._quiet_accepted_generation is not None:
             # Do not consume late work into an owner whose terminal boundary
             # has committed. Ordinary ingress owns the next admission.
@@ -33472,8 +33521,11 @@ class Session:
                 return
             message = self._continuation_queue.pop(0)
             self._reset_owed_reply_run()
+            # Per resume, not per user turn: ``_run_turn`` skips the turn-start
+            # resets, so earlier work would otherwise excuse every later resume.
+            self._resume_executed_work = False
             await self._run_turn([message], opener="continuation")
-            continuations += 1
+            continuations = 0 if self._resume_executed_work else continuations + 1
 
     def _spawn_background(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Route a fire-and-forget coroutine through the session task group

@@ -329,3 +329,11 @@ def test_the_rendered_plist_throttles_relaunches(tmp_path: Path) -> None:
     plan = plistlib.loads(path.read_bytes())
     assert plan["KeepAlive"] is True
     assert plan["ThrottleInterval"] >= loop_mod.BACKOFF_MAX_S
+
+
+def test_the_rendered_plist_opts_out_of_background_throttling(tmp_path: Path) -> None:
+    """Without the key launchd throttles the receiver's CPU and I/O, and on a
+    busy machine it stopped keeping up with its feed."""
+
+    path = install_mod.write_plist(tmp_path / "cfg", tmp_path / "rendered")
+    assert plistlib.loads(path.read_bytes())["ProcessType"] == "Interactive"

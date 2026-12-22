@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "audit_id": "goal-run-count-9ad9b86bbe06",
+  "audit_kind": "independent goal run counter delta review",
+  "locale": "vi",
+  "namespace": "tui.small",
+  "status": "passed",
+  "verdict": "pass",
+  "pr": "damianvtran/local-operator#5621",
+  "audited_revision": "0175c3390349ad4181c5c555e420e36b3cebab30",
+  "base_revision": "604117814c32956e06919b1eaa41879aab73a81d",
+  "scope": "One changed key (tui.small.goal_panel.judge_run): \"/{cap}\" removed because a goal has no turn limit. The other 136 keys are byte-identical to the base and carried forward without semantic re-audit.",
+  "keys_audited": [
+    "tui.small.goal_panel.judge_run"
+  ],
+  "keys_total": 137,
+  "source_sha256": "71aafa9936256ce866050a9df13fae80ee8369b3cb52194078890333e05a273d",
+  "target_sha256": "7c26bf3789bfffed07c154636c880e1e29caa2e2fcdc8f37442b017cb853d4d7",
+  "context_sha256": "745d3c935f828952f915089a900deefbddae87624709e20acf7c5f4c2fc233bf",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/tui.small.json",
+    "target": "local_operator/i18n/catalogues/vi/tui.small.json",
+    "context": "local_operator/i18n/catalogues/en/tui.small.context.json",
+    "glossary": "i18n/glossary.md",
+    "style": "i18n/style-guides/vi.md"
+  },
+  "translator": {
+    "agent": "coder (lopdev)",
+    "session": "a2886126bbc8",
+    "model": "anthropic/claude-opus-5-6",
+    "date": "2026-12-21"
+  },
+  "auditor": {
+    "agent": "i18n-auditor (lopdev)",
+    "session": "9ad9b86bbe06",
+    "model": "anthropic/claude-opus-5-6",
+    "date": "2026-12-21",
+    "independent_from_translator": true,
+    "result": "pass",
+    "unresolved_blocker_major": 0,
+    "minor": 0,
+    "nit": 0,
+    "findings": []
+  },
+  "key_results": {
+    "tui.small.goal_panel.judge_run": {
+      "result": "pass",
+      "base_value": "lượt {run}/{cap}",
+      "audited_value": "lượt {run}"
+    }
+  },
+  "provenance": "Written by the coder from the auditor's verdict as relayed by the lopdev manager. The auditor read these bytes in the worktree before they were committed; they are unchanged in audited_revision. The auditor confirmed the changed-key set, the {run} placeholder set and the English source hash. The coder computed the target and context hashes and the carry-forward comparison.",
+  "native_rendering": {
+    "performed": false,
+    "note": "No native-script terminal rendering was observed for this change."
+  }
+}

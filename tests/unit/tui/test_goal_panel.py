@@ -23,11 +23,11 @@ from rich.cells import cell_len
 from rich.style import Style
 from textual.content import Content
 
-from local_operator.session.goal_judge import MAX_GOAL_CONTINUATIONS
 from local_operator.tui import app as app_module
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.goal_panel import (
     MAX_HISTORY_ROWS,
+    MIN_PANEL_WIDTH,
     PANEL_PADDING_CELLS,
     PANEL_PADDING_ROWS,
     GoalPanel,
@@ -107,7 +107,6 @@ def _body(**kwargs: object):  # noqa: ANN201
         "judge": {"state": "continuing", "run": 2, "verdict": "continue", "reason": "more to do"},
         "history": [],
         "width": 80,
-        "cap": MAX_GOAL_CONTINUATIONS,
     }
     params.update(kwargs)
     return build_goal_body(**params)  # type: ignore[arg-type]
@@ -121,7 +120,7 @@ def test_an_active_goal_is_shown_unstruck_with_its_judge_state() -> None:
     assert GOAL in body.plain
     assert "— active" in body.plain
     assert "judge: continuing" in body.plain
-    assert f"run 2/{MAX_GOAL_CONTINUATIONS}" in body.plain
+    assert "judge: continuing · run 2 — more to do" in body.plain
     assert GOAL not in _struck_spans(body), "an active goal must not be struck"
 
 
@@ -196,35 +195,37 @@ def test_clamp_history_rows_never_takes_the_card_off_the_screen() -> None:
     assert squeezed > clamp_history_rows(MAX_HISTORY_ROWS, available_rows=12)
 
 
-def test_the_judge_line_names_the_wire_state_and_labels_the_fraction() -> None:
-    """One vocabulary, one separator, and a fraction that says of what.
+@pytest.mark.parametrize("run", [2, 40, 1234, 9999])
+def test_a_growing_run_count_stays_on_the_judge_row(run: int) -> None:
+    """The count has no maximum, so four digits must fit the narrowest full card."""
+    width = MIN_PANEL_WIDTH - PANEL_PADDING_CELLS
+    body = _body(judge={"state": "continuing", "run": run}, width=width)
+    row = next(line for line in body.plain.splitlines() if line.startswith("judge:"))
+    assert row == f"judge: continuing · run {run}"
+    assert cell_len(row) <= width
+
+
+def test_the_judge_line_names_the_wire_state_and_labels_the_count() -> None:
+    """One vocabulary, one separator, and a labelled count with no total.
 
     The card called the same state `stopped` in the minute the notice called it
-    `stalled`, joined a ` · ` onto a clause that already opened with `— `, and
-    printed a bare `2/12` (design D5/D7, UX U8). The state word is the WIRE's now.
+    `stalled`, and joined a ` · ` onto a clause that already opened with `— `
+    (design D5, UX U8). The state word is the WIRE's now. The count has no
+    denominator because a goal has no turn limit. The reason is the one an older
+    build persisted at its cap, which this card still prints as stored.
     """
-    line = judge_line(
-        {
-            "state": "stalled",
-            "run": MAX_GOAL_CONTINUATIONS,
-            "reason": "stopped after 12 continuations",
-        },
-        cap=MAX_GOAL_CONTINUATIONS,
-    )
-    assert line.plain == (
-        f"judge: stalled · run {MAX_GOAL_CONTINUATIONS}/{MAX_GOAL_CONTINUATIONS}"
-        " — stopped after 12 continuations"
-    ), "no `· —` doubling, and the fraction is labelled"
+    line = judge_line({"state": "stalled", "run": 12, "reason": "stopped after 12 continuations"})
+    assert line.plain == "judge: stalled · run 12 — stopped after 12 continuations"
     # THE ONE STATE THAT ASKS SOMETHING IS NOT PAINTED LIKE THE PASSIVE ONES: a
     # resolved theme colour for the stall, plain `dim` for everything else.
     assert isinstance(line.style, Style) and line.style.color is not None
-    assert judge_line({"state": "waiting"}, cap=3).style == "dim"
+    assert judge_line({"state": "waiting"}).style == "dim"
     # An idle judge has not RUN; it is not a card with no goal on it (UX U7).
-    assert judge_line({"state": "idle"}, cap=3).plain == "judge: idle (the judge has not run)"
+    assert judge_line({"state": "idle"}).plain == "judge: idle (the judge has not run)"
     # An unknown member of the closed vocabulary (a newer writer's) prints as
     # itself rather than being dropped or crashing the card.
-    assert judge_line({"state": "pondering"}, cap=3).plain == "judge: pondering"
-    assert judge_line(None, cap=3).plain == "judge: —"
+    assert judge_line({"state": "pondering"}).plain == "judge: pondering"
+    assert judge_line(None).plain == "judge: —"
 
 
 def test_the_action_keys_are_the_panels_own_and_not_global() -> None:
@@ -950,7 +951,8 @@ async def test_a_viewers_card_reads_the_record_off_the_wire() -> None:
         app._open_goal_panel()
         await pilot.pause()
         body = _card_text(app.query_one(GoalPanel))
-    assert f"judge: continuing · run 2/{MAX_GOAL_CONTINUATIONS}" in body
+    assert "judge: continuing · run 2" in body
+    assert "run 2/" not in body
     assert "ship the wire-only objective" in body
     assert "none yet" not in body
     # ...and it is still a READ-ONLY card: the source moved, the ownership did not.

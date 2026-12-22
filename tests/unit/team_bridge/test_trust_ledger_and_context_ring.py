@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -1270,6 +1272,306 @@ class TestTrustLedger:
             assert "idx_screening_receipts_trust" in indexes
         finally:
             conn.close()
+
+
+TRUST_LOOKUP_INDEXES = {
+    "body_reservations_message": ("body_reservations", ["owner_key", "message_id"]),
+    "idx_screening_attempts_owner_message_at": (
+        "screening_attempts",
+        ["owner_key", "message_id", "at"],
+    ),
+}
+
+
+def _trust_index_columns(config_dir: Path) -> dict[str, tuple[str, list[str]]]:
+    """``{index: (table, columns)}`` for the trust lookup indexes on disk."""
+
+    conn = sqlite3.connect(state_db_path(config_dir))
+    try:
+        found: dict[str, tuple[str, list[str]]] = {}
+        for name, table in conn.execute(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall():
+            if name in TRUST_LOOKUP_INDEXES:
+                columns = [r[2] for r in conn.execute(f"PRAGMA index_info({name})").fetchall()]
+                found[name] = (table, columns)
+        return found
+    finally:
+        conn.close()
+
+
+def _drop_trust_indexes(config_dir: Path, *, version: int | None = None) -> None:
+    """Put a store back to what a build without the indexes left on disk."""
+
+    conn = sqlite3.connect(state_db_path(config_dir))
+    try:
+        for name in TRUST_LOOKUP_INDEXES:
+            conn.execute(f"DROP INDEX IF EXISTS {name}")
+        if version is not None:
+            conn.execute(
+                "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'", (str(version),)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_lookup_rows(store: Store, owner: OwnerSnapshot, *, now: float) -> None:
+    """Receipts whose tier depends on BOTH correlated lookups.
+
+    ``acc_mentioned`` and ``acc_ambient`` differ only in ``body_reservations``
+    (their receipts carry no ``prompt_addressed``), and ``acc_discarded`` is in
+    caution only through ``screening_attempts``: its decision row has no sender
+    kind, and the NEWEST attempt is the one that names it.
+    """
+
+    # Runs the one-time backfill while the ledger is empty. Later it would copy
+    # each mention onto the receipts, and the mention lookup would decide nothing.
+    store.compute_sender_trust_tier(
+        owner, sender_account_id="acc_mentioned", prompt_sender_kind="human", now=now
+    )
+    key = _owner_key(owner)
+    scope = f"{owner.canonical_base_url}|{owner.account_id}"
+    for sender, mention in (("acc_mentioned", 1), ("acc_ambient", 0), ("acc_discarded", 1)):
+        for i in range(21):
+            _insert_receipt_row(
+                store,
+                owner,
+                message_id=f"bcmsg_{sender}_{i}",
+                created_at=now - (i % 7) * 86400.0 - 3600.0,
+                sender_account_id=sender,
+                prompt_addressed=None,
+            )
+        conn = sqlite3.connect(state_db_path(store.config_dir))
+        try:
+            conn.executemany(
+                "INSERT INTO body_reservations ("
+                "owner_key, account_id, tenant_id, endpoint_id, credential_id, "
+                "canonical_base_url, enrollment_generation, conversation_id, message_id, "
+                "conversation_seq, mention, body_sha256, screening_fingerprint, policy_epoch, "
+                "designated_session, state, created_at, updated_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        key,
+                        owner.account_id,
+                        owner.tenant_id,
+                        owner.endpoint_id,
+                        owner.credential_id,
+                        owner.canonical_base_url,
+                        owner.enrollment_generation,
+                        CONV_ID,
+                        f"bcmsg_{sender}_{i}",
+                        i + 1,
+                        mention,
+                        _sha(f"{sender}-{i}"),
+                        "fp",
+                        1,
+                        "sess_1",
+                        "completed",
+                        now,
+                        now,
+                    )
+                    for i in range(21)
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    _record_owner_discard(
+        store,
+        owner,
+        message_id="bcmsg_discard",
+        sender_account_id="acc_discarded",
+        sender_kind="human",
+        decided_at=now - 3600.0,
+    )
+    conn = sqlite3.connect(state_db_path(store.config_dir))
+    try:
+        Store._ensure_attempt_allocation_columns(conn)
+        conn.execute("UPDATE work_scope_decisions SET sender_kind = NULL")
+        conn.executemany(
+            "INSERT INTO screening_attempts ("
+            "attempt_id, kind, account_scope, owner_key, message_id, at, "
+            "sender_account_id, sender_kind) VALUES (?,?,?,?,?,?,?,?)",
+            [
+                ("att_new", "logical", scope, key, "bcmsg_discard", now - 10, "acc_d", "human"),
+                ("att_old", "logical", scope, key, "bcmsg_discard", now - 20, "acc_d", "agent"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _tiers(store: Store, owner: OwnerSnapshot, *, now: float) -> dict[str, str]:
+    return {
+        f"{sender}/{kind}": store.compute_sender_trust_tier(
+            owner, sender_account_id=sender, prompt_sender_kind=kind, now=now
+        )
+        for sender in ("acc_mentioned", "acc_ambient", "acc_discarded")
+        for kind in ("human", "agent")
+    }
+
+
+class TestTrustLookupIndexes:
+    """The per-receipt lookups must reach ``message_id`` through an index.
+
+    Without one, a single tier computation cost receipts x table size on the
+    connector's only thread (24-35 s on a real store) and wakes stopped. The
+    PLAN is asserted, never wall time.
+    """
+
+    def test_a_fresh_store_has_the_indexes(self, tmp_path: Path) -> None:
+        store = Store(tmp_path)
+        assert store.active_owner() is None  # the real open path creates the file
+        assert _trust_index_columns(tmp_path) == TRUST_LOOKUP_INDEXES
+
+    @pytest.mark.parametrize("version", [8, 7, 6])
+    def test_an_existing_store_gains_them_on_open_with_its_rows_intact(
+        self, tmp_path: Path, version: int
+    ) -> None:
+        """v8 is the case that matters: a stamped store never re-runs schema DDL."""
+
+        store, owner, _ = _setup_store(tmp_path)
+        _insert_receipt_row(store, owner, message_id="bcmsg_1", created_at=1.0)
+        _drop_trust_indexes(tmp_path, version=version)
+        assert _trust_index_columns(tmp_path) == {}
+
+        with Store(tmp_path)._connect() as conn:
+            store._init(conn)
+
+        assert _trust_index_columns(tmp_path) == TRUST_LOOKUP_INDEXES
+        conn = sqlite3.connect(state_db_path(tmp_path))
+        try:
+            stamp = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            assert stamp == ("8",)
+            receipts = conn.execute("SELECT message_id FROM screening_receipts").fetchall()
+            assert receipts == [("bcmsg_1",)]
+        finally:
+            conn.close()
+
+    def test_a_store_that_already_carries_them_is_not_written(self, tmp_path: Path) -> None:
+        """One live store was indexed by hand; opening it must change nothing."""
+
+        store, _, _ = _setup_store(tmp_path)
+        conn = sqlite3.connect(state_db_path(tmp_path))
+        try:
+            before = conn.execute("PRAGMA schema_version").fetchone()
+            with store._connect() as opened:
+                store._init(opened)
+                assert opened.in_transaction is False
+            assert conn.execute("PRAGMA schema_version").fetchone() == before
+        finally:
+            conn.close()
+
+    def test_a_held_write_lock_does_not_refuse_the_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Many processes share the file: the index waits, the reader does not fail."""
+
+        store, owner, _ = _setup_store(tmp_path)
+        _drop_trust_indexes(tmp_path)
+        monkeypatch.setattr("local_operator.team_bridge.store._BUSY_TIMEOUT_MS", 1)
+        holder = sqlite3.connect(state_db_path(tmp_path), isolation_level=None)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            assert store.active_owner() == owner
+            assert _trust_index_columns(tmp_path) == {}
+            holder.execute("ROLLBACK")
+        finally:
+            holder.close()
+        assert store.active_owner() == owner
+        assert _trust_index_columns(tmp_path) == TRUST_LOOKUP_INDEXES
+
+    def test_every_correlated_lookup_binds_owner_and_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Plans the statements the store REALLY ran, so a reworded query is covered.
+
+        The backfill flag is cleared first: its UPDATEs make the same lookups,
+        and on a pre-index store they run inside the very first tier call.
+        """
+
+        now = 1_750_000_000.0
+        store, owner, _ = _setup_store(tmp_path)
+        _seed_lookup_rows(store, owner, now=now)
+        _drop_trust_indexes(tmp_path)
+        conn = sqlite3.connect(state_db_path(tmp_path))
+        try:
+            conn.execute("DELETE FROM schema_meta WHERE key = 'trust_ledger_backfill_v10'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        ran: list[str] = []
+        connect = store._connect
+
+        @contextmanager
+        def traced() -> Iterator[sqlite3.Connection]:
+            with connect() as opened:
+                opened.set_trace_callback(ran.append)
+                yield opened
+
+        monkeypatch.setattr(store, "_connect", traced)
+        tier = store.compute_sender_trust_tier(
+            owner, sender_account_id="acc_mentioned", prompt_sender_kind="human", now=now
+        )
+        assert tier == "established"
+
+        lookups = [
+            sql
+            for sql in dict.fromkeys(ran)
+            if "FROM body_reservations b" in sql or "FROM screening_attempts a" in sql
+        ]
+        # Two backfill UPDATEs, the receipts query and the discard query.
+        verbs = [sql.split(None, 1)[0] for sql in lookups]
+        assert verbs == ["UPDATE", "UPDATE", "SELECT", "SELECT"]
+        conn = sqlite3.connect(state_db_path(tmp_path))
+        try:
+            for sql in lookups:
+                plan = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
+                steps = [step for step in plan if step.split()[1] in ("a", "b")]
+                assert steps, plan
+                for step in steps:
+                    index = (
+                        "body_reservations_message"
+                        if step.split()[1] == "b"
+                        else "idx_screening_attempts_owner_message_at"
+                    )
+                    assert step.startswith("SEARCH "), plan
+                    assert f"INDEX {index} (owner_key=? AND message_id=?)" in step, plan
+        finally:
+            conn.close()
+
+    def test_tiers_are_the_same_with_and_without_the_indexes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 1_750_000_000.0
+        store, owner, _ = _setup_store(tmp_path)
+        _seed_lookup_rows(store, owner, now=now)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("local_operator.team_bridge.store._TRUST_LOOKUP_INDEXES", ())
+            _drop_trust_indexes(tmp_path)
+            unindexed = _tiers(store, owner, now=now)
+            assert _trust_index_columns(tmp_path) == {}
+        indexed = _tiers(store, owner, now=now)
+        assert _trust_index_columns(tmp_path) == TRUST_LOOKUP_INDEXES
+
+        assert indexed == unindexed
+        # Not vacuous: each correlated lookup decides one of these.
+        assert indexed == {
+            "acc_mentioned/human": "established",
+            "acc_mentioned/agent": "new",
+            "acc_ambient/human": "active",
+            "acc_ambient/agent": "new",
+            "acc_discarded/human": "caution",
+            "acc_discarded/agent": "new",
+        }
 
 
 # =============================================================================

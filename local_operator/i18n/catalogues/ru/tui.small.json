@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — готово",
   "tui.small.goal_panel.judge_absent": "судья: —",
   "tui.small.goal_panel.judge_line": "судья: {words}",
-  "tui.small.goal_panel.judge_run": "запуск {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "запуск {run}",
   "tui.small.goal_panel.more_settled_indent": "  … ещё завершено: {hidden}",
   "tui.small.goal_panel.more_settled": "… ещё завершено: {hidden}",
   "tui.small.network_panel.relay_checking_indent": "  relay: проверка…\n",

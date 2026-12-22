@@ -349,14 +349,15 @@ the one the desktop client reads): nothing is rolled back, the
   this rung deliberately spares stays visible beside the status.
 
   `status` is `interrupted` or `idle`; `idle` is a 200 and a SUCCESS — a
-  cold session is NOT engaged to answer this, and one between turns simply has
+  cold session is NOT engaged to answer this, and one sitting idle simply has
   nothing to stop. "No owner" here means the SOCKET is down, not that the viewer is
   cold: a session mid-refresh holds a live, serving runtime while its event feed
   resyncs, and it must be interrupted rather than answered `idle`.
   `interrupted` is a CLAIM that work was stopped, so the route answers
   `idle` whenever nothing would be: it reads the follower's published roster first
   and skips the owner call entirely when there is no live turn, no parked card, no
-  running `task` job and no running goal loop. (A running backgrounded `bash` job is
+  running `task` job, no running goal loop and no goal between two turns (its judge
+  state is `judging` or `continuing`). (A running backgrounded `bash` job is
   deliberately NOT one of those terms — this rung never touches one, so a session
   whose only live work is a build has nothing to interrupt.) A parked card with NO
   live turn is the exception that must still run, because that orphan is what the
@@ -364,6 +365,12 @@ the one the desktop client reads): nothing is rolled back, the
   receipt naming the refusal. The receipt is `""` for `idle`, because there is no
   owner sentence to report and an invented one is the same overstatement the receipt
   itself is written to avoid.
+
+  A press that stops a turn, a loop or a goal between two turns also holds the
+  standing goal: it stays set, its judge state reads `waiting`, and neither the judge
+  nor the recovery check continues it until the user sends a message, answers a
+  question card, or sets the goal again. The hold survives a restart. An abort the
+  harness makes for itself does not hold the goal.
 
   The runtime op it maps to is the existing `abort` control frame
   (`AttachedSession.interrupt` → `AttachedSession.abort` → `ServingSessionHandle
@@ -419,7 +426,7 @@ constants in `session/goal.py` and `session/goal_judge.py`.
 
 * **Bare `/goal` has two shapes, one per kind of host.** A terminal that OWNS the
   session opens the goal card (`tui/widgets/goal_panel.py`) and prints nothing. The
-  card shows the objective, the judge line (`judge: <state> · run <n>/12`) and the
+  card shows the objective, the judge line (`judge: <state> · run <n>`) and the
   settled list. Its two keys are `d` (done) and `c` (clear, which takes two presses
   because there is no undo). A follower, the runtime and the desktop print
   `goal_report`'s one line instead: `goal: <text> — active`,
@@ -441,18 +448,19 @@ constants in `session/goal.py` and `session/goal_judge.py`.
 * **The `<goal>` prompt block is withheld once the goal is `done`.** The text stays
   for the surfaces to show, but it is not presented to the model as work to pursue.
 * **A stall is announced once, on entry to `stalled`**, as a transcript notice on
-  every host that runs the judge. There is one sentence for each bound:
+  every host that runs the judge. There is one sentence for each cause:
 
-  | bound | notice |
+  | cause | notice |
   |---|---|
   | three consecutive unreadable verdicts | `goal stalled: judge could not decide — send a message to continue` |
-  | 12 continuations in one streak | `goal stalled: stopped after 12 continuations — send a message to continue` |
   | a reason this build cannot name | `goal stalled: auto-continuation stopped — send a message to continue` |
 
-  The cap's wording is the canonical one. The judge publishes it as the record's
-  `reason` (`STALLED_CAP_REASON`), so it is part of the wire contract, and every
-  surface prints the same sentence. The earlier design draft's
-  `reached the continuation limit` wording was not shipped.
+  A goal has no turn limit: a `CONTINUE` verdict always earns another turn, and the
+  judge record's `run` is a count with no maximum. The judge publishes the cause as
+  the record's `reason` (`STALLED_BREAKER_REASON`), so it is part of the wire
+  contract, and every surface prints the same sentence. A record stalled by an older
+  build can still carry the reason `stopped after 12 continuations`; surfaces print it
+  as stored, and the goal resumes like any other stall.
 
 The terminal's argument picker offers `--clear` on an empty `/goal `
 argument while a goal is set, and `--stop` on an empty `/loop ` argument while that

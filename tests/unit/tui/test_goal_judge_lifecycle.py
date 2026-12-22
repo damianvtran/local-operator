@@ -28,11 +28,8 @@ import pytest
 from local_operator.session.errors import TurnInFlight
 from local_operator.session.goal_judge import (
     GOAL_JUDGE_FAILURES,
-    MAX_GOAL_CONTINUATIONS,
     STALLED_BREAKER_NOTICE,
     STALLED_BREAKER_REASON,
-    STALLED_CAP_NOTICE,
-    STALLED_CAP_REASON,
     goal_continuation_prompt,
 )
 from local_operator.tui.app import OperatorApp
@@ -378,24 +375,105 @@ async def test_a_stall_is_announced_once_and_names_the_breaker() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cap_stall_is_announced_once_and_names_the_cap() -> None:
-    """The other bound, in the same one-word state: the receipt must say which.
+async def test_a_goal_an_older_build_stalled_runs_until_achieved() -> None:
+    """No turn limit on this host either, and an old cap stall is not a dead end.
 
-    A goal that stopped at the continuation cap and one the judge gave up on send
-    the user to two different places, and the reason on the record is what tells
-    them apart.
+    The restored record is the one a build before 2026-12-21 left behind at 12
+    continuations. One message restarts it, and 40 CONTINUE verdicts later it is
+    still working: only ACHIEVED ends it, with no stall announced on the way.
     """
-    session = _armed([CONTINUE] * (MAX_GOAL_CONTINUATIONS + 1))
+    session = _armed([CONTINUE] * 40 + [ACHIEVED])
+    session.note_goal_judge(state="stalled", run=12, reason="stopped after 12 continuations")
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _boot_settled(pilot, app, session)
         app.post_message(TurnEnded(aborted=False, error=None))
-        await _settle(pilot, 24)
+        await settle(
+            pilot,
+            lambda: session.goal_status == "done" and not app._interaction.goal.judge_in_flight,
+            what="the goal ran until its ACHIEVED verdict",
+        )
+        assert session.prompts == [goal_continuation_prompt(GOAL)] * 40
         assert session.goal_judge is not None
-        assert session.goal_judge["state"] == "stalled"
-        assert session.goal_judge["reason"] == STALLED_CAP_REASON
-        assert len(session.prompts) == MAX_GOAL_CONTINUATIONS
-        assert _stall_notices(app) == [STALLED_CAP_NOTICE]
+        assert session.goal_judge["run"] == 40
+        assert _stall_notices(app) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+@pytest.mark.parametrize("phase", ["judging", "queued"])
+async def test_a_stop_between_turns_holds_the_goal_until_the_user_returns(
+    monkeypatch: pytest.MonkeyPatch, key: str, phase: str
+) -> None:
+    """Nothing is streaming here, which is why the key used to do nothing."""
+    session = _armed([CONTINUE, ACHIEVED], due=True)
+    gate = asyncio.Event()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        # Boot's own recovery check is not this test's subject.
+        monkeypatch.setattr(session, "goal_recovery_due", lambda: False)
+        await _boot_settled(pilot, app, session)
+        if phase == "judging":
+            answer = session.complete_aside
+
+            async def held_answer(*args, **kwargs):
+                await gate.wait()
+                return await answer(*args, **kwargs)
+
+            monkeypatch.setattr(session, "complete_aside", held_answer)
+        else:
+            # Every admission meets a session that has not let go of its lock.
+            session.turn_in_flight_prompts = 10_000
+        app.post_message(TurnEnded(aborted=False, error=None))
+        state = "judging" if phase == "judging" else "continuing"
+        await settle(pilot, lambda: session.goal_judge["state"] == state, what=state)
+        await pilot.press(key)
+        gate.set()
+        session.turn_in_flight_prompts = 0
+        await settle(
+            pilot, lambda: not app._interaction.goal.judge_in_flight, what="the chain let go"
+        )
+        assert session.prompts == []
+        assert session.goal_judge["state"] == "waiting"
+        assert session.goal_status == "active"
+
+        # The recovery check is due and must leave a stopped goal alone.
+        calls = session.judge_calls
+        monkeypatch.setattr(session, "goal_recovery_due", lambda: True)
+        app._poll_goal_recovery()
+        await _settle(pilot)
+        assert session.judge_calls == calls and session.prompts == []
+
+        # A message from the user is what lets it continue.
+        app._submit_prompt("carry on")
+        await _settle(pilot)
+        assert not session.goal_judge_state.held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+async def test_a_stop_holds_a_goal_whose_judge_a_restart_cut_off(key: str) -> None:
+    """The restored record says `judging`, the panel shows it, and nothing runs."""
+    session = _armed([CONTINUE])
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _boot_settled(pilot, app, session)
+        session.note_goal_judge(state="judging")
+        assert not app._interaction.goal.judge_in_flight
+        await pilot.press(key)
+        assert session.goal_judge_state.held
+        assert session.goal_judge["state"] == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_on_an_idle_terminal_does_not_hold_the_goal() -> None:
+    """It is also how people leave, and leaving must not suspend the goal."""
+    session = _armed([ACHIEVED])
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _boot_settled(pilot, app, session)
+        await pilot.press("ctrl+c")
+        assert not session.goal_judge_state.held
 
 
 @pytest.mark.asyncio

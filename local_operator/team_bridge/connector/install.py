@@ -174,6 +174,14 @@ def render_plist(config_dir: Path) -> dict[str, object]:
         # refusal (it idles in-process), so this only paces real failures, at
         # the loop's own backoff cap (loop.BACKOFF_MAX_S).
         "ThrottleInterval": 60,
+        # The same key the browser bridge, mobile and relay daemons set, for the
+        # same reason: it holds a long-lived feed and its timers. Without it
+        # launchd applies its default CPU and I/O throttling, and on a busy
+        # machine the receiver barely ran (measured at host load ~200: 13 s of
+        # CPU in 9 minutes), so messages waited unscreened. An installed job
+        # picks this up through ``refresh_plist_if_stale``, which compares
+        # content and reloads.
+        "ProcessType": "Interactive",
         "EnvironmentVariables": {"LOCAL_OPERATOR_CONNECTOR": "1"},
         # Only what escapes the in-process rotating handler lands here
         # (``__main__._configure_logging`` is the operative diagnostic); launchd

@@ -10610,7 +10610,13 @@ class RuntimeServer:
                 fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
             return await h.steer(frame["text"], **fields)
         if op == "abort":
-            return await h.abort()
+            # The person's stop button on every surface, and the only sender that
+            # says so. Probed like the prompt fields: a reduced handle may not
+            # take the keyword.
+            stop: dict[str, Any] = {}
+            if "user_stop" in inspect.signature(h.abort).parameters:
+                stop["user_stop"] = True
+            return await h.abort(**stop)
         if op == "cancel":
             # Two rungs, one op, because the CHOICE is the feature. The default
             # is graceful: a supervisor cancelling a sentinel mid-``git push``

@@ -3573,3 +3573,437 @@ async def test_sliding_ttl_renewal_on_active_direct_input_leases(
     assert res_int.details is not None and res_int.details["code"] == "user_interrupted"
     assert controller.direct_interrupted is True
     assert controller.direct_lease is None
+
+
+@pytest.mark.asyncio
+async def test_lease_acquire_resolves_app_id_from_window_id_with_full_policy_checks(env) -> None:
+    """Fix 4: lease_acquire(window_id=...) resolves app_id cleanly and enforces full policy."""
+    host, controller, tool, ctx = env
+    host.custom_apps_list = [
+        {
+            "app_id": "com.valvesoftware.steam.helper",
+            "name": "Steam Helper",
+            "pid": 777,
+            "active": True,
+            "frontmost": True,
+            "windows": [
+                {
+                    "window_id": "121",
+                    "app_id": "com.valvesoftware.steam.helper",
+                    "title": "Steam",
+                    "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                    "focused": True,
+                    "onscreen": True,
+                }
+            ],
+        },
+        {
+            "app_id": "com.1password.1password",
+            "name": "1Password",
+            "pid": 888,
+            "active": False,
+            "windows": [
+                {
+                    "window_id": "w-1p",
+                    "app_id": "com.1password.1password",
+                    "title": "1Password Vault",
+                    "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+                    "onscreen": True,
+                }
+            ],
+        },
+        {
+            "app_id": APP_A,
+            "name": "Alpha",
+            "pid": 999,
+            "active": False,
+            "windows": [
+                {
+                    "window_id": "w-dup",
+                    "app_id": APP_A,
+                    "title": "Alpha",
+                    "onscreen": True,
+                },
+                {
+                    "window_id": "w-keychain",
+                    "app_id": APP_A,
+                    "title": "Keychain Access wants to sign",
+                    "onscreen": True,
+                },
+            ],
+        },
+        {
+            "app_id": APP_B,
+            "name": "Beta",
+            "pid": 1000,
+            "active": False,
+            "windows": [
+                {
+                    "window_id": "w-dup",
+                    "app_id": APP_B,
+                    "title": "Beta",
+                    "onscreen": True,
+                }
+            ],
+        },
+    ]
+
+    # 1) Allowed window_id without app_id resolves app_id cleanly and acquires lease.
+    res_ok = await tool.execute(
+        "c-la-win-ok",
+        {"op": "lease_acquire", "window_id": "121", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_ok.is_error is False, res_ok.text
+    assert controller.direct_lease is not None
+    assert controller.direct_lease.target == Target(
+        app_id="com.valvesoftware.steam.helper", window_id="121"
+    )
+    await tool.execute("c-la-win-rel", {"op": "lease_release"}, None, None, ctx)
+
+    # 2) Hard-denied app window_id refuses with hard_denied_surface and zero /lease RPCs!
+    before_leases = [r for r in host.requests if r["path"] == "/lease"]
+    res_1p = await tool.execute(
+        "c-la-win-1p",
+        {"op": "lease_acquire", "window_id": "w-1p"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_1p.is_error is True and res_1p.details is not None
+    assert res_1p.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+    assert len([r for r in host.requests if r["path"] == "/lease"]) == len(before_leases)
+
+    # 3) Sensitive window title refuses with hard_denied_surface and zero /lease RPCs!
+    res_kc = await tool.execute(
+        "c-la-win-kc",
+        {"op": "lease_acquire", "window_id": "w-keychain"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_kc.is_error is True and res_kc.details is not None
+    assert res_kc.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+    assert len([r for r in host.requests if r["path"] == "/lease"]) == len(before_leases)
+
+    # 4) Narrowed app_ids refuses out-of-scope resolved app_id with policy_denied!
+    res_out = await tool.execute(
+        "c-la-win-out",
+        {"op": "lease_acquire", "window_id": "121", "app_ids": [APP_A]},
+        None,
+        None,
+        ctx,
+    )
+    assert res_out.is_error is True and res_out.details is not None
+    assert res_out.details["code"] == ErrorCode.POLICY_DENIED.value
+
+    # 5) Unknown window_id -> window_not_found; ambiguous window_id -> invalid_request.
+    res_miss = await tool.execute(
+        "c-la-win-miss",
+        {"op": "lease_acquire", "window_id": "no-such-win"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_miss.is_error is True and res_miss.details is not None
+    assert res_miss.details["code"] == ErrorCode.WINDOW_NOT_FOUND.value
+
+    res_amb = await tool.execute(
+        "c-la-win-amb",
+        {"op": "lease_acquire", "window_id": "w-dup"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_amb.is_error is True and res_amb.details is not None
+    assert res_amb.details["code"] == ErrorCode.INVALID_REQUEST.value
+
+
+@pytest.mark.asyncio
+async def test_observe_scope_display_without_app_id_and_un_narrowed_desktop_worker(env) -> None:
+    """Fix 4: observe(scope='display') without app_id captures full display and fails closed."""
+    host, controller, tool, ctx = env
+
+    # 1) Direct desktop-scope call with scope='display' (omitting mode and app_id) succeeds!
+    res_direct = await tool.execute(
+        "c-obs-scope-disp",
+        {"op": "observe", "scope": "display", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_direct.is_error is False, res_direct.text
+    assert "(display=primary mode=screenshot)" in res_direct.text
+    assert any(getattr(b, "type", None) == "image" for b in res_direct.content)
+
+    # 2) Un-narrowed cursor_scope='desktop' worker holding a pre-acquired desktop lease
+    #    can call observe(scope='display') cleanly (lease_id omitted on wire).
+    from local_operator.computer_use.worker import ComputerLease
+
+    worker_open = ComputerUseWorkerRecord(
+        worker_id="wrk-disp-open",
+        session_id=controller.session_id,
+        goal="Desktop display observe",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-disp-open", controller.session_id
+        ),
+        target=None,
+        app_ids=None,
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    worker_open.lease = ComputerLease(
+        lease_id="lease-pre-1",
+        mode="input",
+        target=Target(app_id=APP_A, window_id=None),
+        cursor_scope="desktop",
+        turn_id=None,
+        preacquired=True,
+    )
+    worker_open_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_open,
+        controller_override=controller,
+    )
+    assert worker_open_tool is not None
+    res_wrk_open = await worker_open_tool.execute(
+        "c-wrk-scope-disp",
+        {"op": "observe", "scope": "display"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_wrk_open.is_error is False, res_wrk_open.text
+    obs_req = [r for r in host.requests if r["path"] == "/observe"][-1]
+    assert obs_req["envelope"]["lease_id"] is None
+    assert obs_req["envelope"]["params"]["mode"] == "screenshot"
+
+    # 3) Narrowed worker STILL refuses scope='display' with policy_denied (0 RPCs).
+    worker_narrow = ComputerUseWorkerRecord(
+        worker_id="wrk-disp-narrow",
+        session_id=controller.session_id,
+        goal="Narrowed worker display guard",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-disp-narrow", controller.session_id
+        ),
+        target=None,
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    worker_narrow_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=worker_narrow,
+        controller_override=controller,
+    )
+    assert worker_narrow_tool is not None
+    before = len(host.requests)
+    res_wrk_narrow = await worker_narrow_tool.execute(
+        "c-wrk-scope-narrow",
+        {"op": "observe", "scope": "display"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_wrk_narrow.is_error is True and res_wrk_narrow.details is not None
+    assert res_wrk_narrow.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+
+    # 4) Returned hard-denied target on scope='display' still fails closed!
+    host.next_observe_overrides.append({"target": {"app_id": "com.1password.1password"}})
+    res_denied = await worker_open_tool.execute(
+        "c-wrk-scope-1p",
+        {"op": "observe", "scope": "display"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_denied.is_error is True and res_denied.details is not None
+    assert res_denied.details["code"] == ErrorCode.HARD_DENIED_SURFACE.value
+
+
+@pytest.mark.asyncio
+async def test_pinned_desktop_worker_cannot_escape_target_via_lease_acquire(env) -> None:
+    """Wave 1 MAJOR #1: target-pinned desktop workers cannot escape window/app via lease_acquire."""
+    from local_operator.computer_use.worker import ComputerLease
+
+    host, controller, _tool, ctx = env
+
+    # 1) Pinned desktop worker with a t=0 pre-acquired lease on (APP_A, w1):
+    #    MUST NOT switch to (APP_A, w2) or APP_B via lease_acquire!
+    pinned = ComputerUseWorkerRecord(
+        worker_id="wrk-pinned-desk",
+        session_id=controller.session_id,
+        goal="Pinned desktop worker",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-pinned-desk", controller.session_id
+        ),
+        target=Target(app_id=APP_A, window_id="w1"),
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    pre_lease = ComputerLease(
+        lease_id="lease-pinned-pre-1",
+        mode="input",
+        target=Target(app_id=APP_A, window_id="w1"),
+        cursor_scope="desktop",
+        turn_id=None,
+        preacquired=True,
+    )
+    pinned.lease = pre_lease
+    pinned_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=pinned,
+        controller_override=controller,
+    )
+    assert pinned_tool is not None
+
+    before = len(host.requests)
+    res_w2 = await pinned_tool.execute(
+        "c-pin-la-w2",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w2", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_w2.is_error is True and res_w2.details is not None
+    assert res_w2.details["code"] in (ErrorCode.DESKTOP_BUSY.value, ErrorCode.POLICY_DENIED.value)
+    assert pinned.lease is pre_lease
+
+    res_b = await pinned_tool.execute(
+        "c-pin-la-b",
+        {"op": "lease_acquire", "app_id": APP_B, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_b.is_error is True and res_b.details is not None
+    assert res_b.details["code"] in (ErrorCode.DESKTOP_BUSY.value, ErrorCode.POLICY_DENIED.value)
+    assert pinned.lease is pre_lease
+    assert len(host.requests) == before
+
+    # Even with lease cleared (post-release), pinned window_id="w1" still blocks w2!
+    pinned.lease = None
+    res_w2_no_lease = await pinned_tool.execute(
+        "c-pin-la-w2-nolease",
+        {"op": "lease_acquire", "app_id": APP_A, "window_id": "w2", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_w2_no_lease.is_error is True and res_w2_no_lease.details is not None
+    assert res_w2_no_lease.details["code"] == ErrorCode.POLICY_DENIED.value
+    assert len(host.requests) == before
+
+    # 2) Contrast: an UNPINNED desktop worker (target=None) with a pre-acquired lease
+    #    on APP_A CAN switch cleanly to allowed APP_B via lease_acquire.
+    unpinned = ComputerUseWorkerRecord(
+        worker_id="wrk-unpinned-desk",
+        session_id=controller.session_id,
+        goal="Unpinned desktop worker",
+        trajectory=TrajectoryStore(
+            host.config_root / "traj", "wrk-unpinned-desk", controller.session_id
+        ),
+        target=None,
+        app_ids=(APP_A.lower(), APP_B.lower()),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="running",
+    )
+    unpinned.lease = ComputerLease(
+        lease_id="lease-unpinned-pre-1",
+        mode="input",
+        target=Target(app_id=APP_A, window_id=None),
+        cursor_scope="desktop",
+        turn_id=None,
+        preacquired=True,
+    )
+    unpinned_tool = build_computer_tool(
+        ctx,
+        worker_mode=True,
+        worker_record=unpinned,
+        controller_override=controller,
+    )
+    assert unpinned_tool is not None
+    res_switch = await unpinned_tool.execute(
+        "c-unpin-la-b",
+        {"op": "lease_acquire", "app_id": APP_B, "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_switch.is_error is False, res_switch.text
+    assert unpinned.lease is not None
+    assert unpinned.lease.target.app_id == APP_B
+
+
+@pytest.mark.asyncio
+async def test_observe_mode_ocr_scope_display_requires_display_id_and_real_client_validation(
+    env,
+) -> None:
+    """Wave 1 MAJOR #4: observe(mode='ocr', scope='display') without display_id returns
+    structured invalid_request (never raw Pydantic ValidationError in ObserveParams)."""
+    host, _controller, tool, ctx = env
+    before = len(host.requests)
+
+    # 1) mode="ocr" + scope="display" WITHOUT display_id -> structured invalid_request, 0 RPCs!
+    res_no_disp = await tool.execute(
+        "c-ocr-scope-no-disp",
+        {"op": "observe", "mode": "ocr", "scope": "display", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_no_disp.is_error is True and res_no_disp.details is not None
+    assert res_no_disp.details["code"] == ErrorCode.INVALID_REQUEST.value
+    assert len(host.requests) == before
+
+    # 2) mode="ocr" + scope="display" WITH display_id="primary" -> succeeds via real client!
+    res_with_disp = await tool.execute(
+        "c-ocr-scope-with-disp",
+        {
+            "op": "observe",
+            "mode": "ocr",
+            "scope": "display",
+            "display_id": "primary",
+            "cursor_scope": "desktop",
+        },
+        None,
+        None,
+        ctx,
+    )
+    assert res_with_disp.is_error is False, res_with_disp.text
+
+    # 3) scope="display" (mode omitted -> screenshot) -> succeeds cleanly via real client!
+    res_disp_shot = await tool.execute(
+        "c-shot-scope-disp",
+        {"op": "observe", "scope": "display", "cursor_scope": "desktop"},
+        None,
+        None,
+        ctx,
+    )
+    assert res_disp_shot.is_error is False, res_disp_shot.text
+
+
+def test_extract_missing_permissions_for_scope_display_observe() -> None:
+    """Wave 1 MINOR #5: observe(scope='display') maps to screen_recording permission handoff."""
+    from local_operator.computer_use.tool import (
+        ComputerParams,
+        _extract_missing_permissions,
+    )
+
+    assert _extract_missing_permissions({}, ComputerParams(op="observe", scope="display")) == [
+        "screen_recording"
+    ]
+    assert _extract_missing_permissions(
+        {}, ComputerParams(op="observe", app_id="com.apple.Notes")
+    ) == ["accessibility"]

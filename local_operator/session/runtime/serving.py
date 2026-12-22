@@ -123,6 +123,11 @@ from local_operator.session.approval_policy import (
 from local_operator.session.approval_policy import (
     write_override as _write_approval_override,
 )
+from local_operator.session.goal_judge import (
+    goal_is_working,
+    hold_for_user_stop,
+    release_user_stop,
+)
 
 # The `/loop` argument vocabulary, imported rather than spelled out: `--stop` and
 # `--clear` have to mean the same thing in this dispatcher as in the TUI's two
@@ -4978,6 +4983,9 @@ class ServingSessionHandle(SessionHandle):
         claiming a uniformity the code does not have.
         """
         self._check_loop_thread()
+        # Read before any wait below: decoding a picture is one, and a stop
+        # pressed during it came AFTER this message (see the release).
+        arrived_at_epoch = getattr(self._session, "_abort_epoch", None)
         if not command_id:
             # Only old in-process callers omit the v3 field. Minting here keeps
             # their local submission valid; all wire producers retain their id.
@@ -5043,6 +5051,13 @@ class ServingSessionHandle(SessionHandle):
                 raise DocumentCarriageUnsupported()
         if not self._command_reservations.reserve(command_id, kind="prompt"):
             return "already admitted"
+        if (
+            not (harness_injected or machine_input)
+            and getattr(self._session, "_abort_epoch", None) == arrived_at_epoch
+        ):
+            # After the duplicate checks: a client retrying a message it sent
+            # before the stop is not the user coming back.
+            release_user_stop(self._session)
         # Restore intentionally keeps missing attachments readable. Admission is
         # different: executing a plain assistant under a stored profile label
         # would silently change the task. Check the owner's resolved state, not
@@ -5493,6 +5508,7 @@ class ServingSessionHandle(SessionHandle):
             and self._goal_continuations_open
             and not self._loop_owns_the_verdict()
             and self._session.goal_status == "active"
+            and not self._session.goal_judge_state.held
             and (self._session.goal_token, self._session.goal_turn_serial) == context
         )
 
@@ -5992,8 +6008,8 @@ class ServingSessionHandle(SessionHandle):
         For a HEADLESS run (``lop exec``), called before its first turn. The
         judge fires at every turn end, including the run's own, so a gate closed
         only at teardown lost the race whenever the verdict came back first. The
-        judge then admitted a continuation, and a CONTINUE chain could spend up
-        to ``MAX_GOAL_CONTINUATIONS`` turns the command never asked for. exec's
+        judge then admitted a continuation, and a CONTINUE chain has no turn
+        limit, so it would spend turns the command never asked for. exec's
         explicit continuation mechanism is ``--loop``, and the judge already
         defers to a running loop, so in exec the judge only RECORDS verdicts.
         A long-lived runtime never calls this and keeps the full chain.
@@ -6502,7 +6518,15 @@ class ServingSessionHandle(SessionHandle):
                 if command.goal_context is not None and not self._goal_prompt_current(
                     command.goal_context
                 ):
-                    raise RuntimeError("goal continuation no longer current")
+                    # Withdrawn like the iteration above, not raised: a stop or a
+                    # newer turn overtook it, and a raise would journal that as a
+                    # failed turn.
+                    self._command_reservations.reject(command.command_id)
+                    if not command.admitted.done():
+                        command.admitted.set_exception(
+                            RuntimeError("goal continuation no longer current")
+                        )
+                    continue
                 parameters = inspect.signature(self._session.prompt).parameters
                 if "message_id" in parameters:
                     fields: dict[str, Any] = {
@@ -6683,6 +6707,8 @@ class ServingSessionHandle(SessionHandle):
         # ``_steer_admission_lock``.
         if _is_already_accepted_steer(self, command_id):
             return "already admitted"
+        if not (harness_injected or machine_input):
+            release_user_stop(self._session)
         # Bounded BEFORE the reservation, deliberately: the bound is a thread
         # hop, and awaiting between reserving a producer identity and handing
         # the steer to the session would open a suspension point inside that
@@ -7204,8 +7230,14 @@ class ServingSessionHandle(SessionHandle):
         )
 
     @_on_session_loop
-    async def abort(self) -> str:
+    async def abort(self, *, user_stop: bool = False) -> str:
         """Stop this session's turn AND its children, and say what was stopped.
+
+        ``user_stop`` is the ORIGIN, stated by the caller because nothing here
+        can infer it: True for the ``abort`` op, which is a person's stop button
+        (terminal, desktop, phone), and it holds the standing goal until they act
+        again. A supervisor's ``cancel`` arrives here too and must not, or its
+        goal would sit waiting for a person who never stopped it.
 
         THE CONTROL OP HAS NO SECOND RUNG. The keyboard's Esc ladder can afford
         a narrow first press because a second press within
@@ -7260,6 +7292,18 @@ class ServingSessionHandle(SessionHandle):
         # Sampled BEFORE the turn is cut, because that is the only moment the
         # question has an answer.
         turn_live = self._turn_is_live()
+        goal_judge = self._goal_judge
+        if user_stop and (
+            turn_live
+            or (goal_judge is not None and goal_judge.in_flight)
+            # A restart that cut the judge off leaves the record saying so, with
+            # nothing in flight until recovery. Every surface shows it working.
+            or goal_is_working(self._session)
+        ):
+            # Before the first await, so a verdict cannot land between the press
+            # and the hold. Only when something was running: a stray press on an
+            # idle session stops nothing and must not suspend its goal.
+            hold_for_user_stop(self._session)
         denied = self._deny_pending_gates()
         if self._goal_loop is not None:
             await self._goal_loop.cancel()

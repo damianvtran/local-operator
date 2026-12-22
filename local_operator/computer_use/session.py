@@ -222,7 +222,9 @@ _COMPUTER_BASE_PREAMBLE = (
     '(`key` with `["meta", "space"]`, type app name, `enter`), or Finder.\n'
     "- For visible multi-step interaction delegate to a fast `ComputerUseWorker` with "
     '`computer(op="worker_start", lease_mode="input", cursor_scope="desktop", ...)`, even '
-    'for one app, and wait with `op="worker_status", wait_s=15` instead of tight polling loops. '
+    'for one app (omit `app_ids` on `cursor_scope="desktop"` workers so they can use the '
+    "Dock, Spotlight, helper processes like `*.helper`, and pivot across apps seamlessly on "
+    'user steer), and wait with `op="worker_status", wait_s=15` instead of tight polling loops. '
     "Pass `return_screenshot=True` on `act`/`batch` for 1-turn-per-step visual "
     "loops without extra `observe` turns. Honor explicit background or read-only requests.\n"
     "- When the user asks to accept an ordinary app's Terms of Service / EULA / onboarding "
@@ -2821,6 +2823,7 @@ class ComputerSession(Session):
         instruction: str,
         *,
         steer_id: str | None = None,
+        widen_desktop_scope: bool = False,
     ) -> list[str]:
         """Steer all live non-terminal ``ComputerUseWorker``s off the sync steer path."""
         controller = getattr(self, "_computer_worker", None)
@@ -2848,6 +2851,7 @@ class ComputerSession(Session):
                         command="instruct",
                         instruction=instruction,
                         steer_id=steer_id,
+                        widen_desktop_scope=widen_desktop_scope,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -2910,8 +2914,16 @@ class ComputerSession(Session):
             self.interrupt_stream_for_steer("voice_steer_superseded")
             # 3. Steer all active ComputerUseWorkers in-flight without stopping them
             #    or releasing their leases, passing a stable steer_id for dedup.
+            #    Direct human operator steers widen desktop-scope workers back to
+            #    the parent session's desktop scope ceiling so the user can pivot
+            #    across apps (e.g. Steam -> Slack) seamlessly.
+            is_human_user_steer = bool(
+                owner_typed and not machine_input and not harness_injected and not mesh_origin
+            )
             steered_ids = self._schedule_worker_steers(
-                text, steer_id=producer_command_id or message_id
+                text,
+                steer_id=producer_command_id or message_id,
+                widen_desktop_scope=is_human_user_steer,
             )
             if steered_ids:
                 self._steered_workers_context = (gen_new, tuple(steered_ids))

@@ -777,10 +777,11 @@ def test_worker_rolling_compaction(isolated_env: Path) -> None:
 
     original_snapshot = [(m.id, m.role, m.tool_call_id, len(m.content), m.text) for m in messages]
 
+    # Default epoch-strided compaction (fold_stride=4): 12 items -> ((12 - 2) // 4) * 4 = 8 folded!
     compacted1, count1 = compact_worker_observations(messages)
     compacted2, count2 = compact_worker_observations(messages)
-    assert count1 == 10
-    assert count2 == 10
+    assert count1 == 8
+    assert count2 == 8
 
     # Deterministic byte-identical rendering on repeated calls!
     assert [m.model_dump() for m in compacted1] == [m.model_dump() for m in compacted2]
@@ -802,8 +803,8 @@ def test_worker_rolling_compaction(isolated_env: Path) -> None:
     by_id = {m.id: m for m in compacted1}
     assert by_id["msg-send-1"].text == "Delivered message to Aida successfully."
 
-    # Older 10 computer results compacted <=240 chars and ImageContent dropped.
-    for i in range(1, 11):
+    # Older 8 computer results compacted <=240 chars and ImageContent dropped.
+    for i in range(1, 9):
         row = by_id[f"msg-tool-{i}"]
         assert len(row.content) == 1
         assert isinstance(row.content[0], TextContent)
@@ -812,11 +813,22 @@ def test_worker_rolling_compaction(isolated_env: Path) -> None:
         assert len(row.text) <= 240
         assert not any(isinstance(b, ImageContent) for b in row.content)
 
-    # Latest 2 computer results kept completely verbatim (including ImageContent)!
-    for i in (11, 12):
+    # Latest 4 computer results (9..12) kept verbatim within the stride window!
+    for i in range(9, 13):
         row = by_id[f"msg-tool-{i}"]
         assert any(isinstance(b, ImageContent) for b in row.content)
         assert row.text == messages[[m.id for m in messages].index(f"msg-tool-{i}")].text
+
+    # Explicit fold_stride=1 still folds eagerly (10 older folded, latest 2 kept).
+    eager_compacted, eager_count = compact_worker_observations(
+        messages, fold_stride=1, image_stride=1
+    )
+    assert eager_count == 10
+    eager_by_id = {m.id: m for m in eager_compacted}
+    for i in range(1, 11):
+        assert eager_by_id[f"msg-tool-{i}"].text.startswith("[compacted observation ")
+    for i in (11, 12):
+        assert any(isinstance(b, ImageContent) for b in eager_by_id[f"msg-tool-{i}"].content)
 
     # Controller trajectory records worker_compaction ONLY on state change (step_delta=0).
     sdir = isolated_env / "sessions" / "compact_traj"
@@ -2662,11 +2674,12 @@ def test_worker_rolling_compaction_respects_signed_thinking_boundary() -> None:
         assert not by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
         assert any(isinstance(b, ImageContent) for b in by_id[f"msg-sig-tool-{i}"].content)
 
-    # Steps 6..12 follow the signed assistant message (7 tool results -> 5 folded, latest 2 kept)!
-    assert count == 5
-    for i in range(6, 11):
+    # Steps 6..12 follow the signed assistant message (7 tool results -> ((7-2)//4)*4 = 4 folded,
+    # latest 3 kept verbatim inside the stride epoch)!
+    assert count == 4
+    for i in range(6, 10):
         assert by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
-    for i in (11, 12):
+    for i in (10, 11, 12):
         assert not by_id[f"msg-sig-tool-{i}"].text.startswith("[compacted observation ")
         assert any(isinstance(b, ImageContent) for b in by_id[f"msg-sig-tool-{i}"].content)
 

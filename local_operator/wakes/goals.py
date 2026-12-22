@@ -177,6 +177,9 @@ def retry_at(session_dir: Path) -> int | None:
         return None
     if not isinstance(judge, dict) or not isinstance(state := judge.get("state"), str):
         return None
+    if judge.get("held") is True:
+        # The user stopped this goal. Only the user restarts it.
+        return None
     if state not in GOAL_REARM_STATES:
         return None
     origin = session_origin(session_dir)

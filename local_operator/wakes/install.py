@@ -350,6 +350,12 @@ def render_plist(config_dir: Path) -> dict[str, object]:
         # invariant directly above, and for the measurement showing launchd
         # will not start a second instance while one is running.
         "StartInterval": SELF_HEAL_INTERVAL_S,
+        # Without this key launchd applies its default CPU and I/O throttling,
+        # and every session runtime this supervisor spawns inherits it. On a
+        # busy machine a woken session then got about 1% CPU (18 s in 31
+        # minutes) and could take over half an hour to boot and read its card.
+        # An installed job picks this up through ``refresh_plist_if_stale``.
+        "ProcessType": "Interactive",
         "StandardOutPath": str(log_path(config_dir)),
         "StandardErrorPath": str(log_path(config_dir)),
         # The config dir is part of the contract: the supervisor reads the
@@ -707,6 +713,15 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
                 current = plistlib.loads(path.read_bytes())
             except Exception:  # noqa: BLE001 — an unreadable plist is a stale one
                 current = None
+        if _lacks_only_process_type(current, wanted):
+            # A PLIST THAT LACKS ONLY ``ProcessType`` IS LEFT TO THE UPDATE PATH
+            # (``refresh_plist_if_stale``). This check runs on every persist of a
+            # session with schedules, and sessions on older builds run the same
+            # check against a plist without the key. If both sides rewrote on
+            # sight, every persist would undo the other's and reload the
+            # supervisor. One side standing down bounds that to one extra reload
+            # per update, until the older sessions are gone.
+            current = wanted
         addressable = _launchd_is_addressable()
         if current == wanted and not addressable:
             # A redirected home: the plist is the only half we own here, and
@@ -1107,12 +1122,51 @@ def refresh_plist_if_stale() -> launchd.PlistRefresh:
         return launchd.PlistRefresh(name=name, kind="failed", detail=str(exc))
 
 
+def _lacks_only_process_type(current: dict[str, object] | None, wanted: dict[str, object]) -> bool:
+    """Is ``ProcessType`` the ONE thing the installed plist is missing?"""
+    if current is None or "ProcessType" in current:
+        return False
+    return {**current, "ProcessType": wanted["ProcessType"]} == wanted
+
+
+def _reload_would_end_sessions(path: Path, store: Path) -> bool:
+    """Would the RUNNING supervisor sweep its woken sessions if reloaded now?
+
+    The first update that adds ``ProcessType`` stops a supervisor from the
+    PREVIOUS build, so only protections that build already has can apply:
+
+    * On the generation layout it sees that ``current`` moved
+      (``supervisor._stop_is_build_restart``) and spares them. One already on
+      ``current`` is this build and recognises the rewrite itself. Either way a
+      readable generation means the reload is safe.
+    * A pip or pipx install has no generation to compare, so that supervisor
+      would sweep. Before this key an update never reloaded it at all. The
+      reload waits until it owns nothing, by the census the Linux restart uses;
+      ``None`` (could not count) is not zero.
+    """
+    from local_operator import update
+    from local_operator.wakes.owned_runtimes import count_owned
+
+    pid = launchd.job_pid(label=LABEL, path=path, run=_launchctl)
+    if pid is None or update.generation_staleness_of_process(pid) is not None:
+        return False
+    return count_owned(store) != 0
+
+
 def _refresh_plist_locked(name: str, path: Path, store: Path) -> launchd.PlistRefresh:
     # Rewriting and reloading can revive the job too, not just the cold
     # installer. Keep every mutation behind the same uninstall authority check.
     if _uninstalled_marker(store).exists():
         return launchd.PlistRefresh(name=name, kind="not-installed")
-    outcome = launchd.rewrite_if_stale(name=name, path=path, rendered=render_plist(store))
+    rendered = render_plist(store)
+    if _lacks_only_process_type(launchd.load(path), rendered) and _reload_would_end_sessions(
+        path, store
+    ):
+        # A later update adds the key, once no woken session would pay for it.
+        logger.info("wake supervisor: ProcessType deferred; woken sessions are running")
+        outcome = launchd.PlistRefresh(name=name, kind="current")
+    else:
+        outcome = launchd.rewrite_if_stale(name=name, path=path, rendered=rendered)
     if outcome.kind == "current":
         # A CURRENT PLIST IS NOT A CURRENT BUILD: this unit names the stable
         # shim, so its content is byte-identical across generations while a

@@ -417,6 +417,55 @@ def test_a_stale_plist_is_rewritten_and_the_daemon_restarted(
 
 
 @pytest.mark.parametrize(
+    ("on_a_generation", "owned", "deferred"),
+    [
+        (True, 3, False),  # the older supervisor sees ``current`` moved and spares them
+        (None, 0, False),  # pip or pipx: nothing to lose
+        (None, 3, True),  # pip or pipx: that supervisor would stop all three
+        (None, None, True),  # could not count is not zero
+    ],
+)
+def test_an_update_gives_an_installed_wakes_plist_its_process_type(
+    targets: dict[str, Target],
+    monkeypatch: pytest.MonkeyPatch,
+    on_a_generation: bool | None,
+    owned: int | None,
+    deferred: bool,
+) -> None:
+    """The key's absence is the ONLY difference, as on every install before it.
+
+    The update is the one path that adds it: a wake persist deliberately leaves
+    such a plist alone (``wakes/install._ensure_supervisor_installed``). The
+    reload stops a supervisor from the PREVIOUS build, so it happens only where
+    that build spares the sessions it woke, or has none.
+    """
+    from local_operator import update
+    from local_operator.wakes import owned_runtimes
+
+    module, path, render, _label = targets["wakes supervisor"]
+    older = {key: value for key, value in render().items() if key != "ProcessType"}
+    path.write_bytes(plistlib.dumps(older))
+    calls: list[tuple[str, ...]] = []
+    _patch_launcher(monkeypatch, module, calls, pid=4242)
+    monkeypatch.setattr(update, "generation_staleness_of_process", lambda _pid: on_a_generation)
+    monkeypatch.setattr(owned_runtimes, "count_owned", lambda _store: owned)
+
+    outcome = module.refresh_plist_if_stale()
+
+    written = plistlib.loads(path.read_bytes())
+    verbs = [call[0] for call in calls]
+    if deferred:
+        assert outcome.kind == "current", outcome
+        assert written == older
+        assert "bootout" not in verbs, calls
+    else:
+        # launchd reads the key at bootstrap, so the reload is part of the claim.
+        assert outcome.kind == "repaired", outcome
+        assert written["ProcessType"] == "Interactive"
+        assert verbs == ["print", "bootout", "print", "bootstrap", "print"], calls
+
+
+@pytest.mark.parametrize(
     "name",
     [
         "mobile",

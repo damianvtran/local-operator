@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "tui.small",
+  "history_sha256": "1db8093f542c29d9faa3e925114419c8045147b278c83533191723525363dfa1",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "tui.small",
+      "source_sha256": "71aafa9936256ce866050a9df13fae80ee8369b3cb52194078890333e05a273d",
+      "target_sha256": "904998ad6c0875311593d2701e0bdb373f2e89a84feee85a7c5c087df32b9fd6",
+      "context_sha256": "745d3c935f828952f915089a900deefbddae87624709e20acf7c5f4c2fc233bf",
+      "translator": {
+        "agent": "coder (lopdev team; session a2886126bbc8)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team; session 9ad9b86bbe06)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Delta audit of 1 changed key: tui.small.goal_panel.judge_run drops \"/{cap}\" because a goal has no turn limit; no other wording changed. Every other tui.small key is byte-identical to base 604117814c3, whose audit was current. Auditor verdict: 0 blocker / 0 major / 0 minor / 0 nit, placeholder set {run} everywhere.",
+      "keys_reviewed": [
+        "tui.small.goal_panel.judge_run"
+      ]
+    },
+    {
+      "locale": "hi",
+      "namespace": "tui.small",
+      "source_sha256": "71aafa9936256ce866050a9df13fae80ee8369b3cb52194078890333e05a273d",
+      "target_sha256": "904998ad6c0875311593d2701e0bdb373f2e89a84feee85a7c5c087df32b9fd6",
+      "context_sha256": "745d3c935f828952f915089a900deefbddae87624709e20acf7c5f4c2fc233bf",
+      "translator": {
+        "agent": "coder (lopdev team; session a2886126bbc8)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team; session 9ad9b86bbe06)",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-21",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Same audit as the previous row (session 9ad9b86bbe06), recorded again to cite its committed evidence, which takes over the tui.small byte pin from cg1. Evidence: i18n/audits/evidence/hi/tui.small/goal-run-count-9ad9b86bbe06/record.json",
+      "keys_reviewed": [
+        "tui.small.goal_panel.judge_run"
+      ]
+    }
+  ]
+}

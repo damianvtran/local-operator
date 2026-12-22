@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — xong",
   "tui.small.goal_panel.judge_absent": "judge: —",
   "tui.small.goal_panel.judge_line": "judge: {words}",
-  "tui.small.goal_panel.judge_run": "lượt {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "lượt {run}",
   "tui.small.goal_panel.more_settled_indent": "  … còn {hidden} mục đã chốt",
   "tui.small.goal_panel.more_settled": "… còn {hidden} mục đã chốt",
   "tui.small.network_panel.relay_checking_indent": "  chuyển tiếp: đang kiểm tra…\n",

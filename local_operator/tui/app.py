@@ -28578,6 +28578,24 @@ class OperatorApp(App[None]):
         if not self._allow_source_command():
             self._abort_shell_command()
             return
+        # Read before anything below stops it. Only when something was running:
+        # Ctrl+C is also how people leave an idle terminal, and leaving must not
+        # suspend a goal that recovers on its own.
+        from local_operator.session.goal_judge import (
+            goal_is_working,
+            hold_for_user_stop,
+        )
+
+        session = self._session
+        if session is not None and (
+            self._loop_running
+            or self._interaction.goal.judge_in_flight
+            or getattr(session, "is_streaming", False)
+            # A restart that cut the judge off: the record still says it is
+            # working, with nothing in flight until recovery.
+            or goal_is_working(session)
+        ):
+            hold_for_user_stop(self._goal_record_for(session))
         if self._loop_running:
             self._stop_loop(self._interaction)
         # A turn parked on an approval cannot see the abort signal until the
@@ -28912,7 +28930,15 @@ class OperatorApp(App[None]):
         if not children:
             self._recall_queued_steers()
 
-        if not (pending or streaming or children):
+        from local_operator.session.goal_judge import goal_is_working
+
+        # A goal between two turns: nothing streams while its verdict is decided
+        # or its continuation waits to start, and Esc must still stop it. A
+        # viewer reads the published record; the owner decides on the press.
+        goal_working = goal_is_working(session) or goal_is_working(
+            getattr(session, "frontend_state", None)
+        )
+        if not (pending or streaming or children or goal_working):
             # A bang-mode command is the one remaining thing Esc can stop
             # when no turn is running. Checked HERE rather than above the
             # streaming test so a live turn still takes the first press —
@@ -28947,7 +28973,7 @@ class OperatorApp(App[None]):
             self._return_focus_to_composer()
             return
 
-        if pending or streaming:
+        if pending or streaming or goal_working:
             self._interrupt()
 
         if children:
@@ -37137,6 +37163,12 @@ class OperatorApp(App[None]):
         if target is not None and self._subagent_view is not None:
             self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
             return True
+        from local_operator.session.goal_judge import release_user_stop
+
+        # The user is back, whichever way the message travels from here (a turn,
+        # a steer, a wait behind compaction). A viewer has no record; its owner
+        # does this when the message arrives.
+        release_user_stop(self._goal_record_for(self._session))
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -52948,10 +52980,7 @@ class OperatorApp(App[None]):
         chip's lesson: the goal repaints from the stream, never from local UI
         state).
         """
-        from local_operator.session.goal_judge import (
-            MAX_GOAL_CONTINUATIONS,
-            owns_the_session,
-        )
+        from local_operator.session.goal_judge import owns_the_session
 
         panel = self._goal_panel()
         session = self._session
@@ -52982,7 +53011,6 @@ class OperatorApp(App[None]):
             status=getattr(source, "goal_status", "") or "",
             judge=getattr(source, "goal_judge", None),
             history=list(getattr(source, "goal_history", []) or []),
-            cap=MAX_GOAL_CONTINUATIONS,
             actions=owns_the_session(session),
             history_truncated=bool(getattr(state, "goal_history_truncated", False)),
         )
@@ -53607,7 +53635,7 @@ class OperatorApp(App[None]):
     def _goal_judge_driver(self, session: Any, source: SessionInteraction) -> Any:
         """The standing goal's judge for THIS terminal — the runtime's sibling.
 
-        The POLICY (the continuation cap, the failure breaker, the staleness
+        The POLICY (when to continue, the failure breaker, the staleness
         guard, when a verdict is re-judged) lives in
         `session.goal_judge.GoalJudge`, the same object the runtime drives: what
         is TUI-local here is only the three things that differ by host — how a
@@ -53653,6 +53681,7 @@ class OperatorApp(App[None]):
                     self._interactions.get(id(session)) is source
                     and not source.loop.running
                     and record.goal_status == "active"
+                    and not session.goal_judge_state.held
                     and (record.goal_token, record.goal_turn_serial) == context
                 )
 

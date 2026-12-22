@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -228,7 +229,13 @@ def _await_probe(children: list[subprocess.Popen[bytes]]) -> None:
     assert not pending, f"probe never saw the environment of {sorted(pending)}"
 
 
-def _stop_a_real_serve(root: Path, monkeypatch, children: list[subprocess.Popen[bytes]]) -> None:
+def _stop_a_real_serve(
+    root: Path,
+    monkeypatch,
+    children: list[subprocess.Popen[bytes]],
+    *,
+    before_stop: Callable[[], None] = lambda: None,
+) -> None:
     """Run the real serve() on ``root`` and fire the stop handler it installs."""
     import asyncio
 
@@ -269,6 +276,7 @@ def _stop_a_real_serve(root: Path, monkeypatch, children: list[subprocess.Popen[
                 break
             await asyncio.sleep(0.01)
         assert handlers, "serve() never installed its stop handler"
+        before_stop()
         handlers[0]()
         try:
             await asyncio.wait_for(task, timeout=30)
@@ -345,6 +353,71 @@ def test_a_build_restart_stop_leaves_owned_runtimes_running(tmp_path: Path, monk
         _await_probe([owned])
         _stop_a_real_serve(root, monkeypatch, [owned])
         assert _exited(owned, timeout=2.0) is None, "a build restart swept an owned runtime"
+    finally:
+        if owned.poll() is None:
+            owned.kill()
+            owned.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("change", "swept"),
+    [
+        ("rewritten", False),
+        ("unchanged", True),
+        ("rewritten, then uninstalled", True),
+        ("removed", True),
+        ("unreadable at start", True),
+        ("unreadable at stop", True),
+        ("rewritten, but not launchd", True),
+    ],
+)
+def test_only_a_rewritten_launch_agent_spares_owned_runtimes_from_a_stop(
+    tmp_path: Path, monkeypatch, change: str, swept: bool
+) -> None:
+    """launchd reloads a changed plist through the SIGTERM a real stop sends.
+
+    An older session's schedule save rewrites the plist and reloads a supervisor
+    that is already on the current build, so the generation check cannot spare
+    its runtimes (PR #5631 review round 1). Everything that does not prove a
+    rewrite still sweeps.
+    """
+    from local_operator import supervisors, update
+    from local_operator.wakes import install
+
+    monkeypatch.delenv(owned_runtimes.OWNER_ENV, raising=False)
+    monkeypatch.delenv("LOP_WAKE_SUPERVISOR_ACTIVE", raising=False)
+    monkeypatch.setattr(update, "stale_generation_of_process", lambda pid: None)
+    kind = supervisors.SYSTEMCTL if "not launchd" in change else supervisors.LAUNCHCTL
+    monkeypatch.setattr(supervisors, "supervisor", lambda: kind)
+    root = tmp_path / "root"
+    root.mkdir()
+    plist = tmp_path / "wakes.plist"
+    monkeypatch.setattr(install, "plist_path", lambda: plist)
+    # A directory in its place is unreadable for any user, root included.
+    if change == "unreadable at start":
+        plist.mkdir()
+    else:
+        plist.write_bytes(b"as loaded")
+
+    def before_stop() -> None:
+        if change == "unreadable at start":
+            plist.rmdir()
+        if change in ("removed", "unreadable at stop"):
+            plist.unlink()
+        if change == "unreadable at stop":
+            plist.mkdir()
+        elif change not in ("removed", "unchanged"):
+            plist.write_bytes(b"rewritten")
+        if "uninstalled" in change:
+            install._uninstalled_marker(root).touch()
+
+    owned = _spawn_stand_in(root, "s3reload001", owner="token-from-an-earlier-invocation")
+    try:
+        _await_probe([owned])
+        _stop_a_real_serve(root, monkeypatch, [owned], before_stop=before_stop)
+        assert _exited(owned, timeout=15.0 if swept else 2.0) == (
+            -signal.SIGTERM if swept else None
+        )
     finally:
         if owned.poll() is None:
             owned.kill()

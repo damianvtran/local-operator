@@ -16,9 +16,11 @@ The active record is durable, not the task. The runtime and wake supervisor
 use that record to deliver a paced recovery edge when a chain is interrupted.
 The healthy chain still reviews each completed continuation immediately.
 
-Bounded by construction, and every bound is a constant here rather than a config
-key: this is a spend control, and a number a user can raise is a number that will
-be raised before anyone has measured the distribution that would justify it.
+NOT bounded by a turn count. The operator decided on 2026-12-21 that a cap nobody
+asked for must not end a long-running goal: a goal may legitimately take days, so
+a readable CONTINUE always earns another turn. What ends a chain is the goal being
+achieved, the user stopping, clearing or replacing it, or the breaker below, which
+stops a judge that cannot be read rather than work that is taking long.
 """
 
 from __future__ import annotations
@@ -36,27 +38,6 @@ from local_operator.session.goal_loop import (
 )
 
 logger = logging.getLogger(__name__)
-
-#: How many auto-continuations ONE streak may admit before the judge stalls.
-#:
-#: The number that bounds an unattended goal, and the reason it is 12 and not
-#: "unbounded until ACHIEVED": every continuation is a full billed turn, the
-#: judge that admits them is a model call of its own, and the failure mode this
-#: closes is a goal the judge keeps reading as "not yet" while the user is not
-#: watching — a loop with no human in it. 12 is roughly a working session's worth
-#: of steps toward one objective, so a genuine goal finishes inside it and a
-#: mis-specified one costs a bounded sum instead of a night of tokens.
-#:
-#: A STREAK, not a lifetime budget: it resets to 0 when a turn the harness did
-#: not admit ends (RULINGS R4), so a user who comes back and nudges the goal
-#: gets a fresh streak rather than inheriting one that is already spent.
-#:
-#: What would revisit it: the distribution of continuations-to-ACHIEVED across
-#: real goal sessions. If that distribution's tail is well inside 12 the number
-#: is not doing any work and should fall; if real goals are routinely stalling on
-#: it, the objective is being mis-stated rather than under-budgeted, and the
-#: answer is a better continuation prompt rather than a larger cap.
-MAX_GOAL_CONTINUATIONS = 12
 
 #: Consecutive UNREADABLE verdicts that stop auto-continuation. Bound to the
 #: loop's own number rather than re-chosen: the two paths ask the same model the
@@ -103,20 +84,15 @@ GOAL_CONTINUATION_PROMPT = GOAL_CONTINUATION_HEAD + "{goal}" + GOAL_CONTINUATION
 #: judge state that is about to spend tokens again.
 NO_VERDICT_REASON = "judge returned no verdict"
 
-#: The two sentences a STALL carries, one per cause, and they are constants for
-#: the same reason: what a surface needs from a stall is WHICH bound stopped it,
-#: and the judge's own words — an unreadable answer, or a CONTINUE — do not say
-#: that. A surface that reported one cause for the other would send the user
-#: looking for a provider problem that does not exist.
+#: The sentence a STALL carries, a constant for the same reason: what a surface
+#: needs from a stall is what stopped it, and an unreadable answer does not say.
 STALLED_BREAKER_REASON = "judge could not decide"
-STALLED_CAP_REASON = f"stopped after {MAX_GOAL_CONTINUATIONS} continuations"
 
-#: The sentence a STALL owes the USER, one per bound, and keyed by the REASON the
-#: judge published.
+#: The sentence a STALL owes the USER, keyed by the REASON the judge published.
 #:
 #: Keyed by the reason rather than by a second cause code, so the receipt cannot
-#: name a bound the record does not: the two transitions that stall already carry
-#: their own sentence, and a cause added later falls to
+#: name a cause the record does not: the transition that stalls already carries
+#: its own sentence, and a cause added later falls to
 #: :data:`STALLED_UNKNOWN_NOTICE` instead of going unannounced — which matters
 #: more here than in any other receipt, because a goal the harness has stopped
 #: working on and a goal quietly waiting look identical from the outside.
@@ -124,16 +100,14 @@ STALLED_CAP_REASON = f"stopped after {MAX_GOAL_CONTINUATIONS} continuations"
 #: The tail is the desktop's own clause for this state ("stalled — send a message
 #: to continue", ``composer-status-row.tsx``/``destination-pickers.tsx``), so the
 #: chip a user reads and the line they are handed say the same thing about how to
-#: get the goal moving again. It is TRUE of both bounds: the breaker re-judges on
-#: the next turn end and continues if the judge can now answer, and the cap's
-#: streak is per-streak (RULINGS R4), so a user-authored turn resets it.
+#: get the goal moving again. It is TRUE of every stall, including a ``goal.json``
+#: an older build stalled with "stopped after 12 continuations": the next turn end
+#: re-judges the goal and continues if the judge can answer.
 STALLED_BREAKER_NOTICE = f"goal stalled: {STALLED_BREAKER_REASON} — send a message to continue"
-STALLED_CAP_NOTICE = f"goal stalled: {STALLED_CAP_REASON} — send a message to continue"
 
 #: The reason a stall carries -> the sentence it owes the user.
 STALLED_NOTICES: dict[str, str] = {
     STALLED_BREAKER_REASON: STALLED_BREAKER_NOTICE,
-    STALLED_CAP_REASON: STALLED_CAP_NOTICE,
 }
 
 #: What a stall says when its reason is one this build cannot name. Never
@@ -258,6 +232,50 @@ def owns_the_session(session: Any) -> bool:
     return getattr(session, "runtime_locality", "unknown") == "this-process"
 
 
+#: The states in which the goal is being worked on between turns, so a stop has
+#: something to stop even though no turn is running.
+GOAL_WORKING_STATES = frozenset({"judging", "continuing"})
+
+
+def goal_is_working(state: Any) -> bool:
+    """Whether a PUBLISHED state says the goal is moving, turn or no turn.
+
+    For a surface deciding whether a stop is worth sending: between two turns of
+    a goal nothing streams, and a surface that asked only about streaming would
+    swallow the press. The owner decides what the stop then does.
+    """
+    judge = getattr(state, "goal_judge", None)
+    return isinstance(judge, dict) and judge.get("state") in GOAL_WORKING_STATES
+
+
+def hold_for_user_stop(record: Any) -> None:
+    """The USER stopped the work: keep the goal set, and stop continuing it.
+
+    Called ONLY from the paths a person's stop arrives on, never from
+    ``Session.abort``: the harness aborts through that too (a dispose, a wall
+    budget, a loop ending its own turn), and holding there would leave a goal
+    waiting for a person who never stopped it. ``lop stop`` is not here: it has
+    its own durable hold on the session (``wakes.store.is_held``), which already
+    tells a stop from a park.
+    """
+    judge = getattr(record, "goal_judge_state", None)
+    if judge is None or not record.goal or record.goal_status not in {"", "active"}:
+        return
+    record.note_goal_judge(state="waiting", held=True)
+
+
+def release_user_stop(record: Any) -> None:
+    """The user acted again, so the goal may continue from their turn's end.
+
+    Called where their message ARRIVES rather than where its turn starts: a
+    message sent before the stop can still run after it, and that one is not the
+    user coming back.
+    """
+    judge = getattr(record, "goal_judge_state", None)
+    if judge is not None and judge.held:
+        record.note_goal_judge(held=False)
+
+
 #: Nonterminal judge records that authorize a later recovery probe.
 GOAL_REARM_STATES = frozenset({"waiting", "continuing", "judging", "stalled"})
 
@@ -315,8 +333,8 @@ class GoalJudge:
         #: by default: the TUI and a long-lived runtime keep the full chain. A
         #: headless ``lop exec`` closes it before its first turn, because its
         #: continuation mechanism is ``--loop``. So in exec a CONTINUE verdict is
-        #: recorded as `waiting` and not turned into up to
-        #: MAX_GOAL_CONTINUATIONS paid turns nobody asked the command for.
+        #: recorded as `waiting` and not turned into an open-ended chain of paid
+        #: turns nobody asked the command for.
         self.continuations = continuations
         self.context_available = context_available
         self.recovery_idle = recovery_idle
@@ -456,12 +474,12 @@ class GoalJudge:
         }
         if reset_streak and self._mirror["run"]:
             # RULINGS R4: a turn the harness did not admit BREAKS the streak, so
-            # the cap is per-streak rather than a lifetime budget. Published only
-            # when it moved, because a turn end with nothing to say must not
-            # journal.
+            # `run` counts what the harness did since somebody last spoke. It is
+            # reported and bounds nothing. Published only when it moved, because
+            # a turn end with nothing to say must not journal.
             self._publish(run=0)
         if recovering and record.state == "stalled":
-            # Both limits bound a burst, not the lifetime of a standing goal.
+            # The breaker bounds a burst, not the lifetime of a standing goal.
             self._publish(run=0, failures=0)
         if error or aborted:
             # Trigger 2. No continuation, no judge call, and honest state: the
@@ -492,7 +510,14 @@ class GoalJudge:
         restore fold, which mints the token as it reads the status (agent review
         round 2, MAJOR-5).
         """
-        return bool(self.goal()) and self.status() in {"", "active"} and bool(self.token())
+        return (
+            bool(self.goal())
+            and self.status() in {"", "active"}
+            and bool(self.token())
+            # A user's stop. Read here because every step asks this question: the
+            # trigger, the recovery probe, and both sides of the judge call.
+            and not self.judge_state().held
+        )
 
     async def _run(self, goal: str, token: str, *, recovering: bool) -> None:
         """One judge call plus the decision it earns — and the chain it starts.
@@ -575,8 +600,7 @@ class GoalJudge:
                     # The BREAKER's own sentence, and NOT the parser's words:
                     # this verdict was unreadable, so quoting it as the reason a
                     # surface shows would present a misreading as the judge's
-                    # opinion. The state and the reason together are what let a
-                    # surface tell this stall from the cap's.
+                    # opinion.
                     self._publish(
                         state="stalled",
                         verdict="unknown",
@@ -591,15 +615,6 @@ class GoalJudge:
                 )
                 return
             self._publish(failures=0, verdict="continue", reason=reason)
-            if int(self._mirror["run"]) >= MAX_GOAL_CONTINUATIONS:
-                # The cap, NOT the breaker, and the reason says which: a surface
-                # that reported one for the other would send the user looking at
-                # a provider problem that does not exist. Reached only after the
-                # last admitted continuation has been JUDGED, so a goal that
-                # finished on its final continuation is marked done rather than
-                # stalled.
-                self._publish(state="stalled", reason=STALLED_CAP_REASON)
-                return
             if not self.continuations():
                 self._publish(state="waiting")
                 return
@@ -634,8 +649,8 @@ class GoalJudge:
         if moved.get("state") == "stalled" and "reason" in fields:
             # A STALL'S REASON ALWAYS RIDES ITS TRANSITION, even when it repeats.
             # Everything else here is a write-thrift rule, but the reason is the
-            # ONE fact the stall's receipt exists to carry — WHICH bound stopped
-            # auto-continuation — and the same bound firing twice publishes the
+            # ONE fact the stall's receipt exists to carry — WHAT stopped
+            # auto-continuation — and the same cause firing twice publishes the
             # same string, which the diff above would drop. The receipt would
             # then fall through to the sentence for a cause it cannot name, i.e.
             # announce the stop and forget the thing it was announcing about.
