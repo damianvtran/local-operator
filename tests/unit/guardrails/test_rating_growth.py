@@ -1,0 +1,189 @@
+"""Rating a command must not freeze the session that asked for it.
+
+The rating runs before the command does, on the session's own thread. Several
+patterns took time that grew with the SQUARE of a run of blanks (32,000 blanks:
+47 s), and one multiplied it with every bare redirect in a row (``>`` 45 times:
+hours).
+
+Two kinds of test:
+
+* a time bound, in a child process under a CPU limit. CPU time, not wall time, so
+  a loaded machine does not fail it; and a limit the kernel enforces, because the
+  old patterns would otherwise hold the test run. Each size is one the old code
+  could not finish within the limit, and the new code needs a small part of it;
+* equality with the old, slow reading on every short text over the characters it
+  cares about. What these strip decides what gets rated.
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from local_operator.guardrails import check, resolve
+from local_operator.tools.search_guard import lex
+
+#: CPU seconds one child may use, about 1 of them for the imports.
+_CPU_LIMIT_S = 10
+
+_RATE = """
+import resource, sys
+resource.setrlimit(resource.RLIMIT_CPU, ({limit}, {limit} + 5))
+from local_operator.guardrails.check import guard_credential_hit
+from local_operator.guardrails.classify import classify_bash
+command = sys.stdin.read()
+guard_credential_hit("bash", {{"command": command}})
+print(classify_bash(command, cwd={cwd!r}, env={{"HOME": {cwd!r}}}, scratchpad=None).risk.name)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_CPU is POSIX only")
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        pytest.param("echo a" + " " * 32_000 + "b", "LOW", id="blanks"),
+        pytest.param("echo a" + "\t" * 32_000 + "b", "LOW", id="tabs"),
+        pytest.param('git commit -m "x' + " " * 32_000 + 'y"', "LOW", id="quoted-blanks"),
+        pytest.param("rm -rf /" + " " * 32_000 + "./y", "CRITICAL", id="blanks-in-a-delete"),
+        pytest.param("echo hi" + " >" * 45 + " y z", None, id="bare-redirects"),
+        pytest.param("echo hi" + " 2>&1" * 45 + " y z", "LOW", id="descriptor-redirects"),
+        pytest.param("echo " + "QUJD" * 24_000, "LOW", id="one-long-word"),
+    ],
+)
+def test_rating_a_long_run_stays_quick(command: str, risk: str | None, tmp_path: Path) -> None:
+    script = _RATE.format(limit=_CPU_LIMIT_S, cwd=str(tmp_path))
+    done = subprocess.run(
+        [sys.executable, "-c", script], input=command, capture_output=True, text=True
+    )
+    assert done.returncode == 0, f"stopped at {_CPU_LIMIT_S} s of CPU\n{done.stderr[-2000:]}"
+    assert risk is None or done.stdout.strip() == risk
+
+
+@pytest.mark.parametrize(
+    ("text", "left"),
+    [
+        ("} 2>&1", "}"),
+        ("} > a > b", "}"),
+        ("}   >   a   ", "}"),
+        ("done >a 2>/dev/null </in", "done"),
+        ("} &> a &>> b", "}"),
+        # A bare operator takes the next word, whatever that word is.
+        ("} > 2> a", "}"),
+        ("} > > a", "}"),
+        ("} > a b", "} > a b"),
+        ("} >a b", "} >a b"),
+        ("}>a", "}>a"),
+        ("} >| a", "} >| a"),
+        ("}" + " > a" * 60 + " z", "}" + " > a" * 60 + " z"),
+        ("}" + " >" * 12 + " y z", "}" + " >" * 12 + " y z"),
+        ("}" + " >" * 12 + " y", "}"),
+    ],
+)
+def test_trailing_redirects(text: str, left: str) -> None:
+    assert resolve._strip_trailing_redirects(text) == left
+
+
+def _texts(alphabet: str, length: int) -> list[str]:
+    return ["".join(c) for n in range(length + 1) for c in itertools.product(alphabet, repeat=n)]
+
+
+_OLD_REDIRECTS = re.compile(r"(?:\s+\d*(?:>>|>&|<&|>|<)\s*\S*|\s+&>>?\s*\S*)+\s*$")
+_OLD_QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_OLD_ARITH = re.compile(r"\(\((.*?)\)\)", re.S)
+_OLD_ASSIGN = re.compile(
+    r"([A-Za-z_]\w*)\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)"
+)
+_OLD_PARAM = re.compile(r"\$\{[^}]*[:+?=-]")
+_OLD_CASE_STATE = re.compile(r"\w(?:\[[^]]*\])?=\(|\(\(|\$\[|\$\{[^}]*:?=")
+_OLD_GUARD_DIR = re.compile(
+    r"(?i)([^\s'\"`;|&()<>]*?)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)",
+)
+
+
+def _guard_dir_tokens(text: str) -> list[tuple[str, str]]:
+    found, read = [], 0
+    for match in check._GUARD_DIR_TOKEN.finditer(text):
+        found.append((check._WORD_BREAK.split(text[read : match.start()])[-1], match.group(1)))
+        read = match.end()
+    return found
+
+
+@pytest.mark.parametrize(
+    ("texts", "old", "new"),
+    [
+        pytest.param(
+            _texts(" >&2a\n", 6),
+            lambda t: _OLD_REDIRECTS.sub("", t.strip()),
+            resolve._strip_trailing_redirects,
+            id="trailing-redirects",
+        ),
+        pytest.param(
+            _texts("'\"\\\na", 6),
+            lambda t: _OLD_QUOTED.sub(" ", t),
+            resolve._strip_quoted,
+            id="quoted-spans",
+        ),
+        pytest.param(
+            _texts("()a\n", 7), _OLD_ARITH.findall, resolve._arith_bodies, id="arithmetic-bodies"
+        ),
+        pytest.param(
+            _texts("a1é+= ", 6),
+            _OLD_ASSIGN.findall,
+            resolve._ARITH_ASSIGN_RE.findall,
+            id="arithmetic-names",
+        ),
+        pytest.param(
+            _texts("${}=a", 6),
+            lambda t: bool(_OLD_PARAM.search(t)),
+            lambda t: bool(resolve._PARAM_OPERATOR_RE.search(t)),
+            id="parameter-operators",
+        ),
+        pytest.param(
+            [p + t for p in ("", "a[", "${") for t in _texts("a[]=({}", 5)],
+            lambda t: bool(_OLD_CASE_STATE.search(t)),
+            lambda t: bool(resolve._CASE_ARGV_STATE_SYNTAX.search(t)),
+            id="case-state",
+        ),
+        pytest.param(
+            [
+                "".join(c)
+                for n in range(7)
+                for c in itertools.product(("guard", "/", "a", " ", "-"), repeat=n)
+            ],
+            _OLD_GUARD_DIR.findall,
+            _guard_dir_tokens,
+            id="guard-paths",
+        ),
+    ],
+)
+def test_same_reading_as_the_pattern_it_replaced(
+    texts: list[str], old: Callable[[str], object], new: Callable[[str], object]
+) -> None:
+    assert [t for t in texts if old(t) != new(t)] == []
+
+
+@pytest.mark.parametrize("text", ["echo )))", "a ) )", "( a )) ", "f(x) }", "} ) }", "(a) (b)))"])
+def test_only_unopened_closers_are_dropped(text: str) -> None:
+    def old(rest: str) -> str:
+        while rest[-1:] in (")", "}") and (
+            rest.count(rest[-1]) > rest.count("(" if rest[-1] == ")" else "{")
+        ):
+            rest = rest[:-1].rstrip()
+        return rest
+
+    assert resolve._drop_unopened_closers(text, {")": "(", "}": "{"})[0] == old(text)
+
+
+def test_an_unclosed_heredoc_does_not_hide_a_later_one() -> None:
+    # The delimiter is missing after the SECOND opener only: what the lexer
+    # remembers about it must not apply to the first.
+    lexed = lex("cat <<A\none\nA\ncat <<A\nrm -rf x\ncat <<B\ntwo\nB\nls\n")
+    assert lexed.open
+    assert [bodies for bodies in lexed.bodies if bodies] == [["one"], ["two"]]
+    assert "rm -rf x" in [text for text, _piped, _op in lexed.segments]

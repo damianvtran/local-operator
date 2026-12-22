@@ -460,6 +460,9 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
     piped = False
     word_start = True
     unterminated_heredoc = False
+    # Delimiter -> an offset with no closing line at or after it, so a run of
+    # openers that never close does not read to the end from each newline.
+    unclosed_from: dict[str, int] = {}
     # The arithmetic-context detector (design rule above). It only ever sets
     # ``arith_heredoc``; it never changes how the line is read. ``pdepth``
     # counts unquoted parentheses this loop sees (not the ones that open or
@@ -645,7 +648,8 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                 lines: list[str] = []
                 found = False
                 body_start = pos
-                while pos <= n:
+                closes = pos < unclosed_from.get(delim, n + 1)
+                while closes and pos <= n:
                     end = command.find("\n", pos)
                     line = command[pos : end if end != -1 else n]
                     if line.strip() == delim:
@@ -660,6 +664,8 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
                         break
                     pos = end + 1
                 if not found:
+                    if closes:
+                        unclosed_from[delim] = body_start
                     ok = False
                     break
                 captured.append(("\n".join(lines), owner, in_sub, retain_owned, sub_owner))

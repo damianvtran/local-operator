@@ -4373,7 +4373,7 @@ _DESKTOP_SIGN_ROUTES = re.compile(
 _GUARD_ENGINE = re.compile(
     r"(?i)\b(GuardConsentHost|OptionalConsent|accept_signed|signed_grant|"
     r"guard\.(consent|optional_consent|consent_op|install_key)\b|"
-    r"guard\s+import\s+[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
+    r"guard\s+import\s[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
 )
 #: A shell running an interpreter on inline code: ``python -c``, ``python -``,
 #: a heredoc, or a pipe into python. A bare ``grep``/``rg``/``pytest`` is not.
@@ -4418,8 +4418,11 @@ def _runs_engine_inline(text: str) -> bool:
     return False
 
 
-#: A path token directly under a ``guard`` directory (key-file globs).
-_GUARD_DIR_TOKEN = re.compile(r"(?i)([^\s'\"`;|&()<>]*?)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)")
+#: A path token directly under a ``guard`` directory (key-file globs). What
+#: precedes ``guard`` in its word is read back from the match: with a leading
+#: ``[^\\s…]*?`` every letter of a long word (a base64 blob) started a new scan.
+_GUARD_DIR_TOKEN = re.compile(r"(?i)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)")
+_WORD_BREAK = re.compile(r"[\s'\"`;|&()<>]")
 #: ``cd`` into a ``guard`` directory (then a bare ``install.key``).
 _CD_GUARD = re.compile(r"(?i)\b(cd|pushd|chdir)\b[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)")
 #: Adjacent string pieces a model might concatenate a path from.
@@ -4493,8 +4496,10 @@ _KEY_TEMP_SAMPLE = "install.key.0a1b2c3d.tmp"
 def _key_file_hit(text: str, *, executing: bool) -> bool:
     if _GUARD_KEY_FILE.search(text):
         return True
+    read = 0
     for match in _GUARD_DIR_TOKEN.finditer(text):
-        prefix, token = match.group(1), match.group(2)
+        prefix, token = _WORD_BREAK.split(text[read : match.start()])[-1], match.group(1)
+        read = match.end()
         if not _names_key_file(token):
             continue
         # A glob that also matches source files (``guard/*``) is the key only

@@ -93,7 +93,10 @@ _EMBEDDED_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[A-Za-z]:(?=[\\/])|~(?=\\)|\\\\(?=[^\\\s'\"]))[^\s'\"`;|&<>(){}]*"
 )
 #: ``scheme://``. Two letters or more: ``C://x`` is a drive.
-_URL_RE = re.compile(r"\b([A-Za-z][\w+.-]+):/{2,}")
+#: Tried once per run of name characters, at its first ``\b`` letter (group 1
+#: is what precedes that): a search that starts again at every ``-`` and ``.``
+#: of a long word is quadratic.
+_URL_RE = re.compile(r"(?<![\w+.-])((?:(?!\b[A-Za-z])[\w+.-])*+)([A-Za-z][\w+.-]++):/{2,}")
 _GLUED_DRIVE_RE = re.compile(r"([A-Za-z0-9])([A-Za-z]:[\\/])")
 #: How ``cmd`` and PowerShell, which bash can start, write the home directory.
 _NATIVE_HOME_RE = re.compile(r"%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?", re.IGNORECASE)
@@ -844,7 +847,7 @@ def mention_texts(text: str) -> tuple[str, ...]:
     if _HOST is None:
         return (text,)
     # ``https://host/a`` is no path, but ``//host/a`` inside it is a share.
-    text = _URL_RE.sub(r"\1:///", text)
+    text = _URL_RE.sub(r"\1\2:///", text)
     anchored = _HOST.mentions(text)
     # ``-oC:/x`` and ``of=C:/x``: an option's value starts without a boundary.
     glued = _GLUED_DRIVE_RE.sub(r"\1 \2", text)

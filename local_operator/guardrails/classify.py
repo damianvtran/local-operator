@@ -4423,7 +4423,7 @@ _LITERAL_WORDS = re.compile(rf"{_LITERAL_RAW_WORD}(?:[ \t]+{_LITERAL_RAW_WORD})*
 _LITERAL_SEPARATORS = ("&&", ";", "\n", "")
 #: Only ordinary lowercase loop identifiers: Bash-maintained variables such
 #: as RANDOM do not necessarily expand to the literal assigned by the loop.
-_LITERAL_FOR = re.compile(r"for[ \t]+([a-z][a-z0-9_]*)[ \t]+in[ \t]+(.+)")
+_LITERAL_FOR = re.compile(r"for[ \t]+([a-z][a-z0-9_]*)[ \t]+in[ \t]++(.+)")
 _LITERAL_LOOP_SEPARATORS = (";", "\n")
 
 
