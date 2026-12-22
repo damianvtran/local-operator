@@ -913,6 +913,55 @@ def test_same_command_add_commit_masks_non_call_assignment_with_closed_call(
     assert "app.py:" in hit[0]
 
 
+def test_same_command_add_commit_resolves_context_from_repo_top_in_subdir(
+    tmp_path: Path,
+) -> None:
+    """Diff paths are repo-relative even when the command runs from a subdirectory."""
+    repo = _init_repo(tmp_path / "subdir_context")
+    sub = repo / "sub"
+    sub.mkdir()
+    app = sub / "app.py"
+    app.write_text("def f():\n    return call(\n        old,\n    )\n", encoding="utf-8")
+    _git(repo, "add", "sub/app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    for command in (
+        'git add app.py && git commit -m "change"',
+        'git commit -am "change"',
+        'git add -A && git commit -m "change"',
+    ):
+        assert check_git_secret_leak(command, cwd=str(sub)) is None, command
+
+
+def test_same_command_add_commit_streams_context_past_untracked_cap(tmp_path: Path) -> None:
+    """A large tracked file's line context is streamed, not cut at the file cap."""
+    repo = _init_repo(tmp_path / "large_context")
+    app = repo / "app.py"
+    padding = "".join(f"# pad {i:05d} {'x' * 40}\n" for i in range(9000))
+    original = padding + "def f():\n    return call(\n        old,\n    )\n"
+    assert len(original.encode("utf-8")) > 256 * 1024
+    app.write_text(original, encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    app.write_text(
+        padding
+        + "def f():\n    return call(\n        old,\n        rk_"
+        + "sec1="
+        + "local_"
+        + "x,\n    )\n",
+        encoding="utf-8",
+    )
+    assert check_git_secret_leak('git add app.py && git commit -m "large"', cwd=str(repo)) is None
+
+
 def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
     tmp_path: Path,
 ) -> None:

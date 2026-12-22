@@ -1287,23 +1287,42 @@ def _collect_added_diff_lines(diff_bytes: bytes) -> list[tuple[str, int, str]]:
     return list(_iter_added_diff_lines(diff_bytes))
 
 
-def _worktree_context_loader(base_dir: str) -> Callable[[str], list[str] | None]:
-    """Lazily read final worktree file lines for added-line context."""
-    cache: dict[str, list[str] | None] = {}
+def _worktree_context_loader(
+    action: _GitAction, effective_cwd: str, env: Mapping[str, str] | None
+) -> Callable[[str, int], str | None]:
+    """Stream final worktree lines before an added line, relative to repo top."""
+    top: list[str | None] = []
 
-    def load(rel_path: str) -> list[str] | None:
-        if rel_path not in cache:
-            cache[rel_path] = None
-            if not hostpath.leads_out(os.path.join(base_dir, rel_path)):
-                full = hostpath.host_file(os.path.join(base_dir, rel_path))
-                try:
-                    if full.is_file() and not full.is_symlink():
-                        with full.open("rb") as fh:
-                            data = fh.read(_MAX_UNTRACKED_FILE_BYTES)
-                        cache[rel_path] = data.decode("utf-8", errors="replace").splitlines()
-                except OSError:
-                    pass
-        return cache[rel_path]
+    def load(rel_path: str, line_no: int) -> str | None:
+        if line_no <= 1:
+            return ""
+        if not top:
+            out = _run_git(
+                ["rev-parse", "--show-toplevel"],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            top.append(out.decode("utf-8", errors="replace").strip() if out else None)
+        root = top[0]
+        if not root or hostpath.leads_out(os.path.join(root, rel_path)):
+            return None
+        full = hostpath.host_file(os.path.join(root, rel_path))
+        try:
+            if not full.is_file() or full.is_symlink():
+                return None
+            tail = ""
+            seen = 0
+            with full.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    seen += 1
+                    if seen >= line_no:
+                        break
+                    tail = (tail + line)[-_SCAN_CONTEXT_CHARS:]
+            return tail if seen >= line_no else None
+        except OSError:
+            return None
 
     return load
 
@@ -1313,11 +1332,13 @@ def _index_context_loader(
     effective_cwd: str,
     env: Mapping[str, str] | None,
     failures: list[int],
-) -> Callable[[str], list[str] | None]:
-    """Lazily read staged (index) file lines for added-line context."""
+) -> Callable[[str, int], str | None]:
+    """Lazily read staged (index) file context for an added line."""
     cache: dict[str, list[str] | None] = {}
 
-    def load(rel_path: str) -> list[str] | None:
+    def load(rel_path: str, line_no: int) -> str | None:
+        if line_no <= 1:
+            return ""
         if rel_path not in cache:
             raw = _run_git(
                 ["show", f":{rel_path}"],
@@ -1330,7 +1351,13 @@ def _index_context_loader(
             cache[rel_path] = (
                 raw.decode("utf-8", errors="replace").splitlines() if raw is not None else None
             )
-        return cache[rel_path]
+        lines = cache[rel_path]
+        if lines is None or line_no > len(lines):
+            return None
+        prior = "\n".join(lines[: line_no - 1])
+        if prior:
+            prior += "\n"
+        return prior[-_SCAN_CONTEXT_CHARS:]
 
     return load
 
@@ -1339,11 +1366,10 @@ def _scan_unified_diff(
     diff_bytes: bytes,
     findings: list[SecretFinding],
     *,
-    context_loader: Callable[[str], list[str] | None] | None = None,
+    context_loader: Callable[[str, int], str | None] | None = None,
 ) -> None:
     """Scan added lines in a unified or combined diff without exposing raw secret text."""
     seen: set[tuple[str, int | None, str]] = {(f.path, f.line, f.shape) for f in findings}
-    file_lines: dict[str, list[str] | None] = {}
     for path, line_no, added_text in _iter_added_diff_lines(diff_bytes):
         context = ""
         if (
@@ -1351,14 +1377,7 @@ def _scan_unified_diff(
             and "=" in added_text
             and redaction_shapes.has_shape_anchor(added_text)
         ):
-            if path not in file_lines:
-                file_lines[path] = context_loader(path)
-            lines = file_lines[path]
-            if lines is not None and 1 <= line_no <= len(lines):
-                prior = "\n".join(lines[: line_no - 1])
-                if prior:
-                    prior += "\n"
-                context = prior[-_SCAN_CONTEXT_CHARS:]
+            context = context_loader(path, line_no) or ""
         for shape in scan_line_for_secret_shapes(added_text, context=context):
             key = (path, line_no, shape)
             if key not in seen:
@@ -2432,7 +2451,9 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             )
             if wt_diff:
                 _scan_unified_diff(
-                    wt_diff, findings, context_loader=_worktree_context_loader(effective_cwd)
+                    wt_diff,
+                    findings,
+                    context_loader=_worktree_context_loader(action, effective_cwd, env),
                 )
 
     # 3. Preceding ``git add -A`` (repo-wide from top-level) or ``git add .``
@@ -2553,7 +2574,9 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                             break
                 elif wt_diff:
                     _scan_unified_diff(
-                        wt_diff, findings, context_loader=_worktree_context_loader(effective_cwd)
+                        wt_diff,
+                        findings,
+                        context_loader=_worktree_context_loader(action, effective_cwd, env),
                     )
 
     if not findings:
