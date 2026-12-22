@@ -521,8 +521,9 @@ def _logical_lines(command: str) -> list[str] | None:
     newline is a line continuation (removed, as the shell does), and a ``#`` at
     the start of a word is a comment to the end of its line, dropped so an
     apostrophe in it (``# don't``) cannot flip the quote state. ``\\r\\n`` is
-    one newline. Heredoc bodies are NOT special-cased: they are classified as
-    command lines, which errs toward leasing. Linear, no subprocess.
+    one newline. A heredoc body still here (:func:`_drop_heredoc_data` removes
+    those that are only data) is read as command lines, which errs toward
+    leasing. Linear, no subprocess.
     """
     lines: list[str] = []
     buf: list[str] = []
@@ -849,6 +850,72 @@ def _package_scripts(directory: str | None) -> dict[str, str] | None:
     return None
 
 
+#: The opening of a here-document: ``<<EOF``, ``<<-'EOF'``, ``<<\\EOF``.
+_HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\2")
+#: Words that may run a here-document's text as shell commands, wherever in the
+#: line they stand (``gtimeout 60 bash x.sh``), besides :data:`_SHELLS`.
+_MAY_RUN_TEXT = frozenset({"source", ".", "eval", "ssh", "xargs", "parallel", "make", "sudo"}) | {
+    "su",
+    "at",
+    "batch",
+    "tmux",
+    "screen",
+}
+
+
+def _drop_heredoc_data(command: str) -> str:
+    """``command`` without the here-document bodies that cannot run as shell.
+
+    Why: a body was read as command lines, so writing a review comment that says
+    "`go test ./...` passed" queued for the machine's build slot. In the
+    recorded day 169 of 549 heavy calls were heavy only through such text; this
+    rule clears 86 of them, 18 of which had been refused after 900 s.
+
+    A body is data only when nothing left on the line could execute it: no
+    shell-like word, no ``*.sh`` argument, no program given by path or variable.
+    Any doubt keeps the old reading, as does a delimiter that never closes. The
+    substitutions in an unquoted body do run, so those stay.
+    """
+    if "<<" not in command:
+        return command
+    lines = command.split("\n")
+    rest: list[str] = []
+    substituted: list[str] = []
+    found = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        rest.append(line)
+        index += 1
+        for opening in _HEREDOC.finditer(line):
+            body: list[str] = []
+            while index < len(lines) and lines[index].strip("\t\r") != opening.group(3):
+                body.append(lines[index])
+                index += 1
+            if index >= len(lines):
+                return command
+            index += 1
+            found = True
+            if not opening.group(1) and not opening.group(2):
+                # Quotes mean nothing in a here-document: `'$(x)'` still runs x.
+                text = "\n".join(body).replace("'", "")
+                substituted.extend(_mask_substitutions(text)[1])
+    if not found:
+        return command
+    kept = "\n".join(rest)
+    masked, bodies = _mask_substitutions(kept)
+    for segment in [*_segments(masked), *(t for b in bodies for t in _segments(b))]:
+        words = _strip_wrappers(list(segment))
+        if not words:
+            continue
+        if "/" in words[0] or words[0].startswith("$") or _SUBST in words[0]:
+            return command
+        for word in words:
+            if os.path.basename(word) in _SHELLS | _MAY_RUN_TEXT or word.endswith(".sh"):
+                return command
+    return "\n".join([kept, *substituted])
+
+
 def _classify_command(
     command: str, cwd: str | None, depth: int, seen: _Seen = frozenset()
 ) -> str | None:
@@ -862,7 +929,7 @@ def _classify_command(
         return _shallow_guess(command)
     heavy: str | None = None
     long_lived = False
-    command, bodies = _mask_substitutions(command)
+    command, bodies = _mask_substitutions(_drop_heredoc_data(command))
     for body in bodies:
         # `$(pnpm build)` still runs the build; only its heaviness counts, since
         # a watcher's output can never be substituted (it would never end).
