@@ -52,7 +52,8 @@ import os
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Literal, NamedTuple, TypeVar
 
@@ -172,15 +173,24 @@ def publish(record: DiscoveryRecord, root: Path | None = None, dirname: str = RU
     for this write so an exclusive member restart cannot read idle and then call
     its supervisor while this publication lands between those two steps.
     """
+    admission = _admission(root, busy=bool(getattr(record, "busy", False)))
+    with admission:
+        record.heartbeat_at = time.time()
+        return _write_record(record.pid, record.to_json(), root, dirname)
+
+
+def _admission(root: Path | None, *, busy: bool) -> AbstractContextManager[None]:
+    """The relay-restart fence for a BUSY record; nothing for an idle one."""
     from local_operator.session.runtime import restart_fence
 
-    admission = restart_fence.shared(root) if getattr(record, "busy", False) else nullcontext()
-    with admission:
-        directory = ensure_run_dir(root, dirname)
-        record.heartbeat_at = time.time()
-        target = directory / f"{record.pid}.json"
-        _staged_write(target, record.to_json(), prefix=f".{record.pid}.")
-        return target
+    return restart_fence.shared(root) if busy else nullcontext()
+
+
+def _write_record(pid: int, payload: dict[str, Any], root: Path | None, dirname: str) -> Path:
+    """Stage one record payload into the namespace, creating it if needed."""
+    target = ensure_run_dir(root, dirname) / f"{pid}.json"
+    _staged_write(target, payload, prefix=f".{pid}.")
+    return target
 
 
 def _staged_write(target: Path, payload: Any, *, prefix: str) -> None:
@@ -991,8 +1001,24 @@ def _prune_reaped(directory: Path) -> None:
 
 class RecordPublisher:
     """A process's side of the contract: publish on start, heartbeat on a
-    timer, unpublish on exit. Held by the runtime and by the ``serve`` daemon;
-    nothing here blocks.
+    timer, unpublish on exit. Held by the runtime and by the ``serve`` daemon.
+
+    **Where the write runs.** A record write is a mkdir, sometimes a ``flock``,
+    a mkstemp, a chmod and a rename: seconds, not microseconds, on a host whose
+    disk is saturated, and longer still while a relay restart holds the fence.
+    With ``background=False`` (the default; the ``serve`` daemon calls it from a
+    worker thread) :meth:`heartbeat` performs it on the calling thread. With
+    ``background=True`` (the session runtime, whose callers ARE its event loops)
+    :meth:`heartbeat` only applies the fields and hands the write to this
+    publisher's one writer thread.
+
+    **Ordering.** Fields are applied on the CALLER's thread, in call order, under
+    ``_state``; every write, whoever performs it, serialises the record's
+    CURRENT fields while holding ``_lock``. So the file can only move forward:
+    there is no queued older payload that could land after a newer one, and a
+    burst of transitions coalesces into the last state instead of a backlog.
+    A caller that needs the bytes on disk before it proceeds (turn admission
+    under the restart fence) waits on :meth:`settled`.
 
     Typed on the shared protocol rather than on ``SessionRecord`` because the
     daemon's record is not a session: this class touches the pid, the
@@ -1008,9 +1034,20 @@ class RecordPublisher:
         dirname: str = RUN_DIRNAME,
         *,
         defer_publish: bool = False,
+        background: bool = False,
     ) -> None:
         self.record = record
         self._dirname = dirname
+        self._background = background
+        # ``_state`` guards the record's fields, the counters and the waiters,
+        # and is NEVER held across I/O: an event loop takes it on every
+        # transition. ``_lock`` below is the I/O lock. Order: ``_lock``, then
+        # ``_state``; nothing takes ``_lock`` while holding ``_state``.
+        self._state = threading.Condition(threading.Lock())
+        self._requested = 0
+        self._written = 0
+        self._waiters: list[tuple[int, Future[None]]] = []
+        self._writer: threading.Thread | None = None
         # WRITES AND ``close`` SHARE ONE LOCK, and the pair is what lets a
         # failed boot promise "no publisher, no readable record": the rollback
         # in ``_serve`` runs ``close`` while a session thread can still be
@@ -1077,10 +1114,73 @@ class RecordPublisher:
         that raced a write must win, or the record the unpublish removed
         would reappear behind a publisher the process no longer holds.
         """
+        with self._state:
+            self._requested += 1
+        self._write_current()
+
+    def _write_current(self) -> None:
+        """Write the record's current fields. Raises what the write raised."""
         with self._lock:
-            if self._closed:
-                return
-            publish(self.record, self._root, self._dirname)
+            with self._state:
+                if self._closed:
+                    return
+                covered = self._requested
+                # STAMPED WITH THE SNAPSHOT, not after the fence or the disk
+                # let the write through: the beat is evidence that the owner
+                # was reporting THEN, and a write that waited a minute must not
+                # claim the owner was alive at the end of it.
+                self.record.heartbeat_at = time.time()
+                payload = self.record.to_json()
+            try:
+                # The fence is chosen from the SNAPSHOT, so a payload that says
+                # busy is always written under it even if the live record moves
+                # on meanwhile (that move has its own request, written next).
+                with _admission(self._root, busy=bool(payload.get("busy"))):
+                    _write_record(self.record.pid, payload, self._root, self._dirname)
+            finally:
+                self._settle(covered)
+
+    def _settle(self, covered: int) -> None:
+        """Release waiters whose requests ``covered`` reached an ATTEMPT.
+
+        Failure settles too: the synchronous path never retried either, and a
+        full disk must not park a turn forever.
+        """
+        with self._state:
+            self._written = max(self._written, covered)
+            due = [future for goal, future in self._waiters if goal <= self._written]
+            self._waiters = [entry for entry in self._waiters if entry[0] > self._written]
+        for future in due:
+            future.set_result(None)
+
+    def settled(self) -> Future[None]:
+        """Resolves once every update applied so far has been written (or refused).
+
+        ``await asyncio.wrap_future(...)`` from a loop, ``.result()`` from a
+        thread. Marked running at birth so an awaiting task's cancellation
+        cannot cancel it under the writer, which would then raise resolving it.
+        """
+        future: Future[None] = Future()
+        future.set_running_or_notify_cancel()
+        with self._state:
+            if self._written < self._requested and not self._closed:
+                self._waiters.append((self._requested, future))
+                return future
+        future.set_result(None)
+        return future
+
+    def _writer_loop(self) -> None:
+        """The one background writer: parked on the condition, never polling."""
+        while True:
+            with self._state:
+                while self._written >= self._requested and not self._closed:
+                    self._state.wait()
+                if self._closed:
+                    return
+            try:
+                self._write_current()
+            except Exception:  # noqa: BLE001 — a missed record write is self-healing
+                logger.debug("background record write failed", exc_info=True)
 
     def heartbeat(self, **updates: object) -> None:
         """Rewrite the record with fresh liveness plus any changed fields
@@ -1090,14 +1190,31 @@ class RecordPublisher:
         together are what ``RuntimeServer``'s failed-boot rollback relies on
         while a session thread can still be inside a write it read the
         publisher for.
+
+        On a ``background`` publisher this returns once the fields are applied
+        and the write is requested; see the class docstring.
         """
-        with self._lock:
+        with self._state:
             if self._closed:
                 return
             for key, value in updates.items():
                 if hasattr(self.record, key):
                     setattr(self.record, key, value)
-            publish(self.record, self._root, self._dirname)
+            self._requested += 1
+            if self._background:
+                if self._writer is None:
+                    # A parked thread for the publisher's life rather than one
+                    # per write (``Thread.start`` waits for the new thread to be
+                    # scheduled) or a shared pool (a pool full of slow work
+                    # would delay the busy bit). Daemon: exiting never waits on
+                    # a beat, exactly as a beat never outlived the loop.
+                    self._writer = threading.Thread(
+                        target=self._writer_loop, name="lop-record-writer", daemon=True
+                    )
+                    self._writer.start()
+                self._state.notify()
+                return
+        self._write_current()
 
     def close(self) -> None:
         """Unpublish this publisher's record and refuse further writes.
@@ -1111,5 +1228,9 @@ class RecordPublisher:
         round 1, R1-1).
         """
         with self._lock:
-            self._closed = True
+            with self._state:
+                self._closed = True
+                self._state.notify_all()
             unpublish(self.record.pid, self._root, self._dirname)
+        # Nothing further will be written, so nobody may keep waiting for it.
+        self._settle(self._requested)

@@ -52,6 +52,7 @@ import secrets
 import threading
 import time
 import weakref
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -1245,11 +1246,14 @@ _ANNOUNCE_WRITE_TIMEOUT_S = 0.25
 #: ``_request_close`` wakes the loop directly (``_wake_close_wait``), so this is
 #: a BACKSTOP rather than the mechanism: work is signalled, not polled — the
 #: same choice ``analytics/recorder.py`` makes when it wakes its writer with a
-#: queue sentinel instead of sleeping on a flag. A signal can still be missed (a
-#: close that lands before the loop published its event, or a loop that has
-#: already stopped), and a serve loop that parks forever would hang the join in
-#: ``close()`` and leave the listener bound, so the wait keeps a timeout.
-_CLOSE_WAIT_BACKSTOP_S = 0.2
+#: queue sentinel instead of sleeping on a flag. No ordering loses the signal:
+#: the loop publishes its event and THEN reads the latch, the closer sets the
+#: latch and THEN reads the event, so one of the two always sees the other. The
+#: timeout only bounds a wake that failed outright (``call_soon_threadsafe``
+#: refusing), because a serve loop parked forever would leave the listener bound.
+#: It was 0.2 s, i.e. five timer wakes a second for the life of EVERY idle
+#: runtime, which is a real share of a host carrying dozens of them.
+_CLOSE_WAIT_BACKSTOP_S = 30.0
 
 #: How long ``wait_until_published`` waits for ``start()``'s record to land.
 #: ``start()`` hands the work to a thread and returns, so the caller's next
@@ -5052,7 +5056,14 @@ class RuntimeServer:
             # and ``started`` False (test_started_survives_the_republish);
             # reversing the order gives a reader the invariant the tests
             # assume — a readable record is one whose write-throughs land.
-            publisher = RecordPublisher(self._record, self._config_root, defer_publish=True)
+            publisher = RecordPublisher(
+                self._record,
+                self._config_root,
+                defer_publish=True,
+                # Every later write is asked for by an event loop (this one's
+                # beat, the session's transitions), so none may run there.
+                background=True,
+            )
             self._publisher = publisher
             try:
                 publisher.publish()
@@ -7211,7 +7222,7 @@ class RuntimeServer:
             return
         self._leaving = phrase
         self._record.leaving = phrase
-        self._republish()
+        self._republish_now()
 
     def note_updating(self, pair: str) -> None:
         """Publish that an UPDATE WINDOW is open for ``pair`` (``""`` clears it).
@@ -7245,7 +7256,7 @@ class RuntimeServer:
             # record away, and the abandon arm is what writes it. The field is
             # re-published by ``note_update_failed`` if THIS attempt fails too.
             self._record.update_failed = ""
-        self._republish()
+        self._republish_now()
 
     async def note_update_failed(self, pair: str, bound: float = 0.0) -> None:
         """Publish that the window for ``pair`` ran out of its bound.
@@ -7274,7 +7285,7 @@ class RuntimeServer:
         self._record.updating = ""
         self._update_failed = pair
         self._record.update_failed = pair
-        self._republish()
+        self._republish_now()
 
         session = getattr(self._handle, "_session", None)
         journal = getattr(session, "journal_incident", None)
@@ -7348,7 +7359,7 @@ class RuntimeServer:
         # between here and the republish (or a republish that never comes, e.g.
         # no publisher yet) must already see the flipped bit.
         self._record.started = True
-        self._republish()
+        self._republish_now()
 
     def reset_record_started(self, started: bool) -> None:
         """Re-seed the ``started`` bit for a NEW session identity.
@@ -7365,7 +7376,7 @@ class RuntimeServer:
         """
         self._started = started
         self._record.started = started
-        self._republish()
+        self._republish_now()
 
     def set_waiting(self, count: int) -> None:
         """Publish a changed wait count only; heartbeat polls must be cheap."""
@@ -7434,7 +7445,8 @@ class RuntimeServer:
         this process rewrites its record — a second publish path here would be
         a second thing that can disagree about the record's contents.
 
-        Best-effort: publishing is one small staged write and rename, and a
+        Best-effort: publishing is one small staged write and rename, performed
+        by the publisher's own thread (never on the calling loop), and a
         failure costs a marker rather than a session. Called on every
         transition rather than left to the 15 s heartbeat because the value of
         these fields is that they are current when somebody looks.
@@ -7467,6 +7479,32 @@ class RuntimeServer:
             )
         except Exception:  # noqa: BLE001 — a stale marker is not worth an exception
             logger.debug("could not republish the session record", exc_info=True)
+
+    def record_settled(self) -> Future[None] | None:
+        """When every record update made so far is on disk; ``None`` without a publisher.
+
+        ``_republish`` only REQUESTS a write (``RecordPublisher``'s background
+        mode), so this is the seam for a caller whose next step is allowed only
+        behind the durable record: turn admission under the restart fence.
+        """
+        return publisher.settled() if (publisher := self._publisher) is not None else None
+
+    def _republish_now(self) -> None:
+        """``_republish``, returning only once the write has been attempted.
+
+        For the ONE-SHOT lifecycle edges (``started``, ``leaving``, the update
+        window) whose callers go on to act on the record being readable: a drain
+        that refuses the next attach, a handover measured in one second. Each
+        happens a handful of times in a process's life, so it keeps its original
+        write-through; everything that repeats goes through ``_republish``.
+        """
+        self._republish()
+        try:
+            settled = self.record_settled()
+            if settled is not None:
+                settled.result()
+        except Exception:  # noqa: BLE001 — same contract as ``_republish``
+            logger.debug("could not settle the session record", exc_info=True)
 
     def _republish_identity(self) -> None:
         """Carry a changed model or title from the projection into the record.

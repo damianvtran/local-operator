@@ -5306,10 +5306,19 @@ async def test_a_queued_ask_claim_is_published_as_queued() -> None:
     runtime.start()
     try:
         await _wait_record()
+
+        async def published() -> None:
+            # The write runs on the publisher's thread; this is its own seam.
+            settled = runtime.record_settled()
+            assert settled is not None
+            await asyncio.wait_for(asyncio.wrap_future(settled), 10)
+
         runtime.set_record_pending("ask", queued=True)
+        await published()
         record = registry.scan()[0][0]
         assert (record.pending, record.pending_queued) == ("ask", True)
         runtime.set_record_pending("ask")
+        await published()
         record = registry.scan()[0][0]
         assert (record.pending, record.pending_queued) == ("ask", False)
     finally:
