@@ -57,6 +57,7 @@ import os
 import re
 import shutil
 import stat as stat_mode
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -2982,35 +2983,69 @@ def _non_wsl_bash_on_path() -> str | None:
     return None
 
 
-#: Shells whose ``-c`` text :func:`bash_c_argv` adjusts. By name, because a
-#: ``bash.shell`` set to ``pwsh.exe`` parses its command line the ordinary way.
-_MSYS_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+#: Carries the script to a Windows shell; see :func:`bash_launch`.
+BASH_SCRIPT_ENV = "LOP_BASH_SCRIPT"
+#: The whole ``-c`` text a Windows shell gets. ``${...}`` expands before ``eval``
+#: runs, so the variable is unset before the script's first command and no
+#: helper variable is needed. The ``?`` stops a shell the variable did not reach
+#: (a wrapper into WSL, say) with an error, where an empty ``eval`` would report
+#: success. It sits inside quotes on the command line, so no runtime globs it.
+_BASH_BOOTSTRAP = (
+    f'eval "unset {BASH_SCRIPT_ENV};'
+    f'${{{BASH_SCRIPT_ENV}?the command did not reach this shell}}"'
+)
+#: Interpreters ``bash.shell`` may name that do not read sh syntax. Any other
+#: name counts as sh-like: the setting is documented as a bash, and renamed or
+#: wrapped ones (``bash5.exe``, ``mybash.cmd``) cannot be listed. A wrong guess
+#: is loud, too: a non-sh shell rejects the bootstrap and runs nothing, whereas
+#: plain ``-c`` can hand a bash a different script from the one Guard rated.
+_NOT_SH_SHELLS = frozenset({"cmd", "powershell", "pwsh", "fish", "nu", "csh", "tcsh"})
+#: Windows' limit on one environment entry (``NAME=value``) and on a command
+#: line: 32,767 UTF-16 units, terminator included.
+_WINDOWS_STRING_MAX = 32_767
 
 
-def bash_c_argv(shell: str, command: str) -> list[str]:
-    r"""The argv that makes ``shell`` run exactly ``command``.
+class CommandTooLongError(ValueError):
+    """Windows cannot start a command this long. ``str()`` is the user's message."""
 
-    Use it wherever model or user text goes to ``bash -c``. On POSIX it is just
-    ``[shell, "-c", command]``. Windows hands a program one command LINE, and
-    Git for Windows' runtime (MSYS) splits it by rules of its own, which are not
-    the ones :mod:`subprocess` quotes for:
 
-    * In a quoted argument ``\\`` stands for one backslash, so half of every
-      pair was lost: ``sed 's/x/\\/'`` ran as ``sed 's/x/\/'``. Each run is
-      doubled here, except one before a ``"`` or at the very end, which
-      ``subprocess`` doubles itself.
-    * An argument with no blank is not quoted at all, and then the runtime also
-      strips the script's own quotes and expands its globs. A leading blank,
-      which means nothing to bash, gets it quoted.
+def bash_launch(shell: str, command: str) -> tuple[list[str], dict[str, str]]:
+    r"""``(argv, env)`` that make ``shell`` run exactly ``command``.
 
-    The legacy WSL launcher has other rules and is fed over stdin instead.
+    Use it wherever model or user text goes to ``bash -c``, and add ``env`` to
+    the child's environment AFTER any filtering: the argv alone runs nothing.
+    On POSIX this is ``[shell, "-c", command]`` and no additions.
+
+    Windows gives a program one command LINE, which each runtime splits its own
+    way: Git's bash turns ``\\`` into ``\`` and globs a script with no blank in
+    it, Cygwin treats text starting with a drive specially, busybox does
+    neither. No quoting suits all of them, and the file name does not say which
+    one it is. So the line carries only a constant and the script goes in the
+    environment, which nothing re-parses.
+
+    The legacy WSL launcher passes neither on intact, so :func:`execute_bash`
+    feeds it over stdin instead of calling this.
+
+    :raises CommandTooLongError: when Windows could not start it.
     """
-    name = ntpath.splitext(ntpath.basename(shell))[0].lower()
-    if is_windows() and name in _MSYS_SHELL_NAMES and not _is_legacy_wsl_bash(shell):
-        if " " not in command and "\t" not in command:
-            command = " " + command
-        command = re.sub(r'(\\+)(?=[^"\\])', r"\1\1", command)
-    return [shell, "-c", command]
+    argv: list[str] = [shell, "-c", command]
+    if not is_windows():
+        return argv, {}
+    env: dict[str, str] = {}
+    longest = subprocess.list2cmdline(argv)
+    # Leading letters only, so ``pwsh-preview`` and ``powershell7`` match too.
+    stem = re.match(r"[a-z]*", ntpath.basename(shell).lower())
+    if stem is None or stem.group() not in _NOT_SH_SHELLS:
+        argv, env = [shell, "-c", _BASH_BOOTSTRAP], {BASH_SCRIPT_ENV: command}
+        longest = f"{BASH_SCRIPT_ENV}={command}"
+    length = len(longest.encode("utf-16-le", "surrogatepass")) // 2
+    if length >= _WINDOWS_STRING_MAX:
+        raise CommandTooLongError(
+            f"This command is too long for Windows to start: about {length:,} characters, "
+            f"and the limit is {_WINDOWS_STRING_MAX:,}. Nothing was run.\n"
+            "Put it in a file and run that file instead."
+        )
+    return argv, env
 
 
 def resolve_bash_shell(configured: str | None) -> str:
@@ -6255,7 +6290,16 @@ async def execute_bash(
                 extra_keys.extend(str(name) for name in github_env)
             env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
-    shell_argv = [shell, "-s"] if wsl_stdin_transport else bash_c_argv(shell, params.command)
+    script_env: dict[str, str] = {}
+    if wsl_stdin_transport:
+        shell_argv = [shell, "-s"]
+    else:
+        try:
+            shell_argv, script_env = bash_launch(shell, params.command)
+        except CommandTooLongError as exc:
+            return _error(
+                tool_call_id, "bash", str(exc), details={FAULT_KEY: FAULT_INVALID_ARGUMENTS}
+            )
     if confinement is not None:
         cwd_denial = confinement.cwd_denial(cwd)
         if cwd_denial is not None:
@@ -6630,7 +6674,10 @@ async def execute_bash(
                 )
         if receipt is not None:
             service = scoped_bash.Lease(receipt)
-        process = scoped if scoped is not None else await _spawn(shell_argv, env)
+        # ``script_env`` joins here, not in ``env``: the policy above must not
+        # filter it, and nothing else that reads ``env`` (the git cleanup after a
+        # kill) should carry the script. It is empty wherever scopes exist.
+        process = scoped if scoped is not None else await _spawn(shell_argv, {**env, **script_env})
     except BaseException as exc:
         if service is not None:
             service.close()

@@ -853,6 +853,19 @@ def mention_texts(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*readings, *slashed)))
 
 
+def received(command: str) -> str:
+    """The text bash really runs when it is started with ``-c command``.
+
+    Windows passes a program one command LINE, and Git for Windows' runtime
+    splits it by its own rules, in which ``\\\\`` stands for one backslash. A run
+    of them right before a ``"`` survives, because Python doubles that one. So
+    ``echo "a\\\\\\$(rm -rf x)"`` is inert as written and deletes ``x`` as run.
+    """
+    if _HOST is None:
+        return command
+    return re.sub(r'(\\+)(?=[^"\\])', lambda m: "\\" * ((len(m[1]) + 1) // 2), command)
+
+
 def is_root(path: str) -> bool:
     """Is ``path`` the root of a filesystem: ``/``, a drive or a whole share?"""
     if path == "/":

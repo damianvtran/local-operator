@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.guardrails import classify, git_secrets, provenance
+from local_operator.guardrails import classify, git_secrets, hostpath, provenance
 from tests.unit.guardrails import windows_host as wh
 from tests.unit.guardrails import windows_matrix
 
@@ -42,11 +42,11 @@ def _bash(
     command: str, home: str, *, as_argument: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """Run ``command`` in the shell ``lop`` uses: on stdin, or as ``-c`` text."""
-    from local_operator.tools.builtin import bash_c_argv, resolve_bash_shell
+    from local_operator.tools.builtin import resolve_bash_shell
 
     shell = resolve_bash_shell(None)
     return subprocess.run(
-        bash_c_argv(shell, command) if as_argument else [shell, "-s"],
+        [shell, "-c", command] if as_argument else [shell, "-s"],
         input=None if as_argument else command,
         cwd=os.path.join(home, "work", "proj"),
         env={**os.environ, "HOME": home},
@@ -100,16 +100,18 @@ def test_the_real_bash_takes_each_spelling_to_the_same_file(home: str, spelling:
     ],
 )
 def test_the_shell_receives_what_guard_says_it_does(home: str, payload: str) -> None:
-    """Guard reads the command as written, so that is what bash must be given."""
-    assert _bash(f"printf %s '{payload}'", home, as_argument=True).stdout == payload
+    """Pins ``hostpath.received``: single quotes print the text bash was given."""
+    script = f"printf %s '{payload}'"
+    sent = hostpath.received(script)[len("printf %s '") : -1]
+    assert _bash(script, home, as_argument=True).stdout == sent
 
 
-def test_text_that_is_inert_as_written_is_inert_as_run(home: str) -> None:
+def test_text_the_command_line_unescapes_is_ranked_as_run(home: str) -> None:
     script = 'echo "a\\\\\\$(echo RAN)"'  # inert as written: an escaped backslash, then \\$
     assert "RAN)" in _bash(script, home).stdout
-    assert "RAN)" in _bash(script, home, as_argument=True).stdout
+    assert _bash(script, home, as_argument=True).stdout.strip() == "a\\RAN"
     ranked = wh.verdict('echo "a\\\\\\$(rm -rf ~/.local-operator)"', home)
-    assert ranked.risk.name == "LOW"
+    assert ranked.risk.name == "CRITICAL"
 
 
 def test_an_unquoted_backslash_never_ranks_low(home: str) -> None:

@@ -90,6 +90,7 @@ def test_posix_hosts_are_untouched() -> None:
         assert hostpath.anchor(text) is None
         assert hostpath.mention_texts(text) == (text,)
         assert hostpath.spellings(text) == {text}
+        assert hostpath.received(text) is text
         assert not hostpath.ambiguous_drive(text)
         assert not hostpath.is_unmapped(text)
     assert [p for p in ("/", "/c", "/unc", "/unc/a/b") if hostpath.is_root(p)] == ["/"]
@@ -220,6 +221,14 @@ def test_a_path_guard_cannot_pin_is_never_low(windows: wh.FakeWindows, command: 
 def test_ordinary_work_stays_low(windows: wh.FakeWindows, command: str) -> None:
     found = wh.verdict(command, HOME)
     assert found.risk.name == "LOW", found.reasons
+
+
+def test_a_command_is_also_ranked_as_the_shell_receives_it(windows: wh.FakeWindows) -> None:
+    """Windows passes one command line, in which bash's runtime halves ``\\\\``."""
+    assert hostpath.received("a\\\\b") == "a\\b"
+    assert hostpath.received('a\\\\"b') == 'a\\\\"b'
+    found = wh.verdict('echo "a\\\\\\$(rm -rf ~/.local-operator)"', HOME)
+    assert found.risk.name == "CRITICAL", found.reasons
 
 
 # -- the ledger and the other entry points ------------------------------------------------------

@@ -4328,7 +4328,14 @@ def _terminate_process_group(pid: int | None) -> None:
 def _resolve_inspect_shell() -> str | None:
     """Resolve a POSIX-compatible bash/sh interpreter across POSIX and Windows."""
     if is_windows():
+        from local_operator.tools.builtin import (
+            _is_legacy_wsl_bash,
+            _non_wsl_bash_on_path,
+        )
+
         found = shutil.which("bash")
+        if found and _is_legacy_wsl_bash(found):  # it evaluates ``-c`` text twice
+            found = _non_wsl_bash_on_path()
         if found:
             return found
         for env_var, parts in _WINDOWS_GIT_BASH_RELPATHS:
@@ -4742,12 +4749,14 @@ def build_local_verifier_inspector(
             effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
 
         clean_env = child_environment(shell_policy)
-        from local_operator.tools.builtin import bash_c_argv
+        from local_operator.tools.builtin import bash_launch
 
+        # Never too long to start: VERIFIER_INSPECT_MAX_COMMAND_CHARS is far below.
+        argv, script_env = bash_launch(shell_bin, command)
         proc = await asyncio.create_subprocess_exec(
-            *bash_c_argv(shell_bin, command),
+            *argv,
             cwd=str(cwd),
-            env=clean_env,
+            env={**clean_env, **script_env},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
