@@ -146,6 +146,22 @@ def _is_fresh_binding(value: object) -> bool:
     return isinstance(value, _FreshDirValue) and FRESH_DIR_MARK in value
 
 
+class _ScratchTempValue(str):
+    """An env value whose scratchpad-anchored TEMP_MARK the walker itself minted.
+
+    Same out-of-band provenance guarantee as :class:`_FreshDirValue`: only
+    ``_Walker._assign`` constructs it from a fail-closed single-file
+    ``mktemp`` under ``verified_scratchpad``. Command text or inherited env
+    can never forge this type.
+    """
+
+    __slots__ = ()
+
+
+def _is_scratch_temp_binding(value: object) -> bool:
+    return isinstance(value, _ScratchTempValue) and TEMP_MARK in value
+
+
 #: Prefix of a ``for VAR in <glob>`` binding: ``FOR_GLOB_MARK + <key> +
 #: OPAQUE_MARK``, where ``<key>`` indexes ``_Walker.for_globs``. It contains
 #: OPAQUE_MARK, so every use of ``$VAR`` that is not a whole recorded word
@@ -1056,6 +1072,8 @@ class Expanded:
     vanished: bool = False
     #: The opaque part is a ``$(mktemp …)`` path: a fresh temp entry (R6).
     temp: bool = False
+    #: One proven-successful single-file ``mktemp`` anchored under verified scratchpad.
+    scratch_temp: bool = False
     #: One proven-successful mktemp directory; assignment copies preserve the
     #: symbolic component without claiming its random pathname already exists.
     fresh_dir: bool = False
@@ -1218,7 +1236,17 @@ def _param(form: str, env: Mapping[str, str], home: str, out: Expanded, depth: i
             return ""
         if TEMP_MARK in value:
             out.temp = True
+            scratch_temp = (
+                _is_scratch_temp_binding(value)
+                and value.count(TEMP_MARK) == 1
+                and OPAQUE_MARK not in value
+            )
             value = value.replace(TEMP_MARK, OPAQUE_MARK)
+            if scratch_temp:
+                out.scratch_temp = True
+                out.opaque = True
+                out.opaque_contained = out.opaque_contained and True
+                return value
         # B1: only a walker-minted binding is fresh; a plain value's \x03 is a
         # literal byte (main's reading), never containment.
         authentic = _is_fresh_binding(value)
@@ -2172,6 +2200,62 @@ def _is_bounded_temp(text: str, *, temp: bool, opaque: bool, empty: Sequence[str
     return (not tail or tail.startswith("/")) and ".." not in text.split("/")
 
 
+def _is_scratch_bounded_temp(
+    text: str,
+    *,
+    temp: bool,
+    opaque: bool,
+    opaque_contained: bool,
+    empty: Sequence[str],
+) -> bool:
+    """True only when ``text`` is a walker-proved single-file ``mktemp`` path
+    anchored under an absolute verified scratchpad parent (``<parent>/OPAQUE_MARK``)."""
+    if not (temp and opaque and opaque_contained and text.startswith("/") and not empty):
+        return False
+    if text.count(OPAQUE_MARK) != 1 or ".." in text.split("/"):
+        return False
+    tail = text.partition(OPAQUE_MARK)[2]
+    return not tail or tail.startswith("/")
+
+
+def _safe_temp_anchor(state: _State) -> str | None:
+    """Resolve a safe temp-root anchor for default ``$(mktemp)`` invocations.
+
+    Returns ``os.path.realpath(tmp_root)`` for
+    ``state.env.get("TMPDIR") or tempfile.gettempdir() or "/tmp"``
+    ONLY when it is an absolute, ``..``-free path outside ``state.home`` and
+    outside ``.local-operator`` state roots; otherwise returns ``None`` so
+    suspicious/redirected ``TMPDIR`` fails closed.
+    """
+    import tempfile
+
+    raw_tmp = state.env.get("TMPDIR") or tempfile.gettempdir() or "/tmp"
+    if (
+        not raw_tmp
+        or not os.path.isabs(raw_tmp)
+        or ".." in raw_tmp.split("/")
+        or "\x00" in raw_tmp
+        or OPAQUE_MARK in raw_tmp
+        or CREDENTIAL_MARK in raw_tmp
+    ):
+        return None
+    try:
+        real_tmp = os.path.realpath(raw_tmp)
+    except OSError:
+        return None
+    if ".local-operator" in real_tmp.split("/"):
+        return None
+    if state.home:
+        try:
+            real_home = os.path.realpath(state.home)
+        except OSError:
+            return None
+        home_prefix = real_home.rstrip("/") + "/"
+        if real_tmp == real_home or real_tmp.startswith(home_prefix):
+            return None
+    return real_tmp
+
+
 def _sliced_expanded(src: Expanded, val: str, *, allow_temp: bool = False) -> Expanded:
     """Build the ``Expanded`` for a flag's glued value ``val`` sliced from ``src``.
 
@@ -2291,14 +2375,29 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
     else:
         path, unknown, unpinned = _physical(text or ".", state.cwd)
         raw_path = _joined(text or ".", state.cwd)
-    is_temp = _is_bounded_temp(text, temp=exp.temp, opaque=exp.opaque, empty=exp.empty)
-    if is_temp:
+    is_default_temp = _is_bounded_temp(text, temp=exp.temp, opaque=exp.opaque, empty=exp.empty)
+    is_scratch_temp = _is_scratch_bounded_temp(
+        text,
+        temp=exp.temp,
+        opaque=exp.opaque,
+        opaque_contained=contained,
+        empty=exp.empty,
+    )
+    is_temp = False
+    if is_default_temp:
         # ``mktemp`` prints an ABSOLUTE path under the temp directory, so the
         # word is anchored there — not at the cwd the empty literal prefix
-        # would otherwise resolve to.
-        import tempfile
-
-        path, unknown = os.path.realpath(tempfile.gettempdir()), False
+        # would otherwise resolve to. Fail closed if TMPDIR points inside
+        # $HOME or .local-operator state roots.
+        anchor = _safe_temp_anchor(state)
+        if anchor is not None:
+            path, unknown = anchor, False
+            is_temp = True
+    elif is_scratch_temp:
+        # Path is already resolved from the literal verified scratchpad parent
+        # directory above — keep it anchored inside own_scratchpad rather than
+        # overwriting with /tmp or falling back to cwd/$HOME.
+        is_temp = True
     return Target(
         credential_derived=(
             CREDENTIAL_MARK in exp.text or (state.private_cwd and not exp.text.startswith("/"))
@@ -6749,14 +6848,13 @@ class _Walker:
         origin: list[int] = []
         for raw_index, w in enumerate(raw_words):
             expanded = expand_all(w, st.env, st.home)
-            if (
-                depth == 0
-                and self.fresh_scope
-                and len(expanded) == 1
-                and len(raw_words) == 1
-                and not redirects
-            ):
-                self._fresh_directory_assignment(w, expanded[0])
+            if depth == 0 and len(expanded) == 1 and len(raw_words) == 1 and not redirects:
+                if self.fresh_scope:
+                    self._fresh_directory_assignment(w, expanded[0])
+                if not expanded[0].fresh_dir:
+                    self._fresh_scratch_file_assignment(w, expanded[0])
+                if not expanded[0].fresh_dir and not expanded[0].scratch_temp:
+                    self._safe_dirname_assignment(w, expanded[0])
             words.extend(expanded)
             origin.extend([raw_index] * len(expanded))
         for w in words:
@@ -7438,6 +7536,176 @@ class _Walker:
         except OSError:
             return False
 
+    def _trusted_system_program_path(self, program: str) -> bool:
+        """Verify either a bare program name on inherited PATH or an explicit
+        ``/usr/bin/<prog>`` / ``/bin/<prog>`` path is root-owned and unwritable."""
+        if program.startswith("/"):
+            base = os.path.basename(program)
+            if program not in (f"/usr/bin/{base}", f"/bin/{base}"):
+                return False
+            selected = os.path.realpath(program)
+            try:
+                info = os.stat(selected)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                current = selected
+                while True:
+                    info = os.stat(current)
+                    if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                        return False
+                    parent = os.path.dirname(current)
+                    if parent == current:
+                        return True
+                    current = parent
+            except OSError:
+                return False
+        return self._trusted_system_program(program)
+
+    def _fresh_scratch_file_assignment(self, raw: _RawWord, word: Expanded) -> None:
+        """Pin the verified scratchpad parent of single-file ``tmp=$(mktemp …)``.
+
+        Supports ``mktemp <template>``, ``mktemp -p <dir> [template]``, and
+        ``mktemp --tmpdir=<dir> [template]`` (plus ``/usr/bin/mktemp``) ONLY
+        when the parent resolves literally inside ``self.verified_scratchpad``
+        with identical fail-closed symlink/``..``/root-owned-binary checks as
+        :meth:`_fresh_directory_assignment`. Deliberately excludes ``-d`` and
+        ``-u`` (directory freshness stays strictly governed by
+        :meth:`_fresh_directory_assignment`).
+        """
+        if (
+            self.state.env.get("PATH") != self.inherited_path
+            or bool(self.functions and "mktemp" in self.functions)
+            or raw.broken
+            or len(raw.parts) != 2
+            or raw.parts[0].kind != "bare"
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=", raw.parts[0].text)
+            or raw.parts[1].kind != "sub"
+        ):
+            return
+        body = raw.parts[1].text
+        body_words, redirects = scan(body)
+        if redirects or len(body_words) < 2 or len(body_words) > 4:
+            return
+        if lex(body).segments != [(body, False, "")]:
+            return
+        args = [expand(w, self.state.env, self.state.home) for w in body_words]
+        if any(w.opaque or w.empty or w.pattern or w.substitutions for w in args):
+            return
+        prog = args[0].text
+        if prog not in ("mktemp", "/usr/bin/mktemp"):
+            return
+        if not self._trusted_system_program_path(prog):
+            return
+        parent = ""
+        leaf = ""
+        if len(args) == 2:
+            arg1 = args[1].text
+            if arg1.startswith("--tmpdir="):
+                parent = arg1[len("--tmpdir=") :]
+                leaf = "tmp.XXXXXXXXXX"
+            elif not arg1.startswith("-"):
+                parent, leaf = os.path.split(arg1)
+            else:
+                return
+        elif len(args) == 3:
+            arg1, arg2 = args[1].text, args[2].text
+            if arg1 == "-p":
+                parent = arg2
+                leaf = "tmp.XXXXXXXXXX"
+            elif arg1.startswith("--tmpdir="):
+                parent = arg1[len("--tmpdir=") :]
+                leaf = arg2
+                if "/" in leaf:
+                    return
+            else:
+                return
+        elif len(args) == 4:
+            if args[1].text != "-p":
+                return
+            parent = args[2].text
+            leaf = args[3].text
+            if "/" in leaf:
+                return
+        else:
+            return
+
+        scratch = self.verified_scratchpad
+        if (
+            not scratch
+            or (
+                self.scratch_parent
+                and self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") != self.scratch_parent
+            )
+            or not parent
+            or not os.path.isabs(parent)
+            or ".." in parent.split("/")
+            or ".." in leaf.split("/")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6,}", leaf)
+            or not os.path.isdir(parent)
+            or os.path.realpath(parent) != parent
+            or not os.path.isdir(scratch)
+            or os.path.realpath(scratch) != scratch
+            or not (parent == scratch or parent.startswith(scratch.rstrip("/") + "/"))
+            or any(parent == p or parent.startswith(p.rstrip("/") + "/") for p in self.linked)
+        ):
+            return
+        word.text = raw.parts[0].text + parent + "/" + OPAQUE_MARK
+        word.opaque = True
+        word.opaque_contained = True
+        word.temp = True
+        word.scratch_temp = True
+        word.fresh_dir = False
+
+    def _safe_dirname_assignment(self, raw: _RawWord, word: Expanded) -> None:
+        """Resolve straight-line ``d=$(dirname "$f")`` when ``$f`` is already
+        a concrete, non-opaque, non-credential, ``..``-free path."""
+        if (
+            self.state.env.get("PATH") != self.inherited_path
+            or bool(self.functions and "dirname" in self.functions)
+            or raw.broken
+            or len(raw.parts) != 2
+            or raw.parts[0].kind != "bare"
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=", raw.parts[0].text)
+            or raw.parts[1].kind != "sub"
+        ):
+            return
+        body = raw.parts[1].text
+        body_words, redirects = scan(body)
+        if redirects or len(body_words) != 2:
+            return
+        if lex(body).segments != [(body, False, "")]:
+            return
+        args = [expand(w, self.state.env, self.state.home) for w in body_words]
+        if any(w.opaque or w.empty or w.pattern or w.substitutions for w in args):
+            return
+        prog = args[0].text
+        if prog not in ("dirname", "/usr/bin/dirname"):
+            return
+        if not self._trusted_system_program_path(prog):
+            return
+        arg = args[1].text
+        if (
+            not arg
+            or arg.startswith("-")
+            or ".." in arg.split("/")
+            or any(c in arg for c in ("\x00", "\n", "\r"))
+            or OPAQUE_MARK in arg
+            or CREDENTIAL_MARK in arg
+            or arg in self.state.credential_paths
+        ):
+            return
+        stripped = arg.rstrip("/") or "/"
+        parent = os.path.dirname(stripped) or "."
+        if not parent or ".." in parent.split("/"):
+            return
+        word.text = raw.parts[0].text + parent
+        word.opaque = False
+        word.opaque_contained = True
+        word.temp = False
+        word.scratch_temp = False
+        word.fresh_dir = False
+        word.substitutions = []
+
     def _fresh_directory_assignment(self, raw: _RawWord, word: Expanded) -> None:
         """Pin only the parent of `R=$(mktemp -d TEMPLATE)`; R stays symbolic.
 
@@ -7549,6 +7817,24 @@ class _Walker:
                 return Expanded(
                     text=text_value, refs=list(word.refs), pattern=word.pattern, fresh_dir=True
                 )
+        elif (
+            temp
+            and not append
+            and word.temp
+            and word.scratch_temp
+            and word.opaque_contained
+            and text_value.count(OPAQUE_MARK) == 1
+            and FRESH_DIR_MARK not in text_value
+            and TEMP_MARK not in text_value
+        ):
+            text_value = text_value.replace(OPAQUE_MARK, TEMP_MARK)
+            return Expanded(
+                text=text_value,
+                refs=list(word.refs),
+                pattern=word.pattern,
+                temp=True,
+                scratch_temp=True,
+            )
         elif temp and word.temp and text_value.count(OPAQUE_MARK) == 1 and not append:
             text_value = text_value.replace(OPAQUE_MARK, TEMP_MARK)
         if append is None:
@@ -7568,7 +7854,7 @@ class _Walker:
             return Expanded(text=f"{name}=" + (CREDENTIAL_MARK if credential else OPAQUE_MARK))
         return Expanded(text=f"{name}={old}{suffix}")
 
-    def _assign(self, text: str, *, fresh: bool = False) -> None:
+    def _assign(self, text: str, *, fresh: bool = False, scratch_temp: bool = False) -> None:
         name, _, value = text.partition("=")
         if name in self.state.frozen:
             return  # bash refuses to assign a read-only variable
@@ -7577,6 +7863,10 @@ class _Walker:
             # The ONLY place fresh provenance is minted (B1): ``fresh`` comes
             # from ``_stored_assignment``'s proof, never from the text.
             value = _FreshDirValue(value)
+        elif scratch_temp and TEMP_MARK in value:
+            # Same out-of-band provenance guarantee for verified single-file
+            # scratchpad ``mktemp`` values.
+            value = _ScratchTempValue(value)
         self.state.env[name] = value
         if name in ("PATH", "SHELLOPTS", "BASH_ENV", "ENV"):
             self._forget_fresh_directories()
@@ -8664,12 +8954,22 @@ class _Walker:
         dst_opaque = (
             dest is None or dest.opaque or OPAQUE_MARK in dest.text or CREDENTIAL_MARK in dest.text
         )
+        src_is_proven_temp = (
+            _is_bounded_temp(src.text, temp=src.temp, opaque=src.opaque, empty=src.empty)
+            and _safe_temp_anchor(st) is not None
+        ) or _is_scratch_bounded_temp(
+            src.text,
+            temp=src.temp,
+            opaque=src.opaque,
+            opaque_contained=src.opaque and src.opaque_contained,
+            empty=src.empty,
+        )
         src_path = _absolute(src.text, st.cwd)[0] if not src_opaque else None
         dst_path = _absolute(dest.text, st.cwd)[0] if dest is not None and not dst_opaque else None
         if (
             invalid
             or dest is None
-            or src_opaque
+            or (src_opaque and not src_is_proven_temp)
             or dst_opaque
             or src.pattern is not None
             or dest.pattern is not None
@@ -8681,7 +8981,13 @@ class _Walker:
             or ".." in dest.text.split("/")
             or st.cwd_fan
             or st.cwd_later_unknown
-            or (st.private_cwd and (not src.text.startswith("/") or not dest.text.startswith("/")))
+            or (
+                st.private_cwd
+                and (
+                    (not src_is_proven_temp and not src.text.startswith("/"))
+                    or not dest.text.startswith("/")
+                )
+            )
         ):
             return MoveRelation(
                 source_path=src_path,
@@ -8691,9 +8997,20 @@ class _Walker:
                 clobber=None,
                 resolved=False,
             )
-        src_abs, src_unk = _absolute(src.text, st.cwd)
+        src_abs: str | None = None
+        if not src_is_proven_temp:
+            src_abs, src_unk = _absolute(src.text, st.cwd)
+            if src_unk or src_abs is None:
+                return MoveRelation(
+                    source_path=src_abs,
+                    destination_path=dst_path,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
         dst_abs, dst_unk = _absolute(dest.text, st.cwd)
-        if src_unk or dst_unk or src_abs is None or dst_abs is None:
+        if dst_unk or dst_abs is None:
             return MoveRelation(
                 source_path=src_abs,
                 destination_path=dst_abs,
@@ -8763,6 +9080,15 @@ class _Walker:
                 resolved=False,
             )
         if dst_is_dir:
+            if src_abs is None:
+                return MoveRelation(
+                    source_path=None,
+                    destination_path=dst_abs,
+                    landed_path=None,
+                    destination_exists=None,
+                    clobber=None,
+                    resolved=False,
+                )
             base = os.path.basename(src_abs.rstrip("/"))
             if not base or base in (".", ".."):
                 return MoveRelation(
@@ -10064,7 +10390,7 @@ class _Walker:
         ``D=$S/x-$l`` inside a loop body binds D once per iteration, so a
         later ``$D`` target fans out with the loop like a direct ``$l`` one.
         """
-        self._assign(word.text, fresh=word.fresh_dir)
+        self._assign(word.text, fresh=word.fresh_dir, scratch_temp=word.scratch_temp)
         name = word.text.partition("=")[0]
         self.for_lists.pop(name, None)
         self.for_roots.pop(name, None)
@@ -12338,6 +12664,7 @@ def resolve_command(
                     inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
                     case_arms=False,
                     case_argv=True,
+                    scratchpad=scratchpad,
                 )
             )
         result.vanished_delete_operands = any(
@@ -12390,6 +12717,7 @@ def _walk_ranked(
             home=home,
             model=_CwdModel(legacy_reads=True),
             case_arms=case_arms,
+            scratchpad=scratchpad,
         )
         _union_ranked(result.resolution, legacy.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
@@ -12426,6 +12754,7 @@ def _walk_ranked(
                 model=_CwdModel(legacy_reads=True),
                 inline_functions=True,
                 case_arms=case_arms,
+                scratchpad=scratchpad,
             )
             _union_ranked(result.resolution, called_legacy.resolution, rank_creations=case_arms)
             # Either reading's vanished operand refuses (it only raises rank).

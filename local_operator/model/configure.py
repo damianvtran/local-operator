@@ -91,6 +91,7 @@ from local_operator.model.ids import (
 )
 from local_operator.model.ids import normalised_id as _normalised_id
 from local_operator.model.registry import (
+    _OPENROUTER_PRICE_OVERRIDES,
     ModelInfo,
     _hosting_qualified_bare_id,
     anthropic_default_model_info,
@@ -2870,6 +2871,11 @@ def _registry_fallback(provider: str, model_id: str) -> ModelInfo:
     if is_aggregator_placeholder or provider == "radient-key":
         vendor_fallback = _aggregator_vendor_registry_fallback(model_id)
         if vendor_fallback is not None:
+            if provider == "openrouter":
+                base_or_id = model_id.partition(":")[0].strip().casefold()
+                or_overrides = _OPENROUTER_PRICE_OVERRIDES.get(base_or_id)
+                if or_overrides:
+                    vendor_fallback = vendor_fallback.model_copy(update=or_overrides)
             return vendor_fallback
         if info is not None:
             return info

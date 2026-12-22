@@ -2527,34 +2527,14 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         "Original pre-mutation template copy" not in f.remediation_hint for f in tex_findings
     )
 
-    # 2. Adaptive Step 2.25 repair budget matrix.
+    # 2. Adaptive Step 2.25 repair budget matrix (Gen 19A: base 16, max 24).
     syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")
-    assert compute_step225_repair_budget([syntax_err]) == 12
+    assert compute_step225_repair_budget([syntax_err]) == 16
     assert (
         compute_step225_repair_budget(
             [
                 IntegrityFinding(
                     code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=2
-                )
-            ]
-        )
-        == 12
-    )
-    assert (
-        compute_step225_repair_budget(
-            [
-                IntegrityFinding(
-                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=3
-                )
-            ]
-        )
-        == 14
-    )
-    assert (
-        compute_step225_repair_budget(
-            [
-                IntegrityFinding(
-                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=4
                 )
             ]
         )
@@ -2564,7 +2544,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         compute_step225_repair_budget(
             [
                 IntegrityFinding(
-                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=5
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=3
                 )
             ]
         )
@@ -2574,11 +2554,31 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         compute_step225_repair_budget(
             [
                 IntegrityFinding(
-                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=9
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=4
                 )
             ]
         )
         == 20
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=5
+                )
+            ]
+        )
+        == 22
+    )
+    assert (
+        compute_step225_repair_budget(
+            [
+                IntegrityFinding(
+                    code="PPTX_TEMPLATE_WIPED", severity="error", path="d.pptx", affected_count=9
+                )
+            ]
+        )
+        == 24
     )
     # Message fallback when affected_count=0:
     assert (
@@ -2592,9 +2592,9 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 16
+        == 20
     )
-    # >=2 distinct blocking structural findings -> at least 16 (and 18 if 5+ slides).
+    # >=2 distinct blocking structural findings -> at least 20.
     assert (
         compute_step225_repair_budget(
             [
@@ -2604,7 +2604,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
             ]
         )
-        == 16
+        == 20
     )
     assert (
         compute_step225_repair_budget(
@@ -2613,7 +2613,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 IntegrityFinding(code="XLSX_CHART_DROPPED", severity="error", path="m.xlsx"),
             ]
         )
-        == 16
+        == 20
     )
     # Non-blocking warnings never expand budget.
     assert (
@@ -2625,7 +2625,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 ),
             ]
         )
-        == 12
+        == 16
     )
 
     # 3. Scratch-workbook FP exclusion matrix.

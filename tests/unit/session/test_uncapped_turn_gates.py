@@ -47,7 +47,7 @@ config_dir = _config_dir
 #: cap any check has ever installed (20).
 WORK_REQUESTS = 40
 
-_NOTICE = re.compile(r"budget notice: 1 tool request remaining")
+_NOTICE = re.compile(r"budget notice: [12] tool requests? remaining")
 _REFUSAL = re.compile(r"request budget reached \(\d+ of \d+ requests used\)")
 
 
@@ -69,7 +69,7 @@ _TWO_WRITES = (("write", "a.txt"), ("write", "b.txt"), ("read", "a.txt"))
 _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- holds 1"
 
 GATES = [
-    Gate("artifact-integrity-gate", 12, (("write", "broken.py"),)),
+    Gate("artifact-integrity-gate", 16, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
     Gate("post-mutation-verify-gate", 6, (("write", "notes.txt"), *_READS)),
     Gate(

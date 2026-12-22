@@ -868,6 +868,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
             "and capture a fresh screenshot."
         ),
         (
+            "  Schema: actions=[{type: click|double_click|right_click|move|drag|scroll|"
+            "type|paste_text|key|hotkey|wait|screenshot, x, y, end_x, end_y, button, "
+            "clicks, delta_x, delta_y, text, key, keys:[...], seconds}]. "
+            "Batch predictable clicks/keys/typing into one call."
+        ),
+        (
             f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region for "
             "sharp text, icons, or dense controls."
         ),
@@ -3058,6 +3064,12 @@ async def run_guest_worker(
                 and not isinstance(raw_integrity_count, bool)
                 else 0
             )
+            core_integrity_gate_triggered = bool(
+                core_cv_telemetry.get(
+                    "integrity_gate_triggered",
+                    core_integrity_gate_triggered_count > 0,
+                )
+            )
             raw_integrity_defects = core_cv_telemetry.get("integrity_gate_defects")
             core_integrity_gate_defects = (
                 [str(item) for item in raw_integrity_defects if item]
@@ -3079,6 +3091,12 @@ async def run_guest_worker(
                 int(raw_visual_count)
                 if isinstance(raw_visual_count, int) and not isinstance(raw_visual_count, bool)
                 else 0
+            )
+            core_visual_gate_triggered = bool(
+                core_cv_telemetry.get(
+                    "visual_gate_triggered",
+                    core_visual_gate_triggered_count > 0,
+                )
             )
             raw_visual_paths = core_cv_telemetry.get("visual_gate_paths")
             core_visual_gate_paths = (
@@ -3227,10 +3245,12 @@ async def run_guest_worker(
                 ),
                 "artifact_ledger_mutation_count": core_ledger_mutation_count,
                 "todo_calls": total_todo_calls,
+                "integrity_gate_triggered": core_integrity_gate_triggered,
                 "integrity_gate_triggered_count": core_integrity_gate_triggered_count,
                 "integrity_gate_defects": core_integrity_gate_defects,
                 "integrity_gate_requests": core_integrity_gate_requests,
                 "integrity_gate_budget_hit": core_integrity_gate_budget_hit,
+                "visual_gate_triggered": core_visual_gate_triggered,
                 "visual_gate_triggered_count": core_visual_gate_triggered_count,
                 "visual_gate_paths": core_visual_gate_paths,
                 "visual_gate_requests": core_visual_gate_requests,

@@ -8231,17 +8231,14 @@ def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
             # PATH variable: a shell cannot resolve ``scratchpad://``, the nudge
             # above only fires after the fact, and the packaged prompt's paragraph
             # is not in front of the model at the moment it writes a redirect.
-            "Run a bash command and return its exit code, stdout and stderr. "
+            "Run a bash command and return its exit code/output. "
             # Interpolated rather than spelled out, so the name the model is told
             # to use and the name both spawn sites export are one constant — a
             # second literal here is how the advice would outlive a rename.
-            f"Own scratch (scripts, logs): ${SCRATCHPAD_PATH_ENV}, not /tmp. "
-            # The eval boundary, stated on the side that a bash-shaped task
-            # reaches first (audit item 7): `eval`'s own description already
-            # says it is "cheaper and safer than bash one-shots", but a model
-            # about to run a chain of shell steps reads THIS description, and
-            # one short clause here is the whole fix.
-            "For multi-step Python, prefer `eval`."
+            f"Scratch: ${SCRATCHPAD_PATH_ENV}, not /tmp. "
+            # The eval boundary and edit-over-heredoc habit stated concisely on
+            # the tool models reach for first (char-neutral on context budget).
+            "Batch checks; prefer `edit` over `cat<<EOF`, `eval` for Python."
             + (_WRITE_CONFINED_BASH_NOTE if write_confined else "")
         ),
         parameters=parameters,
@@ -10009,6 +10006,14 @@ def _scheme_refusal(
         return None
     scheme = stripped.split("://", 1)[0]
     if serves is not None:
+        specific = _scheme_specific_remedy(scheme, stripped)
+        if specific is not None and tool_name in ("grep", "glob"):
+            return _invalid_arguments(
+                tool_call_id,
+                tool_name,
+                f"{scheme}:// is a URL, and {tool_name} takes only filesystem paths "
+                f"(and {serves}). {specific}",
+            )
         return _invalid_arguments(
             tool_call_id,
             tool_name,
@@ -16049,6 +16054,68 @@ def _glob_walk(
     return _GlobWalk(paths=sorted(out), truncated=budget.truncated, examined=budget.examined)
 
 
+def _resolve_scratchpad_search_target(
+    tool_call_id: str,
+    tool_name: str,
+    url: str,
+    context: ToolContext | None,
+) -> tuple[Path, Path] | ToolResult:
+    """Resolve a ``scratchpad://`` path for ``grep`` or ``glob`` with strict confinement.
+
+    Returns ``(target_path, scratch_root)`` on success or a ``ToolResult`` error.
+    Rejects ``..`` escapes, dotfiles, query/fragments, embedded schemes, and
+    symlinks leaving the session's scratchpad via :func:`parse_scratchpad_url`.
+    """
+    scratch_root = _scratchpad_root(context)
+    if scratch_root is None:
+        return _error(tool_call_id, tool_name, SCRATCHPAD_UNAVAILABLE)
+    try:
+        parsed = parse_scratchpad_url(url, scratch_root)
+    except ScratchpadPathError as exc:
+        return _invalid_arguments(tool_call_id, tool_name, str(exc))
+    if parsed.directory and parsed.path.is_file():
+        return _invalid_arguments(
+            tool_call_id,
+            tool_name,
+            f"{url} names a directory, but it is a file: drop the trailing '/'.",
+        )
+    return parsed.path, scratch_root
+
+
+def _split_scratchpad_glob(pattern: str) -> tuple[str, str] | str:
+    """Split ``scratchpad://[sub/]<glob>`` into ``(base_url, rel_pattern)``.
+
+    Returns an error message string when the pattern attempts absolute, ``..``,
+    query/fragment, or nested-scheme escapes.
+    """
+    rest = pattern[len(SCRATCHPAD_SCHEME) :]
+    if "://" in rest:
+        return f"'{pattern}' embeds another URL scheme inside {SCRATCHPAD_SCHEME}."
+    if "?" in rest or "#" in rest:
+        return f"'{pattern}': '?' and '#' open a query or fragment, not a scratchpad glob."
+    if rest.startswith("/") or rest.startswith("\\"):
+        return f"'{pattern}': absolute paths are not allowed inside {SCRATCHPAD_SCHEME}."
+    if not rest:
+        return SCRATCHPAD_SCHEME, "*"
+    parts = [p for p in rest.split("/") if p != ""]
+    if any(p == ".." for p in parts):
+        return f"'{pattern}': '..' segments are not allowed inside {SCRATCHPAD_SCHEME}."
+    prefix_parts: list[str] = []
+    idx = 0
+    while idx < len(parts) and not any(ch in parts[idx] for ch in "*?["):
+        prefix_parts.append(parts[idx])
+        idx += 1
+    if idx == len(parts):
+        # Pure literal path under scratchpad:// — match it relative to parent.
+        if len(prefix_parts) > 1:
+            base_url = SCRATCHPAD_SCHEME + "/".join(prefix_parts[:-1]) + "/"
+            return base_url, prefix_parts[-1]
+        return SCRATCHPAD_SCHEME, prefix_parts[0]
+    base_url = SCRATCHPAD_SCHEME + ("/".join(prefix_parts) + "/" if prefix_parts else "")
+    rel_pattern = "/".join(parts[idx:])
+    return base_url, rel_pattern
+
+
 @_guard("glob")
 async def execute_glob(
     tool_call_id: str,
@@ -16065,36 +16132,32 @@ async def execute_glob(
     pattern = params.pattern.strip()
     if not pattern:
         return _error(tool_call_id, "glob", "pattern must be a non-empty string")
-    # A scheme in a PATTERN is a URL, and this tool resolves none: it would match
-    # nothing (a glob is relative to the working directory, and a scheme is not a
-    # path component), so the caller reads "No paths matched pattern
-    # 'scratchpad://*.md'" as "the file is not there" rather than "this tool
-    # cannot be addressed that way" — the same misleading-answer class the other
-    # path-taking tools refuse. Found while sweeping for the tools that take a
-    # path string (round 1, per-tool refusal).
-    # Its own remedy, not the shared one: a scratchpad file's absolute path is a
-    # route glob CAN take, but only as a base DIRECTORY via ``path``, never as the
-    # file itself — "pass the absolute path read prints" would send the model to
-    # list a file (round 2, Q7). ``path`` gets the same check as the pattern: a
-    # URL there would otherwise resolve to ``<cwd>/spill:/abc`` and come back as
-    # "Path does not exist", the misleading answer grep's ``path`` already refuses.
-    scheme_remedy = (
-        "glob lists directories, not a scratchpad file: read the file with "
-        f'read(path="{SCRATCHPAD_SCHEME}<name>"), list the scratch area with glob(path=<the '
-        "directory of the absolute path that read prints>), or search inside the file with "
-        "grep(path=<that absolute path>)."
-    )
+    # Refuse unknown URL schemes (``skill://``, ``spill://``, ``notes://``) before
+    # filesystem resolution while serving ``scratchpad://`` natively via the
+    # confinement-safe scratchpad resolver below.
     for raw_target in (pattern, params.path):
-        refusal = _scheme_refusal(tool_call_id, "glob", raw_target, remedy=scheme_remedy)
+        refusal = _scheme_refusal(
+            tool_call_id,
+            "glob",
+            raw_target,
+            serves=SCRATCHPAD_SCHEME,
+        )
         if refusal is not None:
             return refusal
-    # An absolute pattern is split into a base directory and a relative pattern
-    # (``_split_absolute_glob``) instead of being refused. ``..`` is still refused
-    # inside the PATTERN — the base is what ``path`` is for, and an explicit
-    # ``path`` is operator-intent exactly as it is for grep, whereas a ``..``
-    # smuggled into a pattern is an escape the model did not name as a target.
+    # An absolute or ``scratchpad://`` pattern is split into a base directory
+    # and a relative pattern instead of being refused. ``..`` stays refused
+    # inside the pattern.
     explicit_base: str | None = params.path.strip() or None
-    is_absolute = Path(pattern).is_absolute()
+    pattern_is_scratchpad = _has_scratchpad_scheme(pattern)
+    base_is_scratchpad = explicit_base is not None and _has_scratchpad_scheme(explicit_base)
+    if pattern_is_scratchpad and explicit_base is not None:
+        return _error(
+            tool_call_id,
+            "glob",
+            "pass a scratchpad:// pattern OR path, not both: with `path` set the pattern is "
+            "relative to it.",
+        )
+    is_absolute = (not pattern_is_scratchpad) and Path(pattern).is_absolute()
     if is_absolute and explicit_base is not None:
         return _error(
             tool_call_id,
@@ -16123,7 +16186,7 @@ async def execute_glob(
             "Do not scan the filesystem for SKILL.md; read the selected skill "
             f"directly with `{resource}`.",
         )
-    if ".." in Path(pattern).parts:
+    if not pattern_is_scratchpad and ".." in Path(pattern).parts:
         return _error(
             tool_call_id,
             "glob",
@@ -16136,19 +16199,27 @@ async def execute_glob(
     # at every step (see _glob_walk); the cwd itself must be inside it, or the
     # walk starts outside the boundary it is supposed to enforce.
     confinement = confinement_of(context)
-    if confinement is not None:
+    if confinement is not None and not (pattern_is_scratchpad or base_is_scratchpad):
         cwd_denial = confinement.cwd_denial(str(root))
         if cwd_denial is not None:
             return _error(tool_call_id, "glob", cwd_denial)
-    if Path(pattern).is_absolute():
-        explicit_base, pattern = _split_absolute_glob(pattern)
-    if explicit_base is not None:
-        # The same resolution, confinement verdict and outside-workspace approval
-        # grep applies to its ``path`` — one rule for "a tool reads somewhere else".
-        target, inside, resolvable = _resolve_workspace_path(
-            normalise_path_argument(explicit_base), str(root)
+    walk_confinement = confinement
+    if pattern_is_scratchpad or base_is_scratchpad:
+        if pattern_is_scratchpad:
+            split = _split_scratchpad_glob(pattern)
+            if isinstance(split, str):
+                return _invalid_arguments(tool_call_id, "glob", split)
+            scratch_url, pattern = split
+        else:
+            assert explicit_base is not None
+            scratch_url = explicit_base
+        resolved_scratch = _resolve_scratchpad_search_target(
+            tool_call_id, "glob", scratch_url, context
         )
-        denial = _confinement_denial(target, context, resolvable=resolvable)
+        if isinstance(resolved_scratch, ToolResult):
+            return resolved_scratch
+        target, scratch_root = resolved_scratch
+        denial = _confinement_denial(target, context, resolvable=True)
         if denial is not None:
             return _error(tool_call_id, "glob", denial)
         if not target.exists():
@@ -16159,19 +16230,43 @@ async def execute_glob(
                 "glob",
                 f"path must be a directory: {target} (read or grep take a file).",
             )
-        if not inside:
-            description = _approval_description(target, inside, "glob", resolvable)
-            try:
-                approved = await _check_approval(context, "read", description)
-            except ApprovalUnavailableError as exc:
+        root = target
+        # Confine the glob walk strictly to the scratchpad root so symlinks
+        # planted inside scratchpad can never enumerate files outside the pad.
+        walk_confinement = ToolConfinement.at(scratch_root)
+    else:
+        if Path(pattern).is_absolute():
+            explicit_base, pattern = _split_absolute_glob(pattern)
+        if explicit_base is not None:
+            # The same resolution, confinement verdict and outside-workspace approval
+            # grep applies to its ``path`` — one rule for "a tool reads somewhere else".
+            target, inside, resolvable = _resolve_workspace_path(
+                normalise_path_argument(explicit_base), str(root)
+            )
+            denial = _confinement_denial(target, context, resolvable=resolvable)
+            if denial is not None:
+                return _error(tool_call_id, "glob", denial)
+            if not target.exists():
+                return _error(tool_call_id, "glob", f"Path does not exist: {target}")
+            if not target.is_dir():
                 return _error(
                     tool_call_id,
                     "glob",
-                    APPROVAL_UNAVAILABLE_NOTICE.format(tool="glob", reason=exc.reason),
+                    f"path must be a directory: {target} (read or grep take a file).",
                 )
-            if not approved:
-                return _error(tool_call_id, "glob", "User declined to list this path.")
-        root = target
+            if not inside:
+                description = _approval_description(target, inside, "glob", resolvable)
+                try:
+                    approved = await _check_approval(context, "read", description)
+                except ApprovalUnavailableError as exc:
+                    return _error(
+                        tool_call_id,
+                        "glob",
+                        APPROVAL_UNAVAILABLE_NOTICE.format(tool="glob", reason=exc.reason),
+                    )
+                if not approved:
+                    return _error(tool_call_id, "glob", "User declined to list this path.")
+            root = target
     # An unbounded ``**`` walk is filesystem work that can freeze the session;
     # off the event loop and raced against abort like the grep scan, and under
     # the same wall-clock budget as every other search walk. ``stop_requested``
@@ -16183,7 +16278,7 @@ async def execute_glob(
             root,
             pattern,
             stop_requested=lambda: signal is not None and signal.aborted,
-            confinement=confinement,
+            confinement=walk_confinement,
         ),
         signal,
         lambda: None,
@@ -16979,23 +17074,35 @@ async def execute_grep(
         # schema validation and only fails here. The model could have known.
         return _invalid_arguments(tool_call_id, "grep", f"invalid regex '{params.pattern}': {exc}")
 
-    # A URL argument is refused before resolution: `grep <pattern> path=notes://x.py`
-    # would otherwise walk the bogus relative path `<cwd>/notes:/x.py`. ``grep``
-    # serves no scheme at all, ``scratchpad://`` included — it cannot resolve one,
-    # and the absolute path its results print is what this tool takes.
-    refusal = _scheme_refusal(tool_call_id, "grep", params.path)
+    # Refuse unknown URL schemes (``notes://``, ``skill://``, ``spill://``)
+    # before resolution while serving ``scratchpad://`` natively through the
+    # confinement-safe scratchpad resolver (setting ``inside=True`` so searching
+    # the session's own scratchpad never triggers outside-workspace prompts).
+    refusal = _scheme_refusal(tool_call_id, "grep", params.path, serves=SCRATCHPAD_SCHEME)
     if refusal is not None:
         return refusal
 
     cwd = _safe_cwd(context)
-    # Normalised by the SAME function ``execute_read`` uses, and by the same one
-    # the credential guard uses to decide whether this call is exempt — see
-    # ``normalise_path_argument``. ``grep`` used to hand the raw argument on while
-    # ``read`` stripped, so ``path = "<exempt spelling> "`` matched the guard's
-    # stripped spelling and opened the whitespace-bearing name in EXEMPT_SOURCES'
-    # place: an agent-authored file, rotation demand suppressed. Measured, PR
-    # #1502 review round 2 (R2-1).
-    target, inside, resolvable = _resolve_workspace_path(normalise_path_argument(params.path), cwd)
+    if _has_scratchpad_scheme(params.path):
+        resolved_scratch = _resolve_scratchpad_search_target(
+            tool_call_id, "grep", params.path.strip(), context
+        )
+        if isinstance(resolved_scratch, ToolResult):
+            return resolved_scratch
+        target, _scratch_root = resolved_scratch
+        inside = True
+        resolvable = True
+    else:
+        # Normalised by the SAME function ``execute_read`` uses, and by the same one
+        # the credential guard uses to decide whether this call is exempt — see
+        # ``normalise_path_argument``. ``grep`` used to hand the raw argument on while
+        # ``read`` stripped, so ``path = "<exempt spelling> "`` matched the guard's
+        # stripped spelling and opened the whitespace-bearing name in EXEMPT_SOURCES'
+        # place: an agent-authored file, rotation demand suppressed. Measured, PR
+        # #1502 review round 2 (R2-1).
+        target, inside, resolvable = _resolve_workspace_path(
+            normalise_path_argument(params.path), cwd
+        )
     # The reader's own resolution, published where it happened -- the same seam
     # ``execute_read`` uses, so the guard-area verdict is the reader's at both
     # readers and never a second resolution at a second moment.

@@ -2263,11 +2263,12 @@ async def test_a_path_argument_carrying_a_stranger_scheme_creates_nothing(tmp_pa
     assert "notes:// is not a scheme edit can resolve" in edit.text
 
     # grep walks a directory, so the same argument would have walked
-    # ``<cwd>/notes:/x.py``.
+    # ``<cwd>/notes:/x.py``. ``grep`` now serves ``scratchpad://`` natively, so
+    # an unknown scheme receives the scratchpad-serving refusal.
     grep = await tools["grep"].execute("c", {"pattern": "x", "path": stranger}, None, None, context)
     assert grep.is_error is True
-    # ``grep`` serves no scheme at all, so its refusal is the PATH-shaped one.
-    assert "notes:// is a URL, and grep takes only filesystem paths" in grep.text
+    assert "notes:// is not a scheme grep can resolve" in grep.text
+    assert "scratchpad://" in grep.text
 
     # The point of the test: nothing anywhere on disk, under any spelling.
     assert not (tmp_path / "notes:").exists()
@@ -2339,26 +2340,25 @@ async def test_a_scheme_inside_a_scratchpad_url_is_refused_by_all_three_tools(tm
 
 @pytest.mark.asyncio
 async def test_globs_refusal_prescribes_a_route_glob_can_take(tmp_path) -> None:
-    """The shared remedy ("pass the absolute path read prints") is a dead end for
-    ``glob``: its patterns are relative to the working directory and an absolute
-    pattern is refused (round 2, Q7). Proved by taking the route the old message
-    prescribed and watching this tool refuse it."""
+    """``glob`` serves ``scratchpad://`` patterns directly under strict confinement
+    (Gen 19A Slice 1E) while refusing non-scratchpad URL schemes with a useful
+    remedy (e.g. ``spill://`` or ``skill://``)."""
     context, pad, tools = _scratchpad_context(tmp_path)
     await tools["write"].execute(
         "c", {"path": "scratchpad://perf.md", "content": "x\n"}, None, None, context
     )
 
-    refused = await tools["glob"].execute(
+    matched = await tools["glob"].execute(
         "c", {"pattern": "scratchpad://*.md"}, None, None, context
     )
-    assert refused.is_error is True
-    # glob DOES take an absolute base now, so the remedy offers it as a directory
-    # (QA round 1, Q3) instead of claiming glob cannot reach the scratch area.
-    assert "list the scratch area with glob(path=" in refused.text
-    assert "or search inside the file with grep(" in refused.text
+    assert matched.is_error is False
+    assert "perf.md" in matched.text
 
-    # The route this tool CAN honour, end to end: read it (which prints the path),
-    # then grep that path.
+    refused = await tools["glob"].execute("c", {"pattern": "spill://*.md"}, None, None, context)
+    assert refused.is_error is True
+    assert 'read(path="spill://' in refused.text
+
+    # The absolute-path route also works end to end: read prints the path, then grep searches it.
     read = await tools["read"].execute("c", {"path": "scratchpad://perf.md"}, None, None, context)
     assert read.is_error is False
     grep = await tools["grep"].execute(
@@ -2368,18 +2368,23 @@ async def test_globs_refusal_prescribes_a_route_glob_can_take(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_glob_refuses_a_scheme_pattern_instead_of_matching_nothing(tmp_path) -> None:
-    """``glob`` resolves no scheme either: a ``scratchpad://*.md`` pattern can
-    only ever match nothing, and "No paths matched" reads as "the file is not
-    there" rather than "this tool cannot be addressed that way". Nothing is at
-    risk of being written here — glob only reads — but the ANSWER was wrong, so
-    it gets the same refusal as the other path-taking tools."""
+async def test_glob_refuses_unknown_scheme_and_serves_scratchpad(tmp_path) -> None:
+    """``glob`` refuses unknown URL schemes (``notes://*.md``) while serving
+    ``scratchpad://*.md`` cleanly against the session's scratchpad."""
     context, pad, tools = _scratchpad_context(tmp_path)
+    pad.mkdir(parents=True, exist_ok=True)
+    (pad / "note.md").write_text("hi\n", encoding="utf-8")
 
-    result = await tools["glob"].execute("c", {"pattern": "scratchpad://*.md"}, None, None, context)
-    assert result.is_error is True
-    assert "glob takes only filesystem paths" in result.text
-    assert "No paths matched" not in result.text
+    refused = await tools["glob"].execute("c", {"pattern": "notes://*.md"}, None, None, context)
+    assert refused.is_error is True
+    assert "notes:// is not a scheme glob can resolve" in refused.text
+    assert "No paths matched" not in refused.text
+
+    matched = await tools["glob"].execute(
+        "c", {"pattern": "scratchpad://*.md"}, None, None, context
+    )
+    assert matched.is_error is False
+    assert "note.md" in matched.text
 
 
 @pytest.mark.asyncio
@@ -2389,16 +2394,15 @@ async def test_glob_refuses_a_scheme_pattern_instead_of_matching_nothing(tmp_pat
     [
         ("skill://foo/*", 'read(path="skill://foo")', False),
         ("spill://abc123", 'read(path="spill://abc123?q=<regex>")', False),
-        ("scratchpad://*.md", 'read(path="scratchpad://<name>")', True),
     ],
-    ids=["skill", "spill", "scratchpad"],
+    ids=["skill", "spill"],
 )
 async def test_the_scheme_refusal_remedy_fits_the_scheme(
     tmp_path, tool, url, expected, scratch_remedy
 ) -> None:
     """The redirect names the call that serves THAT scheme (QA round 2 N1 on
     #2982): ``glob skill://foo/*`` used to be told to read a scratchpad file, a
-    route that cannot lead to a skill. Scratchpad keeps the existing remedy."""
+    route that cannot lead to a skill."""
     context, _pad, tools = _scratchpad_context(tmp_path)
     args = {"pattern": url} if tool == "glob" else {"pattern": "x", "path": url}
 
@@ -2547,30 +2551,30 @@ async def test_scratchpad_never_calls_the_internal_resolver(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_tool_that_serves_no_scheme_refuses_scratchpad_itself(tmp_path) -> None:
-    """The refusal is PER TOOL, and the bug it fixes was reached by following the
-    tool's own advice: the guard used to exempt ``scratchpad://`` for every
-    caller, so ``grep path=scratchpad://perf.md`` was allowed through and read
-    ``<cwd>/scratchpad:/perf.md``, while the browser's screenshot WROTE
-    ``<cwd>/scratchpad:/shot.png`` and reported success. Neither tool can resolve
-    a scheme; both must refuse one, and the refusal must name the path route out
-    (read it with the scheme, pass the absolute path that prints)."""
+    """Tools that cannot resolve ``scratchpad://`` (such as ``browser`` screenshot)
+    still refuse it, while ``grep`` now resolves ``scratchpad://`` natively
+    (and still refuses unknown schemes like ``notes://``)."""
     context, pad, tools = _scratchpad_context(tmp_path)
+    pad.mkdir(parents=True, exist_ok=True)
+    (pad / "perf.md").write_text("alpha x beta\n", encoding="utf-8")
 
-    grep = await tools["grep"].execute(
+    grep_ok = await tools["grep"].execute(
         "c", {"pattern": "x", "path": "scratchpad://perf.md"}, None, None, context
     )
-    assert grep.is_error is True
-    assert grep.text.startswith("scratchpad:// is a URL, and grep takes only filesystem paths")
-    assert 'read(path="scratchpad://<name>")' in grep.text
-    # NOT the old, false promise that grep takes the scheme.
-    assert "The one URL scheme grep takes" not in grep.text
+    assert grep_ok.is_error is False
+    assert "alpha x beta" in grep_ok.text
+
+    grep_bad = await tools["grep"].execute(
+        "c", {"pattern": "x", "path": "notes://perf.md"}, None, None, context
+    )
+    assert grep_bad.is_error is True
+    assert "notes:// is not a scheme grep can resolve" in grep_bad.text
 
     shot = await builtin._browser_screenshot("c", "surface-1", "scratchpad://shot.png", context)
     assert shot.is_error is True
     assert "browser takes only filesystem paths" in shot.text
 
     assert not (tmp_path / "ws" / "scratchpad:").exists()
-    assert not list(tmp_path.rglob("scratchpad*"))
 
 
 @pytest.mark.asyncio
@@ -10360,12 +10364,12 @@ async def test_glob_path_errors_are_clean(tools, context, tmp_path) -> None:
     # '..' in the PATTERN stays refused even with a legitimate explicit base.
     escape = await _call(tools, "glob", {"pattern": "../*", "path": str(tmp_path)}, context)
     assert escape.is_error is True and "relative" in escape.text.lower()
-    # A scheme in either argument is still refused, never walked as a relative path.
-    scheme = await _call(tools, "glob", {"pattern": "scratchpad://*.md"}, context)
+    # Unknown schemes in either argument stay refused, never walked as a relative path.
+    scheme = await _call(tools, "glob", {"pattern": "notes://*.md"}, context)
     assert scheme.is_error is True
     # ...including in ``path``, which used to resolve to ``<cwd>/spill:/abc`` and
     # answer "Path does not exist" (QA round 1, Q3).
-    for url in ("spill://abc", "scratchpad://notes"):
+    for url in ("spill://abc", "notes://notes"):
         in_path = await _call(tools, "glob", {"pattern": "*", "path": url}, context)
         assert in_path.is_error is True
         assert "is a URL" in in_path.text and "does not exist" not in in_path.text

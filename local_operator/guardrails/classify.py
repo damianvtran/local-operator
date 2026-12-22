@@ -3363,8 +3363,21 @@ def _rank_target(
         and not target.unpinned
     )
     # R6: ``$(mktemp …)`` names a fresh temp entry — not "unknown" in the sense
-    # that matters once CRITICAL ancestry was ruled out above.
+    # that matters once CRITICAL ancestry was ruled out above. When used as the
+    # source of a ``mv``, still check destination safety & clobbering so an
+    # interactive overwrite of an existing file or credential dir stays HIGH
+    # (never CRITICAL, and fast-allowed only when ephemeral_sandbox_deletes=True
+    # on non-sensitive targets).
     if target.temp and not has_opaque_mark:
+        if target.op == "move":
+            rel = target.move_relation
+            if rel is not None and rel.landed_path is not None:
+                unsafe_dst = _unsafe_move_destination_reason(rel.landed_path, prot)
+                if unsafe_dst is not None:
+                    return RankedTarget(target, Risk.HIGH, "; ".join([unsafe_dst, *notes]))
+            clobber_why = _clobbering_move_reason(target, prot, env)
+            if clobber_why is not None:
+                return RankedTarget(target, Risk.HIGH, "; ".join([clobber_why, *notes]))
         return RankedTarget(target, Risk.LOW, "fresh temporary path ($(mktemp))")
     if notes and not in_own_pad:
         return RankedTarget(target, Risk.HIGH, "; ".join(notes))

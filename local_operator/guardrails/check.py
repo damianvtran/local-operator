@@ -3292,11 +3292,62 @@ async def _run_review(
     )
 
 
+def _is_under_dir(path: str | None, root: str | None) -> bool:
+    """True when ``path`` resolves inside ``root`` (fail-closed on OS errors)."""
+    if not path or not root:
+        return False
+    try:
+        real_path = os.path.realpath(path)
+        real_root = os.path.realpath(root)
+    except OSError:
+        return False
+    return real_path == real_root or real_path.startswith(real_root.rstrip("/") + "/")
+
+
+def _touches_credential_or_state_dest(verdict: Verdict, ctx: CallContext) -> bool:
+    """True when any flagged overwrite/move lands in credential dirs or state roots.
+
+    Ensures ``ephemeral_sandbox_deletes=True`` never bypasses overwrites/moves
+    into ``~/.ssh``, ``~/.aws``, ``~/.gnupg``, or ``~/.local-operator``.
+    """
+    from local_operator.guardrails.classify import (
+        _protected,
+        _resolved_new_path,
+        _under,
+        _under_ci,
+    )
+
+    prot = _protected(ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id)
+    for ranked in verdict.flagged_targets:
+        candidate_paths: list[str] = []
+        if ranked.target.op == "overwrite" and ranked.target.path:
+            candidate_paths.append(ranked.target.path)
+        if ranked.target.op == "move":
+            rel = ranked.target.move_relation
+            if rel is not None and rel.landed_path:
+                candidate_paths.append(rel.landed_path)
+            elif rel is not None and rel.destination_path:
+                candidate_paths.append(rel.destination_path)
+        for raw in candidate_paths:
+            real = _resolved_new_path(raw) or os.path.normpath(raw)
+            if any(_under(real, own) for own in (*prot.own_scratchpad, *prot.own_session)):
+                continue
+            if any(_under_ci(real, cred) for cred in prot.credential_dirs):
+                return True
+            if any(_under(real, state) for state in prot.state_roots):
+                return True
+            if any(_under_ci(real, pdir) for pdir in prot.protected_state_dirs):
+                return True
+    return False
+
+
 def _build_delete_review_facts(
     command: str,
     verdict: Verdict,
     case: DeleteCase,
     targets: str,
+    *,
+    scratchpad: str | None = None,
 ) -> tuple[str, ...]:
     """Assemble factual context for System 1 / fallback-judge triage."""
     lines: list[str] = [
@@ -3318,6 +3369,41 @@ def _build_delete_review_facts(
             move_fact = format_move_facts(ranked.target)
             if move_fact and move_fact not in lines:
                 lines.append(move_fact)
+            rel = ranked.target.move_relation
+            reason_lower = (ranked.reason or "").lower()
+            is_sensitive_dest = any(
+                marker in reason_lower
+                for marker in (
+                    "user credential directory",
+                    "local-operator state root",
+                    "harness state or guardrail policy",
+                    ".git directory",
+                )
+            )
+            if (
+                verdict.risk is not Risk.CRITICAL
+                and not is_sensitive_dest
+                and rel is not None
+                and rel.resolved
+                and rel.clobber is True
+                and rel.landed_path is not None
+                and (ranked.target.temp or _is_under_dir(ranked.target.path, scratchpad))
+            ):
+                try:
+                    dst_is_regular_file = not os.path.islink(rel.landed_path) and os.path.isfile(
+                        rel.landed_path
+                    )
+                except OSError:
+                    dst_is_regular_file = False
+                if dst_is_regular_file:
+                    src_desc = rel.source_path or ranked.target.path or "$(mktemp)"
+                    atomic_fact = (
+                        "Atomic in-place replacement: session-owned scratchpad/temp file "
+                        f"{src_desc} -> existing file {rel.landed_path} "
+                        "(no directory or recursive removal)."
+                    )
+                    if atomic_fact not in lines:
+                        lines.append(atomic_fact)
         if ranked.cleanup_hold:
             conds = ", ".join(ranked.hold_conditions) if ranked.hold_conditions else "general"
             lines.append(f"Worktree cleanup hold ({conds}): {ranked.path} — {ranked.reason}")
@@ -3445,7 +3531,11 @@ async def _decide_delete(
             outcome.warnings.append(f"Guardrail {DANGEROUS_DELETE_RULE}: allowed — {proven}.")
             return outcome
 
-    if ctx.ephemeral_sandbox_deletes and not has_special_flag:
+    if (
+        ctx.ephemeral_sandbox_deletes
+        and not has_special_flag
+        and not _touches_credential_or_state_dest(verdict, ctx)
+    ):
         _journal(
             DANGEROUS_DELETE_RULE,
             "high",
@@ -3462,7 +3552,9 @@ async def _decide_delete(
             warnings=list(verdict.warnings),
         )
 
-    review_facts = _build_delete_review_facts(command, verdict, case, targets)
+    review_facts = _build_delete_review_facts(
+        command, verdict, case, targets, scratchpad=ctx.scratchpad
+    )
     if stale_consent:
         review_facts = (
             *review_facts,

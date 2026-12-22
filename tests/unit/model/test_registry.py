@@ -1312,7 +1312,7 @@ def test_aggregator_registry_fallback_resolves_shipped_vendor_pricing_and_cache_
     assert sonnet_fb.input_price == 2.0
     assert sonnet_fb.output_price == 10.0
     assert sonnet_fb.cache_writes_price == 2.5
-    assert sonnet_fb.cache_reads_price == 0.2
+    assert sonnet_fb.cache_reads_price == 0.10
     assert sonnet_fb.limits_from_listing is True
 
     sonnet_resolved = resolve_model_info("openrouter", "anthropic/claude-sonnet-5.5")
@@ -1331,7 +1331,7 @@ def test_aggregator_registry_fallback_resolves_shipped_vendor_pricing_and_cache_
     sonnet_ratio = sonnet_resolved.cache_reads_price / max(
         sonnet_resolved.cache_writes_price, sonnet_resolved.input_price
     )
-    assert sonnet_ratio == pytest.approx(0.08)
+    assert sonnet_ratio == pytest.approx(0.04)
     assert stale_flush_ceilings_for_route(
         model=sonnet_spec,
         context_window=sonnet_spec.context_window,

@@ -231,6 +231,9 @@ class _Kernel:
         #: generation is all the marker needs: its single question is "did a
         #: kernel for this session exist before?".
         self.marker_written = False
+        #: Latched once the compact 1-line dynamic capability note has been
+        #: emitted on this session kernel's first cell (0 static schema tokens).
+        self.capability_note_sent = False
 
 
 #: Session key -> kernel, least-recently-used first. Process-wide on purpose:
@@ -1681,8 +1684,22 @@ async def execute_eval(
         kernel.marker_written = await asyncio.to_thread(
             _write_marker, session_dir, kernel.generation
         )
+    capability_note: str | None = None
+    if not kernel.capability_note_sent:
+        kernel.capability_note_sent = True
+        if reset is None:
+            capability_note = (  # i18n: ignore model-facing prompt
+                f"[eval env: Python {sys.version_info.major}.{sys.version_info.minor}; "
+                "top-level await supported; show_image() inline]"
+            )
     result = await _render(
-        tool_call_id, response or {}, context, on_update, code=params.code, reset=reset
+        tool_call_id,
+        response or {},
+        context,
+        on_update,
+        code=params.code,
+        reset=reset,
+        capability_note=capability_note,
     )
     details: dict[str, Any] = {
         **(result.details or {}),
@@ -1707,6 +1724,7 @@ async def _render(
     on_update: Callable[[AgentToolUpdate], None] | None,
     code: str,
     reset: str | None = None,
+    capability_note: str | None = None,
 ) -> ToolResult:
     """Build the ToolResult from one worker response.
 
@@ -1790,6 +1808,7 @@ async def _render(
         failure_count,
         printed_count,
         images,
+        capability_note,
     )
 
 
@@ -2029,6 +2048,7 @@ def _build_render_result(
     failure_count: int = 0,
     printed_count: int = 0,
     images: list[Any] | None = None,
+    capability_note: str | None = None,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
@@ -2081,6 +2101,8 @@ def _build_render_result(
     secret_line = _eval_secret_steer(code, context)
     if secret_line:
         notice.append(secret_line)
+    if capability_note:
+        notice.append(capability_note)
 
     def assemble(lead: list[str]) -> str:
         if printed_failures and len("\n".join(notice + lead)) > TOOL_OUTPUT_LIMIT_CHARS:

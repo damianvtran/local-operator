@@ -84,6 +84,8 @@ from dataclasses import dataclass
 from typing import Any, Collection, Sequence
 
 from local_operator.harness.types import (
+    FAULT_INVALID_ARGUMENTS,
+    FAULT_KEY,
     CapturedFrame,
     Content,
     ImageContent,
@@ -107,6 +109,7 @@ __all__ = [
     "GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES",
     "GEMINI_4_VERTEX_DURABLE_IDLE_FLUSH_MS",
     "IDLE_FLUSH_MS",
+    "INVALID_ARGUMENTS_NOTICE",
     "CaptureElision",
     "CapturePartition",
     "MIN_PRUNE_TOKENS",
@@ -170,6 +173,10 @@ SUPERSEDED_NOTICE = "[Superseded by a newer result for the same resource]"
 
 #: Exact placeholder written over an elided useless tool result.
 USELESS_NOTICE = "[Uneventful result elided]"
+
+#: Exact placeholder written over an ``invalid_arguments`` error result that the
+#: model immediately retried and succeeded on for the same tool.
+INVALID_ARGUMENTS_NOTICE = "[Pruned invalid-arguments error — resolved on retry]"
 
 #: Exact placeholder written over a screenshot that a newer view of the same
 #: surface has superseded (see :func:`prune_stale_frames`).
@@ -380,25 +387,30 @@ STALE_FLUSH_ECONOMIC_MIN_FRAMES = 80
 
 #: Minimum stale image count before the economic breakeven flush check fires on
 #: verified high-discount large-window routes (``context_window >= 400_000`` and
-#: ``cache_read_to_write_ratio <= 0.10``). Raised from 80 to 120 so long visual
-#: runs on 1M-window 25x write/read models do not wipe a warm 95k-token prompt
-#: cache late in an episode for marginal or negative net payback.
-STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES = 120
+#: ``cache_read_to_write_ratio <= 0.10``). Tuned to 50 together with
+#: :data:`STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS` (35,000) and
+#: :data:`STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS` (14.0) so long
+#: visual runs flush stale frames mid-episode before carrying 120 frames or
+#: crossing 2x long-context pricing cliffs.
+STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES = 50
 
 #: Minimum estimated image tokens freed (``stale_images * per_image_tokens``)
-#: before an economic stale-image flush may fire.
-STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 70_000
+#: before an economic stale-image flush may fire. Aligned with 50 stale frames
+#: on both OpenAI (~750 tok/img -> 37,500 tok) and Anthropic (~1,200 tok/img ->
+#: 60,000 tok).
+STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS = 35_000
 
 #: Maximum payback horizon (in turns) for an economic stale-image flush on
 #: default routes: ``(surviving_rewrite_tokens / cache_read_to_write_ratio) /
 #: freed_image_tokens``.
 STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 8.0
 
-#: Stricter payback horizon (in turns) on verified high-discount large-window
-#: routes (``context_window >= 400_000`` and ``cache_read_to_write_ratio <=
-#: 0.10``). Ensures a mid/late-episode full-prefix rewrite only fires when the
-#: remaining turns can decisively repay the 10x-25x cache-write penalty.
-STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 6.0
+#: Payback horizon (in turns) on verified high-discount large-window routes
+#: (``context_window >= 400_000`` and ``cache_read_to_write_ratio <= 0.10``).
+#: At 25x write/read (ratio 0.04), flushing 55-60 stale frames over 24k-35k
+#: surviving tokens repays in ~13.3 turns, so 14.0 allows profitable mid-episode
+#: flushes while still blocking unprofitable late-episode wipes.
+STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 14.0
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -1390,20 +1402,21 @@ _UNSET = _UnsetType()
 def _excess_tool_read_image_positions(
     messages: Sequence[Message],
 ) -> frozenset[tuple[int, int]]:
-    """Reclaimable image coordinates when unstamped ``read`` images pile up.
+    """Reclaimable image coordinates when unstamped ``read``/``eval`` images pile up.
 
-    Unstamped ``read`` images (``captured_frame is None``) stay protected below
+    Unstamped ``read`` and ``eval`` (e.g. ``show_image()``) images
+    (``captured_frame is None``) stay protected below
     :data:`STALE_TOOL_READ_IMAGES_TRIGGER` so reference images survive alongside
     screen captures (or in sessions without browser/MCP capture). Once a history
     accumulates at least :data:`STALE_TOOL_READ_IMAGES_TRIGGER` prunable,
-    non-pruned, non-marker ``role == "tool"``, ``tool_name == "read"`` messages
-    carrying unstamped images (each meeting :data:`MIN_PRUNE_TOKENS`), all but
-    the newest :data:`STALE_TOOL_READ_IMAGES_KEEP` such messages become
-    reclaimable. User-role images and non-``read`` tool images are never touched.
+    non-pruned, non-marker ``role == "tool"``, ``tool_name in ("read", "eval")``
+    messages carrying unstamped images (each meeting :data:`MIN_PRUNE_TOKENS`),
+    all but the newest :data:`STALE_TOOL_READ_IMAGES_KEEP` such messages become
+    reclaimable. User-role images and other tool images are never touched.
     """
     eligible: list[list[tuple[int, int]]] = []
     for index, message in enumerate(messages):
-        if message.role != "tool" or message.tool_name != "read":
+        if message.role != "tool" or message.tool_name not in ("read", "eval"):
             continue
         if not _is_prunable(message) or _is_pruned(message) or marker_exists([message]):
             continue
@@ -2093,6 +2106,67 @@ def _superseded_indices(messages: Sequence[Message]) -> list[int]:
     return superseded
 
 
+def _is_invalid_arguments_error(message: Message) -> bool:
+    """Whether ``message`` is an unpruned ``invalid_arguments`` tool error."""
+    if message.role != "tool" or not message.is_error or _is_pruned(message):
+        return False
+    if not message.tool_name:
+        return False
+    payload = _payload_of(message)
+    if payload.get("fault_kind") == FAULT_INVALID_ARGUMENTS:
+        return True
+    details = _details_of(message)
+    return (
+        details.get(FAULT_KEY) == FAULT_INVALID_ARGUMENTS
+        or details.get("fault") == FAULT_INVALID_ARGUMENTS
+    )
+
+
+def _superseded_invalid_arg_error_indices(messages: Sequence[Message]) -> list[int]:
+    """Return indices of ``invalid_arguments`` errors immediately resolved on retry.
+
+    An index ``i`` qualifies ONLY when ``messages[i]`` is an unpruned
+    ``invalid_arguments`` tool error AND the immediately following
+    assistant+tool exchange calls the exact same ``tool_name`` with
+    ``is_error is False`` (proving the model already consumed the schema error,
+    fixed its arguments, and succeeded). Callers still apply the cache-safe
+    sent-prefix guard (``idle`` or ``i >= sent_end``) and ``MIN_PRUNE_TOKENS``.
+    """
+    n = len(messages)
+    resolved: list[int] = []
+    for i, message in enumerate(messages):
+        if not _is_invalid_arguments_error(message):
+            continue
+        target_tool = message.tool_name
+        # First check remaining tool results in the SAME assistant batch (enables
+        # immediate unsent-tail pruning at ``i >= sent_end`` when a later sibling
+        # call in the same batch already succeeded for the same tool).
+        j = i + 1
+        same_batch_succeeded = False
+        while j < n and messages[j].role == "tool":
+            sib = messages[j]
+            if sib.tool_name == target_tool and not sib.is_error:
+                same_batch_succeeded = True
+            j += 1
+        if same_batch_succeeded:
+            resolved.append(i)
+            continue
+        if j >= n or messages[j].role != "assistant":
+            continue
+        # Inspect the contiguous tool results of that immediate next assistant turn.
+        k = j + 1
+        retry_succeeded = False
+        while k < n and messages[k].role == "tool":
+            nxt = messages[k]
+            if nxt.tool_name == target_tool and not nxt.is_error:
+                retry_succeeded = True
+                break
+            k += 1
+        if retry_succeeded:
+            resolved.append(i)
+    return resolved
+
+
 def prune_tool_outputs(
     messages: Sequence[Message],
     now_ms: int,
@@ -2143,9 +2217,17 @@ def prune_tool_outputs(
         and _is_useless(message)
     ]
 
+    # Pass (c): immediately-retried invalid_arguments errors (strictly cache-safe:
+    # only blanked on idle/flush or unsent tail ``i >= sent_end``, never breaking
+    # a live warm prefix).
+    excluded = superseded_set | set(useless)
+    invalid_arg_errors = [
+        i for i in _superseded_invalid_arg_error_indices(messages) if i not in excluded
+    ]
+
     # Suffix sums are computed HERE, after the candidate passes, and only when
     # there is a candidate to judge. They are read by exactly one guard below
-    # (the oversized-supersede exception), and both passes above
+    # (the oversized-supersede exception), and all passes above
     # are pure structural walks that never look at a token count — so deferring
     # is behaviour-identical: nothing has been mutated yet, and the sums are a
     # pure function of ``messages``.
@@ -2175,16 +2257,16 @@ def prune_tool_outputs(
     )
 
     changed = False
-    # WHY the two passes do not share the oversized exception (R2): the
+    # WHY the three passes do not share the oversized exception (R2): the
     # exception's arithmetic is supersede-specific — a superseded victim is
     # dead weight that would otherwise be re-billed verbatim on every
     # request, so a victim outweighing its suffix repays the one re-write
-    # immediately. A useless-flagged result (zero-match search, timed-out
-    # wait) is worthless once consumed by definition; blanking it inside the
-    # warm suffix buys no such repayment, so it keeps the plain guard.
+    # immediately. A useless-flagged result or resolved invalid-arguments error
+    # buys no such warm-prefix break repayment, so both keep the plain guard.
     for indices, notice, is_superseded_pass in (
         (superseded, SUPERSEDED_NOTICE, True),
         (useless, USELESS_NOTICE, False),
+        (invalid_arg_errors, INVALID_ARGUMENTS_NOTICE, False),
     ):
         for i in indices:
             message = messages[i]

@@ -48,6 +48,7 @@ placeholder was. These are silent defects; a screenshot will not show them.
 
 ## Prove it loads as intended
 
+- **Sample first and inspect crops**: Inspect a tiny native-app sample before editing complex project XML, and check both full-canvas overview and zoomed boundary/overlay crops on visual exports.
 - **Round-trip it through the app**: open the result in the app (or its
   headless loader), save or export, and diff against your file — or diff your
   structure against an app-made sample of the same operation. A difference in

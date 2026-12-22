@@ -1071,16 +1071,21 @@ def _read_pptx(
                 f"[Visual preview unavailable: {reason}. Showing slide text.]"
             )
 
+    notes_entries: list[tuple[int, str]] = []
     for slide in window_slides:
         title_part = f" — {slide.title}" if slide.title else ""
         media_part = f" [media: {slide.media_count}]" if slide.media_count else ""
-        slide_lines = [f"--- Slide {slide.index}/{total_slides}{title_part}{media_part} ---"]
+        notes_part = f" [notes: {len(slide.notes)} chars]" if slide.notes else ""
+        slide_lines = [
+            f"--- Slide {slide.index}/{total_slides}{title_part}{media_part}{notes_part} ---"
+        ]
         if slide.paragraphs:
             slide_lines.extend(slide.paragraphs)
         for tbl in slide.tables:
             slide_lines.append(_format_markdown_table(tbl))
         if slide.notes:
             slide_lines.append(f"[Speaker notes] {slide.notes}")  # i18n: ignore model-facing prompt
+            notes_entries.append((slide.index, slide.notes))
         if len(slide_lines) == 1:
             slide_lines.append("(no text content)")  # i18n: ignore model-facing prompt
         parts.append("\n".join(slide_lines))
@@ -1096,10 +1101,48 @@ def _read_pptx(
         )
         parts.append(f"[{footer}]")
 
+    rendered_body = "\n\n".join(parts)
+    # Protect per-slide speaker notes (up to 600 chars/slide) before 16 KiB
+    # truncation clips trailing slides on dense multi-slide decks.
+    if notes_entries and len(rendered_body) > RICH_DOC_TEXT_LIMIT_CHARS:
+        per_slide_cap = 600
+        notes_budget = RICH_DOC_TEXT_LIMIT_CHARS // 2
+        digest_lines = [  # i18n: ignore model-facing prompt
+            "--- Protected speaker notes (preserved across truncation) ---"
+        ]
+        used_chars = len(digest_lines[0])
+        for slide_idx, raw_note in notes_entries:
+            snippet = raw_note[:per_slide_cap]
+            if len(raw_note) > per_slide_cap:
+                snippet = snippet.rstrip() + "..."
+            line = (
+                f"Slide {slide_idx} [Speaker notes] {snippet}"  # i18n: ignore model-facing prompt
+            )
+            if used_chars + len(line) + 1 > notes_budget:
+                break
+            digest_lines.append(line)
+            used_chars += len(line) + 1
+        if len(digest_lines) > 1:
+            notes_block = "\n".join(digest_lines)
+            footer_tail = f"\n\n[{footer}]" if footer else ""
+            marker = (
+                f"\n\n[slide body truncated at {RICH_DOC_TEXT_LIMIT_CHARS} chars; "
+                "speaker notes preserved below]"
+            )
+            body_room = max(
+                0,
+                RICH_DOC_TEXT_LIMIT_CHARS - len(notes_block) - len(footer_tail) - len(marker) - 4,
+            )
+            clipped_body = rendered_body[:body_room]
+            nl_cut = clipped_body.rfind("\n")
+            if nl_cut > body_room // 2:
+                clipped_body = clipped_body[:nl_cut]
+            rendered_body = f"{clipped_body}{marker}\n\n{notes_block}{footer_tail}"
+
     range_key = f"slides:{start}-{end}:visual" if finalized_images else f"slides:{start}-{end}"
     return _rich_result(
         tool_call_id,
-        "\n\n".join(parts),
+        rendered_body,
         path=path,
         range_key=range_key,
         suffix=suffix,
