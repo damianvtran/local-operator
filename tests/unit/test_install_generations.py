@@ -3019,7 +3019,7 @@ class TestThePlatformGateOffPosix:
         message = str(refusal.value)
         assert "symlink" in message
         assert sys.platform in message, "the refusal must name the OS"
-        assert "uv tool install --force local-operator" in message, "and the alternative"
+        assert "lop update" in message, "and the alternative"
         assert uv.calls == [], "no installer may run for a layout this platform cannot finish"
         assert not update_mod.generations_dir().exists() or not any(
             update_mod.generations_dir().iterdir()
@@ -3083,7 +3083,7 @@ class TestThePlatformGateOffPosix:
         assert "uv" in ran[0][0] or ran[0][0].endswith("uv")
         assert not any(update_mod.generations_dir().glob("0.52*")), "no generation was built"
         assert any(
-            record.levelno == logging.WARNING and "generation layout" in record.getMessage()
+            record.levelno == logging.DEBUG and "generation layout" in record.getMessage()
             for record in records
         ), [record.getMessage() for record in records]
 
@@ -3110,9 +3110,11 @@ def caplogged(monkeypatch: pytest.MonkeyPatch) -> list[logging.LogRecord]:
     """Capture this module's log records without pytest's ``caplog`` fixture.
 
     ``caplog`` sets the level on the root logger, and ``update``'s logger is a
-    child of it — but the assertion here is about a WARNING ``perform_upgrade``
-    emits for a degraded path, so it is worth capturing the records themselves
-    and reading their level rather than relying on the global setting.
+    child of it — but the assertions here are about the level ``perform_upgrade``
+    logs a degraded path at, so it is worth capturing the records themselves and
+    reading their level rather than relying on the global setting. DEBUG is kept
+    because a platform without the generation layout records the fall-through
+    there (the update is about to run).
     """
     records: list[logging.LogRecord] = []
 
@@ -3123,7 +3125,7 @@ def caplogged(monkeypatch: pytest.MonkeyPatch) -> list[logging.LogRecord]:
     handler = _Grab()
     logger = logging.getLogger("local_operator.update")
     logger.addHandler(handler)
-    monkeypatch.setattr(logger, "level", logging.WARNING)
+    monkeypatch.setattr(logger, "level", logging.DEBUG)
     monkeypatch.setattr(logger, "propagate", False)
     return records
 
