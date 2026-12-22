@@ -4985,6 +4985,9 @@ class LoopConfig(BaseModel):
     deadline: float | None = None
 
     # Guardrails.
+    # Both limits count CONSECUTIVE re-entries of one producer with no executed
+    # tool call in between (``loop.is_executed_work``), never a run's lifetime
+    # total: nobody limited a run that keeps working, however long it lasts.
     # Steering + asides: parent/peer-driven re-entries at the outer-loop yield
     # boundary. Each is a NEW instruction rather than a retry, so the budget is
     # generous, but it stays BOUNDED — a producer that speaks faster than the
@@ -4993,8 +4996,9 @@ class LoopConfig(BaseModel):
     # Follow-ups (the todo reminder): self-limiting already, because the
     # producer latches on a byte-identical list (``Session._todo_continuation``
     # returns ``[]`` while the list does not move). This budget is a backstop
-    # against a model that keeps the latch open with trivial edits, not the main
-    # bound, so it is deliberately the larger one — and it is SEPARATE from the
+    # against a model that keeps the latch open with trivial edits (so a ``todo``
+    # call does not count as work), not the main bound. It is therefore
+    # deliberately the larger one — and it is SEPARATE from the
     # steering/aside budget so a chatty parent cannot spend a child's todo
     # allowance (the defect the split exists to fix).
     max_follow_up_continuations: int = 64
