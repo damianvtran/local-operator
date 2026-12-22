@@ -23,6 +23,8 @@ history is synthetic.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from local_operator.compaction import api, snapcompact
@@ -31,6 +33,7 @@ from local_operator.compaction.api import CompactionSettings
 from local_operator.compaction.cutpoint import is_rendered_injection
 from local_operator.compaction.tokens import estimate_tokens
 from local_operator.harness.types import (
+    CompactionEndEvent,
     CustomMessage,
     Message,
     ModelSpec,
@@ -39,7 +42,7 @@ from local_operator.harness.types import (
     TextContent,
     ToolCall,
 )
-from local_operator.session.session import Session, _CompactionPlan
+from local_operator.session.session import CompactionOutcome, Session, _CompactionPlan
 from local_operator.session.transcript import Transcript
 
 #: Vision model: ``resolve_strategy`` picks snapcompact for it.
@@ -70,14 +73,16 @@ def _stream(request, signal):
     return gen()
 
 
-def _make_session(tmp_path, model: ModelSpec = VISION, name: str = "sess") -> Session:
+def _make_session(
+    tmp_path, model: ModelSpec = VISION, name: str = "sess", settings=None
+) -> Session:
     return Session(
         model=model,
         stream_fn=_stream,
         tools=[],
         transcript=Transcript(tmp_path / name),
         system_blocks_provider=lambda: ["stable"],
-        compaction_settings=CompactionSettings(keep_recent_tokens=KEEP_RECENT),
+        compaction_settings=(settings or CompactionSettings(keep_recent_tokens=KEEP_RECENT)),
     )
 
 
@@ -554,4 +559,235 @@ async def test_relaunch_briefs_are_collapsed_before_the_block_is_capped(tmp_path
     ]
     assert live.count(launches[-1].text) == 1
     assert sum(text.count("Standing rule 7:") for text in live) == 1
+    await session.dispose()
+
+
+def _raise_on_archive(*_args, **_kwargs):
+    raise RuntimeError("snapcompact render failed")
+
+
+@pytest.mark.asyncio
+async def test_snapcompact_failure_on_dense_pass_keeps_live_task_raw(tmp_path, monkeypatch):
+    """A snapcompact failure must not paraphrase the live task.
+
+    The dense plan cuts at plain recency, so a naive LLM-summary fallback
+    over everything before that cut would summarize the task span the floor
+    would have kept raw. The pass must be re-planned without the dense
+    carry (the floor's raw window restored) and only history older than
+    that window summarized.
+    """
+    from local_operator.compaction import snapcompact
+
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    session = _make_session(tmp_path)
+    await _grow(session)
+    history, wide, narrow = _cuts(session)
+    assert wide < narrow, "fixture: dense carry must move the cut"
+    # Every live step inside the floor's raw window (from ``wide`` on) must
+    # survive raw; steps in the dense span (``wide``..``narrow``) are the
+    # ones a naive fallback over the recency cut would paraphrase.
+    raw_expected = {
+        marker
+        for message in history[wide:]
+        if isinstance(message, Message)
+        for marker in (message.text,)
+        if marker.startswith("live step ") and marker.endswith(" reasoning")
+    }
+    assert raw_expected, "fixture: the wide window must hold live steps"
+    assert (await session.compact_now()).ran
+    texts = _live_texts(session)
+    for marker in raw_expected:
+        assert marker in texts
+    # The re-plan still compacted: history older than the floor's window
+    # was summarized away, not kept raw by accident.
+    assert "old step 0 reasoning" not in texts
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_snapcompact_failure_on_dense_byte_triggered_pass_keeps_live_task_raw(
+    tmp_path, monkeypatch
+):
+    """The byte-trigger case: the re-plan must re-run the byte-aware advance.
+
+    Screenshots sit in the middle of the live task, so the whole request is
+    over the byte trigger. The dense plan cuts at or past plain recency.
+    The floor's wide cut alone keeps the last few screenshots, which is
+    still too many bytes for the landing band; the re-plan advances that cut
+    only until the kept window fits. So the oldest steps of the span may be
+    summarized, the steps past the advance stay raw, and the pass lands
+    inside the band.
+    """
+    from local_operator.compaction import api, snapcompact
+    from local_operator.compaction.api import estimate_wire_bytes
+    from local_operator.harness.types import ImageContent
+
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    settings = CompactionSettings(keep_recent_tokens=KEEP_RECENT, wire_bytes_trigger=1_000_000)
+    session = _make_session(tmp_path, settings=settings)
+    for index in range(OLD_STEPS):
+        session._context.messages.extend(_step("old", index))
+    session._context.messages.append(Message.user(LIVE_REQUEST, id="live-request"))
+    for index in range(LIVE_STEPS):
+        steps = _step("live", index)
+        if 10 <= index < 30:
+            steps[1].content.append(ImageContent(data="A" * 100_000, mime_type="image/png"))
+        session._context.messages.extend(steps)
+    await session._persist_new_messages(session._context.messages)
+
+    plan = await session._plan_compaction(respect_threshold=False)
+    assert isinstance(plan, _CompactionPlan)
+    _history, wide, narrow = _cuts(session)
+    # The dense plan is in play: the protected span starts at the floor's
+    # cut, and the cut is at or past plain recency (the byte-aware advance
+    # may move it later still).
+    assert plan.dense_tail_from == wide
+    assert plan.cut >= narrow
+
+    assert (await session.compact_now()).ran
+    texts = _live_texts(session)
+    # Steps in the dense span past the byte-advanced wide cut stay raw.
+    for index in range(30, LIVE_STEPS):
+        assert f"live step {index} reasoning" in texts
+    # The re-plan re-ran the byte advance: the pass lands in the band.
+    residual = estimate_wire_bytes(session._render_history(list(session._context.messages)))
+    assert residual <= api.wire_landing_bytes(settings)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_snapcompact_failure_summarizes_once_over_the_floor_window_only(
+    tmp_path, monkeypatch
+):
+    """The failure must not buy a second, enlarged-prompt provider call.
+
+    With the LLM fallback suppressed on the moved dense cut, the first
+    ``_produce_summary`` raises instead of summarizing everything before
+    the recency cut; the re-plan then summarizes once, over history
+    older than the floor's raw window — never a dense-span step.
+    """
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    seen: list[list[str]] = []
+    real_summarize = api.summarize_messages
+
+    async def recording_summarize(messages_to_summarize, complete_fn, **kwargs):
+        seen.append([m.text for m in messages_to_summarize if isinstance(m, Message)])
+        return await real_summarize(messages_to_summarize, complete_fn, **kwargs)
+
+    monkeypatch.setattr(api, "summarize_messages", recording_summarize)
+    session = _make_session(tmp_path)
+    await _grow(session)
+    history, wide, narrow = _cuts(session)
+    dense_markers = {
+        message.text
+        for message in history[wide:narrow]
+        if isinstance(message, Message) and message.role == "assistant"
+    }
+    assert dense_markers, "fixture: the dense span must hold live steps"
+
+    assert (await session.compact_now()).ran
+    assert len(seen) == 1, "the summarizer ran more than once"
+    assert not (
+        dense_markers & set(seen[0])
+    ), "the summarizer received a step the floor would have kept raw"
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_snapcompact_failure_disables_dense_carry_for_later_passes(tmp_path, monkeypatch):
+    """Dense carry stays off for the rest of this session, not one re-plan."""
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    session = _make_session(tmp_path)
+    await _grow(session)
+    assert (await session.compact_now()).ran
+    assert session._dense_carry_disabled
+
+    plan = await session._plan_compaction(respect_threshold=False)
+    assert isinstance(plan, _CompactionPlan), f"no second pass planned: {plan}"
+    assert plan.dense_tail_from is None
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["manual", "post-turn"])
+async def test_a_dense_only_archive_failure_is_logged_and_archived_on_the_replan(
+    tmp_path, monkeypatch, caplog, trigger
+):
+    """The pass succeeds, so the log is the only sign dense carry was lost."""
+    real_archive = snapcompact.compact_to_archive
+
+    def raise_on_dense(*args, **kwargs):
+        if kwargs["protected_tail_messages"] > 0:
+            raise RuntimeError("dense render failed")
+        return real_archive(*args, **kwargs)
+
+    monkeypatch.setattr(snapcompact, "compact_to_archive", raise_on_dense)
+    # The fixture's history is over this line, so the automatic gate fires.
+    settings = CompactionSettings(keep_recent_tokens=KEEP_RECENT, threshold_tokens=100_000)
+    session = _make_session(tmp_path, settings=settings)
+    await _grow(session)
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
+
+    with caplog.at_level(logging.WARNING, logger="local_operator.session.session"):
+        if trigger == "manual":
+            assert (await session.compact_now()).ran
+        else:
+            await session._maybe_compact()
+
+    assert [(end.success, end.strategy) for end in ends] == [(True, "snapcompact")]
+    assert _archive(session).text, "the re-plan's archive landed"
+    assert session._dense_carry_disabled
+    [record] = [r for r in caplog.records if "dense carry off" in r.getMessage()]
+    assert record.exc_info and "dense render failed" in str(record.exc_info[1])
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_replan_that_also_fails_ends_the_pass_once(tmp_path, monkeypatch):
+    """The inner finish reports the failure; the outer one must not repeat it."""
+
+    async def raise_on_summary(*_args, **_kwargs):
+        raise RuntimeError("summary failed")
+
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    monkeypatch.setattr(api, "summarize_messages", raise_on_summary)
+    session = _make_session(tmp_path)
+    await _grow(session)
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
+
+    assert (await session.compact_now()).reason == "failed"
+    assert [end.success for end in ends] == [False]
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_refused_replan_after_dense_failure_commits_nothing(tmp_path, monkeypatch):
+    """If the no-dense re-plan refuses, the dense-cut fallback must not land."""
+    monkeypatch.setattr(snapcompact, "compact_to_archive", _raise_on_archive)
+    original_plan = Session._plan_compaction
+    calls = 0
+
+    async def refusing_replan(self, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original_plan(self, **kwargs)
+        return CompactionOutcome(ran=False, reason="nothing_to_compact", detail="fixture refusal")
+
+    monkeypatch.setattr(Session, "_plan_compaction", refusing_replan)
+    session = _make_session(tmp_path)
+    await _grow(session)
+    history, wide, narrow = _cuts(session)
+    before = _live_texts(session)
+    ends: list[CompactionEndEvent] = []
+    session.subscribe(lambda e: ends.append(e) if isinstance(e, CompactionEndEvent) else None)
+
+    outcome = await session.compact_now()
+    assert calls == 2, "the pass must re-plan after the archive failure"
+    assert not outcome.ran and outcome.reason == "nothing_to_compact"
+    assert [end.success for end in ends] == [False]
+    assert _live_texts(session) == before
+    assert history[wide], "fixture: there was a dense span to protect"
     await session.dispose()

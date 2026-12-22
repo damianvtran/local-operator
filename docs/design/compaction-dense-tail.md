@@ -113,10 +113,13 @@ Everything else in the span is verbatim. Outside it:
 The operator's own turns, the carried tier, and the newest `keep_recent_tokens`
 of raw history are unchanged.
 
-If the snapcompact branch itself raises, the pass falls back to the context-full
-LLM summary as before, and the span that would have ridden the tail is
-summarized with the rest: the cut was already made at recency. That path is
-unchanged in mechanism and now covers more text.
+If the archive cannot be built after dense carry moved the cut, the pass logs a
+warning, turns dense carry off for the rest of the session, and re-plans on the
+floor's raw window before any model call. The span that would have ridden the
+tail stays raw, except that on a byte-triggered pass the normal byte advance may
+still summarize a few of its oldest steps. If the re-planned archive fails too,
+the context-full LLM summary covers only what precedes that window. If the
+re-plan is refused, nothing is committed.
 
 ## Measured result
 
