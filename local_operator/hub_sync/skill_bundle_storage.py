@@ -516,6 +516,11 @@ class ManagedBundleStorage:
                     if local_id is not None:
                         raise
                 except (LinkError, TransactionError, ValueError):
+                    # Recovery aimed at THIS local id refuses BEFORE touching the record;
+                    # a bulk read (local_id=None) closes only the unusable record so every
+                    # other skill stays readable.
+                    if local_id is not None:
+                        raise
                     logger.warning(
                         "could not recover bundle transaction %s", transaction.operation_id
                     )
@@ -525,8 +530,6 @@ class ManagedBundleStorage:
                         )
                     except Exception:
                         pass
-                    if local_id is not None:
-                        raise
             self._cleanup_stages()
 
     def _cleanup_stages(self) -> None:

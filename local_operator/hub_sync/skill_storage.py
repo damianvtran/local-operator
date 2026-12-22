@@ -1418,9 +1418,13 @@ class ManagedSkillStorage:
                     if local_id is not None:
                         raise
                 except (LinkError, TransactionError, SkillValidationError, ValueError):
-                    # A record naming a name or path this OS cannot use is closed on its
-                    # own; every other skill stays readable. Recovery aimed at THIS local
-                    # id still refuses, so a forged alias cannot be reported as settled.
+                    # Recovery aimed at THIS local id refuses BEFORE touching the record:
+                    # a caller asking about one skill must not block a content-committed
+                    # transaction (or a forged alias) on its way out. A bulk read
+                    # (local_id=None) closes only the unusable record so every other
+                    # skill stays readable.
+                    if local_id is not None:
+                        raise
                     logger.warning(
                         "could not recover skill transaction %s", transaction.operation_id
                     )
@@ -1430,8 +1434,6 @@ class ManagedSkillStorage:
                         )
                     except Exception:
                         pass
-                    if local_id is not None:
-                        raise
 
     # -- unpull: remove the managed copy, keep the link ------------------------------
 
