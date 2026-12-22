@@ -83,6 +83,16 @@ def _init_repo(path: Path) -> Path:
     return path
 
 
+def _init_push_repo(tmp_path: Path, name: str) -> Path:
+    bare = tmp_path / f"{name}-remote.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+    repo = _init_repo(tmp_path / name)
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    return repo
+
+
 def test_secret_filename_classification() -> None:
     for blocked in (
         ".env",
@@ -274,6 +284,80 @@ def test_blocks_unpushed_commit_on_git_push_even_if_removed_later(tmp_path: Path
     assert "train.py:1" in refusal
     assert secret not in refusal
     assert "git push" in refusal
+
+
+def test_push_releases_multiline_vendor_keyword_using_commit_context(tmp_path: Path) -> None:
+    """Push scans added lines with context from the outgoing commit's file."""
+    repo = _init_push_repo(tmp_path, "push_keyword_context")
+    source = (
+        "def f():\n"
+        "    return call(\n"
+        "        old,\n"
+        "        rk_" + "sec1=" + "local_" + "x,\n"
+        "    )\n"
+    )
+    (repo / "app.py").write_text(source, encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "add multiline keyword")
+
+    assert check_git_secret_leak("git push origin main", cwd=str(repo)) is None
+
+
+def test_push_still_blocks_real_vendor_token_with_commit_context(tmp_path: Path) -> None:
+    """Commit context must not release an actual credential literal."""
+    repo = _init_push_repo(tmp_path, "push_real_token")
+    secret = "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    (repo / "app.py").write_text('KEY = "' + secret + '"\n', encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "add real token")
+
+    hit = check_git_secret_leak("git push origin main", cwd=str(repo))
+    assert hit is not None
+    assert "app.py:1" in hit[0]
+    assert secret not in hit[0]
+
+
+def test_push_uses_outgoing_commit_context_when_file_changes_later(tmp_path: Path) -> None:
+    """A later commit closing a call must not change the earlier commit's context."""
+    repo = _init_push_repo(tmp_path, "push_later_change")
+    (repo / "app.py").write_text(
+        "def f():\n"
+        "    return call(\n"
+        "        old,\n"
+        "        rk_" + "sec1=" + "local_" + "x,\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "add multiline keyword")
+
+    (repo / "app.py").write_text(
+        "def f():\n    return call()\n# moved keyword\nmode = 1\n", encoding="utf-8"
+    )
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "close call")
+
+    assert check_git_secret_leak("git push origin main", cwd=str(repo)) is None
+
+
+def test_push_keeps_earlier_violation_when_later_commit_opens_call(tmp_path: Path) -> None:
+    """A later commit's open call cannot release an earlier non-call assignment."""
+    repo = _init_push_repo(tmp_path, "push_later_open_call")
+    (repo / "app.py").write_text(
+        "if enabled:\n    rk_" + "sec1=" + "local_" + "x,\n", encoding="utf-8"
+    )
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "add non-call assignment")
+
+    (repo / "app.py").write_text(
+        "return call(\n    rk_" + "sec1=" + "local_" + "x,\n)\n", encoding="utf-8"
+    )
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "move keyword into open call")
+
+    hit = check_git_secret_leak("git push origin main", cwd=str(repo))
+    assert hit is not None
+    assert "app.py:2" in hit[0]
 
 
 def test_resolves_dash_c_cd_compound_and_inline_git_add(tmp_path: Path) -> None:
