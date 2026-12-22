@@ -77,7 +77,9 @@ from local_operator.resume import ResumeNotFound, resume_dir
 # docstring states why it must stay that way): read here so a resumed
 # conversation's gate starts in the mode its human left it in. Aliased so the
 # call site reads as a policy question rather than a bare ``read_override``.
-from local_operator.session.approval_policy import may_inherit_local_auto
+from local_operator.session.approval_policy import (
+    may_inherit_local_auto,
+)
 from local_operator.session.approval_policy import (
     read_override as read_approval_override,
 )
@@ -3079,11 +3081,32 @@ def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
     return _projects_fingerprint_for_registry(hooks.project_registry)
 
 
-def _refresh_knowledge_freshness(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
+async def _read_skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
+    """:func:`_skills_fingerprint` on a worker thread, over a snapshot of its inputs.
+
+    The provider runs before EVERY model call, and the walk is a stat per skill
+    plus a realpath per root and the managed root's read lock. That is under a
+    millisecond on an idle disk and unbounded on a busy one, where it held the
+    session's loop (and every viewer attached to it) for the whole walk.
+    """
+    return await asyncio.to_thread(
+        _skills_fingerprint_for_roots,
+        tuple(getattr(hooks, "skill_roots", ()) or ()),
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+    )
+
+
+def _refresh_knowledge_freshness(
+    hooks: _KnowledgeHooks,
+    read: tuple[tuple[object, ...] | None] | None = None,
+) -> tuple[object, ...] | None:
     """Re-open the frozen knowledge block when the skill tree changed under it.
 
     Returns the fingerprint it computed, so the caller can record it once the
-    block has actually been rendered.
+    block has actually been rendered. ``read`` is a 1-tuple holding a fingerprint
+    the caller already has for this render (``(None,)`` is "it could not tell",
+    which is an answer); without it the tree is walked here.
 
     WHY THE FREEZE IS THE THING TO BREAK
     -----------------------------------
@@ -3100,7 +3123,7 @@ def _refresh_knowledge_freshness(hooks: _KnowledgeHooks) -> tuple[object, ...] |
     invalidation and the next render inherits yesterday's directory instead of an
     empty one.
     """
-    fingerprint = _skills_fingerprint(hooks)
+    fingerprint = _skills_fingerprint(hooks) if read is None else read[0]
     if fingerprint is None or hooks.knowledge_fingerprint is None:
         return fingerprint
     if fingerprint == hooks.knowledge_fingerprint:
@@ -4897,6 +4920,7 @@ async def _select_knowledge_block(
     cwd: str | None = None,
     task_id: str | None = None,
     peer_query: str | None = None,
+    skills_read: tuple[tuple[object, ...] | None] | None = None,
 ) -> str:
     """Reuse routing within a task, refresh for a new task or compaction row.
 
@@ -4926,7 +4950,7 @@ async def _select_knowledge_block(
     # provider (``_frozen_knowledge_query``) because the provider decides whether a
     # query is even handed over, and invalidating after that decision would re-render
     # the block with nothing selected.
-    fingerprint = _refresh_knowledge_freshness(hooks)
+    fingerprint = _refresh_knowledge_freshness(hooks, skills_read)
     # Harvest before the freeze: an answer for THIS task needs to break it, but
     # an answer for a superseded task isn't part of the prompt we're building.
     arrived_in_turn = _harvest_classification(hooks, task_id=task_id)
@@ -5380,6 +5404,10 @@ def _make_system_blocks_provider(
 
     async def provider(model_label: str = "") -> list[str]:
         nonlocal cached_key, cached_blocks, identity_name, indexed_user, user_task_id
+        # FIRST, before any session state is read: this is a suspension point,
+        # and everything below is decided against one consistent moment. One walk
+        # serves both freshness checks of this render (here and in the select).
+        skills_read = (await _read_skills_fingerprint(hooks),)
         # notify is wired only after Session construction. The factory's warm
         # roster lacks its door; inventory reconciliation cannot repair block
         # zero. Ask the owning Session, never infer from host type or a stub.
@@ -5443,7 +5471,7 @@ def _make_system_blocks_provider(
         # ``query=""``, so invalidating the freeze inside the callee (where it is also
         # checked, for direct callers) would arrive too late to re-derive the query and
         # the block would re-render with nothing selected.
-        _refresh_knowledge_freshness(hooks)
+        _refresh_knowledge_freshness(hooks, skills_read)
         unchanged = (
             hooks.frozen_block is not None
             and hooks.frozen_task_id == task_id
@@ -5468,6 +5496,7 @@ def _make_system_blocks_provider(
                 cwd=cwd,
                 task_id=task_id,
                 peer_query=peer[1] if peer is not None else None,
+                skills_read=skills_read,
             )
         except Exception:  # noqa: BLE001 — never break the turn
             knowledge_block = ""

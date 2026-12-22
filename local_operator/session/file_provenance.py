@@ -440,9 +440,49 @@ def _private_write(path: Path, data: dict[str, Any]) -> None:
     _write_private_json_durable(path, data)
 
 
+def _walked_identity(path: Path) -> list[int] | None:
+    """``[dev, ino]`` of a directory reached through no link at all, or ``None``.
+
+    The proof :func:`_directory_identity` needs, in one pass: every component
+    from ``/`` down is opened relative to its parent with ``O_NOFOLLOW`` and
+    ``O_DIRECTORY``, so a link, a non-directory or a component swapped mid-walk
+    cannot be crossed. Anything that is not a plain success (a link, a missing
+    component, a platform without the flags) is ``None``: the scoped helpers
+    below own every other verdict.
+    """
+    nofollow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
+    parts = Path(os.path.abspath(path)).parts
+    if not nofollow or not directory or os.open not in os.supports_dir_fd or parts[:1] != ("/",):
+        return None
+    flags = os.O_RDONLY | nofollow | directory | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open("/", flags)
+        try:
+            for part in parts[1:]:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    return [info.st_dev, info.st_ino]
+
+
 def _directory_identity(path: Path) -> list[int]:
+    """``[dev, ino]`` of ``path``, refused when any component is a link.
+
+    Asked three times per tool call on the session's loop (the assistant row,
+    the call and its completion each freeze their origin). The scoped helpers
+    check containment twice around their own walk, about 120 filesystem calls
+    for a home-directory path, so the plain case is answered by one walk first.
+    """
     from local_operator.network import files, sync
 
+    walked = _walked_identity(path)
+    if walked is not None:
+        return walked
     scope = files._read_scope(Path(path.anchor), path, "file_provenance")
     fd = sync.open_directory(scope, scope.relative_in(path), "file_provenance")
     try:

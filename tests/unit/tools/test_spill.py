@@ -1141,3 +1141,46 @@ def test_document_trailer_is_kept_not_dropped(context: ToolContext) -> None:
     parsed, end = json.JSONDecoder().raw_decode(body.lstrip("\ufeff"))
     assert end < len(body)
     assert parsed["assessment_id"] == "ra_1"
+
+
+def test_a_write_at_the_ceiling_reads_only_the_sidecars_it_has_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store lives AT its ceiling, so every write evicts. It used to parse
+    every entry's sidecar to do it: thousands of file reads per oversized result."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "200000")
+    store = spill.SpillStore()
+    hours_ago = time.time() - 6 * 3600
+    for index in range(40):
+        meta = store.write(f"{index:05d}" * 1000, session_id="mine")
+        assert meta is not None
+        # Even this session's own entries stop being protected with age.
+        os.utime(store._meta_path(meta.digest), (hours_ago + index, hours_ago + index))
+    read: list[str] = []
+    real = spill.SpillStore._load_meta
+
+    def counting(self: spill.SpillStore, digest: str) -> Any:
+        read.append(digest)
+        return real(self, digest)
+
+    monkeypatch.setattr(spill.SpillStore, "_load_meta", counting)
+    newest = store.write("n" * 5000, session_id="mine")
+    assert newest is not None and store.total_bytes() <= 200_000
+    assert read == [], f"{len(read)} sidecars parsed to evict entries far past the grace window"
+
+
+def test_eviction_still_spares_this_sessions_recent_entries_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner still decides inside the window: an OLDER own entry outlives a newer foreign one."""
+    monkeypatch.setenv(spill.SPILL_MAX_BYTES_ENV, "10000")
+    store = spill.SpillStore()
+    now = time.time()
+    own = store.write("a" * 4000, session_id="mine")
+    foreign = store.write("b" * 4000, session_id="other")
+    assert own is not None and foreign is not None
+    os.utime(store._meta_path(own.digest), (now - 600, now - 600))
+    os.utime(store._meta_path(foreign.digest), (now - 60, now - 60))
+    assert store.write("c" * 4000, session_id="mine") is not None
+    assert store.stat(own.digest) is not None
+    assert store.stat(foreign.digest) is None

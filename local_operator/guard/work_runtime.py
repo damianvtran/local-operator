@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime as _dt
+import functools
 import hashlib
 import json
 import logging
@@ -755,8 +756,23 @@ _BUFFERS: dict[tuple[str, str], WorkSessionBuffer] = {}
 _SESSION_TEAMS: dict[tuple[str, str], str] = {}
 
 
+@functools.lru_cache(maxsize=64)
+def _resolved_root(config_dir: str) -> str:
+    """The canonical spelling of an ABSOLUTE config root, resolved once.
+
+    Every key below is built several times per tool call, on the loop, and
+    ``resolve`` is an ``lstat`` per path component. The answer is only an
+    in-memory key for this process's own root, so pinning the first one is also
+    what keeps a session's buffers reachable if a link above it is repointed.
+    """
+    return str(Path(config_dir).resolve())
+
+
 def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
-    return (str(Path(config_dir).resolve()), session_id)
+    text = str(config_dir)
+    # A relative root means something else after a chdir, so it is never pinned.
+    root = _resolved_root(text) if os.path.isabs(text) else str(Path(text).resolve())
+    return (root, session_id)
 
 
 def set_session_team(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
