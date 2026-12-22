@@ -70,11 +70,11 @@ env -i HOME="$ISO" LOCAL_OPERATOR_CONFIG_DIR="$ISO/.local-operator" \
   .venv/bin/python -m pytest tests/unit/test_delivery_guidance.py -n 0 -q
 ```
 
-Run targeted tests, not the full suite locally. A full local unit run measured
-40–55 min under fleet load (~108 test-minutes serial, 82.3% in `tests/unit/tui`;
-`tests/durations.json` is the sharder's input). Use `make test-affected`
-(`scripts/affected_tests.py`) and post `## Targeted test evidence`; see "Scoping
-the inner loop" for which local commands still narrow. PR push CI runs the fast
+Name the test files that cover the code you changed and run them in one process,
+as above; the full suite is CI's. A full local unit run measured 40–55 min under
+fleet load (~108 test-minutes serial). If you
+cannot tell which, use `make test-affected`
+(`scripts/affected_tests.py`). Post `## Targeted test evidence`. PR push CI runs the fast
 `guards` slice, not the unit matrix. Use the required risk-tiered, labeled-PR
 `Merge gate (full suite)` once rounds are clean and the head is final. For the
 actual tiers, 6-hourly/nightly main cadence and release-commit treatment, see
@@ -699,31 +699,27 @@ points in the last 20 min gives ~82 min), so read it as "~84 min projected, and 
 least the 60 min it actually ran" rather than a measured total — and **20 minutes for
 two TUI files alone at `-n 6`**; `tests/durations.json` carries 16,477 call-phase
 seconds of it, **67.5% of that total under `tests/unit/tui`** (11,115 s) since the
-2026-09-28 refresh (#1720; before it, the same figures read 12,663 s / 77.2% /
-9,775 s). (The 82.3% in
-the Environment section above is a share of a different total — 108 test-minutes —
-and quoting one total with the other's percentage is how a number stops being
-evidence.) Prefer the scoped inner loop above, and remember that the scoped `test`
+2026-09-28 refresh (#1720). Prefer the scoped inner loop above, and remember that the scoped `test`
 job narrows for nothing on this tree today.
 
-**To wait for heavy work, take the heavy-job slot (#4104); never loop on
-`pgrep -f <pattern>`, which matches its own command line** (twice on 2026-11-17 a
-waiter matched itself forever and read as a heavy job in another lane's check). No CLI
-waiter exists yet: the `bash` tool takes the slot itself for a heavy command
-(`pytest -n N`, JS builds, `tsc`/`vue-tsc` and `typecheck` scripts, native iOS
-builds: `xcodebuild`, `expo run:ios`/`prebuild`, `pod install`, `eas build --local`;
+**Run heavy work plainly in the `bash` tool, which queues it (#4104); never loop on
+`pgrep -f <pattern>`, which matches its own command line** (`[p]ytest` too, when a
+later literal in the line has the text; twice on 2026-11-17 a waiter matched itself forever).
+Heavy means `pytest -n N`, JS builds, `tsc`/`vue-tsc` and `typecheck` scripts, native iOS
+builds (`xcodebuild`, `expo run:ios`/`prebuild`, `pod install`, `eas build --local`);
 not mypy/pyright, nor `xcodebuild -version`/`-list`, `pod --version`, `expo start`; `expo run:ios` keeps its slot while Metro runs
-unless `--no-bundler`), queues up to 15 min and names the holder. A serial `python -m
+unless `--no-bundler`. A call that has to wait returns a QUEUED job that keeps its
+place, starts by itself and delivers its result: do other work, never re-run it.
+A heavy run that fits in 1024 MB can start beside a large job: pass
+`memory_mb=1024` (enforced; on a light command it only adds the queue). A serial `python -m
 pytest` of targeted FILES or node ids takes no slot while its effective xdist
-workers (command line over `PYTEST_ADDOPTS` over addopts) are 0-2, so it never
-queues behind a held one; this repo's addopts say `-n auto`, so pass `-n 0`.
+workers (command line over `PYTEST_ADDOPTS` over addopts) are 0-2; this repo's
+addopts say `-n auto`, so pass `-n 0`.
 More workers, a directory or whole-suite pytest (`-k` or not: collection
 imports the tree) and `affected_tests.py --run/--evidence` take the slot.
-Otherwise check `lop services status` once (it names the holder without
-waiting), or take a specific run's exact pid once and wait with a bounded `kill -0 <pid>` loop. Never wait on any
-`pgrep -f` pattern for test or heavy names: the waiter's shell, its `timeout`
-wrapper and the parent `bash -c` all carry the text, and `[p]ytest` still matches
-a later literal in that same command line.
+In a script, wrap only the heavy step in `lop services heavy run -- <cmd>`: it
+holds the slot, for everyone, until it exits. `lop services status` names the holders. To wait for one
+run, take its exact pid once and use a bounded `kill -0 <pid>` loop.
 
 **A local run now reports on itself, so silence is no longer ambiguous.** With
 `LOCAL_OPERATOR_SHARD_STALL_SECONDS` absent (i.e. anywhere but the CI shard job),
