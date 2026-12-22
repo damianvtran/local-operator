@@ -8315,34 +8315,50 @@ def _refuse_unsafe_windows_installer(kind: InstallKind) -> None:
     )
 
 
-def replace_running_windows_install(
-    root: Path, *, version: str, on_output: Callable[[str], None] | None = None
-) -> None:
+def replace_running_windows_install(root: Path, *, version: str, quiet: bool = False) -> None:
     """The in-place uv-tool install on Windows; raises unless ``root`` ends up working.
 
     A plain ``uv tool install --force`` cannot replace the environment it was started
     from there and breaks it trying: see :mod:`local_operator.windows_install`. Every
-    in-place uv route has to come through here on Windows.
+    in-place uv route has to come through here on Windows, so the lock and the busy
+    check are taken here too and not left to each of them.
+
+    ``quiet`` is for callers that own the screen or have none: uv's words are kept back
+    and end up in the error instead.
     """
     from local_operator import windows_install
+
+    said: list[str] = []
 
     def check(environment: Path) -> str:
         report = _verify_in_place_install(environment)
         return "" if report.ok else _format_health_failure(report)
 
-    windows_install.replace_running_install(
-        root,
-        version=version,
-        stable_root=stable_root(),
-        attempts=[
-            installer_invocation(InstallKind.UV_TOOL, version=version)[0],
-            rescue_installer_invocation(InstallKind.UV_TOOL, version=version)[0],
-        ],
-        install=lambda argv, env: install_transaction.run_installer(
-            argv, env=env, on_output=on_output, candidate=False
-        ),
-        check=check,
-    )
+    def install(argv: list[str], env: dict[str, str]) -> int:
+        return install_transaction.run_installer(
+            argv, env=env, on_output=said.append if quiet else None, candidate=False
+        )
+
+    try:
+        with install_transaction.transaction(stable_root(), operation="replace running install"):
+            _admit_install()
+            windows_install.replace_running_install(
+                root,
+                version=version,
+                stable_root=stable_root(),
+                attempts=[
+                    installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+                    rescue_installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+                ],
+                install=install,
+                check=check,
+                admit=_admit_install,
+            )
+    except UpdateError as exc:
+        tail = " ".join("".join(said[-1:]).split())[-600:]
+        if not tail:
+            raise
+        raise UpdateError(f"{exc}\nInstaller output: {tail}") from exc
 
 
 def _run_installer(argv: list[str], *, executable: str | None = None) -> int:
@@ -8641,6 +8657,7 @@ def perform_upgrade(
     on_prune: Callable[["PrunePlan"], None] | None = None,
     on_promoted: Callable[[Path], None] | None = None,
     team_signing_prompt: bool = False,
+    quiet: bool = False,
 ) -> str:
     """Run the detected installer. Returns ``target`` (this process cannot re-read it).
 
@@ -8776,7 +8793,7 @@ def perform_upgrade(
             try:
                 root = Path(prefix) if prefix is not None else Path(sys.prefix)
                 if detected is InstallKind.UV_TOOL and procstate.is_windows():
-                    replace_running_windows_install(root, version=target)
+                    replace_running_windows_install(root, version=target, quiet=quiet)
                     code, health_report = 0, None  # it raised if either was bad
                 else:
                     code = _run_installer(argv, executable=image)
@@ -12125,6 +12142,14 @@ def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> No
         logger.debug("daemon census for the in-place advice failed", exc_info=True)
         return
     if not (serve_behind or supervised_behind):
+        return
+    if procstate.is_windows():
+        # The shared sentence sends people to ``lop install migrate``, which refuses here.
+        print(
+            "Services that were already running still use the previous version. Close and "
+            "reopen the app, and stop and start `lop serve`, to move them to the new one.",
+            file=sys.stderr,
+        )
         return
     from local_operator.i18n.keys import cli_update_daemons as _k
     from local_operator.i18n.text import tr

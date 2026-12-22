@@ -1,10 +1,9 @@
 """``lop update`` on Windows: the install lock, and replacing a ``lop`` that is running.
 
-The update runs from the environment it replaces, so these tests do too: a small
+The update runs from the environment it replaces, so the native tests do too: a small
 ``local-operator`` made here is installed by the real ``uv``, offline, and updates itself
-through the real code. Only on Windows does a running file resist being replaced, so the
-native job (``xplat-probe-windows``) is the proof; elsewhere this shows the same moves
-work with nothing in their way.
+through the real code. The native job (``xplat-probe-windows``) runs those. Being killed
+or interrupted at EVERY step is tried on an install of plain files, on any platform.
 """
 
 from __future__ import annotations
@@ -14,11 +13,13 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +30,9 @@ from local_operator import procstate, update, windows_install
 
 WINDOWS = procstate.is_windows()
 CHECKOUT = Path(__file__).resolve().parents[2]
-needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="needs the uv command")
+native = pytest.mark.skipif(
+    not WINDOWS or shutil.which("uv") is None, reason="replaces a running lop.exe with uv"
+)
 
 #: The stand-in for lop. ``update`` runs the real replacement from inside its own
 #: environment and then imports a module it had not needed yet.
@@ -39,18 +42,19 @@ VERSION = "@"
 
 def main():
     from importlib import metadata
-    sys.path.append(os.environ["LOP_CHECKOUT"])
     from local_operator.windows_install import release_launcher
     metadata.version("local-operator")  # opens lop.exe, as an import in the real one may
     release_launcher()  # what cli.main does first
     metadata.version("local-operator")
-    if sys.argv[1] == "version":
+    if sys.argv[1] == "--version":
         print(VERSION)
     elif sys.argv[1] == "wait":
         print("ready", flush=True)
         sys.stdin.read()
     elif sys.argv[1] == "update":
         update(json.loads(sys.argv[2]))
+    else:
+        sys.exit("unknown command")
 
 def update(case):
     from pathlib import Path
@@ -63,7 +67,10 @@ def update(case):
             (root / "half").mkdir(parents=True)
             (root / "half" / "new.txt").write_text("left by the installer")
             return 2
-        return subprocess.run(argv, env=env).returncode
+        child = subprocess.Popen(argv, env=env)
+        if len(calls) > 1 and os.environ.get("LOP_KILL") == "uv":
+            os._exit(9)  # and uv goes on without us
+        return child.wait()
 
     def check(environment):
         if len(calls) > 1 and case["second"] == "unhealthy":
@@ -75,13 +82,32 @@ def update(case):
         windows_install.replace_running_install(
             root, version=case["version"], stable_root=Path(case["stable"]),
             attempts=[[*case["uv"], "local-operator==" + case["version"]]],
-            install=install, check=check,
+            install=install, check=check, admit=lambda: None,
         )
         error = ""
     except install_transaction.InstallTransactionError as exc:
         error = str(exc)
     from lop_app import late
     print(json.dumps({"error": error, "late": late.VERSION, "calls": len(calls)}))
+"""
+
+
+#: Runs in every Python started here. ``LOP_KILL=text:2`` ends the process right before
+#: its second rename to a path with that text in it, as a kill or a power cut would.
+_KILLER = """
+import os
+text, _, count = os.environ.get("LOP_KILL", "").rpartition(":")
+if text:
+    seen = []
+    def dying(real):
+        def wrapper(source, target, *rest, **options):
+            if text in os.fspath(target).replace(os.sep, "/"):
+                seen.append(target)
+                if len(seen) == int(count):
+                    os._exit(9)
+            return real(source, target, *rest, **options)
+        return wrapper
+    os.rename, os.replace = dying(os.rename), dying(os.replace)
 """
 
 
@@ -92,7 +118,8 @@ def _wheel(folder: Path, version: str) -> None:
         "lop_app/late.py": f'VERSION = "{version}"\n',
         f"{info}/METADATA": f"Metadata-Version: 2.1\nName: local-operator\nVersion: {version}\n",
         f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-        f"{info}/entry_points.txt": "[console_scripts]\nlop = lop_app:main\n",
+        f"{info}/entry_points.txt": "[console_scripts]\n"
+        "lop = lop_app:main\nlocal-operator = lop_app:main\n",
     }
     record = "".join(
         f"{name},sha256={_digest(text)},{len(text.encode())}\n" for name, text in files.items()
@@ -118,18 +145,21 @@ class Machine:
         wheels.mkdir()
         for version in ("1", "2"):
             _wheel(wheels, version)
+        (base / "sitecustomize.py").write_text(_KILLER)
+        self.base = base
         self.env = {
             **os.environ,
+            "PATH": os.pathsep.join((str(self.bin), os.environ["PATH"])),
             "UV_TOOL_DIR": str(self.tools),
             "UV_TOOL_BIN_DIR": str(self.bin),
             "UV_CACHE_DIR": str(base / "cache"),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "LOP_CHECKOUT": str(CHECKOUT),
+            "PYTHONPATH": os.pathsep.join((str(base), str(CHECKOUT))),
         }
         self.uv = ["uv", "tool", "install", "--force", "--offline", "--no-index"]
         self.uv += ["--python", sys.executable, "--find-links", str(wheels)]
         subprocess.run([*self.uv, "local-operator==1"], env=self.env, check=True)
-        self.lop = self.bin / ("lop.exe" if WINDOWS else "lop")
+        self.lop = self.bin / "lop.exe"
 
     def run(self, *arguments: str) -> str:
         done = subprocess.run(
@@ -147,6 +177,31 @@ class Machine:
         }
         return json.loads(self.run("update", json.dumps(case)).splitlines()[-1])
 
+    def killed_update(self, kill: str, *, second: str = "works") -> None:
+        case = {"version": "2", "second": second, "uv": self.uv, "stable": str(self.stable)}
+        done = subprocess.run(
+            [str(self.lop), "update", json.dumps(case)],
+            env={**self.env, "LOP_KILL": kill},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 9, f"was not killed: {done.stdout}{done.stderr}"
+
+    def typed(self, shell: str, kill: str = "") -> subprocess.CompletedProcess[str]:
+        """What a person sees who types ``lop --version`` and nothing else."""
+        git = Path(os.environ.get("ProgramFiles", "C:/Program Files"), "Git/bin/bash.exe")
+        argv = {
+            "cmd": ["cmd", "/d", "/c", "lop --version"],
+            "powershell": ["powershell", "-NoProfile", "-Command", "lop --version"],
+            "git-bash": [str(git), "-c", "lop --version"],
+        }[shell]
+        env = {**self.env, "LOP_KILL": kill}
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+
+    def stand_ins(self) -> list[str]:
+        return sorted(path.name for path in self.bin.iterdir() if path.suffix != ".exe")
+
     def files(self) -> dict[str, bytes]:
         found = {
             path.relative_to(self.root).as_posix(): path.read_bytes()
@@ -161,16 +216,16 @@ def machine(tmp_path: Path) -> Machine:
     return Machine(tmp_path)
 
 
-@needs_uv
+@native
 def test_a_running_lop_replaces_itself(machine: Machine) -> None:
     outcome = machine.update()
     assert outcome["error"] == ""
-    assert machine.run("version") == "2"
+    assert machine.run("--version") == "2"
     # The process that did it still runs the old code, so it must finish on the old code.
     assert outcome["late"] == "1"
 
 
-@needs_uv
+@native
 def test_other_running_copies_do_not_stop_it(machine: Machine) -> None:
     """The case that wrecked the install before: something else is running from it."""
     other = subprocess.Popen(
@@ -180,7 +235,7 @@ def test_other_running_copies_do_not_stop_it(machine: Machine) -> None:
         assert other.stdout is not None and other.stdout.readline().strip() == b"ready"
         assert machine.update()["error"] == ""
         assert other.poll() is None
-        assert machine.run("version") == "2"
+        assert machine.run("--version") == "2"
     finally:
         other.communicate(b"", timeout=30)
     # The first update's files are gone once nothing runs them, so they cannot pile up.
@@ -188,7 +243,7 @@ def test_other_running_copies_do_not_stop_it(machine: Machine) -> None:
     assert len(list((machine.stable / windows_install.WORK_DIRNAME).iterdir())) == 1
 
 
-@needs_uv
+@native
 @pytest.mark.parametrize(
     "case, calls",
     [
@@ -208,12 +263,372 @@ def test_a_failed_update_leaves_the_old_version_working(
 ) -> None:
     before = machine.files()
     outcome = machine.update(**case)
-    assert machine.run("version") == "1"
+    assert machine.run("--version") == "1"
     assert machine.files() == before
     assert outcome["calls"] == calls and outcome["late"] == "1"
     # The way out has to be complete: what to close, and exactly what to type.
     assert "Close every lop window and background service" in outcome["error"]
     assert windows_install.manual_command(case.get("version", "2")) in outcome["error"]
+
+
+@native
+@pytest.mark.parametrize(
+    "shell, kill, second, version",
+    [
+        pytest.param("cmd", "old/env:1", "works", "1", id="launchers-moved"),
+        pytest.param("powershell", "old/env/:3", "works", "1", id="moving-the-environment"),
+        pytest.param("git-bash", "uv", "works", "1", id="uv-still-running"),
+        pytest.param("cmd", "tools/local-operator:1", "breaks", "1", id="putting-back"),
+        pytest.param("cmd", "/machine/bin/lop.exe:1", "works", "2", id="new-version-ready"),
+    ],
+)
+def test_typing_lop_after_a_kill_repairs_it(
+    tmp_path: Path, shell: str, kill: str, second: str, version: str
+) -> None:
+    (tmp_path / "machine").mkdir()
+    machine = Machine(tmp_path / "machine")
+    # Someone standing in a folder: it cannot be renamed, so its entries go one by one.
+    folder = machine.root / "Lib" if kill.startswith("old/env/") else machine.base
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "input()"], cwd=folder, stdin=subprocess.PIPE
+    )
+    try:
+        machine.killed_update(kill, second=second)
+        assert not machine.lop.exists() and "lop.cmd" in machine.stand_ins()
+        done = machine.typed(shell)
+    finally:
+        bystander.communicate(b"\n", timeout=30)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.split() == [version], done.stderr
+    assert machine.stand_ins() == []
+    assert machine.update()["error"] == "" and machine.run("--version") == "2"
+
+
+@native
+def test_a_repair_that_is_killed_can_be_typed_again(machine: Machine) -> None:
+    machine.killed_update("uv")
+    assert machine.typed("cmd", kill="tools/local-operator:1").returncode == 9
+    assert machine.typed("cmd").stdout.split() == ["1"]
+    assert machine.stand_ins() == []
+
+
+@native
+@pytest.mark.parametrize("stand_in_works", [True, False])
+def test_the_installer_script_repairs_an_interrupted_update(
+    machine: Machine, stand_in_works: bool
+) -> None:
+    """It stopped at uv's "Invalid environment" and "Executables already exist"."""
+    machine.killed_update("swap.json:2")
+    if not stand_in_works:
+        shutil.rmtree(machine.stable)
+    settings = machine.base / "uv.toml"
+    wheels = json.dumps((machine.base / "wheels").as_posix())
+    settings.write_text(f"no-index = true\noffline = true\nfind-links = [{wheels}]\n")
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        + [str(CHECKOUT / "scripts/install.ps1")],
+        env={
+            **machine.env,
+            "UV_CONFIG_FILE": str(settings),
+            "LOCAL_OPERATOR_PYTHON": sys.executable,
+        },
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert machine.typed("cmd").stdout.split() == ["2"]
+
+
+def test_the_recovery_code_needs_nothing_else_of_lop(tmp_path: Path) -> None:
+    """A module missing from its list would show only after somebody's update was killed."""
+    attempt = tmp_path / "stable/swap/abc"
+    windows_install._copy_code(attempt / "code")
+    script = (
+        "import importlib, sys; sys.path.insert(0, sys.argv[1]);"
+        "from local_operator import windows_install as w;"
+        "[importlib.import_module('local_operator.' + n[:-3].replace('/', '.'))"
+        " for n in w._RECOVERY_CODE]"
+    )
+    folder = str(attempt / "code")
+    subprocess.run([sys.executable, "-I", "-c", script, folder], check=True, timeout=60)
+    done = subprocess.run(
+        [sys.executable, folder, str(tmp_path), "lop"], capture_output=True, timeout=60
+    )
+    # Nothing to settle, so it goes straight on to the lop.exe that is not there.
+    assert b"FileNotFoundError" in done.stderr and b"ModuleNotFound" not in done.stderr
+
+
+class Killed(BaseException):
+    """The process is gone: nothing it was about to do happens, cleaning up included."""
+
+
+class PlainInstall:
+    """An installed lop made of small files that all say which version they belong to."""
+
+    ENVIRONMENT = ("Scripts/python.exe", "Scripts/lop.exe", "Lib/a/one.py", "Lib/a/two.py")
+    ENVIRONMENT += ("Lib/b/three.pyd", "pyvenv.cfg")
+    LAUNCHERS = ("lop.exe", "local-operator.exe")
+
+    def __init__(self, base: Path, monkeypatch: pytest.MonkeyPatch, *, busy: bool) -> None:
+        self.base, self.monkeypatch = base, monkeypatch
+        self.root, self.bin = base / "tools/local-operator", base / "bin"
+        self.stable = base / "stable"
+        #: Windows refuses to rename a folder with a running file in it.
+        self.busy = busy
+        self.installs = 0
+        self.second_install_fails = False
+        self.on_step: Any = lambda: None
+        self._install(self.root, self.bin, "1")
+        monkeypatch.setattr(os, "fsync", lambda _fd: None)  # only slow here
+        monkeypatch.setattr(update, "_STABLE_ROOT", str(self.stable))
+        monkeypatch.setattr(update, "_admit_install", lambda: None)
+        monkeypatch.setattr(tx, "run_installer", self._run_installer)
+        monkeypatch.setattr(
+            update,
+            "_verify_in_place_install",
+            lambda root: SimpleNamespace(ok=self._version_in(root) is not None),
+        )
+
+    def _install(self, root: Path, launchers: Path, version: str) -> None:
+        for path in [*(root / name for name in self.ENVIRONMENT)] + [
+            launchers / name for name in self.LAUNCHERS
+        ]:
+            self.on_step()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(version)
+        rows = ", ".join(
+            f'{{ name = "{name[:-4]}", install-path = "{(launchers / name).as_posix()}" }}'
+            for name in self.LAUNCHERS
+        )
+        (root / "uv-receipt.toml").write_text(f"[tool]\nentrypoints = [{rows}]\n")
+
+    def _run_installer(self, _argv: list[str], *, env: dict[str, str], **_: Any) -> int:
+        self.installs += 1
+        fails = self.installs == 2 and self.second_install_fails
+        where = Path(env["UV_TOOL_DIR"], "local-operator"), Path(env["UV_TOOL_BIN_DIR"])
+        if fails:
+            (where[0] / "Lib/a").mkdir(parents=True)
+            (where[0] / "Lib/a/one.py").write_text("2")
+            return 2
+        self._install(*where, "2")
+        return 0
+
+    def _version_in(self, root: Path) -> str | None:
+        found = {
+            p.relative_to(root).as_posix(): p.read_text()
+            for p in root.rglob("*.*")
+            if p.is_file() and p.name != "uv-receipt.toml"
+        }
+        versions = set(found.values())
+        whole = set(found) == set(self.ENVIRONMENT) and len(versions) == 1
+        return versions.pop() if whole and (root / "uv-receipt.toml").is_file() else None
+
+    def version(self) -> str | None:
+        """The version whose every file is in place, or ``None``."""
+        version = self._version_in(self.root)
+        launchers = {p.name: p.read_text() for p in self.bin.glob("*.exe")}
+        return version if launchers == dict.fromkeys(self.LAUNCHERS, version) else None
+
+    def assert_typing_lop_finds_something_that_works(self) -> None:
+        environment = self._version_in(self.root)
+        for name in self.LAUNCHERS:
+            launcher = self.bin / name
+            if launcher.exists():
+                assert launcher.read_text() == environment, f"{name} without its environment"
+            else:
+                assert launcher.with_suffix(".cmd").is_file(), f"nothing answers to {name}"
+                (attempt,) = (self.stable / "swap").iterdir()
+                assert self._version_in(attempt / "new/tools/local-operator") == "2"
+                assert (attempt / "code/__main__.py").is_file()
+
+    def steps(self, before: Any = lambda: None, after: Any = lambda: None) -> Any:
+        """Call ``before`` and ``after`` around every change to the disk."""
+        patches = self.monkeypatch.context()
+        context = patches.__enter__()
+        for name in ("rename", "replace", "unlink", "rmdir", "mkdir"):
+            real = getattr(os, name)
+
+            def wrapper(path: Any, *rest: Any, _real: Any = real, **options: Any) -> Any:
+                before()
+                if self.busy and _real is rename and any(Path(path).rglob("python.exe")):
+                    raise PermissionError(13, "a file in it is running", str(path))
+                done = _real(path, *rest, **options)
+                after()
+                return done
+
+            context.setattr(os, name, wrapper)
+        return patches
+
+    def update(self) -> None:
+        self.installs = 0
+        update.replace_running_windows_install(self.root, version="2")
+
+    def type_lop(self) -> None:
+        """What ``lop.cmd`` runs. ``lop.exe`` itself cannot, being a text file here."""
+        if all((self.bin / name).exists() for name in self.LAUNCHERS):
+            return
+        attempts = list((self.stable / "swap").iterdir())
+        with self.monkeypatch.context() as patch:
+            patch.setattr(
+                windows_install.subprocess, "Popen", lambda *_: SimpleNamespace(wait=lambda: 0)
+            )
+            arguments = [str(self.bin), "lop", "--version"]
+            assert windows_install.recover(attempts[0], arguments) == 0
+
+    def killed(self, at: int, action: Any) -> bool:
+        """Run ``action`` and end the process before its step ``at``, if it gets there."""
+        left = at
+
+        def step() -> None:
+            nonlocal left
+            left -= 1
+            if left <= 0:
+                raise Killed
+
+        self.on_step = step
+        patches = self.steps(before=step)
+        try:
+            action()
+        except Killed:
+            return True
+        except update.UpdateError:
+            assert self.second_install_fails
+        finally:
+            self.on_step = lambda: None
+            patches.__exit__(None, None, None)
+        return False
+
+
+rename = os.rename
+swaps = pytest.mark.parametrize(
+    "busy, fails",
+    [
+        pytest.param(True, False, id="lop-is-running"),
+        pytest.param(False, False, id="whole-folders-move"),
+        pytest.param(True, True, id="and-the-install-fails"),
+    ],
+)
+
+
+@swaps
+def test_a_kill_at_any_step_leaves_a_lop_that_repairs_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool, fails: bool
+) -> None:
+    """Including kills of the repair itself, each a step further than the one before."""
+    at = 0
+    for at in range(1, 1000):
+        install = PlainInstall(tmp_path / str(at), monkeypatch, busy=busy)
+        install.second_install_fails = fails
+        if not install.killed(at, install.update):
+            break
+        install.assert_typing_lop_finds_something_that_works()
+        again = 1
+        while install.killed(again, install.type_lop):
+            install.assert_typing_lop_finds_something_that_works()
+            again += 1
+        assert install.version() in ("1", "2"), f"killed at step {at}"
+        install.second_install_fails = False
+        install.update()
+        assert install.version() == "2", f"cannot update after a kill at step {at}"
+        assert not [p for p in install.bin.iterdir() if p.suffix not in (".exe", ".tmp")]
+    assert 30 < at < 999
+
+
+@swaps
+def test_ctrl_c_at_any_step_loses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool, fails: bool
+) -> None:
+    """It lost whichever file had moved but was not yet noted down, and said nothing."""
+    at = 0
+    for at in range(1, 1000):
+        install = PlainInstall(tmp_path / str(at), monkeypatch, busy=busy)
+        install.second_install_fails = fails
+        taken = 0
+
+        def step() -> None:
+            nonlocal taken
+            taken += 1
+            if taken in (at, at + 1):  # pressed twice, as people do
+                signal.raise_signal(signal.SIGINT)
+
+        patches = install.steps(after=step)
+        try:
+            install.update()
+        except (KeyboardInterrupt, update.UpdateError):
+            pass
+        finally:
+            patches.__exit__(None, None, None)
+        assert install.version() in ("1", "2"), f"Ctrl-C at step {at}"
+        if taken < at:
+            break
+    assert 20 < at < 999
+
+
+def test_a_session_that_became_busy_meanwhile_stops_the_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mesh update asked once, let go of the lock, and moved files minutes later."""
+    install = PlainInstall(tmp_path, monkeypatch, busy=True)
+    answers = iter(["", "a session is working"])
+
+    def admit() -> None:
+        busy = next(answers)
+        if busy:
+            raise update.UpdateError(busy)
+
+    monkeypatch.setattr(update, "_admit_install", admit)
+    with pytest.raises(update.UpdateError, match="a session is working"):
+        install.update()
+    assert install.version() == "1"
+    assert list((install.stable / "swap").iterdir()) == []
+
+
+@pytest.mark.skipif(not WINDOWS, reason="elsewhere a mesh update has generations")
+def test_a_mesh_update_leaves_the_files_to_whoever_holds_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_elsewhere: subprocess.Popen[bytes]
+) -> None:
+    """Two updates at once took each other's files apart."""
+    from local_operator.network import meshupdate
+
+    ran: list[Any] = []
+    monkeypatch.setattr(update, "_STABLE_ROOT", str(tmp_path / "root"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(update, "_admit_install", lambda: None)
+    monkeypatch.setattr(windows_install, "replace_running_install", lambda *a, **k: ran.append(a))
+    monkeypatch.setattr(tx, "run_installer", lambda *a, **k: ran.append(a))
+    with pytest.raises(tx.LockBusy):
+        meshupdate._install_classic("9.9.9", runner=None, update_mod=update)
+    assert ran == []
+
+
+@pytest.mark.skipif(not WINDOWS, reason="POSIX runs installers by the PATH it searched")
+def test_a_uv_in_the_current_folder_is_not_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows looks there first, so a cloned repository could take over an update."""
+    planted = Path(os.environ["SystemRoot"], "System32/hostname.exe")
+    shutil.copy(planted, tmp_path / "uv.exe")
+    monkeypatch.chdir(tmp_path)
+    said: list[str] = []
+    assert tx.run_installer(["uv", "--version"], on_output=said.append, candidate=False) == 0
+    assert "".join(said).startswith("uv ")
+
+
+def test_a_program_is_only_ever_found_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here, there = tmp_path / "here", tmp_path / "there"
+    for folder in (here, there):
+        folder.mkdir()
+        shutil.copy(sys.executable, folder / "tool.exe")
+        (folder / "tool.exe").chmod(0o755)
+    monkeypatch.chdir(here)
+    for entries in (["."], [""], []):
+        monkeypatch.setenv("PATH", os.pathsep.join(entries))
+        assert procstate.program_on_path("tool.exe") is None
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(there)]))
+    assert procstate.program_on_path("tool.exe") == str(there / "tool.exe")
 
 
 @pytest.mark.skipif(not WINDOWS, reason="elsewhere uv may replace a running install directly")

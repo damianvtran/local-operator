@@ -238,7 +238,8 @@ class Journal:
         if path.parent.is_symlink() or path.is_symlink():
             _refuse()
         store._write_private_json(path, row)
-        with path.open("rb") as stream:
+        # Writable, though nothing is written: Windows syncs no other kind of handle.
+        with path.open("r+b") as stream:
             os.fsync(stream.fileno())
         store.sync_renamed_entry(path.parent)
         if _read(path, LIMIT) != row:

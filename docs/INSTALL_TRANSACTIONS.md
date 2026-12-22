@@ -57,8 +57,13 @@ no busy session in the configured and locally discoverable session namespaces.
 Missing/unreadable/incompletely parsed records fail closed; a wedged busy record
 is not idle. There is no force bypass.
 On Windows, which has no generations, a uv-tool install is tried in a separate
-directory first; then the running files are renamed aside, the install repeated in
-place, and the old files renamed back if anything fails (`windows_install.py`). pip and
+folder first. Then the running files are renamed aside, the install is repeated in
+place, and the old files are renamed back if anything fails (`windows_install.py`).
+The install lock is held throughout, by every route, and the busy check is repeated
+right before the first move. If the process is killed partway, `lop.cmd` stands where
+`lop.exe` was: typing `lop` runs it, and it finishes or undoes the update and then runs
+the command. A plain `lop` script does the same in Git Bash, which does not look for
+`.cmd` files. `scripts/install.ps1` starts with the same repair. pip and
 pipx have no such way back there, so `lop update` prints the command to run instead.
 This census is **not** an exclusion protocol for a session becoming busy after
 it is sampled, nor a promise to discover an unregistered arbitrary profile.

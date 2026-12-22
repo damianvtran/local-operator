@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from local_operator.path_lists import split_path_list
 from local_operator.skills.discovery import (
     Skill,
     diagnose_missing_skill,
@@ -123,7 +124,7 @@ def _ecosystem_roots(home: Path) -> list[Path]:
     if raw is None:
         candidates = [home / subdir for subdir in _ECOSYSTEM_SKILL_SUBDIRS]
     else:
-        candidates = [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+        candidates = split_path_list(raw)
     return [candidate for candidate in candidates if candidate.is_dir()]
 
 

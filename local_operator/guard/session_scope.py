@@ -344,7 +344,7 @@ def _atomic_write_binding(
             os.replace(tmp_path, session_dir / WORK_SCOPE_FILENAME)
             if dir_fd >= 0:
                 os.fsync(dir_fd)
-            else:
+            elif os.name != "nt":  # no folder syncs there; it is already replaced
                 sync_fd = os.open(str(session_dir), os.O_RDONLY)
                 try:
                     os.fsync(sync_fd)

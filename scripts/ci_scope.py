@@ -168,6 +168,11 @@ WINDOWS_TEST_PATHS = frozenset(
         "tests/unit/session/test_deep_search.py",
         "tests/unit/test_windows_native_paths.py",
         "tests/unit/test_windows_posix_calls.py",
+        "tests/unit/test_windows_install.py",
+        "tests/unit/test_update.py",
+        "tests/unit/network/test_finite_journal.py",
+        "tests/unit/server/test_desktop_skill_writes.py",
+        "tests/unit/tools/test_skill_tool.py",
         # The receiver's native Windows step (`Verify the Team Bridge receiver's
         # Windows arm`): a test-only change to it must still reach Windows.
         "tests/unit/team_bridge/test_connector_platforms.py",
@@ -318,6 +323,23 @@ WINDOWS_PYTHON_FILES: frozenset[str] = frozenset(
         "local_operator/procstate.py",
         "local_operator/sqlite_file_identity.py",
         "local_operator/session/deep_search.py",
+        # The native step replaces a real running install with these.
+        "local_operator/install_transaction.py",
+        "local_operator/update.py",
+        "local_operator/windows_install.py",
+        "scripts/install.ps1",
+        # Windows branches of their own that the native step runs.
+        "local_operator/ecosystem_instructions.py",
+        "local_operator/guard/ask_diagnosis.py",
+        "local_operator/guard/session_scope.py",
+        "local_operator/heavy_scope.py",
+        "local_operator/monitors/parked.py",
+        "local_operator/notifications/remote_attention.py",
+        "local_operator/path_lists.py",
+        "local_operator/session/compression.py",
+        "local_operator/session/runtime/park_pressure.py",
+        "local_operator/skills/api.py",
+        "local_operator/tui/network_cli.py",
     }
 )
 

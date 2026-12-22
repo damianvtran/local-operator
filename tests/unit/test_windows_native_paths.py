@@ -136,10 +136,12 @@ def test_ecosystem_instructions_are_read_byte_for_byte(tmp_path: Path) -> None:
     assert ecosystem_instructions._read_bounded(path) == ("one\r\ntwo\x1athree\n", False)
 
 
-def test_a_path_list_setting_takes_absolute_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("home", [False, True], ids=["absolute", "from-home"])
+@pytest.mark.parametrize("separator", [os.pathsep, ":"], ids=["platform", "documented"])
+def test_a_path_list_setting_takes_every_documented_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str, home: bool
 ) -> None:
-    """Splitting on ``:`` cut ``C:\\...`` in two, so neither override ever matched."""
+    """``C:\\...`` was cut in two, and the fix for that lost ``~/one.md:~/two.md``."""
     from local_operator import ecosystem_instructions
     from local_operator.guard import ask_diagnosis
     from local_operator.skills import api
@@ -150,14 +152,39 @@ def test_a_path_list_setting_takes_absolute_paths(
         path.write_text("x", encoding="utf-8")
     for path in roots:
         path.mkdir()
-    monkeypatch.setenv(
-        ecosystem_instructions.ECOSYSTEM_INSTRUCTIONS_ENV, os.pathsep.join(map(str, files))
-    )
-    monkeypatch.setenv(api._EXTRA_ROOTS_ENV, os.pathsep.join(map(str, roots)))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    def spelled(paths: list[Path]) -> str:
+        return separator.join(f"~/{path.name}" if home else str(path) for path in paths)
+
+    monkeypatch.setenv(ecosystem_instructions.ECOSYSTEM_INSTRUCTIONS_ENV, spelled(files))
+    monkeypatch.setenv(api._EXTRA_ROOTS_ENV, spelled(roots))
     assert ecosystem_instructions.ecosystem_instruction_files() == files
     assert ask_diagnosis._ecosystem_instruction_targets(tmp_path) == files
     assert api._ecosystem_roots(tmp_path) == roots
     assert ask_diagnosis._installed_skill_roots(tmp_path, tmp_path)[-2:] == roots
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("/a:/b", ["/a", "/b"]),
+        (r"C:\a;D:\b", [r"C:\a", r"D:\b"]),
+        (r"C:\a:D:\b", [r"C:\a", r"D:\b"]),
+        ("C:/a:/b:D:/c", ["C:/a", "/b", "D:/c"]),
+        ("C:\\", ["C:\\"]),
+        (r"\\?\C:\a;\\host\share:c", [r"\\?\C:\a", r"\\host\share", "c"]),
+        (" ;;: ", []),
+    ],
+)
+def test_only_a_drive_letter_keeps_its_colon_on_windows(
+    monkeypatch: pytest.MonkeyPatch, text: str, parts: list[str]
+) -> None:
+    from local_operator import path_lists
+
+    monkeypatch.setattr(procstate, "is_windows", lambda: True)
+    assert path_lists.split_path_list(text) == [Path(part) for part in parts]
 
 
 def test_writers_racing_for_one_file_all_land(tmp_path: Path) -> None:
@@ -227,6 +254,48 @@ def test_a_renamed_file_is_synced_or_the_platform_has_no_way_to(tmp_path: Path) 
     if not WINDOWS:
         with pytest.raises(OSError):
             store.sync_renamed_entry(tmp_path / "missing")
+
+
+def test_a_finished_write_is_not_reported_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows syncs no folder and no read-only file; each raised or gave up in silence."""
+    from local_operator.guard import session_scope
+    from local_operator.session import compression
+
+    session = tmp_path / "sessions" / ("a" * 12)
+    session.mkdir(parents=True)
+    session_scope._atomic_write_binding(tmp_path, session.name, {"scope": "x"})
+    synced: list[int] = []
+    monkeypatch.setattr(compression, "_fsync_fd", lambda fd: synced.append(os.fsync(fd) or 1))
+    path = session / "archive"
+    path.write_bytes(b"x")
+    compression._fsync_file(path)
+    assert synced == [1]
+
+
+@pytest.mark.skipif(not WINDOWS, reason="elsewhere directory descriptors do this")
+def test_a_skill_is_read_without_following_a_link_or_being_swapped(tmp_path: Path) -> None:
+    """Editing a skill crashed here; what makes it work must not weaken the check."""
+    from local_operator.hub_sync import skill_adoption
+
+    junction = getattr(__import__("_winapi"), "CreateJunction")
+    outside, skill = tmp_path / "outside", tmp_path / "skill"
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"not ours")
+    (skill / "scripts").mkdir(parents=True)
+    (skill / "SKILL.md").write_bytes(b"a\r\n")
+    (skill / "scripts" / "run.py").write_bytes(b"b")
+    entries = {entry.path: entry.data for entry in skill_adoption.read_tree(skill).entries}
+    assert entries == {"SKILL.md": b"a\r\n", "scripts/run.py": b"b"}
+    with skill_adoption._open_folder(skill), pytest.raises(PermissionError):
+        skill.rename(tmp_path / "moved")
+    junction(str(outside), str(skill / "scripts" / "linked"))
+    with pytest.raises(skill_adoption.AdoptionError):
+        skill_adoption.read_tree(skill)
+    junction(str(outside), str(tmp_path / "root"))
+    with pytest.raises(skill_adoption.AdoptionError):
+        skill_adoption.read_tree(tmp_path / "root")
 
 
 def test_what_windows_cannot_do_is_refused_in_words(tmp_path: Path) -> None:

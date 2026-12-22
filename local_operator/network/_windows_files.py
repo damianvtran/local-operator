@@ -181,6 +181,27 @@ def _leaf_fd(
         raise
 
 
+@contextmanager
+def held_directory(path: Path) -> Iterator[None]:
+    """Hold ``path``, a real folder and no link, so it can't be replaced meanwhile.
+
+    What a caller opens inside by path is then inside. Its parents are trusted, or held
+    by the caller.
+    """
+    if not valid_component(path.name):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+    handle = _open(path, directory=True, share_write=True)
+    try:
+        yield
+    finally:
+        _kernel().CloseHandle(handle)
+
+
+def open_file_in_held(path: Path) -> int:
+    """A read-only descriptor for a regular file, no link, in a held folder."""
+    return _leaf_fd(path)
+
+
 def _set_info(fd: int, kind: int, info: Any) -> None:
     import msvcrt
 

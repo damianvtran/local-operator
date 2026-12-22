@@ -1813,7 +1813,8 @@ def _publish(tmp: Path, destination: Path) -> None:
 def _fsync_file(path: Path) -> None:
     """Best-effort durability for a file this module just wrote."""
     try:
-        fd = os.open(os.fspath(path), os.O_RDONLY)
+        # Windows syncs only a writable handle, and the failure is swallowed below.
+        fd = os.open(os.fspath(path), os.O_RDWR if os.name == "nt" else os.O_RDONLY)
     except OSError:
         return
     try:

@@ -66,6 +66,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Windows calls it
     config_dir = home / ".local-operator"
     config_dir.mkdir()
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
@@ -916,6 +917,7 @@ async def test_list_and_create_agree_on_a_moved_profile(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Windows calls it
     config_dir = tmp_path / "moved-profile"
     config_dir.mkdir()
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))

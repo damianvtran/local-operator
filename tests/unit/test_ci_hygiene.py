@@ -3453,6 +3453,20 @@ def test_windows_root_input_only_changes_select_the_native_job(path: str, select
     assert scope.job_plan(flags)["xplat-probe-windows"] == ("run" if selected else "skip")
 
 
+def test_every_file_the_windows_job_runs_starts_it_when_changed() -> None:
+    """The update code's native tests ran there, yet changing them ran nothing."""
+    scope = _scope()
+    named = {
+        token.partition("::")[0]
+        for step in _steps("xplat-probe-windows")
+        for token in str(step.get("run") or "").split()
+        if token.startswith("tests/")
+    }
+    assert named and named <= scope.WINDOWS_TEST_PATHS
+    for path in ("update.py", "windows_install.py", "install_transaction.py", "heavy_scope.py"):
+        assert scope.classify([f"local_operator/{path}"])["windows"], path
+
+
 def test_the_xplat_input_set_covers_what_the_battery_reads() -> None:
     """R4. The two probe legs read more than the battery script itself.
 

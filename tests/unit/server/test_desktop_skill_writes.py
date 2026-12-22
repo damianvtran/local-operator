@@ -54,6 +54,7 @@ async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Windows calls it
     config_dir = home / ".local-operator"
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
     monkeypatch.delenv("LOCAL_OPERATOR_SKILL_EXTRA_ROOTS", raising=False)
@@ -394,7 +395,8 @@ async def test_update_keeps_an_executable_bit_on_scripts(env) -> None:
     )
     assert response.status_code == 200, response.text
     assert script.read_text() == "#!/bin/sh\necho changed\n"
-    assert os.stat(script).st_mode & 0o777 == 0o755
+    if os.name != "nt":  # no such bit there
+        assert os.stat(script).st_mode & 0o777 == 0o755
 
 
 # -- read-only roots --------------------------------------------------------------------

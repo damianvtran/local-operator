@@ -457,17 +457,9 @@ def _install_classic(
         if runner is not None:
             code = runner(argv, dict(os.environ))
         elif procstate.is_windows():
-            captured = _CapturedInstall()
-            try:
-                update_mod.replace_running_windows_install(
-                    root, version=version, on_output=captured._remember_output
-                )
-            except update_mod.UpdateError as exc:
-                if captured.output:
-                    raise update_mod.UpdateError(
-                        f"{exc} — installer output: {captured.output}"
-                    ) from exc
-                raise
+            # Takes the install lock and asks again whether a session is busy: the
+            # admission above was released before this ran.
+            update_mod.replace_running_windows_install(root, version=version, quiet=True)
             code = 0
         else:
             # Capture, where ``_run_installer_env`` inherits stdio (QA Q-3):

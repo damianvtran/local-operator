@@ -29,8 +29,9 @@ that is what the short baseline in the test is for, with the reason written down
 LIMITS, so nobody reads a clean run as more than it is. It sees names, not
 behaviour: a call that exists on Windows and does something else there
 (``os.kill(pid, 0)`` terminates) is out of scope, as is anything reached through a
-variable holding the module. Functions handed around by string are treated as
-unreferenced, which reports them.
+variable holding the module, ``signal.Signals.SIGKILL`` and
+``importlib.import_module("fcntl")`` (the package has neither). Functions handed around
+by string are treated as unreferenced, which reports them.
 
 Usage:
     .venv/bin/python scripts/windows_posix_calls.py   # every unguarded use

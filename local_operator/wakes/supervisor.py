@@ -1239,7 +1239,9 @@ async def _reap_probe(proc: Any) -> None:
     """SIGKILL the probe's own process group and collect it.
 
     The wait is shielded: on the cancellation path a second cancel arriving
-    mid-wait must not leave a zombie (or a still-running tool call) behind.
+    mid-wait must not leave a zombie (or a still-running tool call) behind. It is also
+    bounded on Windows: there it ends only once every holder of the probe's output has
+    gone, and a grandchild whose parent exited is no longer in the tree that was killed.
     """
     if procstate.is_windows():
         if not procstate.terminate_process_tree(proc.pid, force=True):
@@ -1251,7 +1253,11 @@ async def _reap_probe(proc: Any) -> None:
         except OSError:
             pass
     try:
-        await asyncio.shield(proc.wait())
+        if procstate.is_windows():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=10.0)
+        else:
+            await asyncio.shield(proc.wait())
     except asyncio.CancelledError:
         pass
 

@@ -21,7 +21,9 @@ from scripts import windows_posix_calls as scanner
 
 _LINUX = "Linux only (systemd, cgroups, /proc, inotify); its probe or caller refuses first"
 _MACOS = "macOS only (launchd, disclaimed spawns, the signed key agent)"
-_DIR_FD = "confined by directory descriptors; the entry point refuses without them"
+#: Followed by the line in that same file that refuses. A test looks for it, because a row
+#: once claimed a refusal that did not exist and hid a crash.
+_REFUSED = "refused first by: "
 _UNIX_SOCKET = "Unix-socket daemon; the platform check that starts it refuses on Windows"
 _GENERATION = "records of a generation; install_into_generation refuses on Windows first"
 _HANDLED = "the broad handler around it is the guard: no such module, use the default"
@@ -44,30 +46,44 @@ BASELINE: dict[str, tuple[str, str]] = {
     "browser_bridge/node_host.py": ("os.fchmod signal.SIGHUP", _LINUX),
     "browser_bridge/preview_origin.py": (
         "os.O_DIRECTORY*3 os.O_NOFOLLOW*3 os.O_NONBLOCK os.getuid*2",
-        _DIR_FD,
+        _REFUSED + 'raise ValueError("durable preview pin capabilities unavailable")',
     ),
     "escaped_descendants.py": ("os.WNOHANG os.getsid", _CENSUS),
-    "evaluation/evidence/store.py": ("import fcntl", _DIR_FD),
-    "guard/work_scope.py": ("os.O_NOFOLLOW os.fchmod", _DIR_FD),
+    "evaluation/evidence/store.py": (
+        "import fcntl",
+        _REFUSED + '"evidence bundles require POSIX flock and directory descriptors"',
+    ),
+    "guard/work_scope.py": (
+        "os.O_NOFOLLOW os.fchmod",
+        _REFUSED + 'raise OSError("cannot verify handoff root")',
+    ),
     "guardrails/interrupted_worktree_add.py": ("os.killpg", _GUARDRAILS),
     "guardrails/provenance.py": ("os.killpg signal.SIGKILL", _GUARDRAILS),
-    "harness_import/sources/chatgpt.py": ("os.O_NOFOLLOW os.O_NONBLOCK", _DIR_FD),
+    "harness_import/sources/chatgpt.py": (
+        "os.O_NOFOLLOW os.O_NONBLOCK",
+        _REFUSED + 'raise OSError("confined ChatGPT inbox reads are unavailable on this platform")',
+    ),
     "harness_import/sources/claude_project_memory.py": (
         "os.O_DIRECTORY os.O_NOFOLLOW*2 os.O_NONBLOCK",
-        _DIR_FD,
+        _REFUSED + '"Claude project memory omitted: confined file reads are unavailable."',
     ),
-    "harness_import/sources/grokbot.py": ("os.O_NOFOLLOW os.O_NONBLOCK", _DIR_FD),
-    "harness_import/sources/opencode.py": ("os.O_NOFOLLOW os.O_NONBLOCK", _DIR_FD),
-    "harness_import/store.py": ("os.O_NOFOLLOW os.O_NONBLOCK", _DIR_FD),
+    "harness_import/sources/grokbot.py": (
+        "os.O_NOFOLLOW os.O_NONBLOCK",
+        _REFUSED + "and os.open in os.supports_dir_fd",
+    ),
+    "harness_import/sources/opencode.py": (
+        "os.O_NOFOLLOW os.O_NONBLOCK",
+        _REFUSED + 'raise OSError("confined directory operations unavailable")',
+    ),
+    "harness_import/store.py": (
+        "os.O_NOFOLLOW os.O_NONBLOCK",
+        _REFUSED + 'raise OSError("confined agent-file reads are unavailable")',
+    ),
     "heavy_lease.py": ("os.geteuid os.killpg os.sysconf", _LINUX),
     "heavy_scope.py": ("os.O_CLOEXEC*2 os.killpg os.pread*2 select.EPOLLIN signal.SIGKILL", _LINUX),
-    "hub_sync/skill_adoption.py": (
-        "os.O_DIRECTORY*2 os.O_NOFOLLOW*3 os.O_NONBLOCK os.fchmod",
-        _DIR_FD,
-    ),
     "hub_sync/skill_storage.py": (
         "os.O_DIRECTORY os.O_NOFOLLOW*3 os.O_NONBLOCK os.fchmod",
-        _DIR_FD,
+        _REFUSED + 'raise LinkError("projection-unsupported"',
     ),
     "install_transaction.py": ("os.O_DIRECTORY*3 os.O_NOFOLLOW*4 os.getuid*2", _GENERATION),
     "library/session_watch.py": ("select.POLLIN*2 select.poll", _LINUX),
@@ -80,12 +96,21 @@ BASELINE: dict[str, tuple[str, str]] = {
     ),
     "network/file_release_coordinator.py": (
         "import pwd os.O_DIRECTORY*2 os.O_NOFOLLOW*4 os.O_NONBLOCK os.getuid*5",
-        _DIR_FD,
+        _REFUSED + 'raise CoordinatorRefusal("coordinator disabled or unavailable")',
     ),
     "network/linux_prepared_writer.py": ("socket.MSG_DONTWAIT*2", _LINUX),
-    "network/mailqueue.py": ("import fcntl*2 os.fchmod", _DIR_FD),
-    "network/mentioned_file_read.py": ("os.O_NOFOLLOW os.fchmod", _DIR_FD),
-    "network/store.py": ("os.O_DIRECTORY os.O_NOFOLLOW*2 os.O_NONBLOCK", _DIR_FD),
+    "network/mailqueue.py": (
+        "import fcntl*2 os.fchmod",
+        _REFUSED + 'raise MeshRefusal("queue_unsupported", QUEUE_UNSUPPORTED)',
+    ),
+    "network/mentioned_file_read.py": (
+        "os.O_NOFOLLOW os.fchmod",
+        _REFUSED + "store._ensure_private_directory_durable(directory.parent)",
+    ),
+    "network/store.py": (
+        "os.O_DIRECTORY os.O_NOFOLLOW*2 os.O_NONBLOCK",
+        _REFUSED + 'raise OSError("file_device_durability_unavailable")',
+    ),
     "network/tool.py": (
         "os.WEXITSTATUS os.WIFEXITED os.WIFSIGNALED os.WTERMSIG",
         "reached only by the os.waitpid arm; Windows returned with the exit code",
@@ -133,7 +158,11 @@ BASELINE: dict[str, tuple[str, str]] = {
     "session/runtime/standby.py": ("socket.AF_UNIX*2 socket.recv_fds", _UNIX_SOCKET),
     "team_bridge/connector/reap.py": ("os.getuid os.major os.minor signal.SIGKILL", _CENSUS),
     "tools/builtin.py": ("os.killpg", _LINUX),
-    "tools/evidence_tool.py": ("os.O_DIRECTORY os.O_NOFOLLOW", _DIR_FD),
+    "tools/evidence_tool.py": (
+        "os.O_DIRECTORY os.O_NOFOLLOW",
+        _REFUSED
+        + '"this tool is not supported on this platform (it needs directory descriptors, "',
+    ),
     "tools/group_reaper.py": ("import fcntl os.killpg*4 signal.SIGKILL", _CENSUS),
     "tools/scoped_bash.py": ("signal.SIGKILL", _LINUX),
     "tui/images.py": ("import fcntl import termios", _HANDLED),
@@ -174,6 +203,16 @@ def test_no_new_use_of_a_name_windows_does_not_have(surface: scanner.Surface) ->
         "procstate.terminate_process_tree) or refuse with a clear message; update BASELINE "
         "only for a guard the scan cannot follow:\n" + "\n".join(problems)
     )
+
+
+def test_every_refusal_a_row_relies_on_is_really_there() -> None:
+    missing = {
+        path: reason
+        for path, (_uses, reason) in BASELINE.items()
+        if reason.startswith(_REFUSED)
+        and reason.removeprefix(_REFUSED) not in (scanner.PACKAGE / path).read_text("utf-8")
+    }
+    assert not missing
 
 
 _ORIGINAL_WRITER = """

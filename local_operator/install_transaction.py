@@ -30,6 +30,7 @@ from local_operator import procstate
 LOCK_NAME = "install.lock"
 ATTEMPT_NAME = ".install-attempt.json"
 DEFAULT_TIMEOUT_S = 10.0
+INSTALLER_TIMEOUT_S = 1800.0
 
 
 class InstallTransactionError(Exception):
@@ -290,7 +291,13 @@ def _validate_windows_lock(root: Path, fd: int) -> os.stat_result:
         "install lock", path, readable=True
     )
     if refusal is not None:
-        raise InstallTransactionError(f"{refusal}; nothing was changed")
+        from local_operator.windows_install import manual_command
+
+        raise InstallTransactionError(
+            f"{refusal}, so nothing was changed.\n"
+            f"Take that access away from {root} (Properties, Security) and try again, or "
+            f"close every lop window and background service and run:\n  {manual_command('')}"
+        )
     return directory
 
 
@@ -1496,7 +1503,7 @@ def run_installer(
     *,
     env: dict[str, str] | None = None,
     executable: str | None = None,
-    timeout: float = 1800.0,
+    timeout: float = INSTALLER_TIMEOUT_S,
     on_output: Callable[[str], None] | None = None,
     candidate: bool = True,
 ) -> int:
@@ -1511,6 +1518,10 @@ def run_installer(
     """
     from local_operator.tools import group_reaper
 
+    if executable is None and procstate.is_windows():
+        executable = procstate.program_on_path(argv[0])
+        if executable is None:
+            raise InstallTransactionError(f"{argv[0]} is not on PATH")
     process: subprocess.Popen[bytes] | None = None
     # A file avoids both pipe backpressure and unbounded in-memory capture.
     # Read only the bounded tail (up to 64 KiB) after reaping so verbose
