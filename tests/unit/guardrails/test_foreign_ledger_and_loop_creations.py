@@ -992,6 +992,137 @@ def test_real_worktree_or_repo_literally_named_dot_worktrees_stays_protected(hom
     )
 
 
+#: Not one of these is an encoding ``write_records`` produces: a REAL rounded
+#: from a wide value, TEXT the INTEGER column cannot convert, and a BLOB that
+#: is not a canonical wide integer.
+DAMAGED_STATS = [
+    pytest.param(1.6582292655021697e19, "real", id="real"),
+    pytest.param("not-a-stat", "text", id="text"),
+    pytest.param(b"\x00\xff", "blob", id="blob"),
+]
+
+
+def _damage(home: Path, path: str, column: str, value: object, stored_as: str) -> None:
+    conn = sqlite3.connect(prov.ledger_path(home / ".local-operator"))
+    try:
+        with conn:
+            conn.execute(f"UPDATE created SET {column} = ? WHERE path = ?", (value, path))
+        kinds = conn.execute(f"SELECT typeof({column}) FROM created WHERE path = ?", (path,))
+        assert set(kinds) == {(stored_as,)}
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("value", "stored_as"), DAMAGED_STATS)
+def test_damaged_stamp_keeps_a_foreign_worktree_held_by_its_gitfile(
+    home: Path, value: object, stored_as: str
+) -> None:
+    """Review M1, PR #5604: a damaged ``stamp`` must not void a good ``dev``/``ino``.
+
+    The worktree's intact ``.git`` companion still proves its generation, so
+    another session's delete inside it stays HIGH.
+    """
+    repo = _repo_with_worktrees(home)
+    _run(home, "git worktree add -q -b feat/first .worktrees/first main", sid=OTHER, cwd=repo)
+    wt = repo / ".worktrees" / "first"
+    (wt / "sub").mkdir()
+    real_wt = os.path.realpath(wt)
+    _damage(home, real_wt, "stamp", value, stored_as)
+    state = home / ".local-operator"
+
+    def answers() -> tuple[Risk, str | None, list[str]]:
+        foreign = prov.ForeignCreations(SID, state_root=state)
+        try:
+            hit = foreign.foreign_under(str(wt.parent), strict=True)
+        finally:
+            foreign.close()
+        verdict = _verdict(home, f"rm -rf {wt / 'sub'}")
+        if verdict.risk is Risk.HIGH:
+            assert f"created by another session ({OTHER}" in verdict.targets[0].reason
+        creators = prov.recorded_creators(real_wt, state_root=state, worktree_generation=True)
+        return verdict.risk, hit and hit.owner, creators
+
+    assert answers() == (Risk.HIGH, OTHER, [OTHER])
+    # Only the companion holds it: with that damaged too, nothing proves the
+    # row's generation, and it is refused as any mismatched companion is.
+    _damage(home, os.path.join(real_wt, ".git"), "stamp", value, stored_as)
+    assert answers() == (Risk.LOW, None, [])
+
+
+@pytest.mark.parametrize(("value", "stored_as"), DAMAGED_STATS)
+def test_damaged_stamp_grants_ownership_only_through_the_gitfile_witness(
+    home: Path, value: object, stored_as: str
+) -> None:
+    """A stamp read as ``None`` never accepts what the damaged value refused.
+
+    The directory keeps its inode throughout, which is what a reused inode
+    looks like to the ledger: only the ``.git`` file tells the generations
+    apart, with the companion row and, without one, by the file's age.
+    """
+    state = home / ".local-operator"
+
+    def owned(path: Path) -> bool:
+        real = os.path.realpath(path)
+        record = prov.owned_record(real, SID, state_root=state)
+        exact = prov.exact_record(real, SID, state_root=state)
+        assert (record is None) == (exact is None)
+        return record is not None
+
+    # No ``.git`` witness at all: a damaged stamp is simply not owned.
+    _run(home, "mkdir ~/plain")
+    assert owned(home / "plain")
+    _damage(home, os.path.realpath(home / "plain"), "stamp", value, stored_as)
+    assert not owned(home / "plain")
+
+    repo = _repo_with_worktrees(home)
+    _run(home, "git worktree add -q -b feat/mine .worktrees/mine main", cwd=repo)
+    wt = repo / ".worktrees" / "mine"
+    real_wt = os.path.realpath(wt)
+    _damage(home, real_wt, "stamp", value, stored_as)
+    assert owned(wt)
+
+    # A later generation at the same path and directory inode writes a new
+    # ``.git``. Neither the companion nor the file's age may vouch for it.
+    pointer = (wt / ".git").read_text()
+    inode = os.stat(wt).st_ino
+    time.sleep(0.02)
+    (wt / ".git").unlink()
+    (wt / ".git").write_text(pointer)
+    assert os.stat(wt).st_ino == inode
+    assert not owned(wt)
+    conn = sqlite3.connect(prov.ledger_path(state))
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM created WHERE path = ? AND kind = ?",
+                (os.path.join(real_wt, ".git"), prov.WORKTREE_GITFILE_KIND),
+            )
+    finally:
+        conn.close()
+    assert not owned(wt)
+
+
+@pytest.mark.parametrize("column", ["dev", "ino"])
+@pytest.mark.parametrize(("value", "stored_as"), DAMAGED_STATS)
+def test_damaged_dev_or_ino_matches_nothing_even_with_a_good_gitfile(
+    home: Path, column: str, value: object, stored_as: str
+) -> None:
+    """The directory's own ``dev``/``ino`` is required before any witness is asked."""
+    repo = _repo_with_worktrees(home)
+    _run(home, "git worktree add -q -b feat/mine .worktrees/mine main", cwd=repo)
+    real_wt = os.path.realpath(repo / ".worktrees" / "mine")
+    state = home / ".local-operator"
+    assert prov.owned_record(real_wt, SID, state_root=state) is not None
+    _damage(home, real_wt, column, value, stored_as)
+    assert prov.owned_record(real_wt, SID, state_root=state) is None
+    assert prov.recorded_creators(real_wt, state_root=state, worktree_generation=True) == []
+    foreign = prov.ForeignCreations(OTHER, state_root=state)
+    try:
+        assert foreign.match([real_wt]) is None
+    finally:
+        foreign.close()
+
+
 def test_gitfile_holds_survives_worktree_ctime_drift_without_gitfile_rows_in_foreign_query(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

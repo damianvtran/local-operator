@@ -78,6 +78,39 @@ def test_incremental_update_after_a_journal_append(tmp_path, monkeypatch) -> Non
     assert LibraryStore(root).revision() > revision
 
 
+def test_a_damaged_checkpoint_inode_rescans_only_its_session(tmp_path, monkeypatch) -> None:
+    root = config_root(monkeypatch, tmp_path)
+    session(root, SESSION, write_rows("w1", 1.0, written(root, "first.txt")))
+    session(root, OTHER, write_rows("w2", 2.0, written(root, "second.txt")))
+    indexer.rebuild_now(root)
+    store = LibraryStore(root)
+    before = store.sessions()
+    damaged = 1.6582292655021697e19  # what a wide ID rounds to in an INTEGER column
+    connection = sqlite3.connect(store.path)
+    with connection:
+        connection.execute(
+            "UPDATE idx_sessions SET sig_inode = ? WHERE session_id = ?", (damaged, SESSION)
+        )
+    connection.close()
+
+    known = store.sessions()
+    assert known[OTHER] == before[OTHER]
+    assert store.session(SESSION) == known[SESSION]
+    signature = {"size": known[SESSION]["sig_size"], "mtime": known[SESSION]["sig_mtime"]}
+    for inode in (before[SESSION]["sig_inode"], int(damaged)):
+        assert not indexer.LibraryIndexer._same_signature(
+            known[SESSION], {**signature, "inode": inode}
+        )
+
+    index = indexer.LibraryIndexer(root)
+    assert index.scan_session(OTHER) is False
+    assert index.scan_session(SESSION) is True
+    healed = store.session(SESSION)
+    assert healed is not None and healed["sig_inode"] == before[SESSION]["sig_inode"]
+    assert index.scan_session(SESSION) is False
+    assert names(root) == {"first.txt", "second.txt"}
+
+
 def test_a_burst_coalesces_into_one_batch(tmp_path, monkeypatch) -> None:
     """The dirty SET, not the event stream: 40 events for one session = one scan."""
     root = config_root(monkeypatch, tmp_path)
