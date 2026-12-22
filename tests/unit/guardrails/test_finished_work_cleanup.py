@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.guardrails import git_launcher
 from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
 from local_operator.guardrails.classify import Risk, classify_bash
@@ -2052,7 +2053,11 @@ def test_m4_network_git_never_reaches_a_credential_helper(
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return "", ""
 
-    def _popen(args: list[str], **kw: Any) -> _Proc:
+    real_popen = subprocess.Popen
+
+    def _popen(args: list[str], **kw: Any) -> Any:
+        if "ls-remote" not in args:  # the launcher's own settings read
+            return real_popen(args, **kw)
         seen["args"], seen["env"] = args, kw.get("env") or {}
         return _Proc()
 
@@ -2305,7 +2310,7 @@ def _ask_typed(home: Path, ask_id: str, question: str, answer: str) -> None:
 
 def test_q_askpass_is_a_real_false_binary() -> None:
     """QA round 2: ``/bin/false`` does not exist on macOS; the askpass must."""
-    askpass = prov._askpass_false()
+    askpass = git_launcher.askpass_false()
     assert os.path.isabs(askpass) and os.access(askpass, os.X_OK), askpass
     assert subprocess.run([askpass], check=False).returncode != 0
 

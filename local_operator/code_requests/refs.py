@@ -680,14 +680,17 @@ def _git_remotes(cwd: str) -> tuple[Remote, ...]:
     if not cwd or not os.path.isdir(cwd):
         return ()
     env = dict(os.environ)
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false", "LC_ALL": "C"})
+    env["LC_ALL"] = "C"
+    # Imported here: the package is heavy, and a session has it loaded already.
+    from local_operator.guardrails import git_launcher
+
     try:
-        proc = subprocess.run(
-            ["git", "-C", cwd, "config", "--get-regexp", r"^remote\..*\.(push)?url$"],
+        proc = git_launcher.run(
+            ["-C", cwd, "config", "--get-regexp", r"^remote\..*\.(push)?url$"],
+            base=env,
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_S,
-            env=env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):

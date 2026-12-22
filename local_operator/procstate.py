@@ -38,6 +38,7 @@ written twice before and got the zombie case right in only one of the two.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -408,6 +409,24 @@ def terminate_process_tree(pid: int, *, force: bool = False) -> bool:
     except OSError:
         return False
     return True
+
+
+def program_on_path(name: str) -> str | None:
+    """The full path of ``name`` from ``PATH``, never from the current folder.
+
+    Windows looks in the current folder BEFORE ``PATH`` for a bare name, and so does
+    ``shutil.which`` there. A cloned repository holding a ``uv.exe`` would then be run by
+    whoever typed a lop command inside it. Relative ``PATH`` entries are skipped for the
+    same reason.
+    """
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip('"')
+        if os.path.isabs(folder):
+            # With a folder in the name, ``which`` looks there and nowhere else.
+            found = shutil.which(os.path.join(folder, name))
+            if found is not None:
+                return found
+    return None
 
 
 def _taskkill_tree(pid: int, *, force: bool) -> bool:  # pragma: no cover - Windows only

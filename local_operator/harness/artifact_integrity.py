@@ -5232,8 +5232,8 @@ def _is_placeholder_secret_value(value: str, line: str, *, label: str = "") -> b
     if not stripped:
         return True
     val_lower = stripped.lower()
-    # Stripe publishable client-side keys (pk_live_/pk_test_) are public by design;
-    # only secret/restricted keys (sk_live_/sk_test_/rk_live_/rk_test_) should block.
+    # Stripe publishable client-side keys (the two prefixes below) are public by
+    # design; only secret/restricted keys should block.
     if val_lower.startswith(("pk_live_", "pk_test_")):
         return True
     # Reject filesystem paths and non-webhook HTTP(S) URLs so allowing `/+=` in
@@ -5380,13 +5380,14 @@ def _run_git_text(cwd: Path, args: Sequence[str], *, timeout_s: float = 2.0) -> 
         if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR"}
     }
     env["GIT_CONFIG_SYSTEM"] = "/dev/null"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = "/bin/false"
+    # Imported here: the package is heavy, and a session has it loaded already.
+    from local_operator.guardrails import git_launcher
+
     try:
-        completed = subprocess.run(
-            ["git", "-c", "core.quotePath=false", *args],
+        completed = git_launcher.run(
+            ["-c", "core.quotePath=false", *args],
             cwd=str(cwd),
-            env=env,
+            base=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
