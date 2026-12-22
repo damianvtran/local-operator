@@ -1677,6 +1677,8 @@ class TestPillar2CStep235PostMutationVerify:
             system_blocks_provider=lambda: ["stable", "env"],
         )
         s_b.set_completion_verification("auto", strategy="deterministic")
+        # A caller-installed cap: only then are the check budgets enforced.
+        s_b.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
         try:
             await s_b.prompt("Update app.py.")
         finally:

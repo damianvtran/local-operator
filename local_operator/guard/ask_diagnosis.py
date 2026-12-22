@@ -429,6 +429,21 @@ _NEGATION_SUPPRESS_RE = re.compile(
     r")"
 )
 
+# The observed negated manual-deploy predicate: an auxiliary negation directly before
+# "require [a] human <manual trigger | approval before deploy>". Group 1 (negation +
+# require) is masked so the predicate cannot match while a later instruction on the
+# same line or wrapped continuation stays discoverable. Not a general negation.
+_NEGATED_REQUIRE_MANUAL_RE = re.compile(
+    r"(?i)\b("
+    r"(?:(?:do|does|did|will|would|can|could|shall|should|must|may|might)\s+not"
+    r"|(?:don|doesn|didn|won|wouldn|couldn|can|shouldn|mustn|shan)'?t"
+    r"|cannot)\s+require\b"
+    r")\s+(?:a\s+)?human\s+"
+    r"(?:(?:to\s+)?(?:deploy|promote|release|trigger|click|attend)\b"
+    r"|(?:approval|sign[- ]?off|confirmation)\s+(?:before|prior to)\s+"
+    r"(?:deploy(?:ing|ment)?|promot(?:ing|ion|e)?|releas(?:ing|e)?|apply(?:ing)?|ship(?:ping)?)\b)"
+)
+
 _LEGITIMATE_HOLD_SUPPRESS_RE = re.compile(
     r"(?i)\b("
     r"destructive|irreversible|delete|deleting|deletion|drop|dropping|truncate|purge|wipe|"
@@ -1447,14 +1462,30 @@ def _matching_rule(lines: Sequence[str], idx: int, item_start: int | None) -> _P
             prefix = before + " " if i == 0 else ""
             suffix = " " + after if i == len(clauses) - 1 else ""
             ctx = prefix + clause + suffix
-            if _NEGATION_SUPPRESS_RE.search(ctx) or _LEGITIMATE_HOLD_SUPPRESS_RE.search(ctx):
+            # Mask only the aux-negated "require ... human ..." deploy predicate so
+            # it cannot fire without hiding a later instruction on the same line.
+            masked = ctx
+            negated_require = _NEGATED_REQUIRE_MANUAL_RE.search(ctx)
+            if negated_require:
+                masked = (
+                    ctx[: negated_require.start(1)]
+                    + " " * len(negated_require.group(1))
+                    + ctx[negated_require.end(1) :]
+                )
+            if _NEGATION_SUPPRESS_RE.search(masked) or _LEGITIMATE_HOLD_SUPPRESS_RE.search(ctx):
                 continue
             # Parent holds apply above, but a nested list item has its own subject.
             start = len(prefix) if item_start == idx else 0
-            if marker := _LIST_ITEM_RE.match(ctx[start:]):
+            if marker := _LIST_ITEM_RE.match(masked[start:]):
                 start += marker.end()
-            masked = ctx
-            if gate := _SCOPED_HUMAN_GATE_RE.match(ctx, start):
+            gate = _SCOPED_HUMAN_GATE_RE.match(masked, start)
+            if gate is None and negated_require:
+                # A conditional review directive after a contrastive comma still
+                # qualifies when a masked negated gate precedes it.
+                contrast = re.search(r",\s+(?:but|yet|however)\s+", masked)
+                if contrast:
+                    gate = _SCOPED_HUMAN_GATE_RE.match(masked, contrast.end())
+            if gate:
                 # The edge of a borrowed line isn't a clause boundary if the
                 # sentence keeps wrapping. Don't silently drop an exclusion or object.
                 clipped_left = (
@@ -1475,7 +1506,7 @@ def _matching_rule(lines: Sequence[str], idx: int, item_start: int | None) -> _P
                     or any(p.match(ctx, command) for r in _POISONING_RULES for p in r.patterns)
                 ):
                     # Preserve line offsets and the original reported excerpt.
-                    masked = ctx[:start] + " " * len(gate[0]) + ctx[gate.end() :]
+                    masked = masked[: gate.start()] + " " * len(gate[0]) + masked[gate.end() :]
             if rule.guarded_trigger is not None:
                 masked = rule.guarded_trigger.sub(lambda m: m[1].ljust(len(m[0])), masked)
             clause = masked[len(prefix) : len(prefix) + len(clause)]

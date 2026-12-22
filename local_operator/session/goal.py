@@ -201,8 +201,8 @@ GOAL_JUDGE_STATES = frozenset(
         "continuing",
         # Verdict ACHIEVED and the goal was marked done.
         "done",
-        # The consecutive-failure breaker or the continuation cap stopped
-        # auto-continuation. The goal stays ACTIVE; only the harness stopped.
+        # The consecutive-failure breaker stopped auto-continuation. The goal
+        # stays ACTIVE; only the harness stopped.
         "stalled",
         # Nothing has run yet (no goal, or a goal nothing has judged).
         "idle",
@@ -488,8 +488,8 @@ class GoalJudgeState:
     """
 
     state: str = "idle"
-    #: Consecutive auto-continuations admitted for THIS goal. Capped by
-    #: ``MAX_GOAL_CONTINUATIONS``.
+    #: Consecutive auto-continuations admitted for THIS goal. A plain growing
+    #: counter for the surfaces to show; nothing stops at any value of it.
     run: int = 0
     verdict: str = ""  # "" | "achieved" | "continue" | "unknown"
     #: Clipped at LOOP_REASON_CHARS where the verdict is parsed.

@@ -2556,6 +2556,20 @@ class _BatchProgress:
     gui_single_action_batch_warn: bool = False
 
 
+def is_executed_work(result: ToolResult) -> bool:
+    """Whether ``result`` is a tool call that really ran, and so moved the run on.
+
+    The progress signal behind every continuation limit. ``__synthetic`` marks a
+    call the loop answered without running it (refused, denied, skipped,
+    malformed). ``todo`` and ``no_reply`` are bookkeeping: a model that only
+    edits its todo list re-arms the todo reminder forever, which is the runaway
+    ``LoopConfig.max_follow_up_continuations`` exists to stop.
+    """
+    return result.tool_name not in ("todo", "no_reply") and not (result.details or {}).get(
+        "__synthetic"
+    )
+
+
 def _is_multi_action_gui_batch(calls: Sequence[ToolCall], results: Sequence[ToolResult]) -> bool:
     """Return True when a GUI step batched >=2 actions or >=2 GUI calls."""
     gui_calls: list[ToolCall] = []
@@ -3864,7 +3878,12 @@ class AgentLoop:
         new_messages: list[AgentMessage] = []
         context.messages.extend(initial_messages)
         has_more_tool_calls = True  # forces the first model call
-        reentries: dict[str, int] = {}  # per-producer outer-loop re-entries
+        # Per-producer outer-loop re-entries with NO work done in between, as
+        # ``(count, work_calls when last charged)``. Consecutive, not a lifetime
+        # total: a run that works for days between messages is healthy, and
+        # cutting it off also discarded the message that arrived.
+        reentries: dict[str, tuple[int, int]] = {}
+        work_calls = 0  # tool calls this run really executed (``is_executed_work``)
         # A reasoning model can spend its ENTIRE output budget thinking and be
         # cut off at ``length`` with nothing visible to show for it — the user
         # then watches minutes of "thinking" end in silence (session f3c058d1:
@@ -5534,6 +5553,7 @@ class AgentLoop:
                             return
                     if assistant.tool_calls:
                         tool_steps += 1
+                        work_calls += sum(map(is_executed_work, tool_results))
                         if _is_gui_tool_step(assistant.tool_calls, tool_results):
                             gui_tool_steps += 1
                     progress = no_progress.observe_batch(
@@ -5852,15 +5872,20 @@ class AgentLoop:
                         if source == "follow-up"
                         else config.max_paused_turn_continuations
                     )
-                    reentries[source] = reentries.get(source, 0) + 1
-                    if reentries[source] > budget:
+                    # Work since THIS producer's own last re-entry starts its
+                    # count again. The mark is per producer, so it cannot be
+                    # consumed by another producer re-entering first.
+                    count, charged_at = reentries.get(source, (0, work_calls))
+                    count = 1 if work_calls > charged_at else count + 1
+                    reentries[source] = (count, work_calls)
+                    if count > budget:
                         # The continuation guard: a producer that never stops
-                        # (messages arriving faster than they are consumed) must
-                        # not re-enter forever. Named as an INVOLUNTARY CUT-OFF
-                        # rather than the bare end it used to be, because a bare
-                        # end reads as a completed answer on every surface.
+                        # while the run gets nothing done must not re-enter
+                        # forever. Named as an INVOLUNTARY CUT-OFF rather than
+                        # the bare end it used to be, because a bare end reads
+                        # as a completed answer on every surface.
                         logger.warning(
-                            "continuation limit (%d) reached for %s; ending run",
+                            "continuation limit (%d) reached for %s with no work done; ending run",
                             budget,
                             source,
                         )

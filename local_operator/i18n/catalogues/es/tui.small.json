@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — hecho",
   "tui.small.goal_panel.judge_absent": "judge: —",
   "tui.small.goal_panel.judge_line": "judge: {words}",
-  "tui.small.goal_panel.judge_run": "ejecución {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "ejecución {run}",
   "tui.small.goal_panel.more_settled_indent": "  … {hidden} más finalizados",
   "tui.small.goal_panel.more_settled": "… {hidden} más finalizados",
   "tui.small.network_panel.relay_checking_indent": "  relé: comprobando…\n",

@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — पूरा",
   "tui.small.goal_panel.judge_absent": "जज: —",
   "tui.small.goal_panel.judge_line": "जज: {words}",
-  "tui.small.goal_panel.judge_run": "रन {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "रन {run}",
   "tui.small.goal_panel.more_settled_indent": "  … {hidden} और पूर्ण",
   "tui.small.goal_panel.more_settled": "… {hidden} और पूर्ण",
   "tui.small.network_panel.relay_checking_indent": "  relay: जाँच हो रही है…\n",

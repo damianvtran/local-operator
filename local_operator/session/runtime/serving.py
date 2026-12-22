@@ -5992,8 +5992,8 @@ class ServingSessionHandle(SessionHandle):
         For a HEADLESS run (``lop exec``), called before its first turn. The
         judge fires at every turn end, including the run's own, so a gate closed
         only at teardown lost the race whenever the verdict came back first. The
-        judge then admitted a continuation, and a CONTINUE chain could spend up
-        to ``MAX_GOAL_CONTINUATIONS`` turns the command never asked for. exec's
+        judge then admitted a continuation, and a CONTINUE chain has no turn
+        limit, so it would spend turns the command never asked for. exec's
         explicit continuation mechanism is ``--loop``, and the judge already
         defers to a running loop, so in exec the judge only RECORDS verdicts.
         A long-lived runtime never calls this and keeps the full chain.

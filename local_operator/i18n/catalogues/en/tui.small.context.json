@@ -378,7 +378,7 @@
   "tui.small.goal_panel.judge_run": {
     "role": "counter fragment",
     "tone": "plain",
-    "note": "Run counter appended to the judge line; both numbers are raw digits with no grouping, matching the pre-slice f-string."
+    "note": "Run counter appended to the judge line; the number is raw digits with no grouping, and there is no total because a goal has no turn limit."
   },
   "tui.small.goal_panel.more_settled_indent": {
     "role": "overflow row",

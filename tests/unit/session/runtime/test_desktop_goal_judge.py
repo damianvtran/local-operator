@@ -34,9 +34,7 @@ from local_operator.harness.types import (
 from local_operator.session.goal import GoalState
 from local_operator.session.goal_judge import (
     GOAL_JUDGE_FAILURES,
-    MAX_GOAL_CONTINUATIONS,
     STALLED_BREAKER_NOTICE,
-    STALLED_CAP_NOTICE,
     goal_continuation_prompt,
 )
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -392,8 +390,8 @@ class GoalDouble(FakeSession):
         self.goal_state = GoalState()
         self.complete_aside_calls: list[str] = []
         #: The judge's answer for the next aside. One field rather than a scripted
-        #: queue: the two arms below stall on their FIRST judge call, so a queue
-        #: would only be carrying a fiction.
+        #: queue: the cell below stalls on its FIRST judge call, so a queue would
+        #: only be carrying a fiction.
         self.verdict = JUDGE_ACHIEVED
         self.runtime_locality = locality  # type: ignore[misc]
 
@@ -599,15 +597,15 @@ async def _drain_notices(handle: ServingSessionHandle) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_stall_reaches_attached_surfaces_once_and_names_the_bound():
+async def test_a_stall_reaches_attached_surfaces_once_and_names_the_breaker():
     """Design round 1, D2: the state was announced nowhere.
 
     A goal whose judge has stopped auto-continuing looked exactly like one that
     is quietly waiting, which is the reading this receipt removes.
 
-    Both arms stall on the FIRST judge call of the run, so no continuation turn
-    is ever admitted — the assertion is about the announcement and not about the
-    prompt queue — and each is reached through the runtime's OWN trigger
+    It stalls on the FIRST judge call of the run, so no continuation turn is ever
+    admitted — the assertion is about the announcement and not about the prompt
+    queue — and it is reached through the runtime's OWN trigger
     (``rearm_goal_judge``, the boot path that drives ``_drive`` without the
     turn-end streak reset).
     """
@@ -633,30 +631,82 @@ async def test_a_stall_reaches_attached_surfaces_once_and_names_the_bound():
     finally:
         await handle.dispose()
 
-    capped = GoalDouble()
-    capped.goal_state.arm("Ship it")
-    # The other bound: the run is already at the cap, so the next readable
-    # CONTINUE is judged and then refused a continuation.
-    capped.goal_state.judge.state = "continuing"
-    capped.goal_state.judge.run = MAX_GOAL_CONTINUATIONS
-    capped.verdict = JUDGE_CONTINUE
-    cap_seen = _capture_notices(capped)
-    handle = _double_handle(capped)
+
+#: Past the old cap of 12. The policy file drives 40; each turn here is a real one.
+LONG_STREAK = 16
+
+
+@pytest.mark.asyncio
+async def test_the_owner_continues_past_the_old_cap_until_achieved(tmp_path):
+    """Real queue, real turns: every CONTINUE verdict is a turn, then ACHIEVED.
+
+    Starts from the record an older build left when it stopped a goal at 12, so
+    this is also the proof that such a session resumes and is not stopped again.
+    """
+    stream = JudgeStream([JUDGE_CONTINUE] * LONG_STREAK + [JUDGE_ACHIEVED])
+    session = make_owner_session(tmp_path / "sess", stream)
+    session.arm_goal("Ship it")
+    session.note_goal_judge(
+        state="stalled", run=12, verdict="continue", reason="stopped after 12 continuations"
+    )
+    handle = make_handle(session)
     try:
-        handle.rearm_goal_judge()
-        await _drain_notices(handle)
-        assert [event.text for event in cap_seen] == [STALLED_CAP_NOTICE]
-        assert capped.goal_judge_state.run == MAX_GOAL_CONTINUATIONS
-        # `{"run": 0}` is exactly the diff `_drive`'s streak reset publishes at
-        # the next turn end (`tests/unit/session/test_goal_judge.py` pins that
-        # shape): the state does NOT move, so the receipt must not repeat.
-        driver = handle._goal_judge_driver()
-        assert driver is not None
-        driver._publish(run=0)
-        await _drain_notices(handle)
-        assert [event.text for event in cap_seen] == [STALLED_CAP_NOTICE]
+        await handle.prompt("keep going", command_id="c1", wait_complete=True)
+        await wait_for(lambda: session.goal_status == "done", timeout=60)
+        assert _user_rows(session).count(goal_continuation_prompt("Ship it")) == LONG_STREAK
+        assert len(stream.judge_calls) == LONG_STREAK + 1
+        assert session.goal_judge is not None
+        assert session.goal_judge["state"] == "done"
+        assert session.goal_judge["run"] == LONG_STREAK
     finally:
         await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_user_stop_ends_a_long_streak_on_the_owner(tmp_path):
+    """The user's own stop, through the owner's real abort, admits nothing more."""
+    stop_at = 14
+
+    class HeldTurnStream(JudgeStream):
+        def __init__(self):
+            super().__init__([JUDGE_CONTINUE] * LONG_STREAK)
+            self.held = asyncio.Event()
+
+        def __call__(self, request, signal=None):
+            events = super().__call__(request, signal)
+            # The user's own turn is call 1, so this holds continuation `stop_at`.
+            hold = self.turn_calls == stop_at + 1 and request.purpose != "aside"
+
+            async def gen():
+                if hold:
+                    self.held.set()
+                    await asyncio.Event().wait()
+                async for event in events:
+                    yield event
+
+            return gen()
+
+    stream = HeldTurnStream()
+    session = make_owner_session(tmp_path / "sess", stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        await handle.prompt("Ship it", command_id="c1", wait_complete=True)
+        await asyncio.wait_for(stream.held.wait(), 60)
+        await handle.abort()
+        driver = handle._goal_judge_driver()
+        assert driver is not None
+        await wait_for(lambda: not driver.in_flight)
+        await asyncio.sleep(0.05)
+        assert session.goal_judge is not None
+        assert session.goal_judge["state"] == "waiting"
+        assert session.goal_judge["run"] == stop_at
+        assert stream.turn_calls == stop_at + 1
+        assert len(stream.judge_calls) == stop_at
+    finally:
+        await handle.dispose()
+        await session.dispose()
 
 
 @pytest.mark.asyncio
