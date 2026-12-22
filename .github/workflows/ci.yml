@@ -1229,6 +1229,12 @@ jobs:
       - uses: pypa/gh-action-pip-audit@v1.1.0
         with:
           inputs: .
+          # CVE-2026-137940: Pillow's ImageMath crashes on INT32_MIN / -1. Every
+          # release has it and none fixes it yet. Not reachable here: nothing in
+          # this repo imports or calls ImageMath. Remove this line as soon as a
+          # fixed Pillow is released.
+          ignore-vulns: |
+            CVE-2026-137940
 
   # Consolidated live-LLM sanity job: runs CLI sanity FIRST against the bare
   # default install (`-e .`), preserving the lean-dependency guard, then installs
