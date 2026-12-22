@@ -3512,25 +3512,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "nonce/PID-validated INSTALLROOT/generation attempt FILE only; unlink refuses directories",
         1,
     ),
-    # Windows' in-place update. Everything is under INSTALLROOT/swap/<attempt> or
-    # ``sys.prefix`` (uv's environment for lop, whose files were all moved to that
-    # attempt first); neither holds a sessions/ directory.
+    # Windows' in-place update. Everything is under INSTALLROOT/swap/<attempt>, in
+    # ``sys.prefix`` (uv's environment for lop), or a launcher FILE beside ``lop.exe``;
+    # none of them holds a sessions/ directory.
     (
         "local_operator/windows_install.py::replace_running_install",
         "shutil.rmtree",
-        "this attempt's own INSTALLROOT/swap/<attempt>, after nothing or everything was put back",
-        2,
-    ),
-    (
-        "local_operator/windows_install.py::_discard_earlier",
-        "<path>.unlink",
-        "an earlier attempt's python.exe FILE under INSTALLROOT/swap; proves it is not running",
-        1,
-    ),
-    (
-        "local_operator/windows_install.py::_discard_earlier",
-        "shutil.rmtree",
-        "an earlier attempt's INSTALLROOT/swap/<attempt>, once nothing runs from it",
+        "this attempt's own INSTALLROOT/swap/<attempt>, before anything of lop was moved there",
         1,
     ),
     (
@@ -3540,15 +3528,33 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         1,
     ),
     (
-        "local_operator/windows_install.py::_set_aside",
-        "shutil.rmtree",
-        "what a failed installer left in uv's environment, after every old file moved out",
+        "local_operator/windows_install.py::_Swap.settle",
+        "<path>.unlink",
+        "FILES: the lop.cmd stand-ins this swap wrote beside lop.exe, and its journal",
+        2,
+    ),
+    (
+        "local_operator/windows_install.py::_discard",
+        "<path>.unlink",
+        "a settled attempt's python.exe FILE under INSTALLROOT/swap; proves it is not running",
         1,
     ),
     (
-        "local_operator/windows_install.py::_remove_empty",
+        "local_operator/windows_install.py::_discard",
+        "shutil.rmtree",
+        "a settled attempt's INSTALLROOT/swap/<attempt>, once nothing runs from it",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_move",
+        "os.rename",
+        "lop's own uv environment and launchers, between their place and INSTALLROOT/swap",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_move",
         "os.rmdir",
-        "emptied folders of uv's environment; rmdir refuses a directory with anything in it",
+        "a folder of that environment just emptied; rmdir refuses one with anything in it",
         1,
     ),
     # The durable update-operation RECORD: an atomic staged-FILE write under the
