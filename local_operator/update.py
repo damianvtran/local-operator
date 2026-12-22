@@ -75,7 +75,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from local_operator import install_transaction, launchd, procstate
-from local_operator.atomic_files import atomic_symlink, atomic_write_bytes
+from local_operator.atomic_files import atomic_symlink, atomic_write_bytes, is_link
 from local_operator.helpers import retention_label
 
 # Re-exported, not defined here: the CLI parser needs this one int to render
@@ -3192,7 +3192,7 @@ def disk_build(root: str | Path | None = None) -> BuildStamp | None:
         return None
     target = current_install_root()
     if target is None:
-        if pointer_path().is_symlink():
+        if is_link(pointer_path()):
             return None
         try:
             target = Path(sys.prefix).resolve()
@@ -3611,7 +3611,7 @@ def _check_promotion(
     # A pointer commit affects future starts, never the immutable trees held by
     # existing runtimes. Keep all ownership/fresh-current/stale-candidate fences
     # below; the mutable installer alone needs the whole-fleet idle admission.
-    if generation.parent.resolve() != generations_dir().resolve() or generation.is_symlink():
+    if generation.parent.resolve() != generations_dir().resolve() or is_link(generation):
         raise UpdateError("candidate does not belong to this install root; nothing was promoted")
     candidate_version = generation_version(generation)
     if target and candidate_version != target:
@@ -3760,7 +3760,7 @@ def _remove_tree(path: Path) -> bool:
 def _remove_tree_unlocked(path: Path) -> bool:
     """The existing removal mechanics; install-owned callers are fenced above."""
     try:
-        present = path.exists() or path.is_symlink()
+        present = path.exists() or is_link(path)
     except (OSError, RuntimeError):
         # ``Path.exists`` reaches ELOOP through ``stat()``, and pathlib raises
         # that as a RuntimeError rather than answering False (measured on 3.12:
@@ -3795,7 +3795,7 @@ def _remove_tree_unlocked(path: Path) -> bool:
         is not the tree.
         """
         try:
-            if candidate.is_symlink():
+            if is_link(candidate):
                 return False
             return candidate.resolve().is_relative_to(root)
         except (OSError, RuntimeError):  # pragma: no cover — gone, or a loop
@@ -3845,7 +3845,7 @@ def _remove_tree_unlocked(path: Path) -> bool:
         shutil.rmtree(path, onexc=_with_write_bits)
     except OSError:
         logger.debug("could not remove %s", path, exc_info=True)
-    if path.exists() or path.is_symlink():
+    if path.exists() or is_link(path):
         # Announced rather than swallowed: every caller's message about this tree
         # (a refusal, a ``removed:`` line) claims it is gone.
         logger.warning("could not remove %s; it is still on disk", path)
@@ -4032,7 +4032,7 @@ def daemon_image() -> Path | None:
     """
     if not _may_name_the_shim():
         return None
-    if not pointer_path().is_symlink():
+    if not is_link(pointer_path()):
         return None
     path = daemon_image_path()
     return path if path.is_file() else None
@@ -4070,7 +4070,7 @@ def ensure_daemon_image(generation: Path | None = None) -> Path | None:
             return None
     elif not _may_name_the_shim():
         return None
-    if not pointer_path().is_symlink():
+    if not is_link(pointer_path()):
         # The shim execs ``current``. With no pointer there is nothing for it to
         # name, and a shim that can only exit 78 is worse than no shim: the
         # installers would render a plist naming a program that is guaranteed to
@@ -4409,7 +4409,7 @@ def _pointer_consumers() -> tuple[Path, ...]:
         return tuple(found)
     for entry in entries:
         try:
-            if not entry.is_symlink():
+            if not is_link(entry):
                 continue
             target = Path(os.readlink(entry))
         except OSError:  # pragma: no cover — vanished under us, nothing to blame it for
@@ -4430,7 +4430,7 @@ def _atomic_symlink(link: Path, target: Path) -> bool:
     """Point ``link`` at ``target`` with a rename, so no reader sees a gap."""
     try:
         link.parent.mkdir(parents=True, exist_ok=True)
-        if link.is_symlink() and os.readlink(link) == str(target):
+        if is_link(link) and os.readlink(link) == str(target):
             return True
         atomic_symlink(link, target, marker="tmp")
         return True
@@ -4550,7 +4550,7 @@ def _rebind_scripts(install_root: Path, source_root: Path) -> tuple[list[Path], 
     rewritten: list[Path] = []
     failed: list[Path] = []
     for entry in sorted(bin_dir.iterdir()):
-        if entry.is_symlink() or not entry.is_file():
+        if is_link(entry) or not entry.is_file():
             continue
         try:
             data = entry.read_bytes()
@@ -6511,7 +6511,7 @@ def prune_generations(
         referenced = referenced.roots
     wanted: set[Path] = set()
     current = current_generation()
-    if current is None and pointer_path().is_symlink():
+    if current is None and is_link(pointer_path()):
         # A pointer that EXISTS and does not resolve: a flip being renamed, or a
         # link left dangling by a deleted generation. Either way this function
         # cannot tell which tree is live, and the answer to "I cannot tell" is
@@ -6521,7 +6521,7 @@ def prune_generations(
             "install pointer %s does not resolve; keeping every generation", pointer_path()
         )
         everything = sorted(
-            (path for path in generations.iterdir() if path.is_dir() and not path.is_symlink()),
+            (path for path in generations.iterdir() if path.is_dir() and not is_link(path)),
             key=lambda path: (path.stat().st_mtime, path.name),
         )
         return PrunePlan(
@@ -6565,7 +6565,7 @@ def prune_generations(
         # and ``_remove_tree`` refuses a symlink by design — but a link is not one
         # of our generations, so it is not a pruning candidate at all (review
         # round 4, R4-1: this is the shape that handed one to the remover).
-        (path for path in generations.iterdir() if path.is_dir() and not path.is_symlink()),
+        (path for path in generations.iterdir() if path.is_dir() and not is_link(path)),
         # SORTED BY NAME, NEVER BY mtime (2026-10-10, QA round 1 on #2173's
         # install flow): the name is ``<stamp>-<token>``, timestamp first, so
         # name order IS creation order — and unlike the directory mtime it
@@ -7592,7 +7592,7 @@ def install_status_command() -> int:
         # legible is the one place that must not blur them. The layout question is
         # answered by the LAYOUT, not by the pointer: the D7 sentence is for a
         # machine that has none.
-        if pointer.is_symlink():
+        if is_link(pointer):
             print(_field("pointer:", f"{pointer} -> (unresolved)"))
         elif generations_dir().is_dir() and any(generations_dir().iterdir()):
             print(_field("pointer:", f"{pointer} -> (absent)"))
@@ -7699,7 +7699,7 @@ def _target_install_root_for_check() -> tuple[Path | None, str | None]:
         return root, None
     pointer = pointer_path()
     has_generations = generations_dir().is_dir() and any(generations_dir().iterdir())
-    if pointer.is_symlink():
+    if is_link(pointer):
         return None, f"current pointer {pointer} is dangling"
     if has_generations:
         return None, f"current pointer {pointer} is missing"
@@ -7774,7 +7774,7 @@ def _validate_rollback_target_name(name: str) -> Path:
         )
     gen_dir = generations_dir().resolve()
     candidate = generations_dir() / name
-    if candidate.is_symlink():
+    if is_link(candidate):
         raise UpdateError(f"refusing symlink generation {name!r}")
     if not candidate.is_dir():
         raise UpdateError(f"generation {name!r} does not exist under {generations_dir()}")
@@ -7809,11 +7809,7 @@ def _select_healthy_rollback_generation(explicit: str | None = None) -> tuple[Pa
     if not generations_dir().is_dir():
         raise UpdateError("no install generations on this machine")
     candidates = sorted(
-        (
-            entry
-            for entry in generations_dir().iterdir()
-            if entry.is_dir() and not entry.is_symlink()
-        ),
+        (entry for entry in generations_dir().iterdir() if entry.is_dir() and not is_link(entry)),
         key=lambda path: path.name,
         reverse=True,
     )
@@ -7870,7 +7866,7 @@ def _rollback_to_healthy_generation(
                 "retry `lop install rollback`"
             )
         gen_dir = generations_dir().resolve()
-        if target.is_symlink() or not target.is_dir():
+        if is_link(target) or not target.is_dir():
             raise UpdateError(
                 f"rollback target {target.name} is no longer available; "
                 "retry `lop install rollback`"
@@ -9083,7 +9079,7 @@ def _remove_refresh_run(root: Path, unit: str, run: Path) -> bool:
     except through :func:`_refresh_runs`, a glob of that root.
     """
     try:
-        if run.is_symlink() or not run.is_dir():
+        if is_link(run) or not run.is_dir():
             return False
         if run.resolve().parent != root.resolve():
             return False
@@ -12144,12 +12140,9 @@ def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> No
     if not (serve_behind or supervised_behind):
         return
     if procstate.is_windows():
-        # The shared sentence sends people to ``lop install migrate``, which refuses here.
-        print(
-            "Services that were already running still use the previous version. Close and "
-            "reopen the app, and stop and start `lop serve`, to move them to the new one.",
-            file=sys.stderr,
-        )
+        from local_operator.services import WINDOWS_SERVICES_ADVICE
+
+        print(WINDOWS_SERVICES_ADVICE, file=sys.stderr)
         return
     from local_operator.i18n.keys import cli_update_daemons as _k
     from local_operator.i18n.text import tr

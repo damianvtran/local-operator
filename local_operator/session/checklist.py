@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 from local_operator.config_writer import config_write_lock
 from local_operator.harness.types import Message
 from local_operator.session import transcript
@@ -99,9 +99,9 @@ def markers(text: str) -> dict[int, Marker]:
 
 def read(directory: Path) -> State:
     path = directory / _FILE
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link(directory) or not directory.is_dir():
         raise KeyError(directory.name)
-    if path.is_symlink():
+    if is_link(path):
         raise OSError(_FILE)
     try:
         return State.model_validate_json(path.read_bytes())
@@ -113,7 +113,7 @@ def read(directory: Path) -> State:
 
 
 def update(directory: Path, change: Change) -> State:
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link(directory) or not directory.is_dir():
         raise KeyError(directory.name)
     row = transcript.read_entry_by_id(directory, change.message_id, read_only=True)
     message = transcript._entry_to_message(row) if row is not None else None

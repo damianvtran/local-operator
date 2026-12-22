@@ -58,6 +58,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict, cast
 
+from local_operator.atomic_files import is_link
+
 if TYPE_CHECKING:
     from local_operator.network.relay import PeerLink, RelayServer
     from local_operator.skills.manifest import SkillTransferReceipt
@@ -3494,7 +3496,7 @@ def _promote(server: "RelayServer", staging: Path, target_id: str) -> _PromoteOu
         move_team.check_promotion(server.root, source)
     except move_team.TeamIdentityRefused as refusal:
         return _PromoteOutcome(ok=False, carry=None, team_refusal=str(refusal))
-    if target.is_symlink():
+    if is_link(target):
         return _PROMOTE_REFUSED
     if target.exists():
         # A BARE REMNANT IS NOT AN OWNER (measured 2026-09-29 — see

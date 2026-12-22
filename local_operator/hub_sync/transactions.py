@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping
 
+from local_operator.atomic_files import is_link
 from local_operator.config_writer import config_write_lock, nonblocking_file_claim
 from local_operator.hub_sync.identity import Kind, LinkError, LinkIdentity
 from local_operator.hub_sync.provenance import now_iso
@@ -49,7 +50,7 @@ class TransactionError(RuntimeError):
 def _directory(root: Path) -> Path:
     hub = Path(root) / "hub"
     directory = hub / "transactions"
-    if hub.is_symlink() or directory.is_symlink():
+    if is_link(hub) or is_link(directory):
         raise TransactionError("local-concurrent-edit", "hub transaction directory is unsafe")
     return directory
 
@@ -83,7 +84,7 @@ def _sync_directory(directory: Path) -> None:
 
 def atomic_json(path: Path, value: Mapping[str, Any]) -> None:
     """Private fsynced JSON replacement, bounded before touching the destination."""
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_link(path) or is_link(path.parent):
         raise TransactionError("local-concurrent-edit", "hub transaction record is unsafe")
     try:
         body = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode(
@@ -241,7 +242,7 @@ class TransactionJournal:
 
     def read(self, operation_id: str) -> LocalTransaction | None:
         path = self._path(operation_id)
-        if path.is_symlink():
+        if is_link(path):
             raise TransactionError("local-concurrent-edit", "hub transaction record is unsafe")
         try:
             with path.open("rb") as stream:
@@ -320,7 +321,11 @@ class TransactionJournal:
         if all_pending is None:
             loaded: list[LocalTransaction] = []
             for name, _ino, _size, _mtime_ns in file_entries:
-                record = self.read(name[: -len(".json")])
+                try:
+                    record = self.read(name[: -len(".json")])
+                except TransactionError:
+                    # One damaged record must not hide every other skill's journal.
+                    continue
                 if record is None or record.phase in ("complete", "aborted"):
                     continue
                 loaded.append(record)

@@ -30,6 +30,7 @@ POSIX never comes here: it installs beside the running build and moves a pointer
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import importlib
 import json
@@ -51,7 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator import install_transaction
-from local_operator.atomic_files import atomic_write_bytes, replace_file
+from local_operator.atomic_files import atomic_write_bytes, is_link, replace_file
 from local_operator.install_transaction import InstallTransactionError
 from local_operator.wakes.lock import _try_lock
 
@@ -61,12 +62,16 @@ logger = logging.getLogger(__name__)
 #: package file already sits near Windows' 260-character limit where it is.
 WORK_DIRNAME = "swap"
 _JOURNAL = "swap.json"
+#: The journal as undoing needs it, written while there was still room on the disk.
+_UNDO_JOURNAL = "undo.json"
 #: Says a ``lop.cmd`` is ours. ``scripts/install.ps1`` looks for it too.
 STUB_MARK = "lop-update-recovery"
 #: How long settling waits for a scanner or a closing process to let go of a file.
 _PATIENCE_S = 15.0
 #: The same for a uv that a killed update left running; it installs from a warm cache.
 _UV_PATIENCE_S = 300.0
+#: An installer that failed with less room than this left had too little: lop needs more.
+_ROOM_BYTES = 200 * 1024 * 1024
 
 
 #: Runs the installer with an environment, bounded and reaped, and returns its exit code.
@@ -99,13 +104,19 @@ def release_launcher() -> None:
     gc.collect()
 
 
-def _advice(version: str) -> str:
+def _advice(version: str, exc: BaseException | None = None) -> str:
+    if _disk_full(exc):  # uv would delete the working lop before it ran out again
+        return "Free some disk space, then type lop update again."
     return (
         "Close every lop window and background service, then run:\n"
         f"  {manual_command(version)}\n"
         'If that says "Access is denied", something is still open: close it and run the '
         "same command again."
     )
+
+
+def _disk_full(exc: BaseException | None) -> bool:
+    return isinstance(exc, OSError) and exc.errno == errno.ENOSPC
 
 
 def replace_running_install(
@@ -128,7 +139,7 @@ def replace_running_install(
     holds the install lock throughout.
     """
     work = stable_root / WORK_DIRNAME
-    settle_earlier(work)
+    settle_earlier(work, root, version)
     attempt = work / uuid.uuid4().hex[:6]
     try:
         launchers = _launchers(root)
@@ -152,7 +163,7 @@ def replace_running_install(
             raise
         raise InstallTransactionError(
             f"could not prepare the new version, so nothing was changed: {exc}\n"
-            f"{_advice(version)}"
+            f"{_advice(version, exc)}"
         ) from exc
     logger.warning(
         "Replacing the running install. If this is interrupted, type lop and it repairs itself."
@@ -161,8 +172,8 @@ def replace_running_install(
         try:
             swap.begin()
             swap.take_out_old()
-            code = install(argv, _uv_directories(root.parent, attempt / "bin"))
-            problem = f"installer exited {code}" if code else check(root)
+            directories = _uv_directories(root.parent, attempt / "bin")
+            problem = _run(install, argv, directories) or check(root)
             if problem:
                 raise InstallTransactionError(problem)
             swap.accept_new()
@@ -173,7 +184,7 @@ def replace_running_install(
                 raise
             raise InstallTransactionError(
                 f"could not replace the running install, so the previous version was put back: "
-                f"{exc}\n{_advice(version)}"
+                f"{exc}\n{_advice(version, exc)}"
             ) from exc
     # ``old`` stays until the next update: this process still imports from it.
     _discard(attempt / "new")
@@ -214,41 +225,52 @@ class _Swap:
 
     @classmethod
     def load(cls, attempt: Path) -> _Swap | None:
+        """The swap in ``attempt``, or ``None`` if its journal is gone or damaged."""
         try:
             return cls(**json.loads((attempt / _JOURNAL).read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            return None
         except (OSError, ValueError, TypeError) as exc:
-            raise InstallTransactionError(f"cannot read {attempt / _JOURNAL}: {exc}") from exc
+            logger.debug("no usable journal in %s: %s", attempt, exc)
+            return None
 
-    def _save(self, holds: str) -> None:
-        self.holds = holds
-        data = json.dumps(asdict(self)).encode()
-        atomic_write_bytes(Path(self.attempt) / _JOURNAL, data, fsync=True)
+    def _save(self, holds: str, name: str = _JOURNAL) -> None:
+        data = json.dumps({**asdict(self), "holds": holds}).encode()
+        atomic_write_bytes(Path(self.attempt, name), data, fsync=True)
+        self.holds = holds  # only now: a full disk may have refused it
 
     def _stubs(self) -> Iterator[tuple[Path, str]]:
-        """``lop.cmd`` and ``lop`` (for Git Bash), and the same for ``local-operator``."""
+        """``lop.cmd`` and ``lop`` (for Git Bash), and the same for ``local-operator``.
+
+        They say what to run by hand before they start the repair, because nothing after
+        that can be relied on to: its Python, its code or its journal may be damaged.
+        """
         folder = Path(self.launchers)
         python = Path(self.attempt, "new/tools/local-operator/Scripts/python.exe")
         in_cmd, in_shell = _from_beside(folder, python)
         code_in_cmd, code_in_shell = _from_beside(folder, Path(self.attempt, "code"))
+        notice = "An update of lop has not finished. Please wait. If lop does not start, run:"
+        by_hand = manual_command(self.version)
         for launcher in self.names:
             name = launcher.removesuffix(".exe")
             # The .exe first: it is back, or was never gone, if a stub outlives a swap.
             yield folder / f"{name}.cmd", (
                 f"@rem {STUB_MARK}\r\n"
                 f'@if exist "%~dp0{launcher}" "%~dp0{launcher}" %* & exit /b\r\n'
-                f'@if not exist "{in_cmd}" echo An update of lop was interrupted. '
-                f"Run: {manual_command(self.version)} & exit /b 1\r\n"
+                f"@echo {notice} 1>&2\r\n"
+                f"@echo   {by_hand} 1>&2\r\n"
+                f'@if not exist "{in_cmd}" exit /b 1\r\n'
                 # ``(goto)`` ends the batch file, not the line. This file is deleted on the
                 # way, and cmd would come back for it: "The batch file cannot be found."
-                f'@(goto) 2>nul & "{in_cmd}" "{code_in_cmd}" "%~dp0." {name} %*\r\n'
+                f'@(goto) 2>nul & "{in_cmd}" "{code_in_cmd}" "%~dp0." {name} '
+                f'"{self.version}" %*\r\n'
             )
             yield folder / name, (
                 f"#!/bin/sh\n# {STUB_MARK}\n"
                 'here=$(cd "$(dirname "$0")" && pwd)\n'
                 f'[ -e "$here/{launcher}" ] && exec "$here/{launcher}" "$@"\n'
-                f'exec "{in_shell}" "{code_in_shell}" "$here" {name} "$@"\n'
+                f'echo "{notice}" >&2\n'
+                f'echo "  {by_hand}" >&2\n'
+                f'[ -e "{in_shell}" ] || exit 1\n'
+                f'exec "{in_shell}" "{code_in_shell}" "$here" {name} "{self.version}" "$@"\n'
             )
 
     def begin(self) -> None:
@@ -257,15 +279,17 @@ class _Swap:
             if path.exists() and not _is_stub(path):
                 raise InstallTransactionError(f"{path} is in the way; move or rename it")
         _copy_code(Path(self.attempt, "code"))
+        self._save("old", _UNDO_JOURNAL)
         self._save("old")
         for path, text in self._stubs():
-            atomic_write_bytes(path, text.encode("utf-8"), mode=0o755)
+            atomic_write_bytes(path, text.encode("utf-8"), mode=0o755, fsync=True)
 
     def take_out_old(self) -> None:
         old, root = Path(self.attempt, "old"), Path(self.root)
         for name in self.names:
-            _move(Path(self.launchers, name), old / "bin" / name)
-        _move(root, old / "env")
+            launcher = Path(self.launchers, name)
+            _insist(lambda: _move(launcher, old / "bin" / launcher.name))
+        _insist(lambda: _move(root, old / "env"))
         # Without this, a module this process first needs from here on would come from
         # the new version and meet the old version's modules already in memory.
         _import_from(root, old / "env")
@@ -289,9 +313,12 @@ class _Swap:
             # Otherwise every launcher is there, so the environment is whole: nothing had
             # moved yet, everything is back, or uv was run by hand since.
         except OSError as exc:
+            remedy = "Close every other lop window and background service"
+            if _disk_full(exc):
+                remedy = "Free some disk space"
             raise InstallTransactionError(
                 f"the update stopped partway and could not be settled: {exc}\nNothing is lost. "
-                "Close every other lop window and background service, then type lop again."
+                f"{remedy}, then type lop again."
             ) from exc
         for path, _text in self._stubs():
             if path.exists() and _is_stub(path):
@@ -304,10 +331,15 @@ class _Swap:
         if self.holds == "new":
             # Out of the way first: mixed with the old files it would be neither version.
             _insist(lambda: _move(root, Path(self.attempt, "failed")))
-            self._save("old")
+            # Renamed and not written: a full disk may be why the update failed.
+            _insist(lambda: replace_file(*self._undo_journal()))
+            self.holds = "old"
         _insist(lambda: _move(old / "env", root))
         _import_from(old / "env", root)
         _insist(lambda: _move(old / "bin", Path(self.launchers)))
+
+    def _undo_journal(self) -> tuple[Path, Path]:
+        return Path(self.attempt, _UNDO_JOURNAL), Path(self.attempt, _JOURNAL)
 
     @contextmanager
     def _uv_idle(self) -> Iterator[None]:
@@ -363,8 +395,8 @@ def _copy_code(folder: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Empty on purpose: the package's own would import much more than is copied.
         (target.parent / "__init__.py").touch()
-        shutil.copyfile(package / name, target)
-    (folder / "__main__.py").write_text(_RECOVERY_MAIN, encoding="utf-8")
+        atomic_write_bytes(target, (package / name).read_bytes(), fsync=True)
+    atomic_write_bytes(folder / "__main__.py", _RECOVERY_MAIN.encode(), fsync=True)
 
 
 def _from_beside(folder: Path, target: Path) -> tuple[str, str]:
@@ -383,8 +415,11 @@ def _from_beside(folder: Path, target: Path) -> tuple[str, str]:
     )
 
 
-def settle_earlier(work: Path) -> None:
+def settle_earlier(work: Path, root: Path, version: str = "") -> None:
     """Settle an interrupted swap, then delete what finished ones left behind.
+
+    Without a usable journal the launchers decide: while they are all there the
+    environment at ``root`` is whole, so nothing in the attempt is needed any more.
 
     A copy some process still runs is kept: a TUI that updated itself imports from its
     old files until it closes. Its ``python.exe`` cannot be deleted while it runs, so
@@ -394,6 +429,8 @@ def settle_earlier(work: Path) -> None:
         swap = _Swap.load(attempt)
         if swap is not None:
             swap.settle()
+        elif not _has_launchers(root):
+            raise _unsettleable(attempt, version)
         _discard(attempt)
 
 
@@ -405,6 +442,13 @@ def _discard(folder: Path) -> None:
     except OSError:
         return
     shutil.rmtree(folder, ignore_errors=True)
+
+
+def _unsettleable(attempt: Path, version: str) -> InstallTransactionError:
+    return InstallTransactionError(
+        f"an update stopped partway and its record in {attempt} is missing or damaged.\n"
+        f"{_advice(version)}"
+    )
 
 
 def _is_stub(path: Path) -> bool:
@@ -432,7 +476,7 @@ def _move(source: Path, target: Path) -> None:
     if not os.path.lexists(source):
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_symlink() or not source.is_dir():
+    if is_link(source) or not source.is_dir():
         replace_file(source, target)
         return
     if not os.path.lexists(target):
@@ -455,6 +499,13 @@ def _launchers(root: Path) -> list[Path]:
     if not found or len({path.parent for path in found}) != 1:
         raise ValueError("uv's receipt does not name one launcher directory")
     return found
+
+
+def _has_launchers(root: Path) -> bool:
+    try:
+        return all(launcher.exists() for launcher in _launchers(root))
+    except (OSError, ValueError):
+        return False
 
 
 def _point_receipt(root: Path, folder: Path) -> None:
@@ -489,14 +540,22 @@ def _uv_directories(tools: Path, launchers: Path) -> dict[str, str]:
     }
 
 
+def _run(install: Installer, argv: list[str], env: dict[str, str]) -> str:
+    """Run the installer and return why it failed, or ``""``."""
+    code = install(argv, env)
+    if code and shutil.disk_usage(Path(env["UV_TOOL_DIR"]).anchor).free < _ROOM_BYTES:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+    return f"installer exited {code}" if code else ""
+
+
 def _rehearse(
     where: Path, attempts: Sequence[list[str]], install: Installer, check: Check
 ) -> list[str]:
     """Install into ``where`` and return the command that produced a working copy."""
     problem = "no installer command"
     for argv in attempts:
-        code = install(argv, _uv_directories(where / "tools", where / "bin"))
-        problem = f"installer exited {code}" if code else check(where / "tools/local-operator")
+        problem = _run(install, argv, _uv_directories(where / "tools", where / "bin"))
+        problem = problem or check(where / "tools/local-operator")
         if not problem:
             return argv
         shutil.rmtree(where, ignore_errors=True)
@@ -529,6 +588,8 @@ def recover(attempt: Path, arguments: Sequence[str]) -> int:
     code is the copy :func:`_copy_code` made.
     """
     folder, name, *rest = arguments
+    version = rest.pop(0) if rest and not rest[0].startswith("-") else ""
+    launcher = Path(folder, f"{name}.exe")
     stable_root = attempt.parents[1]
     settling = "settle an interrupted update"
 
@@ -539,6 +600,8 @@ def recover(attempt: Path, arguments: Sequence[str]) -> int:
                 print("An update of lop was interrupted. Repairing it...", file=sys.stderr)
                 with _uninterrupted():
                     swap.settle()
+            elif not launcher.exists():
+                raise _unsettleable(attempt, version)
 
     try:
         try:
@@ -551,6 +614,6 @@ def recover(attempt: Path, arguments: Sequence[str]) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
-    child = subprocess.Popen([str(Path(folder, f"{name}.exe")), *rest])
+    child = subprocess.Popen([str(launcher), *rest])
     with _uninterrupted():  # Ctrl-C is for the lop just started, not for this
         return child.wait()

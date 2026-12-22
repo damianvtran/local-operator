@@ -85,7 +85,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
 
 from local_operator import supervisors
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 from local_operator.network import addresses
 from local_operator.network import dial as session_dial
 from local_operator.network import nat64, projection, redial, store, uplink, wire
@@ -23220,7 +23220,7 @@ def _systemd_enablement_present() -> bool:
     boot enablement. A broken link does not prove usable enablement.
     """
     link = systemd_path().parent / "default.target.wants" / SYSTEMD_UNIT
-    return link.is_symlink() and link.exists()
+    return is_link(link) and link.exists()
 
 
 def _service_action_systemd(action: str) -> dict[str, Any]:

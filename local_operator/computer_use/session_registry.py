@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, stat_is_link
 from local_operator.wakes.lock import LOCK_WAIT_S as _WAKE_LOCK_WAIT_S
 from local_operator.wakes.lock import WakeWriteLock
 
@@ -324,7 +324,7 @@ def _directory(path: Path, code: str, *, missing_ok: bool = False) -> os.stat_re
     result = _lstat(path, code, missing_ok=missing_ok)
     if result is None:
         return None
-    if stat.S_ISLNK(result.st_mode) or not stat.S_ISDIR(result.st_mode):
+    if stat_is_link(result) or not stat.S_ISDIR(result.st_mode):
         raise SessionRegistryError(code)
     return result
 
@@ -333,7 +333,7 @@ def _file(path: Path, code: str, *, missing_ok: bool = False) -> os.stat_result 
     result = _lstat(path, code, missing_ok=missing_ok)
     if result is None:
         return None
-    if stat.S_ISLNK(result.st_mode) or not stat.S_ISREG(result.st_mode):
+    if stat_is_link(result) or not stat.S_ISREG(result.st_mode):
         raise SessionRegistryError(code)
     return result
 

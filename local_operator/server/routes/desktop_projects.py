@@ -75,6 +75,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import ValidationError
 
+from local_operator.atomic_files import is_link
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.notifications.items import (
     invalidate_shared_project_registry,
@@ -783,7 +784,7 @@ async def project_attachment(key: str, filename: str, request: Request) -> Respo
                     if candidate.name != filename:
                         continue
                     try:
-                        if candidate.is_symlink():
+                        if is_link(candidate):
                             continue
                         resolved = candidate.resolve()
                         if resolved.is_relative_to(att_root):

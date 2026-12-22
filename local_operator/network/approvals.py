@@ -72,6 +72,7 @@ from pathlib import Path
 from secrets import token_bytes
 from typing import Any, Callable, Iterator, Mapping
 
+from local_operator.atomic_files import is_link
 from local_operator.network import enrollment
 from local_operator.network.identity import network_root
 from local_operator.network.types import MeshRefusal
@@ -240,7 +241,7 @@ def approvals_dir(root: Path | None = None, *, enrollment_only: bool = False) ->
     path = network_root(root) / dirname
     if enrollment_only:
         enrollment.require(
-            not path.is_symlink() and not path.parent.is_symlink(),
+            not is_link(path) and not is_link(path.parent),
             "Enrollment authority requires its own non-symlink namespace",
         )
     return path
@@ -659,7 +660,7 @@ def _load_raw(approval_id: str, root: Path | None = None) -> dict[str, Any]:
     """
     path = record_path(approval_id, root)
     if _namespace(approval_id):
-        enrollment.require(not path.is_symlink(), "Enrollment authority may not be a file alias")
+        enrollment.require(not is_link(path), "Enrollment authority may not be a file alias")
     data = _read_json(path)
     if data is not None and _namespace(approval_id):
         return enrollment.decode(data, approval_id)

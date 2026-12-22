@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NoReturn
 
+from local_operator.atomic_files import is_link
 from local_operator.network import store
 from local_operator.network.credentials import placement
 from local_operator.network.types import MeshRefusal
@@ -147,7 +148,7 @@ class ConsentDocument:
         self.owner_device = owner_device
         self.root = placement._config_root(root)
         self.path = placement.placement_path(network_id, self.root).with_name("consent.json")
-        if self.path.parent.is_symlink() or self.path.is_symlink():
+        if is_link(self.path.parent) or is_link(self.path):
             refuse("consent_path_invalid")
 
     @contextmanager

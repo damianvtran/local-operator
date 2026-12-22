@@ -61,6 +61,7 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.harness.types import AgentTool, ToolResult
 from local_operator.tools.builtin import _error, _text, _validation_error
 
@@ -205,7 +206,7 @@ def _open_dir(name: str, parent_fd: int, *, create: bool, shown: str) -> int:
         except FileExistsError:
             pass
         info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(info.st_mode):
+    if stat_is_link(info):
         raise EvidenceRefused(f"{shown} is a symlink; symlinked path components are refused.")
     if not stat.S_ISDIR(info.st_mode):
         raise EvidenceRefused(f"{shown} is not a directory.")

@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, ParamSpec, TypeVar
 
+from local_operator.atomic_files import is_link
+
 DEFAULT_CONFIG_LOCK_WAIT_S = 5.0
 _LOCK_RETRY_S = 0.02
 P = ParamSpec("P")
@@ -135,7 +137,7 @@ def config_write_lock(
     try:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = root / ".config-write.lock"
-        if path.is_symlink():
+        if is_link(path):
             raise ConfigWriteLockError("configuration writer lock must not be a symlink")
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with _registry_guard:
@@ -177,7 +179,7 @@ def nonblocking_file_claim(path: Path) -> Iterator[bool]:
     discipline, rather than PID heuristics that cannot prove process liveness.
     """
     path = Path(path)
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_link(path) or is_link(path.parent):
         raise ConfigWriteLockError("transaction lease must not be a symlink")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)

@@ -19,6 +19,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.i18n.keys import wire_teams_effective as keys
 from local_operator.i18n.messages import render_resolved
 
@@ -2449,7 +2450,6 @@ def _added_role_unchanged(
     commit to the resolved role at apply time, including for packaged seeds.
     Both still verify that a local role was loaded from its own directory.
     """
-    import stat
 
     from local_operator.network import store
     from local_operator.network.types import MeshRefusal
@@ -2508,7 +2508,7 @@ def _added_role_unchanged(
             continue
         except OSError:
             return f"added role {name!r} has no readable definition"
-        if stat.S_ISLNK(info.st_mode):
+        if stat_is_link(info):
             # A link's own times say nothing about its target's content.
             return f"added role {name!r} has no readable definition"
         if since is not None and max(info.st_mtime, info.st_ctime) > since:

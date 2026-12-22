@@ -199,6 +199,13 @@ class Machine:
         env = {**self.env, "LOP_KILL": kill}
         return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
 
+    def reinstall(self) -> None:
+        """Put version 1 back, whole, for the next damaged-repair case."""
+        for path in (self.tools, self.bin, self.stable):
+            shutil.rmtree(path, ignore_errors=True)
+        subprocess.run([*self.uv, "local-operator==1"], env=self.env, check=True)
+        self.lop = self.bin / "lop.exe"
+
     def stand_ins(self) -> list[str]:
         return sorted(path.name for path in self.bin.iterdir() if path.suffix != ".exe")
 
@@ -355,8 +362,9 @@ def test_the_recovery_code_needs_nothing_else_of_lop(tmp_path: Path) -> None:
     done = subprocess.run(
         [sys.executable, folder, str(tmp_path), "lop"], capture_output=True, timeout=60
     )
-    # Nothing to settle, so it goes straight on to the lop.exe that is not there.
-    assert b"FileNotFoundError" in done.stderr and b"ModuleNotFound" not in done.stderr
+    # No journal and no lop.exe: it says what to run by hand, not a FileNotFoundError.
+    assert b"an update stopped partway" in done.stderr and b"ModuleNotFound" not in done.stderr
+    assert windows_install.manual_command("").encode() in done.stderr
 
 
 class Killed(BaseException):
@@ -770,3 +778,124 @@ def test_the_install_lock_reads_the_windows_access_list(
     with pytest.raises(tx.InstallTransactionError, match="is open to S-1-1-0"):
         with tx.transaction(root, operation="writable by others"):
             pytest.fail("accepted an install root that anyone may change")
+
+
+@native
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "journal-missing",
+        "journal-short",
+        "journal-empty",
+        "journal-unknown",
+        "code-empty",
+        "code-folder-missing",
+        "code-file-missing",
+        "python-missing",
+    ],
+)
+def test_a_damaged_repair_still_says_what_to_run(machine: Machine, damage: str) -> None:
+    """The stand-in prints the manual command before it starts, whatever got damaged."""
+    for shell in ("cmd", "powershell", "git-bash"):
+        machine.reinstall()
+        machine.killed_update("old/bin/:2")
+        attempt = next((machine.stable / windows_install.WORK_DIRNAME).iterdir())
+        code = attempt / "code"
+        journal = attempt / "swap.json"
+        if damage == "journal-missing":
+            journal.unlink()
+        elif damage == "journal-short":
+            journal.write_text("{", encoding="utf-8")
+        elif damage == "journal-empty":
+            journal.write_text("", encoding="utf-8")
+        elif damage == "journal-unknown":
+            value = json.loads(journal.read_text(encoding="utf-8"))
+            value["unknown"] = 1
+            journal.write_text(json.dumps(value), encoding="utf-8")
+        elif damage == "code-empty":
+            for path in code.rglob("*.py"):
+                path.write_text("", encoding="utf-8")
+        elif damage == "code-folder-missing":
+            shutil.rmtree(code)
+        elif damage == "code-file-missing":
+            (code / "__main__.py").unlink()
+        elif damage == "python-missing":
+            (attempt / "new/tools/local-operator/Scripts/python.exe").unlink()
+        done = machine.typed(shell)
+        output = done.stdout + done.stderr
+        assert windows_install.manual_command("2") in output, (damage, shell, output)
+
+
+def test_a_damaged_journal_does_not_block_later_updates(tmp_path: Path) -> None:
+    root, bin_dir, work = (
+        tmp_path / "tools/local-operator",
+        tmp_path / "bin",
+        tmp_path / "stable/swap",
+    )
+    (bin_dir).mkdir(parents=True)
+    root.mkdir(parents=True)
+    rows = f'{{ name = "lop", install-path = "{(bin_dir / "lop.exe").as_posix()}" }}'
+    (root / "uv-receipt.toml").write_text(f"[tool]\nentrypoints = [{rows}]\n")
+    (bin_dir / "lop.exe").write_text("1")
+    attempt = work / "abc"
+    attempt.mkdir(parents=True)
+    (attempt / "swap.json").write_text("{damaged", encoding="utf-8")
+    windows_install.settle_earlier(work, root, "2")
+    assert not attempt.exists()
+
+
+def test_the_undo_journal_is_ready_before_a_full_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    original = install._run_installer
+
+    def full(_argv: list[str], *, env: dict[str, str], **_: Any) -> int:
+        install.installs += 1
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    real_write = windows_install.atomic_write_bytes
+
+    def no_room(target: Any, data: bytes, **kw: Any) -> None:
+        if Path(target).name == "swap.json" and install.installs:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(target, data, **kw)
+
+    monkeypatch.setattr(tx, "run_installer", full)
+    monkeypatch.setattr(windows_install, "atomic_write_bytes", no_room)
+    with pytest.raises(update.UpdateError, match="Free some disk space"):
+        install.update()
+    assert install.version() == "1"
+    assert original is not None
+
+
+def test_a_file_held_at_the_first_move_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = PlainInstall(tmp_path, monkeypatch, busy=False)
+    real = windows_install.replace_file
+    refused = []
+
+    def briefly_held(source: Any, target: Any) -> None:
+        if not refused and "old/bin" in str(target):
+            refused.append(True)
+            raise PermissionError(13, "a file is held")
+        return real(source, target)
+
+    monkeypatch.setattr(windows_install, "replace_file", briefly_held)
+    install.update()
+    assert install.version() == "2" and refused
+
+
+def test_windows_services_advice_does_not_point_at_install_migrate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator import services
+
+    monkeypatch.setattr(services.procstate, "is_windows", lambda: True)
+    monkeypatch.setattr(services, "_inplace_install_kind", lambda: "pipx")
+    lines = services._fleet_action_lines([object()], None)
+    assert lines == [services.WINDOWS_SERVICES_ADVICE]
+    assert "install migrate" not in lines[0] and "Close and reopen" in lines[0]

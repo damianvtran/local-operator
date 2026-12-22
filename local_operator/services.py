@@ -52,7 +52,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 
-from local_operator import procname
+from local_operator import procname, procstate
 from local_operator.procstate import pid_liveness
 from local_operator.server import registry as serve_registry
 from local_operator.server import reload as serve_reload
@@ -1199,6 +1199,14 @@ def _inplace_install_kind() -> str | None:
     return None
 
 
+#: Windows has no generations, so ``lop install migrate``, which the shared sentences
+#: suggest, refuses there. ``update`` says this after an update too.
+WINDOWS_SERVICES_ADVICE = (
+    "Services that are already running keep the version they started with. Close and reopen "
+    "the app, and stop and start `lop serve`, to move them to the installed one."
+)
+
+
 def _no_reload_target() -> bool:
     """Is there NO interpreter a serve daemon could re-exec onto?
 
@@ -1357,6 +1365,8 @@ def reload_serve_daemons(
             from local_operator.i18n.text import tr
 
             warning = tr("cli.services_status")(copy.restart_inplace_no_build(kind=inplace))
+            if procstate.is_windows():
+                warning = f"warning: nothing was signalled. {WINDOWS_SERVICES_ADVICE}"
         else:
             warning = (
                 "warning: this install has no build the pointer can name, so no "
@@ -1401,9 +1411,10 @@ def reload_serve_daemons(
                 )
             )
         if behind:
-            refreshes.append(
-                ServiceRefresh("serve daemons", warnings=(say(copy.serve_inplace_advice()),))
-            )
+            advice = say(copy.serve_inplace_advice())
+            if procstate.is_windows():
+                advice = WINDOWS_SERVICES_ADVICE
+            refreshes.append(ServiceRefresh("serve daemons", warnings=(advice,)))
         return refreshes
     pending: list[Any] = []
 
@@ -2047,6 +2058,8 @@ def _fleet_action_lines(daemons: Sequence[Any], stamp: Any, *, movable: bool = T
             from local_operator.i18n.keys import cli_services_status as copy
             from local_operator.i18n.text import tr
 
+            if procstate.is_windows():
+                return [WINDOWS_SERVICES_ADVICE]
             return [tr("cli.services_status")(copy.serve_inplace_no_build())]
         return ["no build to compare against, so no serve daemon can be moved automatically"]
     stale = [r for r in daemons if not _serves_current_build(r, stamp)]
@@ -2057,6 +2070,8 @@ def _fleet_action_lines(daemons: Sequence[Any], stamp: Any, *, movable: bool = T
         from local_operator.i18n.keys import cli_services_status as copy
         from local_operator.i18n.text import tr
 
+        if procstate.is_windows():
+            return [WINDOWS_SERVICES_ADVICE]
         return [tr("cli.services_status")(copy.serve_inplace_advice())]
     movable_now = [r for r in stale if getattr(r, "reloadable", False)]
     if not movable_now:

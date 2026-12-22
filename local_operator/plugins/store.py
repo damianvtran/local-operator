@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 from local_operator.config_writer import config_write_lock
 from local_operator.mcp.config import (
     MCPConfigWriteError,
@@ -232,7 +232,7 @@ class PluginStore:
 
     def _read_state(self, *, strict: bool) -> tuple[PluginsState, dict[str, Any]]:
         path = self.state_path
-        if strict and path.is_symlink():
+        if strict and is_link(path):
             raise PluginStoreError("plugins.json is a symlink", code="read_failed")
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))

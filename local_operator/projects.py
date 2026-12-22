@@ -74,6 +74,7 @@ from pydantic import (
 )
 
 from local_operator import advisories
+from local_operator.atomic_files import is_link
 from local_operator.procstate import O_BINARY
 
 logger = logging.getLogger(__name__)
@@ -2516,7 +2517,7 @@ class ProjectRegistry:
         if project_id.startswith("."):
             return None
         path = self.projects_dir / f"{project_id}.json"
-        if path.is_symlink() or not path.is_file():
+        if is_link(path) or not path.is_file():
             return None
         try:
             text = path.read_text(encoding="utf-8")
@@ -2936,7 +2937,7 @@ class ProjectRegistry:
         if occupant is not None:
             raise ProjectNameConflictError(f"project {project.name!r} already exists")
         target = self.projects_dir / f"{project_id}.json"
-        if target.is_symlink():
+        if is_link(target):
             raise ValueError("refusing to save through a symlinked project row")
         text = _stored_project_text(project)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
@@ -3766,7 +3767,7 @@ class ProjectRegistry:
                     f"(schema {current.schema_version}); update this build before deleting it"
                 )
             target = self.projects_dir / f"{project_id}.json"
-            if target.is_symlink():
+            if is_link(target):
                 raise ValueError("refusing to delete a symlinked project row")
             # Remove the on-disk copy FIRST: if the unlink fails, the cache
             # still agrees with disk and the row remains visible.
@@ -4756,7 +4757,7 @@ def sweep_project_attachments(
     projects_dir = root / "projects"
     attachments_root = projects_dir / "attachments"
     try:
-        if attachments_root.is_symlink() or not attachments_root.is_dir():
+        if is_link(attachments_root) or not attachments_root.is_dir():
             return result
         attachments_root_resolved = attachments_root.resolve()
         pid_entries = sorted(os.scandir(attachments_root), key=lambda e: e.name)
@@ -4773,7 +4774,7 @@ def sweep_project_attachments(
             result.budget_exhausted = True
             break
         try:
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            if is_link(entry) or not entry.is_dir(follow_symlinks=False):
                 continue
         except OSError:
             continue
@@ -4850,7 +4851,7 @@ def sweep_project_attachments(
         orphan_candidates: list[tuple[Path, int]] = []
         for fentry in files:
             try:
-                if fentry.is_symlink() or not fentry.is_file(follow_symlinks=False):
+                if is_link(fentry) or not fentry.is_file(follow_symlinks=False):
                     continue
                 fst = fentry.stat(follow_symlinks=False)
                 if not _stat.S_ISREG(fst.st_mode):

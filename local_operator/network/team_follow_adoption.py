@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 
+from local_operator.atomic_files import is_link
 from local_operator.network.team_follow_publisher import (
     OUTBOX_FILE,
     TeamFollowRefused,
@@ -290,7 +291,7 @@ def load_chain(root: Path, cid: str) -> ChainState | None:
     import json
 
     path = chain_path(root, cid)
-    if path.is_symlink():
+    if is_link(path):
         raise TeamFollowRefused("team follow does not use symlinked state")
     try:
         content = path.read_bytes()

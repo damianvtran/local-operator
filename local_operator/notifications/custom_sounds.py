@@ -76,6 +76,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import is_link
+
 #: At most this many custom sounds. A picker of 50 rows is already long; the
 #: cap bounds the disk to about 100 MB in the worst case (50 x 1.9 MB).
 MAX_SOUNDS = 50
@@ -224,10 +226,10 @@ def _contained(root: Path, name: str) -> Path | None:
     its own. ``root`` itself being a symlink is refused too: a store pointed
     elsewhere is a store this module did not create.
     """
-    if root.is_symlink():
+    if is_link(root):
         return None
     candidate = root / name
-    if candidate.is_symlink():
+    if is_link(candidate):
         return None
     try:
         resolved_root = root.resolve()
@@ -262,7 +264,7 @@ def list_sounds() -> tuple[CustomSound, ...]:
     not repaired, so a bad row cannot smuggle an unsafe id into a path.
     """
     path = _index_path()
-    if path.is_symlink() or store_root().is_symlink():
+    if is_link(path) or is_link(store_root()):
         return ()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -335,10 +337,10 @@ def _locked() -> Iterator[Path]:
     root = store_root()
     with config_write_lock(config_dir()):
         for directory in (sounds_root(), root):
-            if directory.is_symlink():
+            if is_link(directory):
                 raise _store_failed()
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if _index_path().is_symlink():
+        if is_link(_index_path()):
             raise _store_failed()
         yield root
 
@@ -856,7 +858,7 @@ def remove(sound_id: str) -> Removal:
             # LINK itself, never its target. `Path.unlink` does not follow it,
             # and the id regex already pins the name inside `root`.
             planted = root / f"{sound_id}.wav"
-            if planted.is_symlink():
+            if is_link(planted):
                 planted.unlink(missing_ok=True)
         _drop_renders(sound_id)
         selected = _sound._walk(_sound._config_values(), "notifications", "sound", "id")
@@ -878,15 +880,15 @@ def remove(sound_id: str) -> Removal:
 
 def _drop_renders(sound_id: str) -> None:
     root = render_root()
-    if root.is_symlink() or not root.is_dir():
+    if is_link(root) or not root.is_dir():
         return
     for path in root.glob(f"{sound_id}-*.wav"):
-        if not path.is_symlink():
+        if not is_link(path):
             path.unlink(missing_ok=True)
 
 
 def _prune_renders(root: Path) -> None:
-    files = [p for p in root.glob("*.wav") if p.is_file() and not p.is_symlink()]
+    files = [p for p in root.glob("*.wav") if p.is_file() and not is_link(p)]
     if len(files) <= RENDER_CACHE_MAX_FILES:
         return
     files.sort(key=lambda p: p.stat().st_mtime)
@@ -920,7 +922,7 @@ def render(sound_id: str, volume: int) -> Rendered | None:
     _, source, sha = entry
     volume = max(0, min(100, int(volume)))
     root = render_root()
-    if sounds_root().is_symlink() or root.is_symlink():
+    if is_link(sounds_root()) or is_link(root):
         return None
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     name = f"{sound_id}-{sha[:8]}-{volume}.wav"

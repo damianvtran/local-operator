@@ -183,14 +183,15 @@ def _leaf_fd(
 
 @contextmanager
 def held_directory(path: Path) -> Iterator[None]:
-    """Hold ``path``, a real folder and no link, so it can't be replaced meanwhile.
+    """Hold ``path``, a real folder and no link, so another program can't swap it.
 
-    What a caller opens inside by path is then inside. Its parents are trusted, or held
-    by the caller.
+    A read-access handle without write sharing is enough: Windows refuses another
+    program's rename or delete of the folder, and refuses even FILE_WRITE_ATTRIBUTES.
+    What a caller opens inside by path is then inside.
     """
     if not valid_component(path.name):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
-    handle = _open(path, directory=True, share_write=True)
+    handle = _open(path, directory=True)
     try:
         yield
     finally:

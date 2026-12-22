@@ -49,6 +49,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.network import workset
 
 #: Version of the ``--status --json`` document. ``executes: false`` is part of the
@@ -167,7 +168,7 @@ def cwd_refusal(home: Path, config: Path, home_rel: str, roots: Sequence[str]) -
         path = engine.contained_path(home, home_rel)
     except engine.ContainmentError as exc:
         return exc.detail
-    if path.is_symlink() or not path.is_dir():
+    if is_link(path) or not path.is_dir():
         return "not a directory"
     return ""
 
@@ -188,7 +189,7 @@ def target_state(path: Path) -> tuple[str, str]:
     except OSError as exc:
         return "unknown", f"unreadable ({type(exc).__name__})"
     if not stat.S_ISDIR(info.st_mode):
-        return "present_unverified", "symlink" if stat.S_ISLNK(info.st_mode) else "not_directory"
+        return "present_unverified", "symlink" if stat_is_link(info) else "not_directory"
     try:
         with os.scandir(path) as entries:
             empty = next(entries, None) is None

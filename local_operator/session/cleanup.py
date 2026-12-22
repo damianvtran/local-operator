@@ -93,6 +93,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
+from local_operator.atomic_files import is_link
 from local_operator.session import compression
 from local_operator.session.retention import (
     _SIDECAR_NAMES,
@@ -1102,7 +1103,7 @@ def _refusal(target: Path, config_dir: Path | None) -> str | None:
     no post-resolve ``is_symlink`` test could ever be true — review F1, QA Q1.)
     """
     try:
-        if target.is_symlink():
+        if is_link(target):
             return "target is a symlink"
     except OSError:
         # An unreadable target lands here; ``resolve`` below refuses it with
@@ -1446,7 +1447,7 @@ def _try_cache_flock(cache_root: Path, lock_path: Path) -> Iterator[bool]:
 def _drop_cache_dir_files(cache_root: Path, subdir: Path) -> None:
     """Unlink regular files directly inside ``subdir``; never removes directories."""
     try:
-        if subdir.is_symlink() or not subdir.is_dir():
+        if is_link(subdir) or not subdir.is_dir():
             return
         with os.scandir(subdir) as entries:
             for entry in entries:
@@ -1528,13 +1529,13 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
     ):
         cache_root = Path(config_dir) / "cache"
         try:
-            if not cache_root.is_symlink() and cache_root.is_dir():
+            if not is_link(cache_root) and cache_root.is_dir():
                 # 1. cache/transcript_index/<sid>.* (.json, .snapshot, .log, .build.lock,
                 #    .publish.lock). Acquire non-blocking locks in build -> publish order
                 #    (matching ``transcript_index.refresh_index``) before unlinking
                 #    companions and the lock files while held; leave untouched if busy.
                 ti_dir = cache_root / "transcript_index"
-                if not ti_dir.is_symlink() and ti_dir.is_dir():
+                if not is_link(ti_dir) and ti_dir.is_dir():
                     prefix = f"{session_id}."
                     ti_build_lock = ti_dir / f"{session_id}.build.lock"
                     ti_publish_lock = ti_dir / f"{session_id}.publish.lock"
@@ -1572,7 +1573,7 @@ def _drop_session_sidecars(config_dir: Path, session_id: str) -> None:
                     #    unlinking companions and ``.build.lock`` while held; leave the
                     #    directory untouched if busy.
                     rm_dir = ti_dir / "read-models" / session_id
-                    if not rm_dir.is_symlink() and rm_dir.is_dir():
+                    if not is_link(rm_dir) and rm_dir.is_dir():
                         rm_lock = rm_dir / ".build.lock"
                         with _try_cache_flock(cache_root, rm_lock) as rm_ok:
                             if rm_ok:
@@ -1974,7 +1975,7 @@ def quarantine_claimed_session_dir(
             raise OSError(f"claimed by {claimant or 'nobody'}, not this process")
         holding.mkdir(parents=True, exist_ok=True)
         expected_holding = config_root.resolve(strict=True) / "network" / QUARANTINE_DIRNAME
-        if holding.is_symlink() or holding.resolve(strict=True) != expected_holding:
+        if is_link(holding) or holding.resolve(strict=True) != expected_holding:
             raise OSError("the quarantine directory is not where it should be")
         if os.path.lexists(landing):
             raise FileExistsError(errno.EEXIST, "destination exists", os.fspath(landing))
@@ -2107,7 +2108,7 @@ def publish_staged_recovery(
         raise OSError(f"unsafe session id {session_id!r}")
     store = config_root / SESSIONS_DIRNAME
     store.mkdir(parents=True, exist_ok=True)
-    if store.is_symlink() or store.resolve(strict=True) != (
+    if is_link(store) or store.resolve(strict=True) != (
         config_root.resolve(strict=True) / SESSIONS_DIRNAME
     ):
         raise OSError("the session store is not where it should be")
@@ -2140,7 +2141,7 @@ def quarantine_staged_recovery(
         _verified_recovery_staging(staging, config_root, created)
         holding.mkdir(parents=True, exist_ok=True)
         expected_holding = config_root.resolve(strict=True) / "network" / QUARANTINE_DIRNAME
-        if holding.is_symlink() or holding.resolve(strict=True) != expected_holding:
+        if is_link(holding) or holding.resolve(strict=True) != expected_holding:
             raise OSError("the quarantine directory is not where it should be")
         _rename_proven(staging, landing, created)
     except OSError as exc:
@@ -2193,7 +2194,7 @@ def remove_fresh_session_dir(
     unlogged loss.
     """
     try:
-        if target.is_symlink():
+        if is_link(target):
             logger.warning("session cleanup: REFUSED to remove fresh %s (symlink)", target)
             return False
         resolved = target.resolve(strict=True)
@@ -2382,7 +2383,7 @@ def _widen_for_removal(root: Path) -> int:
             break
         for entry in children:
             try:
-                if entry.is_symlink():
+                if is_link(entry):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     stack.append((entry.path, depth + 1))
@@ -2467,7 +2468,7 @@ def _bounded_rmtree(target: Path) -> None:
         """
         for candidate in (Path(path).parent, Path(path)):
             try:
-                if candidate.is_symlink() or not candidate.resolve().is_relative_to(resolved_root):
+                if is_link(candidate) or not candidate.resolve().is_relative_to(resolved_root):
                     continue
             except (OSError, RuntimeError):  # pragma: no cover — gone, or a loop
                 continue
@@ -2524,7 +2525,7 @@ def _scratchpad_refusal(target: Path, *, config_dir: Path | None, sessions_dir: 
     is given, it must be THAT config dir's store.
     """
     try:
-        if target.is_symlink():
+        if is_link(target):
             return "target is a symlink"
     except OSError:
         # An unreadable target lands here; ``resolve`` below refuses it with

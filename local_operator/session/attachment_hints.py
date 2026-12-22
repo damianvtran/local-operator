@@ -115,6 +115,7 @@ import base64
 import os
 from pathlib import Path
 
+from local_operator.atomic_files import is_link
 from local_operator.compaction.marker import COMPACTION_MARKER_TYPE
 from local_operator.harness.derived_ids import HINT_ID_SUFFIX
 from local_operator.harness.types import (
@@ -450,7 +451,7 @@ def _stops_at_symlink(resolved: Path) -> bool:
         if probe.parent == probe:
             return False
         probe = probe.parent
-    return probe.is_symlink()
+    return is_link(probe)
 
 
 def _hinted_copy(message: Message, note: str) -> Message:

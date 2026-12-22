@@ -62,6 +62,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import is_link
 from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     GOAL_SIDECAR_NAME,
@@ -644,7 +645,7 @@ def _refuse_entry(entry: Path, source: Path) -> None:
     already leaves the user exactly where they were (design D2).
     """
     rel = _relative_path(entry, source)
-    if entry.is_symlink():
+    if is_link(entry):
         raise ForkError(
             f"replace the link at {rel} in this conversation's roles folder with a real "
             "copy of what it points at, then fork again — a fork does not copy links, "
@@ -739,7 +740,7 @@ def _copy_roles_tree(parent_dir: Path, fork_dir: Path) -> None:
     source = parent_dir / SESSION_ROLES_DIRNAME
     if not os.path.lexists(source):
         return
-    if source.is_symlink() or not source.is_dir():
+    if is_link(source) or not source.is_dir():
         raise ForkError(
             "replace the roles folder with a folder of definitions and fork again — "
             f"{source} is not a folder, so this conversation's roles cannot be copied. "

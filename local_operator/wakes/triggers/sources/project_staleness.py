@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from local_operator.atomic_files import is_link
 from local_operator.wakes import triggers as _triggers
 from local_operator.wakes.triggers import TriggerContext, TriggerInstance
 
@@ -155,7 +156,7 @@ def _read_rows(root: Path) -> list[dict[str, Any]]:
         # The same neighbourhood rules ProjectRegistry._load applies: dot
         # entries are lock/temp files, symlinks are refused, and only .json
         # files are rows.
-        if child.name.startswith(".") or child.is_symlink() or not child.is_file():
+        if child.name.startswith(".") or is_link(child) or not child.is_file():
             continue
         if not child.name.endswith(".json"):
             continue

@@ -140,6 +140,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from local_operator.atomic_files import is_link
 from local_operator.harness.approval import GATE_TIMEOUT_CUSTOM_TYPE
 from local_operator.harness.message_types import MODEL_VISIBLE_INJECTED_TYPES
 from local_operator.harness.rows import gate_timeout_subject
@@ -1759,7 +1760,7 @@ class DivergenceJudge:
         try:
             audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             if os.name == "nt":  # pragma: no cover - no O_NOFOLLOW on Windows
-                if audit_dir.is_symlink() or path.is_symlink():
+                if is_link(audit_dir) or is_link(path):
                     raise OSError(f"{path} is reached through a symlink")
                 fd = os.open(path, _AUDIT_OPEN_FLAGS, 0o600)
             else:

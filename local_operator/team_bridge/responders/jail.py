@@ -124,6 +124,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping, Sequence
 
+from local_operator.atomic_files import is_link
 from local_operator.tools import confinement as _confinement
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -356,7 +357,7 @@ class ResponderJail:
         # The LEAF must not be a symlink (review R1-3): resolving one would
         # make whatever it points at (``~/workspace``, ``~/.ssh``) the run's
         # read+write root. Only the parent is resolved; the leaf is kept.
-        if raw.is_symlink():
+        if is_link(raw):
             raise JailUnavailable(f"run home {raw} is a symlink")
         if raw.exists() and not raw.is_dir():
             raise JailUnavailable(f"run home {raw} is not a directory")

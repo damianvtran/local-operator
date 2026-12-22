@@ -60,7 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 from local_operator.session.approval_policy import OVERRIDE_FILENAME
 from local_operator.session.runtime.artefact_names import SIGNAL_REFUSALS_NAME
 
@@ -353,7 +353,7 @@ def family_entries(directory: Path) -> list[str]:
     return [
         child.name
         for child in children
-        if child.is_file() and not child.is_symlink() and in_copy_set_family(child.name)
+        if child.is_file() and not is_link(child) and in_copy_set_family(child.name)
     ]
 
 
@@ -880,7 +880,7 @@ def content_trees(directory: Path) -> list[str]:
     found: list[str] = []
     for name in COPY_SET_TREES:
         path = directory / name
-        if path.is_dir() and not path.is_symlink():
+        if path.is_dir() and not is_link(path):
             found.append(name)
     try:
         children = sorted(directory.iterdir())
@@ -891,7 +891,7 @@ def content_trees(directory: Path) -> list[str]:
             continue
         if child.name == ATTACHMENTS_DIRNAME:
             continue
-        if child.is_dir() and not child.is_symlink():
+        if child.is_dir() and not is_link(child):
             found.append(child.name)
     return found
 
@@ -966,7 +966,7 @@ def _tree_entries(
             keep: list[str] = []
             for name in sorted(dirnames):
                 path = Path(parent) / name
-                if not path.is_symlink():
+                if not is_link(path):
                     keep.append(name)
                     continue
                 flat = f"{tree}/{path.relative_to(base).as_posix()}"
@@ -979,7 +979,7 @@ def _tree_entries(
             for name in sorted(filenames):
                 path = Path(parent) / name
                 flat = f"{tree}/{path.relative_to(base).as_posix()}"
-                if path.is_symlink():
+                if is_link(path):
                     target = _portable_link_target(directory, path)
                     if target:
                         links.append((flat, target))
@@ -1074,10 +1074,10 @@ def unlisted_entries(directory: Path) -> list[str]:
     for child in children:
         name = child.name
         # Dropped only as the regular file the OS writes (see ``OS_METADATA_NAMES``).
-        if name in OS_METADATA_NAMES and (child.is_symlink() or not child.is_file()):
+        if name in OS_METADATA_NAMES and (is_link(child) or not child.is_file()):
             found.append(name)
             continue
-        if child.is_symlink() and name in listed and name not in NEVER_COPIED:
+        if is_link(child) and name in listed and name not in NEVER_COPIED:
             found.append(name)
             continue
         if name in listed or name in CACHE_TREE_NAMES:
@@ -1088,11 +1088,11 @@ def unlisted_entries(directory: Path) -> list[str]:
         # receipt's name falls through to the refusal below rather than being accepted
         # here and then silently not carried, which is the silent-drop half of the bug
         # this family exists to close.
-        if child.is_file() and not child.is_symlink() and in_copy_set_family(name):
+        if child.is_file() and not is_link(child) and in_copy_set_family(name):
             continue
-        if name.endswith(TRANSIENT_SUFFIX) and child.is_file() and not child.is_symlink():
+        if name.endswith(TRANSIENT_SUFFIX) and child.is_file() and not is_link(child):
             continue
-        if child.is_dir() and not child.is_symlink():
+        if child.is_dir() and not is_link(child):
             # A DIRECTORY IS CONTENT, EXCEPT WHERE IT IS THE STORE'S OWN. ``attachments``
             # at a session root is not a blob store (the store lives at the config root)
             # and not a member of the copy set, so it is refused like any other name this
@@ -1119,7 +1119,7 @@ def excluded_cache_trees(directory: Path) -> list[str]:
     return [
         child.name
         for child in children
-        if child.name in CACHE_TREE_NAMES and child.is_dir() and not child.is_symlink()
+        if child.name in CACHE_TREE_NAMES and child.is_dir() and not is_link(child)
     ]
 
 
@@ -1137,7 +1137,7 @@ def symlinked_tree_entries(directory: Path) -> list[str]:
         children = sorted(Path(directory).iterdir())
     except OSError:
         return []
-    return [child.name for child in children if child.name in COPY_SET_TREES and child.is_symlink()]
+    return [child.name for child in children if child.name in COPY_SET_TREES and is_link(child)]
 
 
 def transient_entries(directory: Path) -> list[str]:
@@ -1154,7 +1154,7 @@ def transient_entries(directory: Path) -> list[str]:
     return [
         child.name
         for child in children
-        if child.name.endswith(TRANSIENT_SUFFIX) and child.is_file() and not child.is_symlink()
+        if child.name.endswith(TRANSIENT_SUFFIX) and child.is_file() and not is_link(child)
     ]
 
 
@@ -2152,7 +2152,7 @@ def _stamp_refusal(
             # answering "" here is one failed copy, never a corrupt one.
             return ""
         expected_bytes, expected_mtime = stamp.stat_bytes, stamp.mtime_ns
-    if path.is_symlink() and "/" not in name:
+    if is_link(path) and "/" not in name:
         # A ROOT-LEVEL LINK IS REFUSED AS ONE (review round 3, NIT 2). The stamp above was
         # taken through the link (a copy-set name is a FILE whose bytes travel), so the
         # lstat comparison below reported a size mismatch as "the conversation changed
@@ -2165,7 +2165,7 @@ def _stamp_refusal(
             "own files, not a link: replace it with the file it points at, then try again"
         )
     try:
-        stat = path.lstat() if path.is_symlink() else path.stat()
+        stat = path.lstat() if is_link(path) else path.stat()
     except OSError:
         return f"{name} is no longer on this device"
     if int(expected_bytes) != stat.st_size:
@@ -2229,7 +2229,7 @@ def _served_span(
     transcript a live runtime owns still goes through ``_safe_region`` (its served length
     is not the file's length), and a link is served from its target text.
     """
-    if path.is_symlink():
+    if is_link(path):
         payload = os.readlink(path).encode("utf-8")
         return payload[offset : offset + limit], len(payload), offset + limit >= len(payload)
     if name != TRANSCRIPT_NAME or whole_transcript:
@@ -2445,14 +2445,14 @@ def _capture_transcript_state(directory: Path) -> dict[str, bytes]:
     return {
         path.name: path.read_bytes()
         for path in directory.iterdir()
-        if path.is_file() and not path.is_symlink()
+        if path.is_file() and not is_link(path)
     }
 
 
 def _restore_transcript_state(directory: Path, state: dict[str, bytes]) -> None:
     """Restore every pre-pull root file and remove files this attempt introduced."""
     for path in directory.iterdir():
-        if path.is_file() and not path.is_symlink() and path.name not in state:
+        if path.is_file() and not is_link(path) and path.name not in state:
             path.unlink()
     for name, payload in state.items():
         (directory / name).write_bytes(payload)
@@ -3005,7 +3005,7 @@ def _validate_plan_destinations(
                 check_target(probe.parent / target / suffix, name, seen | {probe})
                 return
             probe = probe.parent
-        if lexical.is_symlink():
+        if is_link(lexical):
             target = os.readlink(lexical)
             if Path(target).is_absolute():
                 raise SyncRefused(
@@ -3158,7 +3158,7 @@ def _held_member_digest_now(
     # reach the caller as that refusal rather than as a retry.
     _assert_contained(scope, target, leaf_link=is_link)
     if is_link:
-        if not target.is_symlink():
+        if not is_link(target):
             return ""
         try:
             return sha256_bytes(os.readlink(target).encode("utf-8"))
@@ -3167,7 +3167,7 @@ def _held_member_digest_now(
     # A LEAF LINK IS REFUSED ABOVE (``leaf_link=False``), not read as absent: this branch
     # only runs after a swap in the window since that check, and the swap is the caller's
     # retry to make.
-    if target.is_symlink() or not target.is_file():
+    if is_link(target) or not target.is_file():
         return ""
     try:
         read_fd = _open_for_read(target, scope)
@@ -3292,7 +3292,7 @@ def _assert_contained(scope: _WriteScope, path: Path, *, leaf_link: bool) -> Non
                 raise _refuse_io(str(path), f"path component {part!r} is unsafe.") from error
             if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise _refuse_io(str(path), f"path component {part!r} is a symbolic link.")
-        if probe.is_symlink() and not (is_leaf and leaf_link):
+        if is_link(probe) and not (is_leaf and leaf_link):
             raise _refuse_io(str(path), f"path component {part!r} is a symbolic link.")
         if not is_leaf and probe.exists() and not probe.is_dir():
             raise _refuse_io(str(path), f"parent component {part!r} is not a directory.")
@@ -3331,7 +3331,7 @@ def _open_directory(scope: _WriteScope, relative: Path, name: str, *, create: bo
         scope.allowed_root.mkdir(parents=True, exist_ok=True)
     # The anchor is already resolved, so its own spelling is not a link question;
     # only a root that is not a real directory (or was swapped for one) refuses.
-    if scope.anchor.is_symlink() or not scope.anchor.is_dir():
+    if is_link(scope.anchor) or not scope.anchor.is_dir():
         raise _refuse_io(name, "the trusted anchor is not a real directory.")
     try:
         fd = os.open(scope.anchor, flags)
@@ -3469,7 +3469,7 @@ def _replace_at(
     parent = _open_directory(scope, scope.relative_in(destination.parent), destination.name)
     try:
         try:
-            if destination.is_symlink() and not replacing_link:
+            if is_link(destination) and not replacing_link:
                 raise _refuse_io(destination.name, "the destination leaf became a symbolic link.")
             os.replace(stage.name, destination.name, src_dir_fd=parent, dst_dir_fd=parent)
         except SyncRefused:
@@ -3512,7 +3512,7 @@ open_stage = _open_stage
 
 def _copy_contained(source: Path, destination: Path, scope: _WriteScope) -> None:
     """Copy real source bytes through a verified, no-follow destination stage."""
-    if source.is_symlink() or not source.is_file():
+    if is_link(source) or not source.is_file():
         raise SyncRefused(
             "incomplete_replica", f"Recovery source {source.name!r} is not a real file."
         )
@@ -4075,7 +4075,7 @@ def _verify_replica_against_cursor(root: Path, session_id: str, source: Path) ->
             if str(name).startswith(ATTACHMENT_PREFIX)
             else source / str(name)
         )
-        if not landing.is_symlink() and not landing.is_file():
+        if not is_link(landing) and not landing.is_file():
             # A MEMBER THE CURSOR ATTESTED AND THAT IS NO LONGER ON DISK IS A MISMATCH,
             # NAMED (review round 3, MINOR 3). The whole-set digest below does refuse this
             # recovery — the promoted copy is missing a member the sync verified — but it
@@ -4089,7 +4089,7 @@ def _verify_replica_against_cursor(root: Path, session_id: str, source: Path) ->
             )
         got = (
             sha256_bytes(os.readlink(landing).encode("utf-8"))
-            if landing.is_symlink()
+            if is_link(landing)
             else _stream_digest(landing)
         )
         if got != str(wanted):
@@ -4243,7 +4243,7 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
             for blob in sorted(blob_source.glob("*.bin")):
                 _assert_contained(_write_scope(blob_source, blob_source), blob, leaf_link=False)
                 sidecar = blob.with_name(f"{blob.stem}{ATTACHMENT_SIDECAR_SUFFIX}")
-                if sidecar.exists() or sidecar.is_symlink():
+                if sidecar.exists() or is_link(sidecar):
                     _assert_contained(
                         _write_scope(blob_source, blob_source), sidecar, leaf_link=False
                     )
@@ -4251,8 +4251,8 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
             if name in NEVER_COPIED:
                 continue
             candidate = source / name
-            if not candidate.is_file() or candidate.is_symlink():
-                if candidate.is_symlink():
+            if not candidate.is_file() or is_link(candidate):
+                if is_link(candidate):
                     raise SyncRefused(
                         "incomplete_replica", f"Recovery member {name!r} is a symbolic link."
                     )
@@ -4297,7 +4297,7 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
         # recovered conversation renders broken images. The ``.json`` sidecar
         # carries the mime type and was already copied below; a blob without it is
         # a download of the wrong type, which is why the two travel together.
-        if blob_source.is_symlink():
+        if is_link(blob_source):
             raise SyncRefused(
                 "incomplete_replica", "The replica attachment directory is a symbolic link."
             )
@@ -4305,13 +4305,13 @@ def promote_replica(root: Path, session_id: str, *, new_id: str = "") -> dict[st
             store = Path(root) / "attachments"
             _assert_contained(store_scope, store, leaf_link=False)
             for blob in sorted(blob_source.glob("*.bin")):
-                if blob.is_symlink() or not blob.is_file():
+                if is_link(blob) or not blob.is_file():
                     raise SyncRefused(
                         "incomplete_replica", f"Recovery blob {blob.name!r} is not a real file."
                     )
                 _copy_contained(blob, store / blob.name, store_scope)
                 sidecar = blob.with_name(f"{blob.stem}{ATTACHMENT_SIDECAR_SUFFIX}")
-                if sidecar.is_symlink():
+                if is_link(sidecar):
                     raise SyncRefused(
                         "incomplete_replica",
                         f"Recovery sidecar {sidecar.name!r} is a symbolic link.",

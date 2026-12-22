@@ -47,6 +47,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, NoReturn, Sequence
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.network.credentials.types import (
     CredentialPlacementEntry,
     Holder,
@@ -216,7 +217,7 @@ def _checked_info(info: os.stat_result, *, directory: bool, private: bool = True
     # Windows junctions may be directories without S_ISLNK. chmod there requests
     # legacy writable/private modes; it does NOT establish owner-only ACLs.
     if (
-        stat.S_ISLNK(info.st_mode)
+        stat_is_link(info)
         or getattr(info, "st_file_attributes", 0)
         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
         or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 
 _MARK = "side-conversation.json"
 _PROMOTED = "promoted-side-conversation.json"
@@ -97,7 +97,7 @@ def promote(directory: Path) -> bool:
             return False
         marker.replace(receipt)
     except FileNotFoundError:
-        return not is_side(directory) and receipt.is_file() and not receipt.is_symlink()
+        return not is_side(directory) and receipt.is_file() and not is_link(receipt)
     except OSError:
         return False
     return True

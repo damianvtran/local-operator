@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.operator.keychain import FILE_ONLY, SECURE_ENCLAVE
 from local_operator.operator.verify import key_id_for, spki_fp
 from local_operator.paths import config_dir
@@ -471,7 +472,7 @@ def _path_is_symlink_free(path: Path) -> bool:
         current = current / part
         try:
             info = os.lstat(current)
-            if stat.S_ISLNK(info.st_mode):
+            if stat_is_link(info):
                 return False
             # R1-5: a Windows directory JUNCTION is a mount-point reparse point,
             # which ``S_ISLNK`` does not report, yet the kernel follows it like a

@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator import install_transaction as _tx
+from local_operator.atomic_files import is_link
 
 MANIFEST_SCHEMA = "update-recovery-manifest.v1"
 CANDIDATE_CLASS = "legacy_abandonment_candidate"
@@ -136,14 +137,14 @@ def _referenced_generations(root: Path) -> tuple[set[str], list[str]]:
     uncertain: list[str] = []
     store = root / "generations"
     current = root / "current"
-    if (current.exists() or current.is_symlink()) and not current.is_symlink():
+    if (current.exists() or is_link(current)) and not is_link(current):
         uncertain.append("current_is_not_a_pointer")
     try:
         entries = sorted(root.iterdir())
     except OSError:
         return names, ["root_unreadable"]
     for entry in entries:
-        if not entry.is_symlink():
+        if not is_link(entry):
             continue
         try:
             target = Path(os.readlink(entry))
@@ -215,7 +216,7 @@ def dry_run_manifest(root: Path, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> d
     excluded: list[dict[str, Any]] = []
     phases: dict[str, int] = {}
     complete = True
-    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+    if is_link(directory) or (directory.exists() and not directory.is_dir()):
         uncertain_root.append("operation_directory_unsafe")
     elif directory.exists():
         for index, path in enumerate(sorted(directory.iterdir())):
@@ -279,7 +280,7 @@ def dry_run_manifest(root: Path, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> d
                 }
             )
     v2_directory = root / _V2_DIR
-    if v2_directory.exists() or v2_directory.is_symlink():
+    if v2_directory.exists() or is_link(v2_directory):
         excluded.append({"relpath": _V2_DIR, "reason": "new_protocol_namespace_out_of_scope"})
     body = {
         "schema": MANIFEST_SCHEMA,
@@ -373,7 +374,7 @@ def _contained(root: Path, relpath: str) -> tuple[Path, Path]:
     namespace, name = relpath.split("/")
     directory = canonical / namespace
     target = directory / name
-    if directory.exists() or directory.is_symlink():
+    if directory.exists() or is_link(directory):
         info = directory.lstat()
         if (
             not stat.S_ISDIR(info.st_mode)
@@ -381,7 +382,7 @@ def _contained(root: Path, relpath: str) -> tuple[Path, Path]:
             or Path(os.path.realpath(directory)) != directory
         ):
             raise ManifestError(f"operation directory escapes the install root: {namespace}")
-        if target.is_symlink() or Path(os.path.realpath(target)).parent != directory:
+        if is_link(target) or Path(os.path.realpath(target)).parent != directory:
             raise ManifestError(f"manifest target escapes its operation directory: {relpath}")
     return directory, target
 
@@ -564,7 +565,7 @@ def restore_manifest(
         held.validate(root)
         plan, report["already_present"] = _restore_plan(entries, store, root)
         for restore, directory, target, data in plan:
-            if not directory.exists() and not directory.is_symlink():
+            if not directory.exists() and not is_link(directory):
                 directory.mkdir(mode=0o700)
             _contained(root, restore["relpath"])
             if not _write_exclusive(
@@ -635,7 +636,7 @@ def archive_candidates(
         _directory, source = _contained(root, relpath)
         identifier = source.name[: -len(".json")]
         found = index.get(identifier)
-        if not source.exists() and not source.is_symlink():
+        if not source.exists() and not is_link(source):
             if found is not None and _sha256_file(archive / found[2]) == restore["content_sha256"]:
                 report["already_archived"].append(relpath)
                 continue
@@ -673,7 +674,7 @@ def retirable_sealed_v2(root: Path, *, keep: int) -> list[tuple[str, Path]]:
     """
     root = _tx.canonical_root(root)
     directory = root / _V2_DIR
-    if not directory.exists() and not directory.is_symlink():
+    if not directory.exists() and not is_link(directory):
         return []
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
@@ -755,7 +756,7 @@ def _pointer_realpaths(root: Path) -> list[Path] | None:
     except OSError:
         return None
     for entry in entries:
-        if not entry.is_symlink():
+        if not is_link(entry):
             continue
         try:
             targets.append(Path(os.path.realpath(entry)))
@@ -785,6 +786,6 @@ def _v2_generations_protected(
         if any(target == real or real in target.parents for target in pointers):
             return True
         attempt = root / "generations" / name / _tx.ATTEMPT_NAME
-        if attempt.exists() or attempt.is_symlink():
+        if attempt.exists() or is_link(attempt):
             return True
     return False

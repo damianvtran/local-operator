@@ -86,6 +86,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from local_operator import procstate
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.network.workset import Excluded, Recipe
 
 logger = logging.getLogger(__name__)
@@ -771,7 +772,7 @@ def _sha256_file(path: Path) -> str:
 def _private_dir(path: Path) -> Path:
     """Create (0700) or accept ``path``; refuse a symlink in its place."""
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink() or not path.is_dir():
+    if is_link(path) or not path.is_dir():
         raise ContainmentError(str(path))
     return path
 
@@ -825,7 +826,7 @@ def stage_bundle(repo: Path, refs: Sequence[str], have: Sequence[str], out_dir: 
         if {k: saved.get(k) for k in key} != key:
             continue
         cached = out / sidecar.stem
-        if cached.is_file() and not cached.is_symlink() and _sha256_file(cached) == sidecar.stem:
+        if cached.is_file() and not is_link(cached) and _sha256_file(cached) == sidecar.stem:
             return _artifact(cached, sidecar.stem, resolved, have_ids, check)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".bundle", dir=out)
     os.close(fd)
@@ -999,7 +1000,7 @@ def contained_path(home: Path, home_rel: str) -> Path:
             if part not in os.listdir(current):
                 raise ContainmentError(f"aliased component: {home_rel!r}")
             st = os.lstat(nxt)
-            if stat.S_ISLNK(st.st_mode):
+            if stat_is_link(st):
                 raise ContainmentError(f"symlinked component: {home_rel!r}")
             if i < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
                 raise ContainmentError(f"non-directory component: {home_rel!r}")
@@ -1018,7 +1019,7 @@ def _make_dirs(home: Path, target: Path) -> None:
             current.mkdir(mode=0o755)
         except FileExistsError:
             pass
-        if current.is_symlink() or not current.is_dir():
+        if is_link(current) or not current.is_dir():
             raise ContainmentError(str(current))
 
 
@@ -1438,7 +1439,7 @@ def clone_primary(
         return resolve_primary(remote_url, home_rel, home=home)
     if make_parents:
         _make_dirs(home, target)
-    elif not target.parent.is_dir() or target.parent.is_symlink():
+    elif not target.parent.is_dir() or is_link(target.parent):
         raise MoveWorksetError("clone_parent_refused", "the parent directory does not exist")
     need = max(pack_bytes, 0) * 2 + CLONE_HEADROOM_BYTES
     if shutil.disk_usage(target.parent).free < need:
@@ -1483,7 +1484,7 @@ def _checkout_clone(dest: Path) -> None:
 def _clone_marker(target: Path) -> dict[str, Any] | None:
     git_dir = target / ".git"
     marker = git_dir / CLONE_MARKER
-    if target.is_symlink() or git_dir.is_symlink() or marker.is_symlink():
+    if is_link(target) or is_link(git_dir) or is_link(marker):
         return None
     try:
         data = json.loads(marker.read_text())
@@ -1526,7 +1527,7 @@ def remove_own_clone(
         target = contained_path(home, home_rel)
     except ContainmentError:
         return False
-    if not target.is_dir() or target.is_symlink():
+    if not target.is_dir() or is_link(target):
         return False
     data = _clone_marker(target)
     if not data or not session_id or not lease_epoch:
@@ -1738,7 +1739,7 @@ def _departed_branch_tip(
         return None
     path = Path(config) / "network" / "workset-departed" / f"{session_id}.json"
     try:
-        if path.is_symlink():
+        if is_link(path):
             return None
         record = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -1769,7 +1770,7 @@ def _journal_entry(config: Path | None, session_id: str, target_rel: str) -> dic
         return None
     path = Path(config) / "network" / "workset-departed" / f"{session_id}.json"
     try:
-        if path.is_symlink():
+        if is_link(path):
             return None
         record = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -1841,7 +1842,7 @@ def _arrived_marker(tree: Path) -> dict[str, Any] | None:
         return None
     marker = Path(proc.stdout.strip()) / ARRIVED_MARKER
     try:
-        if marker.is_symlink():
+        if is_link(marker):
             return None
         data = json.loads(marker.read_text())
     except (OSError, ValueError):
@@ -1950,7 +1951,7 @@ def restore(
     if not re.fullmatch(r"[0-9a-f]{64}", hexdigest):
         raise MoveWorksetError("invalid_digest", plan.bundle_digest)
     bundle = Path(artifact_dir) / hexdigest
-    if Path(artifact_dir).is_symlink() or bundle.is_symlink() or not bundle.is_file():
+    if is_link(Path(artifact_dir)) or is_link(bundle) or not bundle.is_file():
         return RestoreReport("pending_restore", plan.path, reason="artifact_missing")
     if _sha256_file(bundle) != hexdigest:
         return RestoreReport("pending_restore", plan.path, reason="artifact_corrupt")

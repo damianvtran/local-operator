@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from local_operator import install_transaction as _tx
+from local_operator.atomic_files import is_link
 from local_operator.install_transaction import (
     CAPACITY_STATES,
     OCCURRENCE_KINDS,
@@ -181,14 +182,14 @@ def _v2_path(root: Path, identifier: str, *, create: bool = False) -> Path:
     if not _valid_hex(identifier):
         raise FencedOperationError("fenced update operation identity is invalid")
     directory = root / V2_OPERATION_DIR
-    if create and not directory.exists() and not directory.is_symlink():
+    if create and not directory.exists() and not is_link(directory):
         directory.mkdir(mode=0o700)
     _require_safe_directory(directory)
     return directory / f"{identifier}.json"
 
 
 def _require_safe_directory(directory: Path) -> None:
-    if directory.exists() or directory.is_symlink():
+    if directory.exists() or is_link(directory):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
             raise FencedOperationError(
@@ -524,7 +525,7 @@ def link_generation(context: WriterContext, generation: Path) -> None:
     """
     root = _tx.canonical_root(context.root)
     with _fenced(context, "link") as record:
-        if generation.is_symlink() or generation.parent != root / "generations":
+        if is_link(generation) or generation.parent != root / "generations":
             raise FencedOperationError(
                 "candidate recovery is outside the canonical generation store"
             )
@@ -532,12 +533,12 @@ def link_generation(context: WriterContext, generation: Path) -> None:
         if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
             raise FencedOperationError("candidate generation is unsafe; nothing was linked")
         legacy = generation / LEGACY_SIDECAR_NAME
-        if legacy.exists() or legacy.is_symlink():
+        if legacy.exists() or is_link(legacy):
             raise FencedOperationError(
                 "generation carries a legacy recovery sidecar; never dual-publish"
             )
         locator = generation / V2_SIDECAR_NAME
-        if locator.exists() or locator.is_symlink():
+        if locator.exists() or is_link(locator):
             existing = _tx.read_record(locator)
             if existing is None or existing.get("operation_id") != context.operation_id:
                 raise FencedOperationError("generation already names another operation")
@@ -585,7 +586,7 @@ def seal_blockers(record: dict[str, Any], root: Path | None = None) -> list[str]
                 blockers.append(f"obligation_pending:{name}")
     if root is not None and _valid_hex(record.get("operation_id")):
         legacy = root / _tx.OPERATION_DIR / f"{record['operation_id']}.json"
-        if legacy.exists() or legacy.is_symlink():
+        if legacy.exists() or is_link(legacy):
             blockers.append("legacy_alias")
     return blockers
 
@@ -666,7 +667,7 @@ def operation_status(root: Path, identifier: str) -> dict[str, Any] | None:
     """Observe only: no transaction, no lock creation, no liveness, no writer."""
     root = _tx.canonical_root(root)
     path = _v2_path(root, identifier)
-    if not path.exists() and not path.is_symlink():
+    if not path.exists() and not is_link(path):
         return _archived_status(root, identifier)
     record = _load(path, identifier)
     return {
@@ -704,9 +705,9 @@ def observe_generation(generation: Path) -> dict[str, Any] | None:
     """
     legacy = generation / LEGACY_SIDECAR_NAME
     locator = generation / V2_SIDECAR_NAME
-    if not locator.exists() and not locator.is_symlink():
+    if not locator.exists() and not is_link(locator):
         return None
-    if legacy.exists() or legacy.is_symlink():
+    if legacy.exists() or is_link(legacy):
         raise FencedOperationError("generation carries both recovery protocols; preserve both")
     record = _tx.read_record(locator)
     if (

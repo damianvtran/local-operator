@@ -344,6 +344,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from local_operator.atomic_files import is_link
 from local_operator.session import cleanup as cleanup_module
 from local_operator.session import compression
 from local_operator.session.cleanup import (
@@ -1189,7 +1190,7 @@ def _record_pad_floor(session_dir: Path, *, now: float) -> tuple[str | None, boo
         # straight out of ``run_delegated_pass`` and skipped the progress write
         # for every session the pass had already removed. "Could not look" is a
         # keep and a counted error, exactly like the strict scan below.
-        if pad.is_symlink() or not pad.is_dir():
+        if is_link(pad) or not pad.is_dir():
             return None, False
         newest = effective_mtime_ns(pad.stat(follow_symlinks=False), now=now)
         _bytes, entries, walked, truncated = _bounded_dir_scan(
@@ -1323,7 +1324,7 @@ def scratchpad_git_hazard(session_dir: Path) -> str | None:
     """
     root = os.path.join(os.fspath(session_dir), "scratchpad")
     try:
-        if not os.path.isdir(root) or os.path.islink(root):
+        if not os.path.isdir(root) or is_link(Path(root)):
             return None
     except OSError:
         return "scratchpad cannot be inspected"
@@ -1419,7 +1420,7 @@ def _linked_worktree_shared(repo: Path) -> tuple[Path | None, str | None]:
     layer never follows links, not even to decide what a tree is.
     """
     git_entry = repo / ".git"
-    if git_entry.is_symlink():
+    if is_link(git_entry):
         return None, "the .git entry is a symlink"
     if not git_entry.is_file():
         return None, None
@@ -1912,7 +1913,7 @@ def _dir_contains_git_or_special(directory: Path, *, depth: int = 0) -> bool:
         if name.startswith(RESCUE_BUNDLE_PREFIX) and name.endswith(RESCUE_BUNDLE_SUFFIX):
             return True
         try:
-            if entry.is_symlink():
+            if is_link(entry):
                 return True
             if entry.is_dir(follow_symlinks=False):
                 if os.path.lexists(os.path.join(entry.path, ".git")):
@@ -1986,7 +1987,7 @@ def _plan_pad_content(
     )
 
     root = os.path.join(os.fspath(pad), "scratchpad")
-    if not os.path.isdir(root) or os.path.islink(root):
+    if not os.path.isdir(root) or is_link(Path(root)):
         return None
     plan = _PadPlan(grace_s=grace_s, recent_reason=recent_reason)
     if os.path.lexists(os.path.join(root, ".git")):
@@ -2079,7 +2080,7 @@ def _plan_pad_content(
                 plan.newest_mtime_ns = max(plan.newest_mtime_ns, effective_mtime_ns(info, now=now))
                 if plan.keep_for_recent_edit(now):
                     return plan
-                if entry.is_symlink():
+                if is_link(entry):
                     continue  # never followed, never shape-matched
                 if name == ".git":
                     # Rule (b) never deletes a .git; rule (c) owns every tree,
@@ -2466,7 +2467,7 @@ def _repos_in(directory: Path) -> list[Path]:
             if seen > CONTENT_MAX_ENTRIES:
                 return repos
             try:
-                if entry.is_symlink():
+                if is_link(entry):
                     continue
                 if not entry.is_dir(follow_symlinks=False):
                     continue
@@ -2504,7 +2505,7 @@ def _copy_shaped_children(children: Iterable[os.DirEntry[str]]) -> bool:
 
     for entry in children:
         try:
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            if is_link(entry) or not entry.is_dir(follow_symlinks=False):
                 continue
             if entry.name == ".git":
                 continue
@@ -2698,7 +2699,7 @@ def _prove_copy(
                 info = entry.stat(follow_symlinks=False)
                 eff_ns = effective_mtime_ns(info, now=now)
                 proof.newest_mtime_ns = max(proof.newest_mtime_ns, eff_ns)
-                if entry.is_symlink():
+                if is_link(entry):
                     continue  # never followed: a link is not proof of a copy
                 if entry.name == ".git":
                     # A repository anywhere below makes this NOT a plain copy.
@@ -3093,7 +3094,7 @@ def scan_non_git_copies(
         if session.name.startswith("."):
             continue
         pad = Path(session.path) / "scratchpad"
-        if os.path.isdir(pad) and not os.path.islink(pad):
+        if os.path.isdir(pad) and not is_link(Path(pad)):
             pads.append(pad)
     # ONE report-level merged-tree cache: a configured reference is the same
     # tree for every pad (2,900 pads x 2 references was 5,800 `git ls-tree`
@@ -3233,7 +3234,7 @@ def scan_non_git_copies(
                     pad_newest_mtime_ns = max(
                         pad_newest_mtime_ns, effective_mtime_ns(info, now=moment)
                     )
-                    if entry.is_symlink():
+                    if is_link(entry):
                         continue
                     if not entry.is_dir(follow_symlinks=False):
                         continue
@@ -4541,7 +4542,7 @@ def _maybe_collect_inactive_parent(
     if activity is None or activity > parent_hygiene_cutoff:
         return
     pad = os.path.join(os.fspath(path), PAD_DIRNAME)
-    if os.path.isdir(pad) and not os.path.islink(pad):
+    if os.path.isdir(pad) and not is_link(Path(pad)):
         scan.inactive_parents.append(_Cand(path, activity, compression.has_transcript(path)))
 
 

@@ -57,6 +57,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from local_operator import redaction_shapes
+from local_operator.atomic_files import is_link
 from local_operator.harness.pdf_pages import pdf_page_count
 
 # ---------------------------------------------------------------------------
@@ -5527,7 +5528,7 @@ def check_git_tracked_credentials(
             continue
         disk_path = git_root / rel_path
         try:
-            if disk_path.is_symlink() or not disk_path.is_file():
+            if is_link(disk_path) or not disk_path.is_file():
                 continue
             st = disk_path.stat()
             if st.st_size <= 0 or st.st_size > max_file_bytes:

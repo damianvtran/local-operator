@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
+from local_operator.atomic_files import is_link
 from local_operator.procstate import O_BINARY
 from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable, WakeWriteLock
 from local_operator.wakes.spooled import SOURCE_HELD_JOB_RESULT
@@ -581,7 +582,7 @@ def claim_inbox_batch(batch: InboxReadBatch) -> None:
             raw = b""
             batch.path_identity = None
         else:
-            if path.is_symlink() or not path.is_file():
+            if is_link(path) or not path.is_file():
                 raise OSError("unsafe inbox path")
             batch.path_identity = (stat.st_dev, stat.st_ino)
         batch.raw = raw
@@ -615,7 +616,7 @@ def commit_inbox_batch(batch: InboxReadBatch) -> None:
         return
     with _journal_lock(batch.directory):
         path = inbox_path(batch.directory)
-        if path.is_symlink() or not path.is_file():
+        if is_link(path) or not path.is_file():
             raise OSError("inbox disappeared during claim")
         stat = path.stat()
         if batch.path_identity != (stat.st_dev, stat.st_ino):

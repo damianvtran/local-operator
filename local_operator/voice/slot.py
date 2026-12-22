@@ -123,9 +123,9 @@ def read_slot(config_dir: Path | str) -> VoiceSlot | None:
         _SLOT_CACHE.pop(cache_key, None)
         logger.warning("voice: unreadable slot at %s; treating as empty", path, exc_info=True)
         return None
-    is_link = stat.S_ISLNK(st.st_mode)
+    linked = stat.S_ISLNK(st.st_mode)
     stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-    if not is_link:
+    if not linked:
         cached = _SLOT_CACHE.get(cache_key)
         if cached is not None and cached[:4] == stat_key:
             return cached[4]
@@ -143,19 +143,19 @@ def read_slot(config_dir: Path | str) -> VoiceSlot | None:
         return None
     if not isinstance(data, dict):
         logger.warning("voice: slot at %s is not an object; treating as empty", path)
-        if not is_link:
+        if not linked:
             _cache_slot(cache_key, stat_key, None)
         return None
     session_id = data.get("session_id")
     enabled_at = data.get("enabled_at")
     instance_id = data.get("instance_id")
     if not isinstance(session_id, str) or not session_id:
-        if not is_link:
+        if not linked:
             _cache_slot(cache_key, stat_key, None)
         return None
     # ``bool`` is an ``int`` subclass; a ``true`` here is a hand edit, not a time.
     if not isinstance(enabled_at, int) or isinstance(enabled_at, bool):
-        if not is_link:
+        if not linked:
             _cache_slot(cache_key, stat_key, None)
         return None
     slot = VoiceSlot(
@@ -163,7 +163,7 @@ def read_slot(config_dir: Path | str) -> VoiceSlot | None:
         enabled_at=enabled_at,
         instance_id=instance_id if isinstance(instance_id, str) else "",
     )
-    if not is_link:
+    if not linked:
         _cache_slot(cache_key, stat_key, slot)
     return slot
 

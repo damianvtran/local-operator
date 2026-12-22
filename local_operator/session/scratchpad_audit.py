@@ -57,6 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from local_operator.atomic_files import is_link
 from local_operator.scratchpad import (
     SCRATCHPAD_DIRNAME,
     scratchpad_budget_bytes,
@@ -243,7 +244,7 @@ class _Walk:
                     return False
                 self.entries += 1
                 try:
-                    if entry.is_symlink():
+                    if is_link(entry):
                         self.total += self.count(entry.stat(follow_symlinks=False))
                         continue
                     if entry.is_dir(follow_symlinks=False):
@@ -332,7 +333,7 @@ def _audit_pad(pad: Path, session: str, origin: str, user_visible: bool, cap: in
             name = entry.name
             relative = os.path.relpath(entry.path, pad)
             try:
-                if entry.is_symlink():
+                if is_link(entry):
                     # Never followed. The link's own allocation is the only
                     # number it may contribute: a pad pointing node_modules at
                     # a shared store holds no copy, and measuring the target
@@ -445,7 +446,7 @@ def audit_scratchpads(
             continue
         pad = Path(entry.path) / SCRATCHPAD_DIRNAME
         try:
-            if pad.is_symlink() or not pad.is_dir():
+            if is_link(pad) or not pad.is_dir():
                 continue
         except OSError:
             continue

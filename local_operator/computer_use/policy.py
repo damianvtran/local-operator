@@ -35,7 +35,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from local_operator.atomic_files import set_descriptor_mode
+from local_operator.atomic_files import is_link, set_descriptor_mode, stat_is_link
 from local_operator.computer_use.protocol import (
     ErrorCode,
     Node,
@@ -592,7 +592,7 @@ class ComputerPolicyStore:
                 f"cannot inspect computer-use policy file {path}: {exc}",
             ) from exc
 
-        if stat.S_ISLNK(st.st_mode):
+        if stat_is_link(st):
             raise PolicyError(
                 ErrorCode.POLICY_DENIED,
                 f"refusing symlinked computer-use policy file: {path}",
@@ -655,7 +655,7 @@ class ComputerPolicyStore:
 
     def _write_blocked_apps(self, blocked_apps: list[str]) -> None:
         path = self.policy_path
-        if path.is_symlink():
+        if is_link(path):
             raise PolicyError(
                 ErrorCode.POLICY_DENIED,
                 f"refusing symlinked computer-use policy file: {path}",

@@ -50,6 +50,7 @@ cleanup the session-deletion guard allow-lists for this class.
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -61,7 +62,9 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_text",
     "discard_temp",
+    "is_link",
     "set_descriptor_mode",
+    "stat_is_link",
     "unique_temp",
     "unique_token",
 ]
@@ -120,23 +123,67 @@ def set_descriptor_mode(fd: int, mode: int) -> None:
 #: five tries over ~0.15 s the roster sidecar uses (``session._replace_roster_sidecar``).
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.01
+#: ``IO_REPARSE_TAG_MOUNT_POINT``, which :mod:`stat` names only on Windows.
+_JUNCTION = 0xA0000003
 
 
-def replace_file(temp: Path, target: str | os.PathLike[str]) -> None:
+def is_link(path: Path | os.DirEntry[str]) -> bool:
+    """Whether what is done at ``path`` would happen somewhere else.
+
+    Ask this, not ``is_symlink()``, before writing, moving or deleting: on Windows a
+    folder can also be a junction, which any user may create and ``is_symlink()`` denies.
+    """
+    return path.is_symlink() or path.is_junction()
+
+
+def stat_is_link(info: os.stat_result) -> bool:
+    """:func:`is_link` for the result of an ``lstat``."""
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == _JUNCTION
+
+
+def replace_waited(
+    source: Path, target: Path, *, seconds: float = 2.0, interval: float = 0.05
+) -> None:
+    """A folder rename that waits briefly while a program holds it.
+
+    Windows refuses to rename a folder while a file in it is open, or while a
+    terminal is inside it; a short hold is common (an editor saving, a scanner).
+    """
+    replace_file(source, target, seconds=seconds, interval=interval)
+
+
+def replace_file(
+    temp: Path,
+    target: str | os.PathLike[str],
+    *,
+    seconds: float | None = None,
+    interval: float | None = None,
+) -> None:
     """``os.replace``, waiting out a momentary Windows sharing violation.
 
     Two sessions saving one file at once lost one of the writes there. On POSIX a
     ``PermissionError`` is a real answer, so it is raised at once; a lasting refusal
-    on Windows is raised too, after the last try.
+    on Windows is raised too, after the last try. ``seconds`` waits that long instead
+    of the five default tries (folder renames held by a program use it).
     """
-    for attempt in range(_REPLACE_ATTEMPTS):
+    deadline = None if seconds is None else time.monotonic() + seconds
+    attempt = 0
+    while True:
         try:
             os.replace(temp, target)
             return
         except PermissionError:
-            if not procstate.is_windows() or attempt == _REPLACE_ATTEMPTS - 1:
+            if not procstate.is_windows():
                 raise
-        time.sleep(_REPLACE_BACKOFF_S * 2**attempt)
+            if deadline is not None:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(interval if interval is not None else _REPLACE_BACKOFF_S)
+            else:
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_REPLACE_BACKOFF_S * 2**attempt)
+                attempt += 1
 
 
 def atomic_write_bytes(

@@ -17,6 +17,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import is_link
 from local_operator.guard import work_friction_wire as wire
 from local_operator.guard._sqlite import open_store
 from local_operator.guard.consent import GuardConsentHost, team_tenants
@@ -74,7 +75,7 @@ def base(root: Path, tenant: str) -> Base:
     orgs = [name for tid, name in team_tenants(root) if tid == tenant]
     require(account and len(orgs) == 1)
     path = eligibility.record_path(root)
-    require(not path.is_symlink() and path.stat().st_nlink == 1)
+    require(not is_link(path) and path.stat().st_nlink == 1)
     record = eligibility.read_record(root)
     if not record or record.get("account_id") != account:
         raise wire.Refused
@@ -137,7 +138,7 @@ _DDL = (
 
 
 def _store(path: Path) -> Any:
-    require(not path.is_symlink())
+    require(not is_link(path))
     conn = open_store(path, version=1, ddl=_DDL)
     # Dropping an identifier from the returned view isn't erasure. Scrub the
     # old SQLite cell too, including on the local user's default SQLite build.

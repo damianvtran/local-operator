@@ -63,6 +63,7 @@ from local_operator.atomic_files import (
     atomic_write_bytes,
     atomic_write_text,
     discard_temp,
+    is_link,
     unique_temp,
 )
 from local_operator.evaluation.adapters.api import bound_screen_frame
@@ -1203,7 +1204,7 @@ def _cleanup_sensitive_files(config_dir: Path) -> None:
     for filename in _SENSITIVE_CONFIG_PATTERNS:
         candidate = config_dir / filename
         try:
-            if candidate.is_file() or candidate.is_symlink():
+            if candidate.is_file() or is_link(candidate):
                 candidate.unlink()
         except OSError:
             pass

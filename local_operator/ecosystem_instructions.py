@@ -70,8 +70,6 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from local_operator.path_lists import split_path_list
-
 logger = logging.getLogger("local_operator.ecosystem_instructions")
 
 #: User-scope instruction files imported from the shared agent-tool namespace,
@@ -141,6 +139,9 @@ def ecosystem_instruction_files() -> list[Path]:
     if raw is None:
         candidates = [Path.home() / relative for relative in ECOSYSTEM_INSTRUCTION_PATHS]
     else:
+        # Here and not above: every start loads this module, and few set the variable.
+        from local_operator.path_lists import split_path_list
+
         candidates = split_path_list(raw)
     return [candidate for candidate in candidates if candidate.is_file()]
 

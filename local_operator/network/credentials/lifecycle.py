@@ -59,6 +59,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NoReturn, Optional
 
+from local_operator.atomic_files import is_link
 from local_operator.network import store
 from local_operator.network.credentials import consent, placement
 from local_operator.network.types import MeshRefusal
@@ -420,7 +421,7 @@ class LifecycleStore:
         self.network_id = network_id
         self.root = placement._config_root(root)
         self.path = lifecycle_path(network_id, self.root)
-        if self.path.parent.is_symlink() or self.path.is_symlink():
+        if is_link(self.path.parent) or is_link(self.path):
             raise MeshRefusal("lifecycle_path_invalid", "credential lifecycle path refused")
 
     @contextmanager

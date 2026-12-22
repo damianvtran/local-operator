@@ -73,6 +73,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from local_operator.atomic_files import is_link
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = 1
@@ -2076,7 +2078,7 @@ def _try_apply_cold_local(
     )
 
     def _sealed() -> bool:
-        if root.is_symlink():
+        if is_link(root):
             return True
         # Resolve parent symlinks above ``root`` (e.g. macOS ``/var -> /private/var``
         # in temp roots) while preserving ``O_NOFOLLOW`` checks on ``sessions/<sid>``.

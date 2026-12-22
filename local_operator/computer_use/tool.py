@@ -49,6 +49,7 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from local_operator.atomic_files import is_link
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
     DEFAULT_BATCH_TIMEOUT_S,
@@ -3716,7 +3717,7 @@ def _load_frame_from_cached_artifact(
     if parsed_obs.frame is None or not parsed_obs.frame.artifact_path:
         return None
     artifact = Path(parsed_obs.frame.artifact_path)
-    if artifact.is_symlink():
+    if is_link(artifact):
         return None
     try:
         resolved = artifact.resolve(strict=True)

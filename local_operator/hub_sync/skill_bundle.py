@@ -47,11 +47,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.hub_sync.skill_document import (
     MAX_DESCRIPTION_CHARS,
     SkillValidationError,
     parse_frontmatter,
     validate_name,
+    windows_name_problem,
 )
 
 #: §12.1 bounds. The canonical example is ``minerva-design``: 141 files,
@@ -156,6 +158,10 @@ def validate_bundle_path(path: Any) -> str:
         raise _refuse("bundle-invalid", "entry", "bundle path must be NFC-normalized")
     if len(raw) > MAX_PATH_BYTES or len(parts) > MAX_PATH_SEGMENTS:
         raise _refuse("bundle-invalid", "entry", f"bundle path {path!r} exceeds its bounds")
+    for part in parts:
+        problem = windows_name_problem(part)
+        if problem:
+            raise _refuse("bundle-invalid", "entry", f"bundle path {path!r}: {problem}")
     if any(part.endswith(".") or part.endswith(" ") for part in parts):
         # APFS and Windows silently strip these, so two spellings could name
         # one file: refuse the spelling at the source rather than normalize it.
@@ -466,7 +472,7 @@ def _iter_source_files(
         info = os.lstat(root)
     except OSError:
         raise _refuse("bundle-invalid", "source", "the skill directory does not exist") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat_is_link(info) or not stat.S_ISDIR(info.st_mode):
         raise _refuse("bundle-invalid", "source", "the skill source must be a real directory")
 
     def walk(directory: Path, prefix: str) -> Iterator[tuple[str, Path, os.stat_result]]:
@@ -616,7 +622,7 @@ def _zip_bytes(rows: list[tuple[str, bytes]]) -> bytes:
 
 
 def _write_archive(path: Path, data: bytes) -> None:
-    if path.is_symlink():
+    if is_link(path):
         raise _refuse("bundle-invalid", "source", "the archive destination is a symlink")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
@@ -996,7 +1002,7 @@ def validate_archive(
         info = os.lstat(archive)
     except OSError:
         raise _refuse("bundle-invalid", "size", "the bundle archive is missing") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if stat_is_link(info) or not stat.S_ISREG(info.st_mode):
         raise _refuse("bundle-invalid", "size", "the bundle archive is not a regular file")
     if info.st_size == 0:
         raise _refuse("bundle-invalid", "size", "the bundle archive is empty")
@@ -1043,13 +1049,13 @@ def extract_archive(
 
     archive = Path(archive)
     dest = Path(dest)
-    if dest.exists() or dest.is_symlink():
+    if dest.exists() or is_link(dest):
         raise _refuse("bundle-invalid", "content", "the bundle staging directory already exists")
     try:
         info = os.lstat(archive)
     except OSError:
         raise _refuse("bundle-invalid", "size", "the bundle archive is missing") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if stat_is_link(info) or not stat.S_ISREG(info.st_mode):
         raise _refuse("bundle-invalid", "size", "the bundle archive is not a regular file")
     if info.st_size == 0:
         raise _refuse("bundle-invalid", "size", "the bundle archive is empty")
@@ -1155,7 +1161,7 @@ def _ensure_parents(root: Path, relative: Path) -> None:
         except FileExistsError:
             # An existing component is fine only when it really is a directory:
             # a symlink or a file here would redirect (or collide with) the write.
-            if current.is_symlink() or not current.is_dir():
+            if is_link(current) or not current.is_dir():
                 raise _refuse(
                     "bundle-invalid", "content", "the bundle staging path is unsafe"
                 ) from None
@@ -1163,5 +1169,5 @@ def _ensure_parents(root: Path, relative: Path) -> None:
             raise _refuse(
                 "bundle-invalid", "content", "the bundle staging path is unsafe"
             ) from None
-        if current.is_symlink() or not current.is_dir():
+        if is_link(current) or not current.is_dir():
             raise _refuse("bundle-invalid", "content", "the bundle staging path is unsafe")

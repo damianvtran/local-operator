@@ -24,7 +24,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_inline.backticks import backtick
 from markdown_it.rules_inline.state_inline import StateInline
 
-from local_operator.atomic_files import set_descriptor_mode
+from local_operator.atomic_files import is_link, set_descriptor_mode
 from local_operator.hub_sync import segment as seg
 from local_operator.hub_sync.merge import (
     FieldInput,
@@ -226,7 +226,7 @@ def durable_snapshot(config_dir: Path, alias: str, tree: LocalTree) -> dict[str,
             raise AdoptionError("local-concurrent-edit", "local tree changed before snapshot")
         folder = config_dir / "hub" / "backups" / f"skill-adopt-{alias}-{uuid.uuid4().hex}"
         for parent in (config_dir / "hub", folder.parent, folder):
-            if parent.is_symlink():
+            if is_link(parent):
                 raise AdoptionError("skill-validation", "snapshot path is unsafe")
             parent.mkdir(mode=0o700, exist_ok=True)
         content = folder / "content"

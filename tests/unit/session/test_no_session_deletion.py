@@ -259,9 +259,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/disk_pressure.py::_remove_tree",
         "os.unlink",
-        "Unlinks one file entry of an operator-named project's build-output tree; "
-        "config-dir roots are refused at plan and removal time.",
-        2,
+        "Unlinks one file entry, or on Windows first a top-down junction entry, of an "
+        "operator-named project's build-output tree; config-dir roots are refused at plan "
+        "and removal time.",
+        3,
     ),
     (
         "local_operator/disk_pressure.py::_remove_tree",
@@ -4913,11 +4914,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # the call at a real <config_dir>/sessions/<id> and asserts a typed refusal
     # with sessions/ byte-identical.
     (
-        "local_operator/hub_sync/skill_storage.py::ManagedSkillStorage._swap",
-        "os.replace",
-        "Old-dir backup, edit restore, staged swap and raw_after-CAS backup restore of "
-        "<config_dir>/skills/<validated alias>; every destination comes from _locations()",
-        4,
+        "local_operator/hub_sync/skill_storage.py::ManagedSkillStorage._close_busy",
+        "shutil.rmtree",
+        "Removes ONLY this operation's content dir and its own staging/<id> parent, after "
+        "a rename was refused because another program holds the folder",
+        1,
+    ),
+    (
+        "local_operator/hub_sync/skill_bundle_storage.py::ManagedBundleStorage._close_busy",
+        "shutil.rmtree",
+        "Removes ONLY this operation's staged tree and its own .stage-<id> parent, after "
+        "a rename was refused because another program holds the folder",
+        1,
     ),
     # LOCAL REMOVE. Same path construction as above: the source is
     # ``path(alias)`` (validated alias under <config_dir>/skills, symlinks
@@ -5173,12 +5181,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "ManagedBundleStorage._discard_settled_stage",
         "shutil.rmtree",
         "Removes the settled transaction's own .stage-<op> under <config_dir>/skills/",
-    ),
-    (
-        "local_operator/hub_sync/skill_bundle_storage.py::ManagedBundleStorage.apply",
-        "os.replace",
-        "Staged->destination swap and the concurrent-edit restore under <config_dir>/skills/",
-        2,
     ),
     (
         ("local_operator/hub_sync/skill_bundle_storage.py::" "ManagedBundleStorage._recover_one"),

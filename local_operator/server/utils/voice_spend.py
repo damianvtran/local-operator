@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Optional
 
 from local_operator.analytics import enqueue_channel_record
+from local_operator.atomic_files import is_link
 from local_operator.clients.radient_cost import RadientCost, channel_record_from_cost
 from local_operator.config import ConfigManager
 from local_operator.session.channel_spend import (
@@ -68,7 +69,7 @@ def session_spend_dir(config_manager: ConfigManager, session_id: str) -> Optiona
     if not session_directory_name(session_id):
         return None
     directory = Path(str(config_manager.config_dir)) / "sessions" / session_id
-    return directory if directory.is_dir() and not directory.is_symlink() else None
+    return directory if directory.is_dir() and not is_link(directory) else None
 
 
 def composer_session_dir(root: Path, session_id: str) -> Path | None:
@@ -80,7 +81,7 @@ def composer_session_dir(root: Path, session_id: str) -> Path | None:
     if not session_directory_name(session_id):
         return None
     directory = root / "sessions" / session_id
-    if not directory.is_dir() or directory.is_symlink() or not _door_may_open(directory):
+    if not directory.is_dir() or is_link(directory) or not _door_may_open(directory):
         return None
     # Match DesktopSessions._locate without opening a bridge or dialing a
     # peer: a speculative lease can outlive the daemon's draft registry.

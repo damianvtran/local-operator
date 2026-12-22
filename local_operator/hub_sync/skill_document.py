@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 import yaml
 
+from local_operator.atomic_files import is_link
+
 if TYPE_CHECKING:  # pragma: no cover - typing only; the runtime import is lazy below
     from local_operator.hub_sync.skill_bundle import SkillBundleManifest
 
@@ -90,9 +92,26 @@ def _text_bytes(value: Any) -> bytes:
     return result
 
 
+def windows_name_problem(name: str) -> str | None:
+    """Why Windows cannot store a file called ``name``, or ``None`` where it can."""
+    from local_operator import procstate
+
+    if not procstate.is_windows():
+        return None
+    from local_operator.network._windows_files import valid_component
+
+    return None if valid_component(name) else f"{name!r} cannot be used as a file name on Windows"
+
+
 def validate_name(name: Any) -> str:
     if not isinstance(name, str) or len(name) > MAX_NAME_CHARS or not _NAME.fullmatch(name):
         raise _invalid("skill name must be lower kebab-case, between 1 and 64 characters")
+    problem = windows_name_problem(name)
+    if problem:
+        raise _invalid(
+            f"skill name {problem}: Windows reserves device names such as con, aux, nul, "
+            "prn, com1-9 and lpt1-9, even with an extension"
+        )
     return name
 
 
@@ -123,6 +142,10 @@ def validate_path(path: Any) -> str:
         len(parts) < 2 or parts[0] not in ("references", "scripts", "assets")
     ):
         raise _invalid("skill files must be SKILL.md or references/scripts/assets text")
+    for part in parts:
+        problem = windows_name_problem(part)
+        if problem:
+            raise _invalid(f"skill file name {problem}")
     return path
 
 
@@ -450,7 +473,7 @@ class SkillDocument:
         This bounded reader also applies to read-only ecosystem/project sources.
         """
         root = Path(root)
-        if root.is_symlink() or not root.is_dir():
+        if is_link(root) or not root.is_dir():
             raise _invalid("skill source must be a real directory")
         files: list[SkillFile] = []
         total = 0
@@ -469,7 +492,7 @@ class SkillDocument:
                         raise _large("skill source tree exceeds bounded traversal")
                     entry = Path(child.path)
                     path = entry.relative_to(root).as_posix()
-                    if child.is_symlink():
+                    if is_link(child):
                         raise _invalid("skill source contains a symlink")
                     if child.is_dir(follow_symlinks=False):
                         # Refuse hidden/unsupported directories even if empty.

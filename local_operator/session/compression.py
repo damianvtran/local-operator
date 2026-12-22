@@ -204,6 +204,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 
+from local_operator.atomic_files import is_link
+
 try:  # PEP 784 — Python 3.14+. The only codec import that may be absent.
     # The 3.12/3.13 typeshed the repo type-checks against has no ``compression.zstd``
     # symbol; the branch is real and CI's 3.14 leg executes it.
@@ -2623,7 +2625,7 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
     #    an unlink-under-flock inode race (``index_read_model._try_build_flock``).
     rm_dir = index_dir / "read-models" / sid
     try:
-        if rm_dir.is_dir() and not rm_dir.is_symlink():
+        if rm_dir.is_dir() and not is_link(rm_dir):
             with os.scandir(rm_dir) as scan:
                 for entry in scan:
                     if entry.name == ".build.lock":
@@ -2646,7 +2648,7 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
     if folded:
         prov_dir = directory / ".file-provenance"
         try:
-            if prov_dir.is_dir() and not prov_dir.is_symlink():
+            if prov_dir.is_dir() and not is_link(prov_dir):
                 with os.scandir(prov_dir) as scan:
                     for entry in scan:
                         if _PROVENANCE_PROOF_RE.fullmatch(entry.name) and entry.is_file(

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 from local_operator import procstate
+from local_operator.atomic_files import is_link, stat_is_link
 
 LOCK_NAME = "install.lock"
 ATTEMPT_NAME = ".install-attempt.json"
@@ -240,7 +241,7 @@ class Transaction:
 def _plain(info: os.stat_result) -> bool:
     """Not a link of any kind; on Windows a junction is one that ``S_ISLNK`` misses."""
     attributes = getattr(info, "st_file_attributes", 0)
-    return not stat.S_ISLNK(info.st_mode) and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return not stat_is_link(info) and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
 def _open_windows_lock(root: Path) -> int:
@@ -494,9 +495,9 @@ def _operation_path(root: Path, identifier: str, *, create: bool = False) -> Pat
     ):
         raise InstallTransactionError("update operation identity is invalid")
     directory = root / OPERATION_DIR
-    if create and not directory.exists() and not directory.is_symlink():
+    if create and not directory.exists() and not is_link(directory):
         directory.mkdir(mode=0o700)
-    if directory.exists() or directory.is_symlink():
+    if directory.exists() or is_link(directory):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise InstallTransactionError(
@@ -606,7 +607,7 @@ def _namespace_entries(root: Path, bound: int) -> Iterator[tuple[str, Path | Non
     seen = 0
     for name in (OPERATION_DIR, V2_OPERATION_DIR):
         directory = root / name
-        if not directory.exists() and not directory.is_symlink():
+        if not directory.exists() and not is_link(directory):
             continue
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
@@ -701,9 +702,9 @@ def _archive_directory(root: Path, *, create: bool) -> Path | None:
     outside the root.
     """
     directory = root / ARCHIVE_DIR
-    if create and not directory.exists() and not directory.is_symlink():
+    if create and not directory.exists() and not is_link(directory):
         directory.mkdir(mode=0o700)
-    if not directory.exists() and not directory.is_symlink():
+    if not directory.exists() and not is_link(directory):
         return None
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
@@ -749,7 +750,7 @@ def _move_entry(source: Path, target: Path) -> None:
     also compare ``st_dev`` before the first move), so the rename is atomic
     and keeps the inode: bytes, mode and mtime are unchanged.
     """
-    if target.exists() or target.is_symlink():
+    if target.exists() or is_link(target):
         raise InstallTransactionError(f"refusing to replace {target.name}; nothing was moved")
     os.rename(source, target)
 
@@ -784,11 +785,11 @@ def _archive_moves(
         target = archive / f"{stamp:013d}.{tag}.{identifier}.json"
         if (
             source.parent != source_dir
-            or source.is_symlink()
+            or is_link(source)
             or not source.is_file()
             or identifier in archived
             or target.exists()
-            or target.is_symlink()
+            or is_link(target)
         ):
             raise InstallTransactionError(
                 f"cannot archive update operation {identifier}; nothing was moved"
@@ -1002,7 +1003,7 @@ def restore_archived(root: Path, identifier: str) -> Path:
         if active_recovery_entries(root) >= RecoveryCapacityError.active_limit:
             raise RecoveryCapacityError(_CAPACITY_SENTENCE)
         directory = root / namespace
-        if not directory.exists() and not directory.is_symlink():
+        if not directory.exists() and not is_link(directory):
             directory.mkdir(mode=0o700)
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (_UID_IS_MEANINGFUL and info.st_uid != os.getuid()):
@@ -1070,7 +1071,7 @@ def operation_for_generation(generation: Path) -> UpdateOperation | None:
 def link_operation(operation: UpdateOperation, generation: Path) -> None:
     with transaction(operation.root, operation="link candidate recovery identity") as held:
         held.validate(operation.root)
-        if generation.is_symlink() or generation.parent != operation.root / "generations":
+        if is_link(generation) or generation.parent != operation.root / "generations":
             raise InstallTransactionError(
                 "candidate recovery is outside the canonical generation store"
             )
@@ -1404,7 +1405,7 @@ def recovery_capacity_status(root: Path) -> dict[str, Any]:
 def operation_status(root: Path, identifier: str) -> dict[str, Any] | None:
     """Observe only; never acquire/create/clear the transaction or its records."""
     path = _operation_path(root, identifier)
-    if not path.exists() and not path.is_symlink():
+    if not path.exists() and not is_link(path):
         return None
     record = read_record(path)
     if record is None or record.get("operation_id") != identifier:

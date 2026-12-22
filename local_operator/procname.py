@@ -288,7 +288,7 @@ from pathlib import Path
 # ``update`` — which reaches it through ``~`` and this module through the
 # passwd home (see :func:`runtime_root`). ``install_defaults`` is deliberately
 # stdlib-only so importing it costs this startup path nothing.
-from local_operator.atomic_files import atomic_symlink
+from local_operator.atomic_files import atomic_symlink, is_link
 from local_operator.install_defaults import STABLE_ROOT_RELATIVE
 
 logger = logging.getLogger(__name__)
@@ -1185,7 +1185,7 @@ def _needs_replant(link: Path, real: Path, image: Path | None) -> bool:
     from it upstream.
     """
     try:
-        if not link.is_symlink():
+        if not is_link(link):
             return True  # (a)
         if image is None or os.readlink(link) != str(image):
             return True  # (b)
@@ -1231,7 +1231,7 @@ def _executable_image(link: Path | None, real: Path | None = None) -> Path | Non
         if not os.access(link, os.X_OK):
             return None
         target = Path(os.path.realpath(link))
-        if link.is_symlink() or not (link.parent.parent / "pyvenv.cfg").is_file():
+        if is_link(link) or not (link.parent.parent / "pyvenv.cfg").is_file():
             if not _stdlib_through(target):
                 return None
         if not _intact_copy(target, real):
@@ -1437,7 +1437,7 @@ def _plant_libpython(link: Path, real: Path, name: str) -> bool:
         if not source.is_file():
             return False
         target.parent.mkdir(parents=True, exist_ok=True)
-        if (target.is_symlink() or target.exists()) and target.resolve() == source.resolve():
+        if (is_link(target) or target.exists()) and target.resolve() == source.resolve():
             return True
         # NO unlink of a wrong-but-live symlink before the replace. `os.replace`
         # overwrites a symlink atomically, so the unlink bought nothing and
@@ -1516,7 +1516,7 @@ def _sweep_orphan_plants(root: Path) -> None:
 
         for infix in _PLANT_SCRATCH_INFIXES:
             for entry in root.glob(f"*{infix}*"):
-                if entry.is_symlink() or not entry.is_dir():
+                if is_link(entry) or not entry.is_dir():
                     continue
                 _, _, tail = entry.name.rpartition(infix)
                 pid_text = tail.split(".", 1)[0]
@@ -2341,7 +2341,7 @@ def _link_to(link: Path, image: Path) -> bool:
     write an editor or a backup notices.
     """
     try:
-        if link.is_symlink() and os.readlink(link) == str(image):
+        if is_link(link) and os.readlink(link) == str(image):
             return True
         # A killed planter's temp is the same shape this is about to create, and
         # the sweep only forks its probe when one exists.
@@ -2372,7 +2372,7 @@ def _is_runtime_link(link: Path, real: Path | None = None) -> bool:
     interpreter (see :func:`_healthy_image`).
     """
     try:
-        if not link.is_symlink():
+        if not is_link(link):
             return False
         target = Path(os.path.realpath(link))
         if not target.is_file():
