@@ -11,14 +11,16 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
 
+from local_operator.agent_shell import AGENT_SHELL_ENV
 from local_operator.providers.oauth.pkce import create_pkce_challenge
+from local_operator.tools.builtin import NON_INTERACTIVE_ENV
 from local_operator.vault_agent import (
     cli,
     crypto,
@@ -89,6 +91,22 @@ class _MockOIDCServer:
                     raw = self.rfile.read(length).decode("utf-8")
                     form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
                     parent.token_requests.append(form)
+                    # Google refuses a Desktop client without its secret, even with PKCE.
+                    if "accounts.google.com" in parent.issuer and not form.get("client_secret"):
+                        refusal = json.dumps(
+                            {
+                                "error": "invalid_request",
+                                "error_description": "client_secret is missing.",
+                            }
+                        ).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Connection", "close")
+                        self.send_header("Content-Length", str(len(refusal)))
+                        self.end_headers()
+                        self.wfile.write(refusal)
+                        self.close_connection = True
+                        return
                     saved = parent._codes.get(form.get("code", ""))
                     if not saved:
                         self.send_response(400)
@@ -283,6 +301,7 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
             authorize_url=f"{oidc.base_url}/authorize",
             token_url=f"{oidc.base_url}/token",
             expected_issuers=("https://accounts.google.com",),
+            client_secret="fixture-google-installed-app-value",
         )
         client = VaultClient(
             base_url="https://api.example.test/v1",
@@ -409,6 +428,20 @@ def test_headless_refusal_negative_control(config_dir: Path) -> None:
     )
     assert enroll.is_headless_environment(env={"BROWSER": "false"}, platform_name="darwin") is True
 
+    # An agent's shell sets CI itself, so CI alone does not refuse there; every other sign does.
+    agent = {name: NON_INTERACTIVE_ENV[name] for name in ("CI", AGENT_SHELL_ENV)}
+    assert agent["CI"] == "1"
+    for extra, plat, refused in (
+        ({}, "darwin", False),
+        ({"DISPLAY": ":0"}, "linux", False),
+        ({}, "linux", True),
+        ({"SSH_CONNECTION": "1 2 3 4"}, "darwin", True),
+        ({"BROWSER": "false"}, "darwin", True),
+        ({AGENT_SHELL_ENV: "0"}, "darwin", True),
+    ):
+        env = {**agent, **extra}
+        assert enroll.is_headless_environment(env=env, platform_name=plat) is refused, (extra, plat)
+
     auth = FixtureAuthority()
     calls: list[str] = []
 
@@ -431,6 +464,98 @@ def test_headless_refusal_negative_control(config_dir: Path) -> None:
         )
     assert exc.value.code == "headless_unsupported"
     assert calls == []
+
+
+def test_google_without_client_secret_stops_before_network_or_browser(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default profile with no secret must not send anyone through a doomed sign-in."""
+
+    monkeypatch.setattr(enroll, "DEFAULT_GOOGLE_CLIENT_SECRET", "")
+    calls: list[str] = []
+
+    def record(_method: str, url: str, **_kwargs: Any) -> FakeResponse:
+        calls.append(url)
+        return FakeResponse(500, {})
+
+    client = VaultClient(
+        base_url="https://api.example.test/v1",
+        bearer_headers={"Authorization": "Bearer tok"},
+        request=record,
+    )
+
+    def open_browser(url: str) -> bool:
+        calls.append(url)
+        return False
+
+    err = io.StringIO()
+    rc = cli.enroll(
+        config_dir,
+        out=io.StringIO(),
+        err=err,
+        client_factory=lambda _root: client,
+        browser_opener=open_browser,
+        headless_check=lambda: False,
+    )
+    assert rc == cli.EXIT_NOT_CONNECTED
+    assert "Google sign-in" in err.getvalue() and "No browser was opened" in err.getvalue()
+    assert calls == []
+
+
+def _exchange(profile: enroll.ProviderProfile, response: FakeResponse) -> dict[str, str]:
+    """Run one code exchange against ``response`` and return the form that was sent."""
+
+    sent: dict[str, str] = {}
+
+    def request(_method: str, _url: str, **kwargs: Any) -> FakeResponse:
+        sent.update(kwargs["data"])
+        return response
+
+    enroll._exchange_code_for_id_token(
+        profile=profile,
+        code="fixture-code",
+        redirect_uri="http://127.0.0.1:1/callback",
+        code_verifier="fixture-verifier",
+        http_request=request,
+    )
+    return sent
+
+
+def test_client_secret_is_sent_to_google_and_never_to_microsoft() -> None:
+    ok = FakeResponse(200, {"id_token": "a.b.c"})
+    google = enroll.build_google_profile(client_secret="fixture-google-value")
+    assert _exchange(google, ok)["client_secret"] == "fixture-google-value"
+    assert "fixture-google-value" not in repr(google)
+
+    microsoft = enroll.build_microsoft_profile(tenant_id="22222222-3333-4444-8555-666666666666")
+    assert "client_secret" not in _exchange(microsoft, ok)
+    # Even a hand-built Microsoft profile that carries one does not send it.
+    assert "client_secret" not in _exchange(replace(microsoft, client_secret="stray"), ok)
+
+
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ({"error": "invalid_request"}, "HTTP 400, invalid_request"),
+        ({"error": "invalid_grant"}, "HTTP 400, invalid_grant"),
+        ({"error": "fixture-code"}, "HTTP 400"),
+        ({"error": ["invalid_grant"]}, "HTTP 400"),
+        ({}, "HTTP 400"),
+        (["invalid_grant"], "HTTP 400"),
+    ],
+)
+def test_failed_exchange_reports_only_rfc6749_codes(body: Any, shown: str) -> None:
+    if isinstance(body, dict):
+        body = {
+            **body,
+            "error_description": "fixture-code fixture-verifier fixture-google-value",
+            "id_token": "fixture-token",
+        }
+    profile = enroll.build_google_profile(client_secret="fixture-google-value")
+    with pytest.raises(enroll.EnrolError) as exc:
+        _exchange(profile, FakeResponse(400, body))
+    assert exc.value.code == "token_exchange_failed"
+    assert str(exc.value) == f"google OIDC token exchange failed ({shown})."
 
 
 def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(

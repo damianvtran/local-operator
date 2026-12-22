@@ -41,10 +41,11 @@ import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from local_operator.agent_shell import in_agent_shell
 from local_operator.providers.oauth.pkce import create_pkce_pair
 from local_operator.secrets.errors import SecretExists
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
@@ -58,15 +59,35 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 
-#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06; zero secrets).
+#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06).
 #: Google: ``Radient Vault CLI Enrol (lop)``, Desktop app, GCP project ``778402241192``
 #: (distinct from web login and approval clients).
 DEFAULT_GOOGLE_CLIENT_ID = (
     "778402241192-b3hj7611pah7icu2q94grn8hu8k8si2n.apps.googleusercontent.com"
 )
+#: Google's token endpoint rejects a Desktop client's code exchange without its
+#: ``client_secret``, even with PKCE (HTTP 400 ``invalid_request``). Google documents
+#: that an installed app embeds this value and that it is not confidential there. It
+#: protects nothing by itself: a code cannot be redeemed without the PKCE verifier,
+#: which never leaves this process, and the OIDC nonce binds the resulting token to this
+#: device's key. While it is empty, Google enrolment stops before the browser opens.
+DEFAULT_GOOGLE_CLIENT_SECRET = ""
 #: Microsoft Entra: ``Radient Vault CLI Enrol (lop)``, multitenant public native desktop
 #: app with zero client secrets (distinct from ``ce6f7818-fa68-4063-ae88-5c4888bc4f9f``).
 DEFAULT_MICROSOFT_CLIENT_ID = "3e145baf-714f-40bd-af80-1b537331d7e0"
+
+#: RFC 6749 §5.2 token-endpoint error codes: the only text from a failed exchange that
+#: is ever repeated to the user. Anything else in the response could echo the request.
+_TOKEN_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
 
 FORBIDDEN_MICROSOFT_TENANTS = frozenset({"common", "organizations", "consumers"})
 MICROSOFT_TENANT_GUID_RE = re.compile(
@@ -101,6 +122,8 @@ class ProviderProfile:
     token_url: str
     expected_issuers: tuple[str, ...]
     microsoft_tenant: str | None = None
+    #: Google installed-app secret (see ``DEFAULT_GOOGLE_CLIENT_SECRET``); unused for Microsoft.
+    client_secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -332,7 +355,11 @@ def _publish_guided_enrollment(
         eligibility.clear_eligibility(config_dir)
 
 
-def build_google_profile(*, client_id: str = DEFAULT_GOOGLE_CLIENT_ID) -> ProviderProfile:
+def build_google_profile(
+    *,
+    client_id: str = DEFAULT_GOOGLE_CLIENT_ID,
+    client_secret: str | None = None,
+) -> ProviderProfile:
     return ProviderProfile(
         profile_id=GOOGLE_ENROL_PROFILE_ID,
         provider="google",
@@ -340,6 +367,7 @@ def build_google_profile(*, client_id: str = DEFAULT_GOOGLE_CLIENT_ID) -> Provid
         authorize_url=GOOGLE_AUTHORIZE_URL,
         token_url=GOOGLE_TOKEN_URL,
         expected_issuers=GOOGLE_ISSUERS,
+        client_secret=DEFAULT_GOOGLE_CLIENT_SECRET if client_secret is None else client_secret,
     )
 
 
@@ -420,7 +448,12 @@ def is_headless_environment(
     environ = os.environ if env is None else env
     plat = sys.platform if platform_name is None else platform_name
 
-    if str(environ.get("CI", "")).strip().lower() in ("1", "true", "yes"):
+    # The agent ``bash`` tool sets ``CI=1`` on every command to keep CLIs non-interactive,
+    # so under its marker CI says nothing about this machine. The other checks still apply,
+    # and the device still has to be activated in Console whoever started the command.
+    if str(environ.get("CI", "")).strip().lower() in ("1", "true", "yes") and not in_agent_shell(
+        environ
+    ):
         return True
     browser_var = environ.get("BROWSER")
     if browser_var is not None and browser_var.strip().lower() in (
@@ -705,6 +738,17 @@ class _LoopbackOAuthServer:
             self._thread = None
 
 
+def _token_error_code(resp: Any) -> str | None:
+    """The RFC 6749 §5.2 ``error`` code of a failed exchange, or ``None`` if not one."""
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, str) and error in _TOKEN_ERROR_CODES else None
+
+
 def _exchange_code_for_id_token(
     *,
     profile: ProviderProfile,
@@ -717,18 +761,23 @@ def _exchange_code_for_id_token(
 
     import requests
 
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": profile.client_id,
+        "code_verifier": code_verifier,
+    }
+    # Google only: Entra rejects a secret from a public native client.
+    if profile.provider == "google":
+        form["client_secret"] = profile.client_secret
+
     req_fn = http_request or requests.request
     try:
         resp = req_fn(
             "POST",
             profile.token_url,
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "client_id": profile.client_id,
-                "code_verifier": code_verifier,
-            },
+            data=form,
             headers={"Accept": "application/json"},
             allow_redirects=False,
             timeout=30.0,
@@ -746,9 +795,11 @@ def _exchange_code_for_id_token(
             f"{profile.provider} OIDC token endpoint returned an unexpected redirect.",
         )
     if status != 200:
+        error = _token_error_code(resp)
+        detail = f"HTTP {status}, {error}" if error else f"HTTP {status}"
         raise EnrolError(
             "token_exchange_failed",
-            f"{profile.provider} OIDC token exchange failed (HTTP {status}).",
+            f"{profile.provider} OIDC token exchange failed ({detail}).",
         )
     try:
         payload = resp.json()
@@ -801,6 +852,13 @@ def enroll_device(
         )
 
     validate_provider_profile(provider_profile)
+    if provider_profile.provider == "google" and not provider_profile.client_secret:
+        # Google would refuse the exchange after the user had already signed in.
+        raise EnrolError(
+            "provider_not_configured",
+            "Google sign-in for lop vault enroll is not available in this build "
+            "(its Google client secret is not set). No browser was opened.",
+        )
     clean_label = sanitize_device_label(label)
     claimed_hint = eligibility.read_claimed_bridge_hint(config_dir)
 
