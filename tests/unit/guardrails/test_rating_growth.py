@@ -17,6 +17,7 @@ Two kinds of test:
 
 from __future__ import annotations
 
+import fnmatch
 import itertools
 import re
 import subprocess
@@ -26,7 +27,8 @@ from pathlib import Path
 
 import pytest
 
-from local_operator.guardrails import check, resolve
+from local_operator.guardrails import check, hostpath, resolve
+from local_operator.harness import secret_sinks
 from local_operator.tools.search_guard import lex
 
 #: CPU seconds one child may use, about 1 of them for the imports.
@@ -37,8 +39,10 @@ import resource, sys
 resource.setrlimit(resource.RLIMIT_CPU, ({limit}, {limit} + 5))
 from local_operator.guardrails.check import guard_credential_hit
 from local_operator.guardrails.classify import classify_bash
+from local_operator.harness.secret_sinks import scan_command
 command = sys.stdin.read()
 guard_credential_hit("bash", {{"command": command}})
+scan_command(command)
 print(classify_bash(command, cwd={cwd!r}, env={{"HOME": {cwd!r}}}, scratchpad=None).risk.name)
 """
 
@@ -54,6 +58,16 @@ print(classify_bash(command, cwd={cwd!r}, env={{"HOME": {cwd!r}}}, scratchpad=No
         pytest.param("echo hi" + " >" * 45 + " y z", None, id="bare-redirects"),
         pytest.param("echo hi" + " 2>&1" * 45 + " y z", "LOW", id="descriptor-redirects"),
         pytest.param("echo " + "QUJD" * 24_000, "LOW", id="one-long-word"),
+        pytest.param("echo x" + "|sh" * 4_000, None, id="shells-in-one-pipeline"),
+        pytest.param("rm -rf ./x" + "[" * 32_000, None, id="unclosed-brackets"),
+        pytest.param(
+            "for f in *; do " + "set a + " * 6_000 + "; done", None, id="set-words-in-a-loop"
+        ),
+        pytest.param(
+            'x=$(lop secret get K); sed -i "s/a/$x/;' + " " * 4_000 + 'q" f',
+            None,
+            id="blanks-in-a-sed-script",
+        ),
     ],
 )
 def test_rating_a_long_run_stays_quick(command: str, risk: str | None, tmp_path: Path) -> None:
@@ -91,6 +105,32 @@ def test_trailing_redirects(text: str, left: str) -> None:
 
 def _texts(alphabet: str, length: int) -> list[str]:
     return ["".join(c) for n in range(length + 1) for c in itertools.product(alphabet, repeat=n)]
+
+
+def _mixes(words: tuple[str, ...], length: int) -> list[str]:
+    return ["".join(c) for n in range(length + 1) for c in itertools.product(words, repeat=n)]
+
+
+_OLD_CD = re.compile(r"(?i)\b(cd|pushd|chdir)\b[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)")
+_OLD_DASH_C = re.compile(r"(?i)^\|\s*(python[\d.]*|uv\s+run|ipython)\b[^\n|;&]*?\s-[a-z]*c\b")
+_OLD_MOVES = re.compile(
+    r"(?<![\w./~$-])(?:cd|pushd|popd)(?![\w./-])"
+    r"|(?<![\w./~$-])set(?:\s+\S+)*?\s+(?:[-+][A-Za-z]*P|[-+]o\b|\$)"
+)
+_ADDRESS = secret_sinks._SED_ADDRESS
+_OLD_SED = re.compile(
+    rf"\s*(?:{_ADDRESS}(?:\s*,\s*{_ADDRESS})?)?\s*!?\s*"
+    r"(?:s(?P<d>[^\\\n\s])(?:(?!(?P=d))[^\\]|\\.)*(?P=d)(?:(?!(?P=d))[^\\]|\\.)*(?P=d)[gIiMm0-9]*"
+    r"|y(?P<y>[^\\\n\s])(?:(?!(?P=y))[^\\]|\\.)*(?P=y)(?:(?!(?P=y))[^\\]|\\.)*(?P=y)|d)\s*"
+)
+
+
+def _searches(pattern: re.Pattern[str]) -> Callable[[str], bool]:
+    return lambda text: pattern.search(text) is not None
+
+
+def _match_end(pattern: re.Pattern[str]) -> Callable[[str], int | None]:
+    return lambda text: match.end() if (match := pattern.match(text)) else None
 
 
 _OLD_REDIRECTS = re.compile(r"(?:\s+\d*(?:>>|>&|<&|>|<)\s*\S*|\s+&>>?\s*\S*)+\s*$")
@@ -159,6 +199,36 @@ def _guard_dir_tokens(text: str) -> list[tuple[str, str]]:
             _OLD_GUARD_DIR.findall,
             _guard_dir_tokens,
             id="guard-paths",
+        ),
+        pytest.param(
+            _mixes(("cd", " ", "guard", "/", ";", "a"), 6),
+            _searches(_OLD_CD),
+            _searches(check._CD_GUARD),
+            id="cd-into-guard",
+        ),
+        pytest.param(
+            ["|python" + t for t in _mixes(("3", ".", " ", "-c", "a", ";"), 5)],
+            _searches(_OLD_DASH_C),
+            _searches(check._PYTHON_DASH_C),
+            id="python-dash-c",
+        ),
+        pytest.param(
+            _mixes(("set", " ", "-P", "-o", "cd", "\n", "a"), 6),
+            _searches(_OLD_MOVES),
+            _searches(resolve._BODY_MOVES_RE),
+            id="loop-body-moves",
+        ),
+        pytest.param(
+            _mixes((" ", "1", ",", "!", "s/a/b/", "d", "q"), 6),
+            _match_end(_OLD_SED),
+            _match_end(secret_sinks._SED_SAFE_COMMAND_RE),
+            id="sed-commands",
+        ),
+        pytest.param(
+            _texts("[]!a-", 6),
+            lambda t: [fnmatch.fnmatchcase(n, t) for n in ("a", "[", "]", "!", "[a", "a]", t)],
+            lambda t: [hostpath.name_matches(n, t) for n in ("a", "[", "]", "!", "[a", "a]", t)],
+            id="brackets-in-a-glob",
         ),
     ],
 )

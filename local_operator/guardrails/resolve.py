@@ -34,7 +34,7 @@ scrutiny (opaque, empty, unknown cwd), never less.
 from __future__ import annotations
 
 import dataclasses
-import fnmatch
+import functools
 import itertools
 import re
 import shutil
@@ -3545,6 +3545,15 @@ _DELETE_WORD_RE = re.compile(
     r"(?<![\w.-])(rm|grm|rmdir|unlink|shred|truncate|rsync|mv|find|rmtree|unlinkSync|"
     r"remove|removedirs|rimraf)(?![\w-])"
 )
+
+
+@functools.lru_cache(maxsize=2)
+def _names_delete(text: str) -> bool:
+    """Whether ``text`` names a deleter. Kept for the last texts asked about:
+    every shell of a pipeline asks it of the whole pipeline."""
+    return _DELETE_WORD_RE.search(text) is not None
+
+
 #: Deleters :data:`_DELETE_WORD_RE` does not name but the classifier ranks
 #: HIGH or CRITICAL: the GNU ``g``-prefixed names and ``git … clean``.
 _PSUB_EXTRA_DELETE_RE = re.compile(
@@ -4532,14 +4541,37 @@ def _sed_quiet(args: list[Expanded]) -> bool:
     return False
 
 
+class _Pipeline:
+    """One pipeline's stages (raw text), and what its shells ask about them.
+
+    Shared by all of them: each shell asks about every stage before it, so what
+    one has read is not read again. Otherwise ``x|sh|sh|…`` is quadratic.
+    """
+
+    def __init__(self, stages: Sequence[str] = ()) -> None:
+        self.stages = stages
+        self.text = " | ".join(stages)
+        self._read = 0
+        self._first_fetch: int | None = None
+
+    def fetches_before(self, stage: int) -> bool:
+        """Whether a stage before number ``stage`` runs a network fetch (R3-4)."""
+        while self._first_fetch is None and self._read < min(stage, len(self.stages)):
+            if _NETWORK_FETCH_RE.fullmatch(_stage_program(self.stages[self._read]) or ""):
+                self._first_fetch = self._read
+            self._read += 1
+        return self._first_fetch is not None and self._first_fetch < stage
+
+
 @dataclass
 class _Feed:
     """What reaches a pipeline stage's stdin from the stages before it."""
 
     #: Heredoc/herestring bodies bound to upstream stages (R3-1).
     bodies: list[str] = field(default_factory=list)
-    #: The upstream stages' raw text, nearest last (R3-4).
-    stages: list[str] = field(default_factory=list)
+    #: The pipeline this stage is in, and its number there (R3-4).
+    pipeline: _Pipeline = field(default_factory=_Pipeline)
+    stage: int = 0
     #: R5 fallback: earlier bodies in the command line not provably sunk.
     earlier: list[_Produced] = field(default_factory=list)
 
@@ -4680,7 +4712,9 @@ def _cwd_key(snap: _Snapshot) -> tuple[object, ...]:
 #: so an ``echo cd`` over-blocking is the safe direction.
 _BODY_MOVES_RE = re.compile(
     r"(?<![\w./~$-])(?:cd|pushd|popd)(?![\w./-])"
-    r"|(?<![\w./~$-])set(?:\s+\S+)*?\s+(?:[-+][A-Za-z]*P|[-+]o\b|\$)"
+    # From the first ``set`` only: its words run on to the end of the text, so
+    # they hold every later one's. Tried from each, many of them are quadratic.
+    r"|\A(?>(?s:.*?)(?<![\w./~$-])set(?=\s))(?:\s++\S++)*?\s++(?:[-+][A-Za-z]*P|[-+]o\b|\$)"
 )
 _LOOP_OPENERS = ("for", "while", "until", "select")
 #: Words that may sit in front of a loop keyword or ``done`` in command
@@ -5943,7 +5977,6 @@ class _Walker:
         #: :func:`_relinked_landing` memo for the current ``link_targets``;
         #: cleared on every change to it (:meth:`_set_link`, :meth:`_name`).
         self._landing_memo: dict[str, str] = {}
-        self._fetch_stages: dict[str, bool] = {}
         #: ``for VAR in a b c`` literal lists: a target using $VAR fans out.
         self.for_lists: dict[str, list[str]] = {}
         #: The loop variable each ``for_lists`` entry derives from (itself for
@@ -6394,8 +6427,8 @@ class _Walker:
         # word in that position is never run. Anywhere else (``( true;
         # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
         pattern_position = _case_pattern_positions(pieces)
-        # The pipeline ``pieces[start : end + 1]`` the walk is in, and its text.
-        start, end, pipeline = 0, -1, ""
+        # The pipeline ``pieces[start : end + 1]`` the walk is in.
+        start, end, stages = 0, -1, _Pipeline()
         for index, (text, _flag, op) in enumerate(pieces):
             if op == _CASE_ARGV_PROOF:
                 if self.case_argv_selected is not None:
@@ -6489,12 +6522,13 @@ class _Walker:
                 end = index
                 while end + 1 < len(pieces) and piped_in[end + 1]:
                     end += 1
-                pipeline = " | ".join(p[0] for p in pieces[start : end + 1])
+                stages = _Pipeline([p[0] for p in pieces[start : end + 1]])
             if not piped:
                 upstream_bodies = []
             feed = _Feed(
                 bodies=list(upstream_bodies),
-                stages=[p[0] for p in pieces[start:index]],
+                pipeline=stages,
+                stage=index - start,
                 earlier=[item for item in produced_so_far if not item.provably_sunk()],
             )
             # Read by ``_for`` when this piece opens a ``for`` (review round 2 m1).
@@ -6507,7 +6541,7 @@ class _Walker:
                     depth,
                     heredocs,
                     stdin_piped=piped,
-                    pipeline=pipeline,
+                    pipeline=stages.text,
                     feed=feed,
                     case_position=pattern_position[index],
                 )
@@ -6518,7 +6552,7 @@ class _Walker:
                     depth,
                     heredocs,
                     stdin_piped=piped,
-                    pipeline=pipeline,
+                    pipeline=stages.text,
                     feed=feed,
                     case_position=pattern_position[index],
                 )
@@ -6905,7 +6939,6 @@ class _Walker:
             "walked_functions",
             "settled_calls",
             "_landing_memo",
-            "_fetch_stages",  # a pure function of the stage text
             "programs_run",
         }
         state = [(k, _memo_canon(v)) for k, v in vars(self).items() if k not in skip]
@@ -7497,7 +7530,7 @@ class _Walker:
                 # R9-1: an opaque word's text omits its substitution; the
                 # substitution's own text (a heredoc'd script) is what eval runs.
                 haystack = " ".join([inner, *(b for w in args for b in w.substitutions)])
-                if _DELETE_WORD_RE.search(haystack):
+                if _names_delete(haystack):
                     self.result.opaque_reasons.append("eval of an unresolvable command")
                     self._private_script_target(inner)
                 return
@@ -8419,22 +8452,10 @@ class _Walker:
     ) -> None:
         """Record a shell running text this command does not contain — if it matters."""
         haystack = pipeline if stdin_piped else segment
-        if _DELETE_WORD_RE.search(haystack):
+        if _names_delete(haystack):
             self.result.opaque_reasons.append(_UNSEEN_SCRIPT_REASON)
         else:
             self._fetched_script(stdin_piped, feed)
-
-    def _stage_fetches(self, stage: str) -> bool:
-        """Whether a pipeline stage's program is a network fetch.
-
-        Remembered: every later shell of the pipeline asks about every stage
-        before it, and finding a program tokenizes the whole stage.
-        """
-        known = self._fetch_stages.get(stage)
-        if known is None:
-            known = _NETWORK_FETCH_RE.fullmatch(_stage_program(stage) or "") is not None
-            self._fetch_stages[stage] = known
-        return known
 
     def _fetched_script(self, stdin_piped: bool, feed: _Feed | None) -> None:
         """R3-4: a fetch is a PROGRAM upstream (``curl …``, ``timeout 30 wget``),
@@ -8442,7 +8463,7 @@ class _Walker:
         if (
             stdin_piped
             and feed is not None
-            and any(self._stage_fetches(stage) for stage in feed.stages)
+            and feed.pipeline.fetches_before(feed.stage)
             and _UNSEEN_SCRIPT_REASON not in self.result.opaque_reasons
         ):
             self.result.opaque_reasons.append(_UNSEEN_SCRIPT_REASON)
@@ -10821,7 +10842,7 @@ class _Walker:
           walked paths;
         * no heredoc/herestring feeds the pipe and no word is opaque.
         """
-        if feed is None or not feed.stages or feed.bodies:
+        if feed is None or feed.stage == 0 or feed.bodies:
             return False
         if any(op.startswith("<") for op, _ in redirects):
             return False
@@ -10840,7 +10861,7 @@ class _Walker:
         # A grouped stage (``(printf …; find …) | xargs -0 rm``) runs other
         # commands whose output reaches rm too (review SEC-R3-B1): only a bare
         # ``find`` stage is find's list.
-        stage = feed.stages[-1].strip()
+        stage = feed.pipeline.stages[feed.stage - 1].strip()
         if _strip_grouping(stage) != stage:
             return False
         raw_words, stage_redirects = scan(stage)
@@ -12868,7 +12889,7 @@ def _names_evidence(word: str) -> bool:
     folded = word.casefold()
     for name in _EVIDENCE_NAMES:
         for candidate in (name, name + "-wal", name + "-shm", name + "-journal"):
-            if fnmatch.fnmatchcase(folded, candidate) or fnmatch.fnmatchcase(candidate, folded):
+            if hostpath.name_matches(folded, candidate) or hostpath.name_matches(candidate, folded):
                 return True
     return False
 

@@ -34,7 +34,6 @@ as the outcome of its call, and its first words are the stable marker
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import json
 import logging
 import re
@@ -4384,7 +4383,7 @@ _INLINE_PYTHON = re.compile(
 #: ``python -c CODE`` (and ``uv run … -c``): the code is the ARGUMENT, so stdin
 #: is data. Text BEFORE such an invocation (``rg GuardConsentHost src | python3
 #: -c 'print(len(sys.stdin.read()))'``) is not code it runs (L2a review NIT-R2-1).
-_PYTHON_DASH_C = re.compile(r"(?i)^\|\s*(python[\d.]*|uv\s+run|ipython)\b[^\n|;&]*?\s-[a-z]*c\b")
+_PYTHON_DASH_C = re.compile(r"(?i)^\|\s*(python\d*+|uv\s+run|ipython)\b[^\n|;&]*?\s-[a-z]*c\b")
 #: A ``-c`` argument that can turn its input back into CODE (L2b security round
 #: 2, S-8): ``exec(sys.stdin.read())``, ``exec(input())``,
 #: ``runpy.run_path("/dev/stdin")``, or a shell it hands the input to. With one
@@ -4423,8 +4422,12 @@ def _runs_engine_inline(text: str) -> bool:
 #: ``[^\\s…]*?`` every letter of a long word (a base64 blob) started a new scan.
 _GUARD_DIR_TOKEN = re.compile(r"(?i)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)")
 _WORD_BREAK = re.compile(r"[\s'\"`;|&()<>]")
-#: ``cd`` into a ``guard`` directory (then a bare ``install.key``).
-_CD_GUARD = re.compile(r"(?i)\b(cd|pushd|chdir)\b[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)")
+#: ``cd`` into a ``guard`` directory (then a bare ``install.key``). Tried from
+#: the first ``cd`` of a command only, which covers any later one in it.
+_CD_GUARD = re.compile(
+    r"(?i)(?:\A|[\n;&|])(?>[^\n;&|]*?\b(?:cd|pushd|chdir)\b)"
+    r"[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)"
+)
 #: Adjacent string pieces a model might concatenate a path from.
 _STRING_CONCAT = re.compile(r"""['"]\s*\+\s*['"]""")
 _STRING_JOIN = re.compile(r"""['"]\s*,\s*['"]""")
@@ -4483,7 +4486,7 @@ def _names_key_file(token: str) -> bool:
     # ``install.key.*.tmp`` after a ``cd`` globs only to the temp, so a sample
     # temp name stands in for the ``<hex>`` the writer picks.
     pattern = token.lower()
-    return any(fnmatch.fnmatchcase(name, pattern) for name in (KEY_FILE_NAME, _KEY_TEMP_SAMPLE))
+    return any(hostpath.name_matches(name, pattern) for name in (KEY_FILE_NAME, _KEY_TEMP_SAMPLE))
 
 
 #: The fallback key file's name (``guard.install_key.KEY_FILENAME``), kept
@@ -4506,7 +4509,7 @@ def _key_file_hit(text: str, *, executing: bool) -> bool:
         # under lop's CONFIG dir (``.local-operator``, hyphen), not the source
         # package (``local_operator/guard/*``), so ``grep x local_operator/guard/*``
         # stays allowed.
-        if not fnmatch.fnmatchcase("consent.py", token.lower()) or "local-operator" in (
+        if not hostpath.name_matches("consent.py", token.lower()) or "local-operator" in (
             prefix.lower()
         ):
             return True
