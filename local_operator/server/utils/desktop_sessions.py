@@ -12049,11 +12049,14 @@ class DesktopSessions:
             from local_operator.teams import TeamRegistry
 
             binding[target["kind"]] = await asyncio.to_thread(
-                validate_target,
-                AgentRegistry(self.root),
-                TeamRegistry(self.root),
-                target["kind"],
-                target["name"],
+                # The registries are BUILT in the worker too: both constructors walk
+                # their directories, which the argument list ran on the loop.
+                lambda: validate_target(
+                    AgentRegistry(self.root),
+                    TeamRegistry(self.root),
+                    target["kind"],
+                    target["name"],
+                )
             )
         session_id: str | None = None
         from_draft = False
@@ -12226,11 +12229,14 @@ class DesktopSessions:
             from local_operator.teams import TeamRegistry
 
             await asyncio.to_thread(
-                validate_target,
-                AgentRegistry(self.root),
-                TeamRegistry(self.root),
-                target["kind"],
-                target["name"],
+                # The registries are BUILT in the worker too: both constructors walk
+                # their directories, which the argument list ran on the loop.
+                lambda: validate_target(
+                    AgentRegistry(self.root),
+                    TeamRegistry(self.root),
+                    target["kind"],
+                    target["name"],
+                )
             )
         self._prune_drafts()
         while len(self.drafts) >= DRAFT_COUNT_MAX:
