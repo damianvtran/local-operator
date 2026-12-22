@@ -117,6 +117,7 @@ from local_operator.stt.voice_lock import (
     VoiceLockRejection,
     classify_voiceprint_api_error,
     configured_voice_lock,
+    degraded_reason_for_fail_open_error,
     degraded_reason_for_voiceprint_api_error,
     degraded_reason_for_voiceprint_error,
     validate_voiceprint_response,
@@ -239,6 +240,7 @@ class SttUnavailable(RuntimeError):
         status_code: int | None = None,
         detail: str | None = None,
         code: str = "",
+        fallback_exhausted: bool = False,
     ) -> None:
         super().__init__(message)
         self.resolution = resolution
@@ -247,6 +249,7 @@ class SttUnavailable(RuntimeError):
         self.status_code = status_code
         self.detail = detail
         self.code = code
+        self.fallback_exhausted = fallback_exhausted
 
 
 def _ensure_store(config_dir: Path | None, store: AuthStore | None) -> tuple[AuthStore, bool]:
@@ -497,6 +500,7 @@ async def _run_radient_rung(
     voice_lock: VoiceLockConfig | None = None,
     attended_composer: bool = False,
     computer_review_draft: bool = False,
+    voice_lock_fail_open: bool = False,
 ) -> _RungResult:
     """Rung 1: the existing Radient route path, off the event loop.
 
@@ -542,10 +546,12 @@ async def _run_radient_rung(
                 ),
             )
         credential = SecretStr(access.access_token)
-        # Non-attended / autonomous callers MUST never request or receive
-        # degraded unfiltered passthrough (RFC §10.1 / B3).
-        review_surface = attended_composer or computer_review_draft
-        effective_fail_mode = voice_lock.fail_mode if review_surface else "closed"
+        # Pass ``isolation_fail_mode="degraded_passthrough"`` whenever the
+        # caller authorizes degraded passthrough (attended composer, review
+        # draft, or fail-open desktop voice); keep strict ``"closed"``
+        # otherwise or when the user explicitly configured ``fail_mode="closed"``.
+        allow_degraded = attended_composer or computer_review_draft or voice_lock_fail_open
+        effective_fail_mode = voice_lock.fail_mode if allow_degraded else "closed"
         extra_kwargs = {
             "speaker_isolation": "voiceprint",
             "voice_profile_id": voice_lock.profile_id,
@@ -576,11 +582,18 @@ async def _run_radient_rung(
     speaker_isolation: SpeakerIsolationResult | None = None
     if vl_mode == "voiceprint":
         assert voice_lock is not None
+        allow_degraded = attended_composer or computer_review_draft or voice_lock_fail_open
         speaker_isolation = validate_voiceprint_response(
             getattr(result, "speaker_isolation", None),
             fail_mode=voice_lock.fail_mode,
-            attended_composer=attended_composer or computer_review_draft,
+            attended_composer=allow_degraded,
         )
+        if voice_lock_fail_open and (result.status != "completed" or result.error):
+            raise VoiceLockRejection(
+                CODE_ISOLATION_UNACKNOWLEDGED,
+                status_code=502,
+                detail=CODE_ISOLATION_UNACKNOWLEDGED,
+            )
         if computer_review_draft and (
             result.status != "completed"
             or result.error
@@ -871,6 +884,7 @@ async def transcribe_audio(
     voice_lock: VoiceLockConfig | None = None,
     attended_composer: bool = False,
     computer_review_draft: bool = False,
+    voice_lock_fail_open: bool = False,
 ) -> SttOutcome:
     """Run the STT cascade over one audio file. See module docstring.
 
@@ -930,21 +944,26 @@ async def transcribe_audio(
             else (configured_voice_lock(config_dir) if config_dir is not None else None)
         )
 
-        # --- Voiceprint path (strict fail-closed, or attended best-effort) --
+        # --- Voiceprint path (strict fail-closed, attended best-effort, or desktop fail-open) --
         fallback_degraded_reason: str | None = None
         fallback_origin: tuple[int, str, str, APIError | None] | None = None
         voiceprint_attempts: list[SttAttempt] = []
+        fail_open_desktop = False
         if effective_voice_lock is not None and effective_voice_lock.mode == "voiceprint":
             best_effort_attended = (
                 effective_voice_lock.fail_mode == "degraded_passthrough"
                 and attended_composer is True
+            )
+            fail_open_desktop = (
+                effective_voice_lock.fail_mode == "degraded_passthrough"
+                and voice_lock_fail_open is True
             )
             if only is not None and only != AudioPath.PROVIDER_STT_RADIENT:
                 detail = (
                     "Voice Lock (voiceprint) requires personal Radient transcription "
                     "and cannot run on a non-Radient BYOK provider."
                 )
-                if best_effort_attended:
+                if best_effort_attended or fail_open_desktop:
                     logger.warning(
                         "Voice Lock voiceprint falling back to standard cascade "
                         "(degraded_reason=%s)",
@@ -993,16 +1012,21 @@ async def transcribe_audio(
                                 and only == AudioPath.PROVIDER_STT_RADIENT
                                 and effective_voice_lock.fail_mode == "degraded_passthrough"
                             ),
+                            voice_lock_fail_open=fail_open_desktop,
                         ),
                         timeout=STT_ATTEMPT_TIMEOUT_S,
                     )
                 except VoiceLockRejection as exc:
                     detail = scrub_secrets(exc.detail)
-                    reason = (
-                        degraded_reason_for_voiceprint_error(exc.code, exc.status_code)
-                        if best_effort_attended
-                        else None
-                    )
+                    if fail_open_desktop:
+                        reason = (
+                            degraded_reason_for_fail_open_error(exc.code, exc.status_code)
+                            or "verifier_unavailable"
+                        )
+                    elif best_effort_attended:
+                        reason = degraded_reason_for_voiceprint_error(exc.code, exc.status_code)
+                    else:
+                        reason = None
                     if reason is not None:
                         logger.warning(
                             "Voice Lock voiceprint falling back to standard cascade "
@@ -1038,29 +1062,44 @@ async def transcribe_audio(
                         f"Radient Voice Lock did not respond within {STT_ATTEMPT_TIMEOUT_S:.0f} s."
                     )
                     timeout_err = APIError(detail, status_code=None)
-                    raise SttUnavailable(
-                        detail,
-                        resolution=resolution,
-                        attempts=(
+                    if fail_open_desktop:
+                        logger.warning(
+                            "Voice Lock voiceprint timed out; falling back to standard cascade"
+                        )
+                        fallback_degraded_reason = "verifier_unavailable"
+                        fallback_origin = (503, CODE_ISOLATION_UNAVAILABLE, detail, timeout_err)
+                        voiceprint_attempts.append(
                             SttAttempt(
                                 path=AudioPath.PROVIDER_STT_RADIENT,
                                 outcome="failed",
                                 detail=detail,
+                            )
+                        )
+                    else:
+                        raise SttUnavailable(
+                            detail,
+                            resolution=resolution,
+                            attempts=(
+                                SttAttempt(
+                                    path=AudioPath.PROVIDER_STT_RADIENT,
+                                    outcome="failed",
+                                    detail=detail,
+                                ),
                             ),
-                        ),
-                        error=timeout_err,
-                        status_code=503,
-                        detail=detail,
-                        code=CODE_ISOLATION_UNAVAILABLE,
-                    ) from None
+                            error=timeout_err,
+                            status_code=503,
+                            detail=detail,
+                            code=CODE_ISOLATION_UNAVAILABLE,
+                        ) from None
                 except APIError as exc:
                     status_code, err_code, detail = classify_voiceprint_api_error(exc)
                     detail = scrub_secrets(detail)
-                    reason = (
-                        degraded_reason_for_voiceprint_api_error(exc)
-                        if best_effort_attended
-                        else None
-                    )
+                    if fail_open_desktop:
+                        reason = degraded_reason_for_fail_open_error(err_code, status_code, exc=exc)
+                    elif best_effort_attended:
+                        reason = degraded_reason_for_voiceprint_api_error(exc)
+                    else:
+                        reason = None
                     if reason is not None:
                         logger.warning(
                             "Voice Lock voiceprint falling back to standard cascade "
@@ -1112,20 +1151,35 @@ async def transcribe_audio(
                     ) from None
                 except Exception as exc:
                     detail = scrub_secrets(str(exc) or exc.__class__.__name__)
-                    raise SttUnavailable(
-                        detail,
-                        resolution=resolution,
-                        attempts=(
+                    if fail_open_desktop:
+                        logger.warning(
+                            "Voice Lock voiceprint raised %s; falling back to standard cascade",
+                            type(exc).__name__,
+                        )
+                        fallback_degraded_reason = "verifier_unavailable"
+                        fallback_origin = (503, CODE_ISOLATION_UNAVAILABLE, detail, None)
+                        voiceprint_attempts.append(
                             SttAttempt(
                                 path=AudioPath.PROVIDER_STT_RADIENT,
                                 outcome="failed",
                                 detail=detail,
+                            )
+                        )
+                    else:
+                        raise SttUnavailable(
+                            detail,
+                            resolution=resolution,
+                            attempts=(
+                                SttAttempt(
+                                    path=AudioPath.PROVIDER_STT_RADIENT,
+                                    outcome="failed",
+                                    detail=detail,
+                                ),
                             ),
-                        ),
-                        status_code=503,
-                        detail=detail,
-                        code=CODE_ISOLATION_UNAVAILABLE,
-                    ) from None
+                            status_code=503,
+                            detail=detail,
+                            code=CODE_ISOLATION_UNAVAILABLE,
+                        ) from None
                 else:
                     return SttOutcome(
                         text=rung.text,
@@ -1144,7 +1198,8 @@ async def transcribe_audio(
                     )
 
         # Standard cascade walk: when falling back from attended best-effort
-        # voiceprint, NEVER pass voiceprint to fallback rungs (mode="off").
+        # or desktop fail-open voiceprint, NEVER pass voiceprint to fallback
+        # rungs (mode="off").
         walk_voice_lock = (
             VoiceLockConfig(mode="off")
             if fallback_degraded_reason is not None
@@ -1152,16 +1207,28 @@ async def transcribe_audio(
         )
 
         walkable = (*STT_RUNG_PATHS, GROQ_STT_RUNG) if include_groq else STT_RUNG_PATHS
-        candidates = [
-            rung.path
-            for rung in resolution.rungs
-            if rung.available and rung.path in walkable and (only is None or rung.path == only)
-        ]
+        if fail_open_desktop and fallback_degraded_reason is not None:
+            # Desktop fail-open tries the caller's chosen provider first without
+            # Voice Lock, then falls forward across the remaining available
+            # cascade rungs so a Radient outage/auth gap still transcribes.
+            available_walkable = [
+                rung.path for rung in resolution.rungs if rung.available and rung.path in walkable
+            ]
+            if only is not None and only in available_walkable:
+                candidates = [only, *[p for p in available_walkable if p != only]]
+            else:
+                candidates = available_walkable
+        else:
+            candidates = [
+                rung.path
+                for rung in resolution.rungs
+                if rung.available and rung.path in walkable and (only is None or rung.path == only)
+            ]
         if not candidates:
             if fallback_degraded_reason is not None and fallback_origin is not None:
-                # S-5: when attended best-effort fallback finds no executable
-                # fallback rungs, preserve the Voice Lock attempt record and
-                # original machine code/status so routes never emit 409 with
+                # S-5: when best-effort fallback finds no executable fallback
+                # rungs, preserve the Voice Lock attempt record and original
+                # machine code/status so routes never emit 409 with
                 # ``model_audio: true``.
                 orig_status, orig_code, orig_detail, orig_error = fallback_origin
                 fallback_attempts = tuple(voiceprint_attempts) or (
@@ -1179,6 +1246,7 @@ async def transcribe_audio(
                     status_code=orig_status,
                     detail=orig_detail,
                     code=orig_code,
+                    fallback_exhausted=True,
                 )
             pinned = next((r for r in resolution.rungs if r.path == only), None) if only else None
             raise SttUnavailable(
@@ -1335,6 +1403,7 @@ async def transcribe_audio(
             error=chosen_error,
             status_code=status_code,
             detail=detail,
+            fallback_exhausted=fallback_degraded_reason is not None,
         )
     finally:
         if owned:

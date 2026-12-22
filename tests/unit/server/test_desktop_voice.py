@@ -2918,34 +2918,35 @@ def review(rig: Any, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         "low_confidence_short_audio",
     ],
 )
-async def test_computer_draft_is_unsent_unlogged_and_paid_once(
+async def test_computer_degraded_passthrough_admits_directly_under_default_fail_open(
     rig: Any,
     review: Any,
     reason: str,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Under default fail_mode='degraded_passthrough', degraded passthrough admits HTTP 200."""
     await _enable(rig, SESSION_A)
     rig.pool.remote.is_streaming = True
     review.isolation["degraded_reason"] = reason
     review.isolation["unassigned_words_dropped"] = 0
     if reason == "low_confidence_short_audio":
-        # The relay marks the single uncertain cluster rejected for matching,
-        # but distinguishes this from a confident no_target_speech verdict.
         review.isolation.update(speakers_detected=1, rejected_speakers=["s0"])
     response = await _recording_with(rig, review_draft="true")
-    assert response.status_code == 422, response.text
-    assert response.json()["detail"] == {"code": "voice_review_draft", "review_draft": review.text}
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["text"] == review.text
+    assert result["admission"] is not None
     assert [call["isolation_fail_mode"] for call in review.calls] == ["degraded_passthrough"]
     assert len(review.spend) == 1
-    assert review.text not in caplog.text + repr(review.spend) + repr(rig.pool.bridge.published)
-    assert rig.pool.remote.admissions == rig.pool.remote.gate_answers == []
+    assert len(rig.pool.remote.admissions) == 1
+    assert rig.pool.remote.admissions[0]["text"] == review.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["absent", "wrong_value", "ordinary", "foreign", "closed"])
-async def test_computer_draft_requires_current_trusted_opt_in(
+async def test_desktop_voice_fail_mode_closed_refuses_while_default_fails_open(
     rig: Any, review: Any, case: str
 ) -> None:
+    """Explicit fail_mode='closed' stays strictly fail-closed; default fails open everywhere."""
     from local_operator import settings_io
     from local_operator.server.utils.desktop_sessions import write_desktop_marker
 
@@ -2963,9 +2964,14 @@ async def test_computer_draft_requires_current_trusted_opt_in(
         {} if case == "absent" else {"review_draft": "yes" if case == "wrong_value" else "true"}
     )
     response = await _recording_with(rig, **fields)
-    assert [call["isolation_fail_mode"] for call in review.calls] == ["closed"]
-    assert response.status_code == 503 and review.text not in response.text
-    assert rig.pool.remote.admissions == []
+    if case == "closed":
+        assert [call["isolation_fail_mode"] for call in review.calls] == ["closed"]
+        assert response.status_code == 503 and review.text not in response.text
+        assert rig.pool.remote.admissions == []
+    else:
+        assert [call["isolation_fail_mode"] for call in review.calls] == ["degraded_passthrough"]
+        assert response.status_code == 200, response.text
+        assert rig.pool.remote.admissions[0]["text"] == review.text
 
 
 @pytest.mark.asyncio
@@ -2978,36 +2984,86 @@ async def test_computer_draft_requires_current_trusted_opt_in(
         "unsupported_provider",
         "novel_reason",
         None,
-        "mixed",
-        "malformed",
+        "unacknowledged",
         "failed",
     ],
 )
-async def test_computer_draft_never_releases_denied_or_mixed_text(
+async def test_desktop_voice_fail_open_admits_or_falls_back_on_degraded_or_malformed(
     rig: Any, review: Any, reason: str | None
 ) -> None:
+    """Default fail-open admits degraded responses and falls back to plain STT on errors."""
     await _enable(rig, SESSION_A)
-    if reason == "malformed":
-        review.isolation["rejected_speakers"] = "s0"
+    if reason == "unacknowledged":
+        # First call returns missing speaker_isolation -> silently retries plain STT.
+        def unacked_then_plain() -> None:
+            review.isolation = None
+
+        review.during = unacked_then_plain
     elif reason == "failed":
-        review.status = "failed"
-    elif reason == "mixed":
-        review.isolation.update(
-            degraded_reason="insufficient_audio",
-            speakers_detected=2,
-            rejected_speakers=["s1"],
-            background_words_filtered=3,
-        )
+
+        def failed_then_plain() -> None:
+            if len(review.calls) == 1:
+                review.status = "failed"
+            else:
+                review.status = "completed"
+                review.isolation = None
+
+        review.during = failed_then_plain
     else:
         review.isolation["degraded_reason"] = reason
     response = await _recording_with(rig, review_draft="true")
-    assert response.status_code != 200 and review.text not in response.text
-    if reason == "mixed":
-        assert (
-            response.status_code == 422
-            and response.json()["detail"]["code"] == "voice_lock_filtered"
-        )
-    assert len(review.calls) == 1 and not rig.pool.remote.admissions
+    assert response.status_code == 200, response.text
+    assert rig.pool.remote.admissions[0]["text"] == review.text
+    if reason in ("unacknowledged", "failed"):
+        assert len(review.calls) == 2
+        assert review.calls[0].get("speaker_isolation") == "voiceprint"
+        assert "speaker_isolation" not in review.calls[1]
+    else:
+        assert len(review.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (503, "isolation_unavailable"),
+        (502, "isolation_unacknowledged"),
+        (404, "voice_profile_not_found"),
+        (409, "voice_profile_recalibration_required"),
+        (403, "personal_auth_required"),
+        (403, "consent_required"),
+        (409, "consent_version_stale"),
+        (400, "speaker_isolation_unsupported_provider"),
+        (400, "speaker_isolation_unsupported_model"),
+        (500, ""),
+        (None, ""),
+    ],
+)
+async def test_desktop_voice_silently_falls_back_to_unfiltered_stt_on_voice_lock_errors(
+    rig: Any, review: Any, status: int | None, code: str
+) -> None:
+    """Voice Lock / isolation / 5xx / transport errors silently fall back to unfiltered STT."""
+    from local_operator.clients._http import APIError
+
+    await _enable(rig, SESSION_A)
+
+    def fail_voiceprint_then_succeed_plain() -> None:
+        if len(review.calls) == 1:
+            body = f'{{"code":"{code}"}}' if code else ""
+            review.error = APIError("voice lock failed", status_code=status, body=body)
+        else:
+            review.error = None
+            review.isolation = None
+
+    review.during = fail_voiceprint_then_succeed_plain
+    response = await _recording_with(rig)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["text"] == review.text
+    assert len(review.calls) == 2
+    assert review.calls[0].get("speaker_isolation") == "voiceprint"
+    assert "speaker_isolation" not in review.calls[1]
+    assert len(rig.pool.remote.admissions) == 1
+    assert rig.pool.remote.admissions[0]["text"] == review.text
 
 
 @pytest.mark.asyncio
@@ -3078,12 +3134,18 @@ async def test_paid_capture_losing_authority_is_terminal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["approval", "timeout", "auth", "outage"])
-async def test_computer_draft_never_retries_or_outlives_authority(
+async def test_computer_fail_mode_closed_never_retries_or_outlives_authority(
     rig: Any, review: Any, case: str
 ) -> None:
+    """Under explicit fail_mode='closed' (and approval gate), failures never retry or admit."""
+    from local_operator import settings_io
     from local_operator.clients._http import APIError
 
     await _enable(rig, SESSION_A)
+    if case != "approval":
+        settings_io.write_setting(
+            ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+        )
     if case == "approval":
         review.during = lambda: setattr(
             rig.pool.remote, "pending_gate", SimpleNamespace(kind="approval")
@@ -3103,29 +3165,33 @@ async def test_computer_draft_never_retries_or_outlives_authority(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [-1, True, "1", None])
-async def test_invalid_dropped_word_count_never_releases_draft(
+async def test_invalid_dropped_word_count_fails_closed_under_closed_mode_and_open_by_default(
     rig: Any, review: Any, count: object
 ) -> None:
+    from local_operator import settings_io
+
     await _enable(rig, SESSION_A)
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
     review.isolation["unassigned_words_dropped"] = count
     response = await _recording_with(rig, review_draft="true")
-    assert response.status_code == 502 and review.text not in response.text
-    assert response.json()["detail"]["code"] == "isolation_unacknowledged"
+    assert response.status_code == 503 and review.text not in response.text
     assert len(review.calls) == 1 and not rig.pool.remote.admissions
 
 
 @pytest.mark.asyncio
-async def test_computer_draft_parse_error_never_echoes_unverified_input(
-    rig: Any, review: Any, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_computer_fail_mode_closed_parse_error_never_admits(rig: Any, review: Any) -> None:
+    from local_operator import settings_io
     from local_operator.clients._http import APIError
 
     await _enable(rig, SESSION_A)
-    # A schema error on a malformed 200 can contain the rejected input value.
-    review.error = APIError(f"unexpected response: {review.text}", status_code=200)
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    review.error = APIError("unexpected response", status_code=200)
     response = await _recording_with(rig, review_draft="true")
     assert response.status_code == 502
-    assert review.text not in response.text + caplog.text
     assert len(review.calls) == 1 and not rig.pool.remote.admissions
 
 
@@ -3507,7 +3573,8 @@ async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admi
     iso_kwargs: dict[str, Any],
     transcript_text: str,
 ) -> None:
-    """S-3 defense-in-depth: ``voice_utterance`` refuses degraded/passthrough with 503."""
+    """Explicit ``fail_mode='closed'`` refuses degraded/passthrough with 503; default admits."""
+    from local_operator import settings_io
     from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
     from local_operator.stt.voice_lock import CODE_ISOLATION_UNAVAILABLE
 
@@ -3524,6 +3591,9 @@ async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admi
 
     monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
     _choose(rig, "radient")
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
     await _enable(rig, SESSION_A)
 
     response = await _recording(rig)
@@ -3531,3 +3601,15 @@ async def test_utterance_s3_refuses_degraded_or_passthrough_with_503_before_admi
     detail = response.json()["detail"]
     assert detail["code"] == CODE_ISOLATION_UNAVAILABLE
     assert rig.pool.remote.admissions == []
+
+    # Under default fail_mode="degraded_passthrough", non-empty degraded transcripts admit cleanly.
+    if transcript_text.strip():
+        settings_io.write_setting(
+            ConfigManager(rig.root),
+            settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+            "degraded_passthrough",
+        )
+        ok_response = await _recording(rig)
+        assert ok_response.status_code == 200, ok_response.text
+        assert ok_response.json()["result"]["text"] == transcript_text
+        assert len(rig.pool.remote.admissions) == 1

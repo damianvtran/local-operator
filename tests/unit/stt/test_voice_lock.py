@@ -1576,12 +1576,12 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     settings_io.write_setting(
         app.state.config_manager, settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
     )
-    # Even if fail_mode is degraded_passthrough in config, unattended Desktop Voice Mode
-    # must NEVER allow degraded passthrough (attended_composer=False).
+    # Under explicit fail_mode="closed", Desktop Voice Mode fails strictly closed;
+    # under default fail_mode="degraded_passthrough", it fails open silently.
     settings_io.write_setting(
         app.state.config_manager,
         settings_io.BY_KEY["stt.voice_lock.fail_mode"],
-        "degraded_passthrough",
+        "closed",
     )
 
     byok_calls: list[str] = []
@@ -1654,7 +1654,8 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert byok_calls == []
     assert hub.requests == []
 
-    # 2. Desktop Voice Mode _transcribe pinned to ElevenLabs refuses & forwards exc.code.
+    # 2. Under explicit fail_mode="closed", Desktop Voice Mode _transcribe pinned
+    #    to ElevenLabs refuses & forwards exc.code.
     upload_el = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
     with pytest.raises(HTTPException) as dv_el:
         await desktop_voice._transcribe(
@@ -1672,8 +1673,8 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert detail_el["code"] == CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER
     assert byok_calls == []
 
-    # 3. Desktop Voice Mode _transcribe pinned to Radient rejects degraded_passthrough
-    #    (attended_composer=False) and forwards code="isolation_unacknowledged".
+    # 3. Under explicit fail_mode="closed", Desktop Voice Mode _transcribe pinned
+    #    to Radient sends isolation_fail_mode="closed" and rejects degraded_passthrough.
     upload_rad = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
     with pytest.raises(HTTPException) as dv_rad:
         await desktop_voice._transcribe(
@@ -1690,6 +1691,29 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert isinstance(detail_rad, dict)
     assert detail_rad["code"] == CODE_ISOLATION_UNACKNOWLEDGED
     assert b"closed" in hub.requests[-1]["body"]
+
+    # 3b. Under default fail_mode="degraded_passthrough", Desktop Voice Mode
+    #     sends isolation_fail_mode="degraded_passthrough" and admits degraded
+    #     passthrough directly without refusing.
+    settings_io.write_setting(
+        app.state.config_manager,
+        settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+        "degraded_passthrough",
+    )
+    upload_open = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
+    spoken, path_tok, iso_res = await desktop_voice._transcribe(
+        upload_open,
+        session_id="sess-dv",
+        request_id="req-dv-3",
+        config_manager=app.state.config_manager,
+        env_config=app.state.env_config,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_RADIENT,
+    )
+    assert spoken == "UNFILTERED DEGRADED"
+    assert path_tok == AudioPath.PROVIDER_STT_RADIENT.value
+    assert iso_res is not None and iso_res.degraded is True
+    assert b"degraded_passthrough" in hub.requests[-1]["body"]
 
     # 4. Per-request speaker_isolation="off" on /v1/stt/transcriptions still overrides disk config.
     hub_mode["kind"] = "plain"
