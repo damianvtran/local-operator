@@ -397,27 +397,38 @@ def _is_image_block(block: Any) -> bool:
     return isinstance(block, ImageContent) or getattr(block, "type", None) == "image"
 
 
+_COMPACT_OBS_FOLD_STRIDE = 4
+_COMPACT_OBS_IMAGE_STRIDE = 4
+
+
 def compact_worker_observations(
     messages: list[Any],
     *,
     keep_latest: int = _COMPACT_OBS_KEEP_LATEST,
     min_total: int = _COMPACT_OBS_MIN_TOTAL,
     max_screenshots: int = _COMPACT_OBS_MAX_SCREENSHOTS,
+    fold_stride: int = _COMPACT_OBS_FOLD_STRIDE,
+    image_stride: int = _COMPACT_OBS_IMAGE_STRIDE,
 ) -> tuple[list[Any], int]:
-    """Pure, deterministic rolling observation & O(1) screenshot compactor for workers.
+    """Pure, deterministic, cache-stable epoch-strided observation & screenshot compactor.
 
     Applies two cache-friendly passes strictly after the latest prefix-bound
     signed-thinking assistant turn:
 
-    1. **Full observation folding:** once eligible ``computer`` tool results reach
-       ``min_total``, folds older entries beyond ``keep_latest`` into <=240-char
-       summaries (dropping their images).
-    2. **O(1) sliding screenshot budget:** across remaining non-folded ``computer``
-       tool results, retains at most the latest ``max_screenshots`` ``ImageContent``
-       payloads (default 2) and replaces earlier images with a 1-line stub
-       ``[earlier screenshot frame_id=... omitted to save tokens]`` so long visual
-       runs stay O(1) in vision tokens while preserving text receipts, ordering,
-       ``tool_call_id``, ``id``, non-computer messages, and signed thinking.
+    1. **Epoch-strided observation folding:** once eligible ``computer`` tool
+       results reach ``min_total``, advances the fold cutoff only in clean
+       multiples of ``fold_stride`` (default 4) so consecutive frames between
+       stride boundaries share a byte-for-byte immutable prompt prefix while
+       older entries fold into <=240-char summaries (dropping their images).
+    2. **Epoch-strided O(1) screenshot budget:** across remaining non-folded
+       ``computer`` tool results, advances the screenshot-strip cutoff only in
+       clean multiples of ``image_stride`` (default 4) once live screenshots
+       exceed ``max_screenshots + image_stride - 1``, keeping vision tokens
+       strictly O(1) bounded (``<= max_screenshots + image_stride - 1`` images
+       even over 500+ gameplay frames) while preserving prompt-cache stability,
+       text receipts, ordering, ``tool_call_id``, ``id``, non-computer messages,
+       and signed thinking. Pass ``fold_stride=1, image_stride=1`` for eager
+       per-turn eviction.
     """
     from local_operator.harness.types import Message, TextContent
 
@@ -467,13 +478,17 @@ def compact_worker_observations(
             ) or (has_image and first_text.startswith(("Action ", "Batch completed "))):
                 computer_indices.append(idx)
 
-    fold_set: set[int] = (
-        set(computer_indices[:-keep_latest] if keep_latest > 0 else computer_indices)
-        if len(computer_indices) >= min_total
-        else set()
-    )
+    effective_fold_stride = max(1, int(fold_stride))
+    effective_image_stride = max(1, int(image_stride))
 
-    # O(1) sliding screenshot budget over remaining non-folded computer tool results.
+    fold_set: set[int] = set()
+    if len(computer_indices) >= min_total:
+        foldable = max(0, len(computer_indices) - max(0, keep_latest))
+        fold_count = (foldable // effective_fold_stride) * effective_fold_stride
+        if fold_count > 0:
+            fold_set = set(computer_indices[:fold_count])
+
+    # Epoch-strided O(1) screenshot budget over remaining non-folded computer tool results.
     image_slots: list[tuple[int, int]] = []
     for idx in computer_indices:
         if idx in fold_set:
@@ -486,9 +501,12 @@ def compact_worker_observations(
                 image_slots.append((idx, b_idx))
 
     strip_slots: set[tuple[int, int]] = set()
-    if max_screenshots >= 0 and len(image_slots) > max_screenshots:
-        excess = image_slots[:-max_screenshots] if max_screenshots > 0 else image_slots
-        strip_slots = set(excess)
+    if max_screenshots >= 0 and len(image_slots) > max_screenshots + effective_image_stride - 1:
+        strip_count = (
+            (len(image_slots) - max_screenshots) // effective_image_stride
+        ) * effective_image_stride
+        if strip_count > 0:
+            strip_slots = set(image_slots[:strip_count])
 
     if not fold_set and not strip_slots:
         return list(messages), 0
@@ -565,10 +583,14 @@ its icon in the Dock (`observe(app_id="com.apple.dock", mode="ax")` or \
 full-display `observe(mode="screenshot")`), open Spotlight \
 (`key(keys=["meta", "space"])`, type the app name, press `enter`), or use \
 Finder. Never refuse or give up on opening an ordinary app.
-6. Single-frame screenshots only when needed (Tier 1): Request \
-`mode="window_screenshot"` ONLY when AX nodes are missing, ambiguous, canvas/\
-visual-only, or to verify final visual state. Never request persistent capture \
-streams unless explicitly instructed.
+6. Single-frame screenshots & GPU/Wine/CrossOver/game loops (Tier 1): Request \
+`mode="window_screenshot"` when AX nodes are missing, ambiguous, canvas/\
+visual-only, or to verify final visual state. For GPU, Wine, CrossOver, or game \
+windows (where AX returns <= 3 nodes or `unbundled.*` app IDs), work directly \
+from screenshots / `stream_frames` + coordinate clicks + `key_down`/`key_up` \
+holds + `batch` combos instead of retrying `mode="ax"`, and keep responses \
+ultra-terse in rapid action loops. Never request persistent capture streams \
+unless explicitly instructed or driving a rapid visual/gameplay loop.
 7. Event-driven waits: Prefer `wait_until` (`ax_change`, `window_title`, \
 `element_present`) over blind fixed `wait` sleeps.
 8. Lease discipline: If no active lease was pre-acquired, acquire the assigned \
@@ -728,6 +750,10 @@ class ComputerUseWorkerRecord:
     trajectory: TrajectoryStore
     target: Target | None = None
     app_ids: tuple[str, ...] | None = None
+    # Parent tool's own allowlist ceiling (None for unrestricted desktop sessions);
+    # direct human user steers may widen a desktop input worker's ``app_ids``
+    # back up to this ceiling, never past it.
+    parent_allowed_app_ids: tuple[str, ...] | None = None
     max_steps: int = DEFAULT_WORKER_MAX_STEPS
     state: WorkerState = "starting"
     generation: int = 0
@@ -2147,6 +2173,7 @@ class ComputerUseWorkerController:
         max_steps: int = DEFAULT_WORKER_MAX_STEPS,
         tier_target: "TierTarget | None" = None,
         executive_session_id: str | None = None,
+        parent_allowed_app_ids: Sequence[str] | None = None,
     ) -> ComputerUseWorkerRecord:
         """Start a fast, steerable background ComputerUseWorker."""
         clean_goal = goal.strip()
@@ -2171,6 +2198,17 @@ class ComputerUseWorkerController:
             if not validated:
                 raise ValueError("app_ids, when provided, must contain at least one app_id")
             normalized_apps = tuple(dict.fromkeys(validated))
+        normalized_parent_apps: tuple[str, ...] | None = None
+        if parent_allowed_app_ids is not None:
+            parent_validated: list[str] = []
+            for item in parent_allowed_app_ids:
+                try:
+                    norm_item = validate_app_id(item)
+                except PolicyError as exc:
+                    raise ValueError(exc.message) from exc
+                if not is_hard_denied_app(norm_item):
+                    parent_validated.append(norm_item)
+            normalized_parent_apps = tuple(dict.fromkeys(parent_validated))
         if target is not None:
             if is_hard_denied_app(target.app_id):
                 raise ValueError(
@@ -2232,6 +2270,7 @@ class ComputerUseWorkerController:
             trajectory=trajectory,
             target=target,
             app_ids=normalized_apps,
+            parent_allowed_app_ids=normalized_parent_apps,
             required_mode=effective_mode,
             cursor_scope=effective_cursor_scope,
             max_steps=bounded_steps,
@@ -2254,13 +2293,22 @@ class ComputerUseWorkerController:
         )
 
         # Build the restricted, non-recursive worker `computer` tool.
+        # For foreground desktop-scope input workers, pass only the parent's
+        # allowlist ceiling to the closure while tool.py intersects dynamic
+        # ``worker.app_ids`` on every call — strictly enforced before steer and
+        # immediately widened if a direct human user steer clears ``worker.app_ids``.
         from local_operator.computer_use.tool import build_computer_tool
 
+        closure_allowed_apps = (
+            normalized_parent_apps
+            if effective_cursor_scope == "desktop" and effective_mode == "input"
+            else normalized_apps
+        )
         worker_tool = build_computer_tool(
             None,
             worker_mode=True,
             worker_record=record,
-            allowed_app_ids=normalized_apps,
+            allowed_app_ids=closure_allowed_apps,
             controller_override=self,
         )
         if worker_tool is None:
@@ -2684,15 +2732,54 @@ class ComputerUseWorkerController:
             if _allowed_app(aid):
                 visible_apps.append(app)
 
+        def _is_real_onscreen_window(win: Mapping[str, Any]) -> bool:
+            """True for a visible non-sentinel window (ignores 1x1 off-screen parking windows)."""
+            if win.get("onscreen") is False or win.get("minimized"):
+                return False
+            bounds = win.get("bounds")
+            if isinstance(bounds, Mapping):
+                try:
+                    bw = float(bounds.get("width", 0))
+                    bh = float(bounds.get("height", 0))
+                    bx = float(bounds.get("x", 0))
+                    by = float(bounds.get("y", 0))
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    if bw < 16 or bh < 16:
+                        return False
+                    if abs(bx) >= 10_000 or abs(by) >= 10_000:
+                        return False
+            return True
+
+        def _is_app_frontmost(app_row: Mapping[str, Any]) -> bool:
+            if app_row.get("frontmost") or app_row.get("active"):
+                return True
+            if focused_wid:
+                return any(
+                    isinstance(w, Mapping) and str(w.get("window_id") or "").strip() == focused_wid
+                    for w in (app_row.get("windows") or ())
+                )
+            return False
+
+        def _app_has_real_onscreen_window(app_row: Mapping[str, Any]) -> bool:
+            return any(
+                isinstance(w, Mapping)
+                and bool(str(w.get("window_id") or "").strip())
+                and _is_real_onscreen_window(w)
+                for w in (app_row.get("windows") or ())
+            )
+
         def _pick_best_window(app_row: Mapping[str, Any]) -> Mapping[str, Any] | None:
             windows = [w for w in (app_row.get("windows") or ()) if isinstance(w, Mapping)]
             if not windows:
                 return None
 
-            def _rank(win: Mapping[str, Any]) -> tuple[int, int, int, int]:
+            def _rank(win: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
                 wid = str(win.get("window_id") or "").strip()
                 return (
                     0 if wid else 1,
+                    0 if _is_real_onscreen_window(win) else 1,
                     0 if win.get("focused") else 1,
                     0 if win.get("is_main") else 1,
                     0 if (win.get("onscreen") is not False and not win.get("minimized")) else 1,
@@ -2755,6 +2842,42 @@ class ComputerUseWorkerController:
                 lease_target = Target(app_id=normalized_apps[0])
                 observe_target = lease_target
 
+        # For desktop-scope input workers without a single pinned target app
+        # (targetless or multi-app), pick the best safe running app from
+        # ``visible_apps`` so the visible agent cursor appears at t=0. Because
+        # ``cursor_scope="desktop"`` leases auto-switch across allowed apps and
+        # ``window_id=None`` + ``record.target=None``, this never traps the worker.
+        if lease_target is None and record.cursor_scope == "desktop" and visible_apps:
+            chosen_desktop_app = (
+                next(
+                    (
+                        app
+                        for app in visible_apps
+                        if _is_app_frontmost(app) and _app_has_real_onscreen_window(app)
+                    ),
+                    None,
+                )
+                or next(
+                    (app for app in visible_apps if _app_has_real_onscreen_window(app)),
+                    None,
+                )
+                or next((app for app in visible_apps if _is_app_frontmost(app)), None)
+                or visible_apps[0]
+            )
+            chosen_aid = str(chosen_desktop_app.get("app_id") or "").strip()
+            if chosen_aid:
+                matched_app_row = chosen_desktop_app
+                chosen_win = _pick_best_window(chosen_desktop_app)
+                lease_target = Target(app_id=chosen_aid, window_id=None)
+                if (
+                    not any_denied_onscreen
+                    and chosen_win is not None
+                    and _is_real_onscreen_window(chosen_win)
+                ):
+                    wid = str(chosen_win.get("window_id") or "").strip() or None
+                    observe_target = Target(app_id=chosen_aid, window_id=wid)
+                    target_is_running = True
+
         chosen_title = (
             str(chosen_win.get("title") or "")
             if chosen_win is not None and isinstance(chosen_win.get("title"), str)
@@ -2768,8 +2891,8 @@ class ComputerUseWorkerController:
         lines: list[str] = []
         images: list[Any] = []
 
-        # 2. Pre-acquire input lease ONLY for targeted single-app workers (never
-        #    pin a targetless desktop-scope worker to an arbitrary frontmost app).
+        # 2. Pre-acquire input lease at t=0 so the visible agent cursor appears
+        #    immediately (single-app workers AND desktop-scope workers).
         if lease_target is not None and not _is_aborted():
             lease_task = asyncio.create_task(
                 self._client.lease_acquire(
@@ -2834,19 +2957,30 @@ class ComputerUseWorkerController:
                         preacquired=True,
                     )
                     orphan_lease_id: str | None = None
-                    async with record._lease_lock:
-                        if _is_aborted():
-                            orphan_lease_id = lease.lease_id
-                        else:
-                            record.lease = lease
-                            # Only seed record.target when unset (never pin a
-                            # caller-unpinned worker to a single window_id).
-                            if (
-                                record.target is None
-                                and normalized_apps is not None
-                                and len(normalized_apps) == 1
-                            ):
-                                record.target = lease_target
+                    # Acquire self._lock before record._lease_lock (matching
+                    # steer()'s canonical lock order) so a direct human steer
+                    # arriving while lease_acquire is in flight cannot be
+                    # overwritten by bootstrap re-pinning record.target from
+                    # stale local normalized_apps.
+                    async with self._lock:
+                        async with record._lease_lock:
+                            if _is_aborted():
+                                orphan_lease_id = lease.lease_id
+                            else:
+                                record.lease = lease
+                                live_apps = record.app_ids
+                                # Only seed record.target when unset AND live
+                                # record.app_ids is still a single narrowed app
+                                # matching lease_target (never pin a caller-
+                                # unpinned or human-steered desktop worker).
+                                if (
+                                    record.target is None
+                                    and live_apps is not None
+                                    and len(live_apps) == 1
+                                    and normalize_app_id(lease_target.app_id)
+                                    in {normalize_app_id(a) for a in live_apps}
+                                ):
+                                    record.target = lease_target
                     if orphan_lease_id is not None:
                         with contextlib.suppress(Exception):
                             await self._client.lease_release(
@@ -2879,10 +3013,17 @@ class ComputerUseWorkerController:
                     if lease_target.window_id:
                         lease_parts.append(f"window_id={lease_target.window_id}")
                     lease_parts.append(f"cursor_scope={record.cursor_scope}")
-                    lines.append(
-                        f"Pre-acquired active lease ({', '.join(lease_parts)}). "
-                        "Do NOT call apps(list) or lease_acquire — act directly on Turn 1!"
-                    )
+                    if desired_app_norm is not None and record.app_ids is not None:
+                        lines.append(
+                            f"Pre-acquired active lease ({', '.join(lease_parts)}). "
+                            "Do NOT call apps(list) or lease_acquire — act directly on Turn 1!"
+                        )
+                    else:
+                        lines.append(
+                            f"Pre-acquired active lease ({', '.join(lease_parts)}). "
+                            "The desktop cursor is live and auto-switches across allowed apps — "
+                            "observe or act directly on Turn 1!"
+                        )
 
         # Include exact running window IDs & bounds for the matched target app,
         # or a concise visible running-apps roster for targetless desktop workers.
@@ -2929,7 +3070,7 @@ class ComputerUseWorkerController:
                 win_summaries.append(f"window_id={wid}{tag_str}{bstr}{tstr}")
             if win_summaries:
                 lines.append(f"Running windows for {matched_aid}: " + "; ".join(win_summaries))
-        elif desired_app_norm is None and visible_apps:
+        if desired_app_norm is None and visible_apps:
             app_labels: list[str] = []
             for app in visible_apps[:12]:
                 aid = str(app.get("app_id") or "").strip()
@@ -3030,7 +3171,11 @@ class ComputerUseWorkerController:
                     normalize_app_id(obs_app) == normalize_app_id(observe_target.app_id)
                 )
                 if obs_ok:
-                    if is_sparse_ax_tree(obs.tree) and supports_images:
+                    if (
+                        is_sparse_ax_tree(obs.tree)
+                        and supports_images
+                        and (desired_app_norm is not None or not any_denied_onscreen)
+                    ):
                         from local_operator.imaging import (
                             IMAGE_INGEST_MAX_EDGE,
                             IMAGE_MAX_EDGE,
@@ -3080,11 +3225,12 @@ class ComputerUseWorkerController:
                         )
                         if obs.tree is not None:
                             lines.append(format_ax_tree(obs.tree, max_lines=60))
-        elif (
+        if (
             desired_app_norm is None
             and record.cursor_scope == "desktop"
-            and normalized_apps is None
+            and record.app_ids is None
             and supports_images
+            and not images
             and not any_denied_onscreen
             and not _is_aborted()
         ):
@@ -3299,13 +3445,22 @@ class ComputerUseWorkerController:
             raise KeyError(f"unknown computer-use worker: {worker_id}")
         if wait_s is not None and wait_s > 0.0 and record.state in ("starting", "running"):
             initial_step = record.step_count
+            initial_gen = record.generation
             deadline = time.monotonic() + float(wait_s)
-            while record.state in ("starting", "running") and record.step_count == initial_step:
+            while (
+                record.state in ("starting", "running")
+                and record.step_count == initial_step
+                and record.generation == initial_gen
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     break
                 evt = record._status_event
-                if record.state not in ("starting", "running") or record.step_count != initial_step:
+                if (
+                    record.state not in ("starting", "running")
+                    or record.step_count != initial_step
+                    or record.generation != initial_gen
+                ):
                     break
                 try:
                     await asyncio.wait_for(evt.wait(), timeout=remaining)
@@ -3345,6 +3500,7 @@ class ComputerUseWorkerController:
         instruction: str | None = None,
         escalation_id: str | None = None,
         steer_id: str | None = None,
+        widen_desktop_scope: bool = False,
     ) -> dict[str, Any]:
         """Mid-flight steer a live worker (instruct / pause / resume / cancel).
 
@@ -3436,16 +3592,40 @@ class ComputerUseWorkerController:
             gen = record.generation
             if clean_instruction is not None:
                 record.latest_instruction = clean_instruction
+            scope_widened = False
+            if (
+                widen_desktop_scope
+                and command in ("instruct", "resume")
+                and record.cursor_scope == "desktop"
+                and record.required_mode == "input"
+                and not record.is_terminal()
+            ):
+                # Direct human user steer on a foreground desktop-scope worker:
+                # widen an obsolete initial ``app_ids``/``target`` filter back
+                # to the parent session's desktop scope ceiling (None when the
+                # parent session is unrestricted), while ComputerPolicyStore
+                # hard-deny and user-blocked lists remain strictly enforced.
+                if record.app_ids != record.parent_allowed_app_ids:
+                    record.app_ids = record.parent_allowed_app_ids
+                    scope_widened = True
+                if record.target is not None and (
+                    record.parent_allowed_app_ids is None or len(record.parent_allowed_app_ids) != 1
+                ):
+                    record.target = None
+                    scope_widened = True
             record.updated_at = time.time()
             _remember_applied_steer()
 
+            steer_data: dict[str, Any] = {"command": command, "instruction": clean_instruction}
+            if scope_widened:
+                steer_data["scope_widened"] = True
             record.trajectory.append(
                 "steer",
                 generation=gen,
                 target_app_id=record.target.app_id if record.target else None,
                 summary=f"Steer {command} (gen={gen})"
                 + (f": {clean_instruction[:120]}" if clean_instruction else ""),
-                data={"command": command, "instruction": clean_instruction},
+                data=steer_data,
             )
 
             parent = self._parent_session()
@@ -3575,8 +3755,15 @@ class ComputerUseWorkerController:
                 if record.is_terminal():
                     raise ValueError(f"cannot instruct terminal worker in state {record.state!r}")
                 assert clean_instruction is not None
+                record.notify_status_change()
+                steer_msg = f"[computer_worker steer gen={gen}] {clean_instruction}"
+                if scope_widened:
+                    steer_msg += (
+                        " (Desktop scope widened by user steer — all allowed apps are "
+                        "now accessible.)"
+                    )
                 try:
-                    await _deliver_steer(f"[computer_worker steer gen={gen}] {clean_instruction}")
+                    await _deliver_steer(steer_msg)
                 except Exception:  # noqa: BLE001
                     logger.debug("instruct steer delivery skipped", exc_info=True)
 

@@ -1096,3 +1096,43 @@ async def test_only_direct_local_requests_are_eligible(
     await session.prompt("Open Numbers", **provenance)
     normal.assert_awaited_once()
     assert not host.calls
+
+
+def test_installed_app_ids_discovers_crossover_and_wine_apps_in_user_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5.1: scans ~/Applications to depth 2 (CrossOver) without walking .app/Contents."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    user_apps = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (user_apps,))
+
+    # Depth 0: ~/Applications/Brotato.app
+    install(user_apps, "Brotato", "com.example.Brotato")
+    # Depth 1: ~/Applications/CrossOver/Median XL.app (with underscore in CrossOver bundle id)
+    install(user_apps / "CrossOver", "Median XL", "com.codeweavers.CrossOver.Median_XL")
+    # Depth 2: ~/Applications/CrossOver/Steam/Steam.app
+    install(user_apps / "CrossOver" / "Steam", "Steam", "com.codeweavers.CrossOver.Steam")
+    # Depth 3 (beyond bound): must NOT be discovered
+    install(
+        user_apps / "CrossOver" / "Steam" / "Deep",
+        "TooDeep",
+        "com.codeweavers.CrossOver.TooDeep",
+    )
+    # Nested .app inside another .app/Contents: must NEVER be descended into
+    install(
+        user_apps / "Brotato.app" / "Contents" / "Helpers",
+        "InnerHelper",
+        "com.example.InnerHelper",
+    )
+    # Hidden folder: must be skipped
+    install(user_apps / ".hidden", "SecretApp", "com.example.SecretApp")
+    # Symlinked subdirectory loop: must be skipped cleanly without recursing
+    loop_link = user_apps / "LoopDir"
+    loop_link.symlink_to(user_apps)
+
+    assert app_intent.installed_app_ids("Brotato") == {"com.example.Brotato"}
+    assert app_intent.installed_app_ids("Median XL") == {"com.codeweavers.CrossOver.Median_XL"}
+    assert app_intent.installed_app_ids("Steam") == {"com.codeweavers.CrossOver.Steam"}
+    assert app_intent.installed_app_ids("TooDeep") == set()
+    assert app_intent.installed_app_ids("InnerHelper") == set()
+    assert app_intent.installed_app_ids("SecretApp") == set()
