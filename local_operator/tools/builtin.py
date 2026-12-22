@@ -2983,16 +2983,23 @@ def _non_wsl_bash_on_path() -> str | None:
     return None
 
 
-#: Carries the script to a Windows shell; see :func:`bash_launch`.
+#: Carry the script to a Windows shell; see :func:`bash_launch`.
 BASH_SCRIPT_ENV = "LOP_BASH_SCRIPT"
-#: The whole ``-c`` text a Windows shell gets. ``${...}`` expands before ``eval``
-#: runs, so the variable is unset before the script's first command and no
-#: helper variable is needed. The ``?`` stops a shell the variable did not reach
-#: (a wrapper into WSL, say) with an error, where an empty ``eval`` would report
-#: success. It sits inside quotes on the command line, so no runtime globs it.
-_BASH_BOOTSTRAP = (
-    f'eval "unset {BASH_SCRIPT_ENV};'
-    f'${{{BASH_SCRIPT_ENV}?the command did not reach this shell}}"'
+BASH_START_ENV = "LOP_BASH_START"
+#: The whole ``-c`` text a Windows shell gets. It holds no quote and no
+#: backslash because runtimes disagree on both: with ``MSYS=noglob`` the argument
+#: ends at an inner quote, and bash ran the harmless rest and exited 0. So the
+#: line that needs quotes travels in the environment too. The ``?`` stops a shell
+#: the variables did not reach (a wrapper into WSL, say) with an error, where an
+#: empty ``eval`` would report success.
+_BASH_BOOTSTRAP = f"eval ${{{BASH_START_ENV}?the command did not reach this shell}}"
+#: ``${...}`` expands before ``eval`` runs, so both variables are unset before
+#: the script's first command. The expansion above is unquoted, so this text may
+#: hold only single blanks (``eval`` joins the words again) and no ``*``, ``?`` or
+#: ``[``, which a file in the working directory could match.
+_BASH_START = (
+    f'unset {BASH_START_ENV}; eval "unset {BASH_SCRIPT_ENV};'
+    f'${{{BASH_SCRIPT_ENV}-echo the command did not reach this shell >&2;exit 127}}"'
 )
 #: Interpreters ``bash.shell`` may name that do not read sh syntax. Any other
 #: name counts as sh-like: the setting is documented as a bash, and renamed or
@@ -3036,7 +3043,8 @@ def bash_launch(shell: str, command: str) -> tuple[list[str], dict[str, str]]:
     # Leading letters only, so ``pwsh-preview`` and ``powershell7`` match too.
     stem = re.match(r"[a-z]*", ntpath.basename(shell).lower())
     if stem is None or stem.group() not in _NOT_SH_SHELLS:
-        argv, env = [shell, "-c", _BASH_BOOTSTRAP], {BASH_SCRIPT_ENV: command}
+        argv = [shell, "-c", _BASH_BOOTSTRAP]
+        env = {BASH_START_ENV: _BASH_START, BASH_SCRIPT_ENV: command}
         longest = f"{BASH_SCRIPT_ENV}={command}"
     length = len(longest.encode("utf-16-le", "surrogatepass")) // 2
     if length >= _WINDOWS_STRING_MAX:

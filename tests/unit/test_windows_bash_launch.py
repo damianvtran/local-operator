@@ -28,6 +28,7 @@ from local_operator.tools import builtin, shell_env
 GIT = Path(r"C:\Program Files\Git")
 BOOTSTRAP = builtin._BASH_BOOTSTRAP
 NAME = builtin.BASH_SCRIPT_ENV
+START = {builtin.BASH_START_ENV: builtin._BASH_START}
 #: The longest script one environment entry holds.
 ROOM = 32_767 - len(NAME + "=") - 1
 
@@ -139,7 +140,7 @@ BEHAVIOURS = [
 ]
 SYNTAX_ERRORS = ["if true", "echo a\nif true", "echo )", "echo a\necho )", "echo 'a b", "; echo a"]
 #: The script is in no child's environment, nor in the shell's own variables.
-UNSEEN = f"env | grep -c {NAME}; echo ${{{NAME}-unset}}"
+UNSEEN = "env | grep -c LOP_BASH; set | grep -c ^LOP_BASH; echo end"
 
 
 def _run(launch: Launch, cwd: Path, stdin: str = "") -> tuple[int, bytes]:
@@ -189,9 +190,13 @@ def test_windows_puts_only_a_constant_on_the_command_line(
 ) -> None:
     shell = "C:\\Git\\bin\\" + name
     for script in SCRIPTS:
-        assert windows_launch(shell, script) == ([shell, "-c", BOOTSTRAP], {NAME: script})
-    # Quoted everywhere, and nothing in it for cmd.exe to act on in a wrapper.
-    assert " " in BOOTSTRAP and not set(BOOTSTRAP) & set("\\*[]~&|<>^%!()\n")
+        launch = [shell, "-c", BOOTSTRAP], {**START, NAME: script}
+        assert windows_launch(shell, script) == launch
+    # Quoted everywhere, with nothing inside that a runtime or cmd.exe acts on.
+    assert " " in BOOTSTRAP and not set(BOOTSTRAP) & set("\"'\\*[]~&|<>^%!()\n")
+    # This one goes through an unquoted expansion: no globs, no blanks to lose.
+    start = builtin._BASH_START
+    assert start == " ".join(start.split()) and not set(start) & set("*?[\\")
 
 
 @pytest.mark.parametrize("name", ["pwsh.exe", "PowerShell.exe", "pwsh-preview.cmd", "cmd.exe"])
@@ -201,7 +206,7 @@ def test_a_shell_that_is_not_sh_gets_its_command_as_is(name: str, windows_launch
 
 
 def test_too_long_says_so_and_what_to_do(windows_launch: Launcher) -> None:
-    assert windows_launch("bash.exe", "x" * ROOM)[1] == {NAME: "x" * ROOM}
+    assert windows_launch("bash.exe", "x" * ROOM)[1][NAME] == "x" * ROOM
     for shell, script in (
         ("bash.exe", "x" * (ROOM + 1)),
         ("bash.exe", "\U0001f600" * (ROOM // 2 + 1)),  # two units each on Windows
@@ -228,18 +233,19 @@ def test_the_bootstrap_behaves_like_a_plain_dash_c(
         if script in SYNTAX_ERRORS:  # bash 3.2 exits 1 here, not 2
             want, got = (bool(want[0]), want[1]), (bool(got[0]), got[1])
         assert got == want, script
-    assert _run(windows_launch(shell, UNSEEN), tmp_path) == (0, b"0\nunset\n")
+    assert _run(windows_launch(shell, UNSEEN), tmp_path) == (0, b"0\n0\nend\n")
 
 
 def test_a_shell_the_script_did_not_reach_fails(tmp_path: Path) -> None:
     shell = builtin.resolve_bash_shell(None)
     assert NAME not in os.environ
-    for argv in (
-        [shell, "-c", BOOTSTRAP],
+    for text, env in (
+        (BOOTSTRAP, {}),
+        (BOOTSTRAP, START),
         # As through the old WSL launcher, which evaluates the text once more.
-        [shell, "-c", 'bash -c "' + BOOTSTRAP.replace('"', '\\"') + '"'],
+        (f'bash -c "{BOOTSTRAP}"', {}),
     ):
-        assert _run((argv, {}), tmp_path)[0]
+        assert _run(([shell, "-c", text], env), tmp_path)[0]
 
 
 def test_the_tools_run_what_they_were_given(
@@ -247,7 +253,7 @@ def test_the_tools_run_what_they_were_given(
 ) -> None:
     """Through the real ``bash`` tool and verifier, under the strictest policy."""
     strict = shell_env.ShellEnvironmentPolicy(
-        mode=shell_env.MODE_ALLOWLIST, exclude=frozenset({NAME})
+        mode=shell_env.MODE_ALLOWLIST, exclude=frozenset({NAME, *START})
     )
     monkeypatch.setattr(builtin, "_bash_env_policy", lambda *_: strict)
     tool = builtin.build_bash_tool()
@@ -264,7 +270,7 @@ def test_the_tools_run_what_they_were_given(
         for command, printed in (
             (r"echo 'a\\b' '\\srv\x'", r"a\\b \\srv\x"),
             ("echo\t'*'\\\\", "*\\"),
-            ("echo seen=$(env | grep -c BASH_SCRIPT)", "seen=0"),
+            ("echo seen=$(env | grep -c LOP_BASH)", "seen=0"),
         ):
             for run in (tool, inspector):
                 found = await run.execute("t2", {"command": command}, None, None, context)
@@ -276,9 +282,9 @@ def test_the_tools_run_what_they_were_given(
         started = await tool.execute("t4", call, None, None, background)
         assert not started.is_error, started.text
         assert r"bg\\b c" in await asyncio.wait_for(done.get(), 60)
-        # What the user reads names neither the variable nor the bootstrap.
+        # What the user reads names neither variable.
         failed = await tool.execute("t3", {"command": "echo hi; exit 3"}, None, None, context)
-        assert "hi" in failed.text and NAME not in failed.model_dump_json()
+        assert "hi" in failed.text and "LOP_BASH" not in failed.model_dump_json()
 
     asyncio.run(go())
 
@@ -316,18 +322,22 @@ def test_the_verifier_never_picks_the_old_wsl_launcher(monkeypatch: pytest.Monke
     [
         GIT / r"bin\bash.exe",
         GIT / r"usr\bin\bash.exe",
+        "noglob",
         "wrapper.cmd",
         Path(r"C:\msys64\usr\bin\bash.exe"),
         Path(r"C:\cygwin64\bin\bash.exe"),
         "busybox",
     ],
-    ids=["git-bin", "git-usr-bin", "cmd-wrapper", "msys2", "cygwin", "busybox"],
+    ids=["git-bin", "git-usr-bin", "git-noglob", "cmd-wrapper", "msys2", "cygwin", "busybox"],
 )
 def test_the_real_shell_runs_what_it_was_given(
     shell: str | Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prefix, program = [], str(shell)
-    if shell == "wrapper.cmd":
+    options: dict[str, str] = {}
+    if shell == "noglob":  # the runtime then ends an argument at any inner quote
+        program, options = str(GIT / r"bin\bash.exe"), {"MSYS": "noglob"}
+    elif shell == "wrapper.cmd":
         program = str(tmp_path / "mybash.cmd")
         Path(program).write_text(f'@"{GIT}\\bin\\bash.exe" %*\n')
     elif shell == "busybox":
@@ -339,15 +349,15 @@ def test_the_real_shell_runs_what_it_was_given(
     (cwd / "a").touch()
 
     def plain(script: str) -> Launch:
-        return [program, *prefix, "-c", script], {}
+        return [program, *prefix, "-c", script], options
 
     def launch(script: str) -> Launch:
         argv, extra = builtin.bash_launch(program, script)
-        return [program, *prefix, *argv[1:]], extra
+        return [program, *prefix, *argv[1:]], {**options, **extra}
 
     launched = [launch(script) for script in SCRIPTS]
     none = [""] * len(SCRIPTS)
-    wants = _run_all([([program, *prefix, "-s"], {})] * len(SCRIPTS), cwd, SCRIPTS)
+    wants = _run_all([([program, *prefix, "-s"], options)] * len(SCRIPTS), cwd, SCRIPTS)
     found = _run_all(launched, cwd, none)
     rows = list(zip(SCRIPTS, wants, found, strict=True))
     before = "-"
@@ -369,7 +379,7 @@ def test_the_real_shell_runs_what_it_was_given(
 
     longest = "printf %s '" + "x" * (ROOM - 20) + "' | wc -c"
     for script, printed in (
-        (UNSEEN, b"0\nunset"),
+        (UNSEEN, b"0\n0\nend"),
         (longest + " " * (ROOM - len(longest)), str(ROOM - 20).encode()),
     ):
         code, out = _run(launch(script), cwd)
@@ -377,7 +387,8 @@ def test_the_real_shell_runs_what_it_was_given(
             wrong.append((script[:60], (0, printed), (code, out)))
     with capsys.disabled():
         print(
-            f"\nLAUNCH {program}: {len(SCRIPTS)} scripts, {before} wrong as plain -c; "
+            f"\nLAUNCH {program} {options or ''}: "
+            f"{len(SCRIPTS)} scripts, {before} wrong as plain -c; "
             f"{len(endings)} behaviours; {len(wrong)} wrong now"
         )
     assert not wrong

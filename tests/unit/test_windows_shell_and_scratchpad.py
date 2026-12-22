@@ -486,7 +486,7 @@ async def test_execute_bash_uses_stdin_transport_for_wsl_bash_and_leaves_non_wsl
     assert "ok" in non_wsl.text
     assert len(captured) == 1
     argv, script_env = builtin.bash_launch(real_bash, "printf ok")
-    assert script_env == {builtin.BASH_SCRIPT_ENV: "printf ok"}
+    assert script_env[builtin.BASH_SCRIPT_ENV] == "printf ok"
     assert captured[0]["argv"] == argv
     assert captured[0]["kwargs"]["env"].items() >= script_env.items()
     assert "stdin" not in captured[0]["kwargs"]
