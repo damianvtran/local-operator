@@ -496,6 +496,7 @@ def _raw(content: str) -> FakeResponse:
 
 _UNUSABLE = "Radient returned Google sign-in settings that lop cannot use."
 _UNREACHABLE = "Could not get the Google sign-in settings from Radient."
+_SIGNED_OUT = "Radient did not accept your sign-in."
 
 
 @pytest.mark.parametrize(
@@ -505,6 +506,9 @@ _UNREACHABLE = "Could not get the Google sign-in settings from Radient."
             FakeResponse(404, {"error": GOOGLE_SECRET}),
             "Radient does not offer Google sign-in for Vault devices yet.",
         ),
+        (FakeResponse(401, {"code": "identity_required"}), _SIGNED_OUT),
+        (FakeResponse(429, {"code": "rate_limited"}), _UNREACHABLE),
+        (FakeResponse(503, {"code": "vault_unavailable"}), _UNREACHABLE),
         (FakeResponse(503, {"error": GOOGLE_SECRET}), _UNREACHABLE),
         (FakeResponse(302, _enrol_config()), _UNREACHABLE),
         (requests.ConnectionError(GOOGLE_SECRET), _UNREACHABLE),
@@ -559,7 +563,10 @@ def test_google_enroll_stops_before_the_browser_without_usable_settings(
         clock=lambda: float(NOW),
     )
     assert rc == cli.EXIT_NOT_CONNECTED
-    assert err.getvalue() == f"{reason} No browser was opened. Try again later.\n"
+    remedy = (
+        "Run `lop login radient`, then try again." if reason == _SIGNED_OUT else "Try again later."
+    )
+    assert err.getvalue() == f"{reason} No browser was opened. {remedy}\n"
     assert calls == ["/vaults/agent/bootstrap", "/vaults/agent/enrol/config"]
 
 

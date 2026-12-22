@@ -739,11 +739,15 @@ def _fetch_google_client_secret(client: VaultClient, *, client_id: str) -> str:
 
     from local_operator.clients._http import APIError
 
+    remedy = "Try again later."
     try:
         served_id, secret = client.agent_enrol_google_config()
     except APIError as exc:
         if exc.status_code == 404:
             reason = "Radient does not offer Google sign-in for Vault devices yet."
+        elif exc.status_code == 401:
+            reason = "Radient did not accept your sign-in."
+            remedy = "Run `lop login radient`, then try again."
         elif exc.status_code == 200:
             reason = "Radient returned Google sign-in settings that lop cannot use."
         else:
@@ -752,9 +756,7 @@ def _fetch_google_client_secret(client: VaultClient, *, client_id: str) -> str:
         if hmac.compare_digest(served_id.encode("utf-8"), client_id.encode("utf-8")):
             return secret
         reason = "Radient returned Google sign-in settings that lop cannot use."
-    raise EnrolError(
-        "enrol_config_unavailable", f"{reason} No browser was opened. Try again later."
-    )
+    raise EnrolError("enrol_config_unavailable", f"{reason} No browser was opened. {remedy}")
 
 
 def _token_error_code(resp: Any) -> str | None:
