@@ -416,6 +416,28 @@ def test_a_stale_plist_is_rewritten_and_the_daemon_restarted(
     assert calls[3] == ("print", f"gui/{os.getuid()}/{label}"), calls
 
 
+def test_an_update_gives_an_installed_wakes_plist_its_process_type(
+    targets: dict[str, Target], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key's absence is the ONLY difference, as on every install before it.
+
+    The update is the one path that adds it: a wake persist deliberately leaves
+    such a plist alone (``wakes/install._ensure_supervisor_installed``). The
+    reload is part of the claim, because launchd reads the key at bootstrap.
+    """
+    module, path, render, _label = targets["wakes supervisor"]
+    older = {key: value for key, value in render().items() if key != "ProcessType"}
+    path.write_bytes(plistlib.dumps(older))
+    calls: list[tuple[str, ...]] = []
+    _patch_launcher(monkeypatch, module, calls)
+
+    outcome = module.refresh_plist_if_stale()
+
+    assert outcome.kind == "repaired", outcome
+    assert plistlib.loads(path.read_bytes())["ProcessType"] == "Interactive"
+    assert [call[0] for call in calls] == ["bootout", "print", "bootstrap", "print"], calls
+
+
 @pytest.mark.parametrize(
     "name",
     [

@@ -350,6 +350,12 @@ def render_plist(config_dir: Path) -> dict[str, object]:
         # invariant directly above, and for the measurement showing launchd
         # will not start a second instance while one is running.
         "StartInterval": SELF_HEAL_INTERVAL_S,
+        # Without this key launchd applies its default CPU and I/O throttling,
+        # and every session runtime this supervisor spawns inherits it. On a
+        # busy machine a woken session then got about 1% CPU (18 s in 31
+        # minutes) and could take over half an hour to boot and read its card.
+        # An installed job picks this up through ``refresh_plist_if_stale``.
+        "ProcessType": "Interactive",
         "StandardOutPath": str(log_path(config_dir)),
         "StandardErrorPath": str(log_path(config_dir)),
         # The config dir is part of the contract: the supervisor reads the
@@ -707,6 +713,16 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
                 current = plistlib.loads(path.read_bytes())
             except Exception:  # noqa: BLE001 — an unreadable plist is a stale one
                 current = None
+        if current is not None and "ProcessType" not in current:
+            # A PLIST THAT LACKS ONLY ``ProcessType`` IS LEFT TO THE UPDATE PATH
+            # (``refresh_plist_if_stale``). This check runs on every persist of a
+            # session with schedules, and sessions on older builds run the same
+            # check against a plist without the key. If both sides rewrote on
+            # sight, each persist would undo the other's and reload the
+            # supervisor, whose stop also ends the runtimes it woke. One side
+            # standing down bounds that to one extra reload per update, until the
+            # older sessions are gone.
+            current = {**current, "ProcessType": wanted["ProcessType"]}
         addressable = _launchd_is_addressable()
         if current == wanted and not addressable:
             # A redirected home: the plist is the only half we own here, and
