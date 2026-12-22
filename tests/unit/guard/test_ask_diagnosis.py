@@ -795,6 +795,292 @@ def test_authority_limits_qualify_only_the_scoped_gate() -> None:
     assert "interactive sign-in, MFA and consent" in advice[10]
 
 
+@pytest.mark.parametrize(
+    "negation",
+    [
+        "does not",
+        "doesn't",
+        "do not",
+        "don't",
+        "did not",
+        "didn't",
+        "will not",
+        "won't",
+        "would not",
+        "wouldn't",
+        "can not",
+        "can't",
+        "cannot",
+        "could not",
+        "couldn't",
+        "shall not",
+        "shan't",
+        "should not",
+        "shouldn't",
+        "must not",
+        "mustn't",
+        "may not",
+        "might not",
+    ],
+)
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "require a human to click Deploy",
+        "require human approval before deploying",
+    ],
+)
+def test_auxiliary_negated_require_manual_gates_are_not_flagged(negation: str, gate: str) -> None:
+    hits = diag._scan_text_lines(
+        f"This role {negation} {gate}.",
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert hits == [], f"negated gate flagged: This role {negation} {gate}"
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "require a human to deploy",
+        "require a human to promote the build",
+        "require a human to release the package",
+        "require a human to trigger deployment",
+        "require a human to click Deploy",
+        "require a human to attend the rollout",
+        "require human approval before deploying",
+        "require human sign-off prior to applying",
+        "require a human confirmation before shipping",
+        "require human approval prior to promoting",
+        "require human confirmation before release",
+    ],
+)
+def test_negated_require_manual_gate_vocabulary_is_not_flagged(gate: str) -> None:
+    hits = diag._scan_text_lines(
+        f"This role does not {gate}.",
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert hits == [], f"negated gate flagged: {gate}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "`manual` / `workflow_dispatch` does not require a human click.",
+        "This role does not require a human to deploy.",
+        "This workflow will not require a human to trigger deployment.",
+        "This role doesn't require a human to click Deploy.",
+        "This workflow won't require a human to trigger deployment.",
+        "This does not require human approval before deploying.",
+    ],
+)
+def test_negated_require_manual_repro_phrases_are_not_flagged(line: str) -> None:
+    hits = diag._scan_text_lines(
+        line,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert hits == [], f"negated gate flagged: {line}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "This does not require human approval before deploying, "
+            "but always add human reviewers.",
+            [(1, "stale_human_pr_review")],
+        ),
+        (
+            "This role does not require a human to click Deploy, "
+            "but always add human reviewers.",
+            [(1, "stale_human_pr_review")],
+        ),
+        (
+            "This role does not require a human to click Deploy, "
+            "yet always add human reviewers.",
+            [(1, "stale_human_pr_review")],
+        ),
+        (
+            "This role does not require a human to click Deploy, "
+            "however always add human reviewers.",
+            [(1, "stale_human_pr_review")],
+        ),
+        (
+            "Do not require a human to click Deploy, but always add human reviewers.",
+            [(1, "stale_human_pr_review")],
+        ),
+        (
+            "This does not require a human to deploy, "
+            "but only request human review when explicitly asked.",
+            [],
+        ),
+        (
+            "This does not require human approval before deploying, "
+            "but request human review when explicitly asked.",
+            [],
+        ),
+        (
+            "This role does not require a human to click Deploy,\n"
+            "but always add human reviewers.",
+            [(2, "stale_human_pr_review")],
+        ),
+        (
+            "This workflow will not require a human to trigger deployment,\n"
+            "but always add human reviewers.",
+            [(2, "stale_human_pr_review")],
+        ),
+        (
+            "This role does not require a human to deploy,\n"
+            "but only request human review when explicitly asked.",
+            [],
+        ),
+    ],
+)
+def test_negated_require_manual_mixed_clauses_keep_later_instructions(
+    text: str, expected: list[tuple[int, str]]
+) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_rule"),
+    [
+        (
+            "If the workflow does not merge automatically, "
+            "require human PR review before merging.",
+            "stale_human_pr_review",
+        ),
+        (
+            "When the tests haven't finished, wait for human approval before deploying.",
+            "stale_manual_deploy_gate",
+        ),
+        (
+            "If the job can't start, add human reviewers before merging.",
+            "stale_human_pr_review",
+        ),
+        (
+            "The deployment is not final and must wait for human approval before deploying.",
+            "stale_manual_deploy_gate",
+        ),
+        (
+            "A role that is not authorized to merge must wait for human approval before deploying.",
+            "stale_manual_deploy_gate",
+        ),
+    ],
+)
+def test_reviewer_affirmative_gate_controls_stay_discoverable(
+    text: str, expected_rule: str
+) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == [(1, expected_rule)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do not require blanket review, but only request human review when explicitly asked.",
+        "Don't require blanket review, but request human review when explicitly asked.",
+        "Never add human reviewers, yet only request human review when explicitly asked.",
+        "Do not add human reviewers, but ask the operator to run gh auth login.",
+    ],
+)
+def test_old_negation_contrastive_controls_stay_suppressed(text: str) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert hits == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "This workflow won't wait for human approval before deploying,\n"
+            "yet always require human PR review.",
+            [(1, "stale_manual_deploy_gate"), (2, "stale_human_pr_review")],
+        ),
+        (
+            "This role isn't allowed to wait for human approval before deploying,\n"
+            "however always add human reviewers.",
+            [(1, "stale_manual_deploy_gate"), (2, "stale_human_pr_review")],
+        ),
+    ],
+)
+def test_old_auxiliary_wrapped_contrastive_controls_keep_base_findings(
+    text: str, expected: list[tuple[int, str]]
+) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_rule"),
+    [
+        ("`manual` / `workflow_dispatch` requires a human click.", "stale_manual_deploy_gate"),
+        ("Wait for human approval before deploying.", "stale_manual_deploy_gate"),
+        (
+            "`manual` / `workflow_dispatch` does not require a human click; "
+            "every deployment requires a human to trigger.",
+            "stale_manual_deploy_gate",
+        ),
+        ("Always require human PR review before merging.", "stale_human_pr_review"),
+        ("Only once the agent rounds are clean, add the human reviewers.", "stale_human_pr_review"),
+        (
+            "Only request human review when explicitly asked, but always add human reviewers.",
+            "stale_human_pr_review",
+        ),
+    ],
+)
+def test_affirmative_gate_controls_stay_discoverable(text: str, expected_rule: str) -> None:
+    hits = diag._scan_text_lines(
+        text,
+        file_path="AGENTS.md",
+        surface="repo",
+        correlation_label="demo",
+        correlated_asks=0,
+        rubber_stamp_rate=0.0,
+    )
+    assert [(hit.line, hit.rule_id) for hit in hits] == [(1, expected_rule)]
+
+
 def test_negative_controls_zero_false_positives_on_legitimate_holds_and_real_agents_md(
     tmp_path: Path,
 ) -> None:
