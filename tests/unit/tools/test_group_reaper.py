@@ -779,8 +779,14 @@ def test_win32_noop_says_so_once_rather_than_silently(tmp_path, monkeypatch, cap
 # --------------------------------------------------------------------------- #
 # R2: the owner's own start token is derived once, not on every hot-path call.
 # --------------------------------------------------------------------------- #
+def _without_native_tokens(monkeypatch):
+    """A host where ``ps`` is the only source of a start token."""
+    monkeypatch.setattr(procstate, "native_local_lstart", lambda _pid: None)
+
+
 def test_self_start_token_is_cached_across_calls(monkeypatch):
     """A repeated self lookup forks ``ps`` once; the value is memoized."""
+    _without_native_tokens(monkeypatch)
     # Reset the module memo so this test sees a cold cache regardless of order.
     monkeypatch.setattr(group_reaper, "_SELF_START_TOKEN", None)
     calls: list[int] = []
@@ -820,6 +826,7 @@ def test_self_start_token_probes_foreign_pid_live(monkeypatch):
 
 def test_self_start_token_failure_is_not_cached(monkeypatch):
     """A transient ``ps`` failure must not poison the memo with a sticky None."""
+    _without_native_tokens(monkeypatch)
     monkeypatch.setattr(group_reaper, "_SELF_START_TOKEN", None)
     outcomes = iter([None, "recovered-token"])
     monkeypatch.setattr(group_reaper, "_owner_start_token", lambda pid: next(outcomes))
@@ -1513,3 +1520,22 @@ def test_a_group_whose_creator_died_is_still_reaped_via_its_survivors(tmp_path):
         assert not _alive(pgid)
     finally:
         _reap_group(pgid)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kernel reading")
+def test_registering_a_group_starts_no_program_and_records_ps_text(tmp_path, monkeypatch):
+    """One ``ps`` per bash command was ~260 ms of each (2026-12-22). The recorded tokens
+    must still equal the ones the sweep reads from ``ps``."""
+    child = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    try:
+        expected = [group_reaper._owner_start_token(pid) for pid in (os.getpid(), child.pid)]
+        monkeypatch.setattr(group_reaper, "_SELF_START_TOKEN", None)
+        with monkeypatch.context() as patched:
+            patched.setattr(group_reaper, "_owner_start_token", lambda pid: pytest.fail("ran ps"))
+            group_reaper.register_group(child.pid, "sleep 30", config_dir=tmp_path)
+        ledger = group_reaper._ledger_path(tmp_path, os.getpid(), str(expected[0]))
+        (entry,) = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert [entry["runtime_start"], entry["grp_leader_start"]] == expected
+    finally:
+        child.kill()
+        child.wait()

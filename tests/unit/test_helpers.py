@@ -1370,6 +1370,21 @@ def test_setup_env_marks_the_lineage_and_skips_the_second_round_trip(monkeypatch
     assert calls == [1]
 
 
+def test_setup_env_on_macos_starts_no_program_after_the_capture(monkeypatch):
+    """The ``which brew`` it used to run only wrote a log line and cost ~260 ms."""
+    monkeypatch.setattr("local_operator.helpers.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("local_operator.helpers.get_posix_shell_path", lambda: "/usr/bin")
+    monkeypatch.setattr(
+        "local_operator.helpers.subprocess.run", lambda argv, **_kw: pytest.fail(f"ran {argv}")
+    )
+    monkeypatch.setenv("PATH", "/bin")
+    monkeypatch.delenv("LOCAL_OPERATOR_PATH_PRIMED", raising=False)
+
+    setup_cross_platform_environment()
+    assert os.environ["PATH"] == "/usr/bin"
+    assert os.environ["LOCAL_OPERATOR_PATH_PRIMED"] == "1"
+
+
 def test_setup_env_does_not_mark_a_failed_capture(monkeypatch):
     """A fallback must not pin the lineage: children stay free to retry.
 

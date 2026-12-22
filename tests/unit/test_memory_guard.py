@@ -10,6 +10,7 @@ way no live process would reveal.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -1469,3 +1470,74 @@ def test_configured_memory_budget_reads_physical_cap_fraction(
     budget = builtin._configured_memory_budget(None)
     assert budget.source == "auto"
     assert budget.ceiling_mb == 18432
+
+
+# --------------------------------------------------------------------------- #
+# macOS: the host probes start no program
+# --------------------------------------------------------------------------- #
+
+_COUNTERS: dict[str, tuple[int, ...]] = {
+    "vm.page_free_count": (6000,),
+    "vm.page_free_cpu_count": (400,),
+    "vm.page_speculative_count": (1000,),
+    "vm.page_pageable_external_count": (120000,),
+    "vm.page_cpu_pageable_external_count": (600,),
+    # total, free, used bytes, then the packed page size and encrypted flag.
+    "vm.swapusage": (8192 << 20, (1273 << 20) + (830 << 10), 6918 << 20, 1 << 32 | 16384),
+}
+
+
+def _native_host(monkeypatch: pytest.MonkeyPatch, counters: dict[str, tuple[int, ...]]) -> None:
+    monkeypatch.setattr(mg, "_platform", lambda: "darwin")
+    monkeypatch.setattr(mg.sys, "platform", "darwin")
+    monkeypatch.setattr(mg, "_kernel_page_size", lambda: 16384, raising=False)
+    monkeypatch.setattr(mg.procstate, "sysctl_uints", counters.get, raising=False)
+
+
+def test_a_macos_budget_and_admission_start_no_program(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two program starts per bash command were ~0.5 s of every command (2026-12-22)."""
+    started: list[object] = []
+    monkeypatch.setattr(mg, "_run_probe", lambda argv, timeout_s: started.append(argv) or (1, ""))
+    _native_host(monkeypatch, _COUNTERS)
+    budget = mg.compute_budget()
+    assert budget.available_mb == (6000 + 400 + 1000 + 120000 + 600) * 16384 // (1 << 20) == 2000
+    assert mg._free_swap_mb(mg._default_runner) == 1273
+    assert mg.admission_check("a test").admitted
+    assert started == []
+
+
+@pytest.mark.parametrize("missing", sorted(set(_COUNTERS)))
+def test_a_counter_this_macos_lacks_sends_the_reading_to_the_program(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Never a partial sum: the real program answers, and if it cannot, unknown stays
+    unknown."""
+    started: list[list[str]] = []
+    monkeypatch.setattr(mg, "_run_probe", lambda argv, timeout_s: started.append(argv) or (1, ""))
+    _native_host(monkeypatch, {k: v for k, v in _COUNTERS.items() if k != missing})
+    swap = missing == "vm.swapusage"
+    probe = mg._free_swap_mb if swap else mg._available_memory_mb
+    assert probe(mg._default_runner) is None
+    assert started == [["sysctl", "-n", "vm.swapusage"] if swap else ["vm_stat"]]
+
+
+def test_every_macos_reading_is_taken_afresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An admission decides on memory as it is now, never on an earlier reading."""
+    counters = dict(_COUNTERS)
+    _native_host(monkeypatch, counters)
+    before = mg._available_memory_mb(mg._default_runner)
+    counters["vm.page_free_count"] = (6000 + 64 * 10,)
+    after = mg._available_memory_mb(mg._default_runner)
+    assert before is not None and after == before + 10
+
+
+def test_an_injected_runner_is_still_the_only_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    _native_host(monkeypatch, _COUNTERS)
+    assert mg._available_memory_mb(lambda argv: (1, "")) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the macOS kernel")
+def test_the_macos_swap_reading_has_the_programs_exact_shape() -> None:
+    native = mg._native_host_probe(["sysctl", "-n", "vm.swapusage"])
+    assert native is not None
+    assert re.fullmatch(r"total = [\d.]+M  used = [\d.]+M  free = [\d.]+M\n", native)

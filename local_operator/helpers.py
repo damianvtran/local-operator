@@ -16,6 +16,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -1231,12 +1232,23 @@ def setup_cross_platform_environment():
     # Optional: Verification step (example)
     # Try to find a common command expected to be in the user's path
     test_command = None
-    if os_name == "Darwin":
-        test_command = "brew"
-    elif os_name == "Linux":
+    if os_name == "Linux":
         test_command = "ls"  # Use a very common command
     elif os_name == "Windows":
         test_command = "choco"
+
+    if os_name == "Darwin":
+        # Looked up here rather than with ``which``: this only writes a log line, and
+        # starting any program costs ~260 ms on the operator's Mac.
+        found_path = shutil.which("brew")
+        if found_path:
+            logger.debug(f"Verification successful: Found 'brew' at: {found_path}")
+        else:
+            logger.warning(
+                "Verification: Could not find 'brew' on PATH. "
+                "PATH might be incomplete or command not installed."
+            )
+        return
 
     if test_command:
         which_cmd = None

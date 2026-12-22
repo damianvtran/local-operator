@@ -2207,3 +2207,40 @@ def test_remote_reachability_tiers_origin_head_remote_tip_non_tip_and_local_reje
     local_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
     assert local_hit is not None
     assert "local_leak.py:1 (vendor-prefixed-token)" in local_hit[0]
+
+
+def test_an_ordinary_commit_check_does_not_start_git_for_merge_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No open merge is plain from the repository's folder; an open one, wherever its
+    ``MERGE_HEAD`` lives, is still read through git."""
+    repo = _init_repo(tmp_path / "repo")
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-b", "side", str(linked))
+    (repo / "sub").mkdir()
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    (action,) = _extract_git_actions('git commit -m "x"', str(repo), None)
+    asked: list[object] = []
+    real_run_git = git_secrets_mod._run_git
+
+    def spy(args: Any, **kwargs: Any) -> bytes | None:
+        asked.append(args)
+        return real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(git_secrets_mod, "_run_git", spy)
+    for folder in (repo, repo / "sub", linked):
+        assert _read_remote_merge_parents(action, str(folder), None) == []
+    assert asked == []
+
+    # Each case below must reach git: a merge open in the linked worktree only, a
+    # repository named by the environment, and a folder in no repository.
+    (repo / ".git" / "worktrees" / "linked" / "MERGE_HEAD").write_text(head + "\n")
+    assert _read_remote_merge_parents(action, str(repo), None) == [] and asked == []
+    for folder, env in (
+        (linked, None),
+        (repo, {"GIT_DIR": str(repo / ".git" / "worktrees" / "linked")}),
+        (tmp_path, None),
+    ):
+        asked.clear()
+        _read_remote_merge_parents(action, str(folder), env)
+        assert asked, folder

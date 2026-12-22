@@ -215,8 +215,82 @@ def _default_runner(argv: list[str]) -> tuple[int, str]:
     ``sysctl``): they run once per command, at spawn, and must not become the
     thing that stalls it. The per-tick MEMBERSHIP read does NOT use this runner —
     see :func:`_membership_runner` for why a 5 s bound was the wrong number there.
+
+    On macOS those two are answered without starting a program
+    (:func:`_native_host_probe`); the program remains the fallback.
     """
+    native = _native_host_probe(argv)
+    if native is not None:
+        return 0, native
     return _run_probe(argv, 5.0)
+
+
+def _native_host_probe(argv: list[str]) -> str | None:
+    """The lines this module parses from ``vm_stat`` / ``sysctl vm.swapusage``.
+
+    WHY: starting a program costs ~260 ms on the operator's Mac, and both probes run
+    before every bash command and every runtime spawn. The answer is the programs' own
+    TEXT, so one parser with one set of units and unknown-value rules serves both
+    sources and the budget cannot be laxer on one of them.
+
+    WHY NOT ``host_statistics64``, the call ``vm_stat`` makes: the kernel rate-limits
+    it for programs Apple did not sign and then replays a reading up to a second old
+    (xnu ``rate_limit_host_statistics``). An admission must see memory as it is now.
+    These counters are the live variables that call copies. ``vm_stat``'s free and
+    file-backed lines each add the pages parked on per-CPU lists (measured on macOS
+    27.3: leaving out the free ones reads ~27 MB low), so both parts are read.
+
+    ``None`` (any other command, not macOS, a counter this macOS does not have, which
+    includes the per-CPU ones before macOS 27) sends the caller to the real program,
+    never to a partial sum.
+    """
+    if sys.platform != "darwin":
+        return None
+    if argv == ["vm_stat"]:
+        pages: list[int] = []
+        for name in (
+            "vm.page_free_count",
+            "vm.page_free_cpu_count",
+            "vm.page_speculative_count",
+            "vm.page_pageable_external_count",
+            "vm.page_cpu_pageable_external_count",
+        ):
+            value = procstate.sysctl_uints(name)
+            if value is None or len(value) != 1:
+                return None
+            pages.append(value[0])
+        page_size = _kernel_page_size()
+        if page_size is None:
+            return None
+        return (
+            f"Mach Virtual Memory Statistics: (page size of {page_size} bytes)\n"
+            f"Pages free: {pages[0] + pages[1]}.\n"
+            f"Pages speculative: {pages[2]}.\n"
+            f"File-backed pages: {pages[3] + pages[4]}.\n"
+        )
+    if argv == ["sysctl", "-n", "vm.swapusage"]:
+        # ``struct xsw_usage``: total, free and used bytes, then two 32-bit fields.
+        usage = procstate.sysctl_uints("vm.swapusage")
+        if usage is None or len(usage) != 4:
+            return None
+        total, free, used = (value / (1024 * 1024) for value in usage[:3])
+        return f"total = {total:.2f}M  used = {used:.2f}M  free = {free:.2f}M\n"
+    return None
+
+
+def _kernel_page_size() -> int | None:
+    """``vm_kernel_page_size``, the unit ``vm_stat`` prints its counts in.
+
+    Not ``SC_PAGE_SIZE``: a translated (Rosetta) process sees 4 KB pages there while
+    the counters stay in the kernel's 16 KB ones.
+    """
+    try:
+        import ctypes
+
+        size = ctypes.c_size_t.in_dll(ctypes.CDLL(None), "vm_kernel_page_size").value
+    except (ImportError, OSError, ValueError):
+        return None
+    return size if size > 0 else None
 
 
 # ---------------------------------------------------------------------------
