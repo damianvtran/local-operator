@@ -222,6 +222,23 @@ def test_single_target_control_is_unchanged(stable_home: Path) -> None:
         assert classify_mod._literal_worktree_remove(other, r2.targets) == frozenset(), other
 
 
+def test_interrupted_own_tree_in_compound_command_uses_deletions_proof(
+    stable_home: Path,
+) -> None:
+    real_home = stable_home
+    repo_ = real_home / "repo"
+    wt = _finished(real_home, repo_, "compound")
+    cmd = (
+        f"cd {real_home} && git -C {repo_} worktree remove --force -- {wt} "
+        "&& echo done; git -C " + str(repo_) + " branch -D fix/compound"
+    )
+    verdict = _rank(real_home, cmd)
+    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
+    row = _by_name(verdict)[wt.name]
+    assert row.risk is Risk.LOW
+    assert "verified removal payload (deletions-only)" in row.reason
+
+
 def test_root_unlink_drift_keeps_single_and_quoted_batch_outside_allowance(
     real_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

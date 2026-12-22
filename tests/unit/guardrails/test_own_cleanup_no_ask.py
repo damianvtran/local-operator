@@ -146,6 +146,51 @@ def test_own_tree_with_untracked_work_is_not_low(home: Path, mobile: Path) -> No
     assert v.risk is not Risk.LOW
 
 
+def test_own_interrupted_removal_sheds_exposed_regenerable_payload(
+    home: Path, mobile: Path
+) -> None:
+    tree = mobile / ".worktrees" / "keyboard-bound"
+    (tree / ".venv" / "lib").mkdir(parents=True)
+    (tree / ".venv" / "lib" / "pkg.py").write_text("value = 1\n", encoding="utf-8")
+    (tree / ".gitignore").unlink()
+    _record(home, tree)
+    real = os.path.realpath(tree)
+    assert prov._interrupted_cleanup_state(real, None, own_regenerable=True) == "deletions-only"
+    assert prov._interrupted_cleanup_state(real, None) == "dirty"
+
+    (tree / "notes.md").write_text("untracked work\n", encoding="utf-8")
+    _record(home, tree)
+    assert prov._interrupted_cleanup_state(real, None, own_regenerable=True) == "dirty"
+
+
+def test_merged_pr_head_on_origin_accepts_default_branch_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    activity = prov.WorktreeActivity(
+        branch="fix/windows-guard-paths",
+        pr_state="none",
+        merged_heads=(("abc123", "main"),),
+    )
+    monkeypatch.setattr(
+        prov,
+        "_git_net",
+        lambda *args, **kwargs: "ref: refs/heads/main\tHEAD\nabc123\tHEAD\n",
+    )
+    assert prov.merged_pr_head_on_origin("/tmp", "abc123", activity) is True
+    wrong_base = prov.WorktreeActivity(
+        branch="fix/windows-guard-paths",
+        pr_state="none",
+        merged_heads=(("abc123", "release"),),
+    )
+    assert prov.merged_pr_head_on_origin("/tmp", "abc123", wrong_base) is False
+    wrong_head = prov.WorktreeActivity(
+        branch="fix/windows-guard-paths",
+        pr_state="none",
+        merged_heads=(("def456", "main"),),
+    )
+    assert prov.merged_pr_head_on_origin("/tmp", "abc123", wrong_head) is False
+
+
 @pytest.mark.asyncio
 async def test_home_primary_state_and_empty_expansion_stay_refused(
     home: Path, mobile: Path
