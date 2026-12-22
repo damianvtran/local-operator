@@ -87,8 +87,9 @@ WRITER_RETRY_S: Final = 30.0
 #: server waits for the GIL. With a couple of dozen live conversations appending,
 #: one batch ends as the next is due and it never stopped: ``scan_session`` was in
 #: 148 of 151 stack dumps of a busy server. After each session the worker therefore
-#: rests for this multiple of the CPU that session cost, which holds it to at most
-#: 1/(1+ratio) of one core whatever the load. Proportional rather than a fixed
+#: rests for this multiple of the CPU that session cost, which holds it to about
+#: 1/(1+ratio) of one core (more only while a journal costs over
+#: ``REST_MAX_S / REST_RATIO`` CPU seconds by itself). Proportional, not a fixed
 #: delay, so a small batch still lands at once and a backfill still finishes (in
 #: about four times its CPU). Appends that arrive during a rest coalesce into the
 #: next batch, so the rest also removes scans instead of only delaying them.
