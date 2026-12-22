@@ -83,6 +83,19 @@ REMOTE_FEED_S: Final = 300.0
 #: bound: cheap enough to be frequent, slow enough not to spin.
 WRITER_RETRY_S: Final = 30.0
 
+#: PACING. The worker is pure Python, so while it runs every other thread of the
+#: server waits for the GIL. With a couple of dozen live conversations appending,
+#: one batch ends as the next is due and it never stopped: ``scan_session`` was in
+#: 148 of 151 stack dumps of a busy server. After each session the worker therefore
+#: rests for this multiple of the CPU that session cost, which holds it to at most
+#: 1/(1+ratio) of one core whatever the load. Proportional rather than a fixed
+#: delay, so a small batch still lands at once and a backfill still finishes (in
+#: about four times its CPU). Appends that arrive during a rest coalesce into the
+#: next batch, so the rest also removes scans instead of only delaying them.
+REST_RATIO: Final = 3.0
+#: The longest single rest: one huge journal must not park the queue behind it.
+REST_MAX_S: Final = 1.0
+
 #: Thumbnails: the same 480 px WebP the request path used to produce inline,
 #: moved off it. Quality 82 is the value the route shipped with.
 THUMB_MAX_WIDTH: Final = 480
@@ -927,6 +940,11 @@ class LibraryIndexer:
         backfill, the idle-timeout pass and the wake reconcile after a batch) is
         not an exception: it only stats journals and queues the moved ids, which
         are then scanned HERE, paused.
+
+        The worker thread also RESTS between sessions (:data:`REST_RATIO`). No
+        ledger lock and no write transaction is held while it does, so a reader
+        never waits on a rest. A synchronous caller on its own thread is not
+        paced: it is waiting for the result.
         """
         # Deferred: the index module graph costs ~0.4 s to import, and the
         # Library's readers (the TUI, the phone portal) load this module without
@@ -939,14 +957,21 @@ class LibraryIndexer:
             for session_id in session_ids:
                 if self._stop.is_set():
                     break
+                started = time.thread_time()
                 try:
                     if self.scan_session(session_id):
                         scanned += 1
                 except Exception:  # noqa: BLE001 - one session cannot poison the batch
                     logger.warning("library: scan failed for %s", session_id, exc_info=True)
+                self._rest(time.thread_time() - started)
         finally:
             ledger.YIELD_TO.reset(token)
         return scanned
+
+    def _rest(self, spent_s: float) -> None:
+        """Give the GIL back for a multiple of the CPU just used; ``stop`` ends it."""
+        if threading.current_thread() is self._thread:
+            self._stop.wait(min(spent_s * REST_RATIO, REST_MAX_S))
 
     def _cwd(self, session_id: str, session_dir: Path) -> str:
         """Cached per-session cwd: the registry fallback costs ~20 ms a call."""
@@ -1015,6 +1040,17 @@ class LibraryIndexer:
                 self._refresh_title(session_id, title_key)
             if str(known.get("roster_key") or "") == roster_key:
                 return False
+        if not resume.is_user_session(session_dir):
+            # A SUBAGENT'S OWN DIRECTORY IS NOT A LIBRARY SESSION. The watcher
+            # reports every journal under ``sessions/``, and a child's files belong
+            # to its parent's entry (``_session_entry`` walks the proven roster).
+            # Indexing the child as well stored them twice, under the wrong
+            # conversation, only for the next reconcile to forget the row and the
+            # child's next append to add it again: half of a live server's rescans.
+            # Same predicate as ``_visible_sessions``, so the two cannot disagree.
+            # A row an older build left is not dropped here but by ``reconcile``,
+            # which also rewrites the total ``_forget`` would wrongly decrement.
+            return False
         entry, revision = library_index._session_entry(
             self.config_dir,
             session_id,
