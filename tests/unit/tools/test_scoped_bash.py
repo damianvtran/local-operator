@@ -471,7 +471,7 @@ async def test_high_budget_keeps_lease_fd_and_memory_guard_or_refuses(
             release=lambda **kw: released.set(),
         )
 
-        async def acquire(call_id, params, context, signal, on_update, heavy, budget):
+        async def acquire(call_id, params, context, signal, on_update, heavy, budget, **wait):
             assert heavy is not None and budget.ceiling_mb == 2048
             return slot
 

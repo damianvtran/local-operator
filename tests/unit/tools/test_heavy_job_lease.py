@@ -1145,7 +1145,7 @@ def test_status_line_renders_holders_and_ignores_stale_records(tmp_path: Path) -
     finally:
         lease.release()
     assert (
-        line == f"heavy jobs: 1/1 slots held: abc123/{os.getpid()} tsc (12m)"
+        line == f"heavy jobs: 1/1 slots held: abc123/{os.getpid()} tsc (12m, long)"
     )  # label (#4264 Q3)
     assert not (directory / "slot-0.json").exists()  # release removes our record
 

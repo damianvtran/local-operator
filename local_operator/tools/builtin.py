@@ -46,6 +46,7 @@ import codecs
 import contextlib
 import difflib
 import fnmatch
+import functools
 import hashlib
 import heapq
 import json
@@ -3230,6 +3231,26 @@ def _configured_memory_budget(override_mb: float | None) -> memory_guard.Budget:
     )
 
 
+#: How long a queued heavy call holds the agent's turn before it becomes a
+#: background job. Long enough that a slot about to free is simply used, short
+#: enough to be no loss: the median recorded wait was 426 s, and 98 of 254 ``go
+#: test`` calls waited 900 s in the foreground only to be told nothing had run.
+HEAVY_QUEUE_FOREGROUND_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class _QueuedBash:
+    """A heavy call resumed inside the background job that queues for it.
+
+    ``ticket`` keeps the place in line it already had; ``jobs``/``job_id`` give
+    the pipe readers the job's peekable tail from the first byte.
+    """
+
+    ticket: heavy_lease.Ticket
+    jobs: Any
+    job_id: str
+
+
 #: Strong references to the per-command release watchers: the event loop keeps
 #: only weak ones, and a watcher collected mid-command would never release.
 _HEAVY_LEASE_WATCHERS: set[asyncio.Task[None]] = set()
@@ -3243,7 +3264,10 @@ async def _acquire_heavy_lease(
     on_update: Callable[[AgentToolUpdate], None] | None,
     heavy: heavy_lease.HeavyClass | None,
     memory_budget: memory_guard.Budget,
-) -> heavy_lease.Lease | heavy_lease.InheritedLease | ToolResult | None:
+    *,
+    queued: _QueuedBash | None = None,
+    foreground_seconds: float | None = None,
+) -> heavy_lease.Lease | heavy_lease.InheritedLease | heavy_lease.Queued | ToolResult | None:
     """Queue a heavy command for the machine-wide slot; None for everything else.
 
     Why: the 2026-11-16 node-2 OOM (parallel esbuild/node/chrome builds from
@@ -3270,7 +3294,10 @@ async def _acquire_heavy_lease(
     its own: it is NOT capped by the command's ``timeout``, which bounds the
     command's run and starts at spawn, so queueing never eats into it (PR
     #4104 K2: capping the queue at the 120 s default timeout refused a build
-    queued behind an ordinary 5-10 minute one).
+    queued behind an ordinary 5-10 minute one). With ``foreground_seconds`` the
+    call gives up only its turn, not its place: it gets a
+    :class:`heavy_lease.Queued` back and :func:`_queue_as_job` waits on.
+    ``queued`` is that second half, bounded by ``background_wait_seconds``.
 
     Re-entrant: a runtime that itself runs inside a leased command (a ``lop
     exec`` or nested lop launched from one) gets a
@@ -3339,16 +3366,24 @@ async def _acquire_heavy_lease(
                 )
             )
 
+    enforced_mb = None if memory_budget.source == "disabled" else memory_budget.ceiling_mb
     result = await heavy_lease.acquire(
         heavy_lease.lease_dir(),
         settings.slots,
-        wait_seconds=settings.wait_seconds,
+        wait_seconds=(
+            settings.background_wait_seconds
+            if foreground_seconds is not None or (queued is not None and queued.jobs is not None)
+            else settings.wait_seconds
+        ),
         reason=heavy.reason,
         session_id=str(session_id or ""),
         command=preview,
         # The ceiling this command runs under, for the audit trail; None when
         # the memory cap is off (there is no ceiling to record).
-        memory_mb=None if memory_budget.source == "disabled" else memory_budget.ceiling_mb,
+        memory_mb=enforced_mb,
+        small_mb=heavy.small_mb(params.memory_mb, enforced_mb),
+        ticket=queued.ticket if queued is not None else None,
+        foreground_seconds=foreground_seconds,
         on_wait=_on_wait,
         aborted=(lambda: signal is not None and signal.aborted),
         # The segment that made the line heavy, not its first word: the
@@ -3377,6 +3412,8 @@ async def _acquire_heavy_lease(
                 )
             )
         return result
+    if isinstance(result, heavy_lease.Queued):
+        return result
     if isinstance(result, heavy_lease.Refusal):
         return _error(tool_call_id, "bash", result.message)
     return _error(
@@ -3385,6 +3422,85 @@ async def _acquire_heavy_lease(
         f"aborted while queued for the heavy-job slot ({queued_text[0] if queued_text else ''}):"
         f" {params.command}",
         details={FAULT_KEY: FAULT_ABORTED},
+    )
+
+
+def _queue_as_job(
+    tool_call_id: str,
+    args: dict[str, Any],
+    params: "BashParams",
+    context: ToolContext,
+    queued: heavy_lease.Queued,
+    heavy: heavy_lease.HeavyClass,
+) -> ToolResult | None:
+    """Let a queued heavy call wait as a background job; None if it cannot.
+
+    Nothing has been spawned yet, so unlike ``_detach_to_job`` there is no
+    process to hand over: the job runs :func:`_execute_bash` again from the top
+    with the call's own arguments, its place in line and the job's signal. That
+    repeats every check of the first pass on the machine as it is when the slot
+    comes, and leaves one implementation of running a command.
+    """
+    from local_operator.guardrails.removals import CURRENT_SETTLEMENT
+
+    removal = CURRENT_SETTLEMENT.get()
+    rerun = {**args, "background": False}
+    if not params.background and params.timeout == BASH_DEFAULT_TIMEOUT_SECONDS:
+        # The same allowance a foreground call gets when it outlives its turn.
+        rerun["timeout"] = BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS
+
+    def _finish() -> None:
+        queued.ticket.close()
+        if removal is not None:
+            removal.finish()
+
+    async def _run(job_id: str, job_signal: Any, report_progress: Any) -> str:
+        def _on_update(update: AgentToolUpdate) -> None:
+            # The status line only; the output itself reaches the job's tail
+            # through the pipe readers.
+            line = (update.details or {}).get("heavy_job_queue")
+            if line is None:
+                text = "".join(getattr(part, "text", "") for part in update.content)
+                line = next((row for row in reversed(text.splitlines()) if row.strip()), "")
+            if line:
+                report_progress(line[:200])
+
+        try:
+            resumed = functools.partial(
+                _execute_bash, _queued=_QueuedBash(queued.ticket, context.jobs, job_id)
+            )
+            result = await _guard("bash")(resumed)(
+                tool_call_id, rerun, job_signal, _on_update, context
+            )
+        finally:
+            _finish()
+        if result.details:
+            report_progress(result.details)
+        return "\n".join(getattr(part, "text", "") for part in result.content)
+
+    try:
+        job_id = cast(Any, context.jobs).register(
+            "bash", f"bash: {params.command[:60]}", _run, registrant_id=None, on_cancel=_finish
+        )
+    except Exception:  # noqa: BLE001 - no job slot free: wait in the foreground instead
+        return None
+    if removal is not None:
+        removal.deferred = True
+    place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
+    hint = (
+        ""
+        if heavy.narrow or params.memory_mb is not None or heavy.nests_lease
+        else f"\nA command that needs at most {heavy_lease.SMALL_JOB_MB} MB can start sooner: "
+        f"cancel this and pass memory_mb={heavy_lease.SMALL_JOB_MB} (enforced)."
+    )
+    return _text(
+        tool_call_id,
+        "bash",
+        f"job {job_id}: QUEUED, not started yet. It is a heavy job ({heavy.reason}): {place}"
+        f"behind {heavy_lease.describe_holders(queued.holders)}. It starts by itself when "
+        "admitted and its result auto-delivers. Do other work; do not run it again. "
+        f"jobs(op='cancel') withdraws it.{hint}\ncommand: {params.command}",
+        details={"job_id": job_id, "backgrounded": True, "heavy_job_queued": True},
     )
 
 
@@ -5819,13 +5935,14 @@ def bash_guard_forge_auth(
     return provider
 
 
-@_guard("bash")
-async def execute_bash(
+async def _execute_bash(
     tool_call_id: str,
     args: dict[str, Any],
     signal: AbortSignal | None = None,
     on_update: Callable[[AgentToolUpdate], None] | None = None,
     context: ToolContext | None = None,
+    *,
+    _queued: _QueuedBash | None = None,
 ) -> ToolResult:
     """Run a shell command non-interactively and capture its output.
 
@@ -5833,6 +5950,9 @@ async def execute_bash(
     so they are never orphaned): accumulated output streams to ``on_update``
     roughly every 500 ms while the command runs, and partial output survives
     both abort and timeout.
+
+    ``_queued`` marks the call :func:`_queue_as_job` makes inside its job; the
+    public executor (:data:`execute_bash`) never passes it.
     """
     try:
         params = BashParams(**args)
@@ -5845,6 +5965,8 @@ async def execute_bash(
     # contexts default to True; ``Session._build_tool_context`` sets False when
     # ``jobs`` is absent.
     allow_bg = True if context is None else bool(getattr(context, "allow_background_jobs", True))
+    if _queued is not None:
+        allow_bg = False  # already a job: it must not detach into a second one
     if params.background and not allow_bg:
         return _error(
             tool_call_id,
@@ -5906,7 +6028,8 @@ async def execute_bash(
     # 15-30 min sleep. A background call is exempt by construction: its sleep
     # holds no turn. Blocks with the replacement (background + `wait`), never
     # rewrites; see tools/sleep_guard.py for the predicate and the escape hatch.
-    if not params.background:
+    # So is a queued call's second pass: it already runs inside a job.
+    if not params.background and _queued is None:
         long_sleep = sleep_guard.check_long_sleep(params.command)
         if long_sleep is None:
             long_sleep = sleep_guard.check_self_matching_pgrep_loop(params.command)
@@ -6251,11 +6374,53 @@ async def execute_bash(
     # after every refusal above, so a command that would be refused anyway never
     # queues, and immediately before the spawn so the slot covers the command's
     # whole life. A non-heavy command returns None here without touching it.
-    heavy = await _acquire_heavy_lease(
-        tool_call_id, params, context, signal, on_update, heavy_class, memory_budget
+    # A wait longer than HEAVY_QUEUE_FOREGROUND_SECONDS moves to a background
+    # job, unless there is nothing to observe one with, or the call is a scoped
+    # one, whose receipt belongs to this very call.
+    can_queue = (
+        heavy_class is not None
+        and allow_bg
+        and receipt is None
+        and context is not None
+        and context.jobs is not None
+        and not getattr(context, "monitor_check", False)
     )
+    heavy = await _acquire_heavy_lease(
+        tool_call_id,
+        params,
+        context,
+        signal,
+        on_update,
+        heavy_class,
+        memory_budget,
+        queued=_queued,
+        foreground_seconds=(
+            None if not can_queue else 0.0 if params.background else HEAVY_QUEUE_FOREGROUND_SECONDS
+        ),
+    )
+    if isinstance(heavy, heavy_lease.Queued):
+        assert context is not None and heavy_class is not None  # can_queue
+        job = _queue_as_job(tool_call_id, args, params, context, heavy, heavy_class)
+        if job is not None:
+            return job
+        # Every job slot is taken: wait here after all, keeping the place.
+        heavy = await _acquire_heavy_lease(
+            tool_call_id,
+            params,
+            context,
+            signal,
+            on_update,
+            heavy_class,
+            memory_budget,
+            queued=_QueuedBash(heavy.ticket, None, ""),
+        )
+        assert not isinstance(heavy, heavy_lease.Queued)  # no foreground bound this time
     if isinstance(heavy, ToolResult):
         return heavy
+    if isinstance(heavy, heavy_lease.Lease) and heavy.lane and heavy.memory_mb is not None:
+        # The lane admitted this cap, not the one resolved above.
+        memory_budget = _configured_memory_budget(heavy.memory_mb)
+        env[memory_guard.RESOLVED_MEMORY_MB_ENV] = str(memory_budget.ceiling_mb)
     heavy_slot: heavy_lease.Lease | heavy_lease.InheritedLease | None = heavy
     spawn_options: dict[str, Any] = dict(detached_popen_kwargs())
     lease_fd = heavy_slot.fileno() if heavy_slot is not None else None
@@ -6279,6 +6444,17 @@ async def execute_bash(
     # the kernel can. Decided here, after every refusal and the lease, so the
     # FINAL argv (sandbox/namespace wrappers included) runs inside the scope.
     scope_limits, bash_scope = await _plan_bash_scope(heavy_class, memory_budget)
+    if (
+        bash_scope is not None
+        and isinstance(heavy_slot, heavy_lease.Lease)
+        and heavy_slot.lane
+        and params.memory_mb is None
+    ):
+        # The caller did not choose this cap, so a kill at it needs the remedy.
+        bash_scope.notes.append(
+            f"ran as a small job under a {memory_budget.ceiling_mb} MB memory cap; pass a "
+            "larger memory_mb to wait for a full heavy-job slot instead"
+        )
     if receipt is not None and scope_limits is not None:
         # Never replace a planned kernel memory limit with userspace sampling.
         if heavy_slot is not None:
@@ -6778,6 +6954,8 @@ async def execute_bash(
     # the interrupt arrives, and re-creating the readers at that point would
     # race the drain and lose whatever is in flight.
     live_job: dict[str, Any] = {"id": None, "jobs": None}
+    if _queued is not None and _queued.jobs is not None:
+        live_job.update(id=_queued.job_id, jobs=_queued.jobs)
 
     def _mirror(chunk: bytes) -> None:
         """Publish a freshly-read chunk to the job's peekable tail."""
@@ -8078,6 +8256,7 @@ async def execute_bash(
         context is not None
         and not timed_out
         and not params.background
+        and _queued is None
         and not spill_details
         and "local_operator.guard.approval_evidence" in sys.modules
     ):
@@ -8171,6 +8350,9 @@ _WRITE_CONFINED_BASH_NOTE = (
     "secret is). A refused write, read or "
     'connect fails with "Operation not permitted" -- that is the sandbox, not a bug.'
 )
+
+
+execute_bash = _guard("bash")(_execute_bash)
 
 
 def without_bash_background_schema(parameters: dict[str, Any]) -> dict[str, Any]:
