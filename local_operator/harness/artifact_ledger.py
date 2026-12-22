@@ -3837,9 +3837,12 @@ class ExecutionArtifactLedger:
         self._has_localhost_url: bool = False
         self._post_mutation_read_checks: int = 0
         self._last_post_mutation_read_seq: int = 0
-        # Monotonic tool-execution sequence, last image-inspection timestamp,
-        # and per-path explicit mutation/direct-write sequences for Step 2.30/2.35.
+        self._last_post_mutation_read_ns: int = 0
+        # Monotonic tool-execution sequence, last indirect-mutation sequence,
+        # last image-inspection timestamp, and per-path explicit mutation/direct-
+        # write sequences for Step 2.30/2.35.
         self._step_seq: int = 0
+        self._last_indirect_mutation_seq: int = 0
         self._last_image_inspection_seq: int = 0
         self._last_image_inspection_ns: int = 0
         self._mutated_file_seqs: dict[str, int] = {}
@@ -3912,7 +3915,9 @@ class ExecutionArtifactLedger:
         self._has_localhost_url = False
         self._post_mutation_read_checks = 0
         self._last_post_mutation_read_seq = 0
+        self._last_post_mutation_read_ns = 0
         self._step_seq = 0
+        self._last_indirect_mutation_seq = 0
         self._last_image_inspection_seq = 0
         self._last_image_inspection_ns = 0
         self._mutated_file_seqs.clear()
@@ -4029,9 +4034,19 @@ class ExecutionArtifactLedger:
         return self._last_post_mutation_read_seq
 
     @property
+    def last_post_mutation_read_ns(self) -> int:
+        """Wall-clock timestamp (ns) of the most recent non-error post-mutation read check."""
+        return self._last_post_mutation_read_ns
+
+    @property
     def step_seq(self) -> int:
         """Monotonic count of recorded tool executions in this turn."""
         return self._step_seq
+
+    @property
+    def last_indirect_mutation_seq(self) -> int:
+        """Step sequence of the most recent indirect (bash/eval/service/GUI) mutation."""
+        return self._last_indirect_mutation_seq
 
     @property
     def last_image_inspection_seq(self) -> int:
@@ -4421,6 +4436,7 @@ class ExecutionArtifactLedger:
         if not is_error and self.mutation_count > 0:
             self._post_mutation_read_checks += 1
             self._last_post_mutation_read_seq = self._step_seq
+            self._last_post_mutation_read_ns = time.time_ns()
 
     def _check_tracked_deliverable_mtimes_advanced(
         self, pre_step_mtimes: Mapping[str, int]
@@ -4567,6 +4583,7 @@ class ExecutionArtifactLedger:
             if is_mutating_cmd:
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
+                self._last_indirect_mutation_seq = self._step_seq
                 stored = scrub_secrets(_collapse_ws(command), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -4609,6 +4626,7 @@ class ExecutionArtifactLedger:
             if is_mutating_eval:
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
+                self._last_indirect_mutation_seq = self._step_seq
                 stored = scrub_secrets(_collapse_ws(code), self._secrets)[
                     :_MAX_STORED_COMMAND_CHARS
                 ]
@@ -4634,6 +4652,7 @@ class ExecutionArtifactLedger:
             if not is_error:
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
+                self._last_indirect_mutation_seq = self._step_seq
             return
 
         # 5) GUI / desktop / browser action tools (checked before _PURE_READ_TOOLS so
@@ -4662,6 +4681,7 @@ class ExecutionArtifactLedger:
                 self._note_post_mutation_read_check(is_error)
                 return
             self._gui_mutation_count += 1
+            self._last_indirect_mutation_seq = self._step_seq
             return
 
         # 6) Pure read-only tools never count as mutations.

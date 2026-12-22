@@ -3134,8 +3134,10 @@ async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
         await s_det.dispose()
 
     assert det_step == 14
-    assert s_det.completion_verification_telemetry["post_mutation_verify_triggered"] is True
-    assert s_det.completion_verification_telemetry["post_mutation_verify_requests"] == 1
+    assert s_det.completion_verification_telemetry["evidence_audit_ran"] is True
+    assert s_det.completion_verification_telemetry["evidence_audit_verdict"] == "PASS"
+    assert s_det.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+    assert s_det.completion_verification_telemetry["post_mutation_verify_requests"] == 0
     assert s_det.completion_verification_telemetry["warm_verify_triggered"] is False
     assert s_det.completion_verification_telemetry["warm_verify_requests"] == 0
 
@@ -3726,6 +3728,8 @@ async def test_gen15_step225_multiline_git_scripts_and_post_commit_eviction(
 
     def reply_c(req: ChatRequest) -> list[Any]:
         nonlocal step_c
+        if req.purpose == "evidence_audit":
+            return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
         step_c += 1
         prompts_c.append(_last_user_text(req))
         if step_c == 1:
@@ -3930,8 +3934,10 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     assert step1 == 15
     tel1 = s_det.completion_verification_telemetry
     assert tel1["strategy"] == "deterministic"
-    assert tel1["post_mutation_verify_triggered"] is True
-    assert tel1["post_mutation_verify_requests"] == 1
+    assert tel1["evidence_audit_ran"] is True
+    assert tel1["evidence_audit_verdict"] == "PASS"
+    assert tel1["post_mutation_verify_triggered"] is False
+    assert tel1["post_mutation_verify_requests"] == 0
     assert tel1["self_confession_fix_triggered"] is False
     assert tel1["self_confession_fix_requests"] == 0
     assert tel1["warm_verify_triggered"] is False
@@ -5594,3 +5600,70 @@ def test_gen17_step225_scratch_workbook_fp_exclusion(
     )
     assert [f.code for f in ib3] == ["XLSX_FORMULA_CACHE_STALE"]
     assert sb3 == [] and gb3 == []
+
+
+@pytest.mark.asyncio
+async def test_gen19b_step230_high_res_image_crop_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 19B Slice 2C: Step 2.30 appends full-canvas + 1:1 zoomed crop guidance
+    ONLY when an uninspected raster deliverable has ``max(width, height) >= 2000``."""
+    import io
+
+    from PIL import Image
+
+    from local_operator.harness.completion_gate import (
+        VISUAL_INSPECTION_HIGH_RES_CROP_HINT,
+    )
+    from local_operator.harness.types import Message
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_hi_res"))
+    ws = tmp_path / "ws_hi_res"
+    ws.mkdir()
+
+    def _png_bytes(width: int, height: int) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), (30, 60, 90)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    low_png = ws / "chart_small.png"
+    low_png.write_bytes(_png_bytes(1999, 1080))
+    hi_png = ws / "poster_4k.png"
+    hi_png.write_bytes(_png_bytes(2000, 1200))
+    corrupt_png = ws / "corrupt.png"
+    corrupt_png.write_bytes(b"not-a-valid-png-header")
+
+    async def _run_visual_gate(filename: str) -> str:
+        s = _make_session(
+            tmp_path / f"sess_{filename}",
+            _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
+            tools=_make_workspace_tools(ws),
+            cwd=ws,
+        )
+        s.set_completion_verification("auto", strategy="deterministic")
+        monkeypatch.setattr(s, "_completion_turn_ended_cleanly", lambda: True)
+        try:
+            ledger = s._ensure_turn_artifact_ledger()
+            ledger._file_mutation_count = 1
+            ledger._step_seq = 2
+            ledger._add_mutated_file(filename, explicit=True, step_seq=2, direct_write_seq=2)
+            msgs = await s._visual_inspection_continuation()
+            assert len(msgs) == 1
+            assert isinstance(msgs[0], Message)
+            return msgs[0].text or ""
+        finally:
+            await s.dispose()
+
+    low_prompt = await _run_visual_gate("chart_small.png")
+    assert "chart_small.png" in low_prompt
+    assert VISUAL_INSPECTION_HIGH_RES_CROP_HINT not in low_prompt
+
+    hi_prompt = await _run_visual_gate("poster_4k.png")
+    assert "poster_4k.png" in hi_prompt
+    assert VISUAL_INSPECTION_HIGH_RES_CROP_HINT in hi_prompt
+    assert "1:1 zoomed crop(s)" in hi_prompt
+
+    # Unreadable/corrupt raster fails safe without raising or appending high-res hint.
+    corrupt_prompt = await _run_visual_gate("corrupt.png")
+    assert "corrupt.png" in corrupt_prompt
+    assert VISUAL_INSPECTION_HIGH_RES_CROP_HINT not in corrupt_prompt

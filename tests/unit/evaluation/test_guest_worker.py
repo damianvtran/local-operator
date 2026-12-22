@@ -7185,9 +7185,9 @@ class TestMatchedEvaluationHooks:
             ),
             (
                 "skipped_verification",
-                7,
+                5,
                 "skipped-verification-request-budget",
-                "Skipped-verification check request budget reached (6 of 7 requests used)",
+                "Skipped-verification check request budget reached (4 of 5 requests used)",
                 "skipped_verification_budget_hit",
                 "skipped_verification_requests",
             ),
@@ -7354,7 +7354,7 @@ class TestMatchedEvaluationHooks:
         [
             ("integrity", 16, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
-            ("skipped_verification", 7, "skipped_verification_budget_hit"),
+            ("skipped_verification", 5, "skipped_verification_budget_hit"),
         ],
     )
     async def test_gen16_1_terminal_error_on_gate_final_handoff_is_never_masked_as_completed(
@@ -7507,3 +7507,185 @@ class TestMatchedEvaluationHooks:
         assert outcome["error"] is not None
         assert "HTTP 400 Bad Request: invalid payload" in outcome["error"]
         assert stream._scoped_request_budgets == []
+
+    @pytest.mark.asyncio
+    async def test_gen19b_evidence_audit_telemetry_forwarded_to_outcome_json(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gen 19B: guest_worker forwards all Stage 1 / Stage 2 evidence-audit
+        telemetry keys into ``outcome.json`` while preserving all existing keys."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            StreamUsageEvent,
+            ToolResult,
+            Usage,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_ea_tel"))
+        ws = tmp_path / "ws_ea_tel"
+        ws.mkdir()
+        (ws / "src.txt").write_text("target=42\n", encoding="utf-8")
+
+        async def do_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            p = ws / str(args.get("path", "src.txt"))
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text=p.read_text(encoding="utf-8") if p.is_file() else "")],
+            )
+
+        async def do_write(tool_call_id, args, signal=None, on_update=None, context=None):
+            del signal, on_update, context
+            p = ws / str(args.get("path", "out.txt"))
+            p.write_text(str(args.get("content", "ok\n")), encoding="utf-8")
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="write",
+                content=[TextContent(text="wrote")],
+            )
+
+        tools = [
+            AgentTool(name="read", description="read", execute=do_read),
+            AgentTool(name="write", description="write", execute=do_write),
+        ]
+
+        step = {"n": 0}
+        repair_payload = json.dumps(
+            {
+                "verdict": "REPAIR",
+                "gaps": [
+                    {
+                        "requirement": "out.txt must contain target=42",
+                        "status": "CONTRADICTED",
+                        "evidence": (
+                            "Read of src.txt showed target=42 while out.txt wrote target=0."
+                        ),
+                        "target": "out.txt",
+                        "check": "read out.txt and verify target=42",
+                    }
+                ],
+            }
+        )
+
+        def respond(req: ChatRequest) -> list[Any]:
+            if req.purpose == "evidence_audit":
+                u = Usage(
+                    input_tokens=400,
+                    output_tokens=120,
+                    cache_read_tokens=19_600,
+                    usd_cost=0.019,
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-6",
+                )
+                return [
+                    StreamTextDelta(delta=repair_payload),
+                    StreamUsageEvent(usage=u),
+                    StreamEndEvent(stop_reason="stop", usage=u),
+                ]
+            step["n"] += 1
+            n = step["n"]
+            if n <= 9:
+                return [
+                    StreamToolCallDelta(
+                        index=0, id=f"r-{n}", name="read", argument_delta='{"path": "src.txt"}'
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if n == 10:
+                return [
+                    StreamToolCallDelta(
+                        index=0,
+                        id="w-1",
+                        name="write",
+                        argument_delta='{"path": "out.txt", "content": "target=0\\n"}',
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            if n == 11:
+                return [
+                    StreamTextDelta(delta="Initial write done."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            if n == 12:
+                # Zero-tool Stage 2 reply -> triggers 1-shot anti-rubber-stamp nudge!
+                return [
+                    StreamTextDelta(delta="Looks fine from memory."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            if n == 13:
+                return [
+                    StreamToolCallDelta(
+                        index=0,
+                        id="w-fix",
+                        name="write",
+                        argument_delta='{"path": "out.txt", "content": "target=42\\n"}',
+                    ),
+                    StreamEndEvent(stop_reason="toolUse"),
+                ]
+            return [
+                StreamTextDelta(delta="Fixed out.txt to target=42."),
+                StreamEndEvent(stop_reason="stop"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=tools,
+            transcript=Transcript(tmp_path / "sess_ea_tel"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        real_session.set_completion_verification("auto", strategy="deterministic")
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        cfg = _base_config(
+            tmp_path / "run_ea_tel",
+            cwd=str(ws),
+            max_usd=5.0,
+            completion_verification="auto",
+            completion_verification_strategy="deterministic",
+            verifier_rounds=0,
+            warm_audit_rounds=0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["evidence_audit_ran"] is True
+        assert outcome["evidence_audit_verdict"] == "REPAIR"
+        assert outcome["evidence_audit_outcome"] == "repair"
+        assert outcome["evidence_audit_gap_count"] == 1
+        assert outcome["evidence_audit_cache_read_share"] == pytest.approx(0.98)
+        assert outcome["evidence_audit_cost_usd"] == pytest.approx(0.019)
+        assert outcome["evidence_audit_nudge_sent"] is True
+        assert outcome["post_mutation_verify_triggered"] is True
+        assert outcome["post_mutation_verify_zero_tool_yield"] is False
+        assert outcome["post_mutation_verify_paths"] == ["out.txt"]
+        assert outcome["post_mutation_verify_requests"] >= 2
+        assert outcome["post_mutation_verify_budget_hit"] is False

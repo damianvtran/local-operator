@@ -1477,8 +1477,12 @@ def _build_visual_inspection_gate_prompt(
     paths: Sequence[str],
     *,
     secrets: Sequence[str] = (),
+    has_high_res_image: bool = False,
 ) -> str:
-    """Build ONE concise 2-line warm nudge asking the agent to visually inspect deliverables."""
+    """Build ONE concise warm nudge asking the agent to visually inspect deliverables."""
+    from local_operator.harness.completion_gate import (
+        VISUAL_INSPECTION_HIGH_RES_CROP_HINT,
+    )
     from local_operator.redaction_shapes import scrub_secrets
 
     joined = ", ".join(paths[:VISUAL_INSPECTION_GATE_MAX_PATHS_RENDERED])
@@ -1487,6 +1491,8 @@ def _build_visual_inspection_gate_prompt(
         "Use read(path=..., visual=True) or eval show_image(...) to check layout, "
         "charts, and readability, then fix any visual defect before answering."
     )
+    if has_high_res_image:
+        prompt = f"{prompt}\n{VISUAL_INSPECTION_HIGH_RES_CROP_HINT}"
     return scrub_secrets(prompt, secrets)
 
 
@@ -6474,6 +6480,14 @@ class Session:
         self._post_mutation_verify_paths: list[str] = []
         self._post_mutation_verify_completed_requests: int = 0
         self._post_mutation_verify_budget_hit: bool = False
+        self._post_mutation_verify_zero_tool_yield: bool = False
+        self._evidence_audit_ran: bool = False
+        self._evidence_audit_verdict: str | None = None
+        self._evidence_audit_outcome: str | None = None
+        self._evidence_audit_gap_count: int = 0
+        self._evidence_audit_cache_read_share: float | None = None
+        self._evidence_audit_cost_usd: float = 0.0
+        self._evidence_audit_nudge_sent: bool = False
         self._skipped_verification_triggered: bool = False
         self._skipped_verification_snippets: list[str] = []
         self._skipped_verification_completed_requests: int = 0
@@ -8121,6 +8135,9 @@ class Session:
         self._turn_post_mutation_verify_budget: Any = None
         self._turn_post_mutation_verify_uninstall: Callable[[], None] | None = None
         self._turn_post_mutation_verify_requests: int = 0
+        self._turn_post_mutation_verify_start_step_seq: int = 0
+        self._turn_post_mutation_verify_nudge_sent: bool = False
+        self._turn_post_mutation_verify_targets: tuple[str, ...] = ()
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -11606,19 +11623,40 @@ class Session:
         return desired, blocks
 
     async def _read_only_prompt(
-        self, turns: Sequence[AgentMessage]
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        exclude_trailing_assistant: bool = False,
     ) -> tuple[list[str], list[Message]]:
         """Match the working prefix for an aside without journalling its state.
 
         A helper can race the main turn and may not mutate its history. Any
         state newer than the last committed snapshot is appended only to this
         request. The next real turn still performs its own durable publication.
+
+        When ``exclude_trailing_assistant=True``, strips ONLY a trailing plain
+        assistant message (``role == "assistant"`` and ``not tool_calls``) when
+        ``len(history) >= 2``, matching the exact prefix ``M_0..M_{k-1}`` sent
+        on the final main-loop call; any appended ``session_state`` delta is
+        stamped ``_ephemeral = True`` so it rides strictly AFTER the ``M_{k-1}``
+        Anthropic cache breakpoint.
         """
         desired, blocks = await self._read_only_system_blocks()
         history = self._wire_legal_snapshot()
+        if (
+            exclude_trailing_assistant
+            and len(history) >= 2
+            and isinstance(history[-1], Message)
+            and history[-1].role == "assistant"
+            and not history[-1].tool_calls
+        ):
+            history = history[:-1]
         changes, _ = self._system_state_delta(desired)
         if changes:
-            history.append(self._system_state_message(changes))
+            delta_msg = self._system_state_message(changes)
+            if exclude_trailing_assistant:
+                delta_msg._ephemeral = True
+            history.append(delta_msg)
         # The ASIDE must be bounded by the same rule as the turn it runs beside,
         # for two reasons that are really one. A helper or the compaction
         # advisor is a second conversation request over the same transcript, so
@@ -22888,6 +22926,14 @@ class Session:
                 self._post_mutation_verify_budget_hit
                 or _scoped_budget_hit(self._turn_post_mutation_verify_budget)
             ),
+            "post_mutation_verify_zero_tool_yield": self._post_mutation_verify_zero_tool_yield,
+            "evidence_audit_ran": self._evidence_audit_ran,
+            "evidence_audit_verdict": self._evidence_audit_verdict,
+            "evidence_audit_outcome": self._evidence_audit_outcome,
+            "evidence_audit_gap_count": self._evidence_audit_gap_count,
+            "evidence_audit_cache_read_share": self._evidence_audit_cache_read_share,
+            "evidence_audit_cost_usd": self._evidence_audit_cost_usd,
+            "evidence_audit_nudge_sent": self._evidence_audit_nudge_sent,
             "skipped_verification_triggered": self._skipped_verification_triggered,
             "skipped_verification_snippets": list(self._skipped_verification_snippets),
             "skipped_verification_requests": (
@@ -40017,6 +40063,9 @@ class Session:
         self._turn_post_mutation_verify_budget = None
         self._turn_post_mutation_verify_uninstall = None
         self._turn_post_mutation_verify_requests = 0
+        self._turn_post_mutation_verify_start_step_seq = 0
+        self._turn_post_mutation_verify_nudge_sent = False
+        self._turn_post_mutation_verify_targets = ()
         self._post_mutation_verify_budget_hit = False
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
@@ -40455,6 +40504,9 @@ class Session:
             )
         self._turn_in_post_mutation_verify = False
         self._turn_post_mutation_verify_requests = 0
+        self._turn_post_mutation_verify_start_step_seq = 0
+        self._turn_post_mutation_verify_nudge_sent = False
+        self._turn_post_mutation_verify_targets = ()
         return budget_hit
 
     def _finalize_active_skipped_verification_gate(self) -> bool:
@@ -41492,13 +41544,19 @@ class Session:
         last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
 
         from local_operator.harness.artifact_integrity import xlsx_has_charts
+        from local_operator.harness.completion_gate import (
+            VISUAL_INSPECTION_HIGH_RES_MIN_PX,
+            VISUAL_INSPECTION_RASTER_EXTENSIONS,
+        )
         from local_operator.harness.verifier import MAX_REQUEST_CHARS
+        from local_operator.media import sniff_image_file
         from local_operator.redaction_shapes import scrub_secrets
 
         request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
         scratchpad_dir = self._scratchpad_dir()
         uninspected_paths: list[str] = []
         seen_real: set[str] = set()
+        has_high_res_image = False
 
         for raw_path in candidate_files:
             is_explicit = raw_path in explicit_set
@@ -41575,6 +41633,19 @@ class Session:
                 uninspected_paths.append(
                     _relative_gate_display_path(resolved, cwd=self._cwd or None)
                 )
+                if (
+                    not has_high_res_image
+                    and resolved.suffix.lower() in VISUAL_INSPECTION_RASTER_EXTENSIONS
+                ):
+                    img_info = sniff_image_file(str(resolved))
+                    if (
+                        img_info is not None
+                        and img_info.width is not None
+                        and img_info.height is not None
+                        and max(img_info.width, img_info.height)
+                        >= VISUAL_INSPECTION_HIGH_RES_MIN_PX
+                    ):
+                        has_high_res_image = True
 
         if not uninspected_paths:
             return []
@@ -41598,7 +41669,11 @@ class Session:
         self._turn_in_visual_gate = True
         self._turn_visual_gate_requests = 0
 
-        prompt_text = _build_visual_inspection_gate_prompt(shown_paths, secrets=secrets)
+        prompt_text = _build_visual_inspection_gate_prompt(
+            shown_paths,
+            secrets=secrets,
+            has_high_res_image=has_high_res_image,
+        )
         return [
             Message.user(
                 prompt_text,
@@ -41606,18 +41681,131 @@ class Session:
             )
         ]
 
-    async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: neutral requirement & deliverable audit.
+    def _collect_recent_scratchpad_entries(
+        self,
+        scratchpad_dir: Path | str | None,
+        *,
+        max_items: int,
+    ) -> list[str]:
+        """Collect up to ``max_items`` newer non-temp scratchpad files written this turn."""
+        if scratchpad_dir is None or max_items <= 0:
+            return []
+        from local_operator.harness.artifact_integrity import (
+            _is_scratch_candidate_excluded,
+        )
+        from local_operator.harness.artifact_ledger import (
+            PRE_MUTATION_BACKUP_DIRNAME,
+            ExecutionArtifactLedger,
+        )
 
-        Runs AFTER Step 2.45 (so explicit skipped-verification confessions get
-        Step 2.45's laser-specific prompt first without stacking) and fires at
-        most once per turn (``ScopedRequestBudget(6,
-        scope="post-mutation-verify-gate")`` with zero forced tool calls and
-        zero second nudge) ONLY on substantive multi-step workspace turns:
-        * ``(executed_tool_calls >= 12 and file_mutation_count >= 1)`` OR
-          ``executed_tool_calls >= 20`` (substantive pure-GUI/web workflows),
-        * no other completion gate fired or hit budget in this turn, and
-        * budget headroom remains (``>= 180s`` wall, ``>= $0.25``).
+        pad = Path(scratchpad_dir).expanduser()
+        try:
+            if not pad.is_dir():
+                return []
+        except OSError:
+            return []
+
+        found: list[tuple[int, str, int]] = []
+        stack: list[tuple[Path, int]] = [(pad, 0)]
+        scanned = 0
+        turn_start_ns = int(self._turn_start_ns or 0)
+        while stack and scanned < 128:
+            cur, depth = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > 128:
+                            break
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth < 2 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
+                                    stack.append((Path(entry.path), depth + 1))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if ExecutionArtifactLedger.is_ephemeral_or_lock_filename(entry.name):
+                                continue
+                            p = Path(entry.path)
+                            if _is_scratch_candidate_excluded(p):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_size <= 0:
+                                continue
+                            if turn_start_ns > 0 and st.st_mtime_ns < turn_start_ns:
+                                continue
+                            rel = p.relative_to(pad).as_posix()
+                            found.append((st.st_mtime_ns, rel, st.st_size))
+                        except (OSError, ValueError):
+                            continue
+            except OSError:
+                continue
+
+        found.sort(key=lambda row: row[0], reverse=True)
+        return [f"scratchpad://{rel} ({size} B)" for _mtime, rel, size in found[:max_items]]
+
+    def _handle_active_post_mutation_verify_yield(self) -> list[AgentMessage]:
+        """Finalize Step 2.35 Stage 2 or issue its 1-shot zero-tool anti-rubber-stamp nudge."""
+        ledger = self._turn_artifact_ledger
+        step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
+        budget = self._turn_post_mutation_verify_budget
+        if budget is None or not getattr(budget, "enforced", True):
+            has_tool_budget = True
+        else:
+            raw_remaining = getattr(budget, "remaining_tool_requests", None)
+            if isinstance(raw_remaining, int):
+                budget_used = int(getattr(budget, "used", 0) or 0)
+                extra_used = max(0, self._turn_post_mutation_verify_requests - budget_used)
+                has_tool_budget = (raw_remaining - extra_used) >= 1
+            else:
+                has_tool_budget = True
+
+        if (
+            step_seq == self._turn_post_mutation_verify_start_step_seq
+            and not self._turn_post_mutation_verify_nudge_sent
+            and self._completion_turn_ended_cleanly()
+            and has_tool_budget
+        ):
+            from local_operator.harness.completion_gate import (
+                build_evidence_audit_zero_tool_nudge,
+            )
+
+            self._turn_post_mutation_verify_nudge_sent = True
+            self._evidence_audit_nudge_sent = True
+            return [
+                Message.user(
+                    build_evidence_audit_zero_tool_nudge(
+                        self._turn_post_mutation_verify_targets,
+                        secrets=self._verification_secrets(),
+                    ),
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            ]
+
+        self._post_mutation_verify_zero_tool_yield = (
+            step_seq == self._turn_post_mutation_verify_start_step_seq
+        )
+        self._finalize_active_post_mutation_verify_gate()
+        return []
+
+    async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
+        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor.
+
+        Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
+        (withholding the worker's closing prose ``M_last``) plus an ephemeral
+        artifact manifest and strict proof-gated JSON audit prompt:
+        * On ``PASS`` or any fail-open condition (timeout, provider error,
+          Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
+          messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
+          immediately (0 main-loop turns).
+        * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
+          ``ScopedRequestBudget(8, scope="post-mutation-verify-gate")`` via
+          ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
+          counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
+          handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
+          run during Stage 2.
         """
         if self._completion_verification_mode == "off":
             return []
@@ -41628,13 +41816,11 @@ class Session:
         if self._turn_post_mutation_verify_attempted:
             self._finalize_active_post_mutation_verify_gate()
             return []
-        # Zero gate stacking: never fire when Step 2.25, Step 2.30, Step 2.45,
-        # Step 2.5, Step 2.75, Step 3, or any scoped request budget has already
-        # fired or is active this turn.
+        # Allowed to run after Step 2.25 or Step 2.30 resolved cleanly without
+        # hitting budget; mutually exclusive with Step 2.45/2.5/2.75/3, any
+        # prior budget hit, or any active scoped request budget.
         if (
-            self._turn_integrity_gate_attempted
-            or self._turn_visual_gate_attempted
-            or self._turn_skipped_verification_attempted
+            self._turn_skipped_verification_attempted
             or self._turn_self_confession_fix_attempted
             or self._turn_warm_verify_ran
             or self._turn_completion_verified
@@ -41654,6 +41840,11 @@ class Session:
             return []
 
         from local_operator.harness.completion_gate import (
+            EVIDENCE_AUDIT_FORK_TIMEOUT_S,
+            EVIDENCE_AUDIT_MAX_GUARDRAIL_BLOCKS,
+            EVIDENCE_AUDIT_MAX_SCRATCHPAD_FILES,
+            EVIDENCE_AUDIT_MAX_TOKENS,
+            EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
             POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
             POST_MUTATION_VERIFY_MAX_PATHS_RENDERED,
             POST_MUTATION_VERIFY_MIN_MUTATIONS,
@@ -41661,7 +41852,12 @@ class Session:
             POST_MUTATION_VERIFY_MIN_USD,
             POST_MUTATION_VERIFY_MIN_WALL_S,
             POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,
-            build_post_mutation_verify_prompt,
+            build_evidence_audit_handoff_prompt,
+            build_evidence_audit_manifest,
+            build_evidence_audit_prompt,
+            format_evidence_audit_deliverable_entry,
+            format_evidence_audit_git_summary,
+            parse_evidence_audit_verdict,
         )
 
         file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
@@ -41687,20 +41883,38 @@ class Session:
         ):
             return []
 
+        # Vertex Gemini 4+ warm-forking risks implicit-cache collapse and timeouts.
+        if self._uses_compact_project_sync():
+            self._turn_post_mutation_verify_attempted = True
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = "skipped_gemini4"
+            return []
+
         raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
         explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
         explicit_set = set(explicit_files)
+        raw_seqs = getattr(ledger, "mutated_file_seqs", None)
+        mutated_file_seqs: Mapping[str, int] = raw_seqs if isinstance(raw_seqs, Mapping) else {}
         raw_write_seqs = getattr(ledger, "explicit_write_file_seqs", None)
         explicit_write_file_seqs: Mapping[str, int] = (
             raw_write_seqs if isinstance(raw_write_seqs, Mapping) else {}
         )
+        last_img_seq = int(getattr(ledger, "last_image_inspection_seq", 0) or 0)
+        last_img_ns = int(getattr(ledger, "last_image_inspection_ns", 0) or 0)
+        last_read_seq = int(getattr(ledger, "last_post_mutation_read_seq", 0) or 0)
+        last_read_ns = int(getattr(ledger, "last_post_mutation_read_ns", 0) or 0)
+        last_indirect_mutation_seq = int(getattr(ledger, "last_indirect_mutation_seq", 0) or 0)
+        ledger_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+
         secrets = self._verification_secrets()
         discovered_files: tuple[str, ...] = ()
+        delta_obj: Any = None
+        gui_mutations = int(getattr(ledger, "gui_mutation_count", 0) or 0)
         if self._ledger_has_indirect_mutations(ledger) and self._cwd:
-            delta = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
-            if delta is not None:
+            delta_obj = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta_obj is not None:
                 discovered_files = tuple(
-                    str(p) for p in (getattr(delta, "discovered_files", ()) or ())
+                    str(p) for p in (getattr(delta_obj, "discovered_files", ()) or ())
                 )
             if self._completion_verify_forbidden() or (
                 self._signal is not None and self._signal.aborted
@@ -41710,21 +41924,30 @@ class Session:
             dict.fromkeys((*explicit_files, *discovered_files))
         )
 
-        from local_operator.harness.verifier import MAX_REQUEST_CHARS
+        from local_operator.harness.artifact_integrity import xlsx_has_charts
+        from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+        from local_operator.harness.verifier import (
+            MAX_REQUEST_CHARS,
+            compute_cache_read_share,
+        )
+        from local_operator.model.configure import _usage_prompt_tokens
         from local_operator.redaction_shapes import scrub_secrets
 
+        request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
+        scratchpad_dir = self._scratchpad_dir()
         deliverable_paths: list[str] = []
+        deliverable_entries: list[str] = []
+        any_visual_deliverable = False
         if candidate_files:
-            request_text = self._verification_request_context(max_chars=MAX_REQUEST_CHARS)
-            scratchpad_dir = self._scratchpad_dir()
             seen_real: set[str] = set()
             for raw_path in candidate_files:
+                is_explicit = raw_path in explicit_set
                 resolved = _resolve_deterministic_gate_path(
                     raw_path,
                     cwd=self._cwd or None,
                     scratchpad_dir=scratchpad_dir,
                     allow_xdg_templates=(
-                        raw_path in explicit_set
+                        is_explicit
                         and _is_xdg_template_explicitly_requested(raw_path, request_text)
                     ),
                 )
@@ -41753,14 +41976,228 @@ class Session:
                 seen_real.add(real_key)
                 deliverable_paths.append(rel_norm)
 
+                is_visual = _needs_visual_audit(
+                    (raw_path,),
+                    request_text=request_text,
+                    has_final_screen=False,
+                    cwd=self._cwd or None,
+                    explicit_mutated_files=candidate_files,
+                )
+                if not is_visual and resolved.suffix.lower() in {".xlsx", ".xlsm"}:
+                    try:
+                        is_visual = await asyncio.to_thread(xlsx_has_charts, resolved)
+                    except Exception:  # noqa: BLE001 — fail open on unreadable workbook
+                        is_visual = False
+                    if self._completion_verify_forbidden() or (
+                        self._signal is not None and self._signal.aborted
+                    ):
+                        return []
+                if is_visual:
+                    any_visual_deliverable = True
+
+                mutation_seq = int(mutated_file_seqs.get(raw_path, 0) or 0)
+                effective_write_seq = (
+                    int(direct_write_seq) if direct_write_seq is not None else mutation_seq
+                )
+                if is_visual:
+                    # Explicit visual files require a positive mutation sequence
+                    # at or before the last image inspection; indirect files
+                    # (discovered via disk delta, mutation_seq == 0) rely strictly
+                    # on on-disk mtime <= last_img_ns and never treat 0 <= last_img_seq
+                    # as inspected.
+                    inspected = (
+                        last_img_seq > 0 and is_explicit and 0 < mutation_seq <= last_img_seq
+                    ) or (
+                        last_img_ns > 0
+                        and st.st_mtime_ns <= last_img_ns
+                        and (direct_write_seq is None or int(direct_write_seq) <= last_img_seq)
+                    )
+                elif effective_write_seq > 0:
+                    inspected = last_read_seq >= effective_write_seq
+                else:
+                    # Indirect non-visual deliverables (discovered via workspace
+                    # disk delta from bash/eval/GUI): never treat an earlier read
+                    # before the indirect mutation as post-write inspection.
+                    required_seq = (
+                        last_indirect_mutation_seq
+                        if last_indirect_mutation_seq > 0
+                        else ledger_step_seq
+                    )
+                    inspected = (
+                        last_read_seq > 0
+                        and required_seq > 0
+                        and last_read_seq >= required_seq
+                        and (last_read_ns <= 0 or st.st_mtime_ns <= last_read_ns)
+                    )
+
+                deliverable_entries.append(
+                    format_evidence_audit_deliverable_entry(
+                        rel_norm,
+                        st.st_size,
+                        is_visual=is_visual,
+                        inspected=inspected,
+                    )
+                )
+
+        source_reads = tuple(str(p) for p in (getattr(ledger, "source_files_read", ()) or ()))
+        ref_urls = tuple(
+            ExecutionArtifactLedger._scrub_embedded_urls(str(u), secrets)
+            for u in (getattr(ledger, "referenced_urls", ()) or ())
+            if u
+        )
+        sources_list = list(dict.fromkeys((*source_reads, *ref_urls)))
+        scratchpad_entries = self._collect_recent_scratchpad_entries(
+            scratchpad_dir,
+            max_items=EVIDENCE_AUDIT_MAX_SCRATCHPAD_FILES,
+        )
+
+        git_act = getattr(ledger, "git_activity", None)
+        if git_act is None and delta_obj is not None:
+            git_act = getattr(delta_obj, "git", None)
+        git_summary: str | None = None
+        if git_act is not None and getattr(git_act, "has_activity", False):
+            git_summary = format_evidence_audit_git_summary(
+                branch=getattr(git_act, "branch", None),
+                commit_count=len(getattr(git_act, "commits", ()) or ()),
+                dirty_count=len(getattr(git_act, "dirty_files", ()) or ()),
+                pushed_count=len(getattr(git_act, "pushed_refs", ()) or ()),
+            )
+
+        raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
+        guardrail_blocks = [
+            str(b) for b in list(raw_blocks)[:EVIDENCE_AUDIT_MAX_GUARDRAIL_BLOCKS] if b
+        ]
+
+        has_visual_surface = bool(
+            gui_mutations > 0
+            or int(getattr(ledger, "gui_tool_calls", 0) or 0) > 0
+            or any_visual_deliverable
+            or bool(getattr(ledger, "visual_deliverables", ()))
+        )
+        manifest = build_evidence_audit_manifest(
+            sources=sources_list,
+            deliverables=deliverable_entries,
+            scratchpad_files=scratchpad_entries,
+            git_activity=git_summary,
+            guardrail_blocks=guardrail_blocks,
+            secrets=secrets,
+        )
+        audit_prompt = build_evidence_audit_prompt(
+            manifest,
+            has_visual_surface=has_visual_surface,
+            has_ask_tool=not self._is_no_ask_session(),
+        )
+        audit_msg = Message.user(audit_prompt)
+        audit_msg._ephemeral = True
+
+        # Hard 1/turn latch BEFORE invoking the warm fork so timeouts, provider
+        # errors, or later yields never re-enter Step 2.35 in this turn.
+        self._turn_post_mutation_verify_attempted = True
+        self._evidence_audit_ran = True
+
+        captured_usage: list[Usage] = []
+        raw_response = ""
+        fork_error_outcome: str | None = None
+        try:
+            raw_response = await asyncio.wait_for(
+                self._complete_warm_fork(
+                    [audit_msg],
+                    purpose="evidence_audit",
+                    tool_call_refusal=EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
+                    signal=self._signal,
+                    exclude_trailing_assistant=True,
+                    max_tokens=EVIDENCE_AUDIT_MAX_TOKENS,
+                    allow_tool_fallback_retry=False,
+                    capture_usage=captured_usage,
+                ),
+                timeout=EVIDENCE_AUDIT_FORK_TIMEOUT_S,
+            )
+        except TimeoutError:
+            logger.debug(
+                "Step 2.35 evidence audit warm fork timed out after %.1fs; failing open",
+                EVIDENCE_AUDIT_FORK_TIMEOUT_S,
+            )
+            fork_error_outcome = "fail_open_timeout"
+        except Exception:  # noqa: BLE001 — fail open on any provider/wire refusal
+            logger.debug(
+                "Step 2.35 evidence audit warm fork failed; failing open",
+                exc_info=True,
+            )
+            fork_error_outcome = "fail_open_provider_error"
+
+        if captured_usage:
+            total_prompt_tokens = 0
+            total_cache_read = 0
+            default_provider = str(getattr(self._model, "provider", "") or "")
+            default_label = str(
+                getattr(self, "model_label", "") or f"{self._model.provider}/{self._model.model_id}"
+            )
+            call_cost_usd = 0.0
+            for u in captured_usage:
+                serving_provider = str(getattr(u, "provider", None) or default_provider)
+                prompt_tok = max(0, int(_usage_prompt_tokens(u, serving_provider)))
+                cache_read = max(0, int(getattr(u, "cache_read_tokens", 0) or 0))
+                if cache_read > prompt_tok:
+                    prompt_tok = cache_read
+                total_prompt_tokens += prompt_tok
+                total_cache_read += cache_read
+                row_label = (
+                    f"{u.provider}/{u.model_id}"
+                    if getattr(u, "provider", None) and getattr(u, "model_id", None)
+                    else default_label
+                )
+                u_cost = self._estimate_usage_cost_with_aggregator_fallback(row_label, u)
+                if u_cost is not None and math.isfinite(u_cost) and u_cost >= 0.0:
+                    call_cost_usd += float(u_cost)
+            share = compute_cache_read_share(
+                0,
+                total_cache_read,
+                total_prompt_tokens=total_prompt_tokens,
+            )
+            if share is not None:
+                self._evidence_audit_cache_read_share = share
+            self._evidence_audit_cost_usd = round(self._evidence_audit_cost_usd + call_cost_usd, 6)
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = "fail_open_aborted"
+            self._evidence_audit_gap_count = 0
+            return []
+
+        if fork_error_outcome is not None:
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = fork_error_outcome
+            self._evidence_audit_gap_count = 0
+            return []
+
+        if not raw_response.strip():
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = "fail_open_empty"
+            self._evidence_audit_gap_count = 0
+            return []
+
+        audit_result = parse_evidence_audit_verdict(raw_response)
+        if audit_result.verdict == "PASS" or not audit_result.gaps:
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_gap_count = 0
+            if not audit_result.parse_ok:
+                self._evidence_audit_outcome = "fail_open_invalid_json"
+            elif audit_result.raw_verdict in {"VERIFY", "REPAIR"}:
+                self._evidence_audit_outcome = "fail_open_unproved_gaps"
+            else:
+                self._evidence_audit_outcome = "pass"
+            return []
+
+        # Stage 2 handoff: proof-gated REPAIR or VERIFY gaps found.
         shown_paths = [
             scrub_secrets(path_str, secrets)
             for path_str in deliverable_paths[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
         ]
-
-        # Hard 1/turn latch BEFORE installing the scoped budget so any later
-        # error, abort, or yield never re-enters Step 2.35 in this turn.
-        self._turn_post_mutation_verify_attempted = True
+        self._evidence_audit_verdict = audit_result.verdict
+        self._evidence_audit_outcome = audit_result.verdict.lower()
+        self._evidence_audit_gap_count = len(audit_result.gaps)
         self._post_mutation_verify_triggered = True
         self._post_mutation_verify_paths.extend(shown_paths)
 
@@ -41772,11 +42209,16 @@ class Session:
         self._turn_post_mutation_verify_uninstall = uninstall
         self._turn_in_post_mutation_verify = True
         self._turn_post_mutation_verify_requests = 0
+        self._turn_post_mutation_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_post_mutation_verify_nudge_sent = False
+        self._turn_post_mutation_verify_targets = tuple(
+            dict.fromkeys(gap.target for gap in audit_result.gaps if gap.target)
+        )
 
-        prompt_text = build_post_mutation_verify_prompt(shown_paths)
+        handoff_text = build_evidence_audit_handoff_prompt(audit_result, secrets=secrets)
         return [
             Message.user(
-                prompt_text,
+                handoff_text,
                 provider_payload={RENDERED_INJECTION_KEY: True},
             )
         ]
@@ -42844,7 +43286,9 @@ class Session:
         if self._turn_in_visual_gate:
             self._finalize_active_visual_gate()
         if self._turn_in_post_mutation_verify:
-            self._finalize_active_post_mutation_verify_gate()
+            pmv_nudge = self._handle_active_post_mutation_verify_yield()
+            if pmv_nudge:
+                return pmv_nudge
         if self._turn_in_skipped_verification:
             self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
@@ -49922,6 +50366,10 @@ class Session:
         purpose: str,
         tool_call_refusal: str,
         signal: AbortSignal | None = None,
+        exclude_trailing_assistant: bool = False,
+        max_tokens: int | None = None,
+        allow_tool_fallback_retry: bool = True,
+        capture_usage: list[Usage] | None = None,
     ) -> str:
         """One off-the-record read-only fork on the live turn's warm cache prefix.
 
@@ -49933,47 +50381,75 @@ class Session:
 
         Preserves the provider cache prefix by sending
         ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
-        ``isolated=False``, and ``replayable=True``. Retries once with
+        ``effort_override=None``, ``isolated=False``, and ``replayable=True``.
+        When ``allow_tool_fallback_retry=True``, retries once with
         ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
-        replies with a bare tool call and no text.
+        replies with a bare tool call and no text; when ``False``, returns
+        ``""`` immediately with zero cold retry.
         """
-        blocks, messages = await self._read_only_prompt(turns)
-        request = ChatRequest(
-            model=self._model,
-            purpose=purpose,
-            system_blocks=list(blocks),
+        blocks, messages = (
+            await self._read_only_prompt(turns, exclude_trailing_assistant=True)
+            if exclude_trailing_assistant
+            else await self._read_only_prompt(turns)
+        )
+        request_kwargs: dict[str, Any] = {
+            "model": self._model,
+            "purpose": purpose,
+            "system_blocks": list(blocks),
             # Same head row as the turn on a thinking wire, or the replayed
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
             # elsewhere helpers still carry no hint.
-            inline_ui_hint=self._inline_ui_head_hint(self._model, None),
-            native_replay_floor=self._inline_ui_replay_floor,
-            system_blocks_frozen=self._system_blocks_are_frozen(),
-            system_stable_head_blocks=self._system_stable_head_blocks(),
-            messages=messages,
+            "inline_ui_hint": self._inline_ui_head_hint(self._model, None),
+            "native_replay_floor": self._inline_ui_replay_floor,
+            "system_blocks_frozen": self._system_blocks_are_frozen(),
+            "system_stable_head_blocks": self._system_stable_head_blocks(),
+            "messages": messages,
             # Live tools (not []): the same cache-prefix rule the aside states
             # at length — the tools block leads the prefix, so an empty array
             # would change position 0 and force a full re-process.
-            tools=self._side_channel_tools(),
-            tool_choice="none",
+            "tools": self._side_channel_tools(),
+            "tool_choice": "none",
+            # Never throttle reasoning_effort below the live turn's matched level.
+            "effort_override": None,
             # Same prefix as the turn, so the same size — the session stamps its
             # own hint because the shared stream fn holds none. On Anthropic an
             # auxiliary errand at 5m still reads the turn's 1h prefix in full.
-            context_tokens_hint=self._context_tokens_hint,
+            "context_tokens_hint": self._context_tokens_hint,
             # Nothing here reaches a screen until the whole answer is parsed, so
             # a stalled read may be discarded and retried whole.
-            replayable=True,
-        )
+            "replayable": True,
+        }
+        if max_tokens is not None:
+            request_kwargs["max_tokens"] = max_tokens
+        request = ChatRequest(**request_kwargs)
         parts: list[str] = []
         called_tool = False
         calls: dict[int, dict[str, Any]] = {}
+        saw_usage_event = False
         async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
             elif isinstance(event, StreamToolCallDelta):
                 called_tool = True
                 _collect_tool_call_delta(calls, event)
+            elif isinstance(event, StreamUsageEvent) and capture_usage is not None:
+                saw_usage_event = True
+                capture_usage.append(event.usage)
+            elif (
+                isinstance(event, StreamEndEvent)
+                and event.usage is not None
+                and capture_usage is not None
+                and not saw_usage_event
+            ):
+                capture_usage.append(event.usage)
         if parts or not called_tool:
             return "".join(parts)
+        if not allow_tool_fallback_retry:
+            logger.debug(
+                "%s warm fork answered with a bare tool call; skipping cold retry",
+                purpose,
+            )
+            return ""
         if signal is not None and signal.aborted:
             return ""
         logger.debug("%s warm fork answered with a bare tool call; retrying without tools", purpose)
@@ -49996,9 +50472,20 @@ class Session:
         retry = request.model_copy(
             update={"tools": [], "messages": [*request.messages, *correction], "isolated": True}
         )
+        retry_saw_usage = False
         async for event in self._stream_fn(retry, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
+            elif isinstance(event, StreamUsageEvent) and capture_usage is not None:
+                retry_saw_usage = True
+                capture_usage.append(event.usage)
+            elif (
+                isinstance(event, StreamEndEvent)
+                and event.usage is not None
+                and capture_usage is not None
+                and not retry_saw_usage
+            ):
+                capture_usage.append(event.usage)
         if parts:
             return "".join(parts)
         from local_operator.session.errors import AsideUnanswered

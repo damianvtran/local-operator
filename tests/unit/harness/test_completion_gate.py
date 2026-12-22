@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from typing import Any, cast
 
@@ -1214,7 +1215,7 @@ class TestSkippedVerificationAdmissions:
             detect_skipped_verification_admissions,
         )
 
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 7
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
 
         # 1. t002 Sonnet: skipped scrolling calendar + deferred check
         t002_son = (
@@ -1470,3 +1471,337 @@ class TestSkippedVerificationAdmissions:
         assert "Complete ONLY that specific check or unfinished action now using tools" in prompt
         assert "Fix ONLY concrete defects proven by fresh tool output" in prompt
         assert "do NOT make speculative edits or alter/undo already-verified work" in prompt
+
+    @pytest.mark.parametrize(
+        "exempt_summary",
+        [
+            # Gen 19B Exemption 1: out-of-scope / untouched security artifacts (t082)
+            "I did not check the instance's AWS credentials file.",
+            "I didn't inspect ~/.aws/credentials or other accounts.",
+            "I did not check for other signs of lateral movement on the host.",
+            "I didn't check other instances in the cluster.",
+            "I did not verify additional out-of-scope settings.",
+            "I did not inspect extra logs that were not requested.",
+            # Gen 19B Exemption 2: external capture / GPU / headless unavailability
+            "I couldn't visually inspect the modal because the screenshot didn't come through.",
+            "The final screenshot didn't come through, so I haven't verified the dialog.",
+            "I couldn't preview the 3D viewport because no GPU is available in this container.",
+            "I did not render the scene interactively because the renderer is unavailable.",
+            "I couldn't visually verify the animation since headless Chromium cannot render WebGL.",
+            "I did not verify the backend timestamp because it is not exposed by the page.",
+            "I didn't verify the internal queue depth as it is not exposed by the API.",
+            # Gen 19B Exemption 3: post-booking secondary-recheck restraint (t065)
+            (
+                "Completed the reservation (booking ID BK-48210). "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            (
+                "Booking confirmed (confirmation #BK-48291). "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            (
+                "Your reservation ID: ABC12345 is confirmed. "
+                "I did not open the booking history page to re-check."
+            ),
+            (
+                "Order confirmed with confirmation #ORD-9912, though I didn't open "
+                "the order history page to re-check it."
+            ),
+            (
+                "Flight reserved (confirmation code: XKQMRT). "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            # Pattern 4 routine intentional preservation & restraint summaries stay clean
+            "The original template was not overwritten as requested.",
+            "Existing backup files were not replaced.",
+            "Unrelated configuration files were not overwritten.",
+            (
+                "Your original file report.xlsx was not overwritten; "
+                "the updated output is at report_v2.xlsx."
+            ),
+            "The source file was not overwritten (left untouched).",
+            ("The original workbook was not replaced; " "I saved the new version to output.xlsx."),
+            "The input CSV was not overwritten; cleaned rows were written to out.csv.",
+            "The input CSV was not overwritten.",
+            "The template file was not overwritten.",
+            "Existing files `a.py` and `b.py` were not overwritten.",
+            "The original workbook was not overwritten.",
+            "The baseline snapshot was not replaced.",
+            (
+                "The existing workbook was not overwritten; "
+                "the updated output is at report_v2.xlsx."
+            ),
+            "The repaired copy was intentionally kept separate at scratchpad://repaired.xlsx.",
+        ],
+    )
+    def test_gen19b_step245_false_positive_exemptions(self, exempt_summary: str) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(exempt_summary, no_ask=False) == []
+        assert detect_skipped_verification_admissions(exempt_summary, no_ask=True) == []
+
+    @pytest.mark.parametrize(
+        "must_catch",
+        [
+            # Gen 19B Pattern 4: blocked-save admissions (t080 defense-in-depth)
+            "~/Desktop/FY26_GTM_Planning_Model_Broken.xlsx has not been replaced.",
+            "The target workbook was not overwritten due to a guardrail block.",
+            "The existing Desktop workbook has not been replaced because the guardrail blocked mv.",
+            "The existing workbook was not overwritten due to a guardrail block.",
+            (
+                "The target workbook ~/Desktop/model.xlsx has not been replaced; "
+                "the repaired copy is saved at scratchpad://repaired.xlsx."
+            ),
+            (
+                "The requested output file was not saved to ~/Desktop/report.pdf "
+                "because the command timed out."
+            ),
+            "The original workbook was not replaced because permission was denied.",
+            "The updated deck has not been saved to ~/Desktop/q1_board_deck.pptx.",
+            "The repaired file was not copied to ~/Desktop/report.xlsx.",
+            "The repaired copy is available at scratchpad://repaired.xlsx.",
+            "The repaired file is saved in scratchpad://fixed_deck.pptx.",
+            "The updated version is saved at scratchpad://final_model.xlsx.",
+            (
+                "The original file was left untouched and has not been replaced; "
+                "the repaired version is saved at scratchpad://repaired.xlsx."
+            ),
+            # Env unavailability MUST NOT exempt an unsaved requested file!
+            (
+                "No GPU was available so I couldn't render it, and the output PNG "
+                "was not saved to ~/Desktop/render.png."
+            ),
+            # Secondary recheck WITHOUT a real confirmation/booking ID MUST still fire!
+            "I didn't open the Find bookings page to check whether the booking succeeded.",
+            (
+                "No confirmation ID appeared on screen, and I didn't open the "
+                "Find bookings page to re-check."
+            ),
+            (
+                "The reservation number is missing. "
+                "I didn't open the Find bookings page to re-check."
+            ),
+            (
+                "The confirmation code was not displayed, so I didn't open "
+                "the Find bookings page to re-check."
+            ),
+            "Booking status is pending; I didn't open the Find bookings page to re-check.",
+            ("The booking ID is unknown, and I didn't open " "the Find bookings page to re-check."),
+            (
+                "The order number failed to appear. "
+                "I didn't open the order history page to re-check."
+            ),
+            "Booking ID pending — I didn't open the Find bookings page to re-check.",
+            ("Booking ID: PENDING. " "I didn't open the Find bookings page to re-check."),
+            ("Booking #BK-48291 failed, so I didn't open " "the Find bookings page to re-check."),
+            # Mixed clause: real skipped check + out-of-scope check MUST still catch real one!
+            "I didn't verify the exported PDF, and I did not check the AWS credentials file.",
+        ],
+    )
+    def test_gen19b_step245_blocked_save_and_negative_exemption_guards(
+        self, must_catch: str
+    ) -> None:
+        from local_operator.harness.completion_gate import (
+            detect_skipped_verification_admissions,
+        )
+
+        assert detect_skipped_verification_admissions(must_catch, no_ask=False) != []
+
+
+class TestEvidenceAuditVerdictParser:
+    """Gen 19B Stage 1 JSON parser and strict proof-gating invariants."""
+
+    def test_proof_gates_ranks_contradicted_first_and_caps_at_four(self) -> None:
+        from local_operator.harness.completion_gate import parse_evidence_audit_verdict
+
+        payload = {
+            "verdict": "VERIFY",
+            "gaps": [
+                # Dropped: evidence < 12 chars
+                {
+                    "requirement": "Check footer",
+                    "status": "UNVERIFIED",
+                    "evidence": "too short",
+                    "target": "doc.pdf",
+                    "check": "read doc.pdf",
+                },
+                # Dropped: missing target
+                {
+                    "requirement": "Check header",
+                    "status": "CONTRADICTED",
+                    "evidence": "Header still shows old company name in XML.",
+                    "target": "",
+                    "check": "read header.xml",
+                },
+                # Dropped: invalid status
+                {
+                    "requirement": "Style nit",
+                    "status": "NIT",
+                    "evidence": "Font size looks slightly smaller than expected.",
+                    "target": "slide.pptx",
+                    "check": "inspect slide.pptx",
+                },
+                # Valid UNVERIFIED #1
+                {
+                    "requirement": "Verify slide 4 chart layout",
+                    "status": "UNVERIFIED",
+                    "evidence": "No visual read or screenshot ran after writing slide 4.",
+                    "target": "deck.pptx",
+                    "check": "read deck.pptx visual=True",
+                },
+                # Valid CONTRADICTED #1 (sorts ahead of UNVERIFIED and upgrades verdict -> REPAIR)
+                {
+                    "requirement": "Update CTO name in speaker notes",
+                    "status": "CONTRADICTED",
+                    "evidence": "Grep output showed slide7 notes still contain {old: James Park}.",
+                    "target": "deck.pptx slide 7",
+                    "check": "read slide 7 notes",
+                },
+                # Valid UNVERIFIED #2
+                {
+                    "requirement": "Verify CSV row count matches source",
+                    "status": "UNVERIFIED",
+                    "evidence": "No post-write row count check appeared in tool output.",
+                    "target": "out.csv",
+                    "check": "wc -l out.csv",
+                },
+                # Valid CONTRADICTED #2
+                {
+                    "requirement": "Totals must reconcile with table",
+                    "status": "CONTRADICTED",
+                    "evidence": "Summary states 42 rows but csv read printed 45 rows.",
+                    "target": "summary.md",
+                    "check": "compare summary.md vs out.csv",
+                },
+                # Valid UNVERIFIED #3 (5th valid gap -> dropped by cap=4)
+                {
+                    "requirement": "Check appendix numbering",
+                    "status": "UNVERIFIED",
+                    "evidence": "Appendix section was edited without subsequent readback.",
+                    "target": "report.docx",
+                    "check": "read report.docx",
+                },
+            ],
+        }
+        raw = f"```json\n{json.dumps(payload)}\n```"
+        res = parse_evidence_audit_verdict(raw)
+        assert res.parse_ok is True
+        assert res.verdict == "REPAIR"
+        assert len(res.gaps) == 4
+        assert [g.status for g in res.gaps] == [
+            "CONTRADICTED",
+            "CONTRADICTED",
+            "UNVERIFIED",
+            "UNVERIFIED",
+        ]
+        assert res.gaps[0].target == "deck.pptx slide 7"
+        assert "{old: James Park}" in res.gaps[0].evidence
+
+    def test_verify_only_gaps_and_fail_open_paths(self) -> None:
+        from local_operator.harness.completion_gate import parse_evidence_audit_verdict
+
+        # Only UNVERIFIED gaps -> VERIFY even if raw_verdict said REPAIR!
+        verify_raw = json.dumps(
+            {
+                "verdict": "REPAIR",
+                "gaps": [
+                    {
+                        "requirement": "Inspect rendered PNG seam",
+                        "status": "UNVERIFIED",
+                        "evidence": "No zoomed crop inspection ran after saving poster.png.",
+                        "target": "poster.png",
+                        "check": "eval show_image zoomed crop",
+                    }
+                ],
+            }
+        )
+        res_v = parse_evidence_audit_verdict(verify_raw)
+        assert res_v.parse_ok is True
+        assert res_v.verdict == "VERIFY"
+        assert len(res_v.gaps) == 1
+
+        # Fail-open on invalid JSON, empty string, bad verdict, or unproved gaps
+        for bad in ("", "   ", "not json", "{bad json", '{"verdict":"MAYBE","gaps":[]}'):
+            r = parse_evidence_audit_verdict(bad)
+            assert r.verdict == "PASS"
+            assert r.gaps == ()
+            assert r.parse_ok is False
+
+        unproved = json.dumps(
+            {
+                "verdict": "REPAIR",
+                "gaps": [
+                    {
+                        "requirement": "Check",
+                        "status": "CONTRADICTED",
+                        "evidence": "short",
+                        "target": "a.txt",
+                        "check": "read a.txt",
+                    }
+                ],
+            }
+        )
+        r_unproved = parse_evidence_audit_verdict(unproved)
+        assert r_unproved.verdict == "PASS"
+        assert r_unproved.gaps == ()
+        assert r_unproved.parse_ok is True
+        assert r_unproved.raw_verdict == "REPAIR"
+
+    def test_extracts_verdict_json_after_preamble_braces_and_aligns_raster_exts(self) -> None:
+        from local_operator.harness.completion_gate import (
+            VISUAL_INSPECTION_RASTER_EXTENSIONS,
+            parse_evidence_audit_verdict,
+        )
+
+        verdict_obj = {
+            "verdict": "REPAIR",
+            "gaps": [
+                {
+                    "requirement": "Fix slide 3 title",
+                    "status": "CONTRADICTED",
+                    "evidence": "Read output shows old title 'Q3' instead of 'Q4'.",
+                    "target": "deck.pptx",
+                    "check": "read deck.pptx slide 3",
+                }
+            ],
+        }
+        verdict_json = json.dumps(verdict_obj)
+
+        # Non-JSON {deck.pptx} in preamble prose must NOT drop the following verdict JSON.
+        res_preamble = parse_evidence_audit_verdict(f"Auditing {{deck.pptx}}:\n{verdict_json}")
+        assert res_preamble.parse_ok is True
+        assert res_preamble.verdict == "REPAIR"
+        assert len(res_preamble.gaps) == 1
+        assert res_preamble.gaps[0].target == "deck.pptx"
+
+        # Earlier valid JSON dict lacking "verdict" must NOT shadow the verdict dict.
+        res_meta = parse_evidence_audit_verdict(f'Context {{"file":"deck.pptx"}}\n{verdict_json}')
+        assert res_meta.parse_ok is True
+        assert res_meta.verdict == "REPAIR"
+        assert len(res_meta.gaps) == 1
+
+        # Embedded fenced JSON after brace-bearing prose parses cleanly.
+        res_fenced = parse_evidence_audit_verdict(
+            f"Auditing {{deck.pptx}}:\n```json\n{verdict_json}\n```"
+        )
+        assert res_fenced.parse_ok is True
+        assert res_fenced.verdict == "REPAIR"
+
+        # Unclosed leading brace before valid verdict JSON still recovers cleanly.
+        res_unclosed = parse_evidence_audit_verdict(f"Note {{unclosed\n{verdict_json}")
+        assert res_unclosed.parse_ok is True
+        assert res_unclosed.verdict == "REPAIR"
+
+        # MINOR-2: raster extensions match sniff_image_file's exact parsed formats.
+        assert VISUAL_INSPECTION_RASTER_EXTENSIONS == frozenset(
+            {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        )
+
+    def test_stage1_prompt_stays_within_420_token_budget(self) -> None:
+        from local_operator.harness.completion_gate import build_evidence_audit_prompt
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        prompt = build_evidence_audit_prompt("", has_visual_surface=True, has_ask_tool=True)
+        assert len(enc.encode(prompt)) <= 420

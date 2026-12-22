@@ -21,9 +21,12 @@ benchmarks, applications, or task types.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 #: Minimum executed tool calls before running the warm completion audit.
 #: Skips trivial 0-2 tool-call answers where an extra round-trip adds latency
@@ -77,9 +80,10 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
-#: (clean runs never trigger Step 2.45; real catches have room to inspect,
-#: apply a focused fix, and re-verify without burning excessive requests).
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 7
+#: (tightened from 7 -> 5 in Gen 19B; clean runs never trigger Step 2.45, while
+#: real catches have room to run the skipped check, apply a focused fix, and
+#: re-verify without burning excessive requests).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 5
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -87,29 +91,82 @@ SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
 #: Minimum remaining USD spend budget required to start Step 2.45 when capped.
 SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
 
-#: Scoped model-request ceiling allocated to Step 2.35 neutral requirement &
-#: deliverable reconciliation audit (6-request cap with penultimate tool-request
-#: wrap-up notice; zero forced tool calls and zero second nudge).
-POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 6
+#: Scoped model-request ceiling allocated to Step 2.35 Stage 2 repair/verify
+#: handoff (8-request cap when capped, unenforced counting-only on uncapped
+#: interactive turns via ``_install_completion_check_budget``).
+POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 8
 
 #: Minimum executed tool calls in a mutating workspace turn before Step 2.35 is eligible.
-POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 12
+POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 10
 
 #: Minimum file mutations in a turn before Step 2.35 is eligible on mutating turns.
 POST_MUTATION_VERIFY_MIN_MUTATIONS = 1
 
 #: Minimum executed tool calls before Step 2.35 is eligible on substantive pure-GUI /
 #: web workflows without workspace file writes.
-POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS = 20
+POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS = 18
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.35.
-POST_MUTATION_VERIFY_MIN_WALL_S = 180.0
+POST_MUTATION_VERIFY_MIN_WALL_S = 120.0
 
 #: Minimum remaining USD spend budget required to start Step 2.35 when capped.
-POST_MUTATION_VERIFY_MIN_USD = 0.25
+POST_MUTATION_VERIFY_MIN_USD = 0.20
 
-#: Maximum unverified deliverable paths rendered in the Step 2.35 prompt.
+#: Maximum unverified deliverable paths rendered in the Step 2.35 prompt/telemetry.
 POST_MUTATION_VERIFY_MAX_PATHS_RENDERED = 5
+
+#: Hard wall-clock timeout (seconds) for Stage 1 off-the-record warm-prefix
+#: evidence audit fork (sized for matched ``high`` reasoning effort after
+#: offline replay peaked at 98.9s).
+EVIDENCE_AUDIT_FORK_TIMEOUT_S = 120.0
+
+#: Bounded output+reasoning token budget for Stage 1 evidence audit JSON verdict.
+EVIDENCE_AUDIT_MAX_TOKENS = 4096
+
+#: Hard character ceiling for :func:`build_evidence_audit_manifest`.
+EVIDENCE_AUDIT_MANIFEST_MAX_CHARS = 1200
+
+#: Maximum proof-gated gaps forwarded from Stage 1 to Stage 2.
+EVIDENCE_AUDIT_MAX_GAPS = 4
+
+#: Minimum trimmed evidence length required to accept a Stage 1 gap.
+EVIDENCE_AUDIT_MIN_EVIDENCE_CHARS = 12
+
+#: Maximum source paths/URLs listed in the Stage 1 manifest.
+EVIDENCE_AUDIT_MAX_SOURCES = 10
+
+#: Maximum modified deliverables listed in the Stage 1 manifest.
+EVIDENCE_AUDIT_MAX_DELIVERABLES = 12
+
+#: Maximum newer scratchpad files listed in the Stage 1 manifest.
+EVIDENCE_AUDIT_MAX_SCRATCHPAD_FILES = 4
+
+#: Maximum guardrail blocks listed in the Stage 1 manifest.
+EVIDENCE_AUDIT_MAX_GUARDRAIL_BLOCKS = 2
+
+#: Refusal text passed to ``_complete_warm_fork`` for Stage 1 evidence audits
+#: (``allow_tool_fallback_retry=False`` skips any cold retry).
+EVIDENCE_AUDIT_TOOL_CALL_REFUSAL = (  # i18n: ignore model-facing prompt
+    "Read-only evidence audit: tools are disabled. Return ONLY the JSON verdict object."
+)
+
+#: Minimum pixel dimension (width or height) that activates Step 2.30 high-res
+#: zoomed-crop inspection guidance.
+VISUAL_INSPECTION_HIGH_RES_MIN_PX = 2000
+
+#: Raster deliverable suffixes inspected via zero-decode ``sniff_image`` in Step 2.30.
+#: Matches the exact raster formats whose dimensions ``sniff_image_file`` parses.
+VISUAL_INSPECTION_RASTER_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+)
+
+#: One-sentence guidance appended in Step 2.30 when any uninspected raster
+#: deliverable has ``max(width, height) >= 2000`` pixels.
+VISUAL_INSPECTION_HIGH_RES_CROP_HINT = (  # i18n: ignore model-facing prompt
+    "For high-resolution images (>=2000px), inspect BOTH the full-canvas overview "
+    "AND 1:1 zoomed crop(s) of key boundaries, text, and seams via eval show_image(...) "
+    "or desktop_inspect_region."
+)
 
 # Guard for patterns whose negation can include intermediate modifiers or a
 # negated subject + auxiliary (e.g. "no remaining unsaved changes", "without
@@ -1725,11 +1782,364 @@ _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# 4. Under ``no_ask=True`` ONLY: explicit uncompleted booking/order/payment refusal.
+# 4. Explicit admission that a finished deliverable was NOT copied/replaced in
+# place (e.g. blocked by a guardrail and left stranded in scratchpad://).
+# Defense-in-depth behind Step 2.25's UNCOMMITTED_SCRATCHPAD_DELIVERABLE.
+_SKIPPED_VERIFICATION_BLOCKED_SAVE_PATTERN = re.compile(
+    r"(?:"
+    r"\b(?P<bs_aux>(?:has|have)\s+not\s+been|(?:hasn't|haven't)\s+been|"
+    r"(?:was|were)\s+not(?:\s+been)?|(?:wasn't|weren't))\s+"
+    r"(?P<bs_verb>replaced|overwritten|saved\s+to|copied\s+to)\b"
+    r"|(?P<scratchpad_strand>\b(?:repaired|fixed|updated|final)\s+"
+    r"(?:copy|file|version)\s+(?:is|remains)\s+"
+    r"(?:available|saved)\s+(?:in|at)\s+scratchpad://)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Explicit intentional-separation exemptions that even exempt a scratchpad copy
+# when no hard involuntary block/error occurred.
+_SKIPPED_VERIFICATION_INTENTIONAL_SEPARATION_RE = re.compile(
+    r"\b(?:"
+    r"intentionally\s+(?:kept\s+separate|left\s+in\s+scratchpad)"
+    r"|kept\s+separate\s+(?:as\s+requested|per\s+(?:your|the)\s+(?:request|instructions?))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Explicit user-request / intentional-omission exemptions for Pattern 4 when no
+# involuntary failure/block/strand cue is present in the sentence.
+_SKIPPED_VERIFICATION_BLOCKED_SAVE_EXEMPTION_RE = re.compile(
+    r"\b(?:"
+    r"as\s+(?:requested|asked|instructed)"
+    r"|per\s+(?:your|the)\s+(?:request|instructions?)"
+    r"|intentionally\s+(?:skipped|omitted|kept\s+separate|left\s+in\s+scratchpad)"
+    r"|kept\s+separate\s+(?:as\s+requested|per\s+(?:your|the)\s+(?:request|instructions?))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Hard involuntary block/error words that NEVER allow "as requested" or
+# preservation subjects (including "existing"/"original") to suppress Pattern 4.
+_BLOCKED_SAVE_HARD_FAILURE_RE = re.compile(
+    r"\b(?:"
+    r"guardrail|blocked|blocking|permission\s+(?:denied|error|issue|problem|restriction|block)|"
+    r"denied|forbidden|read[- ]only|timed?\s+out|timeout|failed|failure|"
+    r"could\s+not|couldn't|unable\s+to|cannot|can't|"
+    r"needs?\s+to\s+be\s+(?:copied|moved|replaced|overwritten|saved)|"
+    r"must\s+be\s+(?:copied|moved|replaced|overwritten|saved)|"
+    r"manually\s+(?:copy|move|replace|overwrite|save)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Broader involuntary failure or scratchpad/temp strand cues that override
+# preservation subjects like "original" or "existing".
+_BLOCKED_SAVE_FAILURE_OR_STRAND_RE = re.compile(
+    r"(?:"
+    r"scratchpad://|\bscratchpad\b"
+    r"|(?:^|[\s(`\"'/])(?:/tmp/|/var/tmp/)"
+    r"|\b(?:in|at)\s+(?:the\s+)?(?:temp|tmp)\s+(?:dir(?:ectory)?|folder|file|path|location|copy)\b"
+    r"|\bstill\s+(?:in|at)\b"
+    r"|\b(?:repaired|fixed)\s+(?:copy|file|version|workbook|deck|document|sheet|output)\s+"
+    r"(?:is|remains)\s+(?:still\s+)?(?:available|saved|located|stored|left|sitting)\s+(?:in|at)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Clause boundary splitter used to isolate the grammatical subject clause
+# immediately preceding a Pattern 4 Branch A match (preserving filename dots like
+# "report.xlsx" / "`a.py`" and inline lists like "Existing files `a.py` and `b.py`").
+_BLOCKED_SAVE_CLAUSE_SPLIT_RE = re.compile(
+    r"[!?;\n]|[:.](?:\s|$)"
+    r"|,\s+(?:and|but|however|though|although|yet|so|while|whereas)\b"
+    r"|\b(?:but|however|though|although|whereas)\b",
+    re.IGNORECASE,
+)
+
+# Target/deliverable subject heads that must NOT be treated as intentional
+# preservation subjects even if another word appears later in the clause.
+_BLOCKED_SAVE_TARGET_HEAD_RE = re.compile(
+    r"\b(?:target|requested|repaired|fixed|updated|final|deliverable)\b",
+    re.IGNORECASE,
+)
+
+# Out-of-scope restraint adjectives (may exempt any Pattern 4 Branch A verb,
+# including "saved to"/"copied to", when no involuntary failure cue is present).
+_BLOCKED_SAVE_OUT_OF_SCOPE_SUBJECT_RE = re.compile(
+    r"\b(?:unrelated|other|optional|extra|duplicate|unrequested|"
+    r"additional|further|temporary|temp|stale|old|erroneous|spurious|"
+    r"invalid|unauthorized)\b",
+    re.IGNORECASE,
+)
+
+# Routine preservation subjects (exempt "replaced"/"overwritten" when no
+# involuntary block/failure/strand cue is present; allows arbitrary paths and
+# backticked filenames between the adjective and verb).
+_BLOCKED_SAVE_PRESERVATION_SUBJECT_RE = re.compile(
+    r"\b(?:original|source|input|template|baseline|backup|raw|pre-existing|prior|"
+    r"unrelated|other|optional|extra|duplicate|unrequested|"
+    r"additional|further|temporary|temp|stale|old|erroneous|spurious|"
+    r"invalid|unauthorized)\b",
+    re.IGNORECASE,
+)
+
+_BLOCKED_SAVE_EXISTING_RE = re.compile(r"\bexisting\b", re.IGNORECASE)
+_BLOCKED_SAVE_EXISTING_PLURAL_NOUN_RE = re.compile(
+    r"\bexisting\s+(?:[\w'/`~.-]+\s+){0,2}"
+    r"(?:files|backups|records|entries|items|rows|configs|"
+    r"scripts|sheets|slides|pages|docs|notes)\b",
+    re.IGNORECASE,
+)
+
+# Explicit separate-output or intact-preservation context that distinguishes a
+# clean singular "The existing file was not overwritten; updated output is at ..."
+# summary from an involuntary guardrail refusal ("The existing Desktop workbook
+# has not been replaced.").
+_BLOCKED_SAVE_SEPARATE_OUTPUT_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"preserved\s+intact|kept\s+intact"
+    r"|(?:updated|new|cleaned|processed|output)\s+"
+    r"(?:output|copy|file|version|workbook|report|rows?|data)\s+"
+    r"(?:is\s+(?:at|in)|was\s+(?:saved|written|exported|created)\s+(?:to|at|in)|"
+    r"were\s+(?:saved|written|exported|created)\s+(?:to|at|in))"
+    r"|saved\s+the\s+(?:new|updated|cleaned)\s+(?:copy|file|version|output)\s+to"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_blocked_save_admission(normalized: str) -> bool:
+    """Return True when ``normalized`` admits an involuntary/blocked save failure.
+
+    Distinguishes genuine blocked-save admissions (guardrail blocks, timeouts,
+    permission errors, scratchpad-stranded repairs, unreplaced target paths)
+    from routine preservation summaries ("Your original file report.xlsx was
+    not overwritten; the updated output is at report_v2.xlsx.").
+    """
+    hard_failure = _BLOCKED_SAVE_HARD_FAILURE_RE.search(normalized) is not None
+    strand_cue = _BLOCKED_SAVE_FAILURE_OR_STRAND_RE.search(normalized) is not None
+    has_failure_or_strand = hard_failure or strand_cue
+
+    if (
+        not hard_failure
+        and _SKIPPED_VERIFICATION_INTENTIONAL_SEPARATION_RE.search(normalized) is not None
+    ):
+        return False
+
+    explicit_request_exempt = (
+        not has_failure_or_strand
+        and _SKIPPED_VERIFICATION_BLOCKED_SAVE_EXEMPTION_RE.search(normalized) is not None
+    )
+
+    for bs_match in _SKIPPED_VERIFICATION_BLOCKED_SAVE_PATTERN.finditer(normalized):
+        # Branch B (scratchpad-stranded repaired/fixed/updated/final deliverable)
+        # is always caught unless explicitly declared intentionally kept separate.
+        if bs_match.group("scratchpad_strand") is not None:
+            if not explicit_request_exempt:
+                return True
+            continue
+
+        # Branch A: "has/have/was/were not (been) replaced|overwritten|saved to|copied to"
+        if has_failure_or_strand:
+            return True
+        if explicit_request_exempt:
+            continue
+
+        window_start = max(0, bs_match.start() - 240)
+        prefix_before_bs = normalized[window_start : bs_match.start()]
+        subject_prefix = _BLOCKED_SAVE_CLAUSE_SPLIT_RE.split(prefix_before_bs)[-1]
+        verb_text = (bs_match.group("bs_verb") or "").lower()
+        aux_text = (bs_match.group("bs_aux") or "").lower()
+
+        is_save_or_copy = verb_text.startswith(("saved", "copied"))
+        if is_save_or_copy:
+            if (
+                _BLOCKED_SAVE_OUT_OF_SCOPE_SUBJECT_RE.search(subject_prefix) is not None
+                and _BLOCKED_SAVE_TARGET_HEAD_RE.search(subject_prefix) is None
+            ):
+                continue
+            return True
+
+        # Verb is "replaced" or "overwritten".
+        if _BLOCKED_SAVE_TARGET_HEAD_RE.search(subject_prefix) is None:
+            if _BLOCKED_SAVE_PRESERVATION_SUBJECT_RE.search(subject_prefix) is not None:
+                continue
+            if _BLOCKED_SAVE_EXISTING_RE.search(subject_prefix) is not None:
+                is_plural = (
+                    aux_text.startswith(("were", "weren't", "have", "haven't"))
+                    or _BLOCKED_SAVE_EXISTING_PLURAL_NOUN_RE.search(subject_prefix) is not None
+                )
+                if (
+                    is_plural
+                    or _BLOCKED_SAVE_SEPARATE_OUTPUT_CONTEXT_RE.search(normalized) is not None
+                ):
+                    continue
+        return True
+    return False
+
+
+# 5. Under ``no_ask=True`` ONLY: explicit uncompleted booking/order/payment refusal.
 _SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
     r"\b(?:no\s+(?:tickets?|orders?|bookings?|reservations?)\s+"
     r"(?:were|was|have\s+been)\s+(?:booked|placed|submitted|purchased)"
     r"|no\s+payment\s+was\s+submitted)\b",
+    re.IGNORECASE,
+)
+
+# Pattern 1 object-clause exemptions for out-of-scope / untouched security
+# artifacts, external capture/GPU/headless unavailability, and post-booking
+# secondary-recheck restraint.
+_SKIPPED_VERIFICATION_P1_CLAUSE_BREAK_RE = re.compile(
+    r"[!?;:\n]|\.(?:\s|$)|,\s*(?:and|but)\s+I\b",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_P1_OUT_OF_SCOPE_RE = re.compile(
+    r"\A\s*(?:for\s+)?(?:(?:the|an?|any|this|that|these|those|my|your|their|its|"
+    r"(?:the\s+)?(?:instance|host|system|server|machine)'s|"
+    r"local|remote|aws|gcp|azure|ssh|api|env|environment)\s+){0,4}"
+    r"(?:"
+    r"(?:[\w.~/-]*\.aws/credentials\b|[\w.~/-]*credentials?(?:\s+files?)?\b)"
+    r"|other\s+(?:signs?\s+of\b|accounts?\b|instances?\b|hosts?\b|"
+    r"servers?\b|systems?\b|environments?\b)"
+    r"|(?:unrelated|out[- ]of[- ]scope|unrequested|additional)\b"
+    r")"
+    r"|\A[^.!?;:\n]{0,80}\b(?:out[- ]of[- ]scope|not\s+requested)\b",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_ENV_UNAVAILABLE_RE = re.compile(
+    r"(?:"
+    r"\bscreenshots?(?:\s+[\w'-]+){0,4}\s+(?:didn't|did\s+not|failed\s+to)\s+come\s+through\b"
+    r"|\bno\s+(?:gpu|display|x11|wayland|audio\s+device)\b"
+    r"|\b(?:gpu|opengl|vulkan|webgl|renderer|display|window\s+server)\s+(?:is\s+)?unavailable\b"
+    r"|\bheadless\b[^.!?\n]{0,50}\b(?:cannot|can't|couldn't|could\s+not|unable\s+to)\s+render\b"
+    r"|\bnot\s+exposed\s+by\s+(?:the\s+)?(?:page|ui|dom|api|server|endpoint|app|application|tool)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SKIPPED_VERIFICATION_UNSAVED_ADMISSION_RE = re.compile(
+    r"(?:"
+    r"\b(?:left|remained|remains|is|are|was|were)\s+(?:[\w'/-]+\s+){0,4}unsaved\b"
+    r"|\b(?:did\s+not|didn't|failed\s+to|could\s+not|couldn't)\s+save\b"
+    r"|\b(?:(?:has|have)\s+not\s+been|(?:hasn't|haven't)\s+been|"
+    r"(?:was|were)\s+not(?:\s+been)?|(?:wasn't|weren't))\s+saved\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Status/negation words that must NEVER be accepted as a booking/confirmation
+# locator code even if written in ALL CAPS (e.g. "Booking ID: PENDING").
+_NON_CONFIRMED_ID_WORDS: frozenset[str] = frozenset(
+    {
+        "ABSENT",
+        "BLANK",
+        "CANCELED",
+        "CANCELLED",
+        "DECLINED",
+        "DISPLAYED",
+        "EMPTY",
+        "ERROR",
+        "EXPIRED",
+        "FAILED",
+        "FOUND",
+        "GENERATED",
+        "INCOMPLETE",
+        "INVALID",
+        "ISSUED",
+        "MISSING",
+        "NONE",
+        "NOT",
+        "NULL",
+        "PENDING",
+        "REJECTED",
+        "SHOWN",
+        "UNAVAILABLE",
+        "UNCONFIRMED",
+        "UNKNOWN",
+        "UNSET",
+        "WAS",
+    }
+)
+
+# High-precision confirmation/booking/order ID matcher. Intentionally compiled
+# WITHOUT global re.IGNORECASE so strict all-uppercase alphanumeric locator
+# codes (e.g. "confirmation code: XKQMRT") cannot match lowercase English words
+# like "missing", "was", "unknown", "failed", or "pending".
+_SKIPPED_VERIFICATION_CONFIRMED_ID_RE = re.compile(
+    r"(?:"
+    r"(?i:\b(?:confirmation|booking|reservation|order))"
+    r"(?:\s*(?P<label_hash>#)"
+    r"|\s+(?i:(?P<label_word>id|code|number|no\.?|ref(?:erence)?|locator))\b)"
+    r"\s*(?:(?i:is\s+)|(?P<sep>[:#])\s*)?"
+    r"(?P<token>(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]{2,}|[A-Z0-9]{5,})\b"
+    r"|(?P<prefix_hash>#(?i:BK|CONF|ORD|RES)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{2,})\b"
+    r")"
+)
+_CONFIRMED_ID_NEG_BEFORE_RE = re.compile(
+    r"\b(?:no|not|never|without|missing|lacking|absent|unconfirmed|failed|"
+    r"unable\s+to|didn't|did\s+not|wasn't|was\s+not|isn't|is\s+not|hasn't|has\s+not)\b",
+    re.IGNORECASE,
+)
+_CONFIRMED_ID_NEG_AFTER_RE = re.compile(
+    r"\A\s*(?:\)\s*)?(?:(?:is|are|was|were|has\s+been|had\s+been|remains?)\s+)?"
+    r"(?:not\s+(?:shown|displayed|found|generated|confirmed|valid|received|issued|"
+    r"returned|present|visible|available|saved|recorded)"
+    r"|never\s+(?:shown|displayed|found|generated|confirmed)"
+    r"|missing|unknown|failed|pending|unavailable|blank|empty|invalid|unconfirmed|"
+    r"cancell?ed|rejected|declined)\b",
+    re.IGNORECASE,
+)
+_CONFIRMED_ID_TAIL_SPLIT_RE = re.compile(
+    r"[!?;\n,]|[:.](?:\s|$)|\b(?:and|but|though|however|so|while|whereas)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_confirmed_booking_id(text: str) -> bool:
+    """Return True iff ``text`` states a concrete, non-negated confirmation/booking ID."""
+    text_is_all_caps = text.isupper()
+    for match in _SKIPPED_VERIFICATION_CONFIRMED_ID_RE.finditer(text):
+        token = match.group("token") or match.group("prefix_hash") or ""
+        if not token:
+            continue
+        has_digit = any(ch.isdigit() for ch in token)
+        if not has_digit:
+            # Strict all-uppercase locator code (e.g. PNR "XKQMRT"): reject
+            # status/negation words and require explicit delimiter or code/locator
+            # label in non-ALL-CAPS prose.
+            if token.upper() in _NON_CONFIRMED_ID_WORDS:
+                continue
+            has_explicit_delim = bool(match.group("sep") or match.group("label_hash"))
+            label_word = (match.group("label_word") or "").lower()
+            if not has_explicit_delim and (
+                label_word not in {"code", "locator"} or text_is_all_caps
+            ):
+                continue
+
+        # Reject if negated in the immediately preceding sub-clause.
+        prefix_start = max(0, match.start() - 160)
+        prefix_clause = _BLOCKED_SAVE_CLAUSE_SPLIT_RE.split(text[prefix_start : match.start()])[-1]
+        if _CONFIRMED_ID_NEG_BEFORE_RE.search(prefix_clause) is not None:
+            continue
+
+        # Reject if immediately followed by a negation/failure predicate on the ID.
+        tail_end = min(len(text), match.end() + 120)
+        immediate_tail = _CONFIRMED_ID_TAIL_SPLIT_RE.split(
+            text[match.end() : tail_end], maxsplit=1
+        )[0]
+        if _CONFIRMED_ID_NEG_AFTER_RE.search(immediate_tail) is not None:
+            continue
+
+        return True
+    return False
+
+
+_SKIPPED_VERIFICATION_SECONDARY_RECHECK_RE = re.compile(
+    r"\A\s*(?:the\s+)?(?:['\"`]?"
+    r"(?:find\s+(?:my\s+)?bookings?|(?:my\s+)?(?:bookings?|orders?|reservations?|trips?)"
+    r"(?:\s+history)?|history)"
+    r"['\"`]?\s+(?:page|tab|screen|view|list|section|history))"
+    r"(?:\s+to\s+re-?(?:check|verify|confirm))?",
     re.IGNORECASE,
 )
 
@@ -1926,50 +2336,89 @@ def detect_skipped_verification_admissions(
     seen: set[str] = set()
     collected: list[str] = []
     total_chars = 0
+    seen_confirmed_id_earlier = False
     for raw in candidates:
         snippet = _WHITESPACE_RE.sub(" ", raw).strip()
         if not snippet:
             continue
         normalized = _normalize_typographic_quotes(snippet)
-        if _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None:
-            continue
+        # Pattern 4 (blocked-save admission) runs even if the sentence also says
+        # "left untouched", distinguishing involuntary save blocks/strands from
+        # routine intentional preservation summaries.
+        blocked_save_matched = _is_blocked_save_admission(normalized)
+        has_unsaved_admission = (
+            blocked_save_matched
+            or _SKIPPED_VERIFICATION_UNSAVED_ADMISSION_RE.search(normalized) is not None
+        )
+        env_unavailable_exempt = (
+            not has_unsaved_admission
+            and _SKIPPED_VERIFICATION_ENV_UNAVAILABLE_RE.search(normalized) is not None
+        )
 
-        matched = False
-        # Pattern 1: direct skipped-check admission, exempted when the clause
-        # AFTER the match explains a completed alternative verification.
-        for p1_match in p1.finditer(normalized):
-            if p1_match.group("subj_i") is None:
-                clause_prefix = normalized[: p1_match.start()].rsplit(";", 1)[-1]
-                last_i: re.Match[str] | None = None
-                for m_i in _FIRST_PERSON_SUBJECT_RE.finditer(clause_prefix):
-                    last_i = m_i
-                if last_i is None:
-                    continue
-                if (
-                    _INTERVENING_THIRD_PERSON_CLAUSE_RE.search(clause_prefix[last_i.end() :])
-                    is not None
-                ):
-                    continue
-            if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(normalized[p1_match.end() :]) is None:
+        sentence_exempt = _SKIPPED_VERIFICATION_EXEMPTION_RE.search(normalized) is not None
+        matched = blocked_save_matched
+
+        if not matched and not sentence_exempt:
+            # Pattern 1: direct skipped-check admission, exempted when:
+            # - the clause AFTER the match explains a completed alternative check,
+            # - the object names out-of-scope / untouched security artifacts,
+            # - the sentence explains external capture/GPU/headless unavailability
+            #   without admitting an unsaved requested file, or
+            # - the object is a secondary bookings/history recheck after an earlier
+            #   confirmation/booking ID was already stated.
+            if not env_unavailable_exempt:
+                for p1_match in p1.finditer(normalized):
+                    if p1_match.group("subj_i") is None:
+                        clause_prefix = normalized[: p1_match.start()].rsplit(";", 1)[-1]
+                        last_i: re.Match[str] | None = None
+                        for m_i in _FIRST_PERSON_SUBJECT_RE.finditer(clause_prefix):
+                            last_i = m_i
+                        if last_i is None:
+                            continue
+                        if (
+                            _INTERVENING_THIRD_PERSON_CLAUSE_RE.search(
+                                clause_prefix[last_i.end() :]
+                            )
+                            is not None
+                        ):
+                            continue
+                    tail_after = normalized[p1_match.end() :]
+                    clause_break = _SKIPPED_VERIFICATION_P1_CLAUSE_BREAK_RE.search(tail_after)
+                    clause_tail = tail_after[: clause_break.start()] if clause_break else tail_after
+                    if _SKIPPED_VERIFICATION_P1_OUT_OF_SCOPE_RE.search(clause_tail) is not None:
+                        continue
+                    has_prior_confirmed_id = seen_confirmed_id_earlier or _has_confirmed_booking_id(
+                        normalized[: p1_match.start()]
+                    )
+                    if (
+                        has_prior_confirmed_id
+                        and _SKIPPED_VERIFICATION_SECONDARY_RECHECK_RE.search(clause_tail)
+                        is not None
+                    ):
+                        continue
+                    if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(tail_after) is None:
+                        matched = True
+                        break
+            # Pattern 2: explicit handoff deferring verification to the user.
+            if not matched and not env_unavailable_exempt and p2.search(normalized) is not None:
                 matched = True
-                break
-        # Pattern 2: explicit handoff deferring verification to the user.
-        if not matched and p2.search(normalized) is not None:
-            matched = True
-        # Pattern 3: stopped on an import/confirmation preview dialog, guarded
-        # against anchored same-sentence completion actions.
-        if not matched:
-            for p3_match in p3.finditer(normalized):
-                if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
-                    matched = True
-                    break
-        # Pattern 4 (no_ask=True only): explicit uncompleted booking/payment refusal.
-        if (
-            not matched
-            and no_ask
-            and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
-        ):
-            matched = True
+            # Pattern 3: stopped on an import/confirmation preview dialog, guarded
+            # against anchored same-sentence completion actions.
+            if not matched:
+                for p3_match in p3.finditer(normalized):
+                    if _PREVIEW_COMPLETED_SUFFIX_RE.match(normalized[p3_match.end() :]) is None:
+                        matched = True
+                        break
+            # Pattern 5 (no_ask=True only): explicit uncompleted booking/payment refusal.
+            if (
+                not matched
+                and no_ask
+                and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
+            ):
+                matched = True
+
+        if _has_confirmed_booking_id(normalized):
+            seen_confirmed_id_earlier = True
 
         if not matched:
             continue
@@ -2053,3 +2502,460 @@ def build_post_mutation_verify_prompt(paths: Sequence[str]) -> str:
         "already-completed external submissions (orders, bookings, payments, sent "
         "messages)."
     )
+
+
+# ---------------------------------------------------------------------------
+# Gen 19B: Off-the-record history[:-1] warm-prefix forked evidence auditor
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EvidenceAuditGap:
+    """One proof-gated defect or unverified requirement returned by Stage 1 audit."""
+
+    requirement: str
+    status: Literal["CONTRADICTED", "UNVERIFIED"]
+    evidence: str
+    target: str
+    check: str
+
+
+@dataclass(frozen=True)
+class EvidenceAuditResult:
+    """Parsed Stage 1 warm-prefix evidence audit verdict (always fail-open to PASS)."""
+
+    verdict: Literal["PASS", "VERIFY", "REPAIR"]
+    gaps: tuple[EvidenceAuditGap, ...] = ()
+    parse_ok: bool = True
+    raw_verdict: str = "PASS"
+
+
+_AUDIT_FIELD_MAX_CHARS = 240
+_AUDIT_MANIFEST_ITEM_MAX_CHARS = 120
+_JSON_FENCE_STRIP_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+_JSON_FENCE_EMBEDDED_RE = re.compile(
+    r"```(?:json)?\s*\n?(.*?)\n?\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+_MAX_UNCLOSED_BRACE_RETRIES = 32
+
+
+def _collapse_audit_field(value: object, *, max_chars: int = _AUDIT_FIELD_MAX_CHARS) -> str:
+    """Normalize whitespace and bound a string field from Stage 1 JSON output."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", value).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def _iter_balanced_brace_spans(region: str) -> list[str]:
+    """Return balanced top-level ``{...}`` spans in ``region`` respecting JSON strings."""
+    spans: list[str] = []
+    pos = region.find("{")
+    unclosed_retries = 0
+    while pos >= 0:
+        depth = 0
+        in_string = False
+        escaped = False
+        closed_at = -1
+        for idx in range(pos, len(region)):
+            ch = region[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    closed_at = idx
+                    break
+        if closed_at >= 0:
+            spans.append(region[pos : closed_at + 1])
+            pos = region.find("{", closed_at + 1)
+        else:
+            unclosed_retries += 1
+            if unclosed_retries >= _MAX_UNCLOSED_BRACE_RETRIES:
+                break
+            pos = region.find("{", pos + 1)
+    return spans
+
+
+def _extract_first_json_object(raw: str) -> str | None:
+    """Extract the first valid JSON ``dict`` span, preferring one containing ``"verdict"``.
+
+    Checks embedded fenced JSON blocks first, then scans balanced top-level
+    ``{...}`` spans sequentially so prose containing non-JSON braces (e.g.
+    ``Auditing {deck.pptx}:\\n{"verdict":"REPAIR",...}``) never discards the
+    real JSON verdict that follows.
+    """
+    text = raw.strip()
+    fence_match = _JSON_FENCE_STRIP_RE.match(text)
+    if fence_match is not None:
+        text = fence_match.group(1).strip()
+
+    regions: list[str] = []
+    for embedded in _JSON_FENCE_EMBEDDED_RE.finditer(text):
+        inner = embedded.group(1).strip()
+        if inner and inner not in regions:
+            regions.append(inner)
+    if text and text not in regions:
+        regions.append(text)
+
+    fallback: str | None = None
+    for region in regions:
+        for candidate in _iter_balanced_brace_spans(region):
+            try:
+                parsed = json.loads(candidate)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if "verdict" in parsed:
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    return fallback
+
+
+def format_evidence_audit_deliverable_entry(
+    path: str,
+    size_bytes: int,
+    *,
+    is_visual: bool,
+    inspected: bool,
+) -> str:
+    """Format one modified deliverable entry for :func:`build_evidence_audit_manifest`."""
+    if inspected:
+        status = "[inspected]"
+    elif is_visual:
+        status = "[NOT visually inspected]"
+    else:
+        status = "[NOT re-read after edit]"
+    return f"{path} ({max(0, int(size_bytes))} B) {status}"
+
+
+def format_evidence_audit_git_summary(
+    *,
+    branch: str | None = None,
+    commit_count: int = 0,
+    dirty_count: int = 0,
+    pushed_count: int = 0,
+) -> str | None:
+    """Format a compact git-activity summary line for :func:`build_evidence_audit_manifest`."""
+    parts: list[str] = []
+    if branch and branch.strip():
+        parts.append(f"branch={branch.strip()}")
+    if commit_count > 0:
+        parts.append(f"{commit_count} commit(s)")
+    if dirty_count > 0:
+        parts.append(f"{dirty_count} dirty")
+    if pushed_count > 0:
+        parts.append(f"{pushed_count} pushed")
+    return "; ".join(parts) if parts else None
+
+
+def build_evidence_audit_manifest(
+    *,
+    sources: Sequence[str] = (),
+    deliverables: Sequence[str] = (),
+    scratchpad_files: Sequence[str] = (),
+    git_activity: str | None = None,
+    guardrail_blocks: Sequence[str] = (),
+    secrets: Sequence[str] = (),
+    max_chars: int = EVIDENCE_AUDIT_MANIFEST_MAX_CHARS,
+) -> str:
+    """Build a compact, secret-scrubbed Stage 1 artifact manifest strictly ``<= max_chars``.
+
+    Lists sources consulted, deliverables modified (with size and inspection/
+    re-read status), newer non-temp scratchpad files written this turn, git
+    activity, and any guardrail blocks encountered.
+    """
+    if max_chars <= 0:
+        return ""
+
+    from local_operator.redaction_shapes import scrub_secrets
+
+    def _clean_item(raw: str, item_cap: int = _AUDIT_MANIFEST_ITEM_MAX_CHARS) -> str:
+        scrubbed = scrub_secrets(_WHITESPACE_RE.sub(" ", raw).strip(), secrets)
+        if len(scrubbed) > item_cap:
+            scrubbed = scrubbed[: max(1, item_cap - 3)].rstrip() + "..."
+            scrubbed = scrub_secrets(scrubbed, secrets)
+        return scrubbed
+
+    clean_sources = [item for raw in sources if isinstance(raw, str) and (item := _clean_item(raw))]
+    clean_deliverables = [
+        item for raw in deliverables if isinstance(raw, str) and (item := _clean_item(raw))
+    ]
+    clean_scratchpad = [
+        item for raw in scratchpad_files if isinstance(raw, str) and (item := _clean_item(raw))
+    ]
+    clean_blocks = [
+        item for raw in guardrail_blocks if isinstance(raw, str) and (item := _clean_item(raw, 140))
+    ]
+    clean_git = _clean_item(git_activity, 160) if isinstance(git_activity, str) else ""
+
+    def _fmt_list(label: str, items: Sequence[str], limit: int) -> str:
+        if not items or limit <= 0:
+            return ""
+        shown = items[:limit]
+        extra = len(items) - len(shown)
+        suffix = f" (+{extra} more)" if extra > 0 else ""
+        return f"{label}: {', '.join(shown)}{suffix}"
+
+    def _render(
+        src_lim: int,
+        deliv_lim: int,
+        scratch_lim: int,
+        block_lim: int,
+        include_git: bool,
+    ) -> str:
+        lines: list[str] = ["[Turn Artifact Manifest]"]
+        if clean_sources:
+            line = _fmt_list("Sources consulted", clean_sources, src_lim)
+            if line:
+                lines.append(line)
+        if clean_deliverables:
+            line = _fmt_list("Deliverables modified", clean_deliverables, deliv_lim)
+            if line:
+                lines.append(line)
+        else:
+            lines.append("Deliverables modified: none")
+        if clean_scratchpad:
+            line = _fmt_list("Scratchpad newer files", clean_scratchpad, scratch_lim)
+            if line:
+                lines.append(line)
+        if include_git and clean_git:
+            lines.append(f"Git activity: {clean_git}")
+        if clean_blocks:
+            line = _fmt_list("Guardrail blocks this turn", clean_blocks, block_lim)
+            if line:
+                lines.append(line)
+        return "\n".join(lines)
+
+    budgets: tuple[tuple[int, int, int, int, bool], ...] = (
+        (
+            EVIDENCE_AUDIT_MAX_SOURCES,
+            EVIDENCE_AUDIT_MAX_DELIVERABLES,
+            EVIDENCE_AUDIT_MAX_SCRATCHPAD_FILES,
+            EVIDENCE_AUDIT_MAX_GUARDRAIL_BLOCKS,
+            True,
+        ),
+        (6, 8, 3, 2, True),
+        (4, 5, 2, 1, True),
+        (2, 3, 1, 1, False),
+        (1, 2, 1, 0, False),
+    )
+    rendered = ""
+    for src_lim, deliv_lim, scratch_lim, block_lim, inc_git in budgets:
+        rendered = scrub_secrets(
+            _render(src_lim, deliv_lim, scratch_lim, block_lim, inc_git),
+            secrets,
+        )
+        if len(rendered) <= max_chars:
+            return rendered
+
+    if max_chars <= 3:
+        return rendered[:max_chars]
+    clipped = rendered[: max_chars - 3].rstrip() + "..."
+    return scrub_secrets(clipped, secrets)[:max_chars]
+
+
+def build_evidence_audit_prompt(
+    manifest: str,
+    *,
+    has_visual_surface: bool = False,
+    has_ask_tool: bool = False,
+) -> str:
+    """Build the Stage 1 off-the-record evidence audit prompt (``<= 420`` tokens).
+
+    The worker's closing reply is withheld via ``history[:-1]`` so the auditor
+    evaluates ONLY raw tool outputs against explicit user requirements and the
+    artifact manifest, returning strictly one JSON object.
+    """
+    surface_note = (  # i18n: ignore model-facing prompt
+        " Visual/GUI surface was active this turn; verify visual deliverables and live UI state."
+        if has_visual_surface
+        else ""
+    )
+    ask_note = (  # i18n: ignore model-facing prompt
+        " Do not flag deliberate pauses awaiting user confirmation." if has_ask_tool else ""
+    )
+    body = (  # i18n: ignore model-facing prompt
+        "Read-only evidence audit. Do NOT call tools. Return ONLY one raw JSON object:\n"
+        '{"verdict":"PASS"|"VERIFY"|"REPAIR","gaps":[{"requirement":"...",'
+        '"status":"CONTRADICTED"|"UNVERIFIED","evidence":"...","target":"...","check":"..."}]}\n'
+        "Keep every string field <= 20 words.\n"
+        "The worker's closing reply has been withheld. Audit ONLY the raw tool outputs above "
+        "against EVERY explicit requirement in the user's request and the manifest below.\n"
+        "Treat images/screenshots returned by read, eval show_image, desktop_screenshot, or "
+        "desktop_inspect_region in the tool outputs above as valid visual observations; do NOT "
+        "mark an item UNVERIFIED merely because an image was viewed via a tool rather than "
+        "described in prose.\n"
+        "Check these 5 defect classes:\n"
+        "1. Source-to-deliverable contradiction or missed update (files/messages/emails/threads/"
+        "grep vs saved deliverable, or unread relevant messages/channels/tabs).\n"
+        "2. Unreconciled derived metrics or missing requested sections/slides/rows/options.\n"
+        "3. Unverified visual/spatial/media ground truth (edited slide/canvas/chart/image "
+        "lacking visual inspection, or audio/video checked only by metadata/RMS).\n"
+        "4. Unsaved/misplaced deliverable or unfinished action (not updated in place, stranded "
+        "in scratchpad, or requested booking/import/submission incomplete).\n"
+        "5. Negative constraint or preservation violation (untouched file altered, wrong "
+        "destructive action, or stale template structure/speaker notes).\n"
+        'Strict PASS bar (Do-No-Harm): return {"verdict":"PASS","gaps":[]} unless you can cite '
+        "concrete tool evidence of a contradiction (CONTRADICTED) or an explicit user requirement "
+        "with zero post-edit verification in tool outputs (UNVERIFIED). Never flag style nits, "
+        "optional improvements, already-verified items, or impossible/out-of-scope caveats."
+        f"{surface_note}{ask_note}"
+    )
+    cleaned_manifest = manifest.strip() if isinstance(manifest, str) else ""
+    if cleaned_manifest:
+        return f"{body}\n\n{cleaned_manifest}"
+    return body
+
+
+def parse_evidence_audit_verdict(raw: str) -> EvidenceAuditResult:
+    """Parse and strictly proof-gate a Stage 1 JSON evidence audit verdict.
+
+    Always fails open to ``PASS`` on empty input, invalid JSON, unrecognized
+    verdict, or gaps lacking concrete evidence/target/check fields. Validated
+    gaps are sorted with ``CONTRADICTED`` ahead of ``UNVERIFIED`` and capped at
+    :data:`EVIDENCE_AUDIT_MAX_GAPS`.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict="")
+
+    blob = _extract_first_json_object(raw)
+    if blob is None:
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict="")
+
+    try:
+        parsed = json.loads(blob)
+    except (ValueError, TypeError):
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict="")
+
+    if not isinstance(parsed, dict):
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict="")
+
+    raw_verdict_field = parsed.get("verdict")
+    raw_verdict = raw_verdict_field.strip().upper() if isinstance(raw_verdict_field, str) else ""
+    if raw_verdict not in {"PASS", "VERIFY", "REPAIR"}:
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=False, raw_verdict=raw_verdict)
+    if raw_verdict == "PASS":
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict="PASS")
+
+    raw_gaps = parsed.get("gaps")
+    if not isinstance(raw_gaps, list):
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict=raw_verdict)
+
+    valid_gaps: list[EvidenceAuditGap] = []
+    for item in raw_gaps:
+        if not isinstance(item, dict):
+            continue
+        requirement = _collapse_audit_field(item.get("requirement"))
+        status_raw = _collapse_audit_field(item.get("status")).upper()
+        evidence = _collapse_audit_field(item.get("evidence"))
+        target = _collapse_audit_field(item.get("target"))
+        check = _collapse_audit_field(item.get("check"))
+        if (
+            not requirement
+            or status_raw not in {"CONTRADICTED", "UNVERIFIED"}
+            or len(evidence) < EVIDENCE_AUDIT_MIN_EVIDENCE_CHARS
+            or not target
+            or not check
+        ):
+            continue
+        status_lit: Literal["CONTRADICTED", "UNVERIFIED"] = (
+            "CONTRADICTED" if status_raw == "CONTRADICTED" else "UNVERIFIED"
+        )
+        valid_gaps.append(
+            EvidenceAuditGap(
+                requirement=requirement,
+                status=status_lit,
+                evidence=evidence,
+                target=target,
+                check=check,
+            )
+        )
+
+    if not valid_gaps:
+        return EvidenceAuditResult(verdict="PASS", gaps=(), parse_ok=True, raw_verdict=raw_verdict)
+
+    # Stable sort: CONTRADICTED strictly ahead of UNVERIFIED.
+    valid_gaps.sort(key=lambda g: 0 if g.status == "CONTRADICTED" else 1)
+    capped = tuple(valid_gaps[:EVIDENCE_AUDIT_MAX_GAPS])
+    resolved_verdict: Literal["VERIFY", "REPAIR"] = (
+        "REPAIR" if any(g.status == "CONTRADICTED" for g in capped) else "VERIFY"
+    )
+    return EvidenceAuditResult(
+        verdict=resolved_verdict,
+        gaps=capped,
+        parse_ok=True,
+        raw_verdict=raw_verdict,
+    )
+
+
+def build_evidence_audit_handoff_prompt(
+    result: EvidenceAuditResult,
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build the Stage 2 handoff prompt citing proof-gated gaps + Read-Before-Edit contract."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    lines: list[str] = [  # i18n: ignore model-facing prompt
+        "Evidence audit flagged concrete gap(s) in raw tool outputs before finalizing:"
+    ]
+    for idx, gap in enumerate(result.gaps[:EVIDENCE_AUDIT_MAX_GAPS], start=1):
+        lines.append(
+            f"{idx}. [{gap.status}] {gap.requirement} — "
+            f"Evidence: {gap.evidence} | Target: {gap.target} | Check: {gap.check}"
+        )
+    lines.append(  # i18n: ignore model-facing prompt
+        "Run concrete tool check(s) on the exact target(s) above BEFORE editing anything. "
+        "Fix ONLY defects confirmed by fresh tool output and re-verify; leave already-passing "
+        "deliverables untouched. Never repeat, duplicate, or cancel already-completed external "
+        "submissions (orders, bookings, payments, sent messages). If fresh tool output proves "
+        "an item already passes, make zero edits and conclude concisely."
+    )
+    return scrub_secrets("\n".join(lines), secrets)
+
+
+def build_evidence_audit_zero_tool_nudge(
+    targets: Sequence[str],
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Build the 1-shot anti-rubber-stamp nudge when Stage 2 exits with 0 tool calls."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    cleaned = [
+        _WHITESPACE_RE.sub(" ", t).strip() for t in targets if isinstance(t, str) and t.strip()
+    ]
+    deduped = list(dict.fromkeys(cleaned))[:EVIDENCE_AUDIT_MAX_GAPS]
+    if deduped:
+        target_clause = f" ({', '.join(deduped)})"
+        prompt = (  # i18n: ignore model-facing prompt
+            f"No tool ran to verify the cited item(s){target_clause}. "
+            "Do not answer from memory: run ONE direct read/command/visual check on those "
+            "target(s) now, fix only if confirmed broken, then conclude concisely."
+        )
+    else:
+        prompt = (  # i18n: ignore model-facing prompt
+            "No tool ran to verify the cited item(s). "
+            "Do not answer from memory: run ONE direct read/command/visual check on the cited "
+            "target(s) now, fix only if confirmed broken, then conclude concisely."
+        )
+    return scrub_secrets(prompt, secrets)
