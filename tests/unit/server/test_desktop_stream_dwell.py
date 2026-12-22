@@ -584,3 +584,38 @@ async def test_an_open_past_the_cap_does_not_wait_for_the_victims_close(tmp_path
 
     await pool.close()
     assert not pool._retiring_bridges
+
+
+async def test_slow_closes_are_bounded(tmp_path, monkeypatch):
+    """Closing bridges sit outside the pool's cap, so they need a cap of their own."""
+    monkeypatch.setattr(
+        "local_operator.server.utils.desktop_sessions.RETIRING_BRIDGE_MAX", 2, raising=False
+    )
+    pool, _ids = await _pool_at_the_cap(tmp_path)
+    release = asyncio.Event()
+    for bridge in pool.bridges.values():
+
+        async def held(original: Any = bridge.close) -> None:
+            await release.wait()
+            await original()
+
+        bridge.close = held  # type: ignore[method-assign]
+
+    async def open_fresh() -> None:
+        async with pool.session(await pool.create(str(tmp_path))):
+            pass
+
+    # Up to the bound an open does not wait (the limit only ends a deadlock).
+    for _ in range(2):
+        await asyncio.wait_for(open_fresh(), timeout=30)
+    third = asyncio.create_task(open_fresh())
+    done, _ = await asyncio.wait({third}, timeout=1)
+    assert not done, "a third close was started without waiting for one to finish"
+    # A caller that gives up while it waits still returns the bridge it acquired.
+    third.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await third
+    assert [b.session_id for b in pool.bridges.values() if b.users] == []
+    release.set()
+    await asyncio.wait_for(open_fresh(), timeout=30)
+    await pool.close()

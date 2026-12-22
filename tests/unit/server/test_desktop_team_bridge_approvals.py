@@ -1035,6 +1035,41 @@ def test_a_card_answer_between_record_and_post_is_not_sent(world, monkeypatch) -
     assert _ask_status(world.root, COS, ask_a) == "answered"
 
 
+def test_a_card_deny_during_the_wake_cancel_beats_the_batch_approve(world, monkeypatch) -> None:
+    """Exit 8 again: cancelling another item's wake must not follow the re-check.
+
+    ``bmsg_a`` went out earlier and only its settle was lost, so this batch
+    settles it and cancels its deadline wake, which can wait on the wake lock.
+    ``bmsg_b`` is denied on its card meanwhile; the batch must not approve it.
+    """
+
+    from local_operator.asks import dismiss
+    from local_operator.team_bridge import approvals
+
+    _raise_ask(world.root, "bmsg_a")
+    with monkeypatch.context() as lost:
+        lost.setattr(approvals, "settle_ask", lambda *_: False)
+        assert _decide(world, _items(("bmsg_a", "approve"))).status_code == 200
+    ask_b = _raise_ask(world.root, "bmsg_b")
+    cancelled: list[str] = []
+
+    async def deny_meanwhile(_config_dir, _session_id, ask_id) -> None:
+        cancelled.append(ask_id)
+        _answer_on_card(world.root, "bmsg_b", ask_b, "deny")
+
+    monkeypatch.setattr(dismiss, "_cancel_deadline_wake", deny_meanwhile)
+    response = _decide(world, _items(("bmsg_a", "approve"), ("bmsg_b", "approve")))
+    assert response.status_code == 200, response.text
+    assert cancelled, "the card answer never landed, so this proves nothing"
+    # Only the first batch reached the hub.
+    assert _sent_pairs(world) == [("bmsg_a", "approved")]
+    by_id = {row["message_id"]: row for row in response.json()["result"]["results"]}
+    assert by_id["bmsg_a"]["ask_settled"] is True
+    assert by_id["bmsg_b"]["sent"] is False
+    assert by_id["bmsg_b"]["error"] == "answered_on_card"
+    assert _intent_states(world.root) == {"bmsg_a": "sent", "bmsg_b": "refused"}
+
+
 # --- S-2: the shim publishes no feed frame ------------------------------------
 
 

@@ -893,15 +893,37 @@ class SettingsApplier:
             return True, slot, slots, dropped
 
         state = self._state(session_id)
-        async with state.lock:
-            created, slot, slots, dropped = await asyncio.to_thread(record)
-        if not created:
-            return False, slot, slots
-        for gone in dropped:
-            self._emit(session_id, gone, None)
-        self._emit(session_id, kind, slot)
-        self._kick(session_id)
-        return True, slot, slots
+
+        def announce(outcome: tuple[bool, dict[str, Any], dict[str, Any], list[str]]) -> None:
+            created, slot, _slots, dropped = outcome
+            if not created:
+                return
+            for gone in dropped:
+                self._emit(session_id, gone, None)
+            self._emit(session_id, kind, slot)
+            self._kick(session_id)
+
+        def announce_abandoned(done: asyncio.Future[Any]) -> None:
+            if not done.cancelled() and done.exception() is None:
+                announce(done.result())
+
+        # THE WRITE OWNS THE LOCK UNTIL IT ENDS. A thread cannot be cancelled, so
+        # a caller cancelled mid-write under ``async with`` freed the lock while
+        # ``record`` still ran, and its older pick could then land over a newer
+        # accepted one. A pick that reached the disk is still announced and applied.
+        # Acquired HERE and not inside a task: a model pick and the effort pick sent
+        # right after it are applied as one attempt only while the second queues for
+        # the lock ahead of the worker the first one woke.
+        await state.lock.acquire()
+        writing = asyncio.ensure_future(asyncio.to_thread(record))
+        writing.add_done_callback(lambda _done: state.lock.release())
+        try:
+            outcome = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            writing.add_done_callback(announce_abandoned)
+            raise
+        announce(outcome)
+        return outcome[:3]
 
     async def dismiss(self, session_id: str, kind: str, generation: int) -> bool | None:
         """Remove slot ``kind``: ``True`` done, ``False`` generation moved, ``None`` absent.

@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1302,5 +1303,48 @@ async def test_a_pick_is_durable_before_its_202_and_racing_picks_keep_order(
         replayed, _, _ = await _submit(applier, "model", "x/y", newest["request_id"])
         assert replayed is False
     finally:
+        driver.gate.set()
+        await applier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_pick_cannot_land_over_a_newer_one(tmp_path, monkeypatch) -> None:
+    """The write runs in a thread, which goes on after its request is cancelled."""
+    _session(tmp_path)
+    driver = FakeDriver()
+    driver.gate = asyncio.Event()
+    applier = _applier(tmp_path, driver, FakeClock())
+    writing, release, written = threading.Event(), threading.Event(), threading.Event()
+    save = applier.store.save
+
+    def held_save(session_id: str, document: Any, **kwargs: Any) -> None:
+        if writing.is_set():
+            return save(session_id, document, **kwargs)
+        writing.set()
+        assert release.wait(30)
+        save(session_id, document, **kwargs)
+        written.set()
+
+    monkeypatch.setattr(applier.store, "save", held_save)
+    try:
+        older = asyncio.create_task(_submit(applier, "model", "a/old", "old"))
+        assert await asyncio.to_thread(writing.wait, 30)
+        older.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await older
+        newer = asyncio.create_task(_submit(applier, "model", "a/new", "new"))
+        # Long enough for an unguarded newer pick to be accepted out of order.
+        await asyncio.wait({newer}, timeout=1)
+        release.set()
+        created, slot, _ = await asyncio.wait_for(newer, 30)
+        assert await asyncio.to_thread(written.wait, 30)
+        assert created and slot["generation"] == 2
+        stored = applier.store.load(SID)
+        assert stored["slots"]["model"]["request_id"] == "new"
+        assert set(stored["seen"]) == {"old", "new"}
+        # The abandoned pick was recorded, so it was announced too, and first.
+        assert [f[2]["value"] for f in applier.frames if f[2]][:2] == ["a/old", "a/new"]
+    finally:
+        release.set()
         driver.gate.set()
         await applier.close()

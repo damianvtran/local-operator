@@ -214,7 +214,12 @@ def test_the_worker_rests_in_proportion_to_the_cpu_it_used(tmp_path, monkeypatch
 
     monkeypatch.setattr(worker, "scan_session", scan)
     monkeypatch.setattr(indexer.time, "thread_time", lambda: cpu)
-    monkeypatch.setattr(worker._stop, "wait", lambda timeout=None: bool(rests.append(timeout)))
+
+    def rest(timeout: float) -> bool:
+        rests.append(timeout)
+        return False
+
+    monkeypatch.setattr(worker._stop, "wait", rest)
 
     # A synchronous caller waits for the result, so it is never paced.
     assert worker.process_dirty(["a", "b", "c"]) == 3

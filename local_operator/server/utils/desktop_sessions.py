@@ -309,6 +309,12 @@ RESYNC_MARKER = "resync"
 MERGE_CAP_BYTES = 1 << 20
 SUBSCRIBER_COUNT = 32
 BRIDGE_COUNT = 64
+#: Evicted bridges that may still be closing before an open waits for one of them.
+#: They sit outside ``BRIDGE_COUNT``, so without a bound a client opening many
+#: conversations while closes are slow piles up facades with no limit. Real
+#: switching was never seen with more than one closing at a time (PR #5647 review,
+#: 12 concurrent switchers), so an ordinary open does not reach this.
+RETIRING_BRIDGE_MAX = 8
 #: How long a BACKGROUND read that would cold-build a bridge yields to an
 #: interactive ``/events`` open still building its first frame, before it runs
 #: anyway. See :meth:`DesktopSessions.hold_interactive_open` for the measurement.
@@ -13146,6 +13152,15 @@ class DesktopSessions:
 
         task.add_done_callback(settled)
 
+    async def _bound_retiring(self) -> None:
+        """Wait until at most ``RETIRING_BRIDGE_MAX`` evicted bridges are closing."""
+        while True:
+            closing = [task for task in self._retiring_bridges.values() if not task.done()]
+            if len(closing) <= RETIRING_BRIDGE_MAX:
+                return
+            # ``wait`` leaves the closes running if this caller is cancelled.
+            await asyncio.wait(closing, return_when=asyncio.FIRST_COMPLETED)
+
     async def _await_retired(self, session_id: str) -> None:
         """Wait until no evicted bridge of ``session_id`` is still closing."""
         while (task := self._retiring_bridges.get(session_id)) is not None:
@@ -14102,9 +14117,14 @@ class DesktopSessions:
                 # past the cap paid that before its first byte. The task is
                 # tracked, so the close still always happens and is still waited
                 # for by the two that need it: a reopen of the VICTIM
-                # (:meth:`_await_retired`) and the pool's own :meth:`close`.
+                # (:meth:`_await_retired`) and the pool's own :meth:`close`. Only
+                # when many are already closing does an open wait for one.
                 self._retire_bridge(evicted)
         try:
+            if evicted is not None:
+                # Inside this ``try``: a caller cancelled while it waits must still
+                # give back the bridge it has already acquired.
+                await self._bound_retiring()
             yield bridge
         finally:
             with CancelScope(shield=True):

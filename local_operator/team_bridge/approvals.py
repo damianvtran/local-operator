@@ -673,12 +673,27 @@ def _prepare_selection(
             result["error"] = "earlier_decision_unconfirmed"
             continue
         outgoing[item.message_id] = (ask, intent)
+    return results, outgoing, settled
 
-    # RE-CHECK THE FOLD BETWEEN RECORD AND POST (design (c), exit 8). A card
-    # answer can land after the per-item check above; if it did, its word
-    # stands and this item must not reach the hub. The row is refused so it
-    # never sits in the unsent pool either. The residual window (a card append
-    # landing after THIS check) is the race named in the module docstring.
+
+def _refuse_answered_on_card(
+    config_dir: Path,
+    intents: Any,
+    outgoing: dict[str, tuple[BridgeAsk, Any]],
+    results: Mapping[str, dict[str, Any]],
+) -> None:
+    """RE-CHECK THE FOLD BETWEEN RECORD AND POST (design (c), exit 8).
+
+    A card answer can land after :func:`_prepare_selection`'s per-item check; if
+    it did, its word stands and this item must not reach the hub, so it is
+    dropped from ``outgoing``. The row is refused so it never sits in the unsent
+    pool either. The residual window (a card append landing after THIS check) is
+    the race named in the module docstring.
+
+    Synchronous file work for a worker thread, and the LAST step before the hub
+    call: any wait placed after it widens that window by its own length.
+    """
+
     for message_id in list(outgoing):
         ask, intent = outgoing[message_id]
         code, _scope = _verified_ask(config_dir, ask, message_id)
@@ -686,7 +701,6 @@ def _prepare_selection(
             intents.mark_refused(intent.intent_id, "answered_on_card")
             results[message_id]["error"] = "answered_on_card"
             del outgoing[message_id]
-    return results, outgoing, settled
 
 
 async def decide_selection(
@@ -727,7 +741,11 @@ async def decide_selection(
     results, outgoing, settled = await asyncio.to_thread(
         _prepare_selection, selection, config_dir=config_dir, owner=owner, batch_ref=batch_ref
     )
+    # BEFORE the re-check, never between it and the POST: this can wait seconds on
+    # the wake lock, and a card "deny" landing meanwhile must still win.
     await _cancel_deadline_wakes(config_dir, settled)
+    if outgoing:
+        await asyncio.to_thread(_refuse_answered_on_card, config_dir, intents, outgoing, results)
 
     if not outgoing:
         return {"results": [results[item.message_id] for item in selection]}

@@ -331,6 +331,6 @@ def test_a_warm_copy_never_holds_the_cache_lock(tmp_path: Path) -> None:
 
     first = cache.get_or_load(slow, load, copy_fn=slow_copy)
     assert finished == [True]
-    assert first == {"i": 1}
+    assert first is not None and first == {"i": 1}
     first["i"] = 99
     assert cache.get_or_load(slow, load, copy_fn=clone_json) == {"i": 1}
