@@ -338,6 +338,7 @@ import json
 import logging
 import math
 import os
+import stat
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -531,6 +532,17 @@ def _is_link(path):
     from local_operator.atomic_files import is_link
 
     return is_link(path)
+
+
+def _is_os_path_link(path) -> bool:
+    """The quiet ``os.path.islink`` answer, plus a Windows junction."""
+    if os.path.islink(path):
+        return True
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == 0xA0000003
 
 
 def _fresh_since_ns(now: float, *, grace_s: float = CONTENT_PAD_GRACE_S) -> int:
@@ -1329,7 +1341,7 @@ def scratchpad_git_hazard(session_dir: Path) -> str | None:
     """
     root = os.path.join(os.fspath(session_dir), "scratchpad")
     try:
-        if not os.path.isdir(root) or _is_link(Path(root)):
+        if not os.path.isdir(root) or _is_os_path_link(root):
             return None
     except OSError:
         return "scratchpad cannot be inspected"
@@ -1992,7 +2004,7 @@ def _plan_pad_content(
     )
 
     root = os.path.join(os.fspath(pad), "scratchpad")
-    if not os.path.isdir(root) or _is_link(Path(root)):
+    if not os.path.isdir(root) or _is_os_path_link(root):
         return None
     plan = _PadPlan(grace_s=grace_s, recent_reason=recent_reason)
     if os.path.lexists(os.path.join(root, ".git")):
@@ -3099,7 +3111,7 @@ def scan_non_git_copies(
         if session.name.startswith("."):
             continue
         pad = Path(session.path) / "scratchpad"
-        if os.path.isdir(pad) and not _is_link(Path(pad)):
+        if os.path.isdir(pad) and not _is_os_path_link(pad):
             pads.append(pad)
     # ONE report-level merged-tree cache: a configured reference is the same
     # tree for every pad (2,900 pads x 2 references was 5,800 `git ls-tree`
@@ -4547,7 +4559,7 @@ def _maybe_collect_inactive_parent(
     if activity is None or activity > parent_hygiene_cutoff:
         return
     pad = os.path.join(os.fspath(path), PAD_DIRNAME)
-    if os.path.isdir(pad) and not _is_link(Path(pad)):
+    if os.path.isdir(pad) and not _is_os_path_link(pad):
         scan.inactive_parents.append(_Cand(path, activity, compression.has_transcript(path)))
 
 
