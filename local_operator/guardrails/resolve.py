@@ -45,7 +45,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from local_operator.guardrails import hostpath
+from local_operator.guardrails import hostpath, native_shell
 from local_operator.guardrails.hostpath import os
 from local_operator.tools.search_guard import (
     _DURATION_RE,
@@ -7167,6 +7167,12 @@ class _Walker:
                 feed,
             )
             return
+        native = native_shell.shell_name(name)
+        if native is not None:
+            bodies = [*herestrings, *(heredocs or [])]
+            piped = (pipeline or text) if stdin_piped else ""
+            self._native_shell(native, args, depth, text, bodies, piped, stdin_fed)
+            return
         if name in ("source", "."):
             self._source(
                 args, depth, text, heredocs or [], herestrings, stdin_piped, pipeline, feed
@@ -7747,6 +7753,47 @@ class _Walker:
         if heredocs or herestrings:
             return
         self._piped_script(segment, stdin_piped, pipeline, feed, depth)
+
+    def _native_shell(
+        self,
+        shell: str,
+        args: list[Expanded],
+        depth: int,
+        segment: str,
+        bodies: list[str],
+        piped: str,
+        stdin_fed: bool,
+    ) -> None:
+        """``cmd`` or PowerShell: walk its text as the bash with the same effect.
+
+        :mod:`native_shell` only translates, so what it hands back is ranked by
+        the rules a ``bash -c`` script is, with ``_shell_body``'s treatment of a
+        credential path and of a script this command does not contain.
+        """
+        run = native_shell.command_text(shell, [w.text for w in args])
+        if run.unresolved:
+            self.result.opaque_reasons.append(run.unresolved)
+            return
+        if any(_credential_paths_in(w, self.state.credential_paths) for w in args):
+            if native_shell.DELETE_WORD_RE.search(segment):
+                self.result.opaque_reasons.append(f"{shell} with an unresolvable script")
+                for w in args:
+                    self._private_script_target(
+                        _masked_credential_text(w, self.state.credential_paths)
+                    )
+            return
+        if run.text is None and not bodies and native_shell.DELETE_WORD_RE.search(piped):
+            self.result.opaque_reasons.append(_UNSEEN_SCRIPT_REASON)
+        for text in bodies if run.text is None else [run.text]:
+            script, unresolved = native_shell.translate(
+                text, powershell=shell != "cmd", cwd=self.state.cwd, start_in=run.start_in
+            )
+            if stdin_fed and native_shell.DELETE_WORD_RE.search(text):
+                unresolved = unresolved or f"{shell} deletes what xargs feeds it (not resolved)"
+            if unresolved:
+                self.result.opaque_reasons.append(unresolved)
+            if script:
+                self._isolated_walk(script, depth + 1)
 
     def _piped_script(
         self, segment: str, stdin_piped: bool, pipeline: str, feed: _Feed | None, depth: int

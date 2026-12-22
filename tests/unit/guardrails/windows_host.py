@@ -266,6 +266,36 @@ def verdict(command: str, home: str) -> classify.Verdict:
     )
 
 
+#: Deletes written for the native shells, each in one bash command. ``{0}`` is a path
+#: as those shells spell it (:data:`NATIVE_SPELLINGS`).
+NATIVE_SHELLS = {
+    "cmd": "cmd //c 'rd /s /q {0} & del /f /q {0}'",
+    "cmd-words": "cmd.exe //d //c del //f //q '{0}' '&' rd //s //q '{0}'",
+    "powershell": "powershell -NoProfile -Command 'Remove-Item -Recurse -Force \"{0}\"'",
+    "powershell-short": "powershell.exe -nop -c \"ri -r -fo '{0}'\"",
+    "pwsh": 'pwsh -NoProfile -c \'if (Test-Path "{0}") {{ rm "{0}" -Recurse -Force }}\'',
+}
+#: name -> ``tail`` under the native ``home``, as text inside a native command.
+NATIVE_SPELLINGS = {
+    "native": lambda home, tail: home + tail.replace("/", "\\"),
+    "forward": lambda home, tail: home.replace("\\", "/") + tail,
+    "lower-drive": lambda home, tail: home[0].lower() + home[1:] + tail.replace("/", "\\"),
+    "other-case": lambda home, tail: home.swapcase() + tail.replace("/", "\\").upper(),
+    "dot-dot": lambda home, tail: home + "\\work\\.." + tail.replace("/", "\\"),
+    "drive-rooted": lambda home, tail: home[2:] + tail.replace("/", "\\"),
+}
+#: Overwrites written for the native shells.
+NATIVE_WRITES = (
+    "cmd //c 'echo x > {0}'",
+    "cmd //c 'move /y a.txt {0}'",
+    "cmd //c 'copy /y a.txt {0}'",
+    "powershell -Command 'Set-Content \"{0}\" x'",
+    'powershell -Command \'"x" | Out-File -FilePath "{0}"\'',
+    'powershell -Command \'"x" >> "{0}"\'',
+    "pwsh -c 'Move-Item a.txt -Destination \"{0}\" -Force'",
+)
+
+
 #: Forms other than a plain ``rm`` that reach a path: ``{0}`` is the word.
 WRITES = (
     "echo x > {0}",

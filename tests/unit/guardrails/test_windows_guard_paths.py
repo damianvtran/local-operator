@@ -18,7 +18,14 @@ from pathlib import Path
 import pytest
 
 from local_operator import guardrails
-from local_operator.guardrails import check, hostpath, policy, provenance, removals
+from local_operator.guardrails import (
+    check,
+    hostpath,
+    native_shell,
+    policy,
+    provenance,
+    removals,
+)
 from tests.unit.guardrails import windows_host as wh
 
 HOME = wh.HOME
@@ -282,3 +289,37 @@ def test_an_answer_names_a_path_as_a_person_types_it(windows: wh.FakeWindows, sa
     reach = provenance.ask_reach(said, "/c/Users/me/old", home="/c/Users/me", cwd=None)
     assert reach is not None and reach[0] == "exact"
     assert provenance.ask_reach(said, "/c/Users/me/other", home="/c/Users/me", cwd=None) is None
+
+
+@pytest.mark.parametrize("spelling", sorted(wh.NATIVE_SPELLINGS))
+@pytest.mark.parametrize("shell", sorted(wh.NATIVE_SHELLS))
+def test_native_shell_deletes_rank_as_rm_does(
+    windows: wh.FakeWindows, shell: str, spelling: str
+) -> None:
+    form, spell = wh.NATIVE_SHELLS[shell], wh.NATIVE_SPELLINGS[spelling]
+    got = {tail: wh.verdict(form.format(spell(HOME, tail)), HOME).risk.name for tail in wh.DELETES}
+    assert got == wh.DELETES
+
+
+@pytest.mark.parametrize("form", wh.NATIVE_WRITES)
+def test_native_shell_overwrites_rank_as_bash_ones_do(windows: wh.FakeWindows, form: str) -> None:
+    for spelling, spell in wh.NATIVE_SPELLINGS.items():
+        got = [
+            wh.verdict(form.format(spell(HOME, tail)), HOME).risk.name
+            for tail in (wh.TRANSCRIPT, "/.local-operator/config.yml", "/work/proj/out.txt")
+        ]
+        # ``mv`` onto a path with ``..`` in it is HIGH in plain bash, macOS included.
+        plain = "HIGH" if spelling == "dot-dot" and "move" in form.lower() else "LOW"
+        assert got == ["CRITICAL", "CRITICAL", plain], (spelling, form)
+
+
+def test_a_drive_rooted_path_may_start_with_a_one_letter_folder(windows: wh.FakeWindows) -> None:
+    r"""``\a\x`` is ``D:\a\x`` to a native shell, never bash's mount of drive ``A:``."""
+
+    def script(path: str, powershell: bool = False) -> str:
+        return native_shell.translate(f"del {path}", powershell=powershell, cwd="/d/a/repo").script
+
+    assert script("\\a\\x") == "rm -rf -- /d/a/x"
+    assert script("\\Users\\me") == "rm -rf -- /d/Users/me"
+    assert script("/d/a/x", powershell=True) == "rm -rf -- /d/a/x"
+    assert script("/c/Users/me", powershell=True) == "rm -rf -- /d/c/Users/me /c/Users/me"

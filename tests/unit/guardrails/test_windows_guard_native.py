@@ -9,6 +9,7 @@ fixture's own files.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -147,3 +148,42 @@ def test_a_real_mkdir_is_recorded_and_its_folder_may_go(home: str) -> None:
 def test_volume_casing_is_probed_natively(home: str) -> None:
     assert classify._case_insensitive(home) is True
     assert classify._on_disk_case(home.swapcase()) in (None, classify.os.path.realpath(home))
+
+
+@pytest.mark.parametrize("spelling", sorted(wh.NATIVE_SPELLINGS))
+@pytest.mark.parametrize("shell", sorted(wh.NATIVE_SHELLS))
+def test_native_shell_deletes_rank_as_rm_does(home: str, shell: str, spelling: str) -> None:
+    form, spell = wh.NATIVE_SHELLS[shell], wh.NATIVE_SPELLINGS[spelling]
+    got = {tail: wh.verdict(form.format(spell(home, tail)), home).risk.name for tail in wh.DELETES}
+    assert got == wh.DELETES
+
+
+@pytest.mark.parametrize("form", wh.NATIVE_WRITES)
+def test_native_shell_overwrites_rank_as_bash_ones_do(home: str, form: str) -> None:
+    for spelling, spell in wh.NATIVE_SPELLINGS.items():
+        got = [
+            wh.verdict(form.format(spell(home, tail)), home).risk.name
+            for tail in (wh.TRANSCRIPT, "/.local-operator/config.yml", "/work/proj/out.txt")
+        ]
+        # ``mv`` onto a path with ``..`` in it is HIGH in plain bash, macOS included.
+        plain = "HIGH" if spelling == "dot-dot" and "move" in form.lower() else "LOW"
+        assert got == ["CRITICAL", "CRITICAL", plain], (spelling, form)
+
+
+@pytest.mark.parametrize("shell", sorted(wh.NATIVE_SHELLS))
+def test_the_real_native_shell_deletes_what_guard_ranked(home: str, shell: str) -> None:
+    """Each form really deletes in ``cmd`` or PowerShell, so none is ranked for show."""
+    program = "pwsh" if shell == "pwsh" else "powershell"
+    if shell.startswith("p") and shutil.which(program) is None:
+        pytest.skip(f"no {program} here")
+    survivors = []
+    for spelling, spell in wh.NATIVE_SPELLINGS.items():
+        if shell.startswith("cmd") and spelling == "forward":
+            continue  # ``cmd`` takes an unquoted ``/`` for a switch and refuses
+        target = Path(home, "work", "proj", "gone")
+        target.mkdir(exist_ok=True)
+        (target / "f.txt").write_text("x")
+        ran = _bash(wh.NATIVE_SHELLS[shell].format(spell(home, "/work/proj/gone")), home)
+        if target.exists():
+            survivors.append((spelling, ran.stdout[-200:], ran.stderr[-300:]))
+    assert not survivors
