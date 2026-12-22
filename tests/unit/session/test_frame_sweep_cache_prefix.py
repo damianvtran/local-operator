@@ -2273,9 +2273,9 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
     )
     try:
         session._last_usage = Usage(
-            input_tokens=95_090,
-            cache_read_tokens=90_000,
-            context_tokens=95_090,
+            input_tokens=88_000,
+            cache_read_tokens=83_000,
+            context_tokens=88_000,
             provider="openrouter",
             model_id="openai/gpt-6.2-sol",
         )
@@ -2305,8 +2305,8 @@ async def test_offline_openrouter_gpt_6_2_sol_keeps_warm_cache_at_30_and_82_fram
             )
             is False
         )
-        # At 82 stale frames (~89.4k wire growth -> 61.5k freed, ~27.9k surviving,
-        # breakeven ~11.3 turns <= 14.0), Gen 19A's retuned economic gate flushes cleanly.
+        # At 82 stale frames (~82.3k wire growth -> 61.5k freed, ~20.8k surviving,
+        # breakeven ~8.45 turns <= 10.0), the economic gate flushes cleanly.
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,

@@ -53,11 +53,7 @@ from local_operator.harness.types import (
     TextContent,
     ToolContext,
 )
-from local_operator.imaging import (
-    IMAGE_INGEST_MAX_EDGE,
-    IMAGE_MAX_EDGE,
-    IMAGE_SCREEN_MAX_EDGE,
-)
+from local_operator.imaging import IMAGE_INGEST_MAX_EDGE, IMAGE_MAX_EDGE
 from local_operator.mcp.tool_bridge import format_mcp_result
 from local_operator.providers.clients import _openai_response_error
 from local_operator.providers.failover import (
@@ -467,7 +463,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
 
     # 1) Opaque photographic PNG compresses >=2x to image/jpeg at identical dims,
     #    keeping source_sha256 on pre-compression raw bytes.
-    photo_png = _make_photo_png(900, 600)
+    photo_png = _make_photo_png(800, 600)
     assert len(photo_png) >= 64 * 1024
     blocks, lines = _process_eval_images(
         [{"data_b64": base64.b64encode(photo_png).decode("ascii"), "caption": "photo"}],
@@ -480,7 +476,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     wire_bytes = base64.b64decode(blocks[0].data)
     assert len(wire_bytes) * 2 <= len(photo_png)
     with Image.open(io.BytesIO(wire_bytes)) as wire_img:
-        assert wire_img.size == (900, 600)
+        assert wire_img.size == (800, 600)
     assert "image/jpeg" in lines[0]
 
     # 2) Crisp 2-color line-art PNG stays lossless image/png.
@@ -493,11 +489,16 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     assert len(blocks_la) == 1
     assert blocks_la[0].mime_type == "image/png"
 
-    # 3) Selective high-DPI defaults:
-    #    - 1034x1462 portrait PDF (height >= 1300) -> 1280
-    #    - 1654x2339 portrait PDF -> 1280
-    #    - 1280x720 ordinary landscape crop -> 1024
+    # 3) Selective defaults (Gen 20D):
+    #    - 1034x1462 portrait PDF (height >= 1300) -> 1024 (EVAL_IMAGE_TALL_DOC_EDGE)
+    #    - 1654x2339 portrait PDF -> 1024 (EVAL_IMAGE_TALL_DOC_EDGE)
+    #    - 1280x720 ordinary landscape crop -> 896 (EVAL_IMAGE_DEFAULT_EDGE)
     #    - Explicit max_edge=1500 preserved (<= 1568)
+    from local_operator.tools.eval import (
+        EVAL_IMAGE_DEFAULT_EDGE,
+        EVAL_IMAGE_TALL_DOC_EDGE,
+    )
+
     portrait_1462 = _make_photo_png(1034, 1462)
     portrait_2339 = _make_photo_png(1654, 2339)
     landscape_crop = _make_photo_png(1280, 720)
@@ -521,9 +522,9 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     for blk in blocks_dpi:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == IMAGE_SCREEN_MAX_EDGE  # 1280 for 1034x1462 portrait PDF
-    assert max(dims[1]) == IMAGE_SCREEN_MAX_EDGE  # 1280 for 1654x2339 portrait PDF
-    assert max(dims[2]) == IMAGE_INGEST_MAX_EDGE  # 1024 for 1280x720 crop
+    assert max(dims[0]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1024 for 1034x1462 portrait PDF
+    assert max(dims[1]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1024 for 1654x2339 portrait PDF
+    assert max(dims[2]) == EVAL_IMAGE_DEFAULT_EDGE  # 896 for 1280x720 crop
     assert max(dims[3]) == 1500  # explicit 1500 preserved (< 1568)
     assert IMAGE_MAX_EDGE == 1568
 
@@ -532,7 +533,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
 async def test_1b_eval_subprocess_preserves_1280_edge_on_oversized_portrait_pdf(
     tmp_path: Path,
 ) -> None:
-    """Oversized (>3 MiB) 1654x2339 portrait PDF keeps 1280px edge across eval_worker IPC."""
+    """Oversized (>3 MiB) 1654x2339 portrait PDF keeps 1024px tall-doc edge across IPC."""
     from local_operator.tools import eval as eval_tool
 
     big_pdf_png = _make_photo_png(1654, 2339)
@@ -553,7 +554,7 @@ async def test_1b_eval_subprocess_preserves_1280_edge_on_oversized_portrait_pdf(
         assert len(images) == 1
         assert images[0].mime_type == "image/jpeg"
         with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as wire_im:
-            assert wire_im.size == (905, 1280)
+            assert wire_im.size == (724, 1024)
     finally:
         await eval_tool.close_session_kernel("gen18a-oversized-pdf")
 

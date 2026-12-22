@@ -120,6 +120,7 @@ __all__ = [
     "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS",
     "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES",
     "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS",
+    "STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS",
     "STALE_FLUSH_ECONOMIC_MIN_FRAMES",
     "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS",
     "STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES",
@@ -408,10 +409,14 @@ STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 8.0
 
 #: Payback horizon (in turns) on verified high-discount large-window routes
 #: (``context_window >= 400_000`` and ``cache_read_to_write_ratio <= 0.10``).
-#: At 25x write/read (ratio 0.04), flushing 55-60 stale frames over 24k-35k
-#: surviving tokens repays in ~13.3 turns, so 14.0 allows profitable mid-episode
-#: flushes while still blocking unprofitable late-episode wipes.
-STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 14.0
+#: Lowered from 14.0 to 10.0 to retain profitable mid-episode flushes while
+#: blocking borderline late-episode cache wipes.
+STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 10.0
+
+#: Hard ceiling on surviving rewrite tokens for an economic stale-image flush.
+#: Even on high-discount large-window routes, rewriting >45k surviving tokens
+#: destroys too much warm cache late in a long turn to pay back reliably.
+STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS = 45_000
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -1708,7 +1713,10 @@ def _stale_flush_diagnosis(
                     surviving_rewrite_tokens = max(surviving_rewrite_tokens, wire_surviving_floor)
                 write_to_read = 1.0 / cache_read_to_write_ratio
                 breakeven_turns = (surviving_rewrite_tokens * write_to_read) / freed_image_tokens
-                if breakeven_turns <= econ_max_breakeven:
+                if (
+                    breakeven_turns <= econ_max_breakeven
+                    and surviving_rewrite_tokens <= STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS
+                ):
                     return "stale_frames_economic", {
                         "stale_frames": stale_images,
                         "freed_image_tokens": freed_image_tokens,

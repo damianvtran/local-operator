@@ -859,84 +859,69 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     ask_tool = create_mcp_tool_name(DESKTOP_SERVER_NAME, ASK_USER_TOOL)
 
     lines = [
-        "You are operating directly inside the target desktop machine.",
         (
-            "You have your native local tools (read, write, edit, glob, grep, bash, eval) "
-            "for direct file, shell, and Python work alongside desktop GUI MCP tools:"
+            "Direct desktop access with native tools "
+            "(read, write, edit, glob, grep, bash, eval) and GUI MCP tools:"
         ),
-        (
-            f"- `{actions_tool}`: drive mouse/keyboard actions in model_visible coordinates "
-            "and capture a fresh screenshot."
-        ),
+        f"- `{actions_tool}`: mouse/keyboard actions in model_visible coords + fresh screenshot.",
         (
             "  Schema: actions=[{type: click|double_click|right_click|move|drag|scroll|"
             "type|paste_text|key|hotkey|wait|screenshot, x, y, end_x, end_y, button, "
             "clicks, delta_x, delta_y, text, key, keys:[...], seconds}]. "
-            "Batch predictable clicks/keys/typing into one call."
+            'Use type="click" (NEVER "left_click" or "*_placeholder"); '
+            "clamp |delta_x|,|delta_y|<=500. Batch predictable steps, e.g. "
+            '[{"type":"click","x":400,"y":220},{"type":"type","text":"query"},'
+            '{"type":"key","key":"Return"}] or '
+            '[{"type":"click","x":300,"y":500},{"type":"scroll","delta_y":-400},'
+            '{"type":"wait","seconds":0.5}].'
         ),
+        f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region.",
         (
-            f"- `{inspect_tool}`: read-only 1:1 native-pixel zoom of a screen region for "
-            "sharp text, icons, or dense controls."
+            f"- `{ui_tree_tool}`: accessibility tree with exact model_visible coords "
+            "for visible UI nodes."
         ),
-        (
-            f"- `{ui_tree_tool}`: on-demand accessibility tree inspection returning exact "
-            "model_visible coordinates for visible interactive UI nodes."
-        ),
-        (
-            f"- `{service_tool}`: launch any server, daemon, or background application that "
-            "must stay running after your session exits."
-        ),
+        f"- `{service_tool}`: start servers/daemons/apps that must stay running after exit.",
     ]
     if config.ask_dir:
-        lines.append(
-            f"- `{ask_tool}`: ask the user a clarifying question when the request is "
-            "ambiguous or missing required information."
-        )
+        lines.append(f"- `{ask_tool}`: ask the user when requirements are ambiguous or missing.")
     lines.extend(
         [
             "Operating rules:",
             (
-                "- **Native tools & origins:** Prefer direct native file/shell/Python tools "
-                "(`bash`, persistent `eval`, `read`, `edit`) whenever faster or more reliable "
-                "than GUI driving — reading/parsing data, calling local app HTTP/CDP APIs, "
-                "and printing concise counts/diffs from one coarse script per phase (never "
-                "raw dumps or `pyautogui` click-loops inside `eval` when APIs/DOM work) — "
-                "keeping web submissions/cookies on the original origin/port (never proxy a "
-                "local app onto another port)."
+                "- **Native tools, batching & origins:** Prefer direct native file/shell/Python "
+                "tools (`bash`, persistent `eval`, `read`, `edit`) whenever faster or more "
+                "reliable than GUI driving — calling local app HTTP/CDP APIs/DOM instead of "
+                "`pyautogui` click-loops inside `eval`, reusing `eval` helpers or `edit` hunks "
+                "on saved scripts instead of re-emitting inline Python, printing concise "
+                "counts/diffs per phase, writing zero prose between tool calls, and never proxy "
+                "a local app onto another port."
             ),
             (
-                "- **In-place OOXML & visual checks:** Inspect docs/slides/videos via "
-                "`read` (`visual=true`) or `eval` `show_image`, and update existing "
-                "`.pptx`/`.xlsx`/`.docx`/`.tex` files in place preserving native charts, "
-                "template layouts, filenames, and exact source precision — keep column "
-                "positions, chart series, template lists/prose, and native transitions "
-                "(never clear slide `spTree`, hide slides, or substitute videos for local "
-                "viewer gaps); inspect native XML schemas before hand-authoring project files."
+                "- **In-place OOXML & visual checks:** Inspect visuals via `read` (`visual=true`) "
+                "or `eval` `show_image`; update existing `.pptx`/`.xlsx`/`.docx`/`.tex` files in "
+                "place preserving native charts, template layouts, filenames, and exact source "
+                "precision — keep column positions, chart series, and native transitions (never "
+                "clear slide `spTree`, hide slides, or substitute videos for local viewer gaps); "
+                "inspect native XML schemas before hand-authoring project files."
             ),
             (
-                "- **Spatial UI & completing flows:** For spatial UI (seating maps, grids, "
-                "itineraries), visually verify physical adjacency on the rendered map (never "
-                "assume consecutive seat numbers are adjacent) and compare in-budget options; "
-                "complete requested bookings, purchases, and submissions even when a site "
-                "marks preferences best-effort (note caveats rather than abandoning checkout), "
-                "and finish requested GUI import/save/submit dialogs rather than stopping on "
-                "a preview window."
+                "- **Spatial UI & completing flows:** On spatial maps/grids, visually verify "
+                "physical adjacency on the rendered map (never assume consecutive seat numbers "
+                "are adjacent); complete requested bookings, purchases, and submissions even "
+                "when a site marks preferences best-effort (note caveats rather than abandoning "
+                "checkout), and finish requested GUI import/save/submit dialogs rather than "
+                "stopping on a preview window."
             ),
             (
-                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one "
-                "concise verification pass (1 script/turn) checking every request clause and "
-                "read message/memo update against the final saved deliverables (`.docx`, "
-                "`.pptx`, `.tex`, `.mlt`, `.xlsx`, code/pickles/repos) in the target host "
-                "runtime and deliverable directory — confirm zero missing sections, exact "
-                "metric match, and zero observed visual defects (fix real defects, don't "
-                "caveat); act further only on real defects and never re-verify items already "
-                "confirmed clean. Before irreversible submits (checkout, send, push), "
-                "verify every stakeholder preference and message thread."
+                "- **Pre-finish cross-deliverable audit:** On multi-part tasks, run one concise "
+                "verification pass (1 script/turn) checking every requirement against final saved "
+                "files in the target host runtime and deliverable directory; fix real defects and "
+                "never re-verify items already confirmed clean. Before irreversible submits "
+                "(checkout, send, push), verify every stakeholder preference and message thread."
             ),
             (
-                "- **Isolated multi-item checks:** When verifying checklists or multiple "
-                "items, test each item against clean state so one failure does not contaminate "
-                "unrelated items."
+                "- **Isolated multi-item checks:** Test each checklist item against clean state "
+                "so one failure never contaminates unrelated items."
             ),
         ]
     )
