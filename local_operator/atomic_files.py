@@ -133,7 +133,10 @@ def is_link(path: Path | os.DirEntry[str]) -> bool:
     Ask this, not ``is_symlink()``, before writing, moving or deleting: on Windows a
     folder can also be a junction, which any user may create and ``is_symlink()`` denies.
     """
-    return path.is_symlink() or path.is_junction()
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if is_junction is not None else False
 
 
 def stat_is_link(info: os.stat_result) -> bool:
