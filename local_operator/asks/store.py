@@ -1763,9 +1763,10 @@ def entry_path(config_dir: Path | str, session_id: str) -> Path:
     return asks_dir(config_dir) / f"{session_id}.json"
 
 
-def _entry_asks(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _entry_asks(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The entry's own ask rows, NOT copies: read them, copy before changing one."""
     raw = entry.get("asks")
-    return [dict(a) for a in raw if isinstance(a, Mapping)] if isinstance(raw, list) else []
+    return [a for a in raw if isinstance(a, Mapping)] if isinstance(raw, list) else []
 
 
 def entry_is_stale(entry: Mapping[str, Any], now: int, *, session_exists: bool) -> bool:
@@ -1833,6 +1834,17 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
     return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
+def _own_copy(value: Any) -> Any:
+    """A caller-owned deep copy of one shared index value.
+
+    Imported here, not at module scope, for the same pinned import closure
+    :func:`_dir_cache` keeps.
+    """
+    from local_operator.stat_cache import clone_json
+
+    return clone_json(value)
+
+
 def read_index(
     config_dir: Path | str,
     *,
@@ -1860,6 +1872,42 @@ def read_index(
     subject to the age rule) for the one reader that labels them: the
     Notifications inbox (``notifications.items.open_asks``).
     """
+    shared = _scan_index(
+        config_dir, now=now, include_orphans=include_orphans, unreadable=unreadable
+    )
+    index: dict[str, dict[str, Any]] = {}
+    for session_id, entry in shared.items():
+        own = _own_copy(entry)
+        # The filename is the lookup key; a body whose ``session_id`` disagrees
+        # is a copied or hand-edited file, and the filename wins because that is
+        # what the owning session will overwrite.
+        own["session_id"] = session_id
+        index[session_id] = own
+    return index
+
+
+def _scan_index(
+    config_dir: Path | str,
+    *,
+    now: int | None = None,
+    include_orphans: bool = False,
+    unreadable: set[str] | None = None,
+) -> dict[str, Mapping[str, Any]]:
+    """:func:`read_index` over the cache's SHARED entries. READ-ONLY.
+
+    WHY IT EXISTS. The aggregate readers (the Team Bridge list, the
+    Notifications inbox, the feed's counts) poll this from many threads at once,
+    and almost every ask on disk is settled and dropped before a row is built.
+    Deep-copying the whole index first, per reader, was most of the cost and all
+    of the GIL contention. The scan therefore hands out the cached entries
+    themselves; :func:`read_index` copies what it returns and
+    :func:`_shown_rows` copies only the rows it keeps. Nothing here may write to
+    an entry.
+
+    Every call still does its own scan with its own stats, so no reader is
+    served anything older than its own request; that is why there is no
+    single-flight or time window here.
+    """
     root = Path(config_dir)
     directory = asks_dir(root)
     stamp = now if now is not None else now_ms()
@@ -1871,6 +1919,7 @@ def read_index(
             _parse_entry_file,
             suffix=".json",
             skip_dotfiles=True,
+            copy_fn=None,
             raise_on_error=True,
             skipped=skipped,
         )
@@ -1881,13 +1930,12 @@ def read_index(
         return {}
     if unreadable is not None and skipped:
         unreadable.update(name.removesuffix(".json") for name in skipped)
-    index: dict[str, dict[str, Any]] = {}
+    index: dict[str, Mapping[str, Any]] = {}
     for name, entry in scanned:
         session_id = name[: -len(".json")]
         exists = session_dir(root, session_id).is_dir()
         if not exists:
             if include_orphans and not entry_is_stale(entry, stamp, session_exists=True):
-                entry["session_id"] = session_id
                 index[session_id] = entry
             continue
         if entry_is_stale(entry, stamp, session_exists=exists):
@@ -1899,10 +1947,6 @@ def read_index(
                 pass
             cache.invalidate(stale_path)
             continue
-        # The filename is the lookup key; a body whose ``session_id`` disagrees
-        # is a copied or hand-edited file, and the filename wins because that is
-        # what the owning session will overwrite.
-        entry["session_id"] = session_id
         index[session_id] = entry
     return index
 
@@ -1947,9 +1991,8 @@ def index_asks(
     #: into a push, add the cap here (newest first, open-first) rather than in
     #: each caller.
     rows: list[dict[str, Any]] = []
-    index = (
-        read_index(config_dir, now=stamp, include_orphans=include_orphans, unreadable=unreadable)
-        or {}
+    index = _scan_index(
+        config_dir, now=stamp, include_orphans=include_orphans, unreadable=unreadable
     )
     for session_id, entry in index.items():
         rows.extend(_shown_rows(session_id, entry, stamp, lapsed_visible_ms))
@@ -2027,7 +2070,9 @@ def _shown_rows(
                 row["browser_handoff"] = handoff
         row["session_id"] = session_id
         row["cwd"] = str(entry.get("cwd") or "")
-        rows.append(row)
+        # ``entry`` is the cache's shared value (see :func:`_scan_index`), so the
+        # nested questions and options are copied before the row leaves here.
+        rows.append(_own_copy(row))
     return rows
 
 
@@ -2051,7 +2096,10 @@ def session_asks(
     staleness rule is not re-applied either, because a caller with a durable
     session in hand has the very directory that rule checks for.
     """
-    entry = read_entry(config_dir, session_id)
+    # Shared, not copied: ``_shown_rows`` copies the rows it keeps.
+    entry = _dir_cache().get_entry(
+        entry_path(config_dir, session_id), _parse_entry_file, copy_fn=None
+    )
     if entry is None:
         return []
     stamp = now if now is not None else now_ms()

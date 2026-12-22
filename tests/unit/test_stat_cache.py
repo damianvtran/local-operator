@@ -297,3 +297,40 @@ def test_stat_dir_cache_scans_without_creating_and_invalidates_inplace(tmp_path:
     third = dict(cache.scan_entries(store, loader))
     assert parsed == ["b.json"]
     assert third["b.json"]["rows"] == [2, 3, 4]
+
+
+def test_a_warm_copy_never_holds_the_cache_lock(tmp_path: Path) -> None:
+    """One caller's slow copy must not stall another thread's warm hit.
+
+    The copy waits for a second reader to finish. With the copy inside the lock
+    that reader could never get in, so the wait below would time out.
+    """
+    cache: StatFileCache[dict[str, int]] = StatFileCache(maxsize=8)
+    slow, other = tmp_path / "slow.json", tmp_path / "other.json"
+    for path in (slow, other):
+        path.write_text(json.dumps({"i": 1}), encoding="utf-8")
+
+    def load(path: Path) -> dict[str, int]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    for path in (slow, other):
+        cache.get_or_load(path, load)
+
+    other_read = threading.Event()
+
+    def read_other() -> None:
+        cache.get_or_load(other, load)
+        other_read.set()
+
+    finished: list[bool] = []
+
+    def slow_copy(value: dict[str, int]) -> dict[str, int]:
+        threading.Thread(target=read_other, daemon=True).start()
+        finished.append(other_read.wait(10))
+        return dict(value)
+
+    first = cache.get_or_load(slow, load, copy_fn=slow_copy)
+    assert finished == [True]
+    assert first == {"i": 1}
+    first["i"] = 99
+    assert cache.get_or_load(slow, load, copy_fn=clone_json) == {"i": 1}

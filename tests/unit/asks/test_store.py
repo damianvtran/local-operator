@@ -718,6 +718,68 @@ def test_read_index_sweeps_an_entry_whose_session_directory_is_gone(tmp_path: Pa
     assert list(store.read_index(tmp_path, include_orphans=True)) == ["s1"]
 
 
+def _index_file(root: Path, session_id: str, statuses: list[str]) -> None:
+    (root / "sessions" / session_id).mkdir(parents=True, exist_ok=True)
+    # A settled ask here lapsed long ago, so it is past its window and dropped.
+    store.write_entry(
+        root,
+        session_id,
+        cwd="/tmp",
+        asks=[
+            {
+                "ask_id": f"{session_id}-{n}",
+                "status": status,
+                "created_at": n,
+                "expires_at": 0 if status == "open" else 1,
+                "questions": [{"question_id": "q", "options": [{"label": "yes"}]}],
+            }
+            for n, status in enumerate(statuses)
+        ],
+    )
+
+
+def test_index_asks_copies_only_the_rows_it_returns(tmp_path: Path, monkeypatch):
+    """Dropped asks are never deep-copied: that copy was the polled read's cost."""
+    from local_operator import stat_cache
+
+    _index_file(tmp_path, "s1", ["withdrawn"] * 20 + ["open"])
+    copied: list[str] = []
+    real = stat_cache.clone_json
+
+    def counting(value):
+        if isinstance(value, dict) and "ask_id" in value:
+            copied.append(value["ask_id"])
+        return real(value)
+
+    monkeypatch.setattr(stat_cache, "clone_json", counting)
+    shown = [row["ask_id"] for row in store.index_asks(tmp_path)]
+    assert "s1-20" in shown and len(shown) < 21
+    assert sorted(copied) == sorted(shown)
+
+
+def test_a_caller_cannot_mutate_another_callers_rows(tmp_path: Path):
+    _index_file(tmp_path, "s1", ["open"])
+    for read in (
+        lambda: store.index_asks(tmp_path)[0],
+        lambda: store.session_asks(tmp_path, "s1")[0],
+        lambda: store.read_index(tmp_path)["s1"]["asks"][0],
+    ):
+        row = read()
+        row["questions"][0]["options"][0]["label"] = "poisoned"
+        row["status"] = "poisoned"
+        assert read()["questions"][0]["options"][0]["label"] == "yes"
+        assert read()["status"] == "open"
+
+
+def test_index_asks_sees_a_write_made_just_before_the_call(tmp_path: Path):
+    """Sharing entries must not add a window: every call stats for itself."""
+    _index_file(tmp_path, "s1", ["open"])
+    assert len(store.index_asks(tmp_path)) == 1
+    _index_file(tmp_path, "s1", ["open", "open"])
+    _index_file(tmp_path, "s2", ["open"])
+    assert {row["ask_id"] for row in store.index_asks(tmp_path)} == {"s1-0", "s1-1", "s2-0"}
+
+
 def test_read_index_sweeps_an_entry_whose_asks_are_all_old_and_terminal(tmp_path: Path):
     (tmp_path / "sessions" / "s1").mkdir(parents=True)
     old = store.pending_row(

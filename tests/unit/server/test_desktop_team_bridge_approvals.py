@@ -1319,3 +1319,72 @@ def test_the_settled_by_stamp_matches_the_card_copy_key() -> None:
     from local_operator.team_bridge.approvals import SETTLED_BY
 
     assert SETTLED_BY["via"] == BATCH_DECIDE_VIA
+
+
+_LOCAL_READS = (
+    "bridge_asks_by_message",
+    "has_batch_leftovers",
+    "unsent_decisions",
+    "conflicting_selection",
+    "settle_ask",
+    "_verified_ask",
+)
+
+
+def _probe_local_reads(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from local_operator.team_bridge import approvals, read_context
+    from tests.unit.server.loop_probe import LoopProbe
+
+    probe = LoopProbe()
+    for name in _LOCAL_READS:
+        monkeypatch.setattr(approvals, name, probe.wrap(name, getattr(approvals, name)))
+    fence = read_context._receive_fence
+    monkeypatch.setattr(read_context, "_receive_fence", probe.wrap("_receive_fence", fence))
+    return probe
+
+
+def test_the_approvals_routes_keep_their_local_reads_off_the_loop(world, monkeypatch) -> None:
+    """The 2026-12-22 stall: the ask index scan ran on the serve loop itself."""
+
+    import asyncio
+
+    import httpx
+
+    _raise_ask(world.root, "bmsg_a")
+
+    async def run() -> Any:
+        probe = _probe_local_reads(monkeypatch)
+        transport = httpx.ASGITransport(app=world.http.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url=str(world.http.base_url), headers=AUTH
+        ) as http:
+            listed = await http.get(LIST, params={"expected_account_id": ACC})
+            assert listed.status_code == 200, listed.text
+            body = {"expected_account_id": ACC, "items": _items(("bmsg_a", "approve"))}
+            decided = await http.post(DECIDE, json=body)
+            assert decided.status_code == 200, decided.text
+        (result,) = decided.json()["result"]["results"]
+        assert result["sent"] is True and result["ask_settled"] is True
+        return probe
+
+    probe = asyncio.run(run())
+    assert probe.blocked == []
+    assert probe.names() == {*_LOCAL_READS, "_receive_fence"}
+
+
+def test_the_card_decision_keeps_its_local_reads_off_the_loop(world, monkeypatch) -> None:
+    import asyncio
+
+    ask_id = _raise_ask(world.root, "bmsg_a")
+
+    async def run() -> Any:
+        probe = _probe_local_reads(monkeypatch)
+        outcome = await routes.decide_request_from_card(
+            world.root, ask_id=ask_id, message_id="bmsg_a", word="approve"
+        )
+        assert outcome == "decided"
+        return probe
+
+    probe = asyncio.run(run())
+    assert probe.blocked == []
+    assert {"bridge_asks_by_message", "conflicting_selection", "settle_ask"} <= probe.names()
