@@ -774,8 +774,12 @@ def _find_host_python310() -> str | None:
     for root in search_roots:
         if not root.is_dir():
             continue
-        pattern = "cpython-3.10*/python.exe" if os.name == "nt" else "cpython-3.10*/bin/python3.10"
-        for py in sorted(root.glob(pattern), reverse=True):
+        matches = (
+            root.glob("cpython-3.10*/python.exe")
+            if os.name == "nt"
+            else root.glob("cpython-3.10*/bin/python3.10")
+        )
+        for py in sorted(matches, reverse=True):
             candidates.append(str(py))
     which_310 = shutil.which("python3.10")
     if which_310:
