@@ -15026,7 +15026,8 @@ def _skills_push(args: argparse.Namespace, base_dir: Path) -> int:
             ),
         )
     is_bundle = "bundle" in (record.fields or {})
-    if is_bundle and not svc._capability_bundle(ctx.store().load(), identity):
+    bundle_attested = not is_bundle or svc.ensure_skill_bundle_attestation(ctx, identity)
+    if is_bundle and not bundle_attested:
         return _skills_fail(
             args, LinkError("bundle-unsupported-server", "the hub does not support bundles yet")
         )
@@ -15097,7 +15098,7 @@ def _skills_push(args: argparse.Namespace, base_dir: Path) -> int:
             document_builder=lambda fields: publish_document(
                 "skill", ctx.config_dir, check.local_id, fields
             ),
-            bundle_attested=not is_bundle or svc._capability_bundle(ctx.store().load(), identity),
+            bundle_attested=bundle_attested,
             bundle_upload=(svc.bundle_upload_hook(ctx, identity, record) if is_bundle else None),
             org_skill=identity.visibility == "org",
             base_revision=outbound.remote_revision or "",
