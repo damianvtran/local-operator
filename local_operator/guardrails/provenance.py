@@ -1924,13 +1924,24 @@ def commit_creations(
 # -- git worktrees -------------------------------------------------------------
 
 
+#: ``GIT_*`` variables that turn OFF a configuration source rather than name a
+#: repository location. Kept so an explicit isolation switch (a test's
+#: ``GIT_CONFIG_NOSYSTEM=1``, or a user's) is respected by provenance reads too.
+_NO_SYSTEM_CONFIG_VARS = frozenset({"GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM"})
+
+
 def _env_without_git() -> dict[str, str]:
     """This process's environment with no ``GIT_*`` at all.
 
     The launcher would keep the variables naming the user's configuration files. A
-    provenance read has never looked at them: its global scope is ``$HOME``'s.
+    provenance read has never looked at them: its global scope is ``$HOME``'s. The
+    two variables that only SWITCH OFF system configuration are kept.
     """
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") or k in _NO_SYSTEM_CONFIG_VARS
+    }
 
 
 def _git_proc(

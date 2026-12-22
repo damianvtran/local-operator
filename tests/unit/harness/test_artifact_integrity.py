@@ -1784,7 +1784,11 @@ def test_run_git_text_isolates_system_gitconfig(tmp_path: Path, monkeypatch: obj
     assert out == "ok\n"
     assert captured_env.get("GIT_CONFIG_SYSTEM") == "/dev/null"
     assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
-    assert captured_env.get("GIT_ASKPASS") == "/bin/false"
+    from local_operator.guardrails import git_launcher
+
+    askpass = captured_env.get("GIT_ASKPASS")
+    assert askpass == git_launcher.askpass_false()
+    assert askpass and askpass.startswith("/")
 
 
 def _pptx_unique_shape(
