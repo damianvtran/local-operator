@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from local_operator.atomic_files import is_link
 from local_operator.harness.artifact_integrity import (
     STRUCTURAL_FINGERPRINT_EXTENSIONS,
     StructuralFingerprint,
@@ -1358,7 +1359,7 @@ def _maybe_copy_pre_mutation_backup(
             return None
         except ValueError:
             pass
-        if backup_dir.is_symlink():
+        if is_link(backup_dir):
             return None
         backup_dir.mkdir(parents=True, exist_ok=True)
         sha8 = hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:8]
@@ -1366,7 +1367,7 @@ def _maybe_copy_pre_mutation_backup(
         dest = backup_dir / f"{sha8}_{safe_base}"
         # Guard against both regular collisions and dangling symlinks inside
         # ``backup_dir`` (``Path.exists()`` is False for dangling symlinks).
-        if os.path.lexists(dest) or dest.is_symlink():
+        if os.path.lexists(dest) or is_link(dest):
             fd, unique_name = tempfile.mkstemp(
                 prefix=f"{sha8}_",
                 suffix=f"_{safe_base}",
@@ -1469,7 +1470,7 @@ def capture_workspace_baseline(
                     if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
                         continue
                     try:
-                        if entry.is_symlink():
+                        if is_link(entry):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
@@ -1618,7 +1619,7 @@ def _is_sensitive_candidate(raw_path: str, cwd: Path | None) -> bool:
         expanded if expanded.is_absolute() else ((cwd / expanded) if cwd is not None else expanded)
     )
     try:
-        if candidate.is_symlink():
+        if is_link(candidate):
             link_target = os.readlink(candidate)
             if _is_sensitive_path(link_target):
                 return True
@@ -4738,7 +4739,7 @@ class ExecutionArtifactLedger:
                         if entry_name in SKIP_DIR_NAMES:
                             continue
                         try:
-                            if entry.is_symlink():
+                            if is_link(entry):
                                 continue
                             if entry.is_dir(follow_symlinks=False):
                                 child_dir = Path(entry.path)

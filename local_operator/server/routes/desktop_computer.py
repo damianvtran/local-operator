@@ -50,6 +50,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from local_operator.atomic_files import is_link
 from local_operator.computer_use import session_registry
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.backend import (
@@ -834,7 +835,7 @@ def _resolve_companion_control_key(request: Request, root: Path) -> str | None:
     if isinstance(state_key, str) and state_key.strip():
         return state_key.strip()
     key_path = root / "run" / "computer-use" / "control.key"
-    if key_path.exists() and not key_path.is_symlink() and key_path.is_file():
+    if key_path.exists() and not is_link(key_path) and key_path.is_file():
         try:
             raw = key_path.read_text(encoding="utf-8").strip()
             if raw:

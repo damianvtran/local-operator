@@ -47,6 +47,7 @@ import hashlib
 import re
 from typing import Any
 
+from local_operator.atomic_files import is_link
 from local_operator.notifications import custom_sounds
 from local_operator.notifications import sound as _sound
 
@@ -196,7 +197,7 @@ def phone_listing() -> dict[str, Any]:
         if entry.custom is not None:
             path = custom_sounds.sound_path(entry.id)
             try:
-                size = path.stat().st_size if path is not None and not path.is_symlink() else None
+                size = path.stat().st_size if path is not None and not is_link(path) else None
             except OSError:
                 size = None
             if size is None:

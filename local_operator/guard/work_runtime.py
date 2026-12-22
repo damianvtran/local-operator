@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from local_operator.atomic_files import is_link
 from local_operator.session import temporary as _temp
 
 from . import _trace_recorder as _tr
@@ -844,7 +845,7 @@ def resolve_auto_work_destination(
     if not work_scope_path(root).is_file() or not guard_consent_path(root).is_file():
         return None
     session_dir = root / "sessions" / session_id
-    if not session_dir.is_dir() or session_dir.is_symlink():
+    if not session_dir.is_dir() or is_link(session_dir):
         return None
     if is_session_sealed(root, session_id):
         return None
@@ -911,7 +912,7 @@ def is_session_guard_eligible(
 
     root = Path(config_dir)
     session_dir = root / "sessions" / session_id
-    if not session_dir.is_dir() or session_dir.is_symlink():
+    if not session_dir.is_dir() or is_link(session_dir):
         return False
     if is_session_sealed(root, session_id):
         return False
@@ -1153,7 +1154,7 @@ def resolve_session_report_context(
         return {}
     root = Path(config_dir)
     session_dir = root / "sessions" / sid
-    if not session_dir.is_dir() or session_dir.is_symlink():
+    if not session_dir.is_dir() or is_link(session_dir):
         return {}
     if not _temp.guard_privacy_markers_absent(root, sid, expected_session_dir=session_dir):
         return {}

@@ -74,6 +74,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
+from local_operator import procstate
 from local_operator.network import wire
 from local_operator.network.types import MeshRefusal
 
@@ -455,6 +456,11 @@ def _install_classic(
     try:
         if runner is not None:
             code = runner(argv, dict(os.environ))
+        elif procstate.is_windows():
+            # Takes the install lock and asks again whether a session is busy: the
+            # admission above was released before this ran.
+            update_mod.replace_running_windows_install(root, version=version, quiet=True)
+            code = 0
         else:
             # Capture, where ``_run_installer_env`` inherits stdio (QA Q-3):
             # the receipt's tail must carry uv's own words, not just the exit

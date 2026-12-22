@@ -156,6 +156,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
+from local_operator.atomic_files import is_link
 from local_operator.network import mirror_authority, routing_sync
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1774,7 +1775,7 @@ def _apply_operator_instructions_locked(
             index[OPERATOR_INSTRUCTIONS_CONFLICT_KEY] = {**record, "at": time.time()}
         return {"outcome": "conflict", "reason": reason, "code": code, "index_dirty": changed}
 
-    if path.is_symlink():
+    if is_link(path):
         return conflict(
             "the custom instructions here are a link to another file, so they were not "
             "overwritten",

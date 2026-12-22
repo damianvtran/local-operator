@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from local_operator.asks import store as ask_store
+from local_operator.atomic_files import stat_is_link
 from local_operator.ecosystem_instructions import (
     ECOSYSTEM_INSTRUCTION_PATHS,
     ECOSYSTEM_INSTRUCTIONS_ENV,
 )
+from local_operator.path_lists import split_path_list
 from local_operator.redaction_shapes import scrub_secrets
 
 logger = logging.getLogger(__name__)
@@ -840,7 +842,7 @@ def _read_safe_regular_bytes(
                 for part in rel.parts:
                     current = current / part
                     try:
-                        if stat.S_ISLNK(os.lstat(current).st_mode):
+                        if stat_is_link(os.lstat(current)):
                             return None
                     except OSError:
                         return None
@@ -1620,7 +1622,7 @@ def _ecosystem_instruction_targets(home_dir: Path) -> list[Path]:
     raw = os.environ.get(ECOSYSTEM_INSTRUCTIONS_ENV)
     if raw is None:
         return [home_dir / rel for rel in ECOSYSTEM_INSTRUCTION_PATHS]
-    return [Path(part).expanduser() for part in raw.split(":") if part.strip()]
+    return split_path_list(raw)
 
 
 def _installed_skill_roots(config_dir: Path, home_dir: Path) -> list[Path]:
@@ -1635,10 +1637,7 @@ def _installed_skill_roots(config_dir: Path, home_dir: Path) -> list[Path]:
             if cand.is_dir():
                 roots.append(cand)
     else:
-        for part in raw_extra.split(":"):
-            if not part.strip():
-                continue
-            cand = Path(part).expanduser()
+        for cand in split_path_list(raw_extra):
             if cand.is_dir():
                 roots.append(cand)
     return roots

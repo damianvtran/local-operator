@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from local_operator.agent_profiles import MAX_INSTRUCTIONS_CHARS
+from local_operator.atomic_files import is_link
 from local_operator.config_writer import config_write_lock
 from local_operator.hub_sync import apply_origin
 from local_operator.hub_sync import check as chk
@@ -4042,7 +4043,7 @@ def _download_bundle_archive(
     """
 
     root = _bundle_download_root(ctx.config_dir)
-    if root.is_symlink():
+    if is_link(root):
         raise LinkError("skill-validation", "the hub download directory is unsafe")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = root / secrets.token_hex(16)
@@ -4283,7 +4284,7 @@ def recover_bundle_adoption_asides(config_dir: Path) -> list[str]:
         return touched
     for aside in entries:
         name = aside.name
-        if not name.startswith(_ADOPT_ASIDE_PREFIX) or not aside.is_dir() or aside.is_symlink():
+        if not name.startswith(_ADOPT_ASIDE_PREFIX) or not aside.is_dir() or is_link(aside):
             continue
         alias, sep, suffix = name[len(_ADOPT_ASIDE_PREFIX) :].rpartition("-")
         if not sep or not alias or len(suffix) != 12:
@@ -5254,7 +5255,7 @@ def _read_publication_preview(
     config_dir: Path, token: str, subdir: str = "publication-previews"
 ) -> dict[str, Any] | None:
     path = _publication_preview_path(config_dir, token, subdir)
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_link(path) or is_link(path.parent):
         raise LinkError("preview_mismatch", "the publication preview receipt is unsafe")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -5269,7 +5270,7 @@ def _write_publication_preview(
     token = str(record.get("preview_receipt") or "")
     path = _publication_preview_path(config_dir, token, subdir)
     directory = path.parent
-    if directory.is_symlink():
+    if is_link(directory):
         raise LinkError("preview_mismatch", "the publication preview store is unsafe")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
@@ -5342,7 +5343,7 @@ def _delete_publication_preview(
         path = _publication_preview_path(config_dir, token, subdir)
     except LinkError:
         return
-    if path.is_symlink() or path.parent.is_symlink():
+    if is_link(path) or is_link(path.parent):
         return
     try:
         path.unlink()

@@ -57,6 +57,7 @@ from typing import Any, Iterable, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
+from local_operator.atomic_files import is_link
 from local_operator.definition_transaction import (
     _durable_json,
     commitment,
@@ -435,7 +436,7 @@ def _agent_prose_binding(before: Any, after: Any, *, actor: str) -> dict[str, An
 
 
 def _regular_receipt(path: Path) -> dict[str, Any] | None:
-    if path.is_symlink() or not path.is_file():
+    if is_link(path) or not path.is_file():
         return None
     row = _read(path)
     return row if row is not None and type(row.get("schema")) is int else None
@@ -454,7 +455,7 @@ class LocalRoleProseReceipts:
         self.incoming: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._actions: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] | None = None
         self._proposals: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
-        if self.transactions.is_symlink():
+        if is_link(self.transactions):
             return
         families = (
             ("desktop-instructions",)
@@ -527,9 +528,9 @@ class LocalRoleProseReceipts:
         if self._proposals is None:
             self._proposals = {}
             directory = proposals_dir(self.root)
-            if not directory.is_symlink() and not self.transactions.is_symlink():
+            if not is_link(directory) and not is_link(self.transactions):
                 for path in directory.glob("pp_*.json"):
-                    if path.is_symlink() or not path.is_file():
+                    if is_link(path) or not path.is_file():
                         continue
                     row = _read(path)
                     after = row.get("after_commitment") if row else None
@@ -617,7 +618,7 @@ def _legacy_save_backup(
         session = sessions / session_id
         directory = session / PROFILE_BACKUPS_DIRNAME
         path = directory / (action.receipt_id + ".json")
-        if any(p.is_symlink() for p in (sessions, session, directory, path)) or not path.is_file():
+        if any(is_link(p) for p in (sessions, session, directory, path)) or not path.is_file():
             return False
         backup = json.loads(path.read_text(encoding="utf-8"))
         if (
@@ -718,7 +719,7 @@ def _approved_instruction_preimages(
         except ProposalError:
             continue
         journal = transactions / f"{_transaction_id(proposal_id, current_token)}.json"
-        if journal.is_symlink() or not journal.is_file():
+        if is_link(journal) or not journal.is_file():
             continue
         completed = _read(journal)
         if (
@@ -781,7 +782,7 @@ def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
         except ProposalError:
             continue
         journal = transactions / f"{_transaction_id(proposal_id, after_token)}.json"
-        if journal.is_symlink() or not journal.is_file():
+        if is_link(journal) or not journal.is_file():
             continue
         completed = _read(journal)
         if (

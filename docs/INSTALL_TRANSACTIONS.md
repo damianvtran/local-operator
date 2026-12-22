@@ -6,10 +6,12 @@ The permanent `install.lock` inode is never removed or replaced. Opening is
 no-follow and directory-descriptor anchored; nonregular, foreign-owned,
 multiply-linked, writable-by-others or changed lock/root identities refuse
 before metadata writes. Unsafe observer names are not followed either. A bounded
-nonblocking POSIX flock and a process-local mutex protect pointer changes,
+nonblocking kernel lock and a process-local mutex protect pointer changes,
 launcher/shim changes, candidate registration/discard, migration/rollback and
-pruning. Nested primitives reuse and validate the actual held descriptor; they
-do not open a second lock. Unsupported locking platforms refuse before writes.
+pruning. The kernel lock is flock on POSIX and a byte range of the same file on
+Windows, where the access list answers what owner and mode answer elsewhere.
+Nested primitives reuse and validate the actual held descriptor; they do not open
+a second lock. Unsupported locking platforms refuse before writes.
 This does not exclude older installers or other noncooperating processes.
 
 ## Preparation and promotion
@@ -54,6 +56,16 @@ Both preparation and promotion of a MUTABLE (pip/pipx, in-place) install require
 no busy session in the configured and locally discoverable session namespaces.
 Missing/unreadable/incompletely parsed records fail closed; a wedged busy record
 is not idle. There is no force bypass.
+On Windows, which has no generations, a uv-tool install is tried in a separate
+folder first. Then the running files are renamed aside, the install is repeated in
+place, and the old files are renamed back if anything fails (`windows_install.py`).
+The install lock is held throughout, by every route, and the busy check is repeated
+right before the first move. If the process is killed partway, `lop.cmd` stands where
+`lop.exe` was: typing `lop` runs it, and it finishes or undoes the update and then runs
+the command. A plain `lop` script does the same in Git Bash, which does not look for
+`.cmd` files. `scripts/install.ps1` starts with the same repair. pip and
+pipx have no such way back there, so `lop update` prints the command to run instead.
+Two cmd.exe limits apply while `lop.cmd` stands in: a quoted `"lop"` leaves `%~dp0` as the current folder, so the repair does not run and only the printed manual command remains; and PowerShell hands an argument containing `&` to cmd, which cuts it there unless the `&` is surrounded by spaces (so `lop update --check 'x&whoami'` passes `x` and runs `whoami`). Type plain `lop` while a repair is pending.
 This census is **not** an exclusion protocol for a session becoming busy after
 it is sampled, nor a promise to discover an unregistered arbitrary profile.
 Immutable generations do NOT take this gate at all: a promotion lands in its own

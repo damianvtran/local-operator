@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator import browser_files
+from local_operator.atomic_files import is_link as _is_link
 from local_operator.computer_use.protocol import (
     RecordScope,
     RecordStartResult,
@@ -79,7 +80,7 @@ def _reject_symlink_ancestors(parent: Path) -> None:
         if ancestor == ancestor.parent:
             break
         try:
-            is_link = ancestor.is_symlink()
+            is_link = _is_link(ancestor)
         except OSError as exc:
             raise ValueError(
                 f"Recording parent directory could not be inspected ({ancestor}): "
@@ -155,7 +156,7 @@ def validate_default_recording_dir(config_dir: Path) -> Path:
         if base_cfg.exists() and not base_cfg.is_dir():
             raise ValueError(f"Config directory path {base_cfg} exists and is not a directory.")
         rec_dir = base_cfg / COMPUTER_RECORDINGS_DIRNAME
-        if rec_dir.is_symlink():
+        if _is_link(rec_dir):
             raise ValueError(
                 f"Recordings directory {rec_dir} is a symlink; "
                 "refusing to write recordings through it."
@@ -174,7 +175,7 @@ def _generate_default_recording_path(config_dir: Path) -> Path:
     rec_dir = validate_default_recording_dir(config_dir)
     try:
         rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if rec_dir.is_symlink() or not rec_dir.is_dir():
+        if _is_link(rec_dir) or not rec_dir.is_dir():
             raise ValueError(
                 f"Recordings directory {rec_dir} is not a real directory; "
                 "refusing to write recordings."
@@ -194,9 +195,9 @@ def _generate_default_recording_path(config_dir: Path) -> Path:
         try:
             free = (
                 not candidate.exists()
-                and not candidate.is_symlink()
+                and not _is_link(candidate)
                 and not sidecar.exists()
-                and not sidecar.is_symlink()
+                and not _is_link(sidecar)
             )
         except OSError as exc:
             raise ValueError(
@@ -257,7 +258,7 @@ def resolve_recording_path(
 
     # Check the unresolved leaf first so dangling symlinks are caught before
     # resolve() / exists() can follow them.
-    if candidate.is_symlink():
+    if _is_link(candidate):
         raise ValueError(
             f"Recording target {candidate} is a symlink; recordings are never written through one."
         )
@@ -280,7 +281,7 @@ def resolve_recording_path(
     resolved = resolved_parent / candidate.name
 
     # Re-check leaf on the resolved parent (defends against case/alias collisions).
-    if resolved.is_symlink():
+    if _is_link(resolved):
         raise ValueError(
             f"Recording target {resolved} is a symlink; recordings are never written through one."
         )
@@ -289,7 +290,7 @@ def resolve_recording_path(
 
     if check_sidecar:
         sidecar = resolved.with_suffix(".events.jsonl")
-        if sidecar.is_symlink():
+        if _is_link(sidecar):
             raise ValueError(
                 f"Recording events sidecar {sidecar} is a symlink; refusing to write through one."
             )

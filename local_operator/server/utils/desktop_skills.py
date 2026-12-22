@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.hub_sync.skill_document import (
     HUB_PUBLISH_BUDGETS,
     MAX_FILES,
@@ -172,7 +173,7 @@ def _skill_tree_sig(base_dir: Path) -> tuple[tuple[str, int, int, int, int], ...
                 for item in it:
                     rel = f"{prefix}/{item.name}" if prefix else item.name
                     st = item.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(st.st_mode):
+                    if stat_is_link(st):
                         return None
                     entries.append((rel, st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
                     if len(entries) > _TREE_SIG_ENTRY_CAP:
@@ -317,7 +318,7 @@ def _walk_files(base: Path) -> tuple[list[tuple[str, Path]], bool]:
             seen += 1
             if seen > _MAX_LISTED_ENTRIES:
                 return found, True
-            if entry.name.startswith(".") or entry.is_symlink():
+            if entry.name.startswith(".") or is_link(entry):
                 continue
             path = Path(entry.path)
             if entry.is_dir(follow_symlinks=False):

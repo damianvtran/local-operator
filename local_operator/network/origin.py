@@ -57,6 +57,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import is_link
 from local_operator.session.compression import ARCHIVE_FILENAMES
 
 logger = logging.getLogger(__name__)
@@ -543,7 +544,7 @@ def downgrade_stamps(directory: Path) -> int:
     produces. Callers must treat ANY exception as a refusal.
     """
     for current, dirnames, filenames in os.walk(directory, followlinks=False):
-        dirnames[:] = [name for name in dirnames if not Path(current, name).is_symlink()]
+        dirnames[:] = [name for name in dirnames if not is_link(Path(current, name))]
         for name in filenames:
             if name in TRANSCRIPT_ARCHIVE_NAMES:
                 raise ImportStampsRefused(
@@ -552,12 +553,12 @@ def downgrade_stamps(directory: Path) -> int:
                 )
     total = 0
     for current, dirnames, filenames in os.walk(directory, followlinks=False):
-        dirnames[:] = [name for name in dirnames if not Path(current, name).is_symlink()]
+        dirnames[:] = [name for name in dirnames if not is_link(Path(current, name))]
         for name in filenames:
             if not name.endswith(".jsonl"):
                 continue
             path = Path(current, name)
-            if path.is_symlink() or not path.is_file():
+            if is_link(path) or not path.is_file():
                 continue
             total += _downgrade_file(path)
     if total:

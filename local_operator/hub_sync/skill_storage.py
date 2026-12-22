@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
+from local_operator.atomic_files import is_link, replace_waited
 from local_operator.config import ConfigManager, read_config_values
 from local_operator.config_writer import config_write_lock
 from local_operator.hub_sync.identity import LinkError, LinkIdentity
@@ -35,7 +36,11 @@ from local_operator.hub_sync.provenance import (
     read_baseline,
     write_baseline,
 )
-from local_operator.hub_sync.skill_document import SkillDocument, validate_name
+from local_operator.hub_sync.skill_document import (
+    SkillDocument,
+    SkillValidationError,
+    validate_name,
+)
 from local_operator.hub_sync.transactions import (
     MAX_RECORD_BYTES,
     LocalTransaction,
@@ -498,12 +503,12 @@ class ManagedSkillStorage:
             if (
                 snapshot_path.parent != backups
                 or not snapshot_path.name.startswith(f"skill-adopt-{alias}-")
-                or snapshot_path.is_symlink()
-                or backups.is_symlink()
+                or is_link(snapshot_path)
+                or is_link(backups)
             ):
                 raise LinkError("skill-validation", "adoption snapshot location is invalid")
             manifest_path = snapshot_path / "manifest.json"
-            if manifest_path.is_symlink():
+            if is_link(manifest_path):
                 raise LinkError("skill-validation", "adoption snapshot manifest is unsafe")
             persisted = json.loads(manifest_path.read_text())
             if (
@@ -667,7 +672,7 @@ class ManagedSkillStorage:
     def path(self, alias: str) -> Path:
         validate_name(alias)
         path = self.root / alias
-        if self.root.is_symlink() or path.is_symlink():
+        if is_link(self.root) or is_link(path):
             raise LinkError("skill-validation", "managed skill root or alias is unsafe")
         return path
 
@@ -738,7 +743,7 @@ class ManagedSkillStorage:
         operation = staging / record.operation_id
         content = operation / "content"
         for directory in (hub, staging, operation, content):
-            if directory.is_symlink():
+            if is_link(directory):
                 raise LinkError("skill-validation", "managed skill staging is unsafe")
             directory.mkdir(mode=0o700, exist_ok=True)
         # The PREVIOUS local copy is the source of each file's mode. Validate the
@@ -806,7 +811,7 @@ class ManagedSkillStorage:
             backups,
             backup,
         ):
-            if directory.is_symlink():
+            if is_link(directory):
                 raise LinkError("skill-validation", "managed skill transaction path is unsafe")
         return destination, staged, backup
 
@@ -924,8 +929,13 @@ class ManagedSkillStorage:
         _sync_ancestors(backup.parent, self.config_dir / "hub")
         _sync_ancestors(staged.parent, self.config_dir / "hub")
         if before != document.fingerprint:
+            old_moved = False
             if destination.exists():
-                os.replace(destination, backup)
+                try:
+                    replace_waited(destination, backup)
+                except PermissionError as exc:
+                    self._close_busy(transaction, staged, exc)
+                old_moved = True
                 _sync_directory(self.root)
                 notify("old-renamed")
                 # Catch an external edit between precondition read and the
@@ -933,18 +943,26 @@ class ManagedSkillStorage:
                 if self._fingerprint_path(
                     backup, alias=document.name
                 ) != before or not self._raw_matches(transaction, backup, "raw_before"):
-                    os.replace(backup, destination)
+                    replace_waited(backup, destination)
                     self.journal.transition(
                         transaction, "blocked", error_class="local-concurrent-edit"
                     )
                     raise LinkError("local-concurrent-edit", "managed skill changed during commit")
             if not self._raw_matches(transaction, staged, "raw_after"):
                 if backup.exists():
-                    os.replace(backup, destination)
+                    replace_waited(backup, destination)
                     _sync_directory(self.root)
                 self.journal.transition(transaction, "blocked", error_class="local-concurrent-edit")
                 raise LinkError("local-concurrent-edit", "managed staging changed during commit")
-            os.replace(staged, destination)
+            try:
+                replace_waited(staged, destination)
+            except PermissionError as exc:
+                if old_moved:
+                    try:
+                        replace_waited(backup, destination)
+                    except OSError:
+                        pass
+                self._close_busy(transaction, staged, exc)
             _sync_directory(self.root)
             notify("new-renamed")
         raw_key = "raw_after" if before != document.fingerprint else "raw_before"
@@ -953,6 +971,25 @@ class ManagedSkillStorage:
         ) != document.fingerprint or not self._raw_matches(transaction, destination, raw_key):
             self.journal.transition(transaction, "blocked", error_class="local-concurrent-edit")
             raise LinkError("local-concurrent-edit", "managed skill changed after commit")
+
+    def _close_busy(
+        self, transaction: LocalTransaction, staged: Path, exc: PermissionError
+    ) -> None:
+        """A rename refused because another program holds the folder: put old back and say so."""
+        try:
+            self.journal.transition(transaction, "blocked", error_class="skill-folder-in-use")
+        except Exception:
+            pass
+        for leftover in (staged, staged.parent):
+            try:
+                shutil.rmtree(leftover)
+            except OSError:
+                pass
+        raise LinkError(
+            "skill-folder-in-use",
+            "The skill folder is in use by another program. Close the program or terminal "
+            "using it, then try again.",
+        ) from exc
 
     def apply(
         self,
@@ -1305,7 +1342,7 @@ class ManagedSkillStorage:
             source = self.path(alias)
             backup = self.config_dir / "hub" / "backups" / f"skill-local-{alias}-{uuid.uuid4().hex}"
             for directory in (self.config_dir / "hub", backup.parent):
-                if directory.is_symlink():
+                if is_link(directory):
                     raise LinkError("skill-validation", "managed skill backup path is unsafe")
             backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _sync_ancestors(backup.parent, self.config_dir / "hub")
@@ -1338,7 +1375,7 @@ class ManagedSkillStorage:
                 )
             backup = self.config_dir / "hub" / "backups" / f"skill-local-{alias}-{uuid.uuid4().hex}"
             for directory in (self.config_dir / "hub", backup.parent):
-                if directory.is_symlink():
+                if is_link(directory):
                     raise LinkError("skill-validation", "managed skill backup path is unsafe")
             backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _sync_ancestors(backup.parent, self.config_dir / "hub")
@@ -1354,18 +1391,49 @@ class ManagedSkillStorage:
                 adapter = transaction.payload.get("adapter")
                 if adapter not in ("managed-skill", "managed-skill-adopt"):
                     continue
-                if not self._projection_supported():
-                    if adapter == "managed-skill-adopt":
-                        self._require_projection_support()
-                    self._require_projection_absent(
-                        validate_name(transaction.payload.get("local_alias"))
-                    )
-                with self.journal.claim(transaction.operation_id) as claimed:
-                    if claimed:
+                try:
+                    if not self._projection_supported():
                         if adapter == "managed-skill-adopt":
-                            self._recover_adoption(transaction)
-                        else:
-                            self._recover_one(transaction)
+                            self._require_projection_support()
+                        self._require_projection_absent(
+                            validate_name(transaction.payload.get("local_alias"))
+                        )
+                    with self.journal.claim(transaction.operation_id) as claimed:
+                        if claimed:
+                            if adapter == "managed-skill-adopt":
+                                self._recover_adoption(transaction)
+                            else:
+                                self._recover_one(transaction)
+                except OSError as exc:
+                    # A folder held while an interrupted swap is put back (a scanner or
+                    # antivirus) is momentary, not a damaged record. Blocking it would
+                    # close the only automatic repair and hide the skill until someone
+                    # edits the journal by hand. Leave it pending for the next read;
+                    # recovery aimed at THIS local id still re-raises.
+                    logger.warning(
+                        "will retry skill transaction %s after %s",
+                        transaction.operation_id,
+                        exc,
+                    )
+                    if local_id is not None:
+                        raise
+                except (LinkError, TransactionError, SkillValidationError, ValueError):
+                    # Recovery aimed at THIS local id refuses BEFORE touching the record:
+                    # a caller asking about one skill must not block a content-committed
+                    # transaction (or a forged alias) on its way out. A bulk read
+                    # (local_id=None) closes only the unusable record so every other
+                    # skill stays readable.
+                    if local_id is not None:
+                        raise
+                    logger.warning(
+                        "could not recover skill transaction %s", transaction.operation_id
+                    )
+                    try:
+                        self.journal.transition(
+                            transaction, "blocked", error_class="unreadable-record"
+                        )
+                    except Exception:
+                        pass
 
     # -- unpull: remove the managed copy, keep the link ------------------------------
 
@@ -1422,7 +1490,7 @@ class ManagedSkillStorage:
                 marker.parent,
                 tombstone.parent,
             ):
-                if directory.is_symlink():
+                if is_link(directory):
                     raise LinkError("skill-validation", "managed skill unpull path is unsafe")
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             tombstone.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1488,7 +1556,7 @@ class ManagedSkillStorage:
         for marker in markers:
             if not marker.exists():
                 continue
-            if marker.is_symlink():
+            if is_link(marker):
                 logger.warning("ignoring symlinked unpull marker %s", marker)
                 continue
             try:

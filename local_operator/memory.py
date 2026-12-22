@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
 
+from local_operator.atomic_files import is_link
 from local_operator.compaction.tokens import count_text_tokens
 from local_operator.memory_arguments import SCOPES as SCOPES
 from local_operator.redaction_shapes import match_shape_names
@@ -3934,7 +3935,7 @@ class MemoryStore:
         assert directory is not None
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory / SESSION_EXPORT_NAME
-        if path.is_symlink():
+        if is_link(path):
             raise MemoryError("Portable memory must not be a symlink.")
         rows = db.execute(
             "SELECT data FROM ops WHERE scope='session' AND owner=? ORDER BY origin,seq", (owner,)
@@ -4331,7 +4332,7 @@ class MemoryStore:
         path = self.session_dir / SESSION_EXPORT_NAME
         if not path.exists():
             return
-        if path.is_symlink() or not path.is_file():
+        if is_link(path) or not path.is_file():
             raise MemoryError("Portable memory must be a regular file, not a symlink.")
         with path.open("rb") as stream:
             data = stream.read(16 * 1024 * 1024 + 1)

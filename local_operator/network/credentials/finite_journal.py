@@ -24,9 +24,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, NoReturn
 
+from local_operator.atomic_files import is_link
 from local_operator.network import store
 from local_operator.network.credentials import consent, placement
 from local_operator.network.types import MeshRefusal
+from local_operator.procstate import O_BINARY
 
 LIMIT = 262144
 MAX_RECORDS = 64
@@ -62,12 +64,13 @@ def _refuse(code: str = "finite_journal_unknown") -> NoReturn:
 
 
 def _read(path: Path, limit: int) -> Any:
-    if path.is_symlink() or not path.is_file():
+    if is_link(path) or not path.is_file():
         _refuse()
     try:
         # O_NOFOLLOW also closes the race between the preceding metadata probe
-        # and opening a file replaced by a symlink. No values are logged.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # and opening a file replaced by a symlink, except on Windows, which has no
+        # such flag and keeps the probe alone. No values are logged.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | O_BINARY)
         with os.fdopen(fd, "rb") as stream:
             raw = stream.read(limit + 1)
         if len(raw) > limit:
@@ -85,7 +88,7 @@ class Journal:
         self.root = placement._config_root(root)
         self.path = placement.placement_path(network, self.root).with_name("finite-journal.json")
         self.sentinel = self.path.with_name("finite-journal.initialized.json")
-        if self.path.parent.is_symlink() or self.path.is_symlink() or self.sentinel.is_symlink():
+        if is_link(self.path.parent) or is_link(self.path) or is_link(self.sentinel):
             _refuse()
         self._permit: object | None = None
 
@@ -204,7 +207,7 @@ class Journal:
         return row
 
     def load(self) -> dict[str, Any]:
-        if self.path.parent.is_symlink() or self.path.is_symlink() or self.sentinel.is_symlink():
+        if is_link(self.path.parent) or is_link(self.path) or is_link(self.sentinel):
             _refuse()
         exists, marked = self.path.exists(), self.sentinel.exists()
         if not exists and not marked:
@@ -233,16 +236,13 @@ class Journal:
         self.load()
 
     def _publish(self, path: Path, row: dict[str, Any]) -> None:
-        if path.parent.is_symlink() or path.is_symlink():
+        if is_link(path.parent) or is_link(path):
             _refuse()
         store._write_private_json(path, row)
-        with path.open("rb") as stream:
+        # Writable, though nothing is written: Windows syncs no other kind of handle.
+        with path.open("r+b") as stream:
             os.fsync(stream.fileno())
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        store.sync_renamed_entry(path.parent)
         if _read(path, LIMIT) != row:
             _refuse()
 

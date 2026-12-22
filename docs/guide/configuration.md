@@ -262,7 +262,7 @@ it is placed *before* your own instructions so those win on conflict, and
 content identical to `system_prompt.md` is dropped rather than sent twice.
 
 ```bash
-# read a different set of shared files instead (colon-separated)
+# read a different set of shared files instead (colon-separated; `;` on Windows)
 export LOCAL_OPERATOR_ECOSYSTEM_INSTRUCTIONS=~/.config/AGENTS.md:~/team/AGENTS.md
 # or turn the import off entirely
 export LOCAL_OPERATOR_ECOSYSTEM_INSTRUCTIONS=

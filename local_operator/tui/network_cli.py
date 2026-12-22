@@ -32,6 +32,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from local_operator import procstate
 from local_operator.interpreter import python_argv
 from local_operator.network.cli import PILOT_ACT_TIMEOUT_S
 
@@ -342,6 +343,11 @@ def _reap_group(child: subprocess.Popen[str]) -> None:
     child exiting on its own, hence the guard — the fallback kill is the child
     itself, which is still by pid and still ours.
     """
+    if procstate.is_windows():
+        # No process groups there, and no ``os.killpg``: ``taskkill /T`` walks the tree.
+        if not procstate.terminate_process_tree(child.pid, force=True):
+            child.kill()
+        return
     try:
         os.killpg(os.getpgid(child.pid), signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):

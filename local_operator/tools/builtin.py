@@ -97,7 +97,12 @@ from rich.cells import cell_len
 
 from local_operator import heavy_lease, heavy_scope, memory_guard
 from local_operator.agent_shell import AGENT_SHELL_ENV, MAY_DELEGATE_ENV
-from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
+from local_operator.atomic_files import (
+    atomic_write_text,
+    discard_temp,
+    is_link,
+    unique_temp,
+)
 from local_operator.config import CONFIG_FILE_NAME, ConfigManager
 from local_operator.guardrails import git_launcher, interrupted_worktree_add
 from local_operator.guardrails import spawned as guard_spawned
@@ -900,14 +905,14 @@ def _launcher_shim_dir(root: Path, launcher: Path, *, posix_wrapper: bool = Fals
             if _is_real_directory(dest):
                 return None
             if payload is None:
-                if dest.is_symlink():
+                if is_link(dest):
                     # ``exists()`` follows the link: a pruned generation reads as gone.
                     if os.readlink(dest) == str(desired) and dest.exists():
                         continue
                 elif dest.is_file():
                     continue
             else:
-                if not dest.is_symlink() and dest.is_file():
+                if not is_link(dest) and dest.is_file():
                     try:
                         if dest.read_bytes() == payload:
                             continue
@@ -11562,7 +11567,7 @@ def _pad_existing_entry(candidate: str, pad: Path, *, allow_file: bool) -> bool:
     # the very fact this guard exists to see (review round 3, R3-2). ``touch``
     # through a symlink can create its target outside the pad; only a real
     # existing entry is a no-op.
-    if os.path.islink(candidate):
+    if is_link(Path(candidate)):
         return False
     target = _pad_target(candidate, pad)
     if target is None or not scratchpad_contains(target, pad):
@@ -15538,7 +15543,7 @@ def _walk_entries(
                 truncated = True
                 return
             try:
-                if entry.is_symlink():
+                if is_link(entry):
                     continue  # never follow links: cycles and out-of-tree escapes
                 is_dir = entry.is_dir(follow_symlinks=False)
                 is_file = entry.is_file(follow_symlinks=False)
@@ -24291,7 +24296,7 @@ def _sessions_push_source(
     denial = _confinement_denial(resolved, context, resolvable=resolvable)
     if denial is not None:
         return _error(tool_call_id, "sessions", denial)
-    if not resolvable or os.path.islink(expanded) or Path(expanded).name != resolved.name:
+    if not resolvable or is_link(Path(expanded)) or Path(expanded).name != resolved.name:
         return _error(tool_call_id, "sessions", "push needs a plain file, not a symbolic link.")
     # Resolving a parent alias can erase a sensitive spelling (e.g. a .ssh directory).
     # Check that spelling too; the child sees only the canonical path we just confined.
@@ -33410,7 +33415,7 @@ def _recording_linked_leaf(raw: str, cwd: str) -> Path | None:
     The check has to run on the UNRESOLVED spelling: `_resolve_workspace_path`
     follows the leaf, so the resolved target either looks like a plain file that
     already exists or — for a dangling link — like a free name, and the write
-    then goes THROUGH the link to wherever it points. `Path.is_symlink()` lstats
+    then goes THROUGH the link to wherever it points. `is_link(Path)` lstats
     the final component and returns False on any error, which is the right
     answer for a name that is not there.
     """
@@ -33420,7 +33425,7 @@ def _recording_linked_leaf(raw: str, cwd: str) -> Path | None:
         candidate = Path(raw)
     if not candidate.is_absolute():
         candidate = Path(cwd) / candidate
-    return candidate if candidate.is_symlink() else None
+    return candidate if is_link(candidate) else None
 
 
 def _recording_target_refusal(target: Path) -> str:
@@ -33438,7 +33443,7 @@ def _recording_target_refusal(target: Path) -> str:
             return f"its parent directory {parent} does not exist"
         if not os.access(parent, os.W_OK):
             return f"its parent directory {parent} is not writable"
-        if target.is_symlink():
+        if is_link(target):
             return f"{target} is a symlink; a recording is never written through one"
         if target.exists():
             return f"{target} already exists; a recording never overwrites — pick another name"
@@ -33499,7 +33504,7 @@ def _recording_destination(
         # The 4-hex suffix makes a same-second collision unlikely, not
         # impossible; the answer to a collision is another name, never the
         # overwrite the host refuses anyway.
-        while target.exists() or target.is_symlink():
+        while target.exists() or is_link(target):
             target = directory / files.recording_name()
     if target.suffix.lower() != ".mp4":
         return None, _error(
@@ -36414,6 +36419,8 @@ def _write_network_body(data: bytes, context: ToolContext | None) -> dict[str, A
     this function can report. A failure removes the file it created and never
     returns a path to material it could not secure.
     """
+    from local_operator.atomic_files import set_descriptor_mode
+    from local_operator.operator.trust import private_path_refusal
     from local_operator.scratchpad import ensure_scratchpad_dir, scratchpad_dir_of
 
     directory = ensure_scratchpad_dir(scratchpad_dir_of(context))
@@ -36422,10 +36429,12 @@ def _write_network_body(data: bytes, context: ToolContext | None) -> dict[str, A
     fd, name = tempfile.mkstemp(prefix="network-request-", suffix=".body", dir=directory)
     path = Path(name)
     try:
-        os.fchmod(fd, 0o600)
+        set_descriptor_mode(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        if path.stat().st_mode & 0o777 != 0o600:
+        # The mode proves it on POSIX. Windows has no such mode, so there the file's
+        # own access list is read instead of refusing every body.
+        if private_path_refusal("network body file", path) is not None:
             raise OSError("private network body file permissions could not be verified")
     except BaseException:
         try:

@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, NamedTuple, Sequence
 from urllib.parse import urlsplit
 
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.paths import config_dir
 
 # The layout names are IMPORTED, not re-spelled: the allow below must point at exactly the
@@ -1781,7 +1782,7 @@ def chmod_private(path: Path) -> bool:
     to ``chmod`` — that would tighten whatever the link points at, which is the
     bug this branch exists for.
     """
-    if path.is_symlink():
+    if is_link(path):
         lchmod = getattr(os, "lchmod", None)
         if lchmod is None:
             # Linux. The entry keeps the mode the host wrote; the 0700 session
@@ -2422,7 +2423,7 @@ def _iter_regular_files_no_symlinks(directory: Path) -> list[tuple[Path, os.stat
                 st = os.lstat(path)
             except OSError:
                 continue
-            if stat.S_ISLNK(st.st_mode):
+            if stat_is_link(st):
                 continue
             if stat.S_ISDIR(st.st_mode):
                 stack.append(path)

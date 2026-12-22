@@ -19234,7 +19234,10 @@ class OperatorApp(App[None]):
                 self.call_from_thread(self._system_notice, line)
 
         try:
-            installed = perform_upgrade(target=result.latest, kind=kind, on_prune=_report_prune)
+            # Quiet, or uv draws its progress over this screen on Windows.
+            installed = perform_upgrade(
+                target=result.latest, kind=kind, on_prune=_report_prune, quiet=True
+            )
         except UpdateError as exc:
             if "repo .venv" in str(exc) or kind is InstallKind.EDITABLE:
                 message = tui_editable_refusal()

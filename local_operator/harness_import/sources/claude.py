@@ -26,6 +26,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
+from local_operator.atomic_files import is_link
 from local_operator.harness.types import ImageContent
 from local_operator.harness_import import store
 from local_operator.harness_import.memory import MAX_MEMORY_RECORDS
@@ -236,7 +237,7 @@ def _agent_files(root: Path) -> dict[str, tuple[Path, str]]:
     # names alongside sidecars; open only the prospective parents, once each.
     canonical: dict[str, str | None] = {}
     candidates: list[tuple[Path, str, str, str]] = []
-    if projects.is_symlink():
+    if is_link(projects):
         return files
     for path in projects.rglob("*.jsonl"):
         parts = path.relative_to(projects).parts

@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.team_bridge.types import OwnerSnapshot, TeamBridgeTypeError
 from local_operator.vault_agent import (
     crypto,
@@ -700,7 +701,7 @@ def _write_transfer_devices_file(
             vdir_stat = vdir.lstat()
         except OSError as exc:
             raise TransferError("transfer_unavailable") from exc
-        if stat.S_ISLNK(vdir_stat.st_mode) or not stat.S_ISDIR(vdir_stat.st_mode):
+        if stat_is_link(vdir_stat) or not stat.S_ISDIR(vdir_stat.st_mode):
             raise TransferError("transfer_unavailable")
         with contextlib.suppress(OSError):
             os.chmod(vdir, 0o700)
@@ -712,7 +713,7 @@ def _write_transfer_devices_file(
         except OSError as exc:
             raise TransferError("transfer_unavailable") from exc
         if target_stat is not None and (
-            stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISREG(target_stat.st_mode)
+            stat_is_link(target_stat) or not stat.S_ISREG(target_stat.st_mode)
         ):
             raise TransferError("transfer_unavailable")
 
@@ -783,7 +784,7 @@ def _wipe_if_same_binding(
         except OSError:
             st = None
         if st is not None:
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if stat_is_link(st) or not stat.S_ISREG(st.st_mode):
                 _wipe_transfer_devices_file_unlocked(root)
             else:
                 try:
@@ -827,7 +828,7 @@ def _wipe_if_same_bytes(
         except OSError:
             st = None
         if st is not None:
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if stat_is_link(st) or not stat.S_ISREG(st.st_mode):
                 _wipe_transfer_devices_file_unlocked(root)
             else:
                 try:
@@ -856,7 +857,7 @@ def _read_transfer_devices_snapshot(config_dir: Path) -> tuple[dict[str, Any], b
             return None
         except OSError:
             return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if stat_is_link(st) or not stat.S_ISREG(st.st_mode):
             _wipe_transfer_devices_file_unlocked(root)
             return None
         if st.st_size <= 0 or st.st_size > 262_144:

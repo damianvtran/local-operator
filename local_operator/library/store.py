@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from local_operator.atomic_files import is_link
 from local_operator.library import classify, identity
 from local_operator.library import index as library_index
 from local_operator.library import previews as library_previews
@@ -2915,7 +2916,7 @@ class LibraryStore:
     def thumb_size(self) -> tuple[int, int]:
         """``(files, bytes)`` of the thumbnail cache (both flat and sharded)."""
         root = self.config_dir / "cache" / "library" / "thumbs"
-        if root.is_symlink() or not root.is_dir():
+        if is_link(root) or not root.is_dir():
             return (0, 0)
         files = 0
         total = 0
@@ -2925,12 +2926,12 @@ class LibraryStore:
             return (0, 0)
         for entry in entries:
             try:
-                if entry.is_symlink():
+                if is_link(entry):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     for child in os.scandir(entry.path):
                         try:
-                            if child.is_symlink() or not child.is_file(follow_symlinks=False):
+                            if is_link(child) or not child.is_file(follow_symlinks=False):
                                 continue
                             size = child.stat(follow_symlinks=False).st_size
                         except OSError:
@@ -2959,7 +2960,7 @@ class LibraryStore:
           is never deleted mid-flight.
         """
         root = self.config_dir / "cache" / "library" / "thumbs"
-        if root.is_symlink() or not root.is_dir():
+        if is_link(root) or not root.is_dir():
             return 0
         try:
             root_resolved = root.resolve()
@@ -2980,7 +2981,7 @@ class LibraryStore:
         try:
             with os.scandir(root) as top_iter:
                 for entry in top_iter:
-                    if entry.is_symlink():
+                    if is_link(entry):
                         continue
                     entry_path = Path(entry.path)
                     if entry.is_dir(follow_symlinks=False):
@@ -2993,9 +2994,7 @@ class LibraryStore:
                         try:
                             with os.scandir(entry.path) as child_iter:
                                 for child in child_iter:
-                                    if child.is_symlink() or not child.is_file(
-                                        follow_symlinks=False
-                                    ):
+                                    if is_link(child) or not child.is_file(follow_symlinks=False):
                                         continue
                                     candidates.append(Path(child.path))
                         except OSError:
@@ -3007,7 +3006,7 @@ class LibraryStore:
         removed = 0
         for candidate in candidates:
             try:
-                if candidate.is_symlink():
+                if is_link(candidate):
                     continue
                 resolved_path = candidate.resolve()
                 if not resolved_path.is_relative_to(root_resolved):
@@ -3022,7 +3021,7 @@ class LibraryStore:
                 continue
         for shard_dir in shard_dirs:
             with suppress(OSError):
-                if not shard_dir.is_symlink() and shard_dir.resolve().is_relative_to(root_resolved):
+                if not is_link(shard_dir) and shard_dir.resolve().is_relative_to(root_resolved):
                     shard_dir.rmdir()
         return removed
 

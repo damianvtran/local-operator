@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
+from local_operator.atomic_files import is_link
 from local_operator.config_writer import serialized_config_path_write
 from local_operator.hub_sync.identity import (
     Kind,
@@ -456,7 +457,7 @@ def _refuse_links(path: Path) -> None:
     """A symlinked record or directory is refused: it could aim a write elsewhere."""
 
     for candidate in (path, path.parent):
-        if candidate.is_symlink():
+        if is_link(candidate):
             raise BaselineError(f"{candidate} is a symlink; refusing to use it")
 
 

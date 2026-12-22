@@ -95,6 +95,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from local_operator.atomic_files import is_link
 from local_operator.network import definitions, wire
 from local_operator.network.types import MeshRefusal
 
@@ -243,7 +244,7 @@ def _skill_dirs(root: Path, *, with_links: bool = False) -> list[tuple[str, Path
         if entry.name.startswith("."):
             continue  # discovery skips dot-entries; so does the sync
         try:
-            if entry.is_symlink():
+            if is_link(entry):
                 if with_links and entry.is_dir(follow_symlinks=True):
                     found.append((entry.name, Path(entry.path), True))
                 continue
@@ -546,12 +547,10 @@ def local_skills(root: Path) -> list[LocalSkill]:
     out: list[LocalSkill] = []
     entries = _skill_dirs(root, with_links=True)
     top_level = frozenset(
-        name
-        for name, path, is_link in entries
-        if not is_link and os.path.lexists(path / "SKILL.md")
+        name for name, path, linked in entries if not linked and os.path.lexists(path / "SKILL.md")
     )
-    for name, path, is_link in entries:
-        if is_link:
+    for name, path, linked in entries:
+        if linked:
             out.append(
                 LocalSkill(
                     name=name,
@@ -697,8 +696,8 @@ def apply_skill(root: Path, payload: Mapping[str, Any], *, origin_device: str) -
         return _refused(name, "it was sent in a skill format this device does not read")
     try:
         validate_name(name)
-    except SkillValidationError:
-        return _refused(name, "its name is not a lower-kebab-case skill name")
+    except SkillValidationError as exc:
+        return _refused(name, str(exc))
     try:
         ref = skill_bundle.SkillBundleRef.from_json(payload.get("bundle"))
     except skill_bundle.SkillBundleError as exc:
@@ -745,7 +744,7 @@ def _current_tree(dest: Path) -> str | None:
     """``None`` when absent; ``"unreadable"`` for anything that is not a plain tree."""
     if not os.path.lexists(dest):
         return None
-    if dest.is_symlink() or not dest.is_dir():
+    if is_link(dest) or not dest.is_dir():
         return "unreadable"
     return _tree_hash(dest) or "unreadable"
 
@@ -1278,7 +1277,7 @@ def _sweep_stage(root: Path, *, now: float | None = None) -> int:
     # symlinked ``network/``) and the sweep would delete aged entries in its
     # target (review round 2, R2-2). The apply's own stage never is one.
     try:
-        if base.is_symlink() or base.parent.is_symlink():
+        if is_link(base) or is_link(base.parent):
             return 0
         _assert_inside_root(base, root)
         _assert_not_sessions(base, root)

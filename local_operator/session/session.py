@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, Any, Literal, NamedTuple, TypedDict, cast
 
 from local_operator import loaded_tree
+from local_operator.atomic_files import is_link
 from local_operator.compaction.carry import (
     is_carried_tier,
     read_recent_decisions,
@@ -39799,7 +39800,7 @@ class Session:
                         )
 
                         candidate = scratchpad_path / PRE_MUTATION_BACKUP_DIRNAME
-                        if candidate.is_dir() and not candidate.is_symlink():
+                        if candidate.is_dir() and not is_link(candidate):
                             backup_dir = candidate
                 except OSError:
                     backup_dir = None

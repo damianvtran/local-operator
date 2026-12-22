@@ -74,8 +74,8 @@ from typing import (
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from local_operator import install_transaction, launchd
-from local_operator.atomic_files import atomic_symlink, atomic_write_bytes
+from local_operator import install_transaction, launchd, procstate
+from local_operator.atomic_files import atomic_symlink, atomic_write_bytes, is_link
 from local_operator.helpers import retention_label
 
 # Re-exported, not defined here: the CLI parser needs this one int to render
@@ -3192,7 +3192,7 @@ def disk_build(root: str | Path | None = None) -> BuildStamp | None:
         return None
     target = current_install_root()
     if target is None:
-        if pointer_path().is_symlink():
+        if is_link(pointer_path()):
             return None
         try:
             target = Path(sys.prefix).resolve()
@@ -3611,7 +3611,7 @@ def _check_promotion(
     # A pointer commit affects future starts, never the immutable trees held by
     # existing runtimes. Keep all ownership/fresh-current/stale-candidate fences
     # below; the mutable installer alone needs the whole-fleet idle admission.
-    if generation.parent.resolve() != generations_dir().resolve() or generation.is_symlink():
+    if generation.parent.resolve() != generations_dir().resolve() or is_link(generation):
         raise UpdateError("candidate does not belong to this install root; nothing was promoted")
     candidate_version = generation_version(generation)
     if target and candidate_version != target:
@@ -3760,7 +3760,7 @@ def _remove_tree(path: Path) -> bool:
 def _remove_tree_unlocked(path: Path) -> bool:
     """The existing removal mechanics; install-owned callers are fenced above."""
     try:
-        present = path.exists() or path.is_symlink()
+        present = path.exists() or is_link(path)
     except (OSError, RuntimeError):
         # ``Path.exists`` reaches ELOOP through ``stat()``, and pathlib raises
         # that as a RuntimeError rather than answering False (measured on 3.12:
@@ -3795,7 +3795,7 @@ def _remove_tree_unlocked(path: Path) -> bool:
         is not the tree.
         """
         try:
-            if candidate.is_symlink():
+            if is_link(candidate):
                 return False
             return candidate.resolve().is_relative_to(root)
         except (OSError, RuntimeError):  # pragma: no cover — gone, or a loop
@@ -3845,7 +3845,7 @@ def _remove_tree_unlocked(path: Path) -> bool:
         shutil.rmtree(path, onexc=_with_write_bits)
     except OSError:
         logger.debug("could not remove %s", path, exc_info=True)
-    if path.exists() or path.is_symlink():
+    if path.exists() or is_link(path):
         # Announced rather than swallowed: every caller's message about this tree
         # (a refusal, a ``removed:`` line) claims it is gone.
         logger.warning("could not remove %s; it is still on disk", path)
@@ -4032,7 +4032,7 @@ def daemon_image() -> Path | None:
     """
     if not _may_name_the_shim():
         return None
-    if not pointer_path().is_symlink():
+    if not is_link(pointer_path()):
         return None
     path = daemon_image_path()
     return path if path.is_file() else None
@@ -4070,7 +4070,7 @@ def ensure_daemon_image(generation: Path | None = None) -> Path | None:
             return None
     elif not _may_name_the_shim():
         return None
-    if not pointer_path().is_symlink():
+    if not is_link(pointer_path()):
         # The shim execs ``current``. With no pointer there is nothing for it to
         # name, and a shim that can only exit 78 is worse than no shim: the
         # installers would render a plist naming a program that is guaranteed to
@@ -4371,8 +4371,7 @@ def generation_layout_refusal() -> str:
         "writes those entries as <entry>.exe besides, so the second half of the layout "
         "cannot be built and `lop` on PATH would keep running the previous install while "
         "`current` had already moved.\n"
-        "Use `uv tool install --force local-operator` instead: it updates this machine in "
-        "place, which is how it has always updated here."
+        "Use `lop update` instead: it updates this machine in place."
     )
 
 
@@ -4410,7 +4409,7 @@ def _pointer_consumers() -> tuple[Path, ...]:
         return tuple(found)
     for entry in entries:
         try:
-            if not entry.is_symlink():
+            if not is_link(entry):
                 continue
             target = Path(os.readlink(entry))
         except OSError:  # pragma: no cover — vanished under us, nothing to blame it for
@@ -4431,7 +4430,7 @@ def _atomic_symlink(link: Path, target: Path) -> bool:
     """Point ``link`` at ``target`` with a rename, so no reader sees a gap."""
     try:
         link.parent.mkdir(parents=True, exist_ok=True)
-        if link.is_symlink() and os.readlink(link) == str(target):
+        if is_link(link) and os.readlink(link) == str(target):
             return True
         atomic_symlink(link, target, marker="tmp")
         return True
@@ -4551,7 +4550,7 @@ def _rebind_scripts(install_root: Path, source_root: Path) -> tuple[list[Path], 
     rewritten: list[Path] = []
     failed: list[Path] = []
     for entry in sorted(bin_dir.iterdir()):
-        if entry.is_symlink() or not entry.is_file():
+        if is_link(entry) or not entry.is_file():
             continue
         try:
             data = entry.read_bytes()
@@ -6512,7 +6511,7 @@ def prune_generations(
         referenced = referenced.roots
     wanted: set[Path] = set()
     current = current_generation()
-    if current is None and pointer_path().is_symlink():
+    if current is None and is_link(pointer_path()):
         # A pointer that EXISTS and does not resolve: a flip being renamed, or a
         # link left dangling by a deleted generation. Either way this function
         # cannot tell which tree is live, and the answer to "I cannot tell" is
@@ -6522,7 +6521,7 @@ def prune_generations(
             "install pointer %s does not resolve; keeping every generation", pointer_path()
         )
         everything = sorted(
-            (path for path in generations.iterdir() if path.is_dir() and not path.is_symlink()),
+            (path for path in generations.iterdir() if path.is_dir() and not is_link(path)),
             key=lambda path: (path.stat().st_mtime, path.name),
         )
         return PrunePlan(
@@ -6566,7 +6565,7 @@ def prune_generations(
         # and ``_remove_tree`` refuses a symlink by design — but a link is not one
         # of our generations, so it is not a pruning candidate at all (review
         # round 4, R4-1: this is the shape that handed one to the remover).
-        (path for path in generations.iterdir() if path.is_dir() and not path.is_symlink()),
+        (path for path in generations.iterdir() if path.is_dir() and not is_link(path)),
         # SORTED BY NAME, NEVER BY mtime (2026-10-10, QA round 1 on #2173's
         # install flow): the name is ``<stamp>-<token>``, timestamp first, so
         # name order IS creation order — and unlike the directory mtime it
@@ -7593,7 +7592,7 @@ def install_status_command() -> int:
         # legible is the one place that must not blur them. The layout question is
         # answered by the LAYOUT, not by the pointer: the D7 sentence is for a
         # machine that has none.
-        if pointer.is_symlink():
+        if is_link(pointer):
             print(_field("pointer:", f"{pointer} -> (unresolved)"))
         elif generations_dir().is_dir() and any(generations_dir().iterdir()):
             print(_field("pointer:", f"{pointer} -> (absent)"))
@@ -7700,7 +7699,7 @@ def _target_install_root_for_check() -> tuple[Path | None, str | None]:
         return root, None
     pointer = pointer_path()
     has_generations = generations_dir().is_dir() and any(generations_dir().iterdir())
-    if pointer.is_symlink():
+    if is_link(pointer):
         return None, f"current pointer {pointer} is dangling"
     if has_generations:
         return None, f"current pointer {pointer} is missing"
@@ -7775,7 +7774,7 @@ def _validate_rollback_target_name(name: str) -> Path:
         )
     gen_dir = generations_dir().resolve()
     candidate = generations_dir() / name
-    if candidate.is_symlink():
+    if is_link(candidate):
         raise UpdateError(f"refusing symlink generation {name!r}")
     if not candidate.is_dir():
         raise UpdateError(f"generation {name!r} does not exist under {generations_dir()}")
@@ -7810,11 +7809,7 @@ def _select_healthy_rollback_generation(explicit: str | None = None) -> tuple[Pa
     if not generations_dir().is_dir():
         raise UpdateError("no install generations on this machine")
     candidates = sorted(
-        (
-            entry
-            for entry in generations_dir().iterdir()
-            if entry.is_dir() and not entry.is_symlink()
-        ),
+        (entry for entry in generations_dir().iterdir() if entry.is_dir() and not is_link(entry)),
         key=lambda path: path.name,
         reverse=True,
     )
@@ -7871,7 +7866,7 @@ def _rollback_to_healthy_generation(
                 "retry `lop install rollback`"
             )
         gen_dir = generations_dir().resolve()
-        if target.is_symlink() or not target.is_dir():
+        if is_link(target) or not target.is_dir():
             raise UpdateError(
                 f"rollback target {target.name} is no longer available; "
                 "retry `lop install rollback`"
@@ -8058,6 +8053,10 @@ def _repair_in_place_tree(
     executable: str | None = None,
 ) -> Any:
     """Run eager no-cache rescue repair (plus pip ``--force-reinstall`` fallback) and verify."""
+    _refuse_unsafe_windows_installer(detected)
+    if detected is InstallKind.UV_TOOL and procstate.is_windows():
+        replace_running_windows_install(root, version=target)
+        return _verify_in_place_install(root)
     rescue_argv, rescue_image = rescue_installer_invocation(
         detected,
         executable=executable,
@@ -8292,6 +8291,70 @@ def unknown_refusal(
 
 def git_snapshot_notice() -> str:
     return "this runtime was built from git; " "lop update will replace it with the PyPI wheel"
+
+
+def _refuse_unsafe_windows_installer(kind: InstallKind) -> None:
+    """pip and pipx cannot replace a running lop on Windows and have no way back.
+
+    Measured on windows-latest: pip stopped at the open ``lop.exe`` partway through and
+    left no importable package behind. The uv route is the one with a rollback.
+    """
+    if not procstate.is_windows() or kind is InstallKind.UV_TOOL:
+        return
+    command = "pipx upgrade local-operator"
+    if kind is InstallKind.PIP:
+        command = f'& "{sys.executable}" -m pip install -U local-operator'
+    raise UpdateError(
+        f"on Windows lop cannot update a {kind.value} install while it is running, so "
+        "nothing was changed. Close every lop window and background service, then run "
+        f"this in PowerShell:\n  {command}"
+    )
+
+
+def replace_running_windows_install(root: Path, *, version: str, quiet: bool = False) -> None:
+    """The in-place uv-tool install on Windows; raises unless ``root`` ends up working.
+
+    A plain ``uv tool install --force`` cannot replace the environment it was started
+    from there and breaks it trying: see :mod:`local_operator.windows_install`. Every
+    in-place uv route has to come through here on Windows, so the lock and the busy
+    check are taken here too and not left to each of them.
+
+    ``quiet`` is for callers that own the screen or have none: uv's words are kept back
+    and end up in the error instead.
+    """
+    from local_operator import windows_install
+
+    said: list[str] = []
+
+    def check(environment: Path) -> str:
+        report = _verify_in_place_install(environment)
+        return "" if report.ok else _format_health_failure(report)
+
+    def install(argv: list[str], env: dict[str, str]) -> int:
+        return install_transaction.run_installer(
+            argv, env=env, on_output=said.append if quiet else None, candidate=False
+        )
+
+    try:
+        with install_transaction.transaction(stable_root(), operation="replace running install"):
+            _admit_install()
+            windows_install.replace_running_install(
+                root,
+                version=version,
+                stable_root=stable_root(),
+                attempts=[
+                    installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+                    rescue_installer_invocation(InstallKind.UV_TOOL, version=version)[0],
+                ],
+                install=install,
+                check=check,
+                admit=_admit_install,
+            )
+    except UpdateError as exc:
+        tail = " ".join("".join(said[-1:]).split())[-600:]
+        if not tail:
+            raise
+        raise UpdateError(f"{exc}\nInstaller output: {tail}") from exc
 
 
 def _run_installer(argv: list[str], *, executable: str | None = None) -> int:
@@ -8590,6 +8653,7 @@ def perform_upgrade(
     on_prune: Callable[["PrunePlan"], None] | None = None,
     on_promoted: Callable[[Path], None] | None = None,
     team_signing_prompt: bool = False,
+    quiet: bool = False,
 ) -> str:
     """Run the detected installer. Returns ``target`` (this process cannot re-read it).
 
@@ -8642,10 +8706,8 @@ def perform_upgrade(
         # the update itself works. The alternative is a launcher that needs no
         # symlink; until that exists this is a documented degradation rather
         # than a half-adopted layout (see :func:`generation_layout_supported`).
-        logger.warning(
-            "not using the generation layout on this platform: %s",
-            generation_layout_refusal(),
-        )
+        # Not on screen: the update is about to run, and nothing here needs doing.
+        logger.debug("not using the generation layout on this platform")
     if run is None and upgrade_runs_in_generation(detected):
         # ``target`` is the PyPI version just installed, and this path is always
         # a PyPI wheel unless the caller passed ``source`` (a git snapshot):
@@ -8697,6 +8759,7 @@ def perform_upgrade(
     else:
         # Mutable legacy installers cannot prepare beside current; retain the
         # transaction across their whole write and refuse busy admission first.
+        _refuse_unsafe_windows_installer(detected)
         with install_transaction.transaction(stable_root(), operation="legacy in-place upgrade"):
             _admit_install()
             # THE IN-PLACE INSTALL IS THE ONE HAZARD THIS FUNCTION STILL COMMITS, and
@@ -8725,8 +8788,12 @@ def perform_upgrade(
             # ``withdraw_involuntary_stops``.
             try:
                 root = Path(prefix) if prefix is not None else Path(sys.prefix)
-                code = _run_installer(argv, executable=image)
-                health_report = _verify_in_place_install(root) if code == 0 else None
+                if detected is InstallKind.UV_TOOL and procstate.is_windows():
+                    replace_running_windows_install(root, version=target, quiet=quiet)
+                    code, health_report = 0, None  # it raised if either was bad
+                else:
+                    code = _run_installer(argv, executable=image)
+                    health_report = _verify_in_place_install(root) if code == 0 else None
                 if code != 0 or (health_report is not None and not health_report.ok):
                     logger.warning(
                         "in-place upgrade failed or produced an unhealthy install; "
@@ -8772,10 +8839,10 @@ def perform_upgrade(
     # it is the layout ``lop-update`` shares. pipx and pip installs never had
     # a marker and gain nothing from one: they compare on version alone.
     #
-    # Reached only through the ``run`` seam now: the real uv-tool upgrade was
-    # handled above, and there the marker is written into the new generation
-    # before it becomes visible (``install_into_generation`` step 2) rather than
-    # into a tree that is already in use.
+    # Reached through the ``run`` seam and on Windows, which has no generations.
+    # Elsewhere the real uv-tool upgrade was handled above, and there the marker is
+    # written into the new generation before it becomes visible
+    # (``install_into_generation`` step 2) rather than into a tree already in use.
     if detected is InstallKind.UV_TOOL:
         root = Path(prefix) if prefix is not None else Path(sys.prefix)
         if not write_source_marker(root, version=target):
@@ -9012,7 +9079,7 @@ def _remove_refresh_run(root: Path, unit: str, run: Path) -> bool:
     except through :func:`_refresh_runs`, a glob of that root.
     """
     try:
-        if run.is_symlink() or not run.is_dir():
+        if is_link(run) or not run.is_dir():
             return False
         if run.resolve().parent != root.resolve():
             return False
@@ -11552,7 +11619,7 @@ def _services_stage(
             kind = install_kind()
         except Exception:  # noqa: BLE001 — an unreadable kind keeps the plain refusal
             kind = InstallKind.UNKNOWN
-        if kind in (InstallKind.PIPX, InstallKind.PIP):
+        if _updates_in_place(kind):
             _advise_inplace_daemons(kind, installed=installed)
             return StageReport()
         print(
@@ -12026,8 +12093,15 @@ def _incomplete_daemons(report: StageReport) -> list[dict[str, str]]:
     return rows
 
 
+def _updates_in_place(kind: InstallKind) -> bool:
+    """Whether an update replaces this install where it is, with no pointer to follow."""
+    if kind is InstallKind.UV_TOOL:
+        return procstate.is_windows()
+    return kind in (InstallKind.PIPX, InstallKind.PIP)
+
+
 def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> None:
-    """After a pipx or pip upgrade, say how running daemons reach the new build.
+    """After a pipx, pip or Windows upgrade, say how running daemons reach the new build.
 
     Those installs have no generation pointer, so the services stage refuses (see
     :func:`_services_refusal`) and its own sentence — "run the update from the
@@ -12050,7 +12124,7 @@ def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> No
       replaced the install (``installed``); a run that installed nothing cannot have
       left a plist-only daemon behind.
     """
-    if kind not in (InstallKind.PIPX, InstallKind.PIP):
+    if not _updates_in_place(kind):
         return
     try:
         from local_operator.services import _serves_current_build
@@ -12064,6 +12138,11 @@ def _advise_inplace_daemons(kind: InstallKind, *, installed: bool = False) -> No
         logger.debug("daemon census for the in-place advice failed", exc_info=True)
         return
     if not (serve_behind or supervised_behind):
+        return
+    if procstate.is_windows():
+        from local_operator.services import WINDOWS_SERVICES_ADVICE
+
+        print(WINDOWS_SERVICES_ADVICE, file=sys.stderr)
         return
     from local_operator.i18n.keys import cli_update_daemons as _k
     from local_operator.i18n.text import tr

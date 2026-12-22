@@ -268,9 +268,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/disk_pressure.py::_remove_tree",
         "os.unlink",
-        "Unlinks one file entry of an operator-named project's build-output tree; "
-        "config-dir roots are refused at plan and removal time.",
-        2,
+        "Unlinks one file entry, or on Windows first a top-down junction entry, of an "
+        "operator-named project's build-output tree; config-dir roots are refused at plan "
+        "and removal time.",
+        3,
     ),
     (
         "local_operator/disk_pressure.py::_remove_tree",
@@ -3521,6 +3522,51 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "nonce/PID-validated INSTALLROOT/generation attempt FILE only; unlink refuses directories",
         1,
     ),
+    # Windows' in-place update. Everything is under INSTALLROOT/swap/<attempt>, in
+    # ``sys.prefix`` (uv's environment for lop), or a launcher FILE beside ``lop.exe``;
+    # none of them holds a sessions/ directory.
+    (
+        "local_operator/windows_install.py::replace_running_install",
+        "shutil.rmtree",
+        "this attempt's own INSTALLROOT/swap/<attempt>, before anything of lop was moved there",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_rehearse",
+        "shutil.rmtree",
+        "the trial install this call just made at INSTALLROOT/swap/<attempt>/new",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_Swap.settle",
+        "<path>.unlink",
+        "FILES: the lop.cmd stand-ins this swap wrote beside lop.exe, and its journal",
+        2,
+    ),
+    (
+        "local_operator/windows_install.py::_discard",
+        "<path>.unlink",
+        "a settled attempt's python.exe FILE under INSTALLROOT/swap; proves it is not running",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_discard",
+        "shutil.rmtree",
+        "a settled attempt's INSTALLROOT/swap/<attempt>, once nothing runs from it",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_move",
+        "os.rename",
+        "lop's own uv environment and launchers, between their place and INSTALLROOT/swap",
+        1,
+    ),
+    (
+        "local_operator/windows_install.py::_move",
+        "os.rmdir",
+        "a folder of that environment just emptied; rmdir refuses one with anything in it",
+        1,
+    ),
     # The durable update-operation RECORD: an atomic staged-FILE write under the
     # node-local INSTALLROOT/.update-operations directory, never a session store.
     # Both calls are dir_fd-relative to the O_NOFOLLOW/O_DIRECTORY handle this
@@ -4622,16 +4668,10 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # INSIDE a session (title/goal/attachment sidecars, tail anchor, mesh stamp,
     # eval marker, scratchpad ``bin/lop`` shim) replace that FILE entry only.
     (
-        "local_operator/atomic_files.py::atomic_write_bytes",
+        "local_operator/atomic_files.py::replace_file",
         "os.replace",
-        "this call's own unique_temp FILE -> the caller's target FILE; a directory "
-        "target fails (EISDIR) instead of being displaced",
-    ),
-    (
-        "local_operator/atomic_files.py::atomic_symlink",
-        "os.replace",
-        "this call's own unique_temp SYMLINK -> the caller's link path; a directory "
-        "target fails instead of being displaced",
+        "the one rename of both writers: this call's own unique_temp FILE or SYMLINK -> "
+        "the caller's target; a directory target fails (EISDIR) instead of being displaced",
     ),
     (
         "local_operator/atomic_files.py::discard_temp",
@@ -4883,11 +4923,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # the call at a real <config_dir>/sessions/<id> and asserts a typed refusal
     # with sessions/ byte-identical.
     (
-        "local_operator/hub_sync/skill_storage.py::ManagedSkillStorage._swap",
-        "os.replace",
-        "Old-dir backup, edit restore, staged swap and raw_after-CAS backup restore of "
-        "<config_dir>/skills/<validated alias>; every destination comes from _locations()",
-        4,
+        "local_operator/hub_sync/skill_storage.py::ManagedSkillStorage._close_busy",
+        "shutil.rmtree",
+        "Removes ONLY this operation's content dir and its own staging/<id> parent, after "
+        "a rename was refused because another program holds the folder",
+        1,
+    ),
+    (
+        "local_operator/hub_sync/skill_bundle_storage.py::ManagedBundleStorage._close_busy",
+        "shutil.rmtree",
+        "Removes ONLY this operation's staged tree and its own .stage-<id> parent, after "
+        "a rename was refused because another program holds the folder",
+        1,
     ),
     # LOCAL REMOVE. Same path construction as above: the source is
     # ``path(alias)`` (validated alias under <config_dir>/skills, symlinks
@@ -5143,12 +5190,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "ManagedBundleStorage._discard_settled_stage",
         "shutil.rmtree",
         "Removes the settled transaction's own .stage-<op> under <config_dir>/skills/",
-    ),
-    (
-        "local_operator/hub_sync/skill_bundle_storage.py::ManagedBundleStorage.apply",
-        "os.replace",
-        "Staged->destination swap and the concurrent-edit restore under <config_dir>/skills/",
-        2,
     ),
     (
         ("local_operator/hub_sync/skill_bundle_storage.py::" "ManagedBundleStorage._recover_one"),

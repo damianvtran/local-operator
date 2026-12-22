@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
+from local_operator.atomic_files import is_link
 from local_operator.skills.discovery import Skill, packaged_skill_root
 
 MAX_READ_BYTES = 200 * 1024
@@ -152,7 +153,7 @@ def _list_directory(directory: Path, base_resolved: Path) -> str:
         entry
         for entry in entries
         if not entry.name.startswith(".")
-        and (not entry.is_symlink() or _resolver_would_accept(entry, base_resolved))
+        and (not is_link(entry) or _resolver_would_accept(entry, base_resolved))
     ]
     shown = 0
     for entry in listable:
@@ -328,13 +329,13 @@ def _reference_listing(resource: Skill, *, scheme: str) -> str:
             if child.name.startswith("."):
                 continue
             if child.is_dir():
-                if child.is_symlink() and not _contained(child, base_resolved):
+                if is_link(child) and not _contained(child, base_resolved):
                     continue
                 _walk(child, depth + 1)
             elif child.is_file():
                 if child == body_file:
                     continue
-                if child.is_symlink():
+                if is_link(child):
                     if not _contained(child, base_resolved):
                         continue
                     try:

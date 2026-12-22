@@ -1063,6 +1063,8 @@ def _process_group(pid: int) -> int:
     accident — that would be a wrong OWNED verdict, the one direction this
     check must not guess in.
     """
+    if not hasattr(os, "getpgid"):  # Windows has no process groups to report
+        return 0
     try:
         return os.getpgid(pid)
     except OSError:

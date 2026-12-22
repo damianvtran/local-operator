@@ -61,6 +61,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from local_operator.atomic_files import is_link
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.network.relay import PeerLink, RelayServer
     from local_operator.network.workset import Manifest
@@ -344,7 +346,7 @@ def confirmed_rows(
 
 def _private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink() or not path.is_dir():
+    if is_link(path) or not path.is_dir():
         raise WorksetTransferRefused("refused", f"{path} is not a private directory")
     return path
 
@@ -375,7 +377,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def _remove_tree(path: Path) -> None:
     """Remove a directory THIS MODULE created (staging/artifacts), never a symlink."""
     try:
-        if path.is_symlink():
+        if is_link(path):
             path.unlink()
         elif path.is_dir():
             shutil.rmtree(path)
@@ -744,7 +746,7 @@ def _prune_artifacts(out: Path, *, keep: Sequence[str]) -> None:
         return
     for child in children:
         stem = child.name.removesuffix(".json")
-        if not _HEX64.fullmatch(stem) or stem in wanted or child.is_symlink():
+        if not _HEX64.fullmatch(stem) or stem in wanted or is_link(child):
             continue
         try:
             child.unlink()
@@ -823,7 +825,7 @@ def _audit_workset_serve(
 def _open_artifact(out: Path, hexdigest: str) -> tuple[int, int]:
     """``(fd, size)`` of a staged artifact, opened ``O_NOFOLLOW`` and checked regular."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    if out.is_symlink():
+    if is_link(out):
         raise OSError("staging directory is a symlink")
     fd = os.open(out / hexdigest, flags)
     info = os.fstat(fd)
@@ -1107,7 +1109,7 @@ def _fetch_artifact(
 
     hexdigest = digest.removeprefix("sha256:")
     final = into / hexdigest
-    if final.is_file() and not final.is_symlink() and _sha256(final) == hexdigest:
+    if final.is_file() and not is_link(final) and _sha256(final) == hexdigest:
         return final
     part = into / f"{hexdigest}.part"
     base = {
@@ -1118,7 +1120,7 @@ def _fetch_artifact(
         "digest": digest,
     }
     offset = 0
-    if part.is_file() and not part.is_symlink():
+    if part.is_file() and not is_link(part):
         # S4: the owner answers only a span-aligned prefix, so drop the partial span.
         have = min(part.stat().st_size, expected_bytes)
         have -= have % _RESUME_ALIGN
@@ -1659,7 +1661,7 @@ def promote_incoming(root: Path | str, session_id: str) -> bool:
     arrived.
     """
     src = incoming_staging(root, session_id)
-    if not src.is_dir() or src.is_symlink() or not (src / "pending.json").is_file():
+    if not src.is_dir() or is_link(src) or not (src / "pending.json").is_file():
         return False
     dst = arrived_dir(root, session_id)
     _private_dir(dst.parent)
@@ -2047,7 +2049,7 @@ def resume_pending(server: Any) -> list[str]:
         return retried
     for child in children:
         pending = _read_json(child / "pending.json")
-        if not pending or not child.is_dir() or child.is_symlink():
+        if not pending or not child.is_dir() or is_link(child):
             continue
         restored = pending.get("restored") or {}
         plans = pending.get("plans") or []
@@ -2084,7 +2086,7 @@ def sweep_outgoing(root: Path | str, *, max_age_s: float) -> list[str]:
     cutoff = time.time() - max_age_s
     for child in children:
         try:
-            if child.is_symlink() or not child.is_dir() or child.stat().st_mtime >= cutoff:
+            if is_link(child) or not child.is_dir() or child.stat().st_mtime >= cutoff:
                 continue
             if handoff_in_flight(Path(root), child.name):
                 continue

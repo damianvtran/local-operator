@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from local_operator.atomic_files import is_link
 from local_operator.procstate import O_BINARY
 
 _fcntl: Any
@@ -1001,7 +1002,7 @@ def _enumerate_attachment_blobs(attachments_root: Path) -> list[_DiskBlobGroup]:
     """Discover all attachment blob groups across flat and ``<ab>/`` sharded layouts."""
     groups: dict[str, _DiskBlobGroup] = {}
     try:
-        if attachments_root.is_symlink() or not attachments_root.is_dir():
+        if is_link(attachments_root) or not attachments_root.is_dir():
             return []
         top_entries = list(os.scandir(attachments_root))
     except OSError:
@@ -1024,7 +1025,7 @@ def _enumerate_attachment_blobs(attachments_root: Path) -> list[_DiskBlobGroup]:
 
     for entry in top_entries:
         try:
-            if entry.is_symlink():
+            if is_link(entry):
                 continue
             if entry.is_file(follow_symlinks=False):
                 parsed = _classify_attachment_filename(entry.name)
@@ -1041,7 +1042,7 @@ def _enumerate_attachment_blobs(attachments_root: Path) -> list[_DiskBlobGroup]:
                     continue
                 for child in shard_entries:
                     try:
-                        if child.is_symlink() or not child.is_file(follow_symlinks=False):
+                        if is_link(child) or not child.is_file(follow_symlinks=False):
                             continue
                         parsed = _classify_attachment_filename(child.name)
                         if parsed is None or parsed[0][:2] != shard:

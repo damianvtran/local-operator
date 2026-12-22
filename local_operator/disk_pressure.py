@@ -160,6 +160,8 @@ from typing import Any, Callable, Iterable, Mapping
 # scrubbed, system config and prompts disabled, ``GIT_OPTIONAL_LOCKS=0`` so an
 # inspection never refreshes the index it is judging). A second environment
 # recipe beside it would be a way for the two to drift.
+from local_operator import procstate
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.scratchpad import stat_allocated_bytes
 from local_operator.session.delegated_retention import _git
 
@@ -683,7 +685,7 @@ def walk_allocated(
                 result.recent = True
                 return result
             try:
-                if entry.is_dir(follow_symlinks=False):
+                if entry.is_dir(follow_symlinks=False) and not is_link(entry):
                     stack.append(entry.path)
             except OSError as exc:
                 result.error = f"{entry.path}: {exc.strerror or exc}"
@@ -954,10 +956,10 @@ def _assess(ctx: RepoContext, reg: Registration, path: str) -> Item:
         return _keep(ctx, path, "bare", "bare repository entry")
     if reg.prunable is not None:
         return _keep(ctx, path, "invalid-registration", f"prunable registration: {reg.prunable}")
-    if not os.path.isdir(reg.path) or os.path.islink(reg.path):
+    if not os.path.isdir(reg.path) or is_link(Path(reg.path)):
         return _keep(ctx, path, "invalid-registration", "directory missing or a symlink")
     git_entry = os.path.join(reg.path, ".git")
-    if os.path.islink(git_entry) or not os.path.isfile(git_entry):
+    if is_link(Path(git_entry)) or not os.path.isfile(git_entry):
         return _keep(ctx, path, "invalid-registration", ".git is not a plain gitdir-pointer file")
     # The listed path is a real linked worktree of THIS repository only if its
     # own idea of the common dir and toplevel agree with the registration.
@@ -1322,7 +1324,7 @@ def resolve_go_cache() -> tuple[str | None, str]:
         return None, "GOCACHE is not a single path"
     if not os.path.isabs(raw):
         return None, f"GOCACHE is not an absolute path ({raw!r})"
-    if os.path.islink(raw):
+    if is_link(Path(raw)):
         return None, "GOCACHE is a symlink"
     if not os.path.isdir(raw):
         return None, "GOCACHE does not exist (nothing to reclaim)"
@@ -2197,14 +2199,14 @@ def symlink_in_path(path: str, *, stop_at: str) -> str | None:
     "cannot tell", and the caller keeps the candidate.
     """
     current = os.path.abspath(stop_at)
-    if stat.S_ISLNK(os.lstat(current).st_mode):
+    if stat_is_link(os.lstat(current)):
         return current
     rest = os.path.relpath(os.path.abspath(path), current)
     if rest in (".", ""):
         return None
     for part in rest.split(os.sep):
         current = os.path.join(current, part)
-        if stat.S_ISLNK(os.lstat(current).st_mode):
+        if stat_is_link(os.lstat(current)):
             return current
     return None
 
@@ -2772,13 +2774,21 @@ def _remove_tree(root: str, on_removed: Callable[[], None]) -> None:
     caller. Report each successful return, not an inferred change to the tree:
     an interrupted syscall may have taken effect without returning.
     """
+    if procstate.is_windows():
+        # Only there does ``os.walk`` enter some links whatever ``followlinks`` says, so
+        # they are taken out first, from the top down, which allows not entering them.
+        for directory, dirnames, _files in os.walk(root, onerror=_raise_walk_error):
+            for name in [name for name in dirnames if is_link(Path(directory, name))]:
+                os.unlink(os.path.join(directory, name))
+                dirnames[:] = [d for d in dirnames if d != name]
+                on_removed()
     for directory, dirnames, filenames in os.walk(
         root, topdown=False, followlinks=False, onerror=_raise_walk_error
     ):
         for name in dirnames + filenames:
             entry = os.path.join(directory, name)
             try:
-                if stat.S_ISLNK(os.lstat(entry).st_mode):
+                if stat_is_link(os.lstat(entry)):
                     os.unlink(entry)
                 elif os.path.isdir(entry):
                     os.rmdir(entry)
@@ -2831,12 +2841,12 @@ def remove_build_output(
         return f"no longer qualifies: [{fresh.code}] {fresh.reason}"
 
     try:
-        mode = os.lstat(item.path).st_mode
+        info = os.lstat(item.path)
     except OSError as exc:
         return f"refusing: it could not be stat-ed at removal time ({exc.strerror or exc})"
-    if stat.S_ISLNK(mode):
+    if stat_is_link(info):
         return "refusing: it is a symlink at removal time"
-    if not stat.S_ISDIR(mode):
+    if not stat.S_ISDIR(info.st_mode):
         return "refusing: it is no longer a directory at removal time"
     try:
         if os.path.ismount(item.path):

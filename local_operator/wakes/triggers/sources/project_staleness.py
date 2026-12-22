@@ -150,12 +150,14 @@ def _read_rows(root: Path) -> list[dict[str, Any]]:
         # Absent store (never written) and unreadable store are both "no
         # candidates": harness-only installs pay one stat.
         return out
+    from local_operator.atomic_files import is_link
+
     ranked: list[tuple[int, str, Path]] = []
     for child in children:
         # The same neighbourhood rules ProjectRegistry._load applies: dot
         # entries are lock/temp files, symlinks are refused, and only .json
         # files are rows.
-        if child.name.startswith(".") or child.is_symlink() or not child.is_file():
+        if child.name.startswith(".") or is_link(child) or not child.is_file():
             continue
         if not child.name.endswith(".json"):
             continue

@@ -79,6 +79,7 @@ from pydantic import (
 # agents and live there; the team-side compositions (``display_form``'s
 # exact-match arm, ``enrichment_label``) stay here because their frozen cases
 # differ from the agent side's ONE refinement (the casefold derived match).
+from local_operator.atomic_files import is_link, stat_is_link
 from local_operator.definition_transaction import (
     definition_writer,
     team_definition_preflight,
@@ -1582,7 +1583,7 @@ class TeamRegistry:
         for child in children:
             # Crafted symlink rows must never turn metadata reads or deletion
             # into operations outside the registry root.
-            if child.is_symlink():
+            if is_link(child):
                 continue
             # R5-1: dot-prefixed entries are NEVER team rows. Create staging
             # directories (``.<id>.<rand>``), update staging/backup swap
@@ -1613,7 +1614,7 @@ class TeamRegistry:
                 linfo = os.lstat(path)
             except OSError:
                 continue
-            if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
+            if stat_is_link(linfo) or not stat.S_ISREG(linfo.st_mode):
                 continue
             try:
                 team = _TEAM_YAML_CACHE.get_or_load(
@@ -2442,7 +2443,7 @@ class TeamRegistry:
         # row carries empty brief strings that mean "not loaded", while create
         # and update explicitly mark their already-known values authoritative.
         team_dir = self.teams_dir / team_id
-        if team_dir.is_symlink():
+        if is_link(team_dir):
             raise ValueError("refusing to save through a symlinked team row")
         if not briefs_authoritative:
             self._hydrate_briefs_for_save(team)
@@ -2600,7 +2601,7 @@ class TeamRegistry:
                 continue
             target = self.teams_dir / row_id
             try:
-                if target.is_symlink():
+                if is_link(target):
                     raise OSError(errno.ELOOP, "published team row is a symlink")
                 if target.exists():
                     # A target is authoritative only when it is a complete real
@@ -2640,7 +2641,7 @@ class TeamRegistry:
             # Remove the on-disk copy FIRST: if rmtree fails, cache still agrees
             # with disk and the row remains visible after the exception.
             team_dir = self.teams_dir / team_id
-            if team_dir.is_symlink():
+            if is_link(team_dir):
                 raise ValueError("refusing to delete a symlinked team row")
             if team_dir.exists():
                 shutil.rmtree(team_dir)
@@ -2865,7 +2866,7 @@ def _bounded(text: str, *, label: str) -> str:
 
 def _read_optional(path: Path) -> str:
     try:
-        if path.is_symlink():
+        if is_link(path):
             logger.warning("refusing to follow symlinked team file %s", path)
             return ""
         if path.is_file():
@@ -2978,8 +2979,8 @@ def _backup_row_id(path: Path) -> str | None:
     match = re.fullmatch(r"\.([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.backup\..+", path.name)
     if match is None:
         return None
-    mode = path.lstat().st_mode
-    if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+    info = path.lstat()
+    if stat_is_link(info) or not stat.S_ISDIR(info.st_mode):
         return None
     try:
         return validate_team_id(match.group(1))
@@ -2989,10 +2990,10 @@ def _backup_row_id(path: Path) -> str | None:
 
 def _published_row_matches(team_dir: Path, expected_id: str) -> bool:
     """Return whether a recovery target is a real complete row for its ID."""
-    if team_dir.is_symlink() or not team_dir.is_dir():
+    if is_link(team_dir) or not team_dir.is_dir():
         return False
     metadata = team_dir / "team.yml"
-    if metadata.is_symlink():
+    if is_link(metadata):
         return False
     try:
         team = _parse_metadata_text(metadata.read_text(encoding="utf-8-sig", errors="replace"))
@@ -3034,7 +3035,7 @@ def _read_row_snapshot(team_dir: Path, expected_id: str) -> Team | None:
         if not stat.S_ISDIR(before_stat.st_mode):
             return None
         metadata_path = team_dir / "team.yml"
-        if metadata_path.is_symlink():
+        if is_link(metadata_path):
             return None
         metadata_before = metadata_path.read_bytes()
         instructions = _read_optional_strict(team_dir / "instructions.md")
@@ -3059,7 +3060,7 @@ def _read_row_snapshot(team_dir: Path, expected_id: str) -> Team | None:
 def _read_optional_strict(path: Path) -> str:
     """Read an optional brief while preserving non-absence failures for retry."""
     try:
-        if path.is_symlink():
+        if is_link(path):
             raise OSError(errno.ELOOP, "team brief is a symlink")
         return path.read_text(encoding="utf-8-sig", errors="replace")
     except FileNotFoundError:

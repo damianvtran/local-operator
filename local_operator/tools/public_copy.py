@@ -81,6 +81,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from local_operator.atomic_files import is_link
 from local_operator.harness.types import AgentTool, TextContent, ToolContext, ToolResult
 from local_operator.i18n.catalogues import context_entry_problem
 from local_operator.paths import config_dir
@@ -468,7 +469,7 @@ def _open_audit_log(audit_dir: Path) -> int:
     audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = audit_dir / _AUDIT_FILENAME
     if os.name == "nt":
-        if audit_dir.is_symlink() or path.is_symlink():
+        if is_link(audit_dir) or is_link(path):
             raise OSError(f"{path} is reached through a symlink")
         fd = os.open(path, _AUDIT_OPEN_FLAGS, 0o600)
     else:

@@ -181,6 +181,28 @@ def _leaf_fd(
         raise
 
 
+@contextmanager
+def held_directory(path: Path) -> Iterator[None]:
+    """Hold ``path``, a real folder and no link, so another program can't swap it.
+
+    A read-access handle without write sharing makes Windows refuse another program's
+    rename or delete of the folder until this handle closes. What a caller opens
+    inside by path is then inside.
+    """
+    if not valid_component(path.name):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+    handle = _open(path, directory=True)
+    try:
+        yield
+    finally:
+        _kernel().CloseHandle(handle)
+
+
+def open_file_in_held(path: Path) -> int:
+    """A read-only descriptor for a regular file, no link, in a held folder."""
+    return _leaf_fd(path)
+
+
 def _set_info(fd: int, kind: int, info: Any) -> None:
     import msvcrt
 

@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Final
 from xml.parsers import expat
 
+from local_operator.atomic_files import is_link
 from local_operator.library import classify
 
 #: Hard byte caps for safe, bounded extraction.
@@ -205,7 +206,7 @@ def is_secret_filename(name: str) -> bool:
 def _is_attachment_blob(path: Path, real: str, config_dir: Path) -> bool:
     """True only for non-symlink files strictly inside ``<config_dir>/attachments/``."""
     try:
-        if path.is_symlink():
+        if is_link(path):
             return False
         cfg_real = os.path.realpath(str(config_dir))
     except OSError:

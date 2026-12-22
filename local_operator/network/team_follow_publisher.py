@@ -18,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from local_operator.atomic_files import is_link
 from local_operator.network.team_follow_records import (
     FollowBaseline,
     FollowImage,
@@ -86,7 +87,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _read_json(path: Path) -> Any:
-    if path.is_symlink():
+    if is_link(path):
         raise TeamFollowRefused("team follow does not use symlinked records")
     return json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
 
@@ -212,7 +213,7 @@ def _row_matches(directory: Path, team: Team, metadata: str) -> bool:
         path = directory / name
         # The legacy reader may use universal newlines. Don't sign a spelling
         # that changes across its POSIX/Windows readers.
-        if "\r" in text or path.is_symlink():
+        if "\r" in text or is_link(path):
             return False
         if path.read_bytes() != text.replace("\n", os.linesep).encode("utf-8"):
             return False
@@ -237,7 +238,7 @@ class StagedOutbox:
 def snapshot_outbox(directory: Path) -> StagedOutbox | None:
     """Capture the already committed proof for exception rollback, not for authority."""
     path = directory / OUTBOX_FILE
-    if path.is_symlink():
+    if is_link(path):
         raise TeamFollowRefused("team follow does not use a symlinked outbox")
     try:
         return StagedOutbox(path.read_bytes())
@@ -250,7 +251,7 @@ def publication_file_digests(directory: Path) -> dict[str, str | None]:
     files: dict[str, str | None] = {}
     for name in ("team.yml", "instructions.md", "project.md", OUTBOX_FILE):
         path = directory / name
-        if path.is_symlink():
+        if is_link(path):
             raise TeamFollowRefused("team follow does not use symlinked row files")
         try:
             files[name] = sha256(path.read_bytes()).hexdigest()
@@ -293,7 +294,7 @@ def stage_owner_save(
     outbox_path = directory / OUTBOX_FILE
     evidence = lookup(current.id) if lookup is not None else None
     if evidence is None:
-        if outbox_path.exists() or outbox_path.is_symlink():
+        if outbox_path.exists() or is_link(outbox_path):
             raise TeamFollowRefused("managed team owner evidence is unavailable")
         return None  # Unmanaged ordinary save: no state or signature.
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey

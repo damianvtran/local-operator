@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from local_operator import install_transaction
+from local_operator.atomic_files import is_link
 
 #: Policy, not correctness. These bound WHEN recovery is attempted; they never
 #: decide WHAT is safe to delete — the predicate does that. Kept here rather than
@@ -102,7 +103,7 @@ def measure_capacity(
     generations = update_mod.generations_dir() if root is None else root / "generations"
     count = 0
     if generations.is_dir():
-        count = sum(1 for path in generations.iterdir() if path.is_dir() and not path.is_symlink())
+        count = sum(1 for path in generations.iterdir() if path.is_dir() and not is_link(path))
     try:
         free = shutil.disk_usage(stable).free
     except OSError:

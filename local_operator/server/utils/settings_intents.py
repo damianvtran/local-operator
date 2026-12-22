@@ -73,6 +73,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from local_operator.atomic_files import is_link
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = 1
@@ -2076,7 +2078,7 @@ def _try_apply_cold_local(
     )
 
     def _sealed() -> bool:
-        if root.is_symlink():
+        if is_link(root):
             return True
         # Resolve parent symlinks above ``root`` (e.g. macOS ``/var -> /private/var``
         # in temp roots) while preserving ``O_NOFOLLOW`` checks on ``sessions/<sid>``.
@@ -2259,8 +2261,12 @@ def _try_apply_cold_local(
         fd = os.open(transcript_path, flags)
         try:
             st = os.fstat(fd)
-            if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
-                encoded = b"\n" + encoded
+            # Not ``os.pread``: Windows has none. ``O_APPEND`` writes go to the end
+            # wherever this leaves the position.
+            if st.st_size > 0:
+                os.lseek(fd, st.st_size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    encoded = b"\n" + encoded
             view = memoryview(encoded)
             written = 0
             while written < len(view):

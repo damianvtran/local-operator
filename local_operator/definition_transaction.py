@@ -23,6 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
+from local_operator.atomic_files import is_link
 from local_operator.hub_sync.definition import DefinitionRevisionMismatch
 
 P = ParamSpec("P")
@@ -445,7 +446,7 @@ def _publication_conflict() -> ValueError:
 
 
 def _read_publication_journal(path: Path) -> dict[str, Any] | None:
-    if path.is_symlink():
+    if is_link(path):
         raise _publication_conflict()
     try:
         record = json.loads(path.read_text(encoding="utf-8"))

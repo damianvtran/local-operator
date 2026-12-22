@@ -60,6 +60,7 @@ from typing import Any, Callable, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator import procstate
 from local_operator.harness.types import (
     AbortSignal,
     AgentTool,
@@ -794,14 +795,14 @@ def _reap_when_it_exits(process: _ReapableChild) -> None:
     richer record with a poorer one. A non-clean end is a WARNING; a clean one is INFO,
     so an ordinary ceremony does not read as a fault.
 
-    ``os.waitpid`` exists on POSIX only, and so do zombies — the capability check is
-    the guard rather than a platform name. On a host that runs the tool inside a
+    Zombies are POSIX's, but the reference is needed everywhere, so Windows waits too:
+    on the ``Popen`` underneath, because ``os.waitpid`` there takes a process HANDLE
+    and refused every pid, which ended this thread and let the GC kill the parked
+    child. On a host that runs the tool inside a
     LONG-LIVED loop, asyncio's own watcher may win the race instead: this thread then
     gets ``ChildProcessError`` and does nothing, which is the intended outcome either
     way (the child is reaped exactly once).
     """
-    if not hasattr(os, "waitpid"):  # pragma: no cover — no zombies off POSIX
-        return
     import threading
 
     def wait() -> None:
@@ -810,6 +811,14 @@ def _reap_when_it_exits(process: _ReapableChild) -> None:
         # until ``os.waitpid`` returns. Removing it restores the GC-kill flake; the
         # regression test names this. See this function's docstring.
         held = process
+        if procstate.is_windows():
+            transport = getattr(held, "_transport", None)
+            popen: Any = held if transport is None else transport.get_extra_info("subprocess")
+            code = popen.wait() if popen is not None else None
+            if code is not None:
+                level = logging.WARNING if code else logging.INFO
+                logger.log(level, "parked pairing child %d exited with status %d", held.pid, code)
+            return
         try:
             _reaped_pid, status = os.waitpid(held.pid, 0)
         except (ChildProcessError, OSError):

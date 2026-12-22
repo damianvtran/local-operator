@@ -34,6 +34,7 @@ from typing import Any, Iterator, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from local_operator.atomic_files import is_link
 from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.i18n.text import tr
@@ -401,7 +402,7 @@ def _status_current(intent: FileIntent, root: Path) -> None:
 @contextmanager
 def _own_auth(root: Path, *, writable: bool = False) -> Iterator[AuthStore]:
     path = root / "auth.db"
-    if not path.is_file() or path.is_symlink():
+    if not path.is_file() or is_link(path):
         raise _refuse("file_approval_native_account_required")
     auth = AuthStore(path, config_dir=root) if writable else AuthStore.open_read_only(path)
     try:
@@ -577,7 +578,7 @@ def _locked(root: Path, *, initialize: bool = False) -> Iterator[None]:
     try:
         if initialize:
             store._ensure_private_directory_durable(path.parent)
-        if not path.parent.is_dir() or path.parent.is_symlink() or path.is_symlink():
+        if not path.parent.is_dir() or is_link(path.parent) or is_link(path):
             raise _refuse("file_approval_state_missing")
         with store._write_lock(path):
             with placement._cross_process_lock(
@@ -593,7 +594,7 @@ def _locked(root: Path, *, initialize: bool = False) -> Iterator[None]:
 def _load(root: Path) -> _Document:
     try:
         path = _path(root)
-        if path.parent.is_symlink() or path.is_symlink():
+        if is_link(path.parent) or is_link(path):
             raise ValueError("file_approval_state_redirected")
         return _Document.model_validate(store._read_private_json_durable(path))
     except (OSError, ValueError, ValidationError):
@@ -688,7 +689,7 @@ def _load_journal(root: Path) -> _Journal:
     # reconstruct either witness, even when an old signed current slot exists.
     try:
         path = _journal_path(root)
-        if path.parent.is_symlink() or path.is_symlink() or _sentinel_path(root).is_symlink():
+        if is_link(path.parent) or is_link(path) or is_link(_sentinel_path(root)):
             raise ValueError("file_approval_journal_redirected")
         if path.stat(follow_symlinks=False).st_size > _METADATA_LIMIT:
             raise ValueError("file_approval_journal_capacity")
@@ -732,7 +733,7 @@ def _publish_journal(root: Path, journal: _Journal, *, expected_revision: int) -
 
 def _initialize(root: Path, epoch: str) -> tuple[_Document, _Journal]:
     paths = (_path(root), _journal_path(root), _sentinel_path(root))
-    if any(path.exists() or path.is_symlink() for path in paths):
+    if any(path.exists() or is_link(path) for path in paths):
         document, journal = _load(root), _load_journal(root)
         if document.authority_epoch != journal.authority_epoch:
             raise _refuse("file_approval_epoch_changed")

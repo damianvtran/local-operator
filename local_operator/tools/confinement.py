@@ -213,6 +213,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
+from local_operator.atomic_files import stat_is_link
+
 if TYPE_CHECKING:  # pragma: no cover - typing only; avoids an import cycle at runtime
     from local_operator.harness.types import ToolContext
 
@@ -384,12 +386,12 @@ def _scratchpad_grant(
             return None
         pad = spelled.parent.resolve() / spelled.name
         try:
-            mode = pad.lstat().st_mode
+            info = pad.lstat()
         except FileNotFoundError:
-            mode = None
-        if mode is not None and (stat.S_ISLNK(mode) or not stat.S_ISDIR(mode)):
+            info = None
+        if info is not None and (stat_is_link(info) or not stat.S_ISDIR(info.st_mode)):
             return None
-        if mode is not None and pad.resolve() != pad:
+        if info is not None and pad.resolve() != pad:
             return None
         if scratchpad_root(pad.parent) != pad:
             return None

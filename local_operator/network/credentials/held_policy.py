@@ -148,11 +148,7 @@ class HeldPolicyStore:
 
     def _publish(self, path: Path, doc: dict[str, Any]) -> None:
         store._write_private_json(path, doc)
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        store.sync_renamed_entry(path.parent)
         if self._read(path) != doc:
             raise PolicyUnknown("held-policy write unconfirmed")
 

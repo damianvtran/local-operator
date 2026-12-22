@@ -50,6 +50,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from local_operator.atomic_files import is_link
+
 
 @cache
 def packaged_skill_root() -> Path:
@@ -330,7 +332,7 @@ def _walk_skill_dirs(
                     # the link bit is already in the directory entry, so this asks
                     # the kernel NOTHING, and this walk runs on the per-message
                     # fingerprint path. Only a child that IS a link is resolved.
-                    if child.is_symlink():
+                    if is_link(child):
                         child_real = os.path.realpath(child.path)
                         # Ancestor-or-self: descending would re-walk the very
                         # tree this walk is already inside.

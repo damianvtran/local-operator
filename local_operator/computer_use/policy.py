@@ -35,6 +35,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from local_operator.atomic_files import is_link, set_descriptor_mode, stat_is_link
 from local_operator.computer_use.protocol import (
     ErrorCode,
     Node,
@@ -542,7 +543,7 @@ def _atomic_write_0600(path: Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o600)
+        set_descriptor_mode(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -591,7 +592,7 @@ class ComputerPolicyStore:
                 f"cannot inspect computer-use policy file {path}: {exc}",
             ) from exc
 
-        if stat.S_ISLNK(st.st_mode):
+        if stat_is_link(st):
             raise PolicyError(
                 ErrorCode.POLICY_DENIED,
                 f"refusing symlinked computer-use policy file: {path}",
@@ -654,7 +655,7 @@ class ComputerPolicyStore:
 
     def _write_blocked_apps(self, blocked_apps: list[str]) -> None:
         path = self.policy_path
-        if path.is_symlink():
+        if is_link(path):
             raise PolicyError(
                 ErrorCode.POLICY_DENIED,
                 f"refusing symlinked computer-use policy file: {path}",

@@ -21,6 +21,7 @@ from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
+from local_operator import procstate
 from local_operator.session import compression
 from local_operator.session.search_relevance import (
     literal_s,
@@ -175,11 +176,19 @@ def _private_file(path: Path) -> bool:
     # Don't open a link or adopt an unrelated, permissive database as our own.
     directory = path.parent.lstat()
     info = path.lstat()
-    return (
-        stat.S_ISDIR(directory.st_mode)
-        and stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and not (directory.st_mode | info.st_mode) & 0o077
+    if not (stat.S_ISDIR(directory.st_mode) and stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        return False
+    if not procstate.is_windows():
+        return not (directory.st_mode | info.st_mode) & 0o077
+    # Windows reports group and other bits on EVERY file, so testing them there
+    # refused the index lop had just made itself and search always came back empty.
+    # Who may read it is in the access list. A junction is a link that lstat calls
+    # a directory, so it is refused by name.
+    from local_operator.operator.trust import private_path_refusal
+
+    return not os.path.isjunction(path.parent) and not (
+        private_path_refusal("search index directory", path.parent)
+        or private_path_refusal("search index", path)
     )
 
 

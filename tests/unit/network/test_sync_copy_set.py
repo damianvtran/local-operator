@@ -975,6 +975,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "retired episode LaunchAgent label prefix the lop-update sweep matches in "
         "~/Library/LaunchAgents, never a session entry",
     ),
+    "local_operator/windows_install.py": (
+        1,
+        "``swap``: a directory under this machine's INSTALLROOT where a Windows update "
+        "keeps the files it replaced; build files of one install, never a session entry",
+    ),
     "local_operator/install_transaction.py": (
         7,
         "``install.lock``, ``.install-attempt.json`` and ``.update-operations`` "

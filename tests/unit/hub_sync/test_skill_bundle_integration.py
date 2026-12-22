@@ -299,6 +299,46 @@ def test_recovery_restores_the_backup_when_the_second_rename_never_happened(
     assert _phase(storage.journal, operation) == "aborted"
 
 
+def test_a_held_folder_during_bundle_recovery_leaves_the_record_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A momentary OSError restores the backup on the next recover instead of blocking."""
+    root = tmp_path / "profile"
+    identity = _identity()
+    archive, manifest = _bundle(tmp_path)
+    storage = ManagedBundleStorage(root)
+    storage.apply(
+        identity,
+        manifest.name,
+        archive,
+        manifest,
+        _baseline(identity, manifest),
+        expected_fingerprint=None,
+    )
+    newer_archive, newer = _bundle(tmp_path / "next", "# New body\n")
+    operation = _crash_between_renames(
+        storage, identity, before=manifest.fingerprint, archive=newer_archive, manifest=newer
+    )
+    backup = storage.config_dir / "hub" / "backups" / f"skill-{identity.local_id}-{operation}"
+    destination = storage.path(manifest.name)
+    real_replace = os.replace
+    refused = []
+
+    def held_once(source, target, *args, **kw):
+        if Path(source) == backup and Path(target) == destination and not refused:
+            refused.append(True)
+            raise PermissionError(13, "folder held by another program")
+        return real_replace(source, target, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", held_once)
+    storage.recover()
+    assert _phase(storage.journal, operation) == "prepared"
+    assert not destination.exists()
+    storage.recover()
+    assert tree_hash_of(destination) == manifest.fingerprint
+    assert _phase(storage.journal, operation) == "aborted"
+
+
 def test_recovery_finalizes_when_the_new_tree_is_already_in_place(tmp_path: Path) -> None:
     root = tmp_path / "profile"
     identity = _identity()

@@ -41,6 +41,7 @@ from typing import Any
 
 import httpx
 
+from local_operator.atomic_files import is_link
 from local_operator.computer_use import state as state_store
 from local_operator.computer_use.policy import normalize_app_id
 from local_operator.computer_use.protocol import (
@@ -264,12 +265,12 @@ def verify_staged_companion(
     target = staged_path if staged_path is not None else default_staged_companion_path()
     if not target.exists():
         return CompanionProbeResult(ok=False, path=target, error="staged companion not found")
-    if target.is_symlink():
+    if is_link(target):
         return CompanionProbeResult(
             ok=False, path=target, error="staged companion must not be a symlink"
         )
     executable = companion_executable_for(target)
-    if not executable.is_file() or executable.is_symlink():
+    if not executable.is_file() or is_link(executable):
         return CompanionProbeResult(
             ok=False, path=target, error=f"companion executable missing: {executable}"
         )

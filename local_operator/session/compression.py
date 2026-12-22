@@ -1813,7 +1813,8 @@ def _publish(tmp: Path, destination: Path) -> None:
 def _fsync_file(path: Path) -> None:
     """Best-effort durability for a file this module just wrote."""
     try:
-        fd = os.open(os.fspath(path), os.O_RDONLY)
+        # Windows syncs only a writable handle, and the failure is swallowed below.
+        fd = os.open(os.fspath(path), os.O_RDWR if os.name == "nt" else os.O_RDONLY)
     except OSError:
         return
     try:
@@ -2620,9 +2621,11 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
     # 3. Read-model files inside cache/transcript_index/read-models/<sid>/
     #    Keep ``.build.lock`` intact so concurrent read-model builders never hit
     #    an unlink-under-flock inode race (``index_read_model._try_build_flock``).
+    from local_operator.atomic_files import is_link
+
     rm_dir = index_dir / "read-models" / sid
     try:
-        if rm_dir.is_dir() and not rm_dir.is_symlink():
+        if rm_dir.is_dir() and not is_link(rm_dir):
             with os.scandir(rm_dir) as scan:
                 for entry in scan:
                     if entry.name == ".build.lock":
@@ -2645,7 +2648,7 @@ def _drop_plain_caches(directory: Path, *, folded: bool = False) -> None:
     if folded:
         prov_dir = directory / ".file-provenance"
         try:
-            if prov_dir.is_dir() and not prov_dir.is_symlink():
+            if prov_dir.is_dir() and not is_link(prov_dir):
                 with os.scandir(prov_dir) as scan:
                     for entry in scan:
                         if _PROVENANCE_PROOF_RE.fullmatch(entry.name) and entry.is_file(

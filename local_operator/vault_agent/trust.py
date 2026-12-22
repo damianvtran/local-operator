@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from local_operator.atomic_files import is_link
 from local_operator.vault_agent import crypto, wire
 
 if TYPE_CHECKING:
@@ -331,7 +332,7 @@ def _file_lock(lock_path: Path) -> Iterator[None]:
 
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if not nofollow and lock_path.is_symlink():
+    if not nofollow and is_link(lock_path):
         raise OSError("Invalid Vault lock file")
     flags = os.O_CREAT | os.O_RDWR | nofollow | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(lock_path), flags, 0o600)

@@ -28,6 +28,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from local_operator.atomic_files import is_link
 from local_operator.plugins.ui_schema import PluginUiViewSpec
 
 PluginCategory = Literal[
@@ -565,7 +566,7 @@ def load_plugin_manifest_from_dir(
         (claude_manifest, _load_claude_plugin_dir),
         (codex_manifest, _load_codex_plugin_dir),
     ):
-        if candidate.is_symlink() and not _is_contained_path(candidate, root):
+        if is_link(candidate) and not _is_contained_path(candidate, root):
             raise PluginManifestError(f"plugin manifest escapes plugin root: {candidate}")
         if _contained_file(candidate, root):
             try:

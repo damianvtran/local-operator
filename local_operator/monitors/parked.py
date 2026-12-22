@@ -768,8 +768,13 @@ def _maxrss_kib() -> dict[str, int]:
     memory cap must be derived from (delivery rule: measure before you cap).
     ``ru_maxrss`` is bytes on macOS and KiB on Linux.
     """
-    import resource
     import sys
+
+    if sys.platform == "win32":
+        # No ``resource`` module there. The verdict is what the probe is for: this
+        # ImportError used to lose it, and the supervisor read "no verdict".
+        return {}
+    import resource
 
     scale = 1024 if sys.platform == "darwin" else 1
     return {

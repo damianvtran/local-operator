@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, is_link
 from local_operator.paths import config_dir
 from local_operator.plugins.catalog import load_curated_catalog
 from local_operator.plugins.manifest import (
@@ -621,7 +621,7 @@ class MarketplaceStore:
     def _sync_git_marketplace(self, entry: MarketplaceEntry) -> Path:
         _validate_git_source(entry.location, ref=entry.ref)
         clone_dir = self._git_clone_dir(entry.id)
-        if clone_dir.is_symlink():
+        if is_link(clone_dir):
             raise MarketplaceError(
                 f"marketplace clone path must not be a symlink: {clone_dir}",
                 code="invalid_path",
@@ -913,7 +913,7 @@ class MarketplaceStore:
             return
         target = base / marketplace_id
         # Strict containment: direct child of ``marketplaces/``, never a symlink.
-        if target.parent != base or target.is_symlink() or not target.is_dir():
+        if target.parent != base or is_link(target) or not target.is_dir():
             return
         if not _is_within_root(target, base):
             return
@@ -925,6 +925,6 @@ class MarketplaceStore:
             return
         base = self.marketplaces_dir
         target = base / f"{marketplace_id}.json"
-        if target.parent != base or target.is_symlink() or not target.is_file():
+        if target.parent != base or is_link(target) or not target.is_file():
             return
         target.unlink()

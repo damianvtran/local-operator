@@ -809,7 +809,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/guardrails/test_windows_guard_review.py:144 calls `hostpath.glob` on a
 #: synthetic UNC path (`\\server.example\share\x\*`) to check that a missing share
 #: returns nothing. The walk never touches product code.
-_UNSEEN_WALKS = 494
+#: 494 -> 502 after #5620 (407f05d155e, 2026-12-22):
+#: tests/unit/test_windows_install.py lines 210, 215, 250, 428, 479, 542 and 592 walk the fake
+#: install trees built by Machine(tmp_path) (self.root/stable/bin under tmp_path), and
+#: tests/unit/hub_sync/test_skill_windows_junctions.py:64 walks `inside` under the test's
+#: tmp_path/profile. None of these scans product code.
+_UNSEEN_WALKS = 502
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

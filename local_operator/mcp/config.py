@@ -33,6 +33,7 @@ from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from local_operator.atomic_files import is_link
 from local_operator.config_writer import config_write_lock
 from local_operator.paths import config_dir
 
@@ -1052,7 +1053,7 @@ class _McpScopeSavepoint:
     published: bytes | None = None
 
     def publish(self, path: Path, doc: dict[str, Any]) -> None:
-        if path != self.path or path.is_symlink():
+        if path != self.path or is_link(path):
             raise MCPConfigWriteError(["refusing a write outside the selected MCP scope"])
         if self.published is None:
             try:
@@ -1072,7 +1073,7 @@ class _McpScopeSavepoint:
         try:
             # External editors don't take our lock. Don't replace their newer
             # bytes (or remove a new file or link) to compensate our write.
-            if path.is_symlink() or path.read_bytes() != self.published:
+            if is_link(path) or path.read_bytes() != self.published:
                 raise OSError("file changed after publication")
             if self.before is None:
                 path.unlink()
@@ -1096,7 +1097,7 @@ def mcp_scope_savepoint(
     with mcp_config_write_transaction(config_root):
         _refuse_collapsed_project_scope(scope, cwd, config_root=config_root)
         path = _scope_path(cwd, scope, config_root=config_root)
-        if path.is_symlink():
+        if is_link(path):
             raise MCPConfigWriteError([f"refusing to replace linked MCP config {path}"])
         savepoint = _McpScopeSavepoint(path)
         try:
@@ -1186,7 +1187,7 @@ def add_server(
     path = _scope_path(cwd, scope, config_root=config_root)
     doc = _read_json(path)
     if doc is None:
-        if path.exists() or path.is_symlink():
+        if path.exists() or is_link(path):
             raise MCPConfigWriteError([f"{path} is not valid JSON"], "invalid_config")
         doc = {}
     servers = doc.setdefault("mcpServers", {})

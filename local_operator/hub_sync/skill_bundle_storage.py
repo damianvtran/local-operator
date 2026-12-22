@@ -31,8 +31,9 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
+from local_operator.atomic_files import is_link, replace_waited
 from local_operator.config import ConfigManager, read_config_values
 from local_operator.config_writer import config_write_lock
 from local_operator.hub_sync.identity import LinkError, LinkIdentity
@@ -92,7 +93,7 @@ class ManagedBundleStorage:
     def path(self, alias: str) -> Path:
         validate_name(alias)
         path = self.root / alias
-        if self.root.is_symlink() or path.is_symlink():
+        if is_link(self.root) or is_link(path):
             raise LinkError("skill-validation", "managed skill root or alias is unsafe")
         return path
 
@@ -159,10 +160,10 @@ class ManagedBundleStorage:
         self, transaction: LocalTransaction, archive: Path, manifest: SkillBundleManifest
     ) -> Path:
         stage = self._stage_root(transaction.operation_id)
-        if self.root.is_symlink():
+        if is_link(self.root):
             raise LinkError("skill-validation", "managed skill root is unsafe")
         self.root.mkdir(mode=0o700, exist_ok=True)
-        if stage.is_symlink():
+        if is_link(stage):
             raise LinkError("skill-validation", "managed bundle staging is unsafe")
         try:
             os.mkdir(stage, 0o700)
@@ -207,7 +208,7 @@ class ManagedBundleStorage:
             staged.parent,
             staged,
         ):
-            if directory.is_symlink():
+            if is_link(directory):
                 raise LinkError("skill-validation", "managed skill transaction path is unsafe")
         return destination, staged, backup
 
@@ -216,7 +217,7 @@ class ManagedBundleStorage:
 
         if not path.exists():
             return None
-        if path.is_symlink() or not path.is_dir():
+        if is_link(path) or not path.is_dir():
             raise LinkError("local-concurrent-edit", "managed skill content is not a directory")
         return tree_hash_of(path)
 
@@ -433,8 +434,19 @@ class ManagedBundleStorage:
                 _sync_directory(self.root)
                 if before != manifest.fingerprint:
                     if destination.exists():
-                        os.replace(destination, backup)
-                    os.replace(staged, destination)
+                        try:
+                            replace_waited(destination, backup)
+                        except PermissionError as exc:
+                            return self._close_busy(transaction, staged, exc)
+                    try:
+                        replace_waited(staged, destination)
+                    except PermissionError as exc:
+                        if backup.exists():
+                            try:
+                                replace_waited(backup, destination)
+                            except OSError:
+                                pass
+                        return self._close_busy(transaction, staged, exc)
                     _sync_directory(self.root)
                     notify("new-renamed")
                 if self._fingerprint_path(destination) != manifest.fingerprint:
@@ -454,6 +466,22 @@ class ManagedBundleStorage:
             # deleting a stage mid-swap would strand the backup it must restore.
             self._discard_settled_stage(transaction)
 
+    def _close_busy(self, transaction: LocalTransaction, staged: Path, exc: PermissionError) -> Any:
+        try:
+            self.journal.transition(transaction, "blocked", error_class="skill-folder-in-use")
+        except Exception:
+            pass
+        for leftover in (staged, staged.parent):
+            try:
+                shutil.rmtree(leftover)
+            except OSError:
+                pass
+        raise LinkError(
+            "skill-folder-in-use",
+            "The skill folder is in use by another program. Close the program or terminal "
+            "using it, then try again.",
+        ) from exc
+
     def _discard_settled_stage(self, transaction: LocalTransaction) -> None:
         try:
             record = self.journal.read(transaction.operation_id)
@@ -470,9 +498,38 @@ class ManagedBundleStorage:
             for transaction in self.journal.pending(kind="skill", local_id=local_id):
                 if transaction.payload.get("adapter") != self.ADAPTER:
                     continue
-                with self.journal.claim(transaction.operation_id) as claimed:
-                    if claimed:
-                        self._recover_one(transaction)
+                try:
+                    with self.journal.claim(transaction.operation_id) as claimed:
+                        if claimed:
+                            self._recover_one(transaction)
+                except OSError as exc:
+                    # A folder held while an interrupted swap is put back (a scanner or
+                    # antivirus) is momentary, not a damaged record. Blocking it would
+                    # close the only automatic repair and hide the skill until someone
+                    # edits the journal by hand. Leave it pending for the next read;
+                    # recovery aimed at THIS local id still re-raises.
+                    logger.warning(
+                        "will retry bundle transaction %s after %s",
+                        transaction.operation_id,
+                        exc,
+                    )
+                    if local_id is not None:
+                        raise
+                except (LinkError, TransactionError, ValueError):
+                    # Recovery aimed at THIS local id refuses BEFORE touching the record;
+                    # a bulk read (local_id=None) closes only the unusable record so every
+                    # other skill stays readable.
+                    if local_id is not None:
+                        raise
+                    logger.warning(
+                        "could not recover bundle transaction %s", transaction.operation_id
+                    )
+                    try:
+                        self.journal.transition(
+                            transaction, "blocked", error_class="unreadable-record"
+                        )
+                    except Exception:
+                        pass
             self._cleanup_stages()
 
     def _cleanup_stages(self) -> None:
@@ -483,7 +540,7 @@ class ManagedBundleStorage:
         because recovery may still need it.
         """
 
-        if not self.root.is_dir() or self.root.is_symlink():
+        if not self.root.is_dir() or is_link(self.root):
             return
         try:
             children = list(self.root.iterdir())
@@ -491,7 +548,7 @@ class ManagedBundleStorage:
             return
         for child in children:
             match = _STAGE_NAME.fullmatch(child.name)
-            if match is None or child.is_symlink() or not child.is_dir():
+            if match is None or is_link(child) or not child.is_dir():
                 continue
             try:
                 record = self.journal.read(match.group(1))

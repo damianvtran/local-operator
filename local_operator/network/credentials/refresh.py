@@ -233,13 +233,7 @@ def _publish(network_id: str, root: Path | None, doc: dict[str, Any]) -> None:
     # ``refresh_path``), and only into a 0700 root owned by this uid.
     path = placement.credentials_dir_for(network_id, root) / DOC_FILENAME
     store._write_private_json(path, doc)
-    import os
-
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    store.sync_renamed_entry(path.parent)
     if _checked_read(path) != doc:
         raise RefreshUnknown("refresh document write unconfirmed")
 

@@ -83,16 +83,27 @@ if ($Uv) {
 
 # -- 2. the CLI ----------------------------------------------------------------
 Write-Step 2 ("Installing Local Operator (uv brings Python {0}+)" -f $PythonVersion) '20 s'
-& $Uv tool install --upgrade --quiet --python $PythonVersion $Package
+# A killed "lop update" leaves lop.cmd standing in for lop.exe until it is run once. uv
+# alone cannot get past that state: "Invalid environment", "Executables already exist".
+$BinDir = (& $Uv tool dir --bin).Trim()
+$Force = @()
+foreach ($Name in 'lop', 'local-operator') {
+    $StandIn = Join-Path $BinDir "$Name.cmd"
+    $Exe = Join-Path $BinDir "$Name.exe"
+    if ((Test-Path $Exe) -or -not (Test-Path $StandIn)) { continue }
+    if (-not (Select-String -Path $StandIn -SimpleMatch 'lop-update-recovery' -Quiet)) { continue }
+    & $StandIn --version
+    if (-not (Test-Path $Exe)) { $Force = @('--force') }
+}
+& $Uv tool install --upgrade @Force --quiet --python $PythonVersion $Package
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Initial install failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
-    & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
+    & $Uv tool install --upgrade @Force --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
     if ($LASTEXITCODE -ne 0) { Stop-Install "uv could not install $Package" }
 }
 
 # -- 3. check ------------------------------------------------------------------
 Write-Step 3 'Checking it works' '5 s'
-$BinDir = (& $Uv tool dir --bin).Trim()
 $Lop = Join-Path $BinDir 'lop.exe'
 if (-not (Test-Path $Lop)) { Stop-Install "the install finished but $Lop is missing" }
 

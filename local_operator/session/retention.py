@@ -253,7 +253,9 @@ def validate_computer_origin(session_dir: Path) -> None:
         return
     except OSError as error:
         raise ComputerOriginError("computer session origin is unavailable") from error
-    if stat.S_ISLNK(published.st_mode) or not stat.S_ISREG(published.st_mode):
+    from local_operator.atomic_files import stat_is_link
+
+    if stat_is_link(published) or not stat.S_ISREG(published.st_mode):
         raise ComputerOriginError("computer session origin is not a regular file")
     if uid is not None and published.st_uid != uid:
         raise ComputerOriginError("computer session origin is not owned by current user")

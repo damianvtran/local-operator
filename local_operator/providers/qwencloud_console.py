@@ -39,6 +39,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from local_operator import procstate
+
 #: Row namespace, and the SINGLE SOURCE OF TRUTH for this string. Not a
 #: registry provider; see the module docstring. Anything else needing it --
 #: the controller's console route, a fetcher -- imports it from here rather
@@ -157,6 +159,19 @@ def _require_private_modes(db_path: Path) -> None:
     worth catching.
     """
     directory = db_path.parent
+    if procstate.is_windows():
+        # The mode bits below are set on every Windows file, so they refused every
+        # ticket there and advised a ``chmod`` that does nothing.
+        from local_operator.operator.trust import private_path_refusal
+
+        for what, path in (("store directory", directory), ("credential store", db_path)):
+            refusal = private_path_refusal(what, path) if path.exists() else None
+            if refusal is not None:
+                raise TicketStoreError(
+                    f"{refusal}: {path}. Refusing to write the ticket's metadata where "
+                    "another account can read it; keep it inside your user profile."
+                )
+        return
     if directory.exists():
         mode = stat.S_IMODE(directory.stat().st_mode)
         if mode & 0o077:

@@ -84,6 +84,7 @@ from pathlib import Path
 from secrets import token_hex
 from typing import Any, Callable, Collection, Iterator, TextIO
 
+from local_operator.atomic_files import is_link
 from local_operator.network.identity import ensure_network_root, network_root
 from local_operator.network.types import (
     PEERS_RUN_DIRNAME,
@@ -340,10 +341,32 @@ def _write_private_json(target: Path, payload: Any) -> Path:
         return _stage_private(target, emit)
 
 
-def _sync_private_directory(directory: Path) -> None:
-    """Strict opt-in directory durability; legacy writers deliberately do not call it."""
+def sync_renamed_entry(directory: Path) -> None:
+    """Make a rename into ``directory`` survive a power loss, where that is possible.
+
+    Windows has no directory fsync: opening one raises ``PermissionError``, and the
+    writers that did it bare had already replaced their file, so every credential
+    share there was written and then reported as failed. The replace itself is as
+    durable as Windows gets, and each caller still reads its file back.
+    """
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _require_directory_durability() -> None:
+    """Refuse where a directory entry cannot be proven durable (Windows)."""
     if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
         raise OSError("file_device_durability_unavailable")
+
+
+def _sync_private_directory(directory: Path) -> None:
+    """Strict opt-in directory durability; legacy writers deliberately do not call it."""
+    _require_directory_durability()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -397,6 +420,7 @@ def _read_private_json_durable(target: Path, *, max_bytes: int | None = None) ->
     """
     import stat
 
+    _require_directory_durability()
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
@@ -437,7 +461,7 @@ def _write_private_json_durable(target: Path, payload: Any) -> Path:
     expected = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
     with _write_lock(target):
         _ensure_private_directory_durable(target.parent)
-        if target.is_symlink():
+        if is_link(target):
             raise OSError("file_device_state_unconfirmed")
         _write_private_json(target, payload)
         actual = _read_private_json_durable(target)
@@ -889,11 +913,11 @@ def purge_network_artifacts(
         # unlink" rule (``audit.AUDIT_LOCK_SUFFIX``) does not apply here, and parked
         # rows belong to the log being deleted. Only these two literal names.
         lock_leaf = audit_path(root).with_name(AUDIT_FILENAME + ".lock")
-        if lock_leaf.is_file() and not lock_leaf.is_symlink():
+        if lock_leaf.is_file() and not is_link(lock_leaf):
             lock_leaf.unlink()
             removed["audit_files"].append(lock_leaf.name)
         parked = audit_path(root).with_name(AUDIT_FILENAME + ".pending")
-        if parked.is_dir() and not parked.is_symlink():
+        if parked.is_dir() and not is_link(parked):
             shutil.rmtree(parked, ignore_errors=True)
             removed["audit_files"].append(parked.name)
         if catalog_path(root).exists():

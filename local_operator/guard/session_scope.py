@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.session import temporary as _temp
 
 from .work_scope import WorkScopeStore, account_id_for_config, handoff_lock
@@ -169,7 +170,7 @@ def is_session_sealed(config_dir: Path | str, session_id: str) -> bool:
         info = os.lstat(directory)
     except OSError as exc:
         return exc.errno != errno.ENOENT
-    if stat.S_ISLNK(info.st_mode):
+    if stat_is_link(info):
         # Symlinked session directory: fail closed (read-only).
         return True
     if not stat.S_ISDIR(info.st_mode):
@@ -344,7 +345,7 @@ def _atomic_write_binding(
             os.replace(tmp_path, session_dir / WORK_SCOPE_FILENAME)
             if dir_fd >= 0:
                 os.fsync(dir_fd)
-            else:
+            elif os.name != "nt":  # no folder syncs there; it is already replaced
                 sync_fd = os.open(str(session_dir), os.O_RDONLY)
                 try:
                     os.fsync(sync_fd)

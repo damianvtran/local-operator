@@ -8,6 +8,7 @@ prefer the Hub. The service owns receipt authorization and storage owns CAS/comm
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import os
@@ -17,12 +18,13 @@ import stat
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline.backticks import backtick
 from markdown_it.rules_inline.state_inline import StateInline
 
+from local_operator.atomic_files import is_link, set_descriptor_mode
 from local_operator.hub_sync import segment as seg
 from local_operator.hub_sync.merge import (
     FieldInput,
@@ -128,29 +130,61 @@ class LocalTree:
         ]
 
 
+@contextlib.contextmanager
+def _open_folder(path: Path, name: str = "", within: Any = None) -> Iterator[Any]:
+    """A folder that is no link and stays the one checked: a descriptor, or a held path.
+
+    Windows has no ``dir_fd``. Holding every folder from ``root`` down against renames
+    while its children are opened by path gives the same guarantee.
+    """
+    if os.name == "nt":
+        from local_operator.network import _windows_files
+
+        folder = path if within is None else Path(within, name)
+        with _windows_files.held_directory(folder):
+            yield folder
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags) if within is None else os.open(name, flags, dir_fd=within)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _lstat_in(folder: Any, name: str) -> os.stat_result:
+    if os.name == "nt":
+        return os.lstat(folder / name)
+    return os.stat(name, dir_fd=folder, follow_symlinks=False)
+
+
+def _open_file_in(folder: Any, name: str) -> int:
+    if os.name == "nt":
+        from local_operator.network import _windows_files
+
+        return _windows_files.open_file_in_held(folder / name)
+    return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+
+
 def read_tree(root: Path) -> LocalTree:
     """Read bounded original bytes without following links, including during races."""
     root = Path(root)
     entries: list[TreeEntry] = []
     total = seen = 0
 
-    def walk(fd: int, prefix: str = "") -> None:
+    def walk(folder: Any, prefix: str = "") -> None:
         nonlocal total, seen
-        for name in sorted(os.listdir(fd)):
+        for name in sorted(os.listdir(folder)):
             seen += 1
             if seen > MAX_TREE_ENTRIES:
                 raise AdoptionError("skill-too-large", "local tree has too many entries")
             relative = prefix + name
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            info = _lstat_in(folder, name)
             if stat.S_ISDIR(info.st_mode):
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                try:
+                with _open_folder(root, name, folder) as child:
                     walk(child, relative + "/")
-                finally:
-                    os.close(child)
             elif stat.S_ISREG(info.st_mode):
-                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                with os.fdopen(child, "rb") as stream:
+                with os.fdopen(_open_file_in(folder, name), "rb") as stream:
                     actual = os.fstat(stream.fileno())
                     if not stat.S_ISREG(actual.st_mode):
                         raise AdoptionError("skill-validation", "local file changed type")
@@ -166,11 +200,8 @@ def read_tree(root: Path) -> LocalTree:
                 )
 
     try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            walk(fd)
-        finally:
-            os.close(fd)
+        with _open_folder(root) as folder:
+            walk(folder)
     except OSError as error:
         raise AdoptionError("skill-validation", "local tree is unsafe or unreadable") from error
     return LocalTree(root, tuple(sorted(entries, key=lambda item: item.path)))
@@ -195,7 +226,7 @@ def durable_snapshot(config_dir: Path, alias: str, tree: LocalTree) -> dict[str,
             raise AdoptionError("local-concurrent-edit", "local tree changed before snapshot")
         folder = config_dir / "hub" / "backups" / f"skill-adopt-{alias}-{uuid.uuid4().hex}"
         for parent in (config_dir / "hub", folder.parent, folder):
-            if parent.is_symlink():
+            if is_link(parent):
                 raise AdoptionError("skill-validation", "snapshot path is unsafe")
             parent.mkdir(mode=0o700, exist_ok=True)
         content = folder / "content"
@@ -206,7 +237,7 @@ def durable_snapshot(config_dir: Path, alias: str, tree: LocalTree) -> dict[str,
             with target.open("xb") as stream:
                 stream.write(entry.data)
                 stream.flush()
-                os.fchmod(stream.fileno(), entry.mode)
+                set_descriptor_mode(stream.fileno(), entry.mode)
                 os.fsync(stream.fileno())
         for directory, _, _ in os.walk(content, topdown=False):
             _sync_directory(Path(directory))

@@ -26,6 +26,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.server.utils.executors import run_interactive
 from local_operator.session.channel_spend import ChannelSpendRecord
 from local_operator.session.store_failures import BUSY_ERRONAMES, SPACE_ERRNOS
@@ -219,7 +220,7 @@ class DesktopReceipts:
                 raise
             raise classified from error
         if published is not None:
-            if stat.S_ISLNK(published.st_mode):
+            if stat_is_link(published):
                 raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
             _check_owner(published, path)
             if stat.S_ISDIR(published.st_mode):
@@ -246,7 +247,7 @@ class DesktopReceipts:
                 else:
                     os.chmod(path, 0o600)
             current = path.lstat()
-            if stat.S_ISLNK(current.st_mode):
+            if stat_is_link(current):
                 raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
             _check_owner(current, path)
             if stat.S_ISDIR(current.st_mode):
@@ -306,7 +307,7 @@ class DesktopReceipts:
             if classified is error:
                 raise
             raise classified from error
-        if stat.S_ISLNK(info.st_mode):
+        if stat_is_link(info):
             raise ReceiptStoreSafetyError("receipt parent is a symlink")
         _check_owner(info, parent)
         if not stat.S_ISDIR(info.st_mode):

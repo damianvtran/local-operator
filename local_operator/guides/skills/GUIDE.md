@@ -39,7 +39,7 @@ Roots are scanned in order, and the first root holding a given name wins. Every 
 
 Two environment knobs change the scan:
 
-- `LOCAL_OPERATOR_SKILL_EXTRA_ROOTS` replaces the ecosystem set (colon-separated absolute paths; an empty value disables ecosystem scanning entirely). The builtin catalog is not part of that set, so it stays under every value.
+- `LOCAL_OPERATOR_SKILL_EXTRA_ROOTS` replaces the ecosystem set (colon-separated absolute paths, `;` on Windows; an empty value disables ecosystem scanning entirely). The builtin catalog is not part of that set, so it stays under every value.
 - `LOCAL_OPERATOR_SKILL_MAX_DEPTH` (default 3, clamped to 1–5) caps how many directory levels below a root a skill may sit, so grouped libraries are found. The builtin catalog is flat, so it is discovered under every legal value.
 
 ## How a skill reaches a session

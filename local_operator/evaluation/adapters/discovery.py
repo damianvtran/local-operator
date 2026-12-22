@@ -20,6 +20,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.evaluation.adapters.api import (
     ADAPTER_ENTRY_POINT_GROUP,
     AdapterSelector,
@@ -77,7 +78,7 @@ def _symlink_free(path: Path) -> os.stat_result:
         for component in path.parts[1:]:
             current /= component
             info = os.lstat(current)
-            if stat.S_ISLNK(info.st_mode):
+            if stat_is_link(info):
                 raise AdapterDiscoveryError("adapter launch path contains a symlink")
         return os.lstat(path)
     except AdapterDiscoveryError:
@@ -189,7 +190,7 @@ def workspace_digest(path: str) -> str:
         for name in (*directory_names, *file_names):
             candidate = current / name
             info = os.lstat(candidate)
-            if stat.S_ISLNK(info.st_mode):
+            if stat_is_link(info):
                 raise AdapterDiscoveryError("adapter workspace contains a symlink")
             if stat.S_ISDIR(info.st_mode):
                 continue

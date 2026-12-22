@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from local_operator.atomic_files import atomic_write_text
+from local_operator.atomic_files import atomic_write_text, stat_is_link
 
 # The shared tolerant JSON parse lives in a stdlib-only leaf module so the
 # session-store readers that ``resume`` itself imports (``session.archived``,
@@ -664,7 +664,7 @@ def mark_session_origin(session_dir: Path, origin: str, **details: object) -> No
         target = session_dir / ORIGIN_NAME
         try:
             st = os.lstat(target)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if stat_is_link(st) or not stat.S_ISREG(st.st_mode):
                 return
         except FileNotFoundError:
             pass

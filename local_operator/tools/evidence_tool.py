@@ -61,6 +61,7 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from local_operator.atomic_files import stat_is_link
 from local_operator.guardrails import git_launcher
 from local_operator.harness.types import AgentTool, ToolResult
 from local_operator.tools.builtin import _error, _text, _validation_error
@@ -204,7 +205,7 @@ def _open_dir(name: str, parent_fd: int, *, create: bool, shown: str) -> int:
         except FileExistsError:
             pass
         info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(info.st_mode):
+    if stat_is_link(info):
         raise EvidenceRefused(f"{shown} is a symlink; symlinked path components are refused.")
     if not stat.S_ISDIR(info.st_mode):
         raise EvidenceRefused(f"{shown} is not a directory.")
@@ -235,6 +236,14 @@ def write_evidence(root: str, path: str, content: str) -> tuple[str, int, str]:
 
     Raises :class:`EvidenceRefused` naming the rule on any refusal.
     """
+    if os.open not in os.supports_dir_fd:
+        # The confinement below IS the directory descriptors; without them there is
+        # no safe write to fall back to, and ``dir_fd`` raises NotImplementedError.
+        raise EvidenceRefused(
+            "this tool is not supported on this platform (it needs directory descriptors, "
+            "which Windows does not have). Put the receipt text in your report and the PR "
+            "owner can add the file."
+        )
     data = content.encode("utf-8")
     if len(data) > MAX_EVIDENCE_BYTES:
         raise EvidenceRefused(

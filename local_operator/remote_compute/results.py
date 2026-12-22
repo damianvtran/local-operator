@@ -46,6 +46,7 @@ from typing import IO, TYPE_CHECKING
 
 import httpx
 
+from local_operator.atomic_files import is_link
 from local_operator.remote_compute import repo as repo_module
 from local_operator.remote_compute.errors import (
     BundleApplyFailed,
@@ -726,7 +727,7 @@ def _session_directories(extracted: Path) -> list[Path]:
     return sorted(
         child
         for child in sessions.iterdir()
-        if child.is_dir() and not child.is_symlink() and is_session_id(child.name)
+        if child.is_dir() and not is_link(child) and is_session_id(child.name)
     )
 
 
@@ -767,11 +768,11 @@ def _carries_link(root: Path) -> bool:
     checked as well as the files because a link to a directory is exactly the shape
     that would make a copy leave the archive.
     """
-    if root.is_symlink():
+    if is_link(root):
         return True
     for directory, subdirectories, files in os.walk(root, followlinks=False):
         for name in (*subdirectories, *files):
-            if (Path(directory) / name).is_symlink():
+            if is_link(Path(directory) / name):
                 return True
     return False
 

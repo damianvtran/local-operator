@@ -2674,14 +2674,11 @@ def designation_delivered(root: Path | None, owner_device: str) -> dict[str, Any
 def _narrowing_state_lock(root: Path | None) -> Iterator[None]:
     """Serialise the read-compare-write ACROSS PROCESSES (every session delivers).
 
-    ``fcntl`` is imported here, not at module scope, for the reason
-    ``rollouts.record_lock`` gives: a POSIX-only import at module scope would
-    make this module unloadable where it is absent. Without it the caller's
-    ``except`` records the refusal — never an unordered write.
+    ``wakes.lock``'s primitive, because it has a Windows arm: a bare ``fcntl``
+    here refused every delivered GitHub repository list on Windows.
     """
-    import fcntl
-
     from local_operator.network.identity import ensure_network_root
+    from local_operator.wakes.lock import _lock, _unlock
 
     ensure_network_root(root)
     path = _narrowing_state_path(root).with_suffix(".lock")
@@ -2690,8 +2687,11 @@ def _narrowing_state_lock(root: Path | None) -> Iterator[None]:
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     handle = os.fdopen(fd, "a+", encoding="utf-8")  # noqa: SIM115 — held for the block
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
+        _lock(handle.fileno())
+        try:
+            yield
+        finally:
+            _unlock(handle.fileno())
     finally:
         handle.close()
 
