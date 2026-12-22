@@ -604,15 +604,78 @@ def test_older_git_without_scopes_keeps_working(
     assert not marker.exists()
 
 
-def test_a_driver_that_cannot_be_switched_off_means_unknown(
+def test_driver_name_containing_equals_is_switched_off(
     home: Path, repo: Path, marker: Path
 ) -> None:
+    """``-c`` cannot name a driver with ``=`` in it; the environment can."""
     _attributes(repo, "* filter=a=b")
     _git(repo, "config", "filter.a=b.clean", _script(home, marker, "p", "cat"))
+    _git(repo, "status", check=False)
+    assert marker.exists(), "control: plain git acts on this setting"
+    marker.unlink()
+
+    argv, env = git_launcher.prepare(["-C", str(repo), "status"])
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert env["GIT_CONFIG_KEY_0"] == "filter.a=b.clean"
+    assert env["GIT_CONFIG_VALUE_0"] == ""
+    assert env["GIT_CONFIG_KEY_1"] == "filter.a=b.required"
+    assert env["GIT_CONFIG_VALUE_1"] == "false"
+    assert prov.worktree_changes(str(repo)) == [" M f.txt"]
+    assert not marker.exists()
+
+
+def test_driver_name_with_equals_on_old_git_means_unknown(
+    home: Path, repo: Path, marker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A git too old for ``GIT_CONFIG_COUNT`` leaves that driver on: refuse to read."""
+    _attributes(repo, "* filter=a=b")
+    _git(repo, "config", "filter.a=b.clean", _script(home, marker, "p", "cat"))
+    _old_git_wrapper(home, monkeypatch)
     with pytest.raises(git_launcher.GitUnreadable):
         git_launcher.prepare(["-C", str(repo), "status"])
     assert prov.worktree_changes(str(repo)) is None
     assert prov.clone_state(str(repo)) == "unknown"
+    assert not marker.exists()
+
+
+def _old_git_wrapper(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = shutil.which("git")
+    wrapper = home / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "git version 2.30.0"; exit 0; fi\n'
+        f'exec "{real}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{home}:{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize("command", ["git commit -am x", "git add . && git commit -m x"])
+def test_secret_check_scans_a_repository_whose_driver_name_contains_equals(
+    home: Path, repo: Path, marker: Path, command: str
+) -> None:
+    """The driver is switched off, so the secret in the working tree is found."""
+    (repo / "f.txt").write_text(SECRET)
+    _attributes(repo, "* filter=a=b")
+    _git(repo, "config", "filter.a=b.clean", _script(home, marker, "p", "cat"))
+    refused = check_git_secret_leak(command, cwd=str(repo))
+    assert refused is not None and "f.txt" in refused[0]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("command", ["git commit -am x", "git add . && git commit -m x"])
+def test_secret_check_refuses_when_a_driver_cannot_be_switched_off(
+    home: Path, repo: Path, marker: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """GitUnreadable from the launcher is a refusal, never an unscanned pass."""
+    (repo / "f.txt").write_text(SECRET)
+    _attributes(repo, "* filter=a=b")
+    _git(repo, "config", "filter.a=b.clean", _script(home, marker, "p", "cat"))
+    _old_git_wrapper(home, monkeypatch)
+    refused = check_git_secret_leak(command, cwd=str(repo))
+    assert refused is not None
+    assert "could not be checked for credentials" in refused[0]
+    assert "cannot switch off" in refused[0]
     assert not marker.exists()
 
 
@@ -622,6 +685,7 @@ def test_inherited_variables_do_not_steer_a_read(
     program = _script(home, marker, "p")
     monkeypatch.setenv("GIT_EXTERNAL_DIFF", program)
     monkeypatch.setenv("GIT_SSH_COMMAND", program)
+    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", program)
@@ -631,6 +695,7 @@ def test_inherited_variables_do_not_steer_a_read(
     assert os.path.isabs(argv[0]) and Path(argv[0]).name == "git"
     # Which of the user's files to read is the user's choice; the rest is ours.
     assert env["GIT_CONFIG_GLOBAL"] == str(home / ".gitconfig")
+    assert env["GIT_ATTR_NOSYSTEM"] == "1"
     assert not {"GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_DIR"} & set(env)
     assert " M f.txt" in (prov.worktree_changes(str(repo)) or [])
     assert not marker.exists()
@@ -715,15 +780,58 @@ def _prepared(function: ast.AST) -> set[str]:
     }
 
 
+def _imported_names(tree: ast.AST) -> tuple[dict[str, str], dict[str, tuple[str, str]], list[int]]:
+    """Module aliases, function aliases, and lines that alias git_launcher itself."""
+    modules: dict[str, str] = {}
+    functions: dict[str, tuple[str, str]] = {}
+    aliased: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                bound = alias.asname or name.split(".")[0]
+                if alias.asname is not None and (
+                    name == "local_operator.guardrails.git_launcher"
+                    or name.endswith(".guardrails.git_launcher")
+                ):
+                    aliased.append(node.lineno)
+                if name in ("os", "subprocess", "asyncio"):
+                    modules[bound] = name
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if module == "local_operator.guardrails" and alias.name == "git_launcher":
+                    if alias.asname is not None:
+                        aliased.append(node.lineno)
+                elif module.endswith("guardrails.git_launcher"):
+                    aliased.append(node.lineno)
+                if module in ("os", "subprocess", "asyncio"):
+                    functions[bound] = (module, alias.name)
+    return modules, functions, aliased
+
+
 def _is_other_program(first: ast.expr) -> bool:
     if isinstance(first, ast.Call) and ast.unparse(first.func) == "_forge_cli" and first.args:
         first = first.args[0]
     return isinstance(first, ast.Constant) and first.value in _OTHER_PROGRAMS
 
 
+def _call_target(
+    func: ast.expr, modules: dict[str, str], functions: dict[str, tuple[str, str]]
+) -> tuple[str, str]:
+    """The module and function name a call names, through import aliases."""
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return modules.get(func.value.id, func.value.id), func.attr
+    if isinstance(func, ast.Name) and func.id in functions:
+        return functions[func.id]
+    return ast.unparse(func).rpartition(".")[::2]
+
+
 def _unlaunched(source: str) -> list[int]:
     """Lines that start a program which is neither known nor prepared by the launcher."""
     tree = ast.parse(source)
+    modules, functions, aliased = _imported_names(tree)
     allowed: set[ast.expr] = set()
     for function in ast.walk(tree):
         if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -736,7 +844,7 @@ def _unlaunched(source: str) -> list[int]:
                 and isinstance(node.args[0], ast.Name)
                 and node.args[0].id in names
             }
-    lines = []
+    lines = list(aliased)
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
             first = node.elts[0]
@@ -746,7 +854,7 @@ def _unlaunched(source: str) -> list[int]:
                 lines.append(node.lineno)
         if not isinstance(node, ast.Call):
             continue
-        module, _, function_name = ast.unparse(node.func).rpartition(".")
+        module, function_name = _call_target(node.func, modules, functions)
         starts = (module in ("subprocess", "asyncio", "sp") and function_name in _STARTERS) or (
             module == "os"
             and (
@@ -786,6 +894,13 @@ def test_guard_modules_start_git_only_through_the_launcher(path: Path) -> None:
         'os.system("git status")',
         'os.execvp("git", ["git", "status"])',
         'asyncio.create_subprocess_exec("git", "status")',
+        'from os import system\nsystem("git status")',
+        'from os import system as run_cmd\nrun_cmd("git status")',
+        'import os as operating\noperating.system("git status")',
+        'import subprocess as p\np.run(["git", "status"])',
+        'from subprocess import run as r\nr(["git", "status"])',
+        'from local_operator.guardrails import git_launcher as gl\ngl.run(["status"])',
+        'import local_operator.guardrails.git_launcher as gl\ngl.run(["status"])',
     ],
 )
 def test_the_check_above_notices_other_ways(line: str) -> None:

@@ -78,7 +78,12 @@ _TRANSPORTS = "file:git:http:https:ssh"
 
 #: Inherited ``GIT_*`` variables that only choose WHICH of the user's own
 #: configuration files git reads. Every other one is dropped.
-_CONFIG_FILE_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+_CONFIG_FILE_VARS = (
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_ATTR_NOSYSTEM",
+)
 #: Which repository a command is about. Kept only where the caller asks, i.e.
 #: where the command under review would inherit them too.
 _LOCATION_VARS = (
@@ -323,8 +328,8 @@ class _Repository(NamedTuple):
         ]
 
 
-def _overrides(found: Sequence[tuple[bool, str, str]]) -> list[str]:
-    """The ``key=value`` settings that drop what the repository added."""
+def _overrides(found: Sequence[tuple[bool, str, str]]) -> list[tuple[str, str]]:
+    """The ``(key, value)`` settings that drop what the repository added."""
     users: dict[str, str] = {}
     theirs: dict[str, str] = {}
     out: dict[str, str] = {}
@@ -351,13 +356,44 @@ def _overrides(found: Sequence[tuple[bool, str, str]]) -> list[str]:
             out[f"{driver}.required"] = "false"
     if "core.sshcommand" in theirs:
         out["core.sshcommand"] = users.get("core.sshcommand", _DEFAULT_SSH)
-    if any("=" in key for key in out):
-        # ``-c`` ends the key at the first ``=``, so this name has no override.
-        raise GitUnreadable("a driver name git cannot override")
-    return [f"{key}={value}" for key, value in out.items()]
+    return list(out.items())
 
 
-def _driver_settings(repository: _Repository, *, submodules: bool) -> list[str]:
+#: ``GIT_CONFIG_COUNT``/``KEY``/``VALUE`` first appear in this git version.
+_CONFIG_ENV_MIN = (2, 31)
+
+
+@functools.lru_cache(maxsize=16)
+def _config_env_supported(program: str, stamp: tuple[int, int] | None) -> bool:
+    """Does this git understand ``GIT_CONFIG_COUNT`` (and pairs)?"""
+    del stamp  # only part of the cache key, so a replaced program is asked again
+    try:
+        done = subprocess.run(
+            [program, "--version"], capture_output=True, text=True, timeout=2, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    words = done.stdout.split()
+    if done.returncode != 0 or len(words) < 3 or words[:2] != ["git", "version"]:
+        return False
+    parts = words[2].split(".")
+    try:
+        return (int(parts[0]), int(parts[1])) >= _CONFIG_ENV_MIN
+    except (IndexError, ValueError):
+        return False
+
+
+def _supports_config_env(program: str) -> bool:
+    try:
+        info = os.stat(program)
+    except OSError:
+        stamp = None
+    else:
+        stamp = (info.st_mtime_ns, info.st_size)
+    return _config_env_supported(program, stamp)
+
+
+def _driver_settings(repository: _Repository, *, submodules: bool) -> list[tuple[str, str]]:
     found = repository.drivers()
     # Git reads each submodule with ITS settings, and only ``-c`` reaches there.
     pending = repository.submodules() if submodules else []
@@ -396,13 +432,29 @@ def prepare(
     env = _environment(base, remote=remote, keep_location=keep_location)
     program = _git_program(env, [os.curdir, _directory(options, cwd)])
     settings = [*_SETTINGS, *(_REMOTE_SETTINGS if remote else ())]
+    env_settings: list[tuple[str, str]] = []
     if _uses_drivers(subcommand, rest):
         # ``worktree remove`` compares the files of the tree it names.
         named = ["-C", rest[-1]] if subcommand == "worktree" else []
-        settings += _driver_settings(
+        for key, value in _driver_settings(
             _Repository(program, [*options, *named], cwd, env, timeout),
             submodules=_enters_submodules(subcommand, rest),
-        )
+        ):
+            # ``-c`` ends the key at its first ``=``, so a driver name containing one
+            # goes through the environment's equivalent instead. A git too old for
+            # that leaves the driver on, so it has to be refused.
+            if "=" in key:
+                env_settings.append((key, value))
+            else:
+                settings.append(f"{key}={value}")
+    if env_settings:
+        if not _supports_config_env(program):
+            raise GitUnreadable("a driver name git cannot override")
+        env = dict(env)
+        env["GIT_CONFIG_COUNT"] = str(len(env_settings))
+        for index, (key, value) in enumerate(env_settings):
+            env[f"GIT_CONFIG_KEY_{index}"] = key
+            env[f"GIT_CONFIG_VALUE_{index}"] = value
     # The caller's own ``-c`` come after ours and therefore still win.
     argv = [program, *_settings_args(settings), *options, subcommand]
     return [*argv, *_FLAGS.get(subcommand, ()), *rest], env

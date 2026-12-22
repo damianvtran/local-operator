@@ -952,7 +952,11 @@ def _run_git(
     fail_on_truncation: bool = False,
     failures: list[int] | None = None,
 ) -> bytes | None:
-    """Run one stream-capped read-only git command; fail-open on errors/timeouts.
+    """Run one stream-capped read-only git command.
+
+    Raises :class:`_Unscannable` when git cannot start or its settings cannot be
+    switched off, so a refused read is never mistaken for an empty diff.
+    Fail-open on other errors/timeouts.
 
     Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false -c
     diff.relative=false -c diff.noprefix=false`` so non-ASCII paths and diff
@@ -1000,8 +1004,19 @@ def _run_git(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-    except OSError:
-        return None
+    except git_launcher.GitUnreadable as exc:
+        raise _Unscannable(
+            f"{cwd} has git settings this check cannot switch off, so it cannot "
+            "read the changes to scan",
+            "Check the changes with `git status` and `git diff` there yourself, and "
+            "remove the repository setting that names a program, then run the command again.",
+        ) from exc
+    except OSError as exc:
+        raise _Unscannable(
+            f"git could not be started to read the changes in {cwd}",
+            "Check the changes with `git status` and `git diff` there yourself, then "
+            "run the command again.",
+        ) from exc
 
     chunks: list[bytes] = []
     total = 0
@@ -1045,10 +1060,14 @@ def _run_git(
                 proc.kill()
                 proc.wait()
                 return None
-    except OSError:
+    except OSError as exc:
         proc.kill()
         proc.wait()
-        return None
+        raise _Unscannable(
+            f"git's output could not be read in {cwd}",
+            "Check the changes with `git status` and `git diff` there yourself, then "
+            "run the command again.",
+        ) from exc
     finally:
         sel.close()
         stdout.close()
