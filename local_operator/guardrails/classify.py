@@ -4798,14 +4798,12 @@ def _exact_plain_cleanup(
                 unreadable=inventory.unreadable_ignored,
                 classified=True,
             )
-    if state in ("sensitive ignored payload", prov.PYTHON_CACHE_NAME_FACT):
-        # A cache-shaped name explains the match, not the file contents.
-        # Keep the same ignored-entry review regardless of that distinction.
-        fact = _sensitive_name_fact(path) if state == "sensitive ignored payload" else state
+    if state == "sensitive ignored payload":
         return RankedTarget(
             target,
             Risk.HIGH,
-            f"{owner_note}linked worktree state: ignored entries include {fact}{detail}",
+            f"{owner_note}linked worktree state: ignored entries include "
+            f"{_sensitive_name_fact(path)}{detail}",
             hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
         )
     review = state.startswith("dirty") or state == "unverified local payload"

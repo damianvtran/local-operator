@@ -4773,18 +4773,47 @@ def _bin_link_target(link: str, raw: str) -> tuple[str, str] | None:
     return match["package"], raw[3:]
 
 
-# This is evidence for review, never a cleanliness witness. Cache-shaped files
-# can contain arbitrary bytes, and the disk inventory does not read them.
-PYTHON_CACHE_NAME_FACT = (
-    "likely generated Python bytecode caches for tracked sources "
-    "(sensitive name pattern *secret* only; contents not verified)"
-)
+def _payload_key(key: str) -> str:
+    """Normalize a checkout-relative key to Git's slash spelling."""
+    posix = key.replace(os.sep, "/")
+    if os.altsep:
+        posix = posix.replace(os.altsep, "/")
+    return posix
+
+
+_VENV_ROOT_NAMES = frozenset({".venv", "venv"})
+_VENV_PYTHON_DIR = re.compile(r"python\d+(?:\.\d+)?t?")
+
+
+def _inside_venv_site_packages(key: str) -> bool:
+    """Whether ``key`` is below a project virtualenv's installed packages.
+
+    Recognize only conventional POSIX and Windows layouts
+    (``.venv/lib/pythonX.Y/site-packages/...``, ``lib64`` or ``Lib``, and the
+    equivalent ``venv`` roots). A bare ``site-packages`` directory outside a
+    virtualenv, or ordinary files elsewhere in one, keeps the strict scan.
+    """
+    parts = _payload_key(key).casefold().split("/")
+    for index, part in enumerate(parts):
+        if part not in _VENV_ROOT_NAMES:
+            continue
+        rest = parts[index + 1 :]
+        if (
+            len(rest) >= 3
+            and rest[0] in ("lib", "lib64")
+            and _VENV_PYTHON_DIR.fullmatch(rest[1]) is not None
+            and rest[2] == "site-packages"
+        ):
+            return True
+        if len(rest) >= 2 and rest[0] == "lib" and rest[1] == "site-packages":
+            return True
+    return False
 
 
 def _only_secret_name_match(key: str) -> bool:
     # A match can come from a tracked package (secrets/store.py) or the
     # module name. Never defer a different sensitivity match, even above it.
-    folded = key.casefold()
+    folded = _payload_key(key).casefold()
     return "secret" in folded and not any(
         fnmatch.fnmatchcase(part, pattern)
         for part in folded.split("/")
@@ -4915,7 +4944,7 @@ def helm_template_name_roots(real: str) -> int:
 
 def _tracked_python_cache(key: str, sources: set[str]) -> bool:
     """Recognize only a conventional CPython cache next to its tracked source."""
-    parts = key.split("/")
+    parts = _payload_key(key).split("/")
     if len(parts) < 2 or parts[-2] != "__pycache__":
         return False
     match = re.fullmatch(
@@ -4935,7 +4964,6 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
     package_dirs: set[str] = set()
     tracked_sources: set[str] = set()
     pending_caches: set[str] = set()
-    cache_name_hit = False
     sensitive_ignored = False
     stack: list[tuple[str, str, bool, bool, str | None, bool]] = [
         (real, "", False, False, None, False)
@@ -4982,16 +5010,29 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     key = os.path.join(relative, child.name)
                     # The parent listing finishes before any cache is popped.
                     # Witness regular sources in that listing, never via a link.
+                    posix_key = _payload_key(key)
                     if (
-                        key.endswith(".py")
-                        and key in tracked
-                        and "secret" in key.casefold()
+                        posix_key.endswith(".py")
+                        and posix_key in tracked
+                        and "secret" in posix_key.casefold()
                         and child.is_file(follow_symlinks=False)
                     ):
-                        tracked_sources.add(key)
-                    sensitive = sensitive_parent or _is_sensitive_ignored_name(
+                        tracked_sources.add(posix_key)
+                    name_sensitive = _is_sensitive_ignored_name(
                         name, in_terraform=terraform, in_helm_charts=in_helm_charts
                     )
+                    if (
+                        name_sensitive
+                        and _inside_venv_site_packages(key)
+                        and _only_secret_name_match(key)
+                    ):
+                        # Installed package content commonly contains names such
+                        # as ``secrets.pyi`` or ``secretsmanager/``. Only a
+                        # *secret*-only match is package content here; .env,
+                        # keys, pem files and a bare site-packages lookalike keep
+                        # the strict scan, as do nested repositories below.
+                        name_sensitive = False
+                    sensitive = sensitive_parent or name_sensitive
                     if child.is_symlink() and key not in tracked:
                         if checking_cache:
                             return "sensitive ignored payload"
@@ -5120,7 +5161,6 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         ):
                             return "sensitive ignored payload"
                         pending_caches.discard(relative)
-                        cache_name_hit = True
                     elif key in pending_bins:
                         # Only stat an exact match reached by the physical walk,
                         # never an operand constructed from readlink's result.
@@ -5158,7 +5198,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
     if pending_caches or (required_packages and sensitive_ignored):
         return "sensitive ignored payload"
     # Finish the bounded walk first: a later independent risk takes precedence.
-    return PYTHON_CACHE_NAME_FACT if cache_name_hit else "clean"
+    return "clean"
 
 
 def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:

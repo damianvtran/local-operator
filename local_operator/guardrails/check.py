@@ -551,7 +551,9 @@ def _cleared_text(verdict: Verdict) -> str:
     return (
         f". Diagnostic only: {len(low_paths)} other resolved worktree "
         f"path{'' if len(low_paths) == 1 else 's'} ranked LOW in every row ({shown}); "
-        "these rankings do not authorize any part of the original call"
+        "this does not authorize any part of the original call. Submitting a separate "
+        "literal call that names only those LOW paths is a new action, not a reroute; "
+        "Guard checks it afresh"
     )
 
 
