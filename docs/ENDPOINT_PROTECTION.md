@@ -99,7 +99,8 @@ and the value dict in `local_operator/tunnels/install.py`):
   supervisor that is deliberate self-retirement: it exits 0 when there is
   nothing left to supervise.
 - `ProcessType: Interactive` on mobile and browser (they hold
-  long-lived connections), `ThrottleInterval: 10` on tunnel, and
+  long-lived connections) and on wakes (the sessions it starts inherit its
+  CPU limits), `ThrottleInterval: 10` on tunnel, and
   `StartInterval: 900` on wakes (a bounded self-heal re-check every 15
   minutes).
 - `EnvironmentVariables: {LOCAL_OPERATOR_CONFIG_DIR: <config dir>}` on the

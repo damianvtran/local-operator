@@ -3461,6 +3461,8 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
     # its own residency rules end it. Only a SIGNAL means "this unit is going
     # away, take your work with you", so only a signal sets ``stop_requested``.
     stop_requested = False
+    # Read before the stop handlers exist, so every stop has it to compare with.
+    plist_at_start = _launchd_plist_bytes()
     running = asyncio.current_task()
     loop = asyncio.get_running_loop()
 
@@ -3776,14 +3778,19 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
         # stop's meaning — "wake delivery for this store is going away" — and
         # each such runtime drains its turn and denies its parked gate exactly as
         # on a stop; the surviving supervisor re-engages any wake still due.
-        if stop_requested and not _stop_is_build_restart():
-            sweep(config_dir, any_owner=True, why="supervisor stop")
-        elif stop_requested:
+        if stop_requested and _stop_is_build_restart():
             logger.info(
                 "wake supervisor: stopped for a build restart (the install pointer "
                 "names a newer generation); owned runtimes are left to retire through "
                 "their own build-replaced drain"
             )
+        elif stop_requested and _stop_is_plist_reload(config_dir, plist_at_start):
+            logger.info(
+                "wake supervisor: stopped to reload its rewritten LaunchAgent; owned "
+                "runtimes keep running and the next supervisor takes over their wakes"
+            )
+        elif stop_requested:
+            sweep(config_dir, any_owner=True, why="supervisor stop")
         for stop_signal in stop_signals:
             try:
                 loop.remove_signal_handler(stop_signal)
@@ -3833,6 +3840,57 @@ def _stop_is_build_restart() -> bool:
         return stale_generation_of_process(os.getpid()) is not None
     except Exception:  # noqa: BLE001 — an instrument fault must not skip a real stop
         logger.debug("could not compare this supervisor's build to current", exc_info=True)
+        return False
+
+
+def _launchd_plist_bytes() -> bytes | None:
+    """The wakes LaunchAgent on disk now; ``None`` off macOS or when unreadable."""
+    try:
+        from local_operator import supervisors
+        from local_operator.wakes.install import plist_path
+
+        if supervisors.supervisor() != supervisors.LAUNCHCTL:
+            return None
+        return plist_path().read_bytes() or None
+    except Exception:  # noqa: BLE001 — unreadable is "unknown", which keeps the sweep
+        logger.debug("could not read the wakes LaunchAgent", exc_info=True)
+        return None
+
+
+def _stop_is_plist_reload(config_dir: Path, at_start: bytes | None) -> bool:
+    """Was this SIGTERM a reload of a rewritten LaunchAgent, not the unit going away?
+
+    WHY THIS EXISTS (PR #5631 review round 1). launchd re-reads a plist only
+    through ``bootout`` + ``bootstrap``, and the ``bootout`` is the same SIGTERM
+    a real stop sends. While sessions on builds with and without a plist key run
+    side by side, an older one rewrites the plist when it saves a schedule. The
+    supervisor is already on the current build by then, so
+    :func:`_stop_is_build_restart` cannot see it, and every session this
+    supervisor woke was signalled for a change of file content.
+
+    THE DISCRIMINATOR IS THE FILE. Both writers (``_ensure_supervisor_installed``
+    and ``launchd.rewrite_if_stale``) write it BEFORE they boot the job out, and
+    an uninstall records its marker first and is never spared. Compared with the
+    bytes at START, not with what this build renders: a ``bootout`` by hand of a
+    supervisor whose plist another build wrote is still a stop.
+
+    Unknown keeps the sweep, as in :func:`_stop_is_build_restart`: if the file
+    could not be read at start or now, nothing proves a rewrite, and a wrong
+    skip would leave runtimes behind a real stop.
+
+    RESIDUAL, stated: a real stop after a rewrite whose reload never happened
+    also skips the sweep. Those runtimes end through their own residency rules.
+    """
+    if at_start is None:
+        return False
+    now = _launchd_plist_bytes()
+    if now is None or now == at_start:
+        return False
+    try:
+        from local_operator.wakes.install import _uninstalled_marker
+
+        return not _uninstalled_marker(config_dir).exists()
+    except OSError:
         return False
 
 
