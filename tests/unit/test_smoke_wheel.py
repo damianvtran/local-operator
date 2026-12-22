@@ -194,3 +194,30 @@ def test_serve_check_accepts_a_live_server_and_reaps_it(smoke, tmp_path: Path) -
     fake, pid_file = _fake_server(tmp_path, "persistent")
     _run_serve(smoke, fake, tmp_path)
     _assert_gone(int(pid_file.read_text()))
+
+
+def test_the_wheel_scan_names_a_module_that_was_not_packaged(smoke, tmp_path: Path) -> None:
+    """Function-local imports are the ones no entry-point import can check."""
+    package = tmp_path / "local_operator"
+    (package / "sub").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "sub" / "__init__.py").write_text("from local_operator.sub.kept import value\n")
+    (package / "sub" / "kept.py").write_text("value = 1\n")
+    (package / "user.py").write_text(textwrap.dedent("""
+        from typing import TYPE_CHECKING
+        if TYPE_CHECKING:
+            from local_operator.types_only import T
+        try:
+            import local_operator.optional
+        except ImportError:
+            pass
+        def use():
+            from local_operator.sub import kept, value
+            from local_operator.sub import dropped
+            from .sub.dropped_too import thing
+        """))
+    missing = smoke["missing_import_targets"](package)
+    assert missing == [
+        "local_operator/user.py:11: local_operator.sub.dropped",
+        "local_operator/user.py:12: local_operator.sub.dropped_too",
+    ]

@@ -67,7 +67,9 @@ passing vacuously.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
+import functools
 import json
 import os
 import re
@@ -352,6 +354,104 @@ def _resolved_version(python: Path, env: dict[str, str], cwd: Path) -> str:
     return proc.stdout.strip().splitlines()[-1]
 
 
+def _is_optional_import_guard(node: ast.Try) -> bool:
+    """Does this ``try`` say, by name, that a failed import is expected?"""
+    caught = [
+        name
+        for handler in node.handlers
+        if handler.type is not None
+        for name in ast.walk(handler.type)
+        if isinstance(name, ast.Name)
+    ]
+    return any(name.id in ("ImportError", "ModuleNotFoundError") for name in caught)
+
+
+def missing_import_targets(package: Path) -> list[str]:
+    """Modules of its own that the installed package imports but does not contain.
+
+    WHY STATIC. Nearly all first-party imports here are function-local, so importing
+    the entry points proves nothing about them: a module left out of the wheel would
+    pass every other step and fail in front of a user, on first use. Pyright resolves
+    the same imports, but against the SOURCE tree, which has the file whether or not
+    it was packaged.
+
+    ``from package import name`` counts as a module when ``name`` is neither bound in
+    that package's ``__init__`` nor served by its ``__getattr__``: that is the form
+    whose failure reads "cannot import name". An import under a ``TYPE_CHECKING``
+    block never runs, and one inside ``except ImportError`` is optional by its own
+    account; a broad ``except Exception`` is NOT taken as that, because it usually
+    guards the work and would hide exactly the omission this looks for.
+    """
+    root = package.name
+    bound: dict[Path, set[str] | None] = {}
+
+    @functools.cache
+    def locate(dotted: str) -> Path | None:
+        base = package.parent.joinpath(*dotted.split("."))
+        if (base / "__init__.py").is_file():
+            return base
+        # A module beats a bare directory of the same name, as it does for Python:
+        # ``i18n/catalogues.py`` sits beside the data directory ``i18n/catalogues``.
+        modules = [base.with_name(base.name + ".py"), *base.parent.glob(f"{base.name}.*.so")]
+        return next((path for path in modules if path.is_file()), base if base.is_dir() else None)
+
+    def names_in(directory: Path) -> set[str] | None:
+        """What a package's ``__init__`` binds; ``None`` when it decides at runtime."""
+        if directory not in bound:
+            init = directory / "__init__.py"
+            tree = ast.parse(init.read_bytes()) if init.is_file() else ast.Module([], [])
+            names: set[str] | None = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    names.update((a.asname or a.name).split(".")[0] for a in node.names)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    names.add(node.id)
+            bound[directory] = None if names & {"__getattr__", "*"} else names
+        return bound[directory]
+
+    def targets(node: ast.Import | ast.ImportFrom, module: str, is_package: bool) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names if a.name.split(".")[0] == root]
+        source = node.module or ""
+        if node.level:
+            parts = module.split(".")
+            parts = parts[: len(parts) - node.level + is_package]
+            source = ".".join([*parts, *([source] if source else [])])
+        if source.split(".")[0] != root:
+            return []
+        found = locate(source)
+        if found is None or not found.is_dir():
+            return [source]
+        names = names_in(found)
+        if names is None:
+            return []
+        return [f"{source}.{a.name}" for a in node.names if a.name not in names and a.name != "*"]
+
+    missing: list[str] = []
+    for path in sorted(package.rglob("*.py")):
+        relative = path.relative_to(package.parent)
+        is_package = path.name == "__init__.py"
+        module = ".".join(relative.parent.parts if is_package else relative.with_suffix("").parts)
+        pending: list[ast.AST] = [ast.parse(path.read_bytes(), str(relative))]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                missing += [
+                    f"{relative}:{node.lineno}: {target}"
+                    for target in targets(node, module, is_package)
+                    if locate(target) is None
+                ]
+            elif isinstance(node, ast.Try) and _is_optional_import_guard(node):
+                pending += [*node.handlers, *node.orelse, *node.finalbody]
+            elif isinstance(node, ast.If) and "TYPE_CHECKING" in ast.dump(node.test):
+                pending += node.orelse
+            else:
+                pending += ast.iter_child_nodes(node)
+    return sorted(missing)
+
+
 def _import_check(
     python: Path, code: str, label: str, env: dict[str, str], cwd: Path
 ) -> subprocess.CompletedProcess[str]:
@@ -611,6 +711,15 @@ def _run_checks(args: argparse.Namespace, root: Path) -> None:
             f"site-packages:\n{imported.stdout.strip()}"
         )
     _step("import-base", True, imported.stdout.strip())
+
+    # STEP 3b - every module of its own that the wheel imports is IN the wheel.
+    missing = missing_import_targets(purelib / "local_operator")
+    if missing:
+        _step("import-targets", False, f"{len(missing)} missing")
+        raise SmokeError(
+            "the wheel imports modules it does not contain:\n" + "\n".join(missing[:40])
+        )
+    _step("import-targets", True, "every first-party import resolves in the wheel")
 
     # STEP 4 - the console script reports the version the artifact carries.
     version = _run(

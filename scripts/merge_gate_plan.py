@@ -190,7 +190,7 @@ CORE_SMOKE_PACK: tuple[str, ...] = (
     "tests/unit/asks/test_queue.py",
 )
 
-#: Curated fast Linux e2e smoke pack (~66 s serial total in tests/durations-e2e.json),
+#: Curated fast Linux e2e smoke pack (~190 s serial total in tests/durations-e2e.json),
 #: covering TUI boot, interactive turn, viewer attach, fork, MCP OAuth/failure,
 #: session survival journal, ask tool, config propagation, and desktop API.
 CORE_E2E_SMOKE: tuple[str, ...] = (
@@ -205,6 +205,11 @@ CORE_E2E_SMOKE: tuple[str, ...] = (
     "tests/e2e/test_config_propagation.py",
     "tests/e2e/test_desktop_api.py",
     "tests/e2e/test_viewer_cold_semantics_e2e.py",
+    # The dearest entry (~100 s), and the only proof that a session outlives its own
+    # install. A PR ran it only by editing this file, so a change to the runtime itself
+    # could not be stopped by the 2026-12-21 failure: a removed install ending turns
+    # with a raw import error.
+    "tests/e2e/test_runtime_refresh_e2e.py",
 )
 
 #: Tier 2 ceilings: above these, promote to Tier 3A (bounded subsystem + smoke).
