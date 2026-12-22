@@ -112,6 +112,35 @@ _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
 #: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
 _TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
+#: Native app-request error codes that represent genuine security, policy,
+#: permission, guardrail, approval, tool-disabled, or lease-integrity refusals.
+#: ONLY these may terminate with ``wire.computer.blocked`` ("Computer can't
+#: open this app.") and must NEVER fall through to System 2 desktop control.
+_APP_REQUEST_HARD_BLOCK_ERRORS: frozenset[str] = frozenset(
+    {
+        "hard_denied_app",
+        "hard_denied_frontmost_app",
+        "hard_denied_surface",
+        "policy_blocked",
+        "policy_denied",
+        "policy_corrupt",
+        "frontmost_app_blocked",
+        "invalid_frontmost_app_id",
+        "invalid_app_id",
+        "secure_input",
+        "secure_input_active",
+        "approval_pending",
+        "permission_denied",
+        "security_unavailable",
+        "source_forbidden",
+        "unauthorized",
+        "tool_refused",
+        "lease_required",
+        "lease_expired",
+    }
+)
+_APP_REQUEST_INTERRUPTED_ERRORS: frozenset[str] = frozenset({"user_interrupted", "cancelled"})
+
 
 def _hud_redaction_values(variables: Any) -> list[str]:
     # VariableStore's public API first; keep the older embedder interfaces.
@@ -191,11 +220,17 @@ _COMPUTER_BASE_PREAMBLE = (
     "- Never narrate internal tool JSON or verbose play-by-play into the HUD.\n\n"
     "## Desktop Workers & Continuous Steering\n"
     "- Use visible native `computer` actions for GUI requests, never shell substitutes. "
-    'For a single app launch or focus, use `op="apps"` directly with `cursor_scope="desktop"`.\n'
+    'For a single app launch or focus, use `op="apps"` directly with `cursor_scope="desktop"`; '
+    "if direct launch fails or does not focus the app, open it via the Dock, Spotlight "
+    '(`key` with `["meta", "space"]`, type app name, `enter`), or Finder.\n'
     "- For visible multi-step interaction delegate to a fast `ComputerUseWorker` with "
     '`computer(op="worker_start", lease_mode="input", cursor_scope="desktop", ...)`, even '
-    "for one app. Pass `return_screenshot=True` on `act`/`batch` for 1-turn-per-step visual "
+    'for one app, and wait with `op="worker_status", wait_s=15` instead of tight polling loops. '
+    "Pass `return_screenshot=True` on `act`/`batch` for 1-turn-per-step visual "
     "loops without extra `observe` turns. Honor explicit background or read-only requests.\n"
+    "- When the user asks to accept an ordinary app's Terms of Service / EULA / onboarding "
+    "dialog, execute it directly; only OS-level security/TCC/Keychain/FileVault/password-vault "
+    "surfaces are blocked.\n"
     "- Check the `[Computer Dual-Process Ledger]` note before acting: if System 1 "
     "already opened/scrolled/focused or started a worker on this turn, steer or "
     "continue from it rather than repeating the action.\n"
@@ -1867,8 +1902,16 @@ class ComputerSession(Session):
         *,
         started: float,
         epoch: int,
-    ) -> Message:
-        """Run after durable user admission, with no worker or model fallback."""
+    ) -> Message | None:
+        """Run the fast policy-vetted native app request after durable admission.
+
+        Returns a terminal assistant :class:`Message` when the request
+        succeeded, was interrupted/cancelled, or hit a genuine security/policy/
+        permission/guardrail/approval/lease-integrity block. Returns ``None``
+        for operational launch/focus misses on a policy-allowed app so the turn
+        falls through cleanly to System 2 desktop control (Dock / Spotlight /
+        Finder) with the failure recorded in ``ledger``.
+        """
         abort = AbortSignal()
         self._reflex_abort = abort
         if epoch != self._abort_epoch:
@@ -1886,20 +1929,8 @@ class ComputerSession(Session):
             error = "host_unavailable"
         if abort.aborted or self._disposed or ledger.generation != self._computer_turn_generation:
             error = "cancelled"
-        if error is None:
-            text = render_resolved(_app_copy.opened())
-        elif error in {"user_interrupted", "cancelled"}:
-            text = render_resolved(_app_copy.interrupted())
-        elif error in {
-            "frontmost_unverified",
-            "stale_observation",
-            "timeout",
-            "host_unavailable",
-            "action_failed",
-        }:
-            text = render_resolved(_app_copy.unverified())
-        else:
-            text = render_resolved(_app_copy.blocked())
+
+        target_app_id = next(iter(app_ids)) if len(app_ids) == 1 else None
         now = time.monotonic()
         receipt = ledger.record(
             ReflexActionReceipt(
@@ -1909,6 +1940,7 @@ class ComputerSession(Session):
                 ts_ms=time.time_ns() // 1_000_000,
                 intent_class="safe_immediate_action",
                 action_kind="focus_app" if request.focus_only else "open_app",
+                target_app_id=target_app_id,
                 status="failed" if error else "succeeded",
                 error=error,
                 route="native_app",
@@ -1917,13 +1949,41 @@ class ComputerSession(Session):
         )
         # A fixed allow-list keeps utterances, app names, host errors and paths
         # out of diagnostics. The ledger alone is discarded at turn end.
-        evidence = {
+        evidence: dict[str, Any] = {
             "route": receipt.route,
             "action": receipt.action_kind,
             "outcome": error or "succeeded",
             "elapsed_ms": receipt.elapsed_ms,
             "action_ms": int((now - action_started) * 1000),
         }
+
+        if error is None:
+            text = render_resolved(_app_copy.opened())
+        elif error in _APP_REQUEST_INTERRUPTED_ERRORS:
+            text = render_resolved(_app_copy.interrupted())
+        elif error in _APP_REQUEST_HARD_BLOCK_ERRORS:
+            text = render_resolved(_app_copy.blocked())
+        else:
+            # Operational launch/focus miss on a policy-allowed app: do NOT
+            # claim "Computer can't open this app." or swallow the turn. Fall
+            # through to System 2 with the receipt in `ledger` so Computer can
+            # open the app via Dock, Spotlight (⌘Space), or Finder.
+            evidence["fallback"] = "system2"
+            logger.info("computer_reflex %s", json.dumps(evidence))
+            ledger.reflex_outcome = "native_app_fallback"
+            if not self._disposed and ledger.generation == self._computer_turn_generation:
+                self.emit_hud_display(
+                    text="",
+                    state="thinking",
+                    step="Continuing…",
+                    speak=False,
+                    mode="replace",
+                    source="system1",
+                    turn_id=ledger.turn_id,
+                    generation=ledger.generation,
+                )
+            return None
+
         logger.info("computer_reflex %s", json.dumps(evidence))
         ledger.reflex_outcome = "native_app"
         ledger.reflex_completed_alone = True
@@ -1964,14 +2024,19 @@ class ComputerSession(Session):
         user_text: str,
         delivered: Message | None = None,
         assistant_text: str = "",
-        resolve: Callable[[], Awaitable[Message]] | None = None,
+        resolve: Callable[[], Awaitable[Message | None]] | None = None,
         input_mode: str | None = None,
         input_path: str | None = None,
         message_id: str | None = None,
         producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
-    ) -> None:
-        """Persist transcript & emit full lifecycle events when Lane 1 resolved a trivial turn."""
+    ) -> Message | None:
+        """Persist transcript & emit lifecycle events when Lane 1 resolved a trivial turn.
+
+        When ``resolve`` returns ``None`` (operational fallthrough to System 2),
+        returns the durably admitted ``user_msg`` without emitting ``AgentStart``
+        / ``AgentEnd`` or an assistant message so System 2 can answer cleanly.
+        """
         extra: dict[str, Any] = {}
         if message_id:
             extra["id"] = message_id
@@ -1979,11 +2044,6 @@ class ComputerSession(Session):
             user_text, input_mode=input_mode, input_path=input_path, **extra
         )
 
-        self._generation += 1
-        event_gen = self._generation
-        self._turn_generation = event_gen
-        await self._emit(AgentStartEvent(generation=event_gen))
-        await self._emit(TurnStartEvent())
         try:
             # A replacement went through the sole durable steering drain: its
             # producer id, spool cleanup and user echo have already landed.
@@ -1995,13 +2055,26 @@ class ComputerSession(Session):
             self._context.messages.append(user_msg)
             if admitted is not None and not admitted.done():
                 admitted.set_result(None)
-            if delivered is None:
-                await self._emit(MessageStartEvent(message=user_msg))
-            await self._emit(MessageEndEvent(message=user_msg))
 
             assistant_msg = (
                 await resolve() if resolve is not None else Message.assistant(assistant_text)
             )
+            if assistant_msg is None:
+                if delivered is None:
+                    await self._emit(MessageStartEvent(message=user_msg))
+                await self._emit(MessageEndEvent(message=user_msg))
+                self._is_streaming = False
+                return user_msg
+
+            self._generation += 1
+            event_gen = self._generation
+            self._turn_generation = event_gen
+            await self._emit(AgentStartEvent(generation=event_gen))
+            await self._emit(TurnStartEvent())
+            if delivered is None:
+                await self._emit(MessageStartEvent(message=user_msg))
+            await self._emit(MessageEndEvent(message=user_msg))
+
             await self._transcript.append_message(assistant_msg)
             self._context.messages.append(assistant_msg)
             await self._emit(MessageStartEvent(message=assistant_msg))
@@ -2014,6 +2087,7 @@ class ComputerSession(Session):
             await self._emit(
                 AgentEndEvent(messages=[user_msg, assistant_msg], generation=event_gen)
             )
+            return None
         finally:
             self.refresh_frontend_state()
 
@@ -2090,7 +2164,7 @@ class ComputerSession(Session):
                 except Exception:  # noqa: BLE001 — malformed matching bundle, as on prompt
                     pass
                 else:
-                    if not app_ids:
+                    if len(app_ids) != 1:
                         request = None
                 # A recall or newer steer can arrive while resolving the bundle.
                 if not (current := self.queued_steering()) or current[0] is not head:
@@ -2123,14 +2197,27 @@ class ComputerSession(Session):
                     generation=generation,
                     utterance=head.text,
                 )
+            fallback_user: Message | None = None
             try:
-                await self._record_reflex_only_turn(
+                fallback_user = await self._record_reflex_only_turn(
                     user_text=head.text,
                     delivered=head,
                     resolve=lambda request=request, epoch=epoch: self._finish_app_request(
                         request, app_ids, ledger, started=started, epoch=epoch
                     ),
                 )
+                if fallback_user is not None:
+                    # Operational miss on a replacement steer: run System 2 on
+                    # the already-admitted message under the held turn lock.
+                    self._app_steer_epochs = None
+                    self._active_ledger = ledger
+                    await self._run_turn_pipeline(
+                        [fallback_user],
+                        may_drop=False,
+                        carried_prompt=True,
+                        opener="steering_wake",
+                    )
+                    return
             finally:
                 if self._active_ledger is ledger:
                     self._active_ledger = None
@@ -2278,17 +2365,36 @@ class ComputerSession(Session):
                 generation=generation,
             )
 
-            # Only an exact, local installation match takes this route. All
-            # other prompts keep normal parallel model dispatch. Never start
-            # System 2 for a matched request, even after a timeout or denial.
+            # Only an exact, local installation match takes the fast native
+            # reflex. Policy/security/permission/guard/approval denials and
+            # user cancellations stay strictly terminal; operational misses
+            # on a policy-allowed app fall through cleanly to System 2 desktop
+            # control (Dock / Spotlight / Finder) with the failure in `ledger`.
+            native_app_fallback = False
+            admitted_user_msg: Message | None = None
             if request is not None:
                 try:
                     app_ids = await asyncio.to_thread(installed_app_ids, request.name)
                 except Exception:  # noqa: BLE001 — malformed or unreadable matching bundle
                     app_ids = set()
-                else:
-                    if not app_ids:
-                        request = None
+                if len(app_ids) != 1:
+                    if len(app_ids) > 1:
+                        ledger.record(
+                            ReflexActionReceipt(
+                                receipt_id=mint_receipt_id(),
+                                turn_id=ledger.turn_id,
+                                generation=ledger.generation,
+                                ts_ms=time.time_ns() // 1_000_000,
+                                intent_class="safe_immediate_action",
+                                action_kind="focus_app" if request.focus_only else "open_app",
+                                status="failed",
+                                error="ambiguous_target",
+                                route="native_app",
+                                elapsed_ms=int((time.monotonic() - started) * 1000),
+                            )
+                        )
+                        native_app_fallback = True
+                    request = None
                 if request is not None:
                     # A steer during ACK or bundle lookup has its own wake, just
                     # like one during the ordinary desktop snapshot below.
@@ -2298,11 +2404,12 @@ class ComputerSession(Session):
                         return
                     self._check_base_prompt_admission()
                     epochs: dict[int, int] = {}
+                    fallback_user: Message | None = None
                     try:
                         async with self._turn_lock:
                             self._is_streaming = True
                             self._app_steer_epochs = epochs
-                            await self._record_reflex_only_turn(
+                            fallback_user = await self._record_reflex_only_turn(
                                 user_text=text,
                                 message_id=message_id,
                                 producer_command_id=producer_command_id,
@@ -2313,14 +2420,22 @@ class ComputerSession(Session):
                                     request, app_ids, ledger, started=started, epoch=epoch
                                 ),
                             )
-                            await self._drain_app_replacements(epochs)
-                        if not self._steering_queue.empty():
+                            if fallback_user is None:
+                                await self._drain_app_replacements(epochs)
+                        if fallback_user is None and not self._steering_queue.empty():
                             self._ensure_steering_wake()
                     finally:
                         self._app_steer_epochs = None
                         self._is_streaming = False
                         self.refresh_frontend_state()
-                    return
+                    if fallback_user is None:
+                        return
+                    admitted_user_msg = fallback_user
+                    native_app_fallback = True
+                    if turn_token is not self._turn_token:
+                        if not self._steering_queue.empty():
+                            self._ensure_steering_wake()
+                        return
 
             # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
             #    rather than racing it) + zero-I/O tier lookup.
@@ -2361,34 +2476,103 @@ class ComputerSession(Session):
                 if admitted is not None and not admitted.done():
                     admitted.cancel()
                 return
-            tiers = self.resolve_model_tiers()
+            if native_app_fallback:
+                # Native app launch already ran and failed operationally; go
+                # straight to System 2 without a redundant Lane 1 reflex pass.
+                ledger.reflex_outcome = "native_app_fallback"
+            else:
+                tiers = self.resolve_model_tiers()
 
-            track, _ack_step = classify_launch_track(
-                text,
-                has_mini=tiers.mini is not None,
-                aida_name=snapshot.aida_name,
-                serial_headstart=self._read_serial_headstart_flag(),
-            )
+                track, _ack_step = classify_launch_track(
+                    text,
+                    has_mini=tiers.mini is not None,
+                    aida_name=snapshot.aida_name,
+                    serial_headstart=self._read_serial_headstart_flag(),
+                )
 
-            if track == "no_mini_ack":
-                # Single-provider / local setup: initial 0 ms ack already emitted, zero reflex call.
-                ledger.reflex_outcome = "no_mini_ack"
-            elif track == "headstart_220ms":
-                # Legacy opt-in serial headstart (computer.serial_headstart=true only).
-                resolved_alone = False
-                async with self._turn_lock:
-                    if self._disposed:
-                        raise RuntimeError("session is disposed")
-                    from local_operator.guard.session_scope import (
-                        require_session_writable,
-                    )
+                if track == "no_mini_ack":
+                    # Single-provider / local setup: initial 0 ms ack already emitted.
+                    ledger.reflex_outcome = "no_mini_ack"
+                elif track == "headstart_220ms":
+                    # Legacy opt-in serial headstart (computer.serial_headstart=true only).
+                    resolved_alone = False
+                    async with self._turn_lock:
+                        if self._disposed:
+                            raise RuntimeError("session is disposed")
+                        from local_operator.guard.session_scope import (
+                            require_session_writable,
+                        )
 
-                    require_session_writable(self._config_dir, self._session_id)
+                        require_session_writable(self._config_dir, self._session_id)
 
+                        abort = AbortSignal()
+                        self._reflex_abort = abort
+                        done_evt = asyncio.Event()
+                        task = asyncio.create_task(
+                            self._run_reflex_lane(
+                                utterance=text,
+                                turn_id=turn_id,
+                                generation=generation,
+                                snapshot=snapshot,
+                                tiers=tiers,
+                                ledger=ledger,
+                                abort=abort,
+                                headstart_done=done_evt,
+                                allow_skip_system2=True,
+                                escalation_gate=escalation_gate,
+                                parallel_short_circuit=False,
+                            )
+                        )
+                        self._reflex_task = task
+                        try:
+                            await asyncio.wait_for(done_evt.wait(), timeout=HEAD_START_CAP_S)
+                        except asyncio.TimeoutError:
+                            escalation_gate.escalated = True
+                            ledger.reflex_outcome = "headstart_escalated"
+
+                        if (
+                            not escalation_gate.escalated
+                            and ledger.reflex_outcome == "skipped_s2"
+                            and generation == self._computer_turn_generation
+                            and not self._disposed
+                        ):
+                            last_hud = ledger.reflex_final_text or next(
+                                (
+                                    r.hud_text
+                                    for r in reversed(ledger.receipts)
+                                    if r.hud_text and r.status == "succeeded"
+                                ),
+                                "Done.",
+                            )
+                            await self._record_reflex_only_turn(
+                                user_text=text,
+                                input_mode=input_mode,
+                                input_path=input_path,
+                                assistant_text=last_hud,
+                                message_id=message_id,
+                                producer_command_id=producer_command_id,
+                                admitted=admitted,
+                            )
+                            ledger.reflex_completed_alone = True
+                            resolved_alone = True
+                        else:
+                            escalation_gate.escalated = True
+                    if resolved_alone:
+                        return
+                    if epoch != self._abort_epoch:
+                        raise RuntimeError("Computer prompt interrupted before admission")
+                else:
+                    # Default (Fix #5): true parallel t=0 launch — start Lane 1 and
+                    # System 2 concurrently with pre-output short-circuit enabled.
+                    # Arm ``_turn_reflex_abort`` ONLY on this track so non-reflex
+                    # tracks (``no_mini_ack``, ``headstart_220ms``, bypass turns)
+                    # leave ``LoopConfig.reflex_preempt`` as ``None``.
+                    ledger.reflex_outcome = "parallel_s2"
+                    turn_reflex_abort = AbortSignal()
+                    self._turn_reflex_abort = turn_reflex_abort
                     abort = AbortSignal()
                     self._reflex_abort = abort
-                    done_evt = asyncio.Event()
-                    task = asyncio.create_task(
+                    self._reflex_task = asyncio.create_task(
                         self._run_reflex_lane(
                             utterance=text,
                             turn_id=turn_id,
@@ -2397,83 +2581,21 @@ class ComputerSession(Session):
                             tiers=tiers,
                             ledger=ledger,
                             abort=abort,
-                            headstart_done=done_evt,
+                            headstart_done=None,
                             allow_skip_system2=True,
                             escalation_gate=escalation_gate,
-                            parallel_short_circuit=False,
+                            parallel_short_circuit=True,
                         )
                     )
-                    self._reflex_task = task
-                    try:
-                        await asyncio.wait_for(done_evt.wait(), timeout=HEAD_START_CAP_S)
-                    except asyncio.TimeoutError:
-                        escalation_gate.escalated = True
-                        ledger.reflex_outcome = "headstart_escalated"
-
-                    if (
-                        not escalation_gate.escalated
-                        and ledger.reflex_outcome == "skipped_s2"
-                        and generation == self._computer_turn_generation
-                        and not self._disposed
-                    ):
-                        last_hud = ledger.reflex_final_text or next(
-                            (
-                                r.hud_text
-                                for r in reversed(ledger.receipts)
-                                if r.hud_text and r.status == "succeeded"
-                            ),
-                            "Done.",
-                        )
-                        await self._record_reflex_only_turn(
-                            user_text=text,
-                            input_mode=input_mode,
-                            input_path=input_path,
-                            assistant_text=last_hud,
-                            message_id=message_id,
-                            producer_command_id=producer_command_id,
-                            admitted=admitted,
-                        )
-                        ledger.reflex_completed_alone = True
-                        resolved_alone = True
-                    else:
-                        escalation_gate.escalated = True
-                if resolved_alone:
-                    return
-                if epoch != self._abort_epoch:
-                    raise RuntimeError("Computer prompt interrupted before admission")
-            else:
-                # Default (Fix #5): true parallel t=0 launch — start Lane 1 and
-                # System 2 concurrently with pre-output short-circuit enabled.
-                # Arm ``_turn_reflex_abort`` ONLY on this track so non-reflex
-                # tracks (``no_mini_ack``, ``headstart_220ms``, bypass turns)
-                # leave ``LoopConfig.reflex_preempt`` as ``None``.
-                ledger.reflex_outcome = "parallel_s2"
-                turn_reflex_abort = AbortSignal()
-                self._turn_reflex_abort = turn_reflex_abort
-                abort = AbortSignal()
-                self._reflex_abort = abort
-                self._reflex_task = asyncio.create_task(
-                    self._run_reflex_lane(
-                        utterance=text,
-                        turn_id=turn_id,
-                        generation=generation,
-                        snapshot=snapshot,
-                        tiers=tiers,
-                        ledger=ledger,
-                        abort=abort,
-                        headstart_done=None,
-                        allow_skip_system2=True,
-                        escalation_gate=escalation_gate,
-                        parallel_short_circuit=True,
-                    )
-                )
 
             await super().prompt(
                 text,
                 images,
-                message_id=message_id,
-                producer_command_id=producer_command_id,
-                admitted=admitted,
+                message_id=admitted_user_msg.id if admitted_user_msg is not None else message_id,
+                producer_command_id=(
+                    None if admitted_user_msg is not None else producer_command_id
+                ),
+                admitted=None if admitted_user_msg is not None else admitted,
                 harness_injected=harness_injected,
                 _loop_iteration=_loop_iteration,
                 input_mode=input_mode,

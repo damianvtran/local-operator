@@ -1560,6 +1560,15 @@ class TurnActionLedger:
                     parts.append(f"worker_id={item.worker_id}")
                 if item.error:
                     parts.append(f"reason={item.error}")
+                if (
+                    item.route == "native_app"
+                    and item.status == "failed"
+                    and item.action_kind in ("open_app", "focus_app")
+                ):
+                    parts.append(
+                        "(direct launch did not focus the app; open it via Dock click, "
+                        "Spotlight ⌘Space, or Finder)"
+                    )
                 lines.append(" ".join(parts))
 
         if controller is not None:
@@ -1783,11 +1792,21 @@ async def execute_safe_reflex_action(
     details = result.details or {}
     if result.is_error:
         # Never copy arbitrary host messages or diagnostics into the ledger.
-        try:
-            code = ErrorCode(details.get("code")).value
-        except ValueError:
-            code = "tool_refused"
-        return False, None, code
+        # Preserve harness-level refusals (guardrail block, approval denial,
+        # disabled tool -> no host error code) as "tool_refused", while mapping
+        # companion error codes (including legacy/JSON-RPC aliases like
+        # "invalid_params") to structured ErrorCode values so operational
+        # launch misses are never misclassified as policy/tool refusals.
+        raw_code = details.get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            norm_code = raw_code.strip().lower()
+            if norm_code in ("invalid_params", "invalid_arguments", "bad_request"):
+                return False, None, ErrorCode.INVALID_REQUEST.value
+            try:
+                return False, None, ErrorCode(norm_code).value
+            except ValueError:
+                return False, None, ErrorCode.ACTION_FAILED.value
+        return False, None, "tool_refused"
     if args["op"] == "apps":
         # A successful launch/activation RPC isn't proof of the visible outcome.
         # A newly launched app may have no window, so verify the app, not a title.

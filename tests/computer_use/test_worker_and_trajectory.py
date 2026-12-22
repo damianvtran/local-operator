@@ -664,14 +664,20 @@ async def test_real_worker_post_plan_generation_gate_drops_stale_tool_call(
             lease_mode="input",
             max_steps=10,
         )
+        obs_after_bootstrap = sum(
+            1 for req in mock_computer_host.requests if req["path"] == "/observe"
+        )
         record_holder.append(record)
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=8.0)
 
         assert record.state == "completed"
         assert record.final_summary == "Handled stale plan cleanly."
-        # Stale observe call must have been blocked at the gate — zero /observe RPCs!
-        assert not any(req["path"] == "/observe" for req in mock_computer_host.requests)
+        # Stale observe call must have been blocked at the gate — zero post-bootstrap /observe RPCs!
+        assert (
+            sum(1 for req in mock_computer_host.requests if req["path"] == "/observe")
+            == obs_after_bootstrap
+        )
         snap = controller.status(record.worker_id)
         event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
         assert "lease_acquired" in event_types
@@ -1131,8 +1137,14 @@ async def _exercise_failover_worker(
             lease_mode="input",
             max_steps=20,
         )
+        post_bootstrap_idx = len(mock_computer_host.requests)
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=20.0)
+        tool_host_requests = [
+            req
+            for req in mock_computer_host.requests[post_bootstrap_idx:]
+            if req["path"] not in ("/lease", "/cursor/state")
+        ]
         return {
             "attempts": list(rig.attempts),
             "probes": list(rig.probes),
@@ -1141,7 +1153,7 @@ async def _exercise_failover_worker(
             "state": record.state,
             "last_error": record.last_error,
             "final_summary": record.final_summary,
-            "host_requests": len(mock_computer_host.requests),
+            "host_requests": len(tool_host_requests),
             "tool_results": list(tool_results),
         }
     finally:
@@ -1445,3 +1457,249 @@ async def test_worker_send_name_only_negative_matrix_and_numeric_name_collision(
     finally:
         build_server.close()
         numeric_server.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_fast_bootstrap_preacquires_lease_cursor_and_attaches_sparse_ax_screenshot(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 4A: input workers pre-acquire lease, show cursor at t=0, and seed Turn-1 screenshot."""
+    from local_operator.harness.types import ImageContent
+
+    sparse_tree = {
+        "kind": "full",
+        "base_observation_id": None,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "Notes",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                "actions": ["raise"],
+                "redacted": False,
+            }
+        ],
+        "removed": [],
+        "truncated": False,
+    }
+    mock_computer_host.next_observe_overrides.append({"tree": sparse_tree})
+
+    seen_turn1_prompts: list[str] = []
+    seen_turn1_images: list[ImageContent] = []
+
+    async def turn1_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                seen_turn1_prompts.append(msg.text)
+                for block in getattr(msg, "content", ()) or ():
+                    if isinstance(block, ImageContent):
+                        seen_turn1_images.append(block)
+        yield StreamTextDelta(delta="Clicked Agree on Turn 1.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-fast-bootstrap"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=turn1_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Accept Terms & Conditions",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=10,
+        )
+        # Immediately on return from start(): lease is bound, window_id discovered, and
+        # an immediate .thinking cursor heartbeat is queued!
+        assert record.lease_id is not None
+        assert record.target is not None and record.target.window_id == "w1"
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+
+        assert record.state == "completed", record.last_error
+        assert any(
+            "Pre-acquired active lease" in p and "window_id=w1" in p for p in seen_turn1_prompts
+        )
+        assert any("Pre-seeded initial screenshot" in p for p in seen_turn1_prompts)
+        assert len(seen_turn1_images) >= 1, "Turn 1 must receive initial screenshot ImageContent"
+        assert any(cs.get("mode") == "thinking" for cs in mock_computer_host.cursor_states)
+        assert mock_computer_host.active_lease is None
+
+        # Policy fail-closed check: hard-denied window title must NEVER pre-acquire or attach!
+        orig_dispatch = mock_computer_host._dispatch
+
+        def keychain_window_dispatch(path: str, env: dict[str, Any]):
+            if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+                return mock_computer_host._ok(
+                    str(env.get("request_id", "req")),
+                    {
+                        "apps": [
+                            {
+                                "app_id": "com.example.Notes",
+                                "name": "Notes",
+                                "pid": 4242,
+                                "active": True,
+                                "windows": [
+                                    {
+                                        "window_id": "w-sec",
+                                        "app_id": "com.example.Notes",
+                                        "title": "Keychain Access wants to sign",
+                                        "bounds": {"x": 0, "y": 0, "width": 500, "height": 300},
+                                        "focused": True,
+                                        "onscreen": True,
+                                    }
+                                ],
+                            }
+                        ],
+                        "focused_window_id": "w-sec",
+                    },
+                )
+            return orig_dispatch(path, env)
+
+        mock_computer_host._dispatch = keychain_window_dispatch  # type: ignore[method-assign]
+        try:
+            seen_turn1_images.clear()
+            rec_sec = await controller.start(
+                goal="Inspect secure window",
+                app_ids=["com.example.Notes"],
+                lease_mode="input",
+                max_steps=5,
+            )
+            assert rec_sec.lease_id is None
+            assert rec_sec._watcher_task is not None
+            await asyncio.wait_for(rec_sec._watcher_task, timeout=8.0)
+            assert seen_turn1_images == []
+        finally:
+            mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+    finally:
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_status_wait_s_wakes_immediately_on_state_step_and_timeout(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 4B: worker_status(wait_s=...) wakes immediately on step/state change and rejects bool."""
+    import time as _time
+
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.harness.types import ToolContext
+
+    step_gate = asyncio.Event()
+    finish_gate = asyncio.Event()
+
+    async def runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        await step_gate.wait()
+        await worker_tool.execute(
+            "w-obs-1",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ToolContext(session_id=record.session_id),
+        )
+        await finish_gate.wait()
+        return "worker done"
+
+    controller = ComputerUseWorkerController(
+        session_id="sess-wait-status",
+        config_dir=mock_computer_host.config_root,
+        session_dir=tmp_path,
+        runner_factory=runner,
+    )
+    ctx = ToolContext(
+        session_id="sess-wait-status", memory_config_dir=str(mock_computer_host.config_root)
+    )
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+
+    try:
+        # 1. Bool wait_s=True must be rejected cleanly by validation.
+        bad = await tool.execute(
+            "ws-bool",
+            {"op": "worker_status", "worker_id": "cw-none", "wait_s": True},
+            None,
+            None,
+            ctx,
+        )
+        assert bad.is_error
+
+        record = await controller.start(goal="Wait status test", app_ids=["com.example.Notes"])
+
+        # 2. Timeout when nothing changes returns quickly after wait_s.
+        t0 = _time.monotonic()
+        r_timeout = await tool.execute(
+            "ws-timeout",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 0.05},
+            None,
+            None,
+            ctx,
+        )
+        dt_timeout = _time.monotonic() - t0
+        assert not r_timeout.is_error and r_timeout.details is not None
+        assert r_timeout.details["state"] == "running"
+        assert r_timeout.details["step_count"] == 0
+        assert dt_timeout < 1.0
+
+        # 3. Wakes immediately when worker advances a step!
+        async def trigger_step() -> None:
+            await asyncio.sleep(0.03)
+            step_gate.set()
+
+        t1 = _time.monotonic()
+        step_task = asyncio.create_task(trigger_step())
+        r_step = await tool.execute(
+            "ws-step",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 5.0},
+            None,
+            None,
+            ctx,
+        )
+        await step_task
+        dt_step = _time.monotonic() - t1
+        assert not r_step.is_error and r_step.details is not None
+        assert r_step.details["step_count"] >= 1
+        assert dt_step < 1.5
+
+        # 4. Wakes immediately when worker completes!
+        async def trigger_finish() -> None:
+            await asyncio.sleep(0.03)
+            finish_gate.set()
+
+        t2 = _time.monotonic()
+        fin_task = asyncio.create_task(trigger_finish())
+        r_done = await tool.execute(
+            "ws-done",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 5.0},
+            None,
+            None,
+            ctx,
+        )
+        await fin_task
+        dt_done = _time.monotonic() - t2
+        assert not r_done.is_error and r_done.details is not None
+        assert r_done.details["state"] == "completed"
+        assert r_done.details["final_summary"] == "worker done"
+        assert dt_done < 1.5
+    finally:
+        step_gate.set()
+        finish_gate.set()
+        await controller.dispose()

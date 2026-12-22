@@ -95,6 +95,12 @@ coordinating a background `ComputerUseWorker`.
   `duration_ms >= 0` for long timeline drags) or `mouse_down`/`mouse_up` for
   precision drags/scrubbing, `button="right"` for context menus, and `apps`
   window ops (`move`, `resize`, `minimize`, `zoom`, `close`) to arrange windows.
+- **Opening any macOS app (`cursor_scope="desktop"`):** Try `apps(launch|focus)`
+  first; if direct launch fails or does not bring the app into focus, seamlessly
+  open it via the **Dock** (`observe(app_id="com.apple.dock", mode="ax")` or
+  full-display `observe(mode="screenshot")` and click the app icon), **Spotlight**
+  (`key(keys=["meta", "space"])`, `type` the app name, `key(keys=["enter"])`), or
+  **Finder**. Never refuse an ordinary app launch just because direct launch missed.
 - **Two coexisting modes:** use top-level exclusive foreground control
   (`lease_mode="input"`, `cursor_scope="desktop"` or `"app"`) for hands-off
   interactive work, and explicit `lease_mode="background"` (`cursor_scope="app"`)
@@ -260,9 +266,13 @@ automation.
 
 ## Steerable background workers (`worker_*`) & Executive Escalation
 
-For multi-step desktop tasks, delegate on-screen UI loops to a fast
-`ComputerUseWorker` (automatically launched on the fast `mid` tier for any
-session, with rolling observation compaction) rather than driving slow
+For quick 1–2 step on-screen actions (clicking a dialog button, switching a
+Slack channel, opening an app via Dock/Spotlight), acting directly or delegating
+to a fast `ComputerUseWorker` and waiting with `worker_status(wait_s=15)` avoids
+slow polling loops. For multi-step desktop tasks, delegate on-screen UI loops to
+a fast `ComputerUseWorker` (automatically launched on the fast `mid` tier for any
+session, with pre-acquired `input` lease + immediate cursor + pre-seeded window
+IDs/observation and rolling observation compaction) rather than driving slow
 step-by-step UI turns from the executive session:
 
 - `op="worker_start"`: give a `goal`, `app_id`, optional `window_id`, narrowing
@@ -276,7 +286,9 @@ step-by-step UI turns from the executive session:
 - `op="worker_status"`: peer live state (`running`, `paused`,
   `waiting_executive`, `interrupted`, `completed`, ...) and redacted trajectory
   events (`from_step`, `to_step`, `tail`, `after_seq`), plus any pending
-  escalation question.
+  escalation question. Pass `wait_s` (e.g. `wait_s=15`, max `30`) to wait
+  event-driven until the worker finishes, needs attention, or advances a step
+  instead of repeatedly polling every few seconds.
 - `op="worker_steer"`: mid-flight `command="instruct"|"pause"|"resume"|"cancel"`
   (and optional `escalation_id`) with monotonic generation checking so stale
   plans drop immediately. `pause` immediately releases the desktop lease.
@@ -300,6 +312,10 @@ step-by-step UI turns from the executive session:
   (stored in `<config_dir>/computer-use-policy.json`). Passing `app_ids` narrows
   scope for a call or worker — it never overrides the user block list or hard
   deny-list.
+- **Ordinary app dialogs vs OS security surfaces:** Explicit user-requested
+  dialogs inside ordinary apps — such as accepting an app's Terms & Conditions,
+  EULA, or onboarding prompt (e.g. CapCut Terms of Service) — are normal allowed
+  actions.
 - **Non-overridable security deny-list & System Settings pane guard:** macOS
   SecurityAgent, LocalAuthentication, Keychain, Passwords, TCC/consent sheets,
   password managers (1Password, Bitwarden, KeePassXC, LastPass, Dashlane,

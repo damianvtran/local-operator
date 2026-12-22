@@ -303,6 +303,12 @@ class ComputerParams(BaseModel):
     to_step: int | None = Field(default=None, ge=0, description="Trajectory end step.")
     tail: int | None = Field(default=None, ge=1, le=500, description="Last N trajectory events.")
     after_seq: int | None = Field(default=None, ge=0, description="Events with seq > after_seq.")
+    wait_s: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=30.0,
+        description="Wait up to N seconds for worker state/step change (worker_status).",
+    )
     command: Literal["instruct", "pause", "resume", "cancel"] | None = Field(
         default=None, description="Steer command (worker_steer)."
     )
@@ -388,14 +394,24 @@ class ComputerParams(BaseModel):
     )
 
     @field_validator(
-        "fps", "max_width", "timeout_s", "max_bytes", "x", "y", "width", "height", mode="before"
+        "fps",
+        "max_width",
+        "timeout_s",
+        "max_bytes",
+        "x",
+        "y",
+        "width",
+        "height",
+        "wait_s",
+        mode="before",
     )
     @classmethod
     def _reject_bool_recording_ints(cls, value: Any) -> Any:
-        # Pydantic v2 coerces bool to int (True -> 1) on non-strict int fields;
-        # reject booleans before coercion so timeout_s=True never silently becomes 1.
+        # Pydantic v2 coerces bool to int/float (True -> 1 / 1.0) on non-strict
+        # numeric fields; reject booleans before coercion so wait_s=True or
+        # timeout_s=True never silently becomes 1.
         if isinstance(value, bool):
-            raise ValueError("must be an integer, not a boolean")
+            raise ValueError("must be numeric, not a boolean")
         return value
 
 
@@ -436,6 +452,64 @@ def _describe_computer_approval(args: Mapping[str, Any], cwd: str = "") -> str:
         dest = str(args.get("path") or "").strip()
         return f"computer record_start ({target})" + (f" -> {dest}" if dest else "")
     return f"computer {op}" + (f" ({app_id})" if app_id else "")
+
+
+_SPARSE_AX_CONTAINER_ROLES: frozenset[str] = frozenset(
+    {
+        "axapplication",
+        "axwindow",
+        "axgroup",
+        "axscrollarea",
+        "axsplitgroup",
+        "axunknown",
+        "axpane",
+        "axsheet",
+        "axcanvas",
+        "application",
+        "window",
+        "group",
+        "pane",
+    }
+)
+_SPARSE_AX_ACTIONABLE_OPS: frozenset[str] = frozenset(
+    {
+        "press",
+        "axpress",
+        "set_value",
+        "confirm",
+        "axconfirm",
+        "pick",
+        "axpick",
+        "show_menu",
+        "axshowmenu",
+        "increment",
+        "axincrement",
+        "decrement",
+        "axdecrement",
+    }
+)
+
+
+def is_sparse_ax_tree(tree: Tree | None) -> bool:
+    """Return True when an AX tree is too sparse to drive UI without visual grounding.
+
+    GPU/custom-rendered apps (CapCut, games, canvases) often expose only the
+    bare root window (<=1 container node) or 2-3 container nodes with zero
+    actionable child controls. Compact native trees that already expose an
+    explicit actionable non-container control (e.g. ``AXButton`` with ``press``
+    or ``AXPress``) stay pure Tier-0 AX without extra Screen Recording overhead.
+    """
+    if tree is None or len(tree.nodes) == 0:
+        return True
+    if len(tree.nodes) > 3:
+        return False
+    for node in tree.nodes:
+        role = (node.role or "").strip().lower()
+        if role not in _SPARSE_AX_CONTAINER_ROLES and any(
+            (op or "").strip().lower() in _SPARSE_AX_ACTIONABLE_OPS for op in (node.actions or ())
+        ):
+            return False
+    return True
 
 
 def format_ax_tree(tree: Tree, *, max_lines: int = 120) -> str:
@@ -1200,6 +1274,7 @@ class _OpContext:
                 self.worker_record.state = "interrupted"
                 self.worker_record.last_error = code
                 self.worker_record.lease = None
+                self.worker_record.notify_status_change()
             else:
                 self.controller.direct_lease = None
                 self.controller.direct_interrupted = True
@@ -1241,10 +1316,6 @@ class _OpContext:
         if worker and params.op == "lease_release" and not lease:
             return _error_result(ErrorCode.LEASE_REQUIRED.value, "No worker lease to release.")
         if params.op == "lease_acquire":
-            if lease or params.lease_id is not None:
-                return _error_result(
-                    ErrorCode.DESKTOP_BUSY.value, "Release the active lease first."
-                )
             # Preserve the legacy mode alias, but never accept conflicting modes.
             if params.mode is not None:
                 if params.mode not in ("input", "stream", "background") or (
@@ -1252,6 +1323,26 @@ class _OpContext:
                 ):
                     return _error_result(ErrorCode.INVALID_REQUEST.value, "Invalid lease mode.")
                 params.lease_mode = params.mode  # type: ignore[assignment]
+            requested_mode = (
+                params.lease_mode or (worker.required_mode if worker else None) or "input"
+            )
+            can_reuse_preacquired = (
+                worker is not None
+                and lease is not None
+                and lease.preacquired
+                and lease.mode == "input"
+                and requested_mode == "input"
+                and params.lease_id is None
+                and params.capture_stream is None
+                and isinstance(params.app_id, str)
+                and bool(params.app_id.strip())
+                and normalize_app_id(params.app_id) == normalize_app_id(lease.target.app_id)
+                and (params.window_id is None or lease.target.window_id == params.window_id)
+            )
+            if (lease or params.lease_id is not None) and not can_reuse_preacquired:
+                return _error_result(
+                    ErrorCode.DESKTOP_BUSY.value, "Release the active lease first."
+                )
         required = lease.mode if lease else worker.required_mode if worker else None
         if required and params.lease_mode and params.lease_mode != required:
             return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot change lease mode.")
@@ -2423,6 +2514,7 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
     apps = result.get("apps") or []
     if operation == "list":
         filtered_apps: list[Any] = []
+        visible_window_ids: set[str] = set()
         for app in apps:
             if not isinstance(app, Mapping):
                 continue
@@ -2436,8 +2528,18 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
             )
             if decision.allowed:
                 filtered_apps.append(app)
+                for win in app.get("windows") or ():
+                    if isinstance(win, Mapping):
+                        wid = win.get("window_id")
+                        if wid is not None and str(wid).strip():
+                            visible_window_ids.add(str(wid).strip())
         apps = filtered_apps
         result = {**result, "apps": apps}
+        # Never leak a foreign/unallowed app's focused_window_id into narrowed
+        # or policy-filtered app listings (which would cause window_not_found).
+        focused_win = result.get("focused_window_id")
+        if focused_win is not None and str(focused_win).strip() not in visible_window_ids:
+            result["focused_window_id"] = None
     elif oc.effective_allowed_apps is not None:
         apps = [
             app
@@ -2694,6 +2796,90 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     if oc.lease is not None and oc.lease.mode == "input":
         oc.controller.ensure_cursor_heartbeat(oc.lease, worker_record=oc.worker_record)
 
+    # Auto-attach one best-effort window screenshot when a foreground `mode="ax"`
+    # observation returns a sparse/empty tree (common on GPU/custom-rendered apps
+    # like CapCut, games, and canvases) so the caller gets visual grounding in
+    # the same turn without burning an extra round-trip.
+    auto_screenshot_attached = False
+    if (
+        obs_mode == "ax"
+        and not oc.background
+        and target is not None
+        and observation.frame is None
+        and not observation.frames
+        and not observation.secure_input
+        and is_sparse_ax_tree(observation.tree)
+    ):
+        from local_operator.imaging import (
+            IMAGE_INGEST_MAX_EDGE,
+            IMAGE_MAX_EDGE,
+            IMAGE_SCREEN_MAX_EDGE,
+        )
+
+        shot_max_edge = min(1280, IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+        shot_target = observation.target or target
+        shot_lease_id = _observe_lease_id_for_target(oc, shot_target)
+        try:
+            shot_obs = await _observe_with_expired_direct_lease_fallback(
+                oc,
+                initial_lease_id=shot_lease_id,
+                rpc_fn=lambda lid: oc.client.observe(
+                    target=shot_target,
+                    cursor_intent=_cursor_intent(oc, shot_target, cached_obs=base_obs),
+                    mode="window_screenshot",
+                    session_id=oc.session_id,
+                    format="jpeg",
+                    jpeg_quality=params.jpeg_quality,
+                    max_edge=shot_max_edge,
+                    include_ocr=params.include_ocr,
+                    turn_id=oc.turn_id,
+                    worker_id=oc.worker_id,
+                    lease_id=lid,
+                    cursor_scope=oc.cursor_scope,
+                ),
+            )
+        except ComputerHostError as exc:
+            if exc.code in (
+                ErrorCode.USER_INTERRUPTED.value,
+                ErrorCode.LEASE_EXPIRED.value,
+            ):
+                raise
+            logger.debug(
+                "sparse-AX auto window_screenshot skipped (%s): %s",
+                exc.code,
+                exc.message,
+            )
+        except (ComputerHostUnreachable, Exception):  # noqa: BLE001 - best-effort visual upgrade
+            logger.debug("sparse-AX auto window_screenshot skipped", exc_info=True)
+        else:
+            shot_post_err = _check_returned_observation_policy(
+                oc, shot_obs, requested_app_id=requested_app_id
+            )
+            if shot_post_err is None and (shot_obs.frame is not None or shot_obs.frames):
+                # Cache the original AX observation_id too if distinct, then adopt
+                # shot_obs's observation_id on the merged observation so follow-up
+                # pointer actions validate against the live screenshot frame_id.
+                if shot_obs.observation_id != observation.observation_id:
+                    _cache_merged_observation(
+                        oc.controller,
+                        observation,
+                        fallback_base_id=params.base_observation_id,
+                    )
+                merged_updates: dict[str, Any] = {
+                    "observation_id": shot_obs.observation_id,
+                    "frame": shot_obs.frame,
+                    "frames": shot_obs.frames,
+                }
+                if shot_obs.target is not None:
+                    merged_updates["target"] = shot_obs.target
+                if shot_obs.window_title and not observation.window_title:
+                    merged_updates["window_title"] = shot_obs.window_title
+                if shot_obs.ocr_blocks is not None and observation.ocr_blocks is None:
+                    merged_updates["ocr_blocks"] = shot_obs.ocr_blocks
+                    merged_updates["ocr_latency_ms"] = shot_obs.ocr_latency_ms
+                observation = observation.model_copy(update=merged_updates)
+                auto_screenshot_attached = True
+
     obs_app_id = observation.target.app_id if observation.target is not None else requested_app_id
     obs_window_id = (
         observation.target.window_id if observation.target is not None else params.window_id
@@ -2706,6 +2892,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     text_lines = [
         f"Observation {observation.observation_id} ({scope_label} mode={observation.mode})"
     ]
+    if auto_screenshot_attached:
+        node_cnt = len(observation.tree.nodes) if observation.tree else 0
+        text_lines.append(
+            f"[sparse AX ({node_cnt} nodes); auto-attached window screenshot for visual grounding]"
+        )
     if observation.stream_telemetry is not None:
         tel = observation.stream_telemetry
         fps_val = tel.delivered_fps if tel.delivered_fps is not None else tel.actual_fps
@@ -4364,6 +4555,38 @@ async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     )
     if not decision.allowed:
         return _policy_denied_result(decision, session_id=oc.session_id)
+    # Idempotently adopt an already-preacquired worker input lease for the same
+    # app/window instead of forcing a release/reacquire round-trip.
+    if (
+        oc.worker_record is not None
+        and oc.lease is not None
+        and oc.lease.preacquired
+        and oc.lease.mode == lease_mode == "input"
+        and params.lease_id is None
+        and params.capture_stream is None
+        and normalize_app_id(oc.lease.target.app_id) == normalize_app_id(target.app_id)
+        and (params.window_id is None or oc.lease.target.window_id == params.window_id)
+    ):
+        adopted = replace(oc.lease, preacquired=False)
+        oc.worker_record.lease = adopted
+        oc.lease = adopted
+        oc.controller.ensure_cursor_heartbeat(adopted, worker_record=oc.worker_record)
+        return _ok_result(
+            content=[
+                TextContent(
+                    text=(
+                        f"Using active {lease_mode} lease {adopted.lease_id} "
+                        f"for {adopted.target.app_id}."
+                    )
+                )
+            ],
+            details={
+                "lease_id": adopted.lease_id,
+                "mode": lease_mode,
+                "target": adopted.target.model_dump(mode="json", exclude_none=True),
+                "reused": True,
+            },
+        )
     capture_cfg: CaptureStreamConfig | None = None
     if params.capture_stream is not None:
         if lease_mode == "background":
@@ -4629,8 +4852,11 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
             TextContent(
                 text=(
                     f"Started computer worker {record.worker_id} "
-                    f"(state={record.state}, max_steps={record.max_steps}). "
-                    "Peer with op='worker_status' or steer with op='worker_steer'."
+                    f"(state={record.state}, max_steps={record.max_steps}"
+                    + (f", lease={record.lease_id}" if record.lease_id else "")
+                    + "). "
+                    "Peer with op='worker_status' (pass wait_s=15 to await progress/completion "
+                    "without polling) or steer with op='worker_steer'."
                 )
             )
         ],
@@ -4655,13 +4881,23 @@ async def _op_worker_status(oc: _OpContext) -> ToolResult:
     if refusal is not None:
         return refusal
     assert target_ctrl is not None
-    snap = target_ctrl.status(
-        params.worker_id,
-        from_step=params.from_step,
-        to_step=params.to_step,
-        tail=params.tail,
-        after_seq=params.after_seq,
-    )
+    if params.wait_s is not None and params.wait_s > 0.0:
+        snap = await target_ctrl.wait_status(
+            params.worker_id,
+            wait_s=params.wait_s,
+            from_step=params.from_step,
+            to_step=params.to_step,
+            tail=params.tail,
+            after_seq=params.after_seq,
+        )
+    else:
+        snap = target_ctrl.status(
+            params.worker_id,
+            from_step=params.from_step,
+            to_step=params.to_step,
+            tail=params.tail,
+            after_seq=params.after_seq,
+        )
     traj = snap.get("trajectory", {})
     events = traj.get("events", [])
     lines = [
@@ -5115,6 +5351,8 @@ def build_computer_tool(
             )
             worker_record.step_count = event.step
             worker_record.updated_at = time.time()
+            if step_delta > 0:
+                worker_record.notify_status_change()
 
         handler = _OP_HANDLERS.get(params.op)
         if handler is None:

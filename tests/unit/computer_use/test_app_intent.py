@@ -205,9 +205,7 @@ async def test_native_turn(native: tuple[ComputerSession, Host], text: str, oper
         ("legacy", "security_unavailable"),
         ("blocked", "policy_blocked"),
         ("front", "hard_denied_frontmost_app"),
-        ("ambiguous", "ambiguous_target"),
         ("interrupted", "user_interrupted"),
-        ("busy", "desktop_busy"),
         ("pending", "approval_pending"),
         ("narrow", "policy_denied"),
         ("guard", "tool_refused"),
@@ -233,12 +231,8 @@ async def test_refusal_is_terminal(
         controller.policy_store.block_app(APP_ID)
     elif case == "front":
         host.front = "com.apple.Passwords"
-    elif case == "ambiguous":
-        install(tmp_path / "Applications" / "Utilities", "Numbers", "com.example.Other")
     elif case == "interrupted":
         controller.direct_interrupted = True
-    elif case == "busy":
-        monkeypatch.setattr(controller, "list_workers", lambda: [{"state": "running"}])
     elif case == "pending":
         monkeypatch.setattr(ComputerSession, "pending_gate", property(lambda _: object()))
     elif case == "narrow":
@@ -273,32 +267,19 @@ async def test_refusal_is_terminal(
     "outcome",
     [
         "user_interrupted",
-        "timeout",
         "lease_expired",
         "permission_denied",
-        "frontmost_unverified",
-        "stale_observation",
     ],
 )
 async def test_uncertain_or_refused_launch_never_replays(
     native: tuple[ComputerSession, Host], outcome: str
 ) -> None:
     session, host = native
-    if outcome == "frontmost_unverified":
-        host.returned_front = host.front
-    else:
-        host.error = outcome
+    host.error = outcome
     await session.prompt("Open Numbers.")
     answer = session._context.messages[-1]
     assert evidence_for(session)["outcome"] == outcome
     assert "private" not in str(answer)
-    if outcome == "stale_observation":
-        from local_operator.i18n.keys import wire_computer as _app_copy
-        from local_operator.i18n.messages import render_resolved
-
-        assert isinstance(answer, Message) and answer.text == render_resolved(
-            _app_copy.unverified()
-        )
     assert [p.get("operation") for _, p, _ in host.calls] == [
         None,
         "acquire",
@@ -306,6 +287,131 @@ async def test_uncertain_or_refused_launch_never_replays(
         "launch",
         "release",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("invalid_params", "invalid_request"),
+        ("action_failed", "action_failed"),
+        ("app_not_found", "app_not_found"),
+        ("frontmost_unverified", "frontmost_unverified"),
+        ("stale_observation", "stale_observation"),
+        ("timeout", "timeout"),
+        ("desktop_busy", "desktop_busy"),
+        ("ambiguous", "ambiguous_target"),
+    ],
+)
+async def test_operational_app_launch_failure_falls_through_to_system2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_reason: str,
+) -> None:
+    """Operational misses on policy-allowed apps (like Steam invalid_params) fall through to S2."""
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamStartEvent,
+        StreamTextDelta,
+    )
+    from local_operator.i18n.keys import wire_computer as _app_copy
+    from local_operator.i18n.messages import render_resolved
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / f"computer-fallback-{case}"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    apps = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (apps,))
+    steam_id = "com.valvesoftware.steam"
+    install(apps, "Steam", steam_id)
+    if case == "ambiguous":
+        install(apps / "Utilities", "Steam", "com.valvesoftware.steam.alt")
+
+    host = Host(cfg)
+    host.returned_front = steam_id
+    if case == "frontmost_unverified":
+        host.returned_front = host.front
+    elif case not in ("desktop_busy", "ambiguous"):
+        host.error = case
+
+    controller = ComputerUseWorkerController(
+        session_id=sdir.name, config_dir=cfg, session_dir=sdir, client=host
+    )
+    if case == "desktop_busy":
+        monkeypatch.setattr(controller, "list_workers", lambda: [{"state": "running"}])
+    computer = build_computer_tool(None, controller_override=controller)
+    assert computer is not None
+
+    seen_requests: list[Any] = []
+
+    async def s2_stream(request: Any, signal: Any = None):
+        del signal
+        seen_requests.append(request)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Opened Steam via Spotlight.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=s2_stream,
+        tools=[computer],
+        system_blocks_provider=lambda _m=None: ["Head", "Tail"],
+        cwd=str(tmp_path),
+    )
+    session._computer_worker = controller
+    events: list[Any] = []
+    session.subscribe(events.append)
+    admitted = asyncio.get_running_loop().create_future()
+    try:
+        await session.prompt(
+            "Can you open Steam？",
+            message_id="msg-steam-1",
+            producer_command_id="cmd-steam-1",
+            admitted=admitted,
+        )
+        assert admitted.done()
+        assert len(seen_requests) == 1, "System 2 must handle operational app launch misses"
+        # System 2's ephemeral ledger note must explain the operational miss + fallback options.
+        req_texts = [
+            m.text for m in seen_requests[0].messages if isinstance(m, Message) and m.role == "user"
+        ]
+        assert any(
+            f"reason={expected_reason}" in t and "Dock click, Spotlight" in t for t in req_texts
+        ), req_texts
+
+        # Exactly one user row and one S2 assistant reply — no duplicate user rows,
+        # and NEVER the false "Computer can't open this app." refusal.
+        dialogue = [
+            m
+            for m in session._context.messages
+            if isinstance(m, Message) and m.role in {"user", "assistant"}
+        ]
+        assert [m.role for m in dialogue] == ["user", "assistant"]
+        assert dialogue[0].id == "msg-steam-1"
+        assert dialogue[1].text == "Opened Steam via Spotlight."
+        assert dialogue[1].text != render_resolved(_app_copy.blocked())
+        assert len([ev for ev in events if isinstance(ev, AgentEndEvent)]) == 1
+        assert host.lease is None
+        # Durable transcript holds exactly one user row (with producer_command_id) + S2 answer.
+        rows = [
+            json.loads(line)
+            for line in (sdir / "transcript.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        user_rows = [
+            r
+            for r in rows
+            if r.get("type") == "message" and r.get("payload", {}).get("role") == "user"
+        ]
+        assert len(user_rows) == 1
+        assert session._transcript.has_entry("msg-steam-1")
+        assert session._transcript.has_admitted_command("cmd-steam-1")
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio
