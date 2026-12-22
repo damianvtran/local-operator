@@ -2268,11 +2268,13 @@ class ComputerUseWorkerController:
             record.last_error = "computer tool unavailable"
             record.ended_at = time.time()
             trajectory.append("worker_error", summary=record.last_error)
+            record.notify_status_change()
             raise RuntimeError(record.last_error)
 
         if self._runner_factory is not None:
             record.state = "running"
             record.updated_at = time.time()
+            record.notify_status_change()
             record._custom_task = asyncio.create_task(self._run_custom_worker(record, worker_tool))
             return record
 
@@ -2282,6 +2284,7 @@ class ComputerUseWorkerController:
             record.last_error = "no parent session available to launch run_subagent worker"
             record.ended_at = time.time()
             trajectory.append("worker_error", summary=record.last_error)
+            record.notify_status_change()
             raise RuntimeError(record.last_error)
 
         jobs_manager = getattr(parent, "jobs", None)
@@ -2290,6 +2293,7 @@ class ComputerUseWorkerController:
             record.last_error = "parent session has no job manager for computer-use worker"
             record.ended_at = time.time()
             trajectory.append("worker_error", summary=record.last_error)
+            record.notify_status_change()
             raise RuntimeError(record.last_error)
 
         from local_operator.harness.subagent import ChildSurface, run_subagent
@@ -2398,6 +2402,31 @@ class ComputerUseWorkerController:
                 ):
                     worker_model_spec = candidate_spec
 
+        async def _finalize_unlaunched(
+            final_state: Literal["failed", "cancelled"],
+            *,
+            error: str | None = None,
+        ) -> None:
+            await self._release_worker_lease_best_effort(record)
+            if not record.is_terminal():
+                record.state = final_state
+            if error and not record.last_error:
+                record.last_error = error
+            record.ended_at = record.ended_at or time.time()
+            record.updated_at = record.ended_at
+            record.trajectory.append(
+                "worker_end",
+                generation=record.generation,
+                target_app_id=record.target.app_id if record.target else None,
+                summary=f"Worker ended with state={record.state}",
+                data={
+                    "state": record.state,
+                    "final_summary": record.final_summary,
+                    "last_error": record.last_error,
+                },
+            )
+            record.notify_status_change()
+
         # Skydive-speed bootstrap for live foreground input workers: pre-acquire
         # the input lease, show the agent cursor at t=0, discover exact window
         # IDs, and capture one initial AX/screenshot observation (strictly
@@ -2421,10 +2450,26 @@ class ComputerUseWorkerController:
                     timeout=1.2,
                 )
             except asyncio.CancelledError:
-                await self._release_worker_lease_best_effort(record)
+                await _finalize_unlaunched("cancelled")
                 raise
             except Exception:  # noqa: BLE001 - best-effort bootstrap never blocks worker start
+                # Release any partially acquired lease on timeout/error so Turn-1
+                # prompt and runtime lease state always stay strictly in sync.
+                await self._release_worker_lease_best_effort(record)
+                bootstrap_lines = []
+                bootstrap_images = ()
                 logger.debug("worker fast bootstrap skipped", exc_info=True)
+
+        # If stop()/dispose() cancelled or removed this worker while bootstrap
+        # was awaiting host RPCs, never spawn a subagent or leak a lease.
+        if record.is_terminal() or worker_id not in self._workers:
+            await self._release_worker_lease_best_effort(record)
+            if not record.is_terminal():
+                record.state = "cancelled"
+            record.ended_at = record.ended_at or time.time()
+            record.updated_at = record.ended_at
+            record.notify_status_change()
+            return record
 
         # Only builtin `send` sits in the ceiling; the restricted worker
         # `computer` remains a host tool so the unrestricted builtin computer
@@ -2475,9 +2520,21 @@ class ComputerUseWorkerController:
                 surface=surface,
                 announce=False,
             )
-        except BaseException:
-            await self._release_worker_lease_best_effort(record)
+        except asyncio.CancelledError:
+            await _finalize_unlaunched("cancelled")
             raise
+        except Exception as exc:
+            await _finalize_unlaunched("failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        if record.is_terminal() or worker_id not in self._workers:
+            try:
+                cancel_res = jobs_manager.cancel(job_id)
+                if inspect.isawaitable(cancel_res):
+                    await cancel_res
+            except Exception:  # noqa: BLE001
+                logger.debug("subagent job cancel after stop race failed", exc_info=True)
+            await _finalize_unlaunched("cancelled")
+            return record
         record.job_id = job_id
         record.state = "running"
         record.updated_at = time.time()
@@ -2498,7 +2555,8 @@ class ComputerUseWorkerController:
 
         Runs strictly within the enclosing 1.2 s budget and enforces every
         policy check fail-closed (blocked apps, hard deny-list, narrowed
-        ``app_ids``, Secure Input, and sensitive window titles).
+        ``app_ids``, Secure Input, sensitive window titles, frontmost denied
+        surfaces, and on-screen denied apps before full-display screenshots).
         """
         from local_operator.computer_use.session import scrub_computer_text
         from local_operator.computer_use.tool import (
@@ -2516,12 +2574,27 @@ class ComputerUseWorkerController:
         except PolicyError:
             return [], ()
 
+        def _is_aborted() -> bool:
+            return record.is_terminal() or record.worker_id not in self._workers
+
         def _allowed_app(app_id: str, *, window_title: str | None = None) -> bool:
             try:
                 verdict = self._policy_store.check_target(
                     app_id,
                     session_id=self.session_id,
                     allowed_app_ids=normalized_apps,
+                    window_title=window_title,
+                )
+            except PolicyError:
+                return False
+            return verdict.allowed
+
+        def _global_allowed_app(app_id: str, *, window_title: str | None = None) -> bool:
+            try:
+                verdict = self._policy_store.check_target(
+                    app_id,
+                    session_id=self.session_id,
+                    allowed_app_ids=None,
                     window_title=window_title,
                 )
             except PolicyError:
@@ -2535,6 +2608,8 @@ class ComputerUseWorkerController:
         )
 
         # 1. Fast apps(list) to discover running windows for target or desktop scope.
+        if _is_aborted():
+            return [], ()
         try:
             apps_res = await self._client.apps(
                 operation="list",
@@ -2550,13 +2625,61 @@ class ComputerUseWorkerController:
         except Exception:  # noqa: BLE001
             return [], ()
 
+        if _is_aborted():
+            return [], ()
+
+        def _app_has_denied_window(app_id: str, windows: Any) -> bool:
+            for win in windows or ():
+                if not isinstance(win, Mapping):
+                    continue
+                wtitle = win.get("title") if isinstance(win.get("title"), str) else None
+                if is_hard_denied_window_title(wtitle) or is_sensitive_system_settings_pane(
+                    app_id, wtitle
+                ):
+                    return True
+            return False
+
+        def _has_onscreen_window(windows: Any) -> bool:
+            for win in windows or ():
+                if not isinstance(win, Mapping):
+                    continue
+                if win.get("onscreen") is not False and not win.get("minimized"):
+                    return True
+            return False
+
+        # Inspect raw_apps BEFORE filtering: if a hard-denied, user-blocked, or
+        # sensitive-title app is frontmost, fail closed immediately (never fall
+        # back to a background app and never capture a full-display screenshot).
+        # Also track whether any denied app has an on-screen window so targetless
+        # full-display screenshots never capture sensitive pixels, and record
+        # denied running bundle IDs so targeted workers never pre-acquire on a
+        # running app with a sensitive window.
         raw_apps = apps_res.get("apps") or ()
+        focused_wid = str(apps_res.get("focused_window_id") or "").strip()
         visible_apps: list[Mapping[str, Any]] = []
+        denied_app_norms: set[str] = set()
+        any_denied_onscreen = False
         for app in raw_apps:
             if not isinstance(app, Mapping):
                 continue
             aid = app.get("app_id")
             if not isinstance(aid, str) or not aid.strip():
+                continue
+            windows = app.get("windows") or ()
+            has_focused_win = bool(
+                focused_wid
+                and any(
+                    isinstance(w, Mapping) and str(w.get("window_id") or "").strip() == focused_wid
+                    for w in windows
+                )
+            )
+            is_front = bool(app.get("frontmost") or app.get("active") or has_focused_win)
+            if not _global_allowed_app(aid) or _app_has_denied_window(aid, windows):
+                if is_front:
+                    return [], ()
+                denied_app_norms.add(normalize_app_id(aid))
+                if _has_onscreen_window(windows):
+                    any_denied_onscreen = True
                 continue
             if _allowed_app(aid):
                 visible_apps.append(app)
@@ -2580,7 +2703,12 @@ class ComputerUseWorkerController:
             return best if str(best.get("window_id") or "").strip() else None
 
         matched_app_row: Mapping[str, Any] | None = None
-        bootstrap_target: Target | None = None
+        # Keep lease_target separate from observe_target: when the caller did
+        # NOT pass an explicit window_id, pre-acquire an app-scoped lease with
+        # window_id=None so multi-window apps can still observe/act on w2, while
+        # observe_target inspects the focused/main window for Turn-1 grounding.
+        lease_target: Target | None = None
+        observe_target: Target | None = None
         chosen_win: Mapping[str, Any] | None = None
         target_is_running = False
 
@@ -2590,7 +2718,10 @@ class ComputerUseWorkerController:
         elif normalized_apps is not None and len(normalized_apps) == 1:
             desired_app_norm = normalized_apps[0]
 
+        explicit_wid = record.target.window_id if record.target is not None else None
         if desired_app_norm is not None:
+            if desired_app_norm in denied_app_norms:
+                return [], ()
             for app in visible_apps:
                 aid = str(app.get("app_id") or "")
                 if normalize_app_id(aid) == desired_app_norm:
@@ -2599,67 +2730,86 @@ class ComputerUseWorkerController:
                     break
             if matched_app_row is not None:
                 matched_aid = str(matched_app_row.get("app_id") or "").strip()
-                explicit_wid = record.target.window_id if record.target is not None else None
                 if explicit_wid:
                     for w in matched_app_row.get("windows") or ():
                         if isinstance(w, Mapping) and str(w.get("window_id") or "") == explicit_wid:
                             chosen_win = w
                             break
-                    bootstrap_target = Target(app_id=matched_aid, window_id=explicit_wid)
+                    lease_target = Target(app_id=matched_aid, window_id=explicit_wid)
+                    observe_target = lease_target
                 else:
                     chosen_win = _pick_best_window(matched_app_row)
                     wid = (
                         str(chosen_win.get("window_id")).strip() if chosen_win is not None else None
                     )
-                    bootstrap_target = Target(app_id=matched_aid, window_id=wid or None)
+                    lease_target = Target(app_id=matched_aid, window_id=None)
+                    observe_target = Target(app_id=matched_aid, window_id=wid or None)
             elif record.target is not None and _allowed_app(record.target.app_id):
-                bootstrap_target = record.target
+                lease_target = record.target
+                observe_target = record.target
             elif (
                 normalized_apps is not None
                 and len(normalized_apps) == 1
                 and _allowed_app(normalized_apps[0])
             ):
-                bootstrap_target = Target(app_id=normalized_apps[0])
-        elif record.cursor_scope == "desktop" and visible_apps:
-            matched_app_row = next(
-                (a for a in visible_apps if a.get("frontmost") or a.get("active")),
-                visible_apps[0],
-            )
-            matched_aid = str(matched_app_row.get("app_id") or "").strip()
-            chosen_win = _pick_best_window(matched_app_row)
-            wid = str(chosen_win.get("window_id")).strip() if chosen_win is not None else None
-            bootstrap_target = Target(app_id=matched_aid, window_id=wid or None)
-            target_is_running = True
+                lease_target = Target(app_id=normalized_apps[0])
+                observe_target = lease_target
 
         chosen_title = (
             str(chosen_win.get("title") or "")
             if chosen_win is not None and isinstance(chosen_win.get("title"), str)
             else None
         )
-        if bootstrap_target is not None and not _allowed_app(
-            bootstrap_target.app_id, window_title=chosen_title
+        if lease_target is not None and not _allowed_app(
+            lease_target.app_id, window_title=chosen_title
         ):
             return [], ()
 
         lines: list[str] = []
         images: list[Any] = []
 
-        # 2. Pre-acquire input lease + immediately show agent cursor (.thinking).
-        if bootstrap_target is not None:
-            try:
-                lease_res = await self._client.lease_acquire(
+        # 2. Pre-acquire input lease ONLY for targeted single-app workers (never
+        #    pin a targetless desktop-scope worker to an arbitrary frontmost app).
+        if lease_target is not None and not _is_aborted():
+            lease_task = asyncio.create_task(
+                self._client.lease_acquire(
                     mode="input",
                     cursor_scope=record.cursor_scope,
-                    target=bootstrap_target,
+                    target=lease_target,
                     ttl_s=DEFAULT_AUTO_DIRECT_INPUT_TTL_S,
                     session_id=self.session_id or "session",
                     worker_id=record.worker_id,
                     timeout_s=0.35,
                 )
+            )
+            try:
+                lease_res: Any = await lease_task
+            except asyncio.CancelledError:
+                if not lease_task.done():
+                    lease_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await lease_task
+                if (
+                    lease_task.done()
+                    and not lease_task.cancelled()
+                    and lease_task.exception() is None
+                ):
+                    res = lease_task.result()
+                    orphan_id = res.get("lease_id") if isinstance(res, Mapping) else None
+                    if isinstance(orphan_id, str) and orphan_id.strip():
+                        with contextlib.suppress(Exception):
+                            await self._client.lease_release(
+                                lease_id=orphan_id.strip(),
+                                session_id=self.session_id or "session",
+                                worker_id=record.worker_id,
+                                timeout_s=2.0,
+                            )
+                raise
             except (ComputerHostError, ComputerHostUnreachable, asyncio.TimeoutError):
                 lease_res = None
             except Exception:  # noqa: BLE001
                 lease_res = None
+
             if isinstance(lease_res, Mapping):
                 lease_id = lease_res.get("lease_id")
                 if isinstance(lease_id, str) and lease_id.strip():
@@ -2676,33 +2826,41 @@ class ComputerUseWorkerController:
                     lease = ComputerLease(
                         lease_id=lease_id.strip(),
                         mode="input",
-                        target=bootstrap_target,
+                        target=lease_target,
                         cursor_scope=record.cursor_scope,
                         turn_id=None,
                         ttl_s=ttl_val,
                         expires_at_mono=time.monotonic() + float(ttl_val),
                         preacquired=True,
                     )
-                    record.lease = lease
-                    if (
-                        record.target is None
-                        and normalized_apps is not None
-                        and len(normalized_apps) == 1
-                    ):
-                        record.target = bootstrap_target
-                    elif (
-                        record.target is not None
-                        and record.target.window_id is None
-                        and bootstrap_target.window_id is not None
-                        and normalize_app_id(record.target.app_id)
-                        == normalize_app_id(bootstrap_target.app_id)
-                    ):
-                        record.target = bootstrap_target
+                    orphan_lease_id: str | None = None
+                    async with record._lease_lock:
+                        if _is_aborted():
+                            orphan_lease_id = lease.lease_id
+                        else:
+                            record.lease = lease
+                            # Only seed record.target when unset (never pin a
+                            # caller-unpinned worker to a single window_id).
+                            if (
+                                record.target is None
+                                and normalized_apps is not None
+                                and len(normalized_apps) == 1
+                            ):
+                                record.target = lease_target
+                    if orphan_lease_id is not None:
+                        with contextlib.suppress(Exception):
+                            await self._client.lease_release(
+                                lease_id=orphan_lease_id,
+                                session_id=self.session_id or "session",
+                                worker_id=record.worker_id,
+                                timeout_s=2.0,
+                            )
+                        return [], ()
                     record.trajectory.append(
                         "lease_acquired",
                         step_delta=0,
                         generation=record.generation,
-                        target_app_id=bootstrap_target.app_id,
+                        target_app_id=lease_target.app_id,
                         summary=f"Pre-acquired input lease {lease.lease_id}",
                         data={"lease_id": lease.lease_id, "mode": "input", "preacquired": True},
                     )
@@ -2716,17 +2874,18 @@ class ComputerUseWorkerController:
                     lease_parts = [
                         f"lease_id={lease.lease_id}",
                         "mode=input",
-                        f"app_id={bootstrap_target.app_id}",
+                        f"app_id={lease_target.app_id}",
                     ]
-                    if bootstrap_target.window_id:
-                        lease_parts.append(f"window_id={bootstrap_target.window_id}")
+                    if lease_target.window_id:
+                        lease_parts.append(f"window_id={lease_target.window_id}")
                     lease_parts.append(f"cursor_scope={record.cursor_scope}")
                     lines.append(
                         f"Pre-acquired active lease ({', '.join(lease_parts)}). "
                         "Do NOT call apps(list) or lease_acquire — act directly on Turn 1!"
                     )
 
-        # Include exact running window IDs & bounds for the matched target app.
+        # Include exact running window IDs & bounds for the matched target app,
+        # or a concise visible running-apps roster for targetless desktop workers.
         if matched_app_row is not None:
             matched_aid = str(matched_app_row.get("app_id") or "").strip()
             win_summaries: list[str] = []
@@ -2770,19 +2929,28 @@ class ComputerUseWorkerController:
                 win_summaries.append(f"window_id={wid}{tag_str}{bstr}{tstr}")
             if win_summaries:
                 lines.append(f"Running windows for {matched_aid}: " + "; ".join(win_summaries))
+        elif desired_app_norm is None and visible_apps:
+            app_labels: list[str] = []
+            for app in visible_apps[:12]:
+                aid = str(app.get("app_id") or "").strip()
+                name = str(app.get("name") or "").strip() or aid
+                front = " [frontmost]" if (app.get("frontmost") or app.get("active")) else ""
+                app_labels.append(f"{name}({aid}){front}")
+            if app_labels:
+                lines.append("Visible running apps: " + ", ".join(app_labels))
 
         # 3. Capture ONE fast initial observation (AX first, auto-upgrading to
         #    window_screenshot on sparse GPU/canvas AX trees) and attach pixels
         #    directly to Turn 1 via ChildSurface.initial_images.
         async def _attach_visual_obs(shot_obs: Any, *, expected_app: str | None) -> bool:
-            if getattr(shot_obs, "secure_input", False):
+            if _is_aborted() or getattr(shot_obs, "secure_input", False):
                 return False
             shot_target_obj = getattr(shot_obs, "target", None)
             shot_app = shot_target_obj.app_id if shot_target_obj is not None else expected_app
             shot_win = (
                 shot_target_obj.window_id
                 if shot_target_obj is not None
-                else (bootstrap_target.window_id if bootstrap_target is not None else None)
+                else (observe_target.window_id if observe_target is not None else None)
             )
             shot_title = getattr(shot_obs, "window_title", None)
             if shot_app is not None:
@@ -2805,7 +2973,7 @@ class ComputerUseWorkerController:
                 observation_id=shot_obs.observation_id,
                 raw_bytes=raw_bytes,
             )
-            if img_block is None:
+            if img_block is None or _is_aborted():
                 return False
             if synced_geo is not None and synced_geo != shot_frame.geometry:
                 shot_frame = shot_frame.model_copy(update={"geometry": synced_geo})
@@ -2840,10 +3008,10 @@ class ComputerUseWorkerController:
                 lines.append(caption)
             return True
 
-        if target_is_running and bootstrap_target is not None:
+        if target_is_running and observe_target is not None and not _is_aborted():
             try:
                 obs = await self._client.observe(
-                    target=bootstrap_target,
+                    target=observe_target,
                     cursor_intent=None,
                     mode="ax",
                     session_id=self.session_id or "session",
@@ -2856,10 +3024,10 @@ class ComputerUseWorkerController:
                 obs = None
             except Exception:  # noqa: BLE001
                 obs = None
-            if obs is not None and not obs.secure_input:
-                obs_app = obs.target.app_id if obs.target is not None else bootstrap_target.app_id
+            if obs is not None and not obs.secure_input and not _is_aborted():
+                obs_app = obs.target.app_id if obs.target is not None else observe_target.app_id
                 obs_ok = _allowed_app(obs_app, window_title=obs.window_title) and (
-                    normalize_app_id(obs_app) == normalize_app_id(bootstrap_target.app_id)
+                    normalize_app_id(obs_app) == normalize_app_id(observe_target.app_id)
                 )
                 if obs_ok:
                     if is_sparse_ax_tree(obs.tree) and supports_images:
@@ -2874,7 +3042,7 @@ class ComputerUseWorkerController:
                         )
                         try:
                             shot_obs = await self._client.observe(
-                                target=obs.target or bootstrap_target,
+                                target=obs.target or observe_target,
                                 cursor_intent=None,
                                 mode="window_screenshot",
                                 format="jpeg",
@@ -2890,7 +3058,7 @@ class ComputerUseWorkerController:
                         except Exception:  # noqa: BLE001
                             shot_obs = None
                         attached = (
-                            await _attach_visual_obs(shot_obs, expected_app=bootstrap_target.app_id)
+                            await _attach_visual_obs(shot_obs, expected_app=observe_target.app_id)
                             if shot_obs is not None
                             else False
                         )
@@ -2901,7 +3069,7 @@ class ComputerUseWorkerController:
                         obs_win = (
                             obs.target.window_id
                             if obs.target is not None
-                            else bootstrap_target.window_id
+                            else observe_target.window_id
                         )
                         obs_meta = [f"observation_id={obs.observation_id}", f"app_id={obs_app}"]
                         if obs_win:
@@ -2913,10 +3081,12 @@ class ComputerUseWorkerController:
                         if obs.tree is not None:
                             lines.append(format_ax_tree(obs.tree, max_lines=60))
         elif (
-            bootstrap_target is None
+            desired_app_norm is None
             and record.cursor_scope == "desktop"
             and normalized_apps is None
             and supports_images
+            and not any_denied_onscreen
+            and not _is_aborted()
         ):
             from local_operator.imaging import (
                 IMAGE_INGEST_MAX_EDGE,
@@ -2934,7 +3104,7 @@ class ComputerUseWorkerController:
                     max_edge=shot_max_edge,
                     session_id=self.session_id or "session",
                     worker_id=record.worker_id,
-                    lease_id=record.lease_id,
+                    lease_id=None,
                     cursor_scope=record.cursor_scope,
                     timeout_s=0.45,
                 )

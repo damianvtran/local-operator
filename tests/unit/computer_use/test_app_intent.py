@@ -306,6 +306,7 @@ async def test_uncertain_or_refused_launch_never_replays(
 async def test_operational_app_launch_failure_falls_through_to_system2(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     case: str,
     expected_reason: str,
 ) -> None:
@@ -363,18 +364,44 @@ async def test_operational_app_launch_failure_falls_through_to_system2(
         cwd=str(tmp_path),
     )
     session._computer_worker = controller
+    snapshot_calls: list[dict[str, Any]] = []
+    if session._desktop_context_cache is not None:
+        orig_snapshot = session._desktop_context_cache.snapshot
+
+        async def _spy_snapshot(*args: Any, **kwargs: Any) -> Any:
+            snapshot_calls.append({"args": args, "kwargs": kwargs})
+            return await orig_snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(session._desktop_context_cache, "snapshot", _spy_snapshot)
+
     events: list[Any] = []
     session.subscribe(events.append)
     admitted = asyncio.get_running_loop().create_future()
     try:
-        await session.prompt(
-            "Can you open Steam？",
-            message_id="msg-steam-1",
-            producer_command_id="cmd-steam-1",
-            admitted=admitted,
-        )
+        with caplog.at_level("WARNING"):
+            await session.prompt(
+                "Can you open Steam？",
+                message_id="msg-steam-1",
+                producer_command_id="cmd-steam-1",
+                admitted=admitted,
+            )
         assert admitted.done()
         assert len(seen_requests) == 1, "System 2 must handle operational app launch misses"
+        # Finding #5: operational fallthrough must NEVER run a redundant
+        # cache.snapshot() RPC or emit an "already in live context" warning.
+        assert (
+            snapshot_calls == []
+        ), f"Unexpected redundant cache.snapshot() calls: {snapshot_calls}"
+        assert not any("already in live context" in rec.getMessage() for rec in caplog.records), [
+            rec.getMessage() for rec in caplog.records
+        ]
+        status_calls = [ep for ep, _, _ in host.calls if ep == "/status"]
+        if case in ("ambiguous", "desktop_busy"):
+            assert status_calls == []
+        else:
+            # 1 in _run_app_request + 1 in _call_with_reflex_lease (zero extra snapshot RPC).
+            assert len(status_calls) == 2
+        assert session._turn_token is None
         # System 2's ephemeral ledger note must explain the operational miss + fallback options.
         req_texts = [
             m.text for m in seen_requests[0].messages if isinstance(m, Message) and m.role == "user"
@@ -412,6 +439,218 @@ async def test_operational_app_launch_failure_falls_through_to_system2(
         assert session._transcript.has_admitted_command("cmd-steam-1")
     finally:
         await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "utterance", "bundles", "block_bundle", "expected_outcome"),
+    [
+        (
+            "keychain",
+            "Open Keychain Access",
+            [("Keychain Access", "com.apple.keychainaccess")],
+            None,
+            "hard_denied_app",
+        ),
+        (
+            "blocked_slack",
+            "Open Slack",
+            [("Slack", "com.tinyspeck.slackmacgap")],
+            "com.tinyspeck.slackmacgap",
+            "policy_blocked",
+        ),
+        (
+            "ambiguous_hard_denied",
+            "Open Notes",
+            [("Notes", "com.example.Notes"), ("Notes", "com.apple.keychainaccess")],
+            None,
+            "hard_denied_app",
+        ),
+        (
+            "ambiguous_user_blocked",
+            "Open Notes",
+            [("Notes", "com.example.Notes"), ("Notes", "com.example.BlockedNotes")],
+            "com.example.BlockedNotes",
+            "policy_blocked",
+        ),
+        (
+            "unknown_refusal_code",
+            "Open Numbers",
+            [("Numbers", APP_ID)],
+            None,
+            "some_future_policy_code",
+        ),
+    ],
+)
+async def test_hard_denied_blocked_and_ambiguous_blocked_apps_never_fall_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    utterance: str,
+    bundles: list[tuple[str, str]],
+    block_bundle: str | None,
+    expected_outcome: str,
+) -> None:
+    """Finding #1: policy/hard-deny/unknown refusals always fail closed with s2_called == 0."""
+    from local_operator.computer_use import dual_process
+    from local_operator.i18n.keys import wire_computer as _app_copy
+    from local_operator.i18n.messages import render_resolved
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / f"computer-failclosed-{case}"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (apps_dir,))
+    for idx, (app_name, bundle_id) in enumerate(bundles):
+        target_dir = apps_dir if idx == 0 else apps_dir / "Utilities"
+        install(target_dir, app_name, bundle_id)
+
+    host = Host(cfg)
+    controller = ComputerUseWorkerController(
+        session_id=sdir.name, config_dir=cfg, session_dir=sdir, client=host
+    )
+    if block_bundle is not None:
+        controller.policy_store.block_app(block_bundle)
+    computer = build_computer_tool(None, controller_override=controller)
+    assert computer is not None
+
+    s2_called = 0
+
+    async def fail_if_s2(*args: Any, **kwargs: Any):
+        nonlocal s2_called
+        s2_called += 1
+        raise AssertionError("System 2 must NOT run for hard-denied or blocked app requests")
+        yield  # pragma: no cover
+
+    if case == "unknown_refusal_code":
+        monkeypatch.setattr(
+            dual_process,
+            "evaluate_reflex_safety",
+            AsyncMock(return_value=dual_process.SafetyVerdict(False, "some_future_policy_code")),
+        )
+        from local_operator.computer_use import session as cu_session
+
+        monkeypatch.setattr(
+            cu_session,
+            "evaluate_reflex_safety",
+            AsyncMock(return_value=dual_process.SafetyVerdict(False, "some_future_policy_code")),
+        )
+
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=fail_if_s2,
+        tools=[computer],
+        system_blocks_provider=lambda _m=None: ["Head", "Tail"],
+        cwd=str(tmp_path),
+    )
+    session._computer_worker = controller
+    try:
+        await session.prompt(utterance)
+        assert s2_called == 0
+        answer = session._context.messages[-1]
+        assert isinstance(answer, Message) and answer.role == "assistant"
+        assert answer.text == render_resolved(_app_copy.blocked())
+        assert evidence_for(session)["outcome"] == expected_outcome
+        assert all(ep == "/status" for ep, _, _ in host.calls)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_replacement_steer_operational_fallthrough_settles_hud_and_clears_turn_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #3: steering an app request into an operational miss settles HUD & turn token."""
+    from local_operator.harness.types import (
+        ComputerTurnSettledEvent,
+        StreamEndEvent,
+        StreamStartEvent,
+        StreamTextDelta,
+    )
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / "computer-steer-fallback"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (apps_dir,))
+    install(apps_dir, "Numbers", APP_ID)
+    steam_id = "com.valvesoftware.steam"
+    install(apps_dir, "Steam", steam_id)
+
+    host = Host(cfg)
+    controller = ComputerUseWorkerController(
+        session_id=sdir.name, config_dir=cfg, session_dir=sdir, client=host
+    )
+    computer = build_computer_tool(None, controller_override=controller)
+    assert computer is not None
+
+    s2_calls: list[Any] = []
+
+    async def s2_stream(request: Any, signal: Any = None):
+        del signal
+        s2_calls.append(request)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Opened Steam via Spotlight after steer.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=s2_stream,
+        tools=[computer],
+        system_blocks_provider=lambda _m=None: ["Head", "Tail"],
+        cwd=str(tmp_path),
+    )
+    session._computer_worker = controller
+    events: list[Any] = []
+    session.subscribe(events.append)
+
+    owner = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=cfg,
+        auto_approve=True,
+    )
+    host.proceed.clear()
+    try:
+        await owner.prompt("Open Numbers", command_id="orig-numbers")
+        await host.acquiring.wait()
+        # Steer with Steam whose native launch will fail operationally (`invalid_params`).
+        host.error = "invalid_params"
+        await owner.steer(
+            "Open Steam",
+            command_id="steer-steam",
+            input_surface="desktop",
+            input_mode="dictated",
+            input_path="radient_voice_lock_live",
+        )
+        host.proceed.set()
+        assert owner._prompt_drain_task is not None
+        await owner._prompt_drain_task
+
+        assert len(s2_calls) == 1
+        settled = [ev for ev in events if isinstance(ev, ComputerTurnSettledEvent)]
+        assert len(settled) >= 1, "HUD settlement event must fire after steer operational fallback"
+        assert session._turn_token is None
+        assert session._claimed_hud_steer is None
+        assert host.lease is None
+        assistant_texts = [
+            m.text
+            for m in session._context.messages
+            if isinstance(m, Message) and m.role == "assistant"
+        ]
+        assert assistant_texts[-1] == "Opened Steam via Spotlight after steer."
+    finally:
+        host.proceed.set()
+        await owner.dispose()
 
 
 @pytest.mark.asyncio

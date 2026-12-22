@@ -63,7 +63,12 @@ from local_operator.computer_use.hud_tool import (
     build_computer_hud_tool,
     plain_hud_text,
 )
-from local_operator.computer_use.policy import ComputerPolicyStore
+from local_operator.computer_use.policy import (
+    ComputerPolicyStore,
+    PolicyError,
+    is_hard_denied_app,
+    validate_app_id,
+)
 from local_operator.harness.types import (
     AbortSignal,
     AgentEndEvent,
@@ -112,31 +117,23 @@ _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
 #: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
 _TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
-#: Native app-request error codes that represent genuine security, policy,
-#: permission, guardrail, approval, tool-disabled, or lease-integrity refusals.
-#: ONLY these may terminate with ``wire.computer.blocked`` ("Computer can't
-#: open this app.") and must NEVER fall through to System 2 desktop control.
-_APP_REQUEST_HARD_BLOCK_ERRORS: frozenset[str] = frozenset(
+#: Explicit allowlist of operational native app-launch/focus error codes on a
+#: policy-allowed app that may fall through to System 2 desktop control (Dock /
+#: Spotlight / Finder). Every other error code — including all policy, security,
+#: permission, guardrail, approval, lease-integrity, unsafe-utterance, and any
+#: unrecognized refusal code — fails closed with ``wire.computer.blocked`` and
+#: MUST NEVER fall through to System 2.
+_APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS: frozenset[str] = frozenset(
     {
-        "hard_denied_app",
-        "hard_denied_frontmost_app",
-        "hard_denied_surface",
-        "policy_blocked",
-        "policy_denied",
-        "policy_corrupt",
-        "frontmost_app_blocked",
-        "invalid_frontmost_app_id",
-        "invalid_app_id",
-        "secure_input",
-        "secure_input_active",
-        "approval_pending",
-        "permission_denied",
-        "security_unavailable",
-        "source_forbidden",
-        "unauthorized",
-        "tool_refused",
-        "lease_required",
-        "lease_expired",
+        "action_failed",
+        "app_not_found",
+        "stale_observation",
+        "frontmost_unverified",
+        "internal_error",
+        "invalid_request",
+        "timeout",
+        "host_unavailable",
+        "desktop_busy",
     }
 )
 _APP_REQUEST_INTERRUPTED_ERRORS: frozenset[str] = frozenset({"user_interrupted", "cancelled"})
@@ -1792,6 +1789,28 @@ class ComputerSession(Session):
             if headstart_done is not None:
                 headstart_done.set()
 
+    def _ambiguous_app_ids_policy_error(self, app_ids: set[str]) -> str | None:
+        """Fail closed if any bundle in an ambiguous match is hard-denied or blocked."""
+        policy_store = self._computer_policy_store()
+        try:
+            policy_store.list_blocked_apps()
+        except PolicyError:
+            return "policy_corrupt"
+        for aid in sorted(app_ids):
+            try:
+                norm = validate_app_id(aid)
+            except PolicyError:
+                return "invalid_app_id"
+            if is_hard_denied_app(norm):
+                return "hard_denied_app"
+            try:
+                verdict = policy_store.evaluate_target(norm)
+            except PolicyError:
+                return "policy_corrupt"
+            if not verdict.allowed:
+                return "policy_blocked"
+        return None
+
     async def _run_app_request(
         self,
         request: AppRequest,
@@ -1806,7 +1825,11 @@ class ComputerSession(Session):
         missing (default-false) secure input field.
         """
         if len(app_ids) != 1:
-            return "ambiguous_target" if app_ids else "invalid_target"
+            if app_ids:
+                if blocked := self._ambiguous_app_ids_policy_error(app_ids):
+                    return blocked
+                return "ambiguous_target"
+            return "invalid_target"
         async with self._action_gate:
             if (
                 abort.aborted
@@ -1961,9 +1984,7 @@ class ComputerSession(Session):
             text = render_resolved(_app_copy.opened())
         elif error in _APP_REQUEST_INTERRUPTED_ERRORS:
             text = render_resolved(_app_copy.interrupted())
-        elif error in _APP_REQUEST_HARD_BLOCK_ERRORS:
-            text = render_resolved(_app_copy.blocked())
-        else:
+        elif error in _APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS:
             # Operational launch/focus miss on a policy-allowed app: do NOT
             # claim "Computer can't open this app." or swallow the turn. Fall
             # through to System 2 with the receipt in `ledger` so Computer can
@@ -1983,6 +2004,10 @@ class ComputerSession(Session):
                     generation=ledger.generation,
                 )
             return None
+        else:
+            # Fail closed on every policy, security, permission, guardrail,
+            # approval, lease-integrity, unsafe-utterance, or unknown refusal.
+            text = render_resolved(_app_copy.blocked())
 
         logger.info("computer_reflex %s", json.dumps(evidence))
         ledger.reflex_outcome = "native_app"
@@ -2060,9 +2085,12 @@ class ComputerSession(Session):
                 await resolve() if resolve is not None else Message.assistant(assistant_text)
             )
             if assistant_msg is None:
-                if delivered is None:
-                    await self._emit(MessageStartEvent(message=user_msg))
-                await self._emit(MessageEndEvent(message=user_msg))
+                # Move the already-durable row back out of live context before
+                # handing it into `_run_turn_pipeline` (the documented contract
+                # of `_drop_already_held_input`) so `_run_turn` presents it once
+                # cleanly without duplicate transcript writes or warnings.
+                if self._context.messages and self._context.messages[-1] is user_msg:
+                    self._context.messages.pop()
                 self._is_streaming = False
                 return user_msg
 
@@ -2164,7 +2192,9 @@ class ComputerSession(Session):
                 except Exception:  # noqa: BLE001 — malformed matching bundle, as on prompt
                     pass
                 else:
-                    if len(app_ids) != 1:
+                    if not app_ids or (
+                        len(app_ids) > 1 and self._ambiguous_app_ids_policy_error(app_ids) is None
+                    ):
                         request = None
                 # A recall or newer steer can arrive while resolving the bundle.
                 if not (current := self.queued_steering()) or current[0] is not head:
@@ -2207,12 +2237,16 @@ class ComputerSession(Session):
                     ),
                 )
                 if fallback_user is not None:
-                    # Operational miss on a replacement steer: run System 2 on
-                    # the already-admitted message under the held turn lock.
+                    # Operational miss on a replacement steer: preserve the
+                    # `_claimed_hud_steer` set by `_drain_steering` above so
+                    # `_finish_steer` emits `ComputerTurnSettledEvent` and
+                    # clears `_turn_token` cleanly once System 2 completes.
                     self._app_steer_epochs = None
+                    self._is_streaming = False
                     self._active_ledger = ledger
                     await self._run_turn_pipeline(
                         [fallback_user],
+                        preserve_claimed_steer=True,
                         may_drop=False,
                         carried_prompt=True,
                         opener="steering_wake",
@@ -2371,14 +2405,18 @@ class ComputerSession(Session):
             # on a policy-allowed app fall through cleanly to System 2 desktop
             # control (Dock / Spotlight / Finder) with the failure in `ledger`.
             native_app_fallback = False
-            admitted_user_msg: Message | None = None
             if request is not None:
                 try:
                     app_ids = await asyncio.to_thread(installed_app_ids, request.name)
                 except Exception:  # noqa: BLE001 — malformed or unreadable matching bundle
                     app_ids = set()
-                if len(app_ids) != 1:
-                    if len(app_ids) > 1:
+                if not app_ids:
+                    request = None
+                elif len(app_ids) > 1:
+                    # Ambiguous match: fail closed via the terminal reflex path
+                    # if ANY matched bundle is hard-denied or policy-blocked;
+                    # otherwise fall through to System 2 with `ambiguous_target`.
+                    if self._ambiguous_app_ids_policy_error(app_ids) is None:
                         ledger.record(
                             ReflexActionReceipt(
                                 receipt_id=mint_receipt_id(),
@@ -2394,7 +2432,7 @@ class ComputerSession(Session):
                             )
                         )
                         native_app_fallback = True
-                    request = None
+                        request = None
                 if request is not None:
                     # A steer during ACK or bundle lookup has its own wake, just
                     # like one during the ordinary desktop snapshot below.
@@ -2404,7 +2442,6 @@ class ComputerSession(Session):
                         return
                     self._check_base_prompt_admission()
                     epochs: dict[int, int] = {}
-                    fallback_user: Message | None = None
                     try:
                         async with self._turn_lock:
                             self._is_streaming = True
@@ -2422,38 +2459,62 @@ class ComputerSession(Session):
                             )
                             if fallback_user is None:
                                 await self._drain_app_replacements(epochs)
-                        if fallback_user is None and not self._steering_queue.empty():
+                            else:
+                                # Operational miss on a policy-allowed app: keep
+                                # `_turn_lock` held across the System 2 handoff
+                                # so there is no redundant `cache.snapshot()`
+                                # `/status` RPC, no unlocked post-admission race,
+                                # and zero "already in live context" warning.
+                                self._app_steer_epochs = None
+                                self._is_streaming = False
+                                self._operator_turn_open = True
+                                try:
+                                    await self.cancel_pending_patience(reason="prompt")
+                                    await self._journal_team_rederivation()
+                                    await self._journal_dropped_route()
+                                    await self._flush_shell_records()
+                                    self._flush_context_journal()
+                                    await self._flush_shape_incidents()
+                                    self._abort_requested = False
+                                    self._graceful_cancel_requested = False
+                                    effective_surface = input_surface or "tui"
+                                    from local_operator.session.session import (
+                                        _stamp_input_surface,
+                                    )
+
+                                    _stamp_input_surface(fallback_user, effective_surface)
+                                    fallback_user._guard_direct_input = bool(
+                                        effective_surface in {"desktop", "tui"}
+                                    )
+                                    if inline_ui is True or (
+                                        inline_ui is None and effective_surface == "tui"
+                                    ):
+                                        fallback_user._inline_ui_viewer_capable = True
+                                    self._admit_owner_turn_input(
+                                        fallback_user,
+                                        input_surface=input_surface,
+                                    )
+                                    await self._run_turn_pipeline(
+                                        [fallback_user],
+                                        may_drop=False,
+                                        carried_prompt=True,
+                                        opener="prompt",
+                                    )
+                                finally:
+                                    self._operator_turn_open = False
+                                    await self._flush_queued_before_release()
+                        if not self._steering_queue.empty():
                             self._ensure_steering_wake()
                     finally:
                         self._app_steer_epochs = None
                         self._is_streaming = False
                         self.refresh_frontend_state()
-                    if fallback_user is None:
-                        return
-                    admitted_user_msg = fallback_user
-                    native_app_fallback = True
-                    if turn_token is not self._turn_token:
-                        if not self._steering_queue.empty():
-                            self._ensure_steering_wake()
-                        return
+                    return
 
             # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
-            #    rather than racing it) + zero-I/O tier lookup.
-            controller = getattr(self, "_computer_worker", None)
-            active_worker_id: str | None = None
-            active_worker_goal: str | None = None
-            if controller is not None:
-                for row in controller.list_workers():
-                    if str(row.get("state") or "") not in ("completed", "failed", "cancelled"):
-                        active_worker_id = str(row.get("worker_id") or "") or None
-                        active_worker_goal = str(row.get("goal") or "") or None
-                        break
-            if cache is not None:
-                snapshot = await cache.snapshot(
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
-                )
-            else:
+            #    rather than racing it) + zero-I/O tier lookup. Skip on native app
+            #    fallback (which bypasses Lane 1 and goes straight to System 2).
+            if native_app_fallback:
                 snapshot = FrontmostContextSnapshot(
                     captured_at_ms=int(time.time() * 1000),
                     focus_epoch=None,
@@ -2462,11 +2523,44 @@ class ComputerSession(Session):
                     window_title=None,
                     secure_input=False,
                     running_apps=(),
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
+                    active_worker_id=None,
+                    active_worker_goal=None,
                     aida_name=None,
                     companion_available=False,
                 )
+            else:
+                controller = getattr(self, "_computer_worker", None)
+                active_worker_id: str | None = None
+                active_worker_goal: str | None = None
+                if controller is not None:
+                    for row in controller.list_workers():
+                        if str(row.get("state") or "") not in (
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        ):
+                            active_worker_id = str(row.get("worker_id") or "") or None
+                            active_worker_goal = str(row.get("goal") or "") or None
+                            break
+                if cache is not None:
+                    snapshot = await cache.snapshot(
+                        active_worker_id=active_worker_id,
+                        active_worker_goal=active_worker_goal,
+                    )
+                else:
+                    snapshot = FrontmostContextSnapshot(
+                        captured_at_ms=int(time.time() * 1000),
+                        focus_epoch=None,
+                        app_id=None,
+                        app_name=None,
+                        window_title=None,
+                        secure_input=False,
+                        running_apps=(),
+                        active_worker_id=active_worker_id,
+                        active_worker_goal=active_worker_goal,
+                        aida_name=None,
+                        companion_available=False,
+                    )
 
             if epoch != self._abort_epoch:
                 raise RuntimeError("Computer prompt interrupted before admission")
@@ -2591,11 +2685,9 @@ class ComputerSession(Session):
             await super().prompt(
                 text,
                 images,
-                message_id=admitted_user_msg.id if admitted_user_msg is not None else message_id,
-                producer_command_id=(
-                    None if admitted_user_msg is not None else producer_command_id
-                ),
-                admitted=None if admitted_user_msg is not None else admitted,
+                message_id=message_id,
+                producer_command_id=producer_command_id,
+                admitted=admitted,
                 harness_injected=harness_injected,
                 _loop_iteration=_loop_iteration,
                 input_mode=input_mode,
@@ -2660,7 +2752,13 @@ class ComputerSession(Session):
             self._turn_visible_output_started = False
         return messages
 
-    async def _run_turn_pipeline(self, initial: list[AgentMessage], **kwargs: Any) -> None:
+    async def _run_turn_pipeline(
+        self,
+        initial: list[AgentMessage],
+        *,
+        preserve_claimed_steer: bool = False,
+        **kwargs: Any,
+    ) -> None:
         """Settle a steer on the pipeline that consumed it, which may be a wake.
 
         Session holds the turn lock across this entire pipeline, including
@@ -2668,7 +2766,8 @@ class ComputerSession(Session):
         compaction) stays pending for the next pipeline's opening drain. No
         competing queue reader or guess based on the last agent_end is needed.
         """
-        self._claimed_hud_steer = None
+        if not preserve_claimed_steer:
+            self._claimed_hud_steer = None
         try:
             await super()._run_turn_pipeline(initial, **kwargs)
         except asyncio.CancelledError:

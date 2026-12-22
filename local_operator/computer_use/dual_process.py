@@ -483,12 +483,11 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(False, "text_entry_forbidden")
     if decision.action_kind not in REFLEX_SAFE_ACTIONS or decision.action_kind == "hud_answer":
         return SafetyVerdict(False, f"action_not_allowed:{decision.action_kind}")
-    if has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
-        return SafetyVerdict(False, "unsafe_utterance_token")
-    if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
-        return SafetyVerdict(False, "low_confidence")
 
-    # Always verify policy store integrity unconditionally (fail closed on corrupt policy).
+    # Always verify policy store integrity and frontmost/target hard-deny &
+    # blocklist rules BEFORE utterance token heuristics so hard-denied apps
+    # (e.g. "Open Keychain Access") and user-blocked apps (e.g. "Open Slack")
+    # always report their true policy refusal rather than unsafe_utterance_token.
     try:
         policy_store.list_blocked_apps()
     except PolicyError:
@@ -553,6 +552,11 @@ async def evaluate_reflex_safety(
         if not verdict.allowed:
             reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
+
+    if has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
+        return SafetyVerdict(False, "unsafe_utterance_token")
+    if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
+        return SafetyVerdict(False, "low_confidence")
 
     if decision.action_kind == "scroll":
         if decision.scroll_dx == 0 and decision.scroll_dy == 0:
