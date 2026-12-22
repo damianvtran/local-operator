@@ -902,6 +902,37 @@ def test_the_openrouter_leg_gets_what_the_primary_left_of_the_budget(tmp_path, o
     assert openrouter.calls[0]["timeout"] == pytest.approx(1.0)
 
 
+def test_models_dev_listed_ids_reads_public_ids_without_repair_or_fetch(tmp_path) -> None:
+    """Guard's catalogue read: public ids only, no request, no cache mutation."""
+
+    recorder = _Canned([])
+    with patch("httpx.get", recorder):
+        assert prices.models_dev_listed_ids(cache_dir=tmp_path) == {}
+        _plant(
+            tmp_path,
+            {
+                "capture": prices.PRICE_CATALOGUE_CAPTURE,
+                "providers": {
+                    "anthropic": {"claude-opus-5-6": {}},
+                    "openrouter": {"deepseek/deepseek-v4.1-flash-1214": {}},
+                },
+            },
+        )
+        listed = prices.models_dev_listed_ids(cache_dir=tmp_path)
+        assert listed["anthropic"] == frozenset({"claude-opus-5-6"})
+        assert listed["openrouter"] == frozenset({"deepseek/deepseek-v4.1-flash-1214"})
+        assert prices.models_dev_catalogue_ids("anthropic", listed=listed) == frozenset(
+            {"claude-opus-5-6"}
+        )
+        # A stale capture is not rewritten or refetched from Guard's read path.
+        stale = {"capture": prices.PRICE_CATALOGUE_CAPTURE - 1, "providers": {"anthropic": {}}}
+        _plant(tmp_path, stale)
+        before = (tmp_path / f"{PRICE_CATALOGUE_KEY}.json").stat().st_mtime_ns
+        assert prices.models_dev_listed_ids(cache_dir=tmp_path) == {}
+        assert (tmp_path / f"{PRICE_CATALOGUE_KEY}.json").stat().st_mtime_ns == before
+    assert recorder.calls == []
+
+
 def test_models_dev_providers_reads_disk_only_and_never_fetches(tmp_path) -> None:
     """The picker's bulk read: whatever is on disk, at any age, no request."""
     recorder = _Canned([])

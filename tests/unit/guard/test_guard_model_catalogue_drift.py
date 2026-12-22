@@ -1,14 +1,16 @@
 """Guard's ``model_id`` allowlist must keep up with the models the product ships.
 
-Guard uploads a ``model_id`` only when it matches a reviewed public catalogue
-entry (``ingest.canonical_observability_model``); anything else is dropped so the
-dashboard row reads ``<provider>/unknown`` rather than echoing a private
-deployment name, fine-tune id or endpoint. That privacy rule is deliberate and
-stays. The failure this file pins is the OTHER direction: a real, public model
-the product itself already knows about being dropped because nobody extended the
-allowlist when the model shipped (measured on 2026-12-08: ~9% of Guard sessions
-reached the dashboard as ``<provider>/unknown``, led by ``claude-fable-5-1`` and
-``claude-fable-5-2``, which together were ~14% of the operator's 14-day cost).
+Guard uploads a ``model_id`` only when it matches a public catalogue entry
+(``ingest.canonical_observability_model``): the shipped registry, the reviewed
+supplement, or the public models.dev listing already cached for pricing. Anything
+else is dropped so the dashboard row reads ``<provider>/unknown`` rather than
+echoing a private deployment name, fine-tune id or endpoint. That privacy rule
+is deliberate and stays. The failure this file pins is the OTHER direction: a
+real, public model the product already knows about being dropped because nobody
+extended the allowlist when the model shipped (measured on 2026-12-08: ~9% of
+Guard sessions reached the dashboard as ``<provider>/unknown``, led by
+``claude-fable-5-1`` and ``claude-fable-5-2``, which together were ~14% of the
+operator's 14-day cost).
 
 Two halves:
 
@@ -28,6 +30,13 @@ from local_operator.guard import activity as act
 from local_operator.guard import decisions as gd
 from local_operator.guard import ingest
 from local_operator.model import defaults, registry
+
+
+@pytest.fixture(autouse=True)
+def _no_models_dev_listing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep static-catalogue tests hermetic from the host's public listing cache."""
+
+    monkeypatch.setattr(ingest, "_listed_model_ids_by_provider", lambda: {})
 
 
 @pytest.mark.parametrize(
@@ -95,21 +104,13 @@ def test_gateway_namespaced_spellings_resolve_to_the_catalogue_id(raw: str, cano
         "anthropic/gpt-6.2-sol",
         "acme/gpt-6.2-sol",
         "OpenAI/gpt-6.2-sol",
-        # Ids with no reviewed public catalogue entry, decided per id in the PR.
-        "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-v4.1-flash-1017",
+        # Private/unlisted ids remain withheld even though public listing ids are
+        # accepted (covered separately below).
         "moonshotai/kimi-k2",
-        "amazon/ergo-1.0",
         "global.amazon.ergo-1.0",
         "global.openai.gpt-6.1-terra",
         "mock-test",
-        # Router aliases name no model at all.
         "auto",
-        "openrouter/auto",
-        # ``gpt-5.4`` is deliberately uploaded WITHOUT a model id by
-        # ``test_guard_q1q4_insights``; the registry has no row for it, so it stays out.
-        "gpt-5.4",
-        "openai/gpt-5.4",
         # Non-strings and the empty id.
         "",
         None,
@@ -227,6 +228,50 @@ def test_gpt_6_3_astra_neighbours_stay_withheld(raw: str) -> None:
     # ...and the whole producer path, so a gate-stage drop cannot mask a grammar one.
     assert _uploaded_trace_model(raw) is None
     assert _uploaded_decision_model(raw) is None
+
+
+def test_public_models_dev_listing_ids_reach_both_upload_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New public models must not wait for a release to stop showing as unknown.
+
+    models.dev is already refreshed on disk for pricing; Guard reads the same
+    public projection. Vendor namespaces resolve to their public catalogue ids,
+    while aggregator-only ids stay exactly as their public listing spells them.
+    Private/unlisted strings still fail closed.
+    """
+
+    listed = {
+        "anthropic": frozenset({"claude-opus-5-6", "claude-sonnet-5-6"}),
+        "mistral": frozenset({"mistral-5-flash"}),
+        "openai": frozenset({"gpt-5.4"}),
+        "openrouter": frozenset(
+            {
+                "deepseek/deepseek-v4.1-flash-1214",
+                "mistralai/mistral-5-flash",
+                "openrouter/auto",
+            }
+        ),
+    }
+    monkeypatch.setattr(ingest, "_listed_model_ids_by_provider", lambda: listed)
+    cases = {
+        "claude-opus-5-6": "claude-opus-5-6",
+        "anthropic/claude-opus-5-6": "claude-opus-5-6",
+        "anthropic/claude-opus-5.6": "claude-opus-5-6",
+        "claude-sonnet-5-6": "claude-sonnet-5-6",
+        "mistralai/mistral-5-flash": "mistral-5-flash",
+        "gpt-5.4": "gpt-5.4",
+        "deepseek/deepseek-v4.1-flash-1214": "deepseek/deepseek-v4.1-flash-1214",
+        "openrouter/auto": "openrouter/auto",
+    }
+    for raw, canonical in cases.items():
+        assert ingest.canonical_observability_model(raw) == canonical, raw
+        assert _uploaded_trace_model(raw) == canonical, raw
+        assert _uploaded_decision_model(raw) == canonical, raw
+    # A populated public catalogue does not turn Guard into a free-text channel.
+    for raw in (None, "", "Unregistered-Private-Model", "acme/gpt-6.2-sol"):
+        assert ingest.canonical_observability_model(raw) is None, raw
+        assert _uploaded_trace_model(raw) is None, raw
 
 
 #: Product-known ids Guard deliberately does NOT upload, each with the reason.
