@@ -323,3 +323,8 @@ def test_a_drive_rooted_path_may_start_with_a_one_letter_folder(windows: wh.Fake
     assert script("\\Users\\me") == "rm -rf -- /d/Users/me"
     assert script("/d/a/x", powershell=True) == "rm -rf -- /d/a/x"
     assert script("/c/Users/me", powershell=True) == "rm -rf -- /d/c/Users/me /c/Users/me"
+
+
+def test_native_script_files_rank_as_bash_ones_do(windows: wh.FakeWindows) -> None:
+    want = {command: rank for command, (_bash_twin, rank) in wh.NATIVE_SCRIPTS.items()}
+    assert {command: wh.verdict(command, HOME).risk.name for command in want} == want

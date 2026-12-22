@@ -9,6 +9,7 @@ import pytest
 
 from local_operator.guardrails import classify, native_shell
 from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+from tests.unit.guardrails.windows_host import NATIVE_SCRIPTS
 
 ME, OTHER = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
 
@@ -69,11 +70,13 @@ PROTECTED = [
     "bash -c 'cmd /c \"rd /s /q {S}\"'",
     "pwsh <<'EOF'\nRemove-Item -Recurse {S}\nEOF",
     "timeout 5 cmd /c 'rd /s /q {S}'",
+    'cmd /c "build.bat & rd /s /q {S}"',
+    "pwsh -c './x.ps1; Remove-Item -Recurse {S}'",
+    "powershell -File x.ps1 > {S}/config.yml",
 ]
 UNRESOLVED = [
     'cmd /c "for /d %i in (*) do rd /s /q %i"',
     'cmd /c "rd /s /q %USERPROFILE%/x"',
-    "cmd /c build.bat",
     'cmd /c "D: & rd /s /q x"',
     "pwsh -c 'Get-ChildItem x | Remove-Item -Recurse'",
     "pwsh -c 'Remove-Item $env:TEMP/x -Recurse'",
@@ -81,8 +84,6 @@ UNRESOLVED = [
     'pwsh -c "rm $(some-tool)"',
     "pwsh -c 'Set-Content $out x'",
     "pwsh -EncodedCommand ZQBjAGgAbwA=",
-    "powershell -File clean.ps1",
-    "pwsh -c './clean.ps1'",
     "pwsh -c '\"rm x\" | iex'",
     "pwsh -c 'Start-Process cmd \"/c del x\"'",
     "pwsh -c '[IO.Directory]::Delete(\"x\", $true)'",
@@ -111,6 +112,12 @@ ORDINARY = [
 @pytest.mark.parametrize("command", PROTECTED)
 def test_a_native_shell_cannot_hide_a_protected_path(home: str, command: str) -> None:
     assert _rank(command, home) == "CRITICAL"
+
+
+@pytest.mark.parametrize("command", sorted(NATIVE_SCRIPTS))
+def test_a_script_file_ranks_as_a_bash_one_does(home: str, command: str) -> None:
+    bash, rank = NATIVE_SCRIPTS[command]
+    assert (_rank(command, home), _rank(bash, home)) == (rank, rank)
 
 
 @pytest.mark.parametrize("command", UNRESOLVED)

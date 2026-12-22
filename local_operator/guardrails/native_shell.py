@@ -13,7 +13,7 @@ Everything else in the text is dropped, which leaves its verdict as it was.
 FAILING CLOSED. An operand only the native shell can work out (a variable, a
 sub-expression, pipeline input) becomes a substitution bash cannot resolve
 either, which the resolver already ranks HIGH. Text that cannot be read at all
-(``-EncodedCommand``, a script file, an unclosed quote) sets
+(``-EncodedCommand``, an unclosed quote) sets
 :attr:`Translation.unresolved`.
 
 NOT MODELLED, and so ranked as before: other programs run through a native shell
@@ -58,7 +58,7 @@ _DOTNET_DELETE_RE = re.compile(r"(?:::|\.)delete\w*\s*\(", re.IGNORECASE)
 _RUNS_TEXT = frozenset({"iex", "invoke-expression", "start-process", "saps", "start", "forfiles"})
 #: ``if exist X rd X``, ``for … do del %i``: the verb is not the first word.
 _CMD_PREFIXES = frozenset({"if", "else", "for", "do", "call", "start"})
-_SCRIPT_SUFFIXES = (".ps1", ".bat", ".cmd")
+_BATCH = (".bat", ".cmd")
 
 #: Remove-Item and friends: parameters whose value is a path. PowerShell accepts
 #: any unambiguous prefix (``-Dest``, ``-Lit``).
@@ -289,6 +289,7 @@ def _translate(
     if not powershell and names and names[0] in _CMD_PREFIXES:
         # A verb before a shell: ``if exist C:\x\bash.exe del y`` runs ``del``.
         hits = [k for known in (verbs, _ALL_SHELLS) for k, n in enumerate(names) if n in known]
+        hits += [k for k, n in enumerate(names) if n.endswith(_BATCH)]
         start = hits[0] if hits else 0
     if not words or words[start].opaque:
         return lines, ""
@@ -298,8 +299,10 @@ def _translate(
             return lines, f"{name} inside a native shell runs text that deletes (not resolved)"
         nested = (_UNREADABLE if w.opaque else shlex.quote(w.text) for w in args)
         return [*lines, " ".join((name, *nested))], ""
-    if name.endswith(_SCRIPT_SUFFIXES):
-        return lines, "a native shell runs a script file (not read)"
+    if name.endswith(".ps1" if powershell else _BATCH):
+        # Runs in this very shell and may change its directory, as a script
+        # bash ``source``s may. PowerShell runs a batch file in a child instead.
+        return [*lines, f". {_bash_words(words[start], powershell, drive)[0]}"], ""
     if name in _RUNS_TEXT and deletes:
         return lines, f"{name} runs text that deletes (not resolved)"
     verb = verbs.get(name)
@@ -411,7 +414,14 @@ def command_text(shell: str, args: Sequence[str]) -> CommandText:
         if "encodedcommand".startswith(name) or name == "ec":
             return CommandText("", start_in, f"{shell} -EncodedCommand (not decoded)")
         if "file".startswith(name):
-            return CommandText("", start_in, f"{shell} runs a script file (not read)")
+            script = args[i + 1 :]
+            if script[:1] == ["-"]:
+                return CommandText(None, start_in)
+            # As for ``bash x.sh``: a script this command does not show matters
+            # only when the command names a delete itself.
+            deletes = DELETE_WORD_RE.search(" ".join(script)) is not None
+            reason = f"{shell} runs a script file named as a delete (not read)" if deletes else ""
+            return CommandText("", start_in, reason)
         takes_value = not (name.startswith("no") or name in _PS_SWITCHES)
         if takes_value and i + 1 < len(args) and not args[i + 1].startswith("-"):
             i += 1

@@ -187,3 +187,23 @@ def test_the_real_native_shell_deletes_what_guard_ranked(home: str, shell: str) 
         if target.exists():
             survivors.append((spelling, ran.stdout[-200:], ran.stderr[-300:]))
     assert not survivors
+
+
+def test_native_script_files_rank_as_bash_ones_do(home: str) -> None:
+    want = {command: rank for command, (_bash_twin, rank) in wh.NATIVE_SCRIPTS.items()}
+    assert {command: wh.verdict(command, home).risk.name for command in want} == want
+
+
+def test_which_scripts_move_the_shell_that_runs_them(home: str) -> None:
+    """Why a relative delete after ``./x.ps1`` is HIGH and after ``./x.bat`` is not."""
+    proj = Path(home, "work", "proj")
+    (proj / "move.ps1").write_text("Set-Location src")
+    (proj / "move.bat").write_text("@cd src")
+
+    def moved(command: str) -> bool:
+        return _bash(command, home).stdout.strip().splitlines()[-1].endswith("src")
+
+    policy = "powershell -NoProfile -ExecutionPolicy Bypass -Command"
+    assert moved(f"{policy} './move.ps1; (Get-Location).Path'")
+    assert not moved(f"{policy} './move.bat; (Get-Location).Path'")
+    assert moved("cmd //c 'call move.bat & cd'")

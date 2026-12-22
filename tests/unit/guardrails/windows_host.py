@@ -284,6 +284,31 @@ NATIVE_SPELLINGS = {
     "dot-dot": lambda home, tail: home + "\\work\\.." + tail.replace("/", "\\"),
     "drive-rooted": lambda home, tail: home[2:] + tail.replace("/", "\\"),
 }
+#: Script files run by the native shells -> what the ``bash x.sh`` or ``source x.sh``
+#: with the same effect ranks. Guard reads neither, so alone they are ordinary work.
+NATIVE_SCRIPTS = {
+    "powershell -File x.ps1": ("bash x.sh", "LOW"),
+    "powershell -NoProfile -ExecutionPolicy Bypass -File ./x.ps1 -C Release": (
+        "bash x.sh a",
+        "LOW",
+    ),
+    "powershell ./x.ps1": ("source x.sh", "LOW"),
+    "pwsh -c './x.ps1 -Force'": ("source x.sh", "LOW"),
+    "pwsh -c '& ./x.ps1'": ("source x.sh", "LOW"),
+    "cmd //c build.bat": ("source x.sh", "LOW"),
+    "cmd //c '.\\build.cmd release'": ("source x.sh a", "LOW"),
+    "cmd //c 'call build.bat && echo ok'": ("source x.sh && echo ok", "LOW"),
+    "./build.cmd": ("./x.sh", "LOW"),
+    "echo hi > x.ps1; powershell -File x.ps1": ("echo hi > x.sh; bash x.sh", "LOW"),
+    "pwsh -c 'Remove-Item a.txt; ./x.ps1'": ("rm a.txt; source x.sh", "LOW"),
+    "pwsh -c './x.bat; Remove-Item a.txt'": ("bash x.sh; rm a.txt", "LOW"),
+    # Named as a delete, like ``bash rm.sh``.
+    "powershell -File rm.ps1": ("bash rm.sh", "HIGH"),
+    # The script may have changed the directory a later relative name is under.
+    "pwsh -c './x.ps1; Remove-Item a.txt'": ("source x.sh; rm a.txt", "HIGH"),
+    "cmd //c 'call build.bat & del a.txt'": ("source x.sh; rm a.txt", "HIGH"),
+    "echo 'rm -r x' | pwsh -File -": ("echo 'rm -r x' | bash /dev/stdin", "HIGH"),
+}
 #: Overwrites written for the native shells.
 NATIVE_WRITES = (
     "cmd //c 'echo x > {0}'",
