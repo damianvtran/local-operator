@@ -711,9 +711,15 @@ def rooted(text: str, cwd: str | None) -> str:
     """``text`` with the drive of ``cwd`` put before a lone leading backslash.
 
     ``\\a\\x`` starts at the root of the CURRENT drive, for bash's own programs too,
-    and :func:`internal` can only guess which one that is.
+    and :func:`internal` can only guess which one that is. ``\\??\\C:\\x`` is
+    not a root-level name but the NT prefix :func:`internal` reads itself.
     """
-    if _HOST is None or not text.startswith("\\") or text[1:2] in ("\\", "/"):
+    if (
+        _HOST is None
+        or not text.startswith("\\")
+        or text[1:2] in ("\\", "/")
+        or text.startswith(_NT_PREFIX)
+    ):
         return text
     drive = _MOUNT_RE.match(_HOST.internal(cwd)) if cwd else None
     return text if drive is None else f"{drive.group(1)}:{text}"

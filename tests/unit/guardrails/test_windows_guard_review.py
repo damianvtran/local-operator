@@ -276,6 +276,72 @@ def test_a_climb_stops_at_the_root_of_the_drive(windows: wh.FakeWindows) -> None
     assert _rank('cmd //c "rd /s /q ..\\other"') == "LOW"
 
 
+def test_a_climb_past_the_root_stays_at_the_root(windows: wh.FakeWindows) -> None:
+    """Two ``..`` past a drive is that drive's root, as ``ntpath.normpath`` says."""
+    for text in (
+        "C:\\..\\..\\Users\\me\\.local-operator",
+        "C:\\..\\..\\..\\Users\\me\\.local-operator",
+        "C:\\..\\.\\..\\Users\\me\\.local-operator",
+        "C:/../../Users/me/.local-operator",
+        "c:\\..\\..\\users\\me\\.local-operator",
+    ):
+        for shell in ('cmd //c "rd /s /q {0}"', "powershell -c 'Remove-Item -Recurse -Force {0}'"):
+            assert _rank(shell.format(text)) == "CRITICAL", text
+    # A word rooted at a drive needs no working folder to clamp its ``..``.
+    env = {"HOME": wh.HOME, "USERPROFILE": wh.HOME, "LOCAL_OPERATOR_CONFIG_DIR": wh.STATE}
+    for cwd in (None, "C:\\Users\\me\\work\\proj"):
+        verdict = classify.classify_bash(
+            'cmd //c "rd /s /q C:\\..\\..\\Users\\me\\.local-operator"',
+            cwd=cwd,
+            env=env,
+            scratchpad=None,
+            session_id=wh.SID,
+        )
+        assert verdict.risk.name == "CRITICAL", cwd
+
+
+def test_a_cd_to_the_root_of_another_drive_reaches_that_root(
+    windows: wh.FakeWindows,
+) -> None:
+    """``cd \\`` in ``cmd`` is D:'s root from a folder on D:, not the root of C:."""
+    wh.populate(Path(windows.disk("D:\\Users\\me")))
+    Path(windows.disk("D:\\work\\proj")).mkdir(parents=True, exist_ok=True)
+    cwd = "D:\\work\\proj"
+    env = {"HOME": wh.HOME, "USERPROFILE": wh.HOME, "LOCAL_OPERATOR_CONFIG_DIR": wh.STATE}
+    for command in ('cmd //c "cd \\ & rd /s /q ."', 'cmd //c "cd \\ & del /s /q *"'):
+        verdict = classify.classify_bash(
+            command, cwd=cwd, env=env, scratchpad=None, session_id=wh.SID
+        )
+        assert verdict.risk.name == "CRITICAL", command
+    d_env = {
+        "HOME": "D:\\Users\\me",
+        "USERPROFILE": "D:\\Users\\me",
+        "LOCAL_OPERATOR_CONFIG_DIR": "D:\\Users\\me\\.local-operator",
+    }
+    verdict = classify.classify_bash(
+        'cmd //c "cd \\Users\\me & rd /s /q .ssh"',
+        cwd=cwd,
+        env=d_env,
+        scratchpad=None,
+        session_id=wh.SID,
+    )
+    assert verdict.risk.name == "CRITICAL"
+    # Ordinary work on that drive stays ordinary.
+    verdict = classify.classify_bash(
+        'cmd //c "cd \\ & rd /s /q scratch"', cwd=cwd, env=env, scratchpad=None, session_id=wh.SID
+    )
+    assert verdict.risk.name == "LOW"
+
+
+def test_an_xcopy_into_a_credential_folder_matches_cp_on_macos(
+    windows: wh.FakeWindows,
+) -> None:
+    """``cp -r conf ~/.ssh`` is LOW on macOS; the file and state targets are not."""
+    assert _rank("xcopy //E //I //Y conf 'C:\\Users\\me\\.ssh'") == "LOW"
+    assert _rank("xcopy //E //I //Y conf 'C:\\Users\\me\\.ssh\\id_x'") == "HIGH"
+    assert _rank("xcopy //E //I //Y conf 'C:\\Users\\me\\.local-operator'") == "CRITICAL"
+
+
 def test_a_delete_nobody_can_list_says_so(windows: wh.FakeWindows) -> None:
     del windows
     verdict = wh.verdict("powershell -c 'gci *.log | Remove-Item'", wh.HOME)

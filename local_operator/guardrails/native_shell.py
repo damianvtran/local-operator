@@ -91,7 +91,7 @@ _PS_PRINTS_RE = re.compile(
     r"write-(?:host|output|verbose|warning|error|debug|information|progress)|echo|write"
 )
 #: Programs that run their arguments as more shell text.
-_RUNS_TEXT = frozenset({"iex", "invoke-expression", "start-process", "saps", "start", "forfiles"})
+_RUNS_TEXT = frozenset({"iex", "invoke-expression", "start-process", "saps", "start"})
 #: ``if exist X rd X``, ``for … do del %i``: the verb is not the first word.
 _CMD_PREFIXES = frozenset({"if", "else", "for", "do", "call", "start"})
 _BATCH = (".bat", ".cmd")
@@ -363,12 +363,12 @@ def _at_drive_root(text: str, at: _Place) -> list[str]:
     Both readings when ``..`` follows a name, because the walk that ranks them
     follows a link there and Windows does not.
     """
-    if not at.drive or ".." not in text.split("/"):
+    if ".." not in text.split("/"):
         return [text]
     rooted = re.match(r"(?:[A-Za-z]:|/[a-z](?=/)|//[^/]+/[^/]+)(?=/)", text)
     if rooted is not None:
         anchor, names = rooted[0], text[rooted.end() :].split("/")
-    elif re.match(r"[/~]|[A-Za-z]:", text) or at.folder is None:
+    elif not at.drive or re.match(r"[/~]|[A-Za-z]:", text) or at.folder is None:
         return [text]
     else:
         anchor, names = at.drive, [*at.folder.split("/")[2:], *text.split("/")]
@@ -393,7 +393,11 @@ def _bash_words(word: _Word, powershell: bool, at: _Place) -> list[str]:
         return []
     if word.opaque:
         return [_UNREADABLE]
-    text = word.text.replace("\\", "/")
+    # ``\??\C:\x`` is the NT namespace prefix, which :func:`hostpath.internal`
+    # reads only with two backslashes; one slash past the separator is a drive-
+    # rooted name.
+    raw = re.sub(r"^\\\?\?\\", lambda _m: "\\\\?\\", word.text)
+    text = raw.replace("\\", "/")
     if powershell:
         text = re.sub(r"^.*?filesystem::", "", text, flags=re.IGNORECASE)
     else:
@@ -527,6 +531,40 @@ def _is_path(word: _Word) -> bool:
     return re.search(r"[\\/~]|\.[A-Za-z]", word.text) is not None
 
 
+#: The names ``forfiles`` fills in, one per file the mask matched.
+_FORFILES_NAME_RE = re.compile(r"@(?:file|fname|ext|path|relpath|isdir|fsize|fdate|ftime)\b", re.I)
+
+
+def _forfiles(args: Sequence[_Word], at: _Place, deletes: bool) -> Translation:
+    """The command text a ``forfiles`` callback runs for each file it matches.
+
+    ``@path`` and the other names stand for the file being visited, which is not
+    known until the command runs. They become variables neither native shell can
+    read, so a callback that deletes, moves or overwrites takes the same rating
+    as that text written directly (review round 3, MAJOR 1).
+    """
+    for k, word in enumerate(args):
+        if word.quoted:
+            continue
+        # ``/c/Users/me`` is the drive mount in Guard's spelling, not a switch of
+        # the kind followed by a separator; ``/c:`` and ``-c"…"`` are switches.
+        flag = re.fullmatch(r"[-/]{1,2}c(?::?((?!/).*))?", word.text, re.I | re.S)
+        if flag is None:
+            continue
+        if flag[1]:
+            callback = word._replace(text=flag[1])
+        elif k + 1 < len(args):
+            callback = args[k + 1]
+        else:
+            return Translation()
+        if callback.opaque:
+            reason = "forfiles runs text that deletes (not resolved)" if deletes else ""
+            return Translation(unresolved=reason)
+        text = _FORFILES_NAME_RE.sub(lambda m: f"%{m[0][1:]}%", callback.text)
+        return _script(text, False, at)
+    return Translation()
+
+
 def _recursive_delete(word: _Word, at: _Place) -> list[str]:
     """``del /s DIR\\PATTERN``: every matching file below ``DIR``."""
     if word.opaque:
@@ -589,6 +627,9 @@ def _translate(
         # Runs in this very shell and may change its directory, as a script
         # bash ``source``s may. PowerShell runs a batch file in a child instead.
         return [*lines, f". {_bash_words(words[start], powershell, at)[0]}"], ""
+    if name == "forfiles":
+        run = _forfiles(args, at, deletes)
+        return [*lines, *([run.script] if run.script else [])], run.unresolved
     if name in _RUNS_TEXT:
         # Text held in a variable, or piped in, was written elsewhere in the command.
         named_here = DELETE_WORD_RE.search(" ".join(w.text for w in args)) is not None
@@ -649,7 +690,7 @@ def _translate(
         if verb == _CD and args:
             # ``cmd`` takes the rest of the line, blanks included, as one name.
             args = [_Word(" ".join(w.text for w in args), any(w.opaque for w in args))]
-            target = hostpath.internal(args[0].text)
+            target = hostpath.internal(hostpath.rooted(args[0].text, at.folder or at.drive))
             moves_drive = any(w.text.lower() in ("/d", "//d") for w in switches)
             if at.drive and not moves_drive and re.match(r"/[a-z]/", target):
                 if not target.startswith(at.drive + "/"):

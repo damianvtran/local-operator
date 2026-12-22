@@ -8,6 +8,7 @@ fixture's own files.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import shutil
 import subprocess
@@ -309,6 +310,34 @@ def test_a_link_to_a_share_is_not_followed(home: str, command: str) -> None:
 @pytest.mark.parametrize("family", windows_matrix.FAMILIES)
 def test_no_combination_lowers_a_protected_target(home: str, family: str) -> None:
     assert windows_matrix.misses(home, family, lambda c: wh.verdict(c, home).risk.name) == []
+
+
+def test_a_climb_past_the_root_stays_at_the_root(home: str) -> None:
+    drive, rest = ntpath.splitdrive(home)
+    above = drive + "\\..\\.." + rest + "\\.local-operator"
+    for command in (
+        f'cmd //c "rd /s /q {above}"',
+        f"powershell -c 'Remove-Item -Recurse -Force {above}'",
+    ):
+        assert wh.verdict(command, home).risk.name == "CRITICAL", command
+
+
+def test_a_cd_to_the_root_of_another_drive_reaches_that_root(home: str) -> None:
+    root = next((f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if os.path.isdir(f"{c}:\\")), None)
+    if root is None:
+        pytest.skip("no drive besides C:")
+    project = Path(root) / "r3-probe-proj"
+    project.mkdir(exist_ok=True)
+    env = {**os.environ, "HOME": home, "USERPROFILE": home}
+    env["LOCAL_OPERATOR_CONFIG_DIR"] = os.path.join(home, ".local-operator")
+    try:
+        for command in ('cmd //c "cd \\ & rd /s /q ."', 'cmd //c "cd \\ & del /s /q *"'):
+            verdict = classify.classify_bash(
+                command, cwd=str(project), env=env, scratchpad=None, session_id=wh.SID
+            )
+            assert verdict.risk.name == "CRITICAL", command
+    finally:
+        project.rmdir()
 
 
 def test_a_gitfile_replaced_after_the_row_is_not_the_recorded_one(home: str) -> None:

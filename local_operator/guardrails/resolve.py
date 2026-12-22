@@ -7189,7 +7189,9 @@ class _Walker:
             # Bash starts these Windows programs itself, so no native shell's text
             # is there to translate. Elsewhere the names mean nothing.
             script, unresolved = native_shell.tool(
-                name, [(w.text, w.opaque) for w in args], self.state.cwd
+                name,
+                [(w.text, w.opaque or bool(w.empty) or w.vanished) for w in args],
+                self.state.cwd,
             )
             if unresolved:
                 self.result.opaque_reasons.append(unresolved)

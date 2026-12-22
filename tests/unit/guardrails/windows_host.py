@@ -454,6 +454,19 @@ REVIEWED = {
     "powershell -c 'iex \"rm x\"'": "HIGH",
     "powershell -c 'Set-Content @p'": "HIGH",
     "powershell -c 'Write-Output x > {H}\\.local-operator\\config.yml'": "CRITICAL",
+    # Round 3. Callbacks run as commands; a path held in a variable is unknown.
+    'forfiles -p "{H}\\.ssh" -c "cmd /c echo x > @path"': "HIGH",
+    'forfiles -p "{H}\\.ssh" -c "cmd /c copy /y nul @path"': "HIGH",
+    'forfiles -p "{H}\\.ssh" -c "cmd /c move @path {H}\\work\\proj"': "HIGH",
+    'forfiles -p "{H}\\.ssh" -c "cmd /c del @path"': "HIGH",
+    'forfiles //p logs //m "*.log" //d -7 //c "cmd /c echo @file"': "LOW",
+    'robocopy empty "$TARGET" //MIR': "HIGH",
+    'robocopy "$SRC" "$TARGET" //MIR': "HIGH",
+    'xcopy a.txt "$TARGET"': "HIGH",
+    # The NT namespace prefix is a drive, not a folder named ``??`` on the cwd's drive.
+    "cd '\\??\\{H}' && rm -rf .ssh": "CRITICAL",
+    "rm -rf '\\??\\{H}\\.ssh'": "CRITICAL",
+    'cmd //c "cd \\??\\{H} & rd /s /q .ssh"': "CRITICAL",
 }
 
 #: Everyday Windows development, run in a project. Each must stay LOW.
