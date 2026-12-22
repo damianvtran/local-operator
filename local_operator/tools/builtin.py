@@ -16369,9 +16369,9 @@ def _rg_binary() -> str | None:
     """Absolute ripgrep path when usable, else None (cached)."""
     global _RG_PATH, _RG_RESOLVED
     if not _RG_RESOLVED:
-        import shutil
+        from local_operator import procstate
 
-        _RG_PATH = shutil.which("rg")
+        _RG_PATH = procstate.program_on_path("rg")
         _RG_RESOLVED = True
     return _RG_PATH
 

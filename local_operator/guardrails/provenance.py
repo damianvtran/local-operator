@@ -72,6 +72,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
+from local_operator import procstate
 from local_operator.guardrails import git_launcher, spawned
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
@@ -6019,6 +6020,20 @@ def _glab_repo_arg(repo: str) -> str:
     return repo if "://" in repo else f"https://gitlab.com/{repo}"
 
 
+def _forge_cli(name: str) -> str:
+    """What to start for ``gh``/``glab``: on Windows its full path from ``PATH``.
+
+    Windows would take a bare name from the current folder first
+    (:func:`local_operator.procstate.program_on_path`).
+    """
+    if sys.platform != "win32":
+        return name
+    found = procstate.program_on_path(name)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "not on PATH", name)
+    return found
+
+
 def _forge_cli_env(cli: str = "gh", **overrides: str) -> dict[str, str]:
     """The environment for one ``gh``/``glab`` child: ours, plus the session's forge token.
 
@@ -6211,7 +6226,7 @@ def _gh_open_prs(repo: str, branch: str) -> list[int] | None:
     try:
         proc = subprocess.run(
             [
-                "gh",
+                _forge_cli("gh"),
                 "pr",
                 "list",
                 "--repo",
@@ -6252,7 +6267,7 @@ def _glab_open_mrs(repo: str, branch: str) -> list[int] | None:
     try:
         proc = subprocess.run(
             [
-                "glab",
+                _forge_cli("glab"),
                 "mr",
                 "list",
                 "--repo",
@@ -6295,8 +6310,7 @@ def _gh_prs(repo: str, branch: str) -> list[ForgeChange] | None:
     --state all --limit 10`` on damianvtran/local-operator). Tests replace it.
     """
     env = _forge_cli_env("gh", GH_PROMPT_DISABLED="1")
-    argv = [
-        "gh",
+    args = [
         "pr",
         "list",
         "--repo",
@@ -6312,7 +6326,12 @@ def _gh_prs(repo: str, branch: str) -> list[ForgeChange] | None:
     ]
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, env=env, check=False
+            [_forge_cli("gh"), *args],
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT_S,
+            env=env,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -6350,8 +6369,7 @@ def _glab_mrs(repo: str, branch: str) -> list[ForgeChange] | None:
     GitLab's open state is ``opened``; it is normalised to ``open`` here.
     """
     env = _forge_cli_env("glab", GLAB_NO_PROMPT="1")
-    argv = [
-        "glab",
+    args = [
         "mr",
         "list",
         "--repo",
@@ -6366,7 +6384,12 @@ def _glab_mrs(repo: str, branch: str) -> list[ForgeChange] | None:
     ]
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, env=env, check=False
+            [_forge_cli("glab"), *args],
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT_S,
+            env=env,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

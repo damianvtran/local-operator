@@ -25,10 +25,14 @@ HOW IT DECIDES
 - **Failing closed:** a repository whose settings cannot be read or overridden
   raises :class:`GitUnreadable`. It is an ``OSError`` so that callers, which all
   read "git did not start" as "unknown", need no second path.
+- **Which git:** the first one in ``PATH``'s absolute folders, started by its full
+  path (:func:`_git_program`), never one lying in the folder being read.
 """
 
 from __future__ import annotations
 
+import errno
+import functools
 import os
 import shutil
 import subprocess
@@ -148,6 +152,46 @@ def askpass_false() -> str:
     return shutil.which("false", path="/usr/bin:/bin") or ""
 
 
+@functools.lru_cache(maxsize=8)
+def _git_programs(path: str) -> tuple[str, ...]:
+    """Every git in ``path``'s absolute folders, in order.
+
+    Same rule as :func:`local_operator.procstate.program_on_path`: Windows, and
+    ``shutil.which`` there, look for a bare name in the current folder before ``PATH``,
+    so each folder is asked by name and relative entries are skipped. Kept separate
+    because the ``PATH`` is the caller's here, and one match is not enough.
+    """
+    folders = (folder.strip('"') for folder in path.split(os.pathsep))
+    found = (shutil.which(os.path.join(f, "git")) for f in folders if os.path.isabs(f))
+    return tuple(dict.fromkeys(program for program in found if program))
+
+
+def _git_program(env: Mapping[str, str], reading: Sequence[str]) -> str:
+    """The full path of the git to start for a read in the folders ``reading``.
+
+    The search is cached per ``PATH`` value. Nothing cached is trusted: the program
+    must still be there, and is weighed against this call's folders every time.
+    """
+    path = env.get("PATH", os.defpath)
+    avoid = {os.path.normcase(os.path.realpath(folder)) for folder in reading}
+    for _ in range(2):
+        for program in _git_programs(path):
+            folder = os.path.normcase(os.path.realpath(os.path.dirname(program)))
+            if folder not in avoid and os.access(program, os.X_OK):
+                return program
+        _git_programs.cache_clear()  # moved by an upgrade, or installed since
+    raise GitUnreadable(errno.ENOENT, "no git on PATH")
+
+
+def _directory(options: Sequence[str], cwd: str | None) -> str:
+    """Where git ends up for ``-C`` options given in ``cwd``."""
+    where = cwd or os.curdir
+    for option, value in zip(options, options[1:], strict=False):
+        if option == "-C":
+            where = os.path.join(where, value)
+    return where
+
+
 def _environment(
     base: Mapping[str, str] | None, *, remote: bool, keep_location: bool
 ) -> dict[str, str]:
@@ -218,6 +262,7 @@ def _settings_args(settings: Sequence[str]) -> list[str]:
 class _Repository(NamedTuple):
     """Where a settings read runs: the same place as the command it precedes."""
 
+    program: str
     options: Sequence[str]
     cwd: str | None
     env: Mapping[str, str]
@@ -226,7 +271,7 @@ class _Repository(NamedTuple):
     def read(self, *args: str) -> tuple[int, str]:
         try:
             done = subprocess.run(
-                ["git", *_settings_args(_SETTINGS), *self.options, *args],
+                [self.program, *_settings_args(_SETTINGS), *self.options, *args],
                 cwd=self.cwd,
                 env=dict(self.env),
                 stdin=subprocess.DEVNULL,
@@ -267,15 +312,12 @@ class _Repository(NamedTuple):
         code, out = self.read("ls-files", "--stage", "-z", "--", ":/")
         if code != 0:
             return []  # no repository or no index here: the command itself will say so
-        base = self.cwd or ""
-        for option, value in zip(self.options, self.options[1:], strict=False):
-            if option == "-C":
-                base = os.path.join(base, value)
+        base = _directory(self.options, self.cwd)
         env = {k: v for k, v in self.env.items() if k not in _LOCATION_VARS}
         entries = (row.partition("\t") for row in out.split("\0") if row.startswith("160000 "))
         paths = dict.fromkeys(os.path.join(base, path) for _, _, path in entries)
         return [
-            _Repository(("-C", path), None, env, self.timeout)
+            self._replace(options=("-C", path), cwd=None, env=env)
             for path in paths
             if os.path.lexists(os.path.join(path, ".git"))
         ]
@@ -352,16 +394,17 @@ def prepare(
     options, subcommand, rest = _split(args)
     remote = subcommand in _REMOTE_COMMANDS
     env = _environment(base, remote=remote, keep_location=keep_location)
+    program = _git_program(env, [os.curdir, _directory(options, cwd)])
     settings = [*_SETTINGS, *(_REMOTE_SETTINGS if remote else ())]
     if _uses_drivers(subcommand, rest):
         # ``worktree remove`` compares the files of the tree it names.
         named = ["-C", rest[-1]] if subcommand == "worktree" else []
         settings += _driver_settings(
-            _Repository([*options, *named], cwd, env, timeout),
+            _Repository(program, [*options, *named], cwd, env, timeout),
             submodules=_enters_submodules(subcommand, rest),
         )
     # The caller's own ``-c`` come after ours and therefore still win.
-    argv = ["git", *_settings_args(settings), *options, subcommand]
+    argv = [program, *_settings_args(settings), *options, subcommand]
     return [*argv, *_FLAGS.get(subcommand, ()), *rest], env
 
 

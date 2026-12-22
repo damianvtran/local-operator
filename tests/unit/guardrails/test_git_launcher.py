@@ -628,7 +628,7 @@ def test_inherited_variables_do_not_steer_a_read(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
     monkeypatch.setenv("GIT_DIR", str(home / "elsewhere"))
     argv, env = git_launcher.prepare(["-C", str(repo), "rev-parse", "HEAD"])
-    assert argv[0] == "git"
+    assert os.path.isabs(argv[0]) and Path(argv[0]).name == "git"
     # Which of the user's files to read is the user's choice; the rest is ours.
     assert env["GIT_CONFIG_GLOBAL"] == str(home / ".gitconfig")
     assert not {"GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_DIR"} & set(env)
@@ -702,18 +702,40 @@ _STARTERS = {
 _OTHER_PROGRAMS = {"gh", "glab", "lsof", "ps"}
 
 
-def _unlaunched(source: str) -> list[int]:
-    """Lines that start a program which is neither known nor prepared by the launcher."""
-    tree = ast.parse(source)
-    prepared = {
+def _prepared(function: ast.AST) -> set[str]:
+    """Names this function unpacked from ``git_launcher.prepare``."""
+    return {
         target.elts[0].id
-        for node in ast.walk(tree)
+        for node in ast.walk(function)
         if isinstance(node, ast.Assign)
         and isinstance(node.value, ast.Call)
         and ast.unparse(node.value.func) == "git_launcher.prepare"
         for target in node.targets
         if isinstance(target, ast.Tuple) and isinstance(target.elts[0], ast.Name)
     }
+
+
+def _is_other_program(first: ast.expr) -> bool:
+    if isinstance(first, ast.Call) and ast.unparse(first.func) == "_forge_cli" and first.args:
+        first = first.args[0]
+    return isinstance(first, ast.Constant) and first.value in _OTHER_PROGRAMS
+
+
+def _unlaunched(source: str) -> list[int]:
+    """Lines that start a program which is neither known nor prepared by the launcher."""
+    tree = ast.parse(source)
+    allowed: set[ast.expr] = set()
+    for function in ast.walk(tree):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = _prepared(function)
+            allowed |= {
+                node.args[0]
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in names
+            }
     lines = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
@@ -724,21 +746,21 @@ def _unlaunched(source: str) -> list[int]:
                 lines.append(node.lineno)
         if not isinstance(node, ast.Call):
             continue
-        name = ast.unparse(node.func)
-        module, _, function = name.rpartition(".")
-        starts = (module in ("subprocess", "asyncio", "sp") and function in _STARTERS) or (
+        module, _, function_name = ast.unparse(node.func).rpartition(".")
+        starts = (module in ("subprocess", "asyncio", "sp") and function_name in _STARTERS) or (
             module == "os"
-            and (function in _STARTERS or function.startswith(("exec", "spawn", "posix_spawn")))
+            and (
+                function_name in _STARTERS
+                or function_name.startswith(("exec", "spawn", "posix_spawn"))
+            )
         )
         if not starts:
             continue
         program = node.args[0] if node.args else None
-        if isinstance(program, ast.Name) and program.id in prepared:
+        if program in allowed:
             continue
-        if isinstance(program, ast.List) and program.elts:
-            first = program.elts[0]
-            if isinstance(first, ast.Constant) and first.value in _OTHER_PROGRAMS:
-                continue
+        if isinstance(program, ast.List) and program.elts and _is_other_program(program.elts[0]):
+            continue
         lines.append(node.lineno)
     return sorted(set(lines))
 
