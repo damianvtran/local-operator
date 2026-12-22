@@ -10022,8 +10022,12 @@ class AgentLoop:
                 # answers); peer/bridge/hub rows are counted, never quoted. The
                 # intent and command may POINT at an ask id; the store decides.
                 command = item.args.get("command") if isinstance(item.args, Mapping) else ""
-                operator = operator_brief(
-                    context.messages,
+                # OFF THE LOOP: the lineage registry, ``origin.json`` files and ask
+                # stores behind it are disk reads, on every shell call. The list
+                # is copied here because the loop owns (and grows) the original.
+                operator = await asyncio.to_thread(
+                    operator_brief,
+                    list(context.messages),
                     session_id=session_id,
                     ancestors=tuple(getattr(tool_context, "ancestor_session_ids", ()) or ()),
                     cited=(item.intent or "", command if isinstance(command, str) else ""),
