@@ -41,8 +41,8 @@ from __future__ import annotations
 import fnmatch
 import math
 import re
-import selectors
 import subprocess
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -1001,54 +1001,50 @@ def _run_git(
         return None
 
     chunks: list[bytes] = []
-    total = 0
     cap = MAX_DIFF_BYTES + 1
-    truncated = False
     deadline = time.monotonic() + timeout
     stdout = proc.stdout
     assert stdout is not None
-    sel = selectors.DefaultSelector()
-    try:
-        sel.register(stdout, selectors.EVENT_READ)
-        while total < cap:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc.kill()
-                proc.wait()
-                return None
-            events = sel.select(timeout=remaining)
-            if not events:
-                proc.kill()
-                proc.wait()
-                return None
-            chunk = os.read(stdout.fileno(), min(65536, cap - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total >= cap:
-            truncated = True
-            proc.terminate()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        else:
-            remaining = max(0.05, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                return None
-    except OSError:
+    unreadable: list[OSError] = []
+
+    def _read() -> None:
+        # Owns the pipe, closing included: closing it from the caller while a
+        # read is blocked could hand that read a reused descriptor.
+        total = 0
+        try:
+            with stdout:
+                while total < cap and (chunk := os.read(stdout.fileno(), min(65536, cap - total))):
+                    chunks.append(chunk)
+                    total += len(chunk)
+        except OSError as exc:
+            unreadable.append(exc)
+
+    # A thread, not ``selectors``: ``select`` accepts only sockets on Windows, so
+    # registering a pipe raised, that read as "git failed", and every commit and
+    # push there went unscanned. A blocking read behind a timed join works the
+    # same on every host.
+    reader = threading.Thread(target=_read, name="guard-git-read", daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive() or unreadable:
         proc.kill()
         proc.wait()
         return None
-    finally:
-        sel.close()
-        stdout.close()
+    truncated = sum(map(len, chunks)) >= cap
+    if truncated:
+        proc.terminate()
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    else:
+        try:
+            proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None
 
     if truncated and fail_on_truncation:
         return None
