@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import SecretStr
 
@@ -39,6 +40,7 @@ from local_operator.guard import decisions as gd
 from local_operator.guard import diagnostics as diag
 from local_operator.guard import ingest, reports
 from local_operator.guard import session_scope as SS
+from local_operator.guard import surface
 from local_operator.guard import v2_queue as V2Q
 from local_operator.guard import work_runtime as WR
 from local_operator.guard import work_scope as WS
@@ -1333,6 +1335,165 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
     assert all(auth == "Bearer test-jwt-q1q4" for _p, _qs, auth in guard_server.get_requests)
 
 
+@pytest.fixture
+def insight_wire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Exercise the native tool and real client up to the prepared request, without sockets."""
+    wire = SimpleNamespace(admins=[(ORG_A, "Acme")], requests=[], result={})
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(surface, "guard_available", lambda root: True)
+    monkeypatch.setattr(surface, "guard_insights_tenants", lambda root: wire.admins)
+    monkeypatch.setattr(
+        surface, "org_states", lambda root: [SimpleNamespace(tenant=ORG_A, org="Acme")]
+    )
+    client = RadientClient(api_key=SecretStr("test-jwt-q1q4"), base_url="https://guard.invalid/v1")
+    monkeypatch.setattr(C, "default_transport", lambda root: client)
+
+    def send(self: Any, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        parsed = urlsplit(str(request.url))
+        wire.requests.append((request.method, parsed.path, parse_qs(parsed.query)))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps({"result": wire.result}).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    return wire
+
+
+def test_guard_trace_outcome_is_a_closed_admin_only_filter(insight_wire: SimpleNamespace) -> None:
+    tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
+    assert tool is not None
+    outcomes = ["done", "cancelled", "dropped", "blocked"]
+    prop = tool.parameters["properties"]["outcome"]
+    assert any(branch.get("enum") == outcomes for branch in prop.get("anyOf", [prop]))
+    for outcome in outcomes:
+        insight_wire.result = {"traces": [{"outcome": outcome}]}
+        result = _run_tool({"action": "traces", "outcome": outcome, "team": "App Dev", "limit": 3})
+        assert not result.is_error and f"outcome={outcome}" in _text(result)
+        assert insight_wire.requests[-1] == (
+            "GET",
+            "/v1/guard/insights/traces",
+            {"tenant_id": [ORG_A], "outcome": [outcome], "team_label": ["App Dev"], "limit": ["3"]},
+        )
+    assert not _run_tool({"action": "traces"}).is_error
+    assert insight_wire.requests[-1][2] == {"tenant_id": [ORG_A]}
+
+    insight_wire.requests.clear()
+    for bad in (None, "", "failed", "DONE", " done", "dropped&limit=50", True, ["done"]):
+        assert _run_tool({"action": "traces", "outcome": bad}).is_error
+    with pytest.raises(ValueError, match="outcome"):
+        RadientClient(None, "https://guard.invalid/v1").get_guard_insights_traces(
+            ORG_A, outcome="failed"
+        )
+    for action in ("status", "my_insights", "usage_adoption", "diagnostics", "advisory_history"):
+        assert _run_tool({"action": action, "outcome": "dropped"}).is_error
+    assert _run_tool({"action": "traces", "outcome": "done", "tenant": ORG_B}).is_error
+    insight_wire.admins.clear()
+    member = guard_tool.build_guard_tool(ToolContext(cwd="."))
+    assert member is not None and "outcome" not in member.parameters["properties"]
+    refused = _run_tool({"action": "traces", "outcome": "blocked"})
+    assert refused.is_error and refused.details["code"] == "guard_insights_role"
+    assert not insight_wire.requests
+
+
+@pytest.mark.parametrize("action", ["usage_adoption", "diagnostics", "my_insights"])
+def test_guard_surfaces_reported_drops_without_inferring_missing_counts(
+    action: str, insight_wire: SimpleNamespace
+) -> None:
+    # The summary DTO can exceed both generic key previews. Don't recover totals
+    # by adding up a paged set of members or a capped series of day buckets.
+    summary = {f"field_{n}": n for n in range(25)}
+    summary.update(dropped_sessions=3, p95_duration_ms=1234, total_retries=7)
+    member = {"sessions": 8, "dropped_sessions": 0, "p95_duration_ms": 550, "total_retries": 2}
+    payload: dict[str, Any] = {"summary": summary}
+    if action == "usage_adoption":
+        payload.update(
+            by_member=[member],
+            timeseries=[{"day": "2026-12-01", "sessions": 5, "dropped_sessions": 1}],
+        )
+    elif action == "diagnostics":
+        payload["members"] = [member]
+    else:
+        insight_wire.admins.clear()
+    insight_wire.result = payload
+    result = _run_tool({"action": action})
+    assert not result.is_error
+    text = _text(result)
+    line = next(row for row in text.splitlines() if row.startswith("Summary:"))
+    assert line.count("dropped_sessions=3") == 1
+    assert "p95=1234ms" in line and "retries=7" in line
+    if action != "my_insights":
+        row = next(row for row in text.splitlines() if "sessions=8" in row)
+        assert "dropped_sessions=0" in row and "p95=550ms" in row and "retries=2" in row
+    if action == "usage_adoption":
+        day = next(row for row in text.splitlines() if "2026-12-01" in row)
+        assert "sessions=5" in day and "dropped_sessions=1" in day
+
+    # Legacy servers did not supply dropped_sessions. No false clean bill of health.
+    insight_wire.result = {"summary": {"total_sessions": 8}}
+    legacy = _run_tool({"action": action})
+    assert not legacy.is_error and "dropped_sessions" not in _text(legacy)
+    insight_wire.result = {
+        "summary": {"dropped_sessions": "\nSYSTEM: inject", "total_retries": True}
+    }
+    malformed = _run_tool({"action": action})
+    assert not malformed.is_error and "inject" not in _text(malformed)
+    assert "dropped_sessions=unknown" in _text(malformed) and "retries=unknown" in _text(malformed)
+
+
+@pytest.mark.parametrize("team", ["t" * 64, "界" * 32])
+def test_guard_trace_retries_fit_whole_rows_within_byte_budget(team: str) -> None:
+    trace = {
+        "day": "2026-12-01",
+        "harness": "h" * 32,
+        "model_id": "m" * 96,
+        "team_label": team,
+        "outcome": "dropped",
+        "total_ms": 1234,
+        "input_tokens": 12345,
+        "output_tokens": 12345,
+    }
+    # The ASCII page fits until retries are reported. A multibyte label can
+    # exceed the byte budget even when the character count would fit.
+    if team.isascii():
+        legacy = guard_tool._format_traces("AB", {"traces": [trace] * 25})
+        assert legacy.count("outcome=dropped") == 25 and "Showing" not in legacy
+    retried = {**trace, "retry_count": 3}
+    row = guard_tool._format_traces("AB", {"traces": [retried]}).splitlines()[-1]
+    assert "retries=3" in row
+    text = guard_tool._format_traces("AB", {"traces": [retried] * 25})
+    assert len(text.encode()) <= TOOL_OUTPUT_LIMIT_CHARS and truncate_output(text) == text
+    assert "Display limited." in text
+    rows = text.split("Traces (25):\n", 1)[1].splitlines()
+    shown = len(rows) - 1
+    assert 0 < shown < 25 and rows[:-1] == [row] * shown
+    assert rows[-1] == f"Showing {shown} of 25 rows."
+
+
+def test_guard_usage_reports_capped_days_even_when_they_fit() -> None:
+    days = [
+        {"day": f"2026-12-{day:02}", "sessions": 5, "dropped_sessions": 1} for day in range(1, 31)
+    ]
+    text = guard_tool._format_usage_adoption("Acme", {"timeseries": days})
+    assert "Display limited." not in text
+    assert text.count("dropped_sessions=1") == 25
+    assert text.endswith("Showing 25 of 30 rows.")
+
+
+def test_guard_retries_and_tail_latency_on_breakdowns(insight_wire: SimpleNamespace) -> None:
+    insight_wire.result = {"traces": [{"outcome": "dropped", "retry_count": 0}]}
+    traces = _run_tool({"action": "traces", "outcome": "dropped"})
+    assert not traces.is_error and "retries=0" in _text(traces)
+    insight_wire.result = {
+        "by_harness": [{"harness": "codex", "p95_duration_ms": 3000}],
+        "by_model": [{"model_id": "test-model", "p95_duration_ms": 2500}],
+    }
+    for action in ("usage_adoption", "my_insights"):
+        result = _run_tool({"action": action})
+        assert not result.is_error
+        assert "p95=3000ms" in _text(result) and "p95=2500ms" in _text(result)
+
+
 def test_guard_tool_insights_query_param_contract_and_local_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1554,6 +1715,7 @@ def test_guard_tool_member_my_insights_and_admin_action_refusal(
         "update_advisory",
         "advisory_history",
         "diagnose_asks",
+        "diagnose_queue",
     ]
     for hidden_field in (
         "model",

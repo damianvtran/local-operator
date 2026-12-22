@@ -699,20 +699,26 @@ def _token_followed_by_background(tokens: list[tuple[str, str, int, int]], close
     return False
 
 
-def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
-    """Return ``(condition_text, body_text)`` for each foreground ``while``/``until`` loop."""
+def _extract_foreground_loops(command: str) -> list[tuple[str, str, str]]:
+    """Return ``(kind, header, body)`` for foreground ``while``/``until``/``for`` loops.
+
+    ``loop_kind`` is ``"while"`` (for ``while`` and ``until``) or ``"for"``.
+    Backgrounded loops (``done &``, ``( ... ) &``, ``{ ...; } &``), comments,
+    quoted strings, heredoc bodies, and ``case`` pattern clauses are excluded.
+    """
     tokens = _scan_shell_tokens(command)
     # Track open grouping frames `(` / `{` with the loops nested inside them so
-    # `( while ...; done ) &` marks every enclosed loop as backgrounded.
+    # `( while ...; done ) &` / `( for ...; done ) &` marks every enclosed loop
+    # as backgrounded.
     group_stack: list[tuple[str, list[int]]] = []
-    # Pending loops: [loop_kind ("while" | "other"), cond_start, do_start, body_start].
-    # Tracking `for` / `select` alongside `while` / `until` prevents an inner
-    # `for ... done` from prematurely popping an enclosing `while` loop.
+    # Pending loops: [loop_kind ("while" | "for" | "other"), hdr_start, do_start, body_start].
+    # Tracking `select` alongside `while`/`until`/`for` prevents an inner
+    # `select ... done` from prematurely popping an enclosing loop.
     loop_stack: list[list[object]] = []
     # Active `case ... in ... esac` frames: "header" | "pattern" | "body" so
     # case-branch pattern `(` / `)` never corrupt `group_stack`.
     case_stack: list[str] = []
-    # Completed loops: [cond_text, body_text, is_backgrounded]
+    # Completed loops: [loop_kind, header_text, body_text, is_backgrounded]
     completed: list[list[object]] = []
     # Tracks whether the next word sits in command position (where keywords like
     # `while`/`until`/`do`/`done`/`for`/`case` are recognised by bash).
@@ -755,7 +761,7 @@ def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
                     _opener, enclosed = group_stack.pop()
                     if _token_followed_by_background(tokens, idx):
                         for comp_idx in enclosed:
-                            completed[comp_idx][2] = True
+                            completed[comp_idx][3] = True
                     elif group_stack:
                         group_stack[-1][1].extend(enclosed)
                 cmd_pos = False
@@ -775,7 +781,11 @@ def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
             loop_stack.append(["while", end, None, None])
             cmd_pos = True
             continue
-        if cmd_pos and text in ("for", "select"):
+        if cmd_pos and text == "for":
+            loop_stack.append(["for", end, None, None])
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "select":
             loop_stack.append(["other", None, None, None])
             cmd_pos = False
             continue
@@ -785,16 +795,23 @@ def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
             cmd_pos = True
             continue
         if cmd_pos and text == "done" and loop_stack:
-            loop_kind, cond_start, do_start, body_start = loop_stack.pop()
+            loop_kind, hdr_start, do_start, body_start = loop_stack.pop()
             if (
-                loop_kind == "while"
-                and isinstance(cond_start, int)
+                loop_kind in ("while", "for")
+                and isinstance(hdr_start, int)
                 and isinstance(do_start, int)
                 and isinstance(body_start, int)
             ):
                 is_bg = _token_followed_by_background(tokens, idx)
                 comp_idx = len(completed)
-                completed.append([command[cond_start:do_start], command[body_start:start], is_bg])
+                completed.append(
+                    [
+                        str(loop_kind),
+                        command[hdr_start:do_start],
+                        command[body_start:start],
+                        is_bg,
+                    ]
+                )
                 if group_stack:
                     group_stack[-1][1].append(comp_idx)
             cmd_pos = False
@@ -809,7 +826,20 @@ def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
         else:
             cmd_pos = False
 
-    return [(str(cond), str(body)) for cond, body, is_bg in completed if not bool(is_bg)]
+    return [
+        (str(loop_kind), str(hdr), str(body))
+        for loop_kind, hdr, body, is_bg in completed
+        if not bool(is_bg)
+    ]
+
+
+def _extract_foreground_while_loops(command: str) -> list[tuple[str, str]]:
+    """Return ``(condition_text, body_text)`` for each foreground ``while``/``until`` loop."""
+    return [
+        (hdr, body)
+        for loop_kind, hdr, body in _extract_foreground_loops(command)
+        if loop_kind == "while"
+    ]
 
 
 def _body_contains_sleep(body: str) -> bool:
@@ -1033,4 +1063,698 @@ def check_self_matching_pgrep_loop(
         for pgrep_args in _pgrep_segments_from_condition(condition):
             if _is_self_matching_pgrep_args(pgrep_args):
                 return _pgrep_loop_block_message(offered)
+    return None
+
+
+#: ``pkill`` value-taking flags (superset of ``pgrep`` plus ``-q``/``--queue``).
+_PKILL_SHORT_VALUE_FLAGS = _PGREP_SHORT_VALUE_FLAGS | frozenset({"q"})
+_PKILL_LONG_VALUE_FLAGS = _PGREP_LONG_VALUE_FLAGS | frozenset({"--queue"})
+#: POSIX numeric or named signal options accepted by ``pkill`` (e.g. ``-9``,
+#: ``-TERM``, ``-KILL``, ``-int``, ``-prof``, ``-SIGFPE``) so signal names are
+#: never misparsed as short flag clusters like ``-f`` or value-taking ``-t``.
+_PKILL_SIGNAL_OPT_RE = re.compile(
+    r"^-(?:\d+|(?:sig)?(?:hup|int|quit|ill|trap|abrt|iot|bus|fpe|kill|usr1|segv|"
+    r"usr2|pipe|alrm|term|stkflt|chld|cld|cont|stop|tstp|ttin|ttou|urg|xcpu|xfsz|"
+    r"vtalrm|prof|winch|io|poll|pwr|sys|emt|info|rtmin(?:\+\d+)?|rtmax(?:-\d+)?))$",
+    re.IGNORECASE,
+)
+#: Shell variable identifier in ``for <var> in ...``.
+_SHELL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+#: Signed integer operand for literal ``seq`` / brace-expansion bounds.
+_INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+#: Bash brace-expansion numeric sequence ``{start..end}`` or ``{start..end..step}``.
+_BRACE_RANGE_RE = re.compile(r"^\{([+-]?\d+)\.\.([+-]?\d+)(?:\.\.([+-]?\d+))?\}$")
+#: Command-position prefix keywords when extracting foreground simple commands.
+_SIMPLE_CMD_PREFIX_KEYWORDS = _CMD_PREFIX_KEYWORDS | frozenset({"do", "while", "until"})
+
+
+def _extract_foreground_simple_commands(
+    command: str,
+    *,
+    target_progs: frozenset[str],
+    descend_cmd_subst: bool = True,
+    _depth: int = 0,
+) -> list[tuple[str, list[str]]]:
+    """Return ``(prog, args)`` for foreground invocations of ``target_progs``.
+
+    Reuses :func:`_scan_shell_tokens` so heredoc bodies, comments, quotes,
+    ``case`` patterns, and backgrounded commands or groups (``cmd &``,
+    ``( cmd ) &``, ``{ cmd; } &``) are skipped cleanly.
+    """
+    if _depth > 4:
+        return []
+    tokens = _scan_shell_tokens(command)
+    # Track open grouping frames `(` / `{` and loop frames `for`/`while`/`until`/
+    # `select` with enclosed command indices so trailing `&` on a group or loop
+    # (`( pkill -f foo ) &`, `for x in a; do pkill -f $x; done &`) marks every
+    # enclosed command as backgrounded.
+    group_stack: list[tuple[str, list[int]]] = []
+    loop_stack: list[list[int]] = []
+    case_stack: list[str] = []
+    # Recorded simple commands: [prog, args, all_words, is_backgrounded]
+    recorded: list[list[object]] = []
+    # Command indices belonging to the active pipeline/list (`&&`, `||`, `|`) so
+    # `cmd1 && pkill -f foo &` marks the entire backgrounded list.
+    list_indices: list[int] = []
+    current_words: list[str] = []
+    cmd_pos = True
+
+    def _flush_cmd(*, backgrounded: bool = False, reset_list: bool = False) -> None:
+        if current_words:
+            words_copy = list(current_words)
+            current_words.clear()
+            idx = 0
+            allowed_inline = False
+            while idx < len(words_copy):
+                w = words_copy[idx]
+                if w in _SIMPLE_CMD_PREFIX_KEYWORDS:
+                    idx += 1
+                    continue
+                if "=" in w and not w.startswith(("'", '"', "=")):
+                    name, _, val = w.partition("=")
+                    if name == ALLOW_ENV and search_guard._truthy(search_guard._unquote(val)):
+                        allowed_inline = True
+                    idx += 1
+                    continue
+                break
+            if not allowed_inline:
+                if idx < len(words_copy):
+                    prog = os.path.basename(search_guard._unquote(words_copy[idx]))
+                    cmd_args = words_copy[idx + 1 :]
+                else:
+                    prog = ""
+                    cmd_args = []
+                if prog or any("$(" in w or "`" in w for w in words_copy):
+                    rec_idx = len(recorded)
+                    recorded.append([prog, cmd_args, words_copy, backgrounded])
+                    list_indices.append(rec_idx)
+                    if group_stack:
+                        group_stack[-1][1].append(rec_idx)
+                    if loop_stack:
+                        loop_stack[-1].append(rec_idx)
+        if backgrounded:
+            for rec_idx in list_indices:
+                recorded[rec_idx][3] = True
+            list_indices.clear()
+        elif reset_list:
+            list_indices.clear()
+
+    for idx, (kind, text, _start, _end) in enumerate(tokens):
+        if case_stack:
+            state = case_stack[-1]
+            if state == "header":
+                if kind == "word" and text == "in":
+                    case_stack[-1] = "pattern"
+                    cmd_pos = True
+                continue
+            if state == "pattern":
+                if kind == "word" and text == "esac":
+                    case_stack.pop()
+                    cmd_pos = False
+                    continue
+                if kind == "op" and text == ")":
+                    case_stack[-1] = "body"
+                    cmd_pos = True
+                    continue
+                continue
+
+        if kind == "op":
+            if text in (";;", ";&", ";;&"):
+                _flush_cmd(reset_list=True)
+                if case_stack and case_stack[-1] == "body":
+                    case_stack[-1] = "pattern"
+                cmd_pos = True
+                continue
+            if text == "&":
+                _flush_cmd(backgrounded=True, reset_list=True)
+                cmd_pos = True
+                continue
+            if text in ("(", "{"):
+                _flush_cmd(reset_list=False)
+                group_stack.append((text, []))
+                cmd_pos = True
+                continue
+            if text in (")", "}"):
+                _flush_cmd(reset_list=True)
+                expected_open = "(" if text == ")" else "{"
+                if group_stack and group_stack[-1][0] == expected_open:
+                    _opener, enclosed = group_stack.pop()
+                    if _token_followed_by_background(tokens, idx):
+                        for rec_idx in enclosed:
+                            recorded[rec_idx][3] = True
+                    elif group_stack:
+                        group_stack[-1][1].extend(enclosed)
+                cmd_pos = False
+                continue
+            if text in (";", "\n"):
+                _flush_cmd(reset_list=True)
+                cmd_pos = True
+                continue
+            # Pipeline / boolean operators (`|`, `&&`, `||`) keep `list_indices`.
+            _flush_cmd(reset_list=False)
+            cmd_pos = True
+            continue
+
+        if cmd_pos and text == "case":
+            _flush_cmd(reset_list=True)
+            case_stack.append("header")
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "esac" and case_stack:
+            _flush_cmd(reset_list=True)
+            case_stack.pop()
+            cmd_pos = False
+            continue
+        if cmd_pos and text in ("while", "until"):
+            _flush_cmd(reset_list=False)
+            loop_stack.append([])
+            cmd_pos = True
+            continue
+        if cmd_pos and text in ("for", "select"):
+            _flush_cmd(reset_list=False)
+            loop_stack.append([])
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "done":
+            _flush_cmd(reset_list=True)
+            if loop_stack:
+                enclosed_loop = loop_stack.pop()
+                if _token_followed_by_background(tokens, idx):
+                    for rec_idx in enclosed_loop:
+                        recorded[rec_idx][3] = True
+                elif loop_stack:
+                    loop_stack[-1].extend(enclosed_loop)
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "fi":
+            _flush_cmd(reset_list=True)
+            cmd_pos = False
+            continue
+        if cmd_pos and text in _SIMPLE_CMD_PREFIX_KEYWORDS:
+            _flush_cmd(reset_list=False)
+            cmd_pos = True
+            continue
+
+        current_words.append(text)
+        if cmd_pos and "=" in text and not text.startswith(("'", '"', "=")):
+            cmd_pos = True
+        else:
+            cmd_pos = False
+
+    _flush_cmd(reset_list=True)
+
+    results: list[tuple[str, list[str]]] = []
+    for prog_obj, args_obj, all_words_obj, is_bg in recorded:
+        if bool(is_bg):
+            continue
+        prog = str(prog_obj)
+        args = list(args_obj) if isinstance(args_obj, list) else []
+        if prog in target_progs:
+            results.append((prog, args))
+        if descend_cmd_subst and isinstance(all_words_obj, list):
+            for word in all_words_obj:
+                if "$(" in word or "`" in word:
+                    for inner in _extract_cmd_substs_in_word(word):
+                        if any(tp in inner for tp in target_progs):
+                            results.extend(
+                                _extract_foreground_simple_commands(
+                                    inner,
+                                    target_progs=target_progs,
+                                    descend_cmd_subst=True,
+                                    _depth=_depth + 1,
+                                )
+                            )
+    return results
+
+
+def _is_self_killing_pkill_args(args: list[str]) -> bool:
+    """Return True if ``pkill`` args use ``-f``/``--full`` without bracket-escaping."""
+    has_full = False
+    ignore_ancestors = False
+    patterns: list[str] = []
+    i = 0
+    end_of_opts = False
+    while i < len(args):
+        raw = args[i]
+        i += 1
+        if _BARE_REDIRECT_RE.match(raw):
+            i += 1
+            continue
+        if _ATTACHED_REDIRECT_RE.match(raw) or _REDIRECT_RE.match(raw):
+            continue
+        word = search_guard._unquote(raw)
+        if not end_of_opts and word == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and word.startswith("--"):
+            if word == "--full":
+                has_full = True
+            elif word == "--ignore-ancestors":
+                ignore_ancestors = True
+            elif word in _PKILL_LONG_VALUE_FLAGS:
+                i += 1
+            continue
+        if not end_of_opts and word.startswith("-") and len(word) > 1:
+            if _PKILL_SIGNAL_OPT_RE.match(word):
+                continue
+            flags = word[1:]
+            for pos, flag in enumerate(flags):
+                if flag in _PKILL_SHORT_VALUE_FLAGS:
+                    if pos == len(flags) - 1:
+                        i += 1
+                    break
+                if flag == "f":
+                    has_full = True
+                elif flag == "A":
+                    ignore_ancestors = True
+            continue
+        patterns.append(word)
+
+    if not has_full or ignore_ancestors or not patterns:
+        return False
+    return not any(_BRACKET_ESCAPE_RE.search(pat) is not None for pat in patterns)
+
+
+def _pkill_block_message() -> str:
+    """Clear refusal explaining why unescaped ``pkill -f`` kills the tool's own shell."""
+    head = (  # i18n: ignore model-facing tool refusal
+        "blocked: `pkill -f` with an unescaped pattern inside `bash -c` matches "
+        "and kills this tool's own enclosing shell process."
+    )
+    bullets = [
+        (  # i18n: ignore model-facing tool refusal
+            "  - `pkill -f '[p]attern'` (bracket-escape the first character so the "
+            "regex matches the target without matching its own `bash -c` command line)"
+        ),
+        (  # i18n: ignore model-facing tool refusal
+            "  - `pkill -x <name>` (exact process-name match without `-f`)"
+        ),
+        (  # i18n: ignore model-facing tool refusal
+            "  - `kill <pid>` (target the specific process ID directly)"
+        ),
+        (  # i18n: ignore model-facing tool refusal
+            f"  - `{ALLOW_ENV}=1` prefixed inline if you intentionally want this command as written"
+        ),
+    ]
+    return "\n".join(
+        [
+            head,
+            "Do one of:",  # i18n: ignore model-facing tool refusal
+            *(f"{b};" for b in bullets[:-1]),
+            f"{bullets[-1]}.",
+        ]
+    )
+
+
+def check_self_killing_pkill(command: str, *, offered: frozenset[str] | None = None) -> str | None:
+    """Refuse a foreground ``pkill -f`` / ``--full`` without bracket-escaping.
+
+    Why: ``bash`` runs every tool command as ``bash -c "<command>"``, so the
+    pattern string sits literally inside the shell's own ``/proc/<pid>/cmdline``.
+    Calling ``pkill -f pattern`` matches and signals the enclosing ``bash -c``
+    shell itself, aborting the command mid-flight.
+
+    Zero-FP posture:
+    * skipped for ``background=True`` (at the caller), backgrounded commands or
+      groups (``pkill -f foo &``, ``( pkill -f foo ) &``), and inline
+      ``LOCAL_OPERATOR_ALLOW_LONG_SLEEP=1``;
+    * ignores heredoc bodies, shell comments, quoted strings, and ``case``
+      patterns via :func:`_scan_shell_tokens`;
+    * honors short/long value flags (``-ufrank``, ``-u frank``, ``-F pidfile``),
+      signal options (``-9``, ``-TERM``, ``-prof``), ``--ignore-ancestors`` /
+      ``-A``, ``pkill -x``, ``kill $PID``, and bracket-escaped patterns such as
+      ``pkill -f "[w]ps"``.
+    """
+    del offered
+    if "pkill" not in command:
+        return None
+    if _ALLOW_INLINE_RE.search(command) is not None:
+        return None
+    for _prog, args in _extract_foreground_simple_commands(
+        command, target_progs=frozenset({"pkill"})
+    ):
+        if _is_self_killing_pkill_args(args):
+            return _pkill_block_message()
+    return None
+
+
+def _parse_seq_iterations(inner_cmd: str) -> int | None:
+    """Return literal iteration count for ``seq [start [step]] end``, or None."""
+    tokens = _scan_shell_tokens(inner_cmd)
+    if not tokens:
+        return None
+    # Any pipeline/list/subshell operator (`seq 1 100 | head -n 5`) makes the
+    # effective count non-literal -> allow cleanly.
+    if any(kind == "op" for kind, _text, _s, _e in tokens):
+        return None
+    words = [text for _kind, text, _s, _e in tokens]
+    idx = 0
+    while idx < len(words) and (
+        words[idx] in _CMD_PREFIX_KEYWORDS
+        or ("=" in words[idx] and not words[idx].startswith(("'", '"', "=")))
+    ):
+        idx += 1
+    if idx >= len(words):
+        return None
+    prog = os.path.basename(search_guard._unquote(words[idx]))
+    if prog != "seq":
+        return None
+    args = words[idx + 1 :]
+    nums: list[int] = []
+    end_of_opts = False
+    i = 0
+    while i < len(args):
+        raw = args[i]
+        i += 1
+        if _BARE_REDIRECT_RE.match(raw):
+            i += 1
+            continue
+        if _ATTACHED_REDIRECT_RE.match(raw) or _REDIRECT_RE.match(raw):
+            continue
+        word = search_guard._unquote(raw)
+        if not end_of_opts and word == "--":
+            end_of_opts = True
+            continue
+        if not end_of_opts and word in ("-w", "--equal-width"):
+            continue
+        if _INT_LITERAL_RE.match(word):
+            nums.append(int(word))
+            continue
+        return None
+
+    if len(nums) == 1:
+        return max(0, nums[0])
+    if len(nums) == 2:
+        start, end = nums
+        return max(0, end - start + 1)
+    if len(nums) == 3:
+        start, step, end = nums
+        if step == 0:
+            return None
+        if step > 0:
+            return 0 if end < start else (end - start) // step + 1
+        return 0 if end > start else (start - end) // (-step) + 1
+    return None
+
+
+def _for_loop_iteration_count(header: str) -> int | None:
+    """Return literal iteration count for ``for <var> in $(seq ...)|{A..B[..STEP]}``."""
+    tokens = _scan_shell_tokens(header)
+    words = [text for kind, text, _s, _e in tokens if kind == "word"]
+    if len(words) != 3:
+        return None
+    var_name, in_kw, seq_word = words
+    if in_kw != "in" or not _SHELL_IDENT_RE.match(var_name):
+        return None
+    # Quoted expansions (`"$(seq 1 30)"`, `"{1..30}"`) yield a single word in
+    # bash and are NOT multi-iteration loops.
+    if seq_word.startswith(("'", '"')):
+        return None
+    if seq_word.startswith("$(") and seq_word.endswith(")"):
+        return _parse_seq_iterations(seq_word[2:-1])
+    if seq_word.startswith("`") and seq_word.endswith("`"):
+        return _parse_seq_iterations(seq_word[1:-1])
+    brace_match = _BRACE_RANGE_RE.match(seq_word)
+    if brace_match is not None:
+        start = int(brace_match.group(1))
+        end = int(brace_match.group(2))
+        step_raw = brace_match.group(3)
+        if step_raw is None:
+            return abs(end - start) + 1
+        step = int(step_raw)
+        if step == 0:
+            return None
+        return abs(end - start) // abs(step) + 1
+    return None
+
+
+def _sleep_command_seconds(args: list[str]) -> float | None:
+    """Return literal duration for a ``sleep`` arg list, skipping redirections."""
+    cleaned: list[str] = []
+    i = 0
+    while i < len(args):
+        raw = args[i]
+        i += 1
+        if _BARE_REDIRECT_RE.match(raw):
+            i += 1
+            continue
+        if _ATTACHED_REDIRECT_RE.match(raw) or _REDIRECT_RE.match(raw):
+            continue
+        cleaned.append(raw)
+    return _duration_seconds(cleaned)
+
+
+def _for_body_sleep_seconds(body: str) -> float:
+    """Estimate literal foreground ``sleep`` seconds executed per iteration of ``body``.
+
+    Sums sequential foreground sleeps and takes the maximum across mutually
+    exclusive ``if``/``elif``/``else`` branches so ``if ok; then sleep 3; else
+    sleep 4; fi`` counts as 4 s (not 7 s) while ``grep -q done log && break;
+    sleep 10`` counts as 10 s. Backgrounded sleeps (``sleep 10 &``, ``( sleep 10 ) &``),
+    non-literal durations (``sleep "$S"``), heredocs, comments, and inline
+    ``LOCAL_OPERATOR_ALLOW_LONG_SLEEP=1`` are excluded.
+    """
+    tokens = _scan_shell_tokens(body)
+    # Each frame is [current_total, branch_totals_or_None] where ``if`` pushes a
+    # branching frame whose alternatives merge via ``max`` on ``fi``.
+    frames: list[list[object]] = [[0.0, None]]
+    # Grouping frames `(` / `{` hold [opener, entries] where entries are
+    # ``[frame_ref, added_seconds]`` so `( ... ) &` subtracts its contribution.
+    group_stack: list[tuple[str, list[tuple[list[object], float]]]] = []
+    case_stack: list[str] = []
+    current_words: list[str] = []
+    list_contribs: list[tuple[list[object], float]] = []
+    cmd_pos = True
+
+    def _add_seconds(sec: float) -> None:
+        if sec <= 0.0:
+            return
+        frame = frames[-1]
+        frame[0] = float(frame[0]) + sec  # type: ignore[arg-type]
+        list_contribs.append((frame, sec))
+        if group_stack:
+            group_stack[-1][1].append((frame, sec))
+
+    def _revert_contribs(entries: list[tuple[list[object], float]]) -> None:
+        for frame, sec in entries:
+            cur = float(frame[0])  # type: ignore[arg-type]
+            frame[0] = 0.0 if cur == float("inf") and sec == float("inf") else max(0.0, cur - sec)
+
+    def _flush(*, backgrounded: bool = False, reset_list: bool = False) -> None:
+        if current_words:
+            words_copy = list(current_words)
+            current_words.clear()
+            idx = 0
+            allowed_inline = False
+            while idx < len(words_copy):
+                w = words_copy[idx]
+                if w in _SIMPLE_CMD_PREFIX_KEYWORDS:
+                    idx += 1
+                    continue
+                if "=" in w and not w.startswith(("'", '"', "=")):
+                    name, _, val = w.partition("=")
+                    if name == ALLOW_ENV and search_guard._truthy(search_guard._unquote(val)):
+                        allowed_inline = True
+                    idx += 1
+                    continue
+                break
+            if idx < len(words_copy) and not allowed_inline and not backgrounded:
+                prog = os.path.basename(search_guard._unquote(words_copy[idx]))
+                if prog == "sleep":
+                    secs = _sleep_command_seconds(words_copy[idx + 1 :])
+                    if secs is not None and secs > 0.0:
+                        _add_seconds(secs)
+        if backgrounded:
+            _revert_contribs(list_contribs)
+            list_contribs.clear()
+        elif reset_list:
+            list_contribs.clear()
+
+    for idx, (kind, text, _start, _end) in enumerate(tokens):
+        if case_stack:
+            state = case_stack[-1]
+            if state == "header":
+                if kind == "word" and text == "in":
+                    case_stack[-1] = "pattern"
+                    cmd_pos = True
+                continue
+            if state == "pattern":
+                if kind == "word" and text == "esac":
+                    case_stack.pop()
+                    cmd_pos = False
+                    continue
+                if kind == "op" and text == ")":
+                    case_stack[-1] = "body"
+                    cmd_pos = True
+                    continue
+                continue
+
+        if kind == "op":
+            if text in (";;", ";&", ";;&"):
+                _flush(reset_list=True)
+                if case_stack and case_stack[-1] == "body":
+                    case_stack[-1] = "pattern"
+                cmd_pos = True
+                continue
+            if text == "&":
+                _flush(backgrounded=True, reset_list=True)
+                cmd_pos = True
+                continue
+            if text in ("(", "{"):
+                _flush(reset_list=False)
+                group_stack.append((text, []))
+                cmd_pos = True
+                continue
+            if text in (")", "}"):
+                _flush(reset_list=True)
+                expected_open = "(" if text == ")" else "{"
+                if group_stack and group_stack[-1][0] == expected_open:
+                    _opener, enclosed = group_stack.pop()
+                    if _token_followed_by_background(tokens, idx):
+                        _revert_contribs(enclosed)
+                    elif group_stack:
+                        group_stack[-1][1].extend(enclosed)
+                cmd_pos = False
+                continue
+            if text in (";", "\n"):
+                _flush(reset_list=True)
+                cmd_pos = True
+                continue
+            _flush(reset_list=False)
+            cmd_pos = True
+            continue
+
+        if cmd_pos and text == "case":
+            _flush(reset_list=True)
+            case_stack.append("header")
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "esac" and case_stack:
+            _flush(reset_list=True)
+            case_stack.pop()
+            cmd_pos = False
+            continue
+        if cmd_pos and text == "if":
+            _flush(reset_list=True)
+            frames.append([0.0, []])
+            cmd_pos = True
+            continue
+        if cmd_pos and text == "then":
+            _flush(reset_list=True)
+            if len(frames) > 1 and isinstance(frames[-1][1], list):
+                # Discard condition sleeps (if any) and start measuring the branch body.
+                frames[-1][0] = 0.0
+            cmd_pos = True
+            continue
+        if cmd_pos and text in ("elif", "else"):
+            _flush(reset_list=True)
+            if len(frames) > 1 and isinstance(frames[-1][1], list):
+                frames[-1][1].append(float(frames[-1][0]))  # type: ignore[arg-type]
+                frames[-1][0] = 0.0
+            cmd_pos = True
+            continue
+        if cmd_pos and text == "fi":
+            _flush(reset_list=True)
+            if len(frames) > 1 and isinstance(frames[-1][1], list):
+                last_val = float(frames[-1][0])  # type: ignore[arg-type]
+                branches: list[float] = list(frames[-1][1])
+                branches.append(last_val)
+                frames.pop()
+                _add_seconds(max(branches, default=0.0))
+            cmd_pos = False
+            continue
+        if cmd_pos and text in _SIMPLE_CMD_PREFIX_KEYWORDS:
+            _flush(reset_list=False)
+            cmd_pos = True
+            continue
+
+        current_words.append(text)
+        if cmd_pos and "=" in text and not text.startswith(("'", '"', "=")):
+            cmd_pos = True
+        else:
+            cmd_pos = False
+
+    _flush(reset_list=True)
+    while len(frames) > 1:
+        top = frames.pop()
+        outer_cur = float(frames[-1][0])  # type: ignore[arg-type]
+        if isinstance(top[1], list):
+            branches_rem: list[float] = list(top[1])
+            branches_rem.append(float(top[0]))  # type: ignore[arg-type]
+            frames[-1][0] = outer_cur + max(branches_rem, default=0.0)
+        else:
+            frames[-1][0] = outer_cur + float(top[0])  # type: ignore[arg-type]
+    return float(frames[0][0])  # type: ignore[arg-type]
+
+
+def _for_sleep_loop_block_message(
+    total_seconds: float, iterations: int, offered: frozenset[str] | None = None
+) -> str:
+    """Clear refusal for a long foreground ``for`` sleep-polling loop."""
+    limit = int(LONG_SLEEP_THRESHOLD_SECONDS)
+    head = (  # i18n: ignore model-facing tool refusal
+        f"blocked: this foreground `for` loop sleeps up to {_format_seconds(total_seconds)} "
+        f"across {iterations} iterations (over {limit} s), holding the shell deaf to "
+        "steering and wasting wall time."
+    )
+    bullets: list[str] = []
+    if offered is None or "wait" in offered:
+        bullets.append(  # i18n: ignore model-facing tool refusal
+            "  - `background: true` for the long-running work + `wait` on its job id"
+        )
+    if offered is None or "jobs" in offered:
+        bullets.append(  # i18n: ignore model-facing tool refusal
+            "  - `jobs op='peek'` (job_id, since=<seq>) to inspect progress instead of "
+            "sleeping in a loop"
+        )
+    bullets.append(  # i18n: ignore model-facing tool refusal
+        f"  - shorter checks totaling <= {limit} s with explicit progress inspection"
+    )
+    bullets.append(  # i18n: ignore model-facing tool refusal
+        f"  - `{ALLOW_ENV}=1` prefixed inline if you intentionally want this loop as written"
+    )
+    return "\n".join(
+        [
+            head,
+            "Do one of:",  # i18n: ignore model-facing tool refusal
+            *(f"{b};" for b in bullets[:-1]),
+            f"{bullets[-1]}.",
+        ]
+    )
+
+
+def check_long_sleep_polling_loop(
+    command: str, *, offered: frozenset[str] | None = None
+) -> str | None:
+    """Refuse a foreground ``for`` sleep-polling loop totaling over 120 s.
+
+    Detects foreground ``for <var> in $(seq [start] [step] end)`` (including
+    backticks) and ``for <var> in {start..end[..step]}`` loops whose body
+    contains literal ``sleep <S>`` calls totaling ``iterations * S >
+    LONG_SLEEP_THRESHOLD_SECONDS`` (120 s).
+
+    Zero-FP posture:
+    * skipped for ``background=True`` (at the caller), backgrounded loops
+      (``done &``, ``( for ...; done ) &``, ``{ for ...; done; } &``), and
+      inline ``LOCAL_OPERATOR_ALLOW_LONG_SLEEP=1``;
+    * ignores heredoc bodies, comments, quoted strings, short loops
+      (``<= 120 s``), and non-literal bounds (``seq 1 $N``) or durations
+      (``sleep "$S"``).
+    """
+    if "for" not in command or "sleep" not in command:
+        return None
+    if _ALLOW_INLINE_RE.search(command) is not None:
+        return None
+    for loop_kind, header, body in _extract_foreground_loops(command):
+        if loop_kind != "for" or "sleep" not in body:
+            continue
+        iterations = _for_loop_iteration_count(header)
+        if iterations is None or iterations <= 0:
+            continue
+        per_iter_seconds = _for_body_sleep_seconds(body)
+        if per_iter_seconds <= 0.0:
+            continue
+        total_seconds = iterations * per_iter_seconds
+        if total_seconds > LONG_SLEEP_THRESHOLD_SECONDS:
+            return _for_sleep_loop_block_message(total_seconds, iterations, offered)
     return None

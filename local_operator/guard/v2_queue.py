@@ -70,6 +70,15 @@ _DDL: Final = (
 
 
 @dataclass(frozen=True)
+class PromotionResult:
+    """Only returned after COMMIT. A durable ID can also be an earlier replay."""
+
+    inserted: int
+    durable: frozenset[tuple[str, str]]
+    deferred: frozenset[tuple[str, str]]
+
+
+@dataclass(frozen=True)
 class QueuedV2Row:
     id: int
     account_id: str
@@ -145,6 +154,35 @@ class GuardV2Queue:
         the count of newly stored rows.
         """
 
+        return self.promote_with_result(
+            account_id=account_id,
+            tenant_id=tenant_id,
+            install_id=install_id,
+            team_id=team_id,
+            policy_gen=policy_gen,
+            session_id=session_id,
+            decisions=decisions,
+            task_time=task_time,
+            review_cycles=review_cycles,
+            traces=traces,
+        ).inserted
+
+    def promote_with_result(
+        self,
+        *,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        team_id: str,
+        policy_gen: int,
+        session_id: str,
+        decisions: Sequence[Mapping[str, Any]] = (),
+        task_time: Sequence[Mapping[str, Any]] = (),
+        review_cycles: Sequence[Mapping[str, Any]] = (),
+        traces: Sequence[Mapping[str, Any]] = (),
+    ) -> PromotionResult:
+        """Distinguish committed IDs (including duplicates) from capacity deferrals."""
+
         if not (account_id and tenant_id and install_id and team_id and session_id):
             raise ValueError("v2 queue promotion requires complete destination identity")
 
@@ -164,7 +202,7 @@ class GuardV2Queue:
                 )
 
         if not staged:
-            return 0
+            return PromotionResult(0, frozenset(), frozenset())
 
         now = self._clock()
         conn = self._connect()
@@ -180,9 +218,24 @@ class GuardV2Queue:
             )
             available = max(0, MAX_PENDING_PER_DEST - current)
             inserted = 0
-            for family, rid, day, payload_json in staged[:available]:
+            durable: set[tuple[str, str]] = set()
+            deferred: set[tuple[str, str]] = set()
+            for family, rid, day, payload_json in staged:
+                # A replay (pending or sent) consumes no slot, even at the cap.
+                # BEGIN IMMEDIATE keeps this check and the insert indivisible.
+                key = (family, rid)
+                if conn.execute(
+                    "SELECT 1 FROM queued_records WHERE account_id = ? AND tenant_id = ?"
+                    " AND install_id = ? AND family = ? AND record_id = ?",
+                    (account_id, tenant_id, install_id, family, rid),
+                ).fetchone():
+                    durable.add(key)
+                    continue
+                if inserted >= available:
+                    deferred.add(key)
+                    continue
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO queued_records"
+                    "INSERT INTO queued_records"
                     " (account_id, tenant_id, install_id, team_id, policy_gen, session_id,"
                     "  family, record_id, day, body, created_at, state)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
@@ -200,9 +253,12 @@ class GuardV2Queue:
                         now,
                     ),
                 )
-                inserted += cur.rowcount
+                if cur.rowcount != 1:
+                    raise RuntimeError("Guard v2 queue did not store the record")
+                inserted += 1
+                durable.add(key)
             conn.execute("COMMIT")
-            return inserted
+            return PromotionResult(inserted, frozenset(durable), frozenset(deferred))
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")

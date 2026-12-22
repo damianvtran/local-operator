@@ -2578,7 +2578,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 18
+        == 20
     )
     # Message fallback when affected_count=0:
     assert (
