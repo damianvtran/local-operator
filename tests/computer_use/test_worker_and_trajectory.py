@@ -2737,7 +2737,7 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
 
     orig_dispatch = mock_computer_host._dispatch
 
-    def apps_dispatch(path: str, env: dict[str, Any]) -> dict[str, Any]:
+    def apps_dispatch(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if path == "/apps":
             return mock_computer_host._ok(
                 str(env.get("request_id", "req")),
@@ -2862,7 +2862,7 @@ async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
         ctx = ToolContext(
             cwd=str(tmp_path),
             session_id=session.session_id,
-            config_dir=mock_computer_host.config_root,
+            computer_worker=controller,
         )
         worker_tool = build_computer_tool(
             ctx,
