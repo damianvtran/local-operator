@@ -619,8 +619,8 @@ def _unresolved_move_hint(verdict: Verdict) -> str:
     has_unresolved_mv = any(
         t.target.op == "move"
         and (
-            t.target.opaque
-            or (t.target.move_relation is not None and not t.target.move_relation.resolved)
+            (t.target.move_relation is not None and not t.target.move_relation.resolved)
+            or (t.target.move_relation is None and t.target.opaque)
         )
         for t in flagged
     )

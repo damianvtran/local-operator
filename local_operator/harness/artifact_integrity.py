@@ -3598,6 +3598,8 @@ def check_uncommitted_scratchpad_deliverables(
         return []
 
     # Bounded walk of scratchpad_dir (depth <= 4, max 256 entries).
+    from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
+
     scratch_files: list[tuple[Path, os.stat_result]] = []
     stack: list[tuple[Path, int]] = [(pad, 0)]
     scanned = 0
@@ -3613,7 +3615,7 @@ def check_uncommitted_scratchpad_deliverables(
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if depth < 4:
+                            if depth < 4 and entry.name != PRE_MUTATION_BACKUP_DIRNAME:
                                 stack.append((Path(entry.path), depth + 1))
                             continue
                         if not entry.is_file(follow_symlinks=False):

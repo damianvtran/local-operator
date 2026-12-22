@@ -536,6 +536,17 @@ _AMBIENT_VARS = (
     # extra site-packages discovery across eval tests; cells covering the opt-out
     # pass it explicitly via ``environ`` or ``monkeypatch``.
     "LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES",
+    # Explicit external Python interpreter override for ``eval``
+    # (``tools/eval.py::_resolve_eval_python``). An inherited path from the
+    # operator's shell would silently hijack eval spawns across unrelated tests;
+    # tests exercising the override pass it explicitly via ``monkeypatch`` or
+    # ``child_env``.
+    "LOCAL_OPERATOR_EVAL_PYTHON",
+    # Internal parent->worker bootstrap path carrying ``local_operator``'s
+    # package directory into an external Python ``eval_worker.py``
+    # (``tools/eval_worker.py::_bootstrap_external_lop_finder``). An inherited
+    # value would install ``_LopOnlyFinder`` against a stranger's package tree.
+    "LOCAL_OPERATOR_EVAL_PKG_DIR",
     # The ``serve`` daemon's announced bind address, read by ``server/app.py``'s
     # lifespan when it publishes the rendezvous record. ``announce_to_reload_child``
     # writes it straight to ``os.environ`` (the whole point of that channel is

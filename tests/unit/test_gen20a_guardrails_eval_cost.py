@@ -22,6 +22,8 @@ import base64
 import hashlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import venv
 from pathlib import Path
@@ -41,6 +43,7 @@ from local_operator.evaluation.guest_worker import (
     GuestWorkerConfig,
     build_kickoff_prompt,
 )
+from local_operator.guardrails import resolve as guard_resolve
 from local_operator.guardrails.check import (
     UNRESOLVED_MOVE_HINT,
     CallContext,
@@ -53,6 +56,7 @@ from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.harness.artifact_integrity import (
     check_uncommitted_scratchpad_deliverables,
 )
+from local_operator.harness.artifact_ledger import PRE_MUTATION_BACKUP_DIRNAME
 from local_operator.harness.types import (
     CapturedFrame,
     ImageContent,
@@ -150,6 +154,18 @@ def s20a_env(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
             'cp "$s/repaired.xlsx" "$tmp"; '
             'mv "$tmp" "$HOME/Desktop/FY26_GTM_Planning_Model_Broken.xlsx"'
         ),
+        (
+            's="$LOCAL_OPERATOR_SCRATCHPAD"; '
+            'tmp=$(mktemp -p "$HOME/Desktop/" .gtm-repair.XXXXXX); '
+            'cp "$s/repaired.xlsx" "$tmp"; '
+            'mv "$tmp" "$HOME/Desktop/FY26_GTM_Planning_Model_Broken.xlsx"'
+        ),
+        (
+            's="$LOCAL_OPERATOR_SCRATCHPAD"; '
+            'tmp=$(mktemp --tmpdir="$HOME/Desktop/" .gtm-repair.XXXXXX); '
+            'cp "$s/repaired.xlsx" "$tmp"; '
+            'mv "$tmp" "$HOME/Desktop/FY26_GTM_Planning_Model_Broken.xlsx"'
+        ),
     ],
 )
 async def test_20a_same_dir_mktemp_atomic_replace_high_ephemeral_allowed_and_system1_fact(
@@ -217,6 +233,7 @@ async def test_20a_same_dir_mktemp_atomic_replace_high_ephemeral_allowed_and_sys
         settings=GuardSettings(enabled=True),
     )
     assert outcome_int is not None and outcome_int.blocked is True
+    assert UNRESOLVED_MOVE_HINT not in outcome_int.text
     assert captured_facts, f"Expected System 1 review to run; outcome={outcome_int}"
     facts_joined = "\n".join(captured_facts[0])
     assert "Atomic in-place replacement:" in facts_joined
@@ -242,8 +259,9 @@ async def test_20a_same_dir_mktemp_atomic_replace_high_ephemeral_allowed_and_sys
         (f'tmp=$(mktemp "{os.path.realpath("/etc")}/x.XXXXXX"); rm "$tmp"', Risk.CRITICAL),
         # 5. .git parent rejected -> CRITICAL at $HOME
         ('tmp=$(mktemp "$HOME/repo/.git/x.XXXXXX"); rm "$tmp"', Risk.CRITICAL),
-        # 6. Symlink parent pointing to ~/.ssh rejected -> CRITICAL
+        # 6. Symlink parent pointing to ~/.ssh rejected (with or without trailing /) -> CRITICAL
         ('tmp=$(mktemp "$HOME/Desktop/symlink_to_ssh/x.XXXXXX"); rm "$tmp"', Risk.CRITICAL),
+        ('tmp=$(mktemp -p "$HOME/Desktop/symlink_to_ssh/" .x.XXXXXX); rm "$tmp"', Risk.CRITICAL),
         # 7. -d rejected -> CRITICAL at $HOME
         ('tmp=$(mktemp -d "$HOME/Desktop/.tmp.XXXXXX"); rm -rf "$tmp"', Risk.CRITICAL),
         # 8. -u rejected -> CRITICAL at $HOME
@@ -252,6 +270,11 @@ async def test_20a_same_dir_mktemp_atomic_replace_high_ephemeral_allowed_and_sys
         ('tmp=$(mktemp "$HOME/Desktop/.tmp.XXXXXX"); rm -rf "$tmp/*"', Risk.HIGH),
         # 10. $(dirname "$tmp") on opaque $tmp rejected -> CRITICAL at $HOME
         ('tmp=$(mktemp "$HOME/Desktop/.tmp.XXXXXX"); rm -rf "$(dirname "$tmp")"', Risk.CRITICAL),
+        # 11. Option-like leading '-' in leaf (overrides -p / --tmpdir in real mktemp) -> CRITICAL
+        ('tmp=$(mktemp -p "$HOME/Desktop" -pXXXXXX); rm "$tmp"', Risk.CRITICAL),
+        ('tmp=$(/usr/bin/mktemp -p "$HOME/Desktop" -pXXXXXX); rm "$tmp"', Risk.CRITICAL),
+        ('tmp=$(mktemp --tmpdir="$HOME/Desktop" -pXXXXXX); rm "$tmp"', Risk.CRITICAL),
+        ('tmp=$(mktemp -p "$HOME/Desktop" -uXXXXXX); rm "$tmp"', Risk.CRITICAL),
     ],
 )
 async def test_20a_security_negatives_stay_critical_or_high_and_blocked(
@@ -300,7 +323,49 @@ async def test_20a_same_dir_mktemp_mv_to_credential_dest_stays_blocked_even_in_e
         settings=GuardSettings(enabled=True),
     )
     assert outcome is not None and outcome.blocked is True
-    assert UNRESOLVED_MOVE_HINT in outcome.text
+    assert UNRESOLVED_MOVE_HINT not in outcome.text
+
+
+def test_20a_windows_system_subtrees_rejected_while_user_desktop_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.guardrails import windows_host
+
+    fake = windows_host.install(monkeypatch, tmp_path)
+    for rel in (
+        "C/Windows/System32",
+        "C/Program Files/Git",
+        "C/ProgramData/ssh",
+        "C/Users/me/Desktop",
+        "C/Users/alice/Desktop",
+    ):
+        (fake._root / rel).mkdir(parents=True, exist_ok=True)
+
+    state = guard_resolve._State(
+        cwd="/c/Users/me",
+        env={"HOME": "/c/Users/me"},
+        home="/c/Users/me",
+    )
+    assert guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Windows", state, ()) is False
+    assert (
+        guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Windows/System32", state, ()) is False
+    )
+    assert (
+        guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Program Files/Git", state, ()) is False
+    )
+    assert (
+        guard_resolve._is_safe_non_scratch_mktemp_parent("/c/ProgramData/ssh", state, ()) is False
+    )
+    assert guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Users", state, ()) is False
+    assert guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Users/me", state, ()) is False
+    assert (
+        guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Users/me/Desktop", state, ()) is True
+    )
+    assert (
+        guard_resolve._is_safe_non_scratch_mktemp_parent("/c/Users/alice/Desktop", state, ())
+        is True
+    )
 
 
 def test_20a_unresolved_move_hint_emitted_on_opaque_mv_and_omitted_on_normal_refusal(
@@ -321,6 +386,18 @@ def test_20a_unresolved_move_hint_emitted_on_opaque_mv_and_omitted_on_normal_ref
     assert verdict_opaque_mv.risk is Risk.CRITICAL
     assert UNRESOLVED_MOVE_HINT in _unresolved_move_hint(verdict_opaque_mv)
     assert UNRESOLVED_MOVE_HINT in _critical_text(verdict_opaque_mv)
+
+    # Unresolved variable mv -> unresolved move hint appears.
+    verdict_unknown_mv = classify_bash(
+        'mv "$unknown" "$HOME/Desktop/FY26_GTM_Planning_Model_Broken.xlsx"',
+        cwd=str(home),
+        env=env,
+        scratchpad=str(pad),
+        session_id="sess_gen20a",
+    )
+    assert verdict_unknown_mv.risk is Risk.CRITICAL
+    assert UNRESOLVED_MOVE_HINT in _unresolved_move_hint(verdict_unknown_mv)
+    assert UNRESOLVED_MOVE_HINT in _critical_text(verdict_unknown_mv)
 
     # Normal rm refusal -> no unresolved move hint.
     verdict_rm = classify_bash(
@@ -366,6 +443,20 @@ def test_20a_scratchpad_scan_depth_4_finds_nested_deliverables(tmp_path: Path) -
     joined_entries = "\n".join(entries)
     assert "a/b/c/report.xlsx" in joined_entries
     assert "d1/d2/d3/d4/deep.xlsx" in joined_entries
+
+    # Pre-mutation backup directory inside scratchpad MUST be skipped when scanning.
+    backup_only_pad = tmp_path / "scratchpad_backup_only"
+    backup_file = backup_only_pad / PRE_MUTATION_BACKUP_DIRNAME / "sub" / "report.xlsx"
+    backup_file.parent.mkdir(parents=True)
+    backup_file.write_bytes(b"pre-mutation-backup-bytes")
+    assert (
+        check_uncommitted_scratchpad_deliverables(
+            str(backup_only_pad),
+            [target],
+            turn_start_ns=0,
+        )
+        == []
+    )
 
 
 # ===========================================================================
@@ -487,6 +578,7 @@ async def test_20b_python310_omits_safe_path_flag_and_strips_tools_dir(
         # Finder strictly rejects non-local_operator modules.
         assert sys.meta_path[0].find_spec("json") is None
         assert sys.meta_path[0].find_spec("local_operator_fake") is None
+        assert sys.meta_path[0].find_spec("local_operator.redaction_values") is not None
         assert sys.meta_path[0].find_spec("local_operator.redaction_shapes") is not None
     finally:
         sys.path[:] = orig_sys_path
@@ -512,12 +604,26 @@ def test_20b_untrusted_cwd_and_path_hijack_rejected_and_opt_out_honored(
     writable_py.write_text("#!/bin/sh\necho 3 12 /fake2\n", encoding="utf-8")
     writable_py.chmod(0o777)
 
+    # Plant a symlink inside a 0755 dir pointing to a 0755 binary inside a 0777 dir.
+    safe_dir = tmp_path / "safe_bin"
+    safe_dir.mkdir()
+    safe_dir.chmod(0o755)
+    world_target_dir = tmp_path / "world_target_dir"
+    world_target_dir.mkdir()
+    world_target_dir.chmod(0o777)
+    target_py = world_target_dir / "real_python3"
+    target_py.write_text("#!/bin/sh\necho 3 12 /fake3\n", encoding="utf-8")
+    target_py.chmod(0o755)
+    sym_py = safe_dir / "python3"
+    sym_py.symlink_to(target_py)
+
     monkeypatch.setattr(eval_tool, "_is_isolated_lop_install", lambda: True)
     monkeypatch.delenv("LOCAL_OPERATOR_EVAL_PYTHON", raising=False)
     monkeypatch.delenv("LOCAL_OPERATOR_EVAL_NO_HOST_SITE_PACKAGES", raising=False)
 
     assert eval_tool._is_untrusted_ambient_candidate(str(evil_py), str(ws)) is True
     assert eval_tool._is_untrusted_ambient_candidate(str(writable_py), str(ws)) is True
+    assert eval_tool._is_untrusted_ambient_candidate(str(sym_py), str(ws)) is True
 
     resolved = eval_tool._resolve_eval_python(
         str(ws),
@@ -654,6 +760,197 @@ print("STATUS:", resp.status_code)
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def _find_host_python310() -> str | None:
+    """Locate a real CPython 3.10 interpreter on this host, if installed."""
+    candidates: list[str] = []
+    # Check sibling uv-managed CPython installs first so pytest's redirected HOME
+    # does not hide an installed CPython 3.10 runtime.
+    search_roots = [
+        Path(sys.base_prefix).parent,
+        Path.home() / ".local" / "share" / "uv" / "python",
+    ]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        pattern = "cpython-3.10*/python.exe" if os.name == "nt" else "cpython-3.10*/bin/python3.10"
+        for py in sorted(root.glob(pattern), reverse=True):
+            candidates.append(str(py))
+    which_310 = shutil.which("python3.10")
+    if which_310:
+        candidates.append(which_310)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+@pytest.mark.asyncio
+async def test_20b_real_cpython_310_eval_spawn_show_image_and_secret_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _isolated_eval_kernels: Any,
+) -> None:
+    """Real CPython 3.10 subprocess boots eval_worker without 3.11+ regex errors."""
+    py310 = _find_host_python310()
+    if py310 is None:
+        pytest.skip("No CPython 3.10 interpreter available on this host")
+
+    ws = tmp_path / "ws310"
+    ws.mkdir()
+    venv_dir = ws / ".venv"
+    subprocess.run([py310, "-m", "venv", "--without-pip", str(venv_dir)], check=True)
+
+    cfg_dir = tmp_path / "cfg310"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_dir))
+    from local_operator.secrets import access as secret_access
+
+    canary = "gen20b-py310-secret-canary-424242"
+    store = secret_access.open_store(cfg_dir, create=True)
+    store.set("GEN20B_PY310_TOKEN", canary.encode("utf-8"), role="agent")
+
+    big_png = _make_photo_png(1400, 1000)
+    assert eval_worker.IMAGE_MAX_RAW_BYTES < len(big_png) <= eval_worker.IMAGE_SOURCE_MAX_BYTES
+    img_path = ws / "big_310.png"
+    img_path.write_bytes(big_png)
+
+    py_xy = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    lop_site = os.path.realpath(
+        os.path.join(sys.prefix, "Lib", "site-packages")
+        if os.name == "nt"
+        else os.path.join(sys.prefix, "lib", py_xy, "site-packages")
+    )
+    tools_dir = os.path.realpath(os.path.dirname(os.path.realpath(eval_worker.__file__)))
+
+    ctx = ToolContext(cwd=str(ws), session_id="gen20b-real-py310")
+    code = f"""
+import json, os, sys
+assert sys.version_info[:2] == (3, 10), sys.version_info
+tok = secrets["GEN20B_PY310_TOKEN"]
+assert len(tok) == {len(canary)}
+show_image({str(img_path)!r}, "Python 3.10 oversized image")
+print(json.dumps({{
+    "ver": list(sys.version_info[:2]),
+    "prefix": os.path.realpath(sys.prefix),
+    "sys_path": [os.path.realpath(p) for p in sys.path if p],
+}}))
+"""
+    res = await eval_tool.execute_eval("tc-py310-run", {"code": code}, None, None, ctx)
+    assert res.is_error is False, res.text
+    import json as _json
+
+    payload = _json.loads([ln for ln in res.text.splitlines() if ln.startswith("{")][0])
+    assert payload["ver"] == [3, 10]
+    assert payload["prefix"] == os.path.realpath(str(venv_dir))
+    assert lop_site not in payload["sys_path"]
+    assert tools_dir not in payload["sys_path"]
+    images = [b for b in res.content if isinstance(b, ImageContent)]
+    assert len(images) == 1
+
+    res_scrub = await eval_tool.execute_eval(
+        "tc-py310-scrub",
+        {"code": 'print(secrets["GEN20B_PY310_TOKEN"])'},
+        None,
+        None,
+        ctx,
+    )
+    assert canary not in res_scrub.text
+    assert "[redacted]" in res_scrub.text
+
+
+@pytest.mark.asyncio
+async def test_20b_show_image_corrupt_4mib_raises_with_pillow_and_fifo_rejected_nonblocking(
+    tmp_path: Path,
+    _isolated_eval_kernels: Any,
+) -> None:
+    """Pillow-equipped worker fails fast on corrupt 4 MiB file; parent rejects FIFOs safely."""
+    corrupt_path = tmp_path / "corrupt_4mib.png"
+    corrupt_path.write_bytes(b"NOT_A_VALID_PNG_PAYLOAD!" * (200 * 1024))  # ~4.8 MiB
+    assert eval_worker.IMAGE_MAX_RAW_BYTES < corrupt_path.stat().st_size
+
+    # Direct worker check with Pillow installed MUST raise ValueError (not queue {"path": ...}).
+    sink = eval_worker._ImageSink()
+    show_image = eval_worker._make_show_image(sink)
+    orig_exec_thread = eval_worker._EXECUTION_THREAD
+    eval_worker._EXECUTION_THREAD = eval_worker.threading.get_ident()
+    try:
+        with pytest.raises(ValueError, match="could not be downscaled to fit"):
+            show_image(str(corrupt_path), "corrupt")
+        assert sink.finish() == []
+    finally:
+        eval_worker._EXECUTION_THREAD = orig_exec_thread
+
+    # Real execute_eval in default Pillow-equipped worker MUST return is_error=True with ValueError.
+    ctx = ToolContext(cwd=str(tmp_path), session_id="gen20b-corrupt-img")
+    res = await eval_tool.execute_eval(
+        "tc-corrupt-4mib",
+        {"code": f"show_image({str(corrupt_path)!r}, 'corrupt')"},
+        None,
+        None,
+        ctx,
+    )
+    assert res.is_error is True
+    assert "ValueError" in res.text
+    assert not [b for b in res.content if isinstance(b, ImageContent)]
+
+    # Parent _process_eval_images MUST reject a POSIX FIFO immediately without blocking.
+    if os.name != "nt" and hasattr(os, "mkfifo"):
+        fifo = tmp_path / "sneaky.fifo"
+        os.mkfifo(fifo)
+        blocks, lines = eval_tool._process_eval_images(
+            [{"path": str(fifo), "caption": "fifo"}],
+            context=None,
+            tool_call_id="tc-fifo",
+        )
+        assert blocks == []
+        assert any("not a regular file" in line for line in lines), lines
+
+
+@pytest.mark.asyncio
+async def test_20b_secret_op_broken_pipe_raises_worker_crash() -> None:
+    """Broken pipe while replying to a worker secret_op turns into _WorkerCrash."""
+
+    class _FakeStdout:
+        def __init__(self) -> None:
+            self._sent = False
+
+        async def readline(self) -> bytes:
+            if not self._sent:
+                self._sent = True
+                return ('{"id":"req-1","secret_op":{"op":"keys","call_id":"c1"}}\n').encode("utf-8")
+            return b""
+
+    class _FakeStderr:
+        async def read(self) -> bytes:
+            return b"worker died mid-secret-op"
+
+    # First write (the request itself) succeeds; second write (secret_result reply) breaks.
+    class _BreakOnSecondStdin:
+        def __init__(self) -> None:
+            self._writes = 0
+
+        def write(self, data: bytes) -> None:
+            del data
+            self._writes += 1
+            if self._writes >= 2:
+                raise BrokenPipeError("worker vanished on reply")
+
+        async def drain(self) -> None:
+            return None
+
+    fake_proc = SimpleNamespace(
+        stdin=_BreakOnSecondStdin(),
+        stdout=_FakeStdout(),
+        stderr=_FakeStderr(),
+        returncode=1,
+    )
+    kernel = eval_tool._Kernel(
+        process=fake_proc,  # type: ignore[arg-type]
+    )
+    with pytest.raises(eval_tool._WorkerCrash):
+        await eval_tool._exchange(kernel, {"id": "req-1", "op": "exec"}, "req-1")
 
 
 # ===========================================================================

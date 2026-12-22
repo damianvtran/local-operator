@@ -143,12 +143,13 @@ def _bootstrap_external_lop_finder() -> None:
 
 _bootstrap_external_lop_finder()
 
-# The one mask policy, for the streaming frames. ``redaction_shapes`` is
-# stdlib-only by contract (it is imported from the CLI startup path), so this
-# adds no dependency the worker would not otherwise need to output anything — and
-# importing it here rather than re-implementing the loop is what keeps a streamed
-# frame masked by the same spelling list as the settled response.
-from local_operator.redaction_shapes import StreamMasker  # noqa: E402
+# The one mask policy, for the streaming frames. ``redaction_values`` is
+# stdlib-only and Python 3.10+ compatible (unlike ``redaction_shapes``, whose
+# credential-shape regex table uses Python 3.11+ possessive quantifiers and
+# atomic groups), so external Python 3.10 workers start cleanly while keeping
+# streamed frames masked by the exact same spelling list as the settled
+# response.
+from local_operator.redaction_values import StreamMasker  # noqa: E402
 
 # The ONE type/key/response vocabulary, shared with the parent and the desktop
 # route. Imported at module level, before ``_enable_cwd_imports``, so it resolves
@@ -1083,32 +1084,38 @@ class _ImageSink:
         return list(self.items)
 
 
-def _shrink_image_for_ipc(
+def _try_shrink_image_for_ipc(
     raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
-) -> bytes | None:
+) -> tuple[bytes | None, bool]:
     """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow.
+
+    Returns ``(shrunk_bytes_or_none, pil_available)`` so ``show_image()`` can
+    strictly gate its ``{"path": ...}`` parent-decode fallback on Pillow being
+    absent (``pil_available is False``), rather than swallowing corrupt-image
+    decode errors or IPC budget exhaustion in Pillow-equipped workers.
 
     Only called when a valid source exceeds ``target_bytes`` (never on the
     normal ``<= 3 MiB`` path), so workers that never send oversized images pay
     zero Pillow import cost and preserve original bytes verbatim for parent
     ``source_sha256`` hashing.
     """
-    if target_bytes <= 0:
-        return None
     try:
         from PIL import Image, ImageOps
     except ImportError:
-        return None
+        return None, False
+
+    if target_bytes <= 0:
+        return None, True
 
     try:
         with Image.open(io.BytesIO(raw)) as opened:
             width, height = opened.size
             if width <= 0 or height <= 0 or width * height > _IMAGE_SHRINK_MAX_PIXELS:
-                return None
+                return None, True
             opened.load()
             image = ImageOps.exif_transpose(opened)
     except Exception:  # noqa: BLE001 — unreadable/corrupt bytes fall back to caller's error
-        return None
+        return None, True
 
     if max_edge_hint is None:
         if image.height > image.width and image.height >= 1300:
@@ -1148,7 +1155,7 @@ def _shrink_image_for_ipc(
                 png_img.save(buf, format="PNG", optimize=True)
                 encoded = buf.getvalue()
                 if len(encoded) <= target_bytes:
-                    return encoded
+                    return encoded, True
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1170,10 +1177,20 @@ def _shrink_image_for_ipc(
                 jpeg_img.save(buf, format="JPEG", quality=quality, optimize=True)
                 encoded = buf.getvalue()
                 if len(encoded) <= target_bytes:
-                    return encoded
+                    return encoded, True
             except Exception:  # noqa: BLE001
                 continue
-    return None
+    return None, True
+
+
+def _shrink_image_for_ipc(
+    raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
+) -> bytes | None:
+    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow."""
+    shrunk, _pil_available = _try_shrink_image_for_ipc(
+        raw, target_bytes, max_edge_hint=max_edge_hint
+    )
+    return shrunk
 
 
 def _capture_image_bytes(source: Any) -> bytes:
@@ -1318,7 +1335,9 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
         effective_max_edge = max_edge
 
         if len(raw) > effective_cap:
-            shrunk = _shrink_image_for_ipc(raw, effective_cap, max_edge_hint=max_edge)
+            shrunk, pil_available = _try_shrink_image_for_ipc(
+                raw, effective_cap, max_edge_hint=max_edge
+            )
             if shrunk is not None and len(shrunk) <= effective_cap:
                 raw = shrunk
                 if effective_max_edge is None:
@@ -1334,7 +1353,11 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
                             effective_max_edge = min(_edge, _IMAGE_SHRINK_HIGH_DPI_EDGE)
                     except Exception:  # noqa: BLE001
                         pass
-            elif isinstance(source, (str, os.PathLike)) and len(raw) <= IMAGE_SOURCE_MAX_BYTES:
+            elif (
+                not pil_available
+                and isinstance(source, (str, os.PathLike))
+                and len(raw) <= IMAGE_SOURCE_MAX_BYTES
+            ):
                 # External Python workers may lack Pillow; pass the validated
                 # regular-file path to parent ``eval.py`` (which runs in lop's
                 # Pillow-equipped interpreter) to decode and downscale safely.

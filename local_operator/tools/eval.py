@@ -56,6 +56,7 @@ import signal as process_signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -292,6 +293,7 @@ _PYTHON_PROBE_CACHE: OrderedDict[tuple[str, int, int], tuple[tuple[int, int], st
     OrderedDict()
 )
 _PYTHON_PROBE_CACHE_MAX = 64
+_PYTHON_PROBE_LOCK = threading.Lock()
 
 
 def _is_isolated_lop_install() -> bool:
@@ -350,9 +352,10 @@ def _probe_python_interpreter(candidate: str) -> tuple[tuple[int, int], str] | N
     except OSError:
         return None
 
-    if cache_key in _PYTHON_PROBE_CACHE:
-        _PYTHON_PROBE_CACHE.move_to_end(cache_key)
-        return _PYTHON_PROBE_CACHE[cache_key]
+    with _PYTHON_PROBE_LOCK:
+        if cache_key in _PYTHON_PROBE_CACHE:
+            _PYTHON_PROBE_CACHE.move_to_end(cache_key)
+            return _PYTHON_PROBE_CACHE[cache_key]
 
     probe_env = {
         k: v
@@ -391,10 +394,11 @@ def _probe_python_interpreter(candidate: str) -> tuple[tuple[int, int], str] | N
     except (OSError, ValueError, subprocess.SubprocessError):
         result = None
 
-    _PYTHON_PROBE_CACHE[cache_key] = result
-    _PYTHON_PROBE_CACHE.move_to_end(cache_key)
-    while len(_PYTHON_PROBE_CACHE) > _PYTHON_PROBE_CACHE_MAX:
-        _PYTHON_PROBE_CACHE.popitem(last=False)
+    with _PYTHON_PROBE_LOCK:
+        _PYTHON_PROBE_CACHE[cache_key] = result
+        _PYTHON_PROBE_CACHE.move_to_end(cache_key)
+        while len(_PYTHON_PROBE_CACHE) > _PYTHON_PROBE_CACHE_MAX:
+            _PYTHON_PROBE_CACHE.popitem(last=False)
     return result
 
 
@@ -440,11 +444,11 @@ def _is_untrusted_ambient_candidate(candidate: str, cwd: str) -> bool:
                 return True
             if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 return True
-            parent_dir = os.path.dirname(cand_abs)
-            if parent_dir:
-                pst = os.stat(parent_dir)
-                if pst.st_mode & stat.S_IWOTH:
-                    return True
+            for parent_dir in {os.path.dirname(cand_abs), os.path.dirname(cand_real)}:
+                if parent_dir:
+                    pst = os.stat(parent_dir)
+                    if pst.st_mode & stat.S_IWOTH:
+                        return True
         except OSError:
             return True
 
@@ -1372,7 +1376,7 @@ def _drain_scrub_channel(kernel: _Kernel) -> list[str]:
     return kernel.scrub_values
 
 
-def _handle_secret_op_sync(secret_req: dict[str, Any], kernel: _Kernel) -> dict[str, Any]:
+def _handle_secret_op_sync(secret_req: dict[str, Any]) -> dict[str, Any]:
     """Execute one encrypted-store lookup for an external Python worker lacking cryptography."""
     op = secret_req.get("op")
     name = secret_req.get("name")
@@ -1392,10 +1396,7 @@ def _handle_secret_op_sync(secret_req: dict[str, Any], kernel: _Kernel) -> dict[
                 val = store_secrets[name]
             except KeyError:
                 return {"ok": True, "found": False}
-            raw_val = str(val)
-            if raw_val and raw_val not in kernel.scrub_values:
-                kernel.scrub_values.append(raw_val)
-            return {"ok": True, "found": True, "value": raw_val}
+            return {"ok": True, "found": True, "value": str(val)}
         return {"ok": False, "error_type": "ValueError", "error": f"unsupported secret op: {op!r}"}
     except Exception as exc:  # noqa: BLE001 — surface store errors cleanly to worker
         return {"ok": False, "error_type": type(exc).__name__, "error": str(exc)}
@@ -1449,7 +1450,15 @@ async def _exchange(
             continue
         secret_req = response.get("secret_op")
         if isinstance(secret_req, dict):
-            secret_result = await asyncio.to_thread(_handle_secret_op_sync, secret_req, kernel)
+            secret_result = await asyncio.to_thread(_handle_secret_op_sync, secret_req)
+            if (
+                secret_req.get("op") == "get"
+                and secret_result.get("ok")
+                and secret_result.get("found")
+            ):
+                raw_val = secret_result.get("value")
+                if isinstance(raw_val, str) and raw_val and raw_val not in kernel.scrub_values:
+                    kernel.scrub_values.append(raw_val)
             wire = json.dumps(
                 {
                     "id": request_id,
@@ -1457,8 +1466,11 @@ async def _exchange(
                     "secret_result": secret_result,
                 }
             )
-            stdin.write((wire + "\n").encode())
-            await stdin.drain()
+            try:
+                stdin.write((wire + "\n").encode())
+                await stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise _WorkerCrash(await _read_crash_stderr(kernel)) from exc
             continue
         call = response.get("tool_call")
         if isinstance(call, dict):
@@ -2298,9 +2310,14 @@ def _process_eval_images(
         elif isinstance(img_path, str) and img_path and os.path.isabs(img_path):
             from local_operator.tools.eval_worker import IMAGE_SOURCE_MAX_BYTES
 
+            fd: int | None = None
             try:
                 real_img_path = os.path.realpath(img_path)
-                st = os.stat(real_img_path)
+                # Open non-blocking and inspect the opened fd so a TOCTOU swap
+                # to a FIFO/named pipe cannot hang the asyncio event loop.
+                open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+                fd = os.open(real_img_path, open_flags)
+                st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     lines.append(  # i18n: ignore model-facing tool result
                         f"[{label} error: image path is not a regular file]"
@@ -2311,7 +2328,8 @@ def _process_eval_images(
                         f"[{label} error: image file size out of bounds ({st.st_size} bytes)]"
                     )
                     continue
-                with open(real_img_path, "rb") as handle:
+                with os.fdopen(fd, "rb") as handle:
+                    fd = None
                     raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
                 if len(raw) > IMAGE_SOURCE_MAX_BYTES:
                     lines.append(  # i18n: ignore model-facing tool result
@@ -2323,6 +2341,12 @@ def _process_eval_images(
                     f"[{label} error: cannot read image file ({exc.strerror or exc})]"
                 )
                 continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         else:
             lines.append(  # i18n: ignore model-facing tool result
                 f"[{label} error: missing image data]"

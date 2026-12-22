@@ -2351,7 +2351,7 @@ def _is_safe_non_scratch_mktemp_parent(
         return False
 
     try:
-        if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
+        if not os.path.isdir(parent_norm) or os.path.realpath(parent_norm) != parent_norm:
             return False
     except OSError:
         return False
@@ -2432,14 +2432,24 @@ def _is_safe_non_scratch_mktemp_parent(
         return False
 
     parent_cmp = _mktemp_norm_cmp(parent_norm, fold=fold)
+    host_sys_roots = hostpath.system_roots()
     critical_exact = {_mktemp_norm_cmp(r, fold=fold) for r in _MKTEMP_CRITICAL_ROOTS} | {
-        _mktemp_norm_cmp(r, fold=fold) for r in hostpath.system_roots()
+        _mktemp_norm_cmp(r, fold=fold) for r in host_sys_roots
     }
     if parent_cmp in critical_exact:
         return False
 
+    # Protect Windows system subtrees (C:\Windows\System32, C:\Program Files\...,
+    # C:\ProgramData\...) while keeping /<drive>/Users exact-only (mirroring POSIX
+    # /Users so C:\Users\alice\Desktop remains eligible while C:\Users is blocked).
+    windows_protected_subtrees = tuple(
+        r
+        for r in host_sys_roots
+        if not re.fullmatch(r"/[a-z]/users", _mktemp_norm_cmp(r, fold=True))
+    )
     if any(
-        _mktemp_same_or_under(parent_norm, sub, fold=fold) for sub in _MKTEMP_PROTECTED_SUBTREES
+        _mktemp_same_or_under(parent_norm, sub, fold=fold)
+        for sub in (*_MKTEMP_PROTECTED_SUBTREES, *windows_protected_subtrees)
     ):
         return False
 
@@ -7970,12 +7980,18 @@ class _Walker:
             or ".." in parent.split("/")
             or ".." in leaf.split("/")
             or "/" in leaf
+            or leaf.startswith("-")
             or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6,}", leaf)
-            or any(parent == p or parent.startswith(p.rstrip("/") + "/") for p in self.linked)
+        ):
+            return
+        parent_clean = parent.rstrip("/") or "/"
+        if any(
+            parent_clean == p.rstrip("/") or parent_clean.startswith(p.rstrip("/") + "/")
+            for p in self.linked
         ):
             return
         try:
-            if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
+            if not os.path.isdir(parent_clean) or os.path.realpath(parent_clean) != parent_clean:
                 return
         except OSError:
             return
@@ -7990,16 +8006,19 @@ class _Walker:
                 in_verified_scratchpad = (
                     os.path.isdir(scratch)
                     and os.path.realpath(scratch) == scratch
-                    and (parent == scratch or parent.startswith(scratch.rstrip("/") + "/"))
+                    and (
+                        parent_clean == scratch
+                        or parent_clean.startswith(scratch.rstrip("/") + "/")
+                    )
                 )
             except OSError:
                 in_verified_scratchpad = False
 
         if not in_verified_scratchpad and not _is_safe_non_scratch_mktemp_parent(
-            parent, self.state, self.linked
+            parent_clean, self.state, self.linked
         ):
             return
-        word.text = raw.parts[0].text + parent + "/" + OPAQUE_MARK
+        word.text = raw.parts[0].text + parent_clean + "/" + OPAQUE_MARK
         word.opaque = True
         word.opaque_contained = True
         word.temp = True
