@@ -896,6 +896,125 @@ async def test_a_stop_outlives_a_message_that_was_still_being_decoded(tmp_path, 
         await session.dispose()
 
 
+def _queue_card(session: Session) -> tuple[Any, str]:
+    """A question card on the session's real queue, open for ten minutes."""
+    queue = session.ask_queue()
+    assert queue is not None
+    options = [{"label": "yes"}, {"label": "no"}]
+    questions = [{"id": "q0", "question": "Which one?", "options": options}]
+    outcome = queue.enqueue(questions, 600)
+    assert outcome["ok"] is True, outcome
+    return queue, outcome["details"]["ask_id"]
+
+
+async def _pass_the_deadline(queue: Any) -> None:
+    late = queue._now() + 700_000
+    queue._now = lambda: late
+    await queue.reconcile()
+
+
+async def _recovery_check(session: Session, handle: ServingSessionHandle, directory) -> None:
+    await wait_for(lambda: not session.is_streaming and not session._turn_lock.locked())
+    _age_goal_record(directory)
+    handle.rearm_goal_judge()
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["in time", "late"])
+async def test_answering_a_card_lets_a_stopped_goal_continue(tmp_path, when):
+    """The answer is the user acting: it must not run one turn and then go quiet."""
+    directory = tmp_path / "sess"
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        queue, ask_id = _queue_card(session)
+        await _stop_while_judging(session, handle, stream)
+        if when == "late":
+            await _pass_the_deadline(queue)
+            await _recovery_check(session, handle, directory)
+            assert session.goal_judge_state.held and stream.turn_calls == 1
+        await handle.ask_respond(ask_id, {"q0": ["yes"]}, by="desktop")
+        await wait_for(lambda: session.goal_status == "done")
+        assert goal_continuation_prompt("Ship it") in _user_rows(session)
+        assert not session.goal_judge_state.held
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["decline", "dismiss", "withdraw", "deadline"])
+async def test_a_card_nobody_answered_leaves_a_stopped_goal_held(tmp_path, ending):
+    directory = tmp_path / "sess"
+    stream = JudgeStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        queue, ask_id = _queue_card(session)
+        await _stop_while_judging(session, handle, stream)
+        if ending == "decline":
+            await handle.ask_decline(ask_id, by="desktop")
+        elif ending == "dismiss":
+            await handle.ask_dismiss(ask_id, by="desktop")
+        elif ending == "withdraw":
+            assert queue.withdraw(ask_id, reason="moot")["ok"] is True
+            await queue.reconcile()
+        else:
+            await _pass_the_deadline(queue)
+        await asyncio.sleep(0.05)
+        await _recovery_check(session, handle, directory)
+        assert session.goal_judge_state.held
+        assert len(stream.judge_calls) == 1
+        assert goal_continuation_prompt("Ship it") not in _user_rows(session)
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_the_answer_still_holds_the_goal(tmp_path):
+    """The answer waits on a live turn, then the user stops. The stop is later."""
+    started = asyncio.Event()
+
+    class HeldTurnStream(JudgeStream):
+        def __call__(self, request, signal=None):
+            events = super().__call__(request, signal)
+            hold = self.turn_calls == 1
+
+            async def gen():
+                if hold:
+                    started.set()
+                    await asyncio.Event().wait()
+                async for event in events:
+                    yield event
+
+            return gen()
+
+    directory = tmp_path / "sess"
+    stream = HeldTurnStream([JUDGE_CONTINUE, JUDGE_ACHIEVED])
+    session = make_owner_session(directory, stream)
+    session.arm_goal("Ship it")
+    handle = make_handle(session)
+    try:
+        _queue, ask_id = _queue_card(session)
+        await handle.prompt("Ship it", command_id="c1")
+        await asyncio.wait_for(started.wait(), 20)
+        await handle.ask_respond(ask_id, {"q0": ["yes"]}, by="desktop")
+        await RuntimeServer(handle, kind="tui")._dispatch("abort", {"op": "abort"})
+        # The parked answer is still delivered, in a turn of its own.
+        await wait_for(lambda: stream.turn_calls == 2)
+        await _recovery_check(session, handle, directory)
+        assert session.goal_judge_state.held
+        assert stream.judge_calls == []
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("origin", ["session abort", "supervisor cancel", "restart handoff"])
 async def test_an_abort_the_harness_makes_does_not_hold_the_goal(tmp_path, origin):

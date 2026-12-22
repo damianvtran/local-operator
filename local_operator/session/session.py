@@ -17871,6 +17871,22 @@ class Session:
         """
         if not messages or self._disposed:
             return
+        if any(
+            ask_answer_is_person(message)
+            # A LATE answer is one too. That helper leaves it out for the
+            # highlights, but the user still acted and it still opens a turn.
+            or (
+                message.custom_type == ASK_RESPONSE_MESSAGE_TYPE
+                and message.details.get("status") == "late"
+            )
+            for message in messages
+        ):
+            # Answering a card is the user acting, like a typed message, so a goal
+            # they stopped may go on from here. A decline, a dismissal and a
+            # deadline notice are not a request for more work and leave it held.
+            from local_operator.session.goal_judge import release_user_stop
+
+            release_user_stop(self)
         if self._is_streaming:
             for message in messages:
                 self._courtesy_wake_count += 1
