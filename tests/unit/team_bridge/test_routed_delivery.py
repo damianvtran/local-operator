@@ -10,6 +10,7 @@ untouched.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import closing
 from pathlib import Path
@@ -453,7 +454,8 @@ def test_a_retry_after_the_sweep_goes_to_the_designated_session(tmp_path, monkey
         return detail
 
     monkeypatch.setattr(conversation_mod, "deliver_wake", unconfirmed)
-    _run(owner, config_dir)
+    with pytest.raises(AssertionError, match="the wake did not go out"):
+        _run(owner, config_dir)  # the rig makes a held card loud
     row = _reservation(store, owner)
     assert row["card_posted_at"] is None and row["routed_session"] == ASKER
     later = row["created_at"] + routing.ROUTED_RECLAIM_AFTER_S + 120

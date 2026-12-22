@@ -1227,6 +1227,7 @@ async def test_sender_notified_neutralizes_case_and_spaced_closing_tags(tmp_path
         await session.dispose()
 
 
+@pytest.mark.asyncio
 async def test_a_resend_is_a_duplicate_while_its_wake_turn_waits_for_the_lock(tmp_path):
     """An idle wake writes its row inside the turn, and the turn may have to queue.
 
