@@ -195,6 +195,7 @@ def atomic_write_bytes(target, data, *, mode=None):
         pytest.param("import fcntl\n", ["import fcntl"], id="module-import"),
         pytest.param("from signal import SIGKILL\n", ["signal.SIGKILL"], id="from-import"),
         pytest.param("import os as _o\n_o.getuid()\n", ["os.getuid"], id="aliased-module"),
+        pytest.param("from ours import os\nos.getuid()\n", ["os.getuid"], id="stand-in-module"),
         pytest.param("import os\ngetattr(os, 'getuid')()\n", ["os.getuid"], id="bare-getattr"),
         pytest.param("import os\nos.stat('x').st_blocks\n", [".st_blocks"], id="stat-field"),
         pytest.param("import socket\nsocket.AF_UNIX\n", ["socket.AF_UNIX"], id="socket"),

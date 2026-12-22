@@ -256,6 +256,12 @@ class _Walker:
                 for alias in node.names:
                     name = alias.asname or alias.name.partition(".")[0]
                     self.modules[name] = alias.name if alias.asname else name
+            elif isinstance(node, ast.ImportFrom):
+                # ``from ours import os`` hands out a stand-in that forwards what it does
+                # not change, so a name Windows lacks is just as missing from it.
+                for alias in node.names:
+                    if alias.name in surface.attributes:
+                        self.modules[alias.asname or alias.name] = alias.name
         self.caught: list[bool] = [False]
         self.scope = self._scope(None, file.tree.body)
 
