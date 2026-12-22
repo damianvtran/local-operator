@@ -336,19 +336,22 @@ def test_pending_approval_card_refuses_the_segment_and_answers_nothing(live: Any
 
 
 @pytest.mark.parametrize(
-    ("code", "reason"),
+    ("code", "reason", "expected_default_fallback"),
     [
-        (4400, "protocol_error"),
-        (4402, "insufficient_credits"),
-        (4403, "profile_deleted"),
-        (4429, "stream_limit_reached"),
-        (4503, "isolation_unavailable"),
-        (4503, "live_transport_unavailable"),  # the hub cannot opt into fallback
+        (4400, "protocol_error", None),
+        (4402, "insufficient_credits", None),
+        (4403, "profile_deleted", "stage_a"),
+        (4429, "stream_limit_reached", "stage_a"),
+        (4503, "isolation_unavailable", "stage_a"),
+        (4503, "live_transport_unavailable", "stage_a"),
     ],
 )
 def test_hub_fail_closed_codes_reach_the_desktop_without_fallback(
-    live: Any, code: int, reason: str
+    live: Any, code: int, reason: str, expected_default_fallback: str | None
 ) -> None:
+    """Default fail_mode='degraded_passthrough' falls back to Stage A on Voice Lock/service outages;
+    explicit fail_mode='closed' keeps fallback=None."""
+
     async def script(conn: FakeConn) -> None:
         await conn.ready()
         await conn.close(code, reason=reason)
@@ -361,11 +364,27 @@ def test_hub_fail_closed_codes_reach_the_desktop_without_fallback(
         "type": "session.closed",
         "reason": reason,
         "close_code": code,
-        "fallback": None,
+        "fallback": expected_default_fallback,
     }
     assert closed_with == code
     assert len(live.hub.mints) == 1  # no re-mint, no other provider
     assert live.pool.remote.admissions == []
+
+    # Under explicit fail_mode="closed", NONE of these hub close codes offer Stage A fallback.
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        closed_frame, closed_code = _closed(ws)
+    assert closed_frame == {
+        "type": "session.closed",
+        "reason": reason,
+        "close_code": code,
+        "fallback": None,
+    }
+    assert closed_code == code
 
 
 @pytest.mark.parametrize(
@@ -374,6 +393,7 @@ def test_hub_fail_closed_codes_reach_the_desktop_without_fallback(
 def test_exhausted_upgrade_transport_offers_stage_a_without_replaying_audio(
     live: Any, monkeypatch: pytest.MonkeyPatch, owner: str
 ) -> None:
+    """Exhausted live transport offers Stage A fallback unless slot moved or fail_mode='closed'."""
     from local_operator.stt import radient_live as rl
 
     if owner != "ordinary":
@@ -401,10 +421,11 @@ def test_exhausted_upgrade_transport_offers_stage_a_without_replaying_audio(
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         ws.send_bytes(audio(0))
         frame, closed_with = _closed(ws)
+    expected_fallback = None if owner in {"stale", "policy"} else "stage_a"
     assert frame == {
         "type": "session.closed",
         "reason": "live_transport_unavailable",
-        "fallback": "stage_a" if owner == "computer" else None,
+        "fallback": expected_fallback,
         "close_code": 4503,
     }
     assert closed_with == 4503
@@ -486,19 +507,92 @@ def test_live_transcription_disabled_falls_back_to_stage_a(live: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "code", "close_code"),
+    ("status", "code", "close_code", "expected_default_fallback"),
     [
-        (402, "insufficient_credits", 4402),
-        (403, "personal_auth_required", 4403),
-        (409, "voice_profile_recalibration_required", 4409),
-        (503, "isolation_unavailable", 4503),
+        (402, "insufficient_credits", 4402, None),
+        (403, "personal_auth_required", 4403, "stage_a"),
+        (404, "voice_profile_not_found", 4404, "stage_a"),
+        (409, "voice_profile_recalibration_required", 4409, "stage_a"),
+        (503, "isolation_unavailable", 4503, "stage_a"),
     ],
 )
-def test_mint_refusals_never_fall_back(live: Any, status: int, code: str, close_code: int) -> None:
+def test_mint_refusals_fail_open_by_default_and_fail_closed_under_closed_mode(
+    live: Any,
+    status: int,
+    code: str,
+    close_code: int,
+    expected_default_fallback: str | None,
+) -> None:
     live.hub.mint_refusals.append((status, code))
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         frame, closed_with = _closed(ws)
-    assert (frame["reason"], frame["fallback"], closed_with) == (code, None, close_code)
+    assert (frame["reason"], frame["fallback"], closed_with) == (
+        code,
+        expected_default_fallback,
+        close_code,
+    )
+
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    live.hub.mint_refusals.append((status, code))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        closed_frame, closed_code = _closed(ws)
+    assert (closed_frame["reason"], closed_frame["fallback"], closed_code) == (
+        code,
+        None,
+        close_code,
+    )
+
+
+def test_stage_b_4503_fallback_hands_off_cleanly_to_stage_a_utterance(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Stage B live closes 4503 isolation_unavailable, Stage A fallback admits cleanly."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt.cascade import AudioPath, SttOutcome
+    from local_operator.stt.voice_lock import SpeakerIsolationResult
+
+    _computer(live)
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    live.hub.mint_refusals.append((503, "isolation_unavailable"))
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        frame, closed_with = _closed(ws)
+    assert (frame["reason"], frame["fallback"], closed_with) == (
+        "isolation_unavailable",
+        "stage_a",
+        4503,
+    )
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        return SttOutcome(
+            text="Open Slack instead",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            speaker_isolation=SpeakerIsolationResult(
+                applied=False,
+                mode="voiceprint",
+                outcome="degraded_passthrough",
+                degraded=True,
+                degraded_reason="verifier_unavailable",
+            ),
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    resp = live.client.post(
+        "/v1/desktop/voice/utterance",
+        headers=AUTH,
+        data={
+            "session_id": SESSION_A,
+            "request_id": str(uuid.uuid4()),
+            "require_voiceprint": "true",
+        },
+        files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"]["text"] == "Open Slack instead"
+    assert live.pool.remote.admissions[-1]["text"] == "Open Slack instead"
 
 
 def test_local_override_closes_4501_before_any_mint(
@@ -522,13 +616,24 @@ def test_session_not_in_the_slot_is_refused(live: Any) -> None:
     assert live.hub.mints == []
 
 
-def test_voice_lock_not_voiceprint_is_refused_not_fallen_back(live: Any) -> None:
+def test_voice_lock_not_voiceprint_falls_back_by_default_and_refuses_when_closed(live: Any) -> None:
     settings_io.write_setting(
         ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.mode"], "off"
     )
     with live.client.websocket_connect(_url(), headers=AUTH) as ws:
         frame, closed_with = _closed(ws)
     assert (frame["reason"], frame["fallback"], closed_with) == (
+        "voice_lock_not_configured",
+        "stage_a",
+        4409,
+    )
+
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        closed_frame, closed_code = _closed(ws)
+    assert (closed_frame["reason"], closed_frame["fallback"], closed_code) == (
         "voice_lock_not_configured",
         None,
         4409,

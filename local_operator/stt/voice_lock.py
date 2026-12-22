@@ -55,6 +55,7 @@ __all__ = [
     "VERIFIED_VOICEPRINT_OUTCOMES",
     "VOICE_LOCK_FAIL_MODES",
     "VOICE_LOCK_FAIL_MODE_KEY",
+    "VOICE_LOCK_FAIL_OPEN_ERROR_CODES",
     "VOICE_LOCK_MODES",
     "VOICE_LOCK_MODE_KEY",
     "VOICE_LOCK_PROFILE_ID_KEY",
@@ -69,6 +70,7 @@ __all__ = [
     "VoiceLockSensitivity",
     "classify_voiceprint_api_error",
     "configured_voice_lock",
+    "degraded_reason_for_fail_open_error",
     "degraded_reason_for_voiceprint_api_error",
     "degraded_reason_for_voiceprint_error",
     "extract_radient_enrollment_error",
@@ -147,6 +149,25 @@ CODE_CONSENT_REQUIRED = "consent_required"
 CODE_CONSENT_VERSION_STALE = "consent_version_stale"
 CODE_ENROLLMENT_MULTI_SPEAKER_DETECTED = "enrollment_multi_speaker_detected"
 CODE_ENROLLMENT_AUDIO_INVALID = "enrollment_audio_invalid"
+
+#: Voice Lock / speaker-isolation machine error codes that silently fail open
+#: to unfiltered standard STT on Desktop Computer Voice when
+#: ``fail_mode == "degraded_passthrough"`` (the default).
+VOICE_LOCK_FAIL_OPEN_ERROR_CODES: frozenset[str] = frozenset(
+    (
+        CODE_ISOLATION_UNAVAILABLE,
+        CODE_ISOLATION_UNACKNOWLEDGED,
+        CODE_VOICE_PROFILE_NOT_FOUND,
+        CODE_VOICE_PROFILE_RECALIBRATION_REQUIRED,
+        CODE_PERSONAL_AUTH_REQUIRED,
+        CODE_CONSENT_REQUIRED,
+        CODE_CONSENT_VERSION_STALE,
+        CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER,
+        CODE_SPEAKER_ISOLATION_UNSUPPORTED_MODEL,
+        CODE_AUDIO_DURATION_EXCEEDED,
+        CODE_ENROLLMENT_AUDIO_INVALID,
+    )
+)
 
 #: Bounded allowlist of enrollment audio quality reason codes that
 #: ``agent-server`` nests under ``details.reason`` when returning top-level
@@ -829,6 +850,48 @@ def degraded_reason_for_voiceprint_api_error(exc: Any) -> str | None:
     if not raw_code:
         return None
     return degraded_reason_for_voiceprint_error(raw_code, raw_status)
+
+
+def degraded_reason_for_fail_open_error(
+    code: str,
+    status_code: int | None = None,
+    *,
+    exc: Any = None,
+) -> str | None:
+    """Classify a Voice Lock failure for silent fail-open on Desktop Computer Voice.
+
+    Voice Lock is a background-noise/bystander filter rather than a biometric
+    security gate when ``fail_mode == "degraded_passthrough"``. Any Voice Lock
+    or isolation error, upstream 5xx, or transport error silently falls back to
+    standard unfiltered STT, while genuine billing/rate-limit/payload/input
+    refusals (402, 413, 429, vendor credit exhaustion, 400 ``bad_request``)
+    surface honestly instead of being masked.
+    """
+    raw_status = getattr(exc, "status_code", status_code) if exc is not None else status_code
+    if raw_status in (402, 413, 429) or status_code in (402, 413, 429):
+        return None
+    if exc is not None:
+        body = getattr(exc, "body", None)
+        credit_haystack = body if isinstance(body, str) and body else str(exc)
+        if credit_haystack:
+            from local_operator.stt.errors import PROVIDER_CREDIT_MARKERS
+
+            lowered = credit_haystack.lower()
+            if any(marker in lowered for marker in PROVIDER_CREDIT_MARKERS):
+                return None
+    normalized = (code or "").strip().lower()
+    if normalized == "bad_request" and (raw_status == 400 or status_code == 400):
+        return None
+    mapped = _DEGRADED_REASON_BY_ERROR_CODE.get(normalized)
+    if mapped is not None:
+        return mapped
+    if normalized in VOICE_LOCK_FAIL_OPEN_ERROR_CODES:
+        return "verifier_unavailable"
+    if raw_status is None or (isinstance(raw_status, int) and raw_status >= 500):
+        return "verifier_unavailable"
+    if isinstance(status_code, int) and status_code >= 500:
+        return "verifier_unavailable"
+    return None
 
 
 def _valid_word_timestamps(start: Any, end: Any, audio_duration_s: float | None) -> bool:

@@ -180,6 +180,12 @@ def test_the_plist_lets_a_finished_supervisor_stay_down(tmp_path: Path) -> None:
     assert env["LOCAL_OPERATOR_CONFIG_DIR"] == str(tmp_path)
 
 
+def test_the_plist_opts_out_of_background_throttling(tmp_path: Path) -> None:
+    """Every session runtime the supervisor spawns inherits its throttle, so
+    without the key a woken session could take over half an hour to boot."""
+    assert render_plist(tmp_path)["ProcessType"] == "Interactive"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
 def test_a_stale_plist_is_rewritten_rather_than_trusted(
     redirected_home: Path, tmp_path: Path, shared_label_allowed: None
@@ -526,6 +532,54 @@ def test_a_running_supervisor_is_left_alone(
     assert [call[0] for call in fake.calls] == [
         "print"
     ], f"a healthy supervisor was disturbed; launchctl calls were {fake.calls}"
+
+
+@pytest.mark.parametrize("only_the_process_type_differs", [True, False])
+def test_a_wake_persist_leaves_a_missing_process_type_to_the_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, only_the_process_type_differs: bool
+) -> None:
+    """Sessions on older builds rewrite the plist WITHOUT the key on every persist.
+
+    Answering each of those with a rewrite of our own would reload the
+    supervisor on every persist of either side. Any other difference is still
+    repaired here, and the repair writes the key.
+    """
+    from local_operator.wakes import install as mod
+
+    if _supervisor_kind() != "launchctl":
+        pytest.skip("launchd repair is only meaningful on darwin with launchctl")
+
+    config = tmp_path / "config"
+    monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
+    monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
+    older = {k: v for k, v in render_plist(config).items() if k != "ProcessType"}
+    if not only_the_process_type_differs:
+        older["StartInterval"] = 1
+    plist = tmp_path / "agents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps(older))
+    monkeypatch.setattr(mod, "plist_path", lambda: plist)
+    fake = _FakeLaunchctl({"print": (0, _PRINT_RUNNING)})
+    monkeypatch.setattr(mod, "_launchctl", fake)
+    reloads: list[Path] = []
+
+    def reload_job(*, label: str, path: Path, runner: object) -> object:
+        reloads.append(path)
+        return mod.launchd.JobReload(label=label, outcome="reloaded")
+
+    monkeypatch.setattr(mod.launchd, "reload_job", reload_job)
+
+    outcome = mod.ensure_supervisor_installed(config)
+
+    written = plistlib.loads(plist.read_bytes())
+    if only_the_process_type_differs:
+        assert outcome.reason == "already installed"
+        assert written == older
+        assert reloads == []
+    else:
+        assert outcome.reason == "installed"
+        assert written == render_plist(config)
+        assert reloads == [plist]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")

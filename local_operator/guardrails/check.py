@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.guardrails import expansion_tripwire
+from local_operator.guardrails._cwd_scope import CWD_INSPECTION, CwdInspection
 from local_operator.guardrails.classify import (
     HOLD_BUSY,
     HOLD_CHANGES,
@@ -3812,6 +3813,8 @@ async def check_tool_call(
 
         forge_var = prov.FORGE_AUTH
         forge_token = forge_var.set(ctx.forge_auth)
+    inspection = CwdInspection()
+    inspection_token = CWD_INSPECTION.set(inspection)
     try:
         outcome = await _check_tool_call(
             tool_name,
@@ -3854,6 +3857,8 @@ async def check_tool_call(
             rule=GUARD_ERROR_RULE,
         )
     finally:
+        inspection.active = False
+        CWD_INSPECTION.reset(inspection_token)
         if forge_var is not None and forge_token is not None:
             forge_var.reset(forge_token)
         _OUTPUT_REDACTOR.reset(token)

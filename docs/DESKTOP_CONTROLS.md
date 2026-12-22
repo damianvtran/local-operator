@@ -349,14 +349,15 @@ the one the desktop client reads): nothing is rolled back, the
   this rung deliberately spares stays visible beside the status.
 
   `status` is `interrupted` or `idle`; `idle` is a 200 and a SUCCESS — a
-  cold session is NOT engaged to answer this, and one between turns simply has
+  cold session is NOT engaged to answer this, and one sitting idle simply has
   nothing to stop. "No owner" here means the SOCKET is down, not that the viewer is
   cold: a session mid-refresh holds a live, serving runtime while its event feed
   resyncs, and it must be interrupted rather than answered `idle`.
   `interrupted` is a CLAIM that work was stopped, so the route answers
   `idle` whenever nothing would be: it reads the follower's published roster first
   and skips the owner call entirely when there is no live turn, no parked card, no
-  running `task` job and no running goal loop. (A running backgrounded `bash` job is
+  running `task` job, no running goal loop and no goal between two turns (its judge
+  state is `judging` or `continuing`). (A running backgrounded `bash` job is
   deliberately NOT one of those terms — this rung never touches one, so a session
   whose only live work is a build has nothing to interrupt.) A parked card with NO
   live turn is the exception that must still run, because that orphan is what the
@@ -364,6 +365,12 @@ the one the desktop client reads): nothing is rolled back, the
   receipt naming the refusal. The receipt is `""` for `idle`, because there is no
   owner sentence to report and an invented one is the same overstatement the receipt
   itself is written to avoid.
+
+  A press that stops a turn, a loop or a goal between two turns also holds the
+  standing goal: it stays set, its judge state reads `waiting`, and neither the judge
+  nor the recovery check continues it until the user sends a message, answers a
+  question card, or sets the goal again. The hold survives a restart. An abort the
+  harness makes for itself does not hold the goal.
 
   The runtime op it maps to is the existing `abort` control frame
   (`AttachedSession.interrupt` → `AttachedSession.abort` → `ServingSessionHandle
