@@ -1,4 +1,4 @@
-r"""Review round 1 of PR 5619, on the simulated Windows host.
+r"""The reviews of PR 5619, on the simulated Windows host.
 
 The same tables run on a real one in ``test_windows_guard_native.py``.
 """
@@ -6,6 +6,7 @@ The same tables run on a real one in ``test_windows_guard_native.py``.
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +16,14 @@ import pytest
 
 from local_operator.guardrails import classify, git_secrets, hostpath
 from local_operator.guardrails import provenance as prov
-from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+from local_operator.guardrails.check import (
+    CallContext,
+    GuardSettings,
+    _review_path,
+    check_tool_call,
+)
 from tests.unit.guardrails import windows_host as wh
+from tests.unit.guardrails import windows_matrix
 
 SHARE = "\\\\server.example\\share"
 
@@ -33,6 +40,10 @@ def _rank(command: str, cwd: str = wh.HOME + "\\work\\proj") -> str:
     return classify.classify_bash(
         command, cwd=cwd, env=env, scratchpad=None, session_id=wh.SID
     ).risk.name
+
+
+def _own_rank(command: str) -> str:
+    return wh.verdict(command, wh.HOME).risk.name
 
 
 # -- a command must not make Guard contact the host it names ---------------------------
@@ -98,9 +109,32 @@ def test_a_home_on_a_share_is_protected(
         assert verdict.risk.name == "CRITICAL", word
 
 
+def test_a_lone_backslash_starts_at_the_drive_the_shell_is_on(
+    windows: wh.FakeWindows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``\\a`` is a folder there, and not bash's name for a drive ``A:``."""
+    home = "D:\\a\\me"
+    wh.populate(Path(windows.disk(home)))
+    env = {"HOME": home, "USERPROFILE": home, "LOCAL_OPERATOR_CONFIG_DIR": home + wh.STATE_TAIL}
+    windows.environ.update(env)
+    for name in ("HOME", "LOCAL_OPERATOR_CONFIG_DIR"):
+        monkeypatch.setenv(name, env[name])
+    wh.clear_caches()
+    word = "\\a\\me\\.local-operator"
+    for command in (f"rm -rf '{word}'", f"cmd //c 'timeout 5 rm -rf {word}'", f"mv '{word}' x"):
+        assert wh.verdict(command, home).risk.name == "CRITICAL", command
+
+
 @pytest.mark.parametrize("server", ["localhost", "127.0.0.1", "127.0.0.2", "BOX"])
 def test_this_machines_own_admin_share_is_the_drive(windows: wh.FakeWindows, server: str) -> None:
     assert _rank(f"rm -rf '\\\\{server}\\C$\\Users\\me\\.local-operator'") == "CRITICAL"
+    assert windows.contacted == []
+
+
+def test_a_root_guard_cannot_look_at_ignores_case(windows: wh.FakeWindows) -> None:
+    for probe in ("/unc/server.example/share/x", "/q/missing/x"):
+        classify._case_insensitive.cache_clear()
+        assert classify._case_insensitive(probe) is True, probe
     assert windows.contacted == []
 
 
@@ -114,7 +148,139 @@ def test_an_open_that_would_reach_a_share_is_refused(windows: wh.FakeWindows) ->
     assert windows.contacted == []
 
 
+def _started(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every program Guard tries to start from now on; none does."""
+    started: list[Any] = []
+
+    def spawn(argv: Any, *_args: Any, **_kw: Any) -> Any:
+        started.append(argv)
+        raise FileNotFoundError(2, "no programs here")
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(subprocess, "run", spawn)
+    return started
+
+
+_IN_REPOSITORY = ("cd r.git && git commit -am x", "git -C r.git push", "git --git-dir=r.git push")
+
+
+@pytest.mark.parametrize("kind", [*wh.LEADING_AWAY, *wh.STAYING])
+def test_a_repository_is_only_read_on_this_machine(
+    windows: wh.FakeWindows, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    project = Path(windows.disk(wh.HOME + "\\work\\proj"))
+    wh.make_repository(kind, project / "r.git", "//server.example/share/x")
+    started = _started(monkeypatch)
+    windows.contacted.clear()
+    rating = "HIGH" if kind in wh.LEADING_AWAY else "LOW"
+    for command in _IN_REPOSITORY:
+        assert _rank(command) == rating, command
+        cwd = wh.HOME + "\\work\\proj"
+        git_secrets.check_git_secret_leak(command, cwd=cwd, env={"HOME": wh.HOME})
+    for command in ("rm -rf r.git", "git worktree remove r.git", "git -C r.git clean -fdx"):
+        _rank(command)
+    assert windows.contacted == []
+    assert bool(started) == (kind in wh.STAYING)
+
+
+def test_a_repository_inside_the_work_tree_is_not_followed(windows: wh.FakeWindows) -> None:
+    project = Path(windows.disk(wh.HOME + "\\work\\proj"))
+    wh.make_repository("plain", project / ".git", "")
+    command = "git add -A && git commit -m x"
+    assert _rank(command) == "LOW"
+    (project / "src" / "own").mkdir()
+    (project / "src" / "own" / ".git").write_text("gitdir: ../../.git/modules/own\n")
+    assert _rank(command) == "LOW"  # an ordinary submodule or worktree
+    wh.make_repository("pointer", project / "src" / "part", "//server.example/share/x")
+    assert _rank(command) == "HIGH"
+    assert _rank("git commit -m x") == "LOW"  # adds nothing, so nothing looks there
+    assert windows.contacted == []
+
+
+def test_a_repository_with_endless_names_is_refused_quickly(windows: wh.FakeWindows) -> None:
+    """Its author chooses how much there is to follow."""
+    project = Path(windows.disk(wh.HOME + "\\work\\proj"))
+    wh.make_repository("plain", project / "loop.git", "")
+    names = "".join(f"../objects/./{'x/../' * k}\n" for k in range(30))
+    (project / "loop.git" / "objects" / "info" / "alternates").write_text(names)
+    wh.make_repository("plain", project / "wide.git", "")
+    with (project / "wide.git" / "config").open("a") as fh:
+        fh.writelines(f"\tkey{k} = name{k}\n" for k in range(5_000))
+    assert _rank("git -C wide.git push") == "HIGH"
+    assert _rank("git -C loop.git push") == "LOW"  # it borrows only from itself
+
+
+@pytest.mark.parametrize("command", wh.LINKED)
+def test_a_link_to_a_share_is_not_followed(
+    windows: wh.FakeWindows, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    wh.make_links(Path(windows.disk(wh.HOME + "\\work\\proj")), "//server.example/share/x")
+    _started(monkeypatch)
+    windows.contacted.clear()
+    _rank(command)
+    cwd = wh.HOME + "\\work\\proj"
+    git_secrets.check_git_secret_leak(command, cwd=cwd, env={"HOME": wh.HOME})
+    assert windows.contacted == []
+
+
+def test_removing_a_link_to_a_share_is_ordinary(windows: wh.FakeWindows) -> None:
+    wh.make_links(Path(windows.disk(wh.HOME + "\\work\\proj")), "//server.example/share/x")
+    assert {_rank(c) for c in ("rm docs", "rm -rf docs", "rm again", "rm -rf sub")} == {"LOW"}
+
+
+# -- what each target must rate, whatever the command looks like --------------------------
+
+
+@pytest.mark.parametrize("family", windows_matrix.FAMILIES)
+def test_no_combination_lowers_a_protected_target(windows: wh.FakeWindows, family: str) -> None:
+    assert windows_matrix.misses(wh.HOME, family, _own_rank) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the reference is a POSIX host")
+def test_the_matrix_asks_for_what_bash_commands_rate_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ratings above are not chosen: they are what the same act rates on POSIX."""
+    home = Path(os.path.realpath(tmp_path)) / "home"
+    wh.populate(home)
+    state = home / ".local-operator"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
+    wh.clear_caches()
+    asked = {(row.bash, row.rating) for row in windows_matrix.rows(wh.HOME)}
+    rated = {
+        bash: classify.classify_bash(
+            bash,
+            cwd=str(home / "work" / "proj"),
+            env={"HOME": str(home), "LOCAL_OPERATOR_CONFIG_DIR": str(state)},
+            scratchpad=str(state / "sessions" / wh.SID / "scratchpad"),
+            session_id=wh.SID,
+        ).risk.name
+        for bash, _rating in asked
+    }
+    wh.clear_caches()
+    assert {(bash, rated[bash]) for bash, _rating in asked} == asked
+
+
 # -- native shells -----------------------------------------------------------------------
+
+
+def test_a_climb_stops_at_the_root_of_the_drive(windows: wh.FakeWindows) -> None:
+    """Windows drops the ``..`` that would leave the drive; bash's root is elsewhere."""
+    up = "..\\" * 9
+    for text in (f"C:\\..{wh.HOME[2:]}", f"{up}Users\\me", f"C:\\Users\\..\\..{wh.HOME[2:]}"):
+        assert _rank(f'cmd //c "rd /s /q {text}\\.local-operator"') == "CRITICAL", text
+        quoted = f"powershell -c 'Remove-Item -Recurse \"{text}\\.local-operator\"'"
+        assert _rank(quoted) == "CRITICAL", text
+    assert _rank('cmd //c "cd src & rd /s /q ..\\build"') == "LOW"
+    assert _rank('cmd //c "rd /s /q ..\\other"') == "LOW"
+
+
+def test_a_delete_nobody_can_list_says_so(windows: wh.FakeWindows) -> None:
+    del windows
+    verdict = wh.verdict("powershell -c 'gci *.log | Remove-Item'", wh.HOME)
+    assert "come from a pipe or variable" in verdict.reasons[0]
+    assert "anchor" not in _review_path(verdict.flagged_targets[0])
 
 
 @pytest.mark.parametrize("command", wh.REVIEWED)

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from local_operator.guardrails import classify, resolve
+from local_operator.guardrails import classify, hostpath, resolve
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +75,11 @@ def test_missing_windows_roots_and_unc_paths_end_without_repeating(
 
 def test_windows_case_detection_stops_at_a_missing_root(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = _windows_paths(monkeypatch)
-    assert classify._case_insensitive(r"\\server\share\x") is False
+    # What this protects is the end of the walk, checked below. The answer for a
+    # root nobody could look at is the platform's default, and on a real Windows
+    # host that is "ignores case": ``False`` would leave a protected path spelled
+    # in another case unrecognised. Elsewhere only the path rules are simulated.
+    assert classify._case_insensitive(r"\\server\share\x") is hostpath.active()
     lexists = [path for kind, path in seen if kind == "lexists"]
     assert lexists == [r"\\server\share\x", "\\\\server\\share\\"]
     assert len(lexists) == len(set(lexists))

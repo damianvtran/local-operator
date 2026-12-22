@@ -61,6 +61,7 @@ from collections.abc import Mapping
 
 from local_operator.guardrails import hostpath
 from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ def _git(admin: str, env: Mapping[str, str], *args: str) -> bool:
     common = os.path.realpath(os.path.join(admin, "..", ".."))
     try:
         proc = subprocess.run(
-            ["git", f"--git-dir={hostpath.native(common)}", "worktree", *args],
+            ["git", f"--git-dir={git_reach(common)}", "worktree", *args],
             capture_output=True,
             text=True,
             env=dict(env),

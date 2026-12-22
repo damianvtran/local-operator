@@ -471,6 +471,8 @@ def _review_path(ranked: RankedTarget) -> str:
     """Label lookup hints for display without changing the paths used for proof."""
     if ranked.target.credential_derived:
         return "<credential-derived>"
+    if ranked.target.native_value and is_analysis_anchor(ranked.target):
+        return "unknown files"  # the folder the shell stands in would read as the target
     if is_analysis_anchor(ranked.target):
         role = "move source" if ranked.target.op == "move" else "target"
         return f"unresolved {role}; analysis anchor only: {ranked.path}"

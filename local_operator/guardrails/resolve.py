@@ -1656,6 +1656,9 @@ class Target:
     empty: list[str] = field(default_factory=list)
     opaque: bool = False
     opaque_contained: bool = False
+    #: The word is a variable or pipeline input of ``cmd`` or PowerShell. Only the
+    #: wording depends on it: nobody typed the substitution that stands for it.
+    native_value: bool = field(default=False, repr=False)
     unknown_cwd: bool = False
     #: The word globs its CHILDREN (``dir/*.log``): ``path`` is the directory
     #: the glob lives in, and the directory itself is not removed (Q2).
@@ -1962,7 +1965,7 @@ def _physical(text: str, cwd: str | None) -> tuple[str | None, bool, bool]:
     """
     if hostpath.ambiguous_drive(text):
         return os.path.normpath(text), False, True
-    text = hostpath.internal(text)
+    text = hostpath.internal(hostpath.rooted(text, cwd))
     if text.startswith("/"):
         raw = text
     elif cwd is None:
@@ -2091,7 +2094,7 @@ def _logical(text: str, cwd: str | None) -> str | None:
     ``..`` lexically BEFORE ``chdir``, so ``cd ~/other/sl/..`` really lands in
     ``~/other`` even when ``sl`` is a link (measured 2026-11-11, ``pwd -P``).
     This is the one place a lexical collapse matches the kernel."""
-    text = hostpath.internal(text)
+    text = hostpath.internal(hostpath.rooted(text, cwd))
     if text.startswith("/"):
         return os.path.normpath("/" + text.lstrip("/"))
     return None if cwd is None else os.path.normpath(os.path.join(cwd, text))
@@ -2100,7 +2103,7 @@ def _logical(text: str, cwd: str | None) -> str | None:
 def _joined(text: str, cwd: str | None) -> str | None:
     """The absolute join of ``text`` WITHOUT normalising: ``..`` survives so
     ``realpath`` can resolve it physically (see ``Target.raw_path``)."""
-    text = hostpath.internal(text)
+    text = hostpath.internal(hostpath.rooted(text, cwd))
     if text.startswith("/"):
         return text
     return None if cwd is None else os.path.join(cwd, text)
@@ -2286,7 +2289,7 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
     # The word is a path here, so what is left of a host spelling goes too:
     # ``'sessions\\..\\config.yml'`` is three components on Windows.
     ambiguous = hostpath.ambiguous_drive(exp.text)
-    text = hostpath.internal(exp.text)
+    text = hostpath.internal(hostpath.rooted(exp.text, state.cwd))
     pattern = None if exp.pattern is None else hostpath.internal(exp.pattern)
     # Belt-and-suspenders: ``OPAQUE_MARK`` (NUL) never occurs in real argv, so
     # any word still carrying it must be treated as opaque and truncated to its
@@ -2363,6 +2366,7 @@ def _plain_target(exp: Expanded, op: str, program: str, state: _State) -> Target
         empty=[*exp.empty, hostpath.AMBIGUOUS_DRIVE_NOTE] if ambiguous else list(exp.empty),
         opaque=opaque,
         opaque_contained=contained,
+        native_value=native_shell.UNKNOWN_VALUE in exp.substitutions,
         unknown_cwd=unknown,
         glob_children=glob_children,
         glob_all=glob_all,
@@ -7181,6 +7185,16 @@ class _Walker:
             piped = (pipeline or text) if stdin_piped else ""
             self._native_shell(native, args, depth, text, bodies, piped, stdin_fed)
             return
+        if hostpath.active() and name in native_shell.BASH_TOOLS:
+            # Bash starts these Windows programs itself, so no native shell's text
+            # is there to translate. Elsewhere the names mean nothing.
+            script, unresolved = native_shell.tool(
+                name, [(w.text, w.opaque) for w in args], self.state.cwd
+            )
+            if unresolved:
+                self.result.opaque_reasons.append(unresolved)
+            if script:
+                self._isolated_walk(script, depth + 1)
         if name in ("source", "."):
             self._source(
                 args, depth, text, heredocs or [], herestrings, stdin_piped, pipeline, feed

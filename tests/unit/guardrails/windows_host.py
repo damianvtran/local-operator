@@ -12,11 +12,11 @@ reparse points, 8.3 names); ``test_windows_guard_native.py`` covers those.
 from __future__ import annotations
 
 import builtins
-import glob
 import importlib
 import ntpath
 import os
 import pkgutil
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,9 +60,13 @@ class FakeWindows:
 
     def __init__(self, root: Path, env: dict[str, str]) -> None:
         self._root = root
+        self._listed: dict[str, tuple[int, list[str]]] = {}
+        (root / "Case").mkdir(parents=True)
+        self._sensitive = not (root / "cASE").exists()
+        (root / "Case").rmdir()
         self.environ = env
-        #: Every path on a network share that a filesystem call was given. On a
-        #: real host each one is a connection to a server the command named.
+        #: Every path on a network share that a filesystem call was given, or that
+        #: a link it followed leads to. On a real host each one is a connection.
         self.contacted: list[str] = []
         self.path = SimpleNamespace(
             **{
@@ -73,23 +77,59 @@ class FakeWindows:
                 "isjunction": lambda _p: False,
                 **{
                     name: self._on_disk(getattr(os.path, name))
-                    for name in ("exists", "lexists", "isdir", "isfile", "islink", "getmtime")
+                    for name in ("exists", "isdir", "isfile", "getmtime")
+                },
+                **{
+                    name: self._on_disk(getattr(os.path, name), follow=False)
+                    for name in ("lexists", "islink")
                 },
                 "ismount": lambda p: ntpath.splitdrive(p)[1] in ("\\", "/"),
             }
         )
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("stat", "lstat", "open", "access", "listdir", "unlink", "mkdir", "makedirs"):
+        if name in ("lstat", "unlink"):
+            return self._on_disk(getattr(os, name), follow=False)
+        if name in ("stat", "open", "access", "listdir", "mkdir", "makedirs"):
             return self._on_disk(getattr(os, name))
         if name in ("getuid", "O_NOFOLLOW", "O_NONBLOCK", "fchmod", "killpg"):
             raise AttributeError(name)  # not on Windows
         return getattr(os, name)
 
-    def _on_disk(self, call: Any) -> Any:
-        return lambda path, *a, **kw: call(self.disk(path), *a, **kw)
+    def _on_disk(self, call: Any, *, follow: bool = True) -> Any:
+        return lambda path, *a, **kw: call(
+            self.disk(path, follow=follow and kw.get("follow_symlinks", True)), *a, **kw
+        )
 
-    def disk(self, path: Any) -> Any:
+    def _crossed(self, link: str) -> None:
+        """Note the share that following ``link`` would open."""
+        for _hop in range(40):
+            try:
+                target = os.readlink(link)
+            except OSError:
+                return
+            if target.startswith("//"):
+                self.contacted.append(target.replace("/", "\\"))
+                return
+            link = os.path.join(os.path.dirname(link), target)
+
+    def _entry(self, folder: str, name: str) -> str:
+        """``name`` in the entry's own case, as a Windows handle reports it."""
+        if self._sensitive and os.path.lexists(os.path.join(folder, name)):
+            return name
+        try:
+            changed = os.stat(folder).st_mtime_ns
+            held = self._listed.get(folder)
+            if held is None or held[0] != changed or self._sensitive:
+                held = self._listed[folder] = (changed, os.listdir(folder))
+        except OSError:
+            return name
+        names = held[1]
+        if name in names:
+            return name
+        return next((n for n in names if n.casefold() == name.casefold()), name)
+
+    def disk(self, path: Any, *, follow: bool = True) -> Any:
         """Where ``path`` really is: ``C:\\x`` is ``<root>/C/x``."""
         if isinstance(path, int):
             return path
@@ -102,16 +142,16 @@ class FakeWindows:
             drive, rest = ntpath.splitdrive(ntpath.join(self.getcwd(), text))
         if drive.startswith("\\\\"):
             self.contacted.append(text)
-        here = self._root / (drive[0].upper() if drive[1:] == ":" else "unc" + drive.strip("\\"))
+        volume = drive[0].upper() if drive[1:] == ":" else "unc" + drive.strip("\\")
+        here = str(self._root / volume)
         for part in ntpath.normpath(rest).strip("\\").split("\\"):
             if part in ("", "."):
                 continue
-            names = os.listdir(here) if here.is_dir() else []
-            if part not in names:
-                # The entry's own case, as a Windows handle reports it.
-                part = next((n for n in names if n.casefold() == part.casefold()), part)
-            here = here / part
-        return str(here)
+            self._crossed(here)
+            here = os.path.join(here, self._entry(here, part))
+        if follow:
+            self._crossed(here)
+        return here
 
     def host(self, disk: str) -> str:
         """The Windows path of a file under the backing directory."""
@@ -127,7 +167,9 @@ class FakeWindows:
         return HOME + "\\work"
 
     def readlink(self, path: str) -> str:
-        target = os.readlink(self.disk(path))
+        target = os.readlink(self.disk(path, follow=False))
+        if target.startswith("//"):
+            return target.replace("/", "\\")
         return self.host(target) if os.path.isabs(target) else target.replace("/", "\\")
 
     def scandir(self, path: str) -> _Scan:
@@ -144,6 +186,9 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindows:
     """Make every guard module run as on Windows, over ``tmp_path``."""
     root = Path(os.path.realpath(tmp_path)) / "disk"
     (root / "C" / "Users" / "me" / "work").mkdir(parents=True)
+    # Bash shows this folder as ``/``. It is ordinary to every rule, so a path that
+    # climbs past a drive must not be looked up here (review round 2, PR 5619).
+    (root / "C" / "Program Files" / "Git" / "usr" / "bin").mkdir(parents=True)
     env = {"HOME": HOME, "USERPROFILE": HOME, "SystemDrive": "C:", "COMPUTERNAME": "BOX"}
     fake = FakeWindows(root, env)
     host = hostpath.WindowsPaths(fake)
@@ -155,12 +200,8 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindows:
         text = os.fspath(path) if not isinstance(path, int) else ""
         return builtins.open(fake.disk(path) if ntpath.splitdrive(text)[0] else path, *args, **kw)
 
-    def fake_glob(pattern: str, *, recursive: bool = False) -> list[str]:
-        return [fake.host(m) for m in glob.glob(fake.disk(pattern), recursive=recursive)]
-
     monkeypatch.setattr(hostpath, "_HOST", host)
     monkeypatch.setattr(hostpath, "os", facade)
-    monkeypatch.setattr(hostpath, "_glob", SimpleNamespace(glob=fake_glob))
     for module in guard_modules():
         if getattr(module, "os", None) is os:
             monkeypatch.setattr(module, "os", facade)
@@ -339,9 +380,35 @@ WRITES = (
 
 
 #: Ways to reach a protected path through a native shell that once ranked LOW
-#: (review round 1 of PR 5619), and what the same act ranks in bash. ``{H}`` is
+#: (reviews of PR 5619), and what the same act ranks in bash. ``{H}`` is
 #: the native home directory; the working directory is a project.
 REVIEWED = {
+    # Round 2. Past the root of a drive there is only the root.
+    'cmd //c "rd /s /q ..\\..\\..\\..\\..\\..\\..\\..\\.."': "CRITICAL",
+    'cmd //c "rd /s /q C:\\.."': "CRITICAL",
+    "powershell -c 'Remove-Item -Recurse -Force C:\\..'": "CRITICAL",
+    "rm -rf ../../../../../../../../..": "CRITICAL",
+    "rm -rf /..": "CRITICAL",
+    "rm -rf /c/..": "CRITICAL",
+    "find ../../../../../../../../.. -name '*.log' -delete": "CRITICAL",
+    'bash -c "rm -rf $UNSET/.."': "CRITICAL",
+    # Programs bash can start itself.
+    "robocopy empty '{H}\\.local-operator' //MIR": "CRITICAL",
+    "robocopy empty '{H}\\.ssh' -MIR": "CRITICAL",
+    "MSYS_NO_PATHCONV=1 robocopy empty '{H}\\.local-operator' /MIR": "CRITICAL",
+    "Robocopy.exe empty ~/.local-operator //E //PURGE": "CRITICAL",
+    "robocopy empty /c //MIR": "CRITICAL",
+    "xcopy //y a.txt '{H}\\.local-operator\\config.yml'": "CRITICAL",
+    "forfiles //p '{H}\\.local-operator' //s //c \"cmd /c del @path\"": "HIGH",
+    'cmd //c "find {H}/.local-operator -name *.jsonl -delete"': "CRITICAL",
+    'cmd //c "timeout 5 rm -rf {H}/.local-operator"': "CRITICAL",
+    'cmd //c "sort a.txt -o {H}/.local-operator/config.yml"': "CRITICAL",
+    # Text that runs is not a message, and a message is not text that runs.
+    "powershell -c '\"(gi a).Delete()\" > x.ps1; .\\x.ps1'": "HIGH",
+    "powershell -c 'Write-Output \"(gi a).Delete()\" | iex'": "HIGH",
+    "powershell -c '$t = Write-Output \"(gi a).Delete()\"; iex $t'": "HIGH",
+    "powershell -c 'Write-Host \"$(Set-Content {H}\\.local-operator\\config.yml x)\"'": "CRITICAL",
+    "powershell -c 'Write-Host \"Calling .Delete() on it\"; gi a.txt'": "LOW",
     "powershell -NoProfile -Command \"$(cat <<'PS'\nRemove-Item -Recurse -Force {H}\\.local-operator\nPS\n)\"": "HIGH",  # noqa: E501
     "cmd //c \"$(printf 'rd /s /q %s' '{H}\\.local-operator')\"": "HIGH",
     "powershell -c '$p = @{ Path = \"$env:USERPROFILE\\.ssh\"; Recurse = $true; Force = $true }; Remove-Item @p'": "HIGH",  # noqa: E501
@@ -481,6 +548,94 @@ DEVELOPMENT_UNRESOLVED = [
     'cmd //c "for %d in (bin obj) do @if exist %d rd /s /q %d"',
     "powershell -c 'Get-ChildItem -Recurse -Directory -Include bin,obj | Remove-Item -Recurse -Force'",  # noqa: E501
 ]
+
+
+def _bare_repository(folder: Path, settings: str = "") -> Path:
+    for name in ("objects/info", "refs/heads"):
+        (folder / name).mkdir(parents=True)
+    (folder / "HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "config").write_text("[core]\n\tbare = true\n" + settings)
+    return folder
+
+
+def _link(link: Path, target: str) -> None:
+    """A folder link, made without looking at ``target`` as ``os.symlink`` does.
+
+    On Windows that look already opens the share, and the system then answers for
+    that server from memory, so a later contact would not show.
+    """
+    if sys.platform != "win32":
+        link.symlink_to(target, target_is_directory=True)
+        return
+    import ctypes
+
+    made = ctypes.WinDLL("kernel32", use_last_error=True).CreateSymbolicLinkW
+    made.restype = ctypes.c_ubyte
+    if not made(str(link), target, 1 | 2):  # a folder, without administrator rights
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def make_repository(kind: str, folder: Path, share: str) -> None:
+    """A repository at ``folder`` whose own files name ``share`` in the way ``kind`` says."""
+    if kind == "pointer":
+        folder.mkdir()
+        (folder / ".git").write_text(f"gitdir: {share}\n")
+        return
+    quoted = share.replace("\\", "\\\\")
+    settings = {
+        "work tree": f"\tworktree = {quoted}\n",
+        "include": "[include]\n\tpath = more\n",
+        "remote": f'[remote "origin"]\n\turl = {quoted}\n',
+    }
+    made = _bare_repository(folder, settings.get(kind, ""))
+    if kind == "alternates":
+        (made / "objects" / "info" / "alternates").write_text(share + "\n")
+    elif kind == "second alternates":
+        (made / "objects" / "info" / "alternates").write_text("../more\n")
+        (made / "more" / "info").mkdir(parents=True)
+        (made / "more" / "info" / "alternates").write_text(share + "\n")
+    elif kind == "include":
+        (made / "more").write_text(f'[core] attributesFile = "{quoted}" ; x\n')
+    elif kind == "common":
+        (made / "commondir").write_text(share)
+    elif kind == "worktree list":
+        (made / "worktrees" / "a").mkdir(parents=True)
+        (made / "worktrees" / "a" / "gitdir").write_text(share + "/.git\n")
+    elif kind == "link":
+        _link(made / "objects" / "ab", share)
+
+
+#: Kinds of :func:`make_repository` Guard must not follow. An ordinary one, and one
+#: whose remote is a file server, are read as before.
+LEADING_AWAY = (
+    *("pointer", "work tree", "include", "alternates", "second alternates"),
+    *("common", "worktree list", "link"),
+)
+STAYING = ("plain", "remote")
+#: Commands about links in a project: ``docs`` leads to a share, ``again`` to ``docs``.
+LINKED = (
+    *("rm docs", "rm -rf docs", "rm -rf docs/", "mv docs old", "rm again", "rm -rf sub"),
+    *("cat docs/x > a.txt", "echo x > docs/y", "cp a.txt docs/", "find . -name x -delete"),
+    *("git add -A && git commit -m x", "git add docs/x && git commit -m x", "rm -rf d*"),
+    *("cmd //c 'rd /s /q docs'", "powershell -c 'Remove-Item -Recurse docs'"),
+)
+
+
+def unlink_all(folder: Path) -> None:
+    """Remove the links below ``folder``: the test harness would follow them."""
+    for entry in os.scandir(folder):
+        if entry.is_symlink():
+            os.unlink(entry.path)
+        elif entry.is_dir(follow_symlinks=False):
+            unlink_all(Path(entry.path))
+
+
+def make_links(project: Path, share: str) -> None:
+    _link(project / "docs", share)
+    _link(project / "again", "docs")
+    (project / "sub").mkdir()
+    _link(project / "sub" / "deep", share)
+
 
 #: Commands that name a network host without any reason to look at it.
 REMOTE = [

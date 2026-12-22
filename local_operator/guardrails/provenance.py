@@ -74,6 +74,7 @@ from typing import Any, Literal, NamedTuple
 
 from local_operator.guardrails import hostpath, spawned
 from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
@@ -252,7 +253,7 @@ def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
         share_read_write_delete = 0x7
         open_reparse_point = 0x00200000
         handle = _winapi.CreateFile(
-            hostpath.reach(os.fspath(path)),
+            hostpath.reach(os.fspath(path), follow=False),
             _winapi.GENERIC_READ,
             share_read_write_delete,
             _winapi.NULL,
@@ -2000,7 +2001,7 @@ def _git_proc(
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     try:
         return subprocess.run(
-            ["git", "-C", hostpath.reach(cwd), *args],
+            ["git", "-C", git_reach(cwd, args), *args],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -7223,7 +7224,7 @@ def _git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
         proc = subprocess.Popen(
             [
                 *("git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null"),
-                *("-C", hostpath.reach(cwd), *args),
+                *("-C", git_reach(cwd, args), *args),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

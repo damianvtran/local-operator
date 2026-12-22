@@ -49,13 +49,14 @@ above, and that no guard module goes around this boundary.
 from __future__ import annotations
 
 import errno
+import fnmatch
 import functools
 import glob as _glob
 import os as _host_os
 import posixpath
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -79,6 +80,9 @@ _ADMIN_SHARE_RE = re.compile(r"([A-Za-z])\$")
 #: resolver does everywhere cannot turn a share into a local path.
 UNC_ROOT = "/unc"
 _UNC_INTERNAL_RE = re.compile(r"/unc/([^/]+)(?:/([^/]+))?", re.IGNORECASE)
+#: A local disk mounted in a folder, which reads back as a link.
+_VOLUME_RE = re.compile(r"/unc/\?/Volume\{[0-9a-f-]+\}/?", re.IGNORECASE)
+_MAX_LINKS = 40
 _ANCHOR_RE = re.compile(r"/(?:[a-z]|unc(?:/[^/]+(?:/[^/]+)?)?)/?", re.IGNORECASE)
 #: Characters that mean a word is more than one path (shell or script text).
 #: Its backslashes may be escapes, so they are not rewritten.
@@ -284,43 +288,86 @@ class WindowsPaths:
         return _EMBEDDED_RE.sub(one, _NATIVE_HOME_RE.sub("~", text))
 
     # -- filesystem ------------------------------------------------------------
-    def _landing(self, text: str) -> str:
-        """``text`` with each ``..`` applied as the shell's programs apply it.
+    def _link(self, here: str) -> str | None:
+        """Where the link ``here`` points, absolute; ``None`` for anything else.
 
-        Win32 drops ``x/..`` as text, before it looks anything up. MSYS follows
-        ``x`` first, as POSIX does, and fails when ``x`` is missing. Guard asks
-        what the COMMAND will reach, so it needs the second answer.
+        Reading a link opens the link itself and never what it names.
         """
-        parts = text.split("/")
-        if ".." not in parts:
-            return text
+        try:
+            found = self.raw.fspath(self.raw.readlink(self._extended(self.native(here))))
+        except (FileNotFoundError, NotADirectoryError):
+            raise
+        except (OSError, ValueError):
+            return None  # not a link, or a reparse point that redirects nothing
+        target = self.internal(found)
+        if _VOLUME_RE.match(target):
+            return None  # another local disk, mounted in this folder
+        if not target.startswith("/"):
+            return f"{posixpath.dirname(here)}/{target}"
+        if found[:1] in "\\/" and found[1:2] not in ("\\", "/"):
+            return here[:2] + target[2:]  # ``\\x``: from the root of the link's own drive
+        return target
+
+    def resolve(self, path: str, *, follow: bool = True, hops: int = _MAX_LINKS) -> str:
+        """Where path lookup lands ``path``, found without opening a foreign share.
+
+        One component at a time, because the system would follow a whole chain of
+        links in one call, and any of them can lead to a share. ``..`` applies to
+        what the component before it really is, as MSYS programs apply it, and
+        past a drive it reaches ``/``, the root above every drive.
+
+        ``follow``: also the last component. Raises :class:`OffHost` at a share
+        this session does not live on, and ``FileNotFoundError`` for a ``..``
+        behind something missing.
+        """
+        text = self.internal(self.raw.fspath(path))
         if not text.startswith("/"):
-            parts = self.internal(self.raw.getcwd()).split("/") + parts
+            text = f"{self.internal(self.raw.getcwd())}/{text}"
         here = ""
-        for part in parts:
-            if part in ("", "."):
+        if (share := _UNC_INTERNAL_RE.match(text)) is not None:
+            if self.foreign(text):
+                raise OffHost(errno.EACCES, "Guard does not open this network share", text)
+            here, text = share.group(0), text[share.end() :]
+        anchor = here
+        parts = [part for part in text.split("/") if part not in ("", ".")]
+        missing = False
+        for k, part in enumerate(parts):
+            if part == "..":
+                if missing:
+                    raise FileNotFoundError(errno.ENOENT, "a folder before '..' is missing", path)
+                here = here if here == anchor else here.rpartition("/")[0]
                 continue
-            if part != "..":
-                here += f"/{part}"
+            here = f"{here}/{part}"
+            last = k == len(parts) - 1
+            if missing or (last and not follow) or _MOUNT_RE.fullmatch(here):
                 continue
-            if self.foreign(here):
-                here = posixpath.dirname(here).rstrip("/")
+            try:
+                target = self._link(here)
+            except (FileNotFoundError, NotADirectoryError):
+                missing = True
                 continue
-            found = self.native(here or f"/{self._drive()}")
-            if not self.raw.path.isdir(found):
-                raise FileNotFoundError(errno.ENOENT, "a component before '..' is missing", text)
-            real = self.internal(self.raw.path.realpath(found)).rstrip("/")
-            here = posixpath.dirname(real).rstrip("/")
+            if target is not None:
+                if not hops:
+                    raise OSError(errno.ELOOP, "too many links", path)
+                rest = "/".join((target, *parts[k + 1 :]))
+                return self.resolve(rest, follow=follow, hops=hops - 1)
         return here or "/"
 
-    def fs(self, path: Any) -> Any:
+    def reach(self, path: str, *, follow: bool = True) -> str:
+        """The native path to give the system in place of ``path``."""
+        landed = self.resolve(path, follow=follow)
+        # The root above every drive is nowhere on disk. Bash shows its install
+        # folder there, and answering with that ranked a whole drive as a folder.
+        return f"{self._drive().upper()}:\\" if landed == "/" else self.native(landed)
+
+    def fs(self, path: Any, *, follow: bool = True) -> Any:
         """``path`` for a Win32 call: native, and past MAX_PATH extended."""
         if isinstance(path, (int, bytes)) or path is None:
             return path
-        landed = self._landing(self.internal(self.raw.fspath(path)))
-        if self.foreign(landed):
-            raise OffHost(errno.EACCES, "Guard does not open this network share", landed)
-        text = self.native(landed)
+        return self._extended(self.reach(self.raw.fspath(path), follow=follow))
+
+    @staticmethod
+    def _extended(text: str) -> str:
         if len(text) < _LONG_PATH or text.startswith("\\\\?\\"):
             return text
         if ".." in text.split("\\") or not re.match(r"[A-Z]:\\|\\\\", text):
@@ -353,15 +400,20 @@ class _Entry:
     def is_dir(self, *, follow_symlinks: bool = True) -> bool:
         if not follow_symlinks and self._junction():
             return False
+        if follow_symlinks and self._entry.is_symlink():
+            return _WindowsPathModule(self._host).isdir(self.path)
         return self._entry.is_dir(follow_symlinks=follow_symlinks)
 
     def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        if follow_symlinks and self._entry.is_symlink():
+            return _WindowsPathModule(self._host).isfile(self.path)
         return self._entry.is_file(follow_symlinks=follow_symlinks)
 
     def stat(self, *, follow_symlinks: bool = True) -> Any:
         # Windows fills a listing's own stat with st_dev = st_ino = 0, so every
         # "same filesystem" and "same file" comparison made with it would lie.
-        return self._host.raw.stat(self._host.fs(self.path), follow_symlinks=follow_symlinks)
+        found = self._host.fs(self.path, follow=follow_symlinks)
+        return self._host.raw.stat(found, follow_symlinks=follow_symlinks)
 
     def inode(self) -> int:
         return self.stat(follow_symlinks=False).st_ino
@@ -461,10 +513,9 @@ class _WindowsPathModule:
     # -- files -------------------------------------------------------------------
     def realpath(self, path: Any, *, strict: bool = False) -> str:
         text = self._text(path)
-        if not text.strip("/"):
-            # The virtual root above every drive; not the shell's install root.
-            return "/" if text else self._host.internal(self._raw.realpath("", strict=strict))
         try:
+            if self._host.resolve(text) == "/":
+                return "/"
             native = self._host.fs(text)
         except OffHost as exc:
             if strict:
@@ -475,7 +526,8 @@ class _WindowsPathModule:
                 raise
             native = self._host.native(text)
         real = self._host.internal(self._raw.realpath(native, strict=strict))
-        # A mapped drive or an existing link led there, so it is open already.
+        # Only a drive the user mapped can still lead to a share: ``resolve`` has
+        # read every link on the way.
         self._host.settle(real)
         return real
 
@@ -483,8 +535,13 @@ class _WindowsPathModule:
         if not isinstance(path, (int, bytes)) and self._text(path) in ("/", UNC_ROOT):
             return name not in ("isfile", "islink", "isjunction")
         try:
-            return getattr(self._raw, name)(self._host.fs(path))
-        except (FileNotFoundError, OffHost):
+            # ``/..`` is that root too, so ask what the path is, not how it reads.
+            follow = name not in ("islink", "isjunction", "lexists")
+            named = not isinstance(path, (int, bytes))
+            if named and self._host.resolve(path, follow=follow) == "/":
+                return name not in ("isfile", "islink", "isjunction")
+            return getattr(self._raw, name)(self._host.fs(path, follow=follow))
+        except OSError:
             return False
 
     def exists(self, path: Any) -> bool:
@@ -557,17 +614,12 @@ class WindowsOS:
     def getcwd(self) -> str:
         return self._host.internal(self._raw.getcwd())
 
-    def _virtual_root(self, path: Any) -> Any:
-        """``/`` itself: any drive's root answers "what kind of thing is this"."""
-        if isinstance(path, (int, bytes)) or self._host.internal(self._raw.fspath(path)) != "/":
-            return self._host.fs(path)
-        return f"{self._host._drive().upper()}:\\"
-
-    def stat(self, path: Any, **kw: Any) -> Any:
-        return self._raw.stat(self._virtual_root(path), **kw)
+    def stat(self, path: Any, *, follow_symlinks: bool = True, **kw: Any) -> Any:
+        found = self._host.fs(path, follow=follow_symlinks)
+        return self._raw.stat(found, follow_symlinks=follow_symlinks, **kw)
 
     def lstat(self, path: Any, **kw: Any) -> Any:
-        return self._raw.lstat(self._virtual_root(path), **kw)
+        return self._raw.lstat(self._host.fs(path, follow=False), **kw)
 
     def open(self, path: Any, flags: int, mode: int = 0o777, **kw: Any) -> int:
         return self._raw.open(self._host.fs(path), flags, mode, **kw)
@@ -582,12 +634,36 @@ class WindowsOS:
         parent = "" if isinstance(path, int) else self._host.internal(self._raw.fspath(path))
         return _Scan(self._raw.scandir(self._host.fs(path)), parent, self._host)
 
-    def walk(self, top: Any, *args: Any, **kw: Any) -> Iterator[tuple[str, list[str], list[str]]]:
-        for root, dirs, files in self._raw.walk(self._host.fs(top), *args, **kw):
-            yield self._host.internal(root), dirs, files
+    def walk(
+        self,
+        top: Any,
+        topdown: bool = True,
+        onerror: Callable[[OSError], object] | None = None,
+        followlinks: bool = False,
+    ) -> Iterator[tuple[str, list[str], list[str]]]:
+        """``os.walk``. The real one follows each link to ask if it is a folder."""
+        root = self._host.internal(self._raw.fspath(top))
+        dirs: list[str] = []
+        files: list[str] = []
+        try:
+            with self.scandir(root) as entries:
+                for entry in entries:
+                    (dirs if entry.is_dir() else files).append(entry.name)
+        except OSError as exc:
+            if onerror is not None:
+                onerror(exc)
+            return
+        if topdown:
+            yield root, dirs, files
+        for name in dirs:
+            below = posixpath.join(root, name)
+            if followlinks or not self.path.islink(below):
+                yield from self.walk(below, topdown, onerror, followlinks)
+        if not topdown:
+            yield root, dirs, files
 
     def readlink(self, path: Any, **kw: Any) -> str:
-        return self._host.internal(self._raw.readlink(self._host.fs(path), **kw))
+        return self._host.internal(self._raw.readlink(self._host.fs(path, follow=False), **kw))
 
     def makedirs(self, path: Any, mode: int = 0o777, exist_ok: bool = False) -> None:
         self._raw.makedirs(self._host.fs(path), mode, exist_ok=exist_ok)
@@ -596,16 +672,17 @@ class WindowsOS:
         self._raw.mkdir(self._host.fs(path), mode, **kw)
 
     def unlink(self, path: Any, **kw: Any) -> None:
-        self._raw.unlink(self._host.fs(path), **kw)
+        self._raw.unlink(self._host.fs(path, follow=False), **kw)
 
     def remove(self, path: Any, **kw: Any) -> None:
-        self._raw.remove(self._host.fs(path), **kw)
+        self._raw.remove(self._host.fs(path, follow=False), **kw)
 
     def rmdir(self, path: Any, **kw: Any) -> None:
-        self._raw.rmdir(self._host.fs(path), **kw)
+        self._raw.rmdir(self._host.fs(path, follow=False), **kw)
 
     def replace(self, src: Any, dst: Any, **kw: Any) -> None:
-        self._raw.replace(self._host.fs(src), self._host.fs(dst), **kw)
+        found = (self._host.fs(path, follow=False) for path in (src, dst))
+        self._raw.replace(*found, **kw)
 
     def chmod(self, path: Any, mode: int, **kw: Any) -> None:
         self._raw.chmod(self._host.fs(path), mode, **kw)
@@ -630,6 +707,18 @@ def native(path: str) -> str:
     return path if _HOST is None else _HOST.native(path)
 
 
+def rooted(text: str, cwd: str | None) -> str:
+    """``text`` with the drive of ``cwd`` put before a lone leading backslash.
+
+    ``\\a\\x`` starts at the root of the CURRENT drive, for bash's own programs too,
+    and :func:`internal` can only guess which one that is.
+    """
+    if _HOST is None or not text.startswith("\\") or text[1:2] in ("\\", "/"):
+        return text
+    drive = _MOUNT_RE.match(_HOST.internal(cwd)) if cwd else None
+    return text if drive is None else f"{drive.group(1)}:{text}"
+
+
 def settled(path: str) -> str:
     """:func:`internal` for a directory this session already works in.
 
@@ -647,11 +736,27 @@ def foreign(path: str) -> bool:
     return _HOST is not None and _HOST.foreign(path)
 
 
-def reach(path: str) -> str:
-    """:func:`native` for a call that will OPEN ``path``: ``open``, ``git -C``."""
-    if foreign(path):
-        raise OffHost(errno.EACCES, "Guard does not open this network share", internal(path))
-    return native(path)
+def reach(path: str, *, follow: bool = True) -> str:
+    """:func:`native` for a call that will OPEN ``path``: ``open``, ``subprocess``.
+
+    Raises :class:`OffHost`, an ``OSError``, when the path or a link in it leads
+    to a share Guard does not open. ``follow=False`` for a call that must see a
+    link in the last place as a link.
+    """
+    return path if _HOST is None else _HOST.reach(path, follow=follow)
+
+
+def leads_out(path: str) -> bool:
+    """Does ``path``, or any link in it, lead to a share Guard will not open?"""
+    if _HOST is None:
+        return False
+    try:
+        _HOST.resolve(path)
+    except OffHost:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
 
 
 def active() -> bool:
@@ -845,9 +950,47 @@ class _GuardEnvironment(dict[str, str]):
 
 def glob(pattern: str, *, recursive: bool = False) -> list[str]:
     """``glob.glob`` for a pattern in either spelling, matches in Guard's."""
-    if foreign(pattern):
-        return []
-    return [internal(match) for match in _glob.glob(native(pattern), recursive=recursive)]
+    if _HOST is None:
+        return _glob.glob(pattern, recursive=recursive)
+    return sorted(set(_expand(internal(pattern).split("/"), "", recursive)))
+
+
+def _expand(parts: list[str], here: str, recursive: bool) -> Iterator[str]:
+    """``glob.glob`` over this module's ``os``.
+
+    The standard one asks of every folder it passes whether it is one, and that
+    follows links, to a share included.
+    """
+    part, rest = parts[0], parts[1:]
+    if not _glob.has_magic(part):
+        path = f"{here}{part}"
+        if not rest:
+            if os.path.isdir(here or ".") if not part else os.path.lexists(path):
+                yield path
+        else:
+            yield from _expand(rest, f"{path}/", recursive)
+        return
+    if recursive and part == "**":
+        if rest:
+            yield from _expand(rest, here, recursive)
+        elif here:
+            yield here
+    try:
+        with os.scandir(here or ".") as found:
+            entries = sorted(found, key=lambda entry: entry.name)
+    except OSError:
+        return
+    deep = recursive and part == "**"
+    for entry in entries:
+        if entry.name[:1] == "." and part[:1] != ".":
+            continue
+        if not deep and not fnmatch.fnmatch(entry.name.casefold(), part.casefold()):
+            continue
+        path = f"{here}{entry.name}"
+        if not rest:
+            yield path
+        if (rest or deep) and entry.is_dir():
+            yield from _expand(parts if deep else rest, f"{path}/", recursive)
 
 
 def spellings(path: str) -> set[str]:

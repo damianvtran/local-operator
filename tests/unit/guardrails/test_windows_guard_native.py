@@ -19,6 +19,7 @@ import pytest
 
 from local_operator.guardrails import classify, git_secrets, hostpath, provenance
 from tests.unit.guardrails import windows_host as wh
+from tests.unit.guardrails import windows_matrix
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="real Windows paths and bash")
 
@@ -241,14 +242,73 @@ def test_a_reviewed_form_really_destroys_the_file(home: str, command: str) -> No
     assert not victim.exists() or b"precious" not in victim.read_bytes(), ran.stderr
 
 
+_ADDRESSES = (f"{net}.{k}" for net in ("192.0.2", "198.51.100") for k in range(1, 255))
+
+
+def _silent_server() -> str:
+    """An address nobody answers; opening a share there takes Windows some 20 s.
+
+    A new one each time: the system remembers a server that did not answer, and a
+    second contact fails at once.
+    """
+    return next(_ADDRESSES)
+
+
 @pytest.mark.parametrize("command", wh.REMOTE)
 def test_rating_does_not_wait_for_a_server(home: str, command: str) -> None:
-    """Opening a share on an address nobody answers takes Windows some 20 s."""
-    command = command.replace("server.example", "192.0.2.1")
+    command = command.replace("server.example", _silent_server())
     started = time.monotonic()
     wh.verdict(command, home)
     git_secrets.check_git_secret_leak(command, cwd=home + "\\work\\proj", env={"HOME": home})
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("kind", [*wh.LEADING_AWAY, *wh.STAYING])
+def test_a_repository_is_only_read_on_this_machine(home: str, kind: str) -> None:
+    project = Path(home, "work", "proj")
+    rating = "HIGH" if kind in wh.LEADING_AWAY else "LOW"
+    for name, command in {
+        "a.git": "cd a.git && git commit -am x",
+        "b.git": "git -C b.git push",
+        "c.git": "rm -rf c.git",
+    }.items():
+        wh.make_repository(kind, project / name, f"//{_silent_server()}/share/x")
+        started = time.monotonic()
+        rated = wh.verdict(command, home).risk.name
+        git_secrets.check_git_secret_leak(command, cwd=str(project), env={"HOME": home})
+        assert time.monotonic() - started < 5, command
+        wh.unlink_all(project)
+        assert rated == rating or name == "c.git", command
+
+
+def test_a_repository_inside_the_work_tree_is_not_followed(home: str) -> None:
+    project = Path(home, "work", "proj")
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, timeout=60)
+    command = "git add -A && git commit -m x"
+    assert wh.verdict(command, home).risk.name == "LOW"
+    wh.make_repository("pointer", project / "src" / "part", f"//{_silent_server()}/share/x")
+    started = time.monotonic()
+    assert wh.verdict(command, home).risk.name == "HIGH"
+    git_secrets.check_git_secret_leak(command, cwd=str(project), env={"HOME": home})
+    assert time.monotonic() - started < 2.5  # git gives up on this one after 3 s
+
+
+@pytest.mark.parametrize("command", wh.LINKED)
+def test_a_link_to_a_share_is_not_followed(home: str, command: str) -> None:
+    project = Path(home, "work", "proj")
+    wh.make_links(project, f"\\\\{_silent_server()}\\share\\x")
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True, timeout=60)
+    started = time.monotonic()
+    wh.verdict(command, home)
+    git_secrets.check_git_secret_leak(command, cwd=str(project), env={"HOME": home})
+    took = time.monotonic() - started
+    wh.unlink_all(project)
+    assert took < 5
+
+
+@pytest.mark.parametrize("family", windows_matrix.FAMILIES)
+def test_no_combination_lowers_a_protected_target(home: str, family: str) -> None:
+    assert windows_matrix.misses(home, family, lambda c: wh.verdict(c, home).risk.name) == []
 
 
 def test_a_gitfile_replaced_after_the_row_is_not_the_recorded_one(home: str) -> None:

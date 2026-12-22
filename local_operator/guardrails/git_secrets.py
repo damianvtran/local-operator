@@ -51,6 +51,7 @@ from pathlib import Path
 from local_operator import redaction_shapes
 from local_operator.guardrails import hostpath, native_shell
 from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach, leaves_host
 from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
 from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
 
@@ -973,8 +974,14 @@ def _run_git(
     ``MAX_DIFF_BYTES`` so security-sensitive set-exclusion callers never act on
     an incomplete result.
     """
-    if not os.path.isdir(cwd) or any(hostpath.foreign(p) for p in (git_dir, work_tree) if p):
+    if not os.path.isdir(cwd):
         return None
+    try:
+        start_in = git_reach(cwd, args)
+        located = ["--git-dir", git_reach(git_dir)] if git_dir else []
+        located += ["--work-tree", hostpath.reach(work_tree)] if work_tree else []
+    except OSError:
+        return None  # ``uncheckable_repository`` has rated the command for this
     cmd = [
         "git",
         "-c",
@@ -985,12 +992,9 @@ def _run_git(
         "diff.relative=false",
         "-c",
         "diff.noprefix=false",
+        *located,
+        *args,
     ]
-    if git_dir:
-        cmd.extend(["--git-dir", hostpath.reach(git_dir)])
-    if work_tree:
-        cmd.extend(["--work-tree", hostpath.reach(work_tree)])
-    cmd.extend(args)
 
     sub_env = dict(os.environ)
     if env:
@@ -1004,7 +1008,7 @@ def _run_git(
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=hostpath.reach(cwd),
+            cwd=start_in,
             env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1229,7 +1233,7 @@ def _scan_worktree_file(
 
     if budget[0] <= 0:
         return
-    if hostpath.foreign(os.path.join(base_dir, rel_path)):
+    if hostpath.leads_out(os.path.join(base_dir, rel_path)):
         return
     full = hostpath.host_file(os.path.join(base_dir, rel_path))
     try:
@@ -1614,7 +1618,7 @@ def _expand_uninitialized_pathspec(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-") or limit <= 0:
         return []
-    if hostpath.foreign(os.path.join(base_dir, spec)):
+    if hostpath.leads_out(os.path.join(base_dir, spec)):
         return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
@@ -1756,7 +1760,7 @@ def _expand_pathspec_targets(
     spec = raw_spec.strip()
     if not spec or spec.startswith("-"):
         return []
-    if hostpath.foreign(os.path.join(base_dir, spec)):
+    if hostpath.leads_out(os.path.join(base_dir, spec)):
         return []
     has_glob = any(ch in spec for ch in ("*", "?", "["))
     candidates: list[Path] = []
@@ -2472,6 +2476,33 @@ def format_secret_leak_refusal(op: str, findings: Sequence[SecretFinding]) -> st
         "Nothing was run. Raw secret values are intentionally omitted. "
         f"{remediation}"
     )
+
+
+def uncheckable_repository(
+    command: str, *, cwd: str | None, env: Mapping[str, str] | None = None
+) -> str:
+    """Why a commit or push in ``command`` cannot be scanned, or an empty string.
+
+    Every other failed scan lets the command through, because git itself will most
+    likely fail the same way. Here it would not: Guard declines to follow the
+    repository where git goes on. So the command is rated as unresolved instead.
+    """
+    if not hostpath.active() or not cwd or "git" not in command.lower():
+        return ""
+    home = hostpath.environment(env).get("HOME") if env else None
+    for action in _extract_git_actions(command, hostpath.internal(cwd), home):
+        places = (action.repo_dir, action.git_dir, action.work_tree)
+        adds = bool(
+            action.staged_by_earlier_add_all
+            or action.staged_by_earlier_add_dot
+            or action.staged_by_earlier_add_paths
+        )
+        if any(leaves_host(p, untracked=adds) for p in places if p):
+            return (
+                f"git {action.op} in a repository that uses a network share Guard does not "
+                "open, so it can't be checked for secrets"
+            )
+    return ""
 
 
 def check_git_secret_leak(

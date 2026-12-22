@@ -24,8 +24,9 @@ either, which the resolver already ranks HIGH. Text that cannot be read at all
 :attr:`Translation.unresolved`.
 
 NOT MODELLED: registry and WMI deletes, .NET writes, aliases or functions the
-text itself defines, ``& $tool``, a method named to ``ForEach-Object``, and
-splatted arguments of a command that is not itself a delete or an overwrite.
+text itself defines, ``& $tool``, a method named to ``ForEach-Object``, a command
+whose overwrite target is a variable where no path is expected, and splatted
+arguments of a command that is not itself a delete or an overwrite.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from local_operator.guardrails import hostpath
+from local_operator.guardrails.hostpath import os
 
 SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 _ALL_SHELLS = SHELLS | {"bash", "sh", "zsh", "dash"}
@@ -72,23 +74,33 @@ _PS_VERBS = {
     **dict.fromkeys(("set-location", "sl", "cd", "chdir"), _CD),
     **{"push-location": "pushd", "pushd": "pushd", "pop-location": "popd", "popd": "popd"},
 }
-#: A word that deletes in either shell, for text this module cannot follow.
+_METHOD_DELETE = r"(?:::|\.)delete\w*\s*\("
+_METHOD_DELETE_RE = re.compile(_METHOD_DELETE, re.IGNORECASE)
+#: What deletes in either shell, for text this module cannot follow.
 DELETE_WORD_RE = re.compile(
-    r"(?<![\w.-])(?:remove-item|rmdir|rm|ri|rd|del|erase)(?![\w-])", re.IGNORECASE
+    r"(?<![\w.-])(?:remove-item|rmdir|rm|ri|rd|del|erase)(?![\w-])|" + _METHOD_DELETE,
+    re.IGNORECASE,
 )
-#: The same word where a command starts, for text inside ``"$(…)"``.
-_DELETE_HEAD_RE = re.compile(r"(?:^|[;\n|&({=])\s*" + DELETE_WORD_RE.pattern, re.IGNORECASE)
-_DOTNET_DELETE_RE = re.compile(r"(?:::|\.)delete\w*\s*\(", re.IGNORECASE)
+#: .NET calls that turn a string into code.
+_RUNS_STRING_RE = re.compile(
+    r"\[(?:[\w.]+\.)?(?:scriptblock|powershell)\]::create|invokescript|addscript|newscriptblock",
+    re.IGNORECASE,
+)
+#: Commands that only show their arguments.
+_PS_PRINTS_RE = re.compile(
+    r"write-(?:host|output|verbose|warning|error|debug|information|progress)|echo|write"
+)
 #: Programs that run their arguments as more shell text.
 _RUNS_TEXT = frozenset({"iex", "invoke-expression", "start-process", "saps", "start", "forfiles"})
 #: ``if exist X rd X``, ``for … do del %i``: the verb is not the first word.
 _CMD_PREFIXES = frozenset({"if", "else", "for", "do", "call", "start"})
 _BATCH = (".bat", ".cmd")
-#: ``cmd`` commands and Windows tools that change no file's contents.
+#: ``cmd`` commands and Windows tools that change no file's contents. Not ``find``,
+#: ``sort`` or ``timeout``: a ``cmd`` started from Git Bash runs bash's own.
 _CMD_READS = frozenset(
-    "assoc attrib break call chcp cls color comp date dir dpath echo endlocal exit fc find findstr "
-    "for ftype goto hostname icacls if else do more path pause prompt rem set setlocal shift sort "
-    "start systeminfo takeown taskkill tasklist time timeout title tree type ver verify vol where "
+    "assoc attrib break call chcp cls color comp date dir dpath echo endlocal exit fc findstr "
+    "for ftype goto hostname icacls if else do more path pause prompt rem set setlocal shift "
+    "start systeminfo takeown taskkill tasklist time title tree type ver verify vol where "
     "whoami".split()
 )
 #: PowerShell's approved verbs say what a cmdlet does; these only read or print.
@@ -112,8 +124,16 @@ _PROGRAM_RE = re.compile(r"[a-z_][\w.+-]*")
 _WINDOWS_WRITERS = frozenset(
     "bitsadmin certutil cipher esentutl expand fsutil makecab mklink replace".split()
 )
+#: Programs that write only the file named after one switch.
+_WRITING_SWITCH = {
+    "icacls": re.compile(r"/{1,2}save", re.IGNORECASE),
+    "sort": re.compile(r"[-/]{1,2}o\w*", re.IGNORECASE),
+}
+_COPY_TOOLS = ("robocopy", "xcopy")
+#: Windows programs started from bash as readily as from ``cmd``.
+BASH_TOOLS = frozenset({*_COPY_TOOLS, "forfiles", "icacls"})
 _WINDOWS_READ_FLAG_RE = re.compile(r"[-/]{1,2}(?:hashfile|dump|verify)", re.IGNORECASE)
-_TOOL_SWITCH_RE = re.compile(r"/{1,2}-?[A-Za-z?]\w*(?::.*)?", re.DOTALL)
+_TOOL_SWITCH_RE = re.compile(r"(?:/{1,2}-?|-)[A-Za-z?]\w*(?::.*)?", re.DOTALL)
 _URL_RE = re.compile(r"[A-Za-z][\w+.-]+://")
 
 #: Remove-Item and friends: parameters whose value is a path. PowerShell accepts
@@ -123,8 +143,8 @@ _PS_PATHS = (
     *("destination", "destinationpath"),
 )
 #: Parameters whose value is not one. Exact names only: a prefix that swallowed
-#: a real operand would fail open, while a value read as an operand only adds a
-#: harmless extra target.
+#: a real operand would fail open. A value read as an operand only adds a target,
+#: so no verb may take just the first word it is given for its path.
 _PS_VALUES = frozenset(
     "filter include exclude stream credential erroraction ea warningaction wa errorvariable ev "
     "value encoding inputobject width delimiter".split()
@@ -135,14 +155,13 @@ _CMD_SWITCH_RE = re.compile(r"(?:/{1,2}-?[A-Za-z?](?::[^/\s]*)?)+")
 _CMD_RUN_RE = re.compile(r"(?:/{1,2}[a-bd-jl-qs-z](?::\w+)?)*/{1,2}[ckr](.*)", re.I | re.S)
 #: ``cd..``, ``rd/s``, ``cd\\x``: ``cmd`` needs no space after its own verbs.
 _CMD_GLUED_RE = re.compile(r"(cd|chdir|rd|rmdir|del|erase|move|copy)([./\\].*)", re.I | re.S)
-#: A translated ``cd`` that names its drive.
-_CD_DRIVE_RE = re.compile(r"(?:cd|pushd) '?([A-Za-z]):/")
 _PS_FLAG_RE = re.compile(r"(?:--?|/)([A-Za-z?]+)")
 _PS_SWITCHES = ("sta", "mta", "login", "l", "interactive", "i", "help", "h", "?")
 
 #: Stands for an operand this module cannot read. ``resolve`` ranks a delete or a
 #: write to it as it ranks one to any other substitution.
-_UNREADABLE = '"$(native-shell-value)"'
+UNKNOWN_VALUE = "native-shell-value"
+_UNREADABLE = f'"$({UNKNOWN_VALUE})"'
 
 
 class Translation(NamedTuple):
@@ -157,12 +176,38 @@ class _Word(NamedTuple):
     opaque: bool = False  # holds a variable or a sub-expression
     more: bool = False  # follows a comma: the same PowerShell argument
     quoted: bool = False  # starts with a quote, so it is no parameter or switch
+    string: tuple[int, int] | None = None  # where in the text, if one quoted string
 
 
 class _Statement(NamedTuple):
     words: list[_Word]
     writes: list[tuple[str, _Word]]
     end: str
+    inner: tuple[str, ...] = ()  # the text of each ``$(…)`` inside a string
+
+
+class _Place(NamedTuple):
+    """Where the native shell stands, in Guard's spelling."""
+
+    drive: str = ""  # ``/c``, or empty where paths have no drives
+    folder: str | None = None  # ``None`` once it cannot be known
+
+    def moved(self, line: str) -> _Place:
+        """The place after a translated ``cd``, ``pushd`` or ``popd``."""
+        if not self.drive:
+            return self
+        to = shlex.split(line)[1:]
+        if line.startswith("popd") or not to or "$(" in to[0] or to[0].startswith("~"):
+            return self._replace(folder=None)
+        text = hostpath.internal(to[0])
+        if (rooted := re.match(r"/[a-z](?=/|$)", text)) is not None:
+            return _Place(rooted[0], os.path.normpath(text))
+        if text.startswith("/") or self.folder is None:
+            return self._replace(folder=None)
+        return self._replace(folder=os.path.normpath(f"{self.folder}/{text}"))
+
+
+_CD_LINE_RE = re.compile(r"(?:cd|pushd|popd)(?: |$)")
 
 
 def shell_name(program: str) -> str | None:
@@ -181,16 +226,20 @@ def _statements(text: str, powershell: bool) -> tuple[list[_Statement], bool]:
     words: list[_Word] = []
     writes: list[tuple[str, _Word]] = []
     chars: list[str] = []
-    started = opaque = quoted = more = False
+    inner: list[str] = []
+    started = opaque = quoted = more = bare = False
     redirect = quote = ""
+    begun = 0
+    closed = True
     escape = "`" if powershell else "^"
     separators = ";\n|&(){}" if powershell else "\n|&()"
     blanks = " \t\r" if powershell else " \t\r,;"
 
     def flush() -> None:
-        nonlocal started, opaque, quoted, more, redirect
+        nonlocal started, opaque, quoted, more, redirect, bare
         if started:
-            word = _Word("".join(chars), opaque, more, quoted)
+            span = (begun, i) if quoted and not bare else None
+            word = _Word("".join(chars), opaque, more, quoted, span)
             if redirect:
                 writes.append((redirect, word))
                 redirect = ""
@@ -198,7 +247,7 @@ def _statements(text: str, powershell: bool) -> tuple[list[_Statement], bool]:
                 words.append(word)
             more = False
         chars.clear()
-        started = opaque = quoted = False
+        started = opaque = quoted = bare = False
 
     i = 0
     while i < len(text):
@@ -215,10 +264,17 @@ def _statements(text: str, powershell: bool) -> tuple[list[_Statement], bool]:
             elif c == escape and powershell and quote == '"':
                 chars.append(text[i : i + 1])
                 i += 1
+            elif c == "$" and text[i : i + 1] == "(" and powershell and quote == '"':
+                end = _closing(text, i)
+                closed &= end < len(text)
+                inner.append(text[i + 1 : end])
+                i = end + 1
             else:
                 chars.append(c)
         elif c == '"' or (c == "'" and powershell):
-            quoted |= not started
+            bare |= started
+            if not started:
+                quoted, begun = True, i - 1
             quote, started = c, True
         elif c == escape:
             if text[i : i + 1] not in ("\n", "\r"):  # else a line continuation
@@ -242,8 +298,8 @@ def _statements(text: str, powershell: bool) -> tuple[list[_Statement], bool]:
                 i += 2
         elif c in separators:
             flush()
-            out.append(_Statement(words, writes, c))
-            words, writes, more, redirect = [], [], False, ""
+            out.append(_Statement(words, writes, c, tuple(inner)))
+            words, writes, inner, more, redirect = [], [], [], False, ""
         elif c == "@" and powershell and not started:
             # ``@p`` passes whatever ``$p`` holds; ``@(`` and ``@{`` build a value.
             opaque = started = True
@@ -255,13 +311,83 @@ def _statements(text: str, powershell: bool) -> tuple[list[_Statement], bool]:
             flush()
         else:
             chars.append(c)
-            started = True
+            started = bare = True
     flush()
-    out.append(_Statement(words, writes, ""))
-    return out, not quote
+    out.append(_Statement(words, writes, "", tuple(inner)))
+    return out, closed and not quote
 
 
-def _bash_words(word: _Word, powershell: bool, drive: str) -> list[str]:
+def _closing(text: str, start: int) -> int:
+    """Where the PowerShell parenthesis at ``start`` closes; ``len(text)`` if never."""
+    depth, quote, k = 0, "", start
+    while k < len(text):
+        c = text[k]
+        if c == "`" and quote != "'":
+            k += 1
+        elif quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+            if not depth:
+                return k
+        k += 1
+    return len(text)
+
+
+def _may_run(text: str, statements: Sequence[_Statement]) -> str:
+    """``text`` without the strings that PowerShell plainly only prints.
+
+    Any other string stays, because a later command may run it: one that is piped,
+    assigned, inside brackets, or given to a command that does more than print.
+    """
+    depth = 0
+    printed: list[tuple[int, int]] = []
+    for statement in statements:
+        words = statement.words
+        alone = not (depth or statement.inner or statement.writes)
+        if alone and words and statement.end in ("", ";", "\n"):
+            if _PS_PRINTS_RE.fullmatch(words[0].text.casefold()):
+                printed += [w.string for w in words[1:] if w.string is not None]
+        depth += (statement.end in ("(", "{")) - (statement.end in (")", "}"))
+    for begin, end in reversed(printed):
+        text = f"{text[:begin]}''{text[end:]}"
+    return text
+
+
+def _at_drive_root(text: str, at: _Place) -> list[str]:
+    """``text`` as Windows reads its ``..``: from the text alone, before looking at
+    the disk, and never past the root of the drive.
+
+    Both readings when ``..`` follows a name, because the walk that ranks them
+    follows a link there and Windows does not.
+    """
+    if not at.drive or ".." not in text.split("/"):
+        return [text]
+    rooted = re.match(r"(?:[A-Za-z]:|/[a-z](?=/)|//[^/]+/[^/]+)(?=/)", text)
+    if rooted is not None:
+        anchor, names = rooted[0], text[rooted.end() :].split("/")
+    elif re.match(r"[/~]|[A-Za-z]:", text) or at.folder is None:
+        return [text]
+    else:
+        anchor, names = at.drive, [*at.folder.split("/")[2:], *text.split("/")]
+    kept: list[str] = []
+    past = False
+    for name in names:
+        if name == "..":
+            past |= not kept
+            del kept[-1:]
+        elif name not in ("", "."):
+            kept.append(name)
+    lexical = "/".join((anchor, *kept)) + ("" if kept else "/")
+    if past:
+        return [lexical]
+    leading = re.match(r"(?:\.{1,2}/)*(?:\.\.$)?", text) if rooted is None else None
+    return [text] if leading and ".." not in text[leading.end() :].split("/") else [text, lexical]
+
+
+def _bash_words(word: _Word, powershell: bool, at: _Place) -> list[str]:
     """``word`` as bash words naming the same files; none for the null device."""
     if word.text.casefold() in ("nul", "$null", "con"):
         return []
@@ -273,15 +399,16 @@ def _bash_words(word: _Word, powershell: bool, drive: str) -> list[str]:
     else:
         text = re.sub(r"(?<![^/])\*\.\*(?![^/])", "*", text)  # cmd's "every name"
     found = [text]
-    if drive and re.match(r"/(?!/)", text):
+    if at.drive and re.match(r"/(?!/)", text):
         # ``\Users\me`` is on the current drive, a one-letter first folder included.
         # Only ``/d/x`` can also be bash's spelling of ``D:/x``, which it rewrites
         # for a program's arguments but not inside quoted text: rank both.
         mount = re.match(r"/([A-Za-z])(?=/|$)", word.text)
         if mount is None:
-            found = [drive + text]
-        elif mount[1].lower() != drive[1:]:
-            found = [drive + text, text]
+            found = [at.drive + text]
+        elif mount[1].lower() != at.drive[1:]:
+            found = [at.drive + text, text]
+    found = [reading for name in found for reading in _at_drive_root(name, at)]
     # PowerShell expands a leading ``~`` itself, quoted or not. ``cmd`` never does.
     tilde = "~" if powershell and re.match(r"~(?:/|$)", text) else ""
     # Unlike bash's, a native wildcard also matches a leading dot.
@@ -360,41 +487,47 @@ def _program(name: str, args: Sequence[_Word]) -> list[str]:
     return [" ".join((shlex.quote(name), *words))]
 
 
-def _tool(name: str, args: Sequence[_Word], powershell: bool, drive: str) -> list[str]:
+def _tool(name: str, args: Sequence[_Word], powershell: bool, at: _Place) -> list[str]:
     """``robocopy``, ``xcopy`` and :data:`_WINDOWS_WRITERS`."""
-    switches = {w.text.casefold().lstrip("/") for w in args if _TOOL_SWITCH_RE.fullmatch(w.text)}
+    switches = {w.text.casefold().lstrip("/-") for w in args if _TOOL_SWITCH_RE.fullmatch(w.text)}
     paths = [w for w in args if not _TOOL_SWITCH_RE.fullmatch(w.text)]
-    if name not in ("robocopy", "xcopy"):
+    if len(paths) < 2:  # ``/c`` is a whole drive to bash, and no switch of its own
+        paths += [w for w in args if re.fullmatch(r"/(?:[a-z]|tmp)", w.text)]
+    if name not in _COPY_TOOLS:
         if any(_WINDOWS_READ_FLAG_RE.fullmatch(w.text) for w in args):
             return []
-        return _overwrites(paths, powershell, drive)
-    ends = [(_bash_words(w, powershell, drive) or ["/dev/null"])[0] for w in paths[:2]]
+        return _overwrites(paths, powershell, at)
+    ends = [_bash_words(w, powershell, at) or ["/dev/null"] for w in paths[:2]]
     if not ends:
         return []
-    source, dest = ends[0], ends[1] if len(ends) > 1 else "."
     copy = "rsync -a --delete --" if switches & {"mir", "purge"} else _COPY_TREE
-    lines = [f"{copy} {source} {dest}"]
-    if dest == _UNREADABLE:
-        lines.append(f"{_WRITE} {dest}")
+    sources, dests = ends[0], ends[1] if len(ends) > 1 else ["."]
+    lines = [f"{copy} {source} {dest}" for source in sources for dest in dests]
+    if _UNREADABLE in dests:
+        lines.append(f"{_WRITE} {_UNREADABLE}")
     if switches & {"mov", "move"}:
-        lines.append(f"{_DELETE} {source}")
+        lines += [f"{_DELETE} {source}" for source in sources]
     return lines
 
 
-def _overwrites(words: Sequence[_Word], powershell: bool, drive: str) -> list[str]:
+def _overwrites(words: Sequence[_Word], powershell: bool, at: _Place) -> list[str]:
     """Each literal path in ``words``, as overwritten.
 
     Only what looks like a path: ``Stop-Process -Name node`` names no file.
     """
-    paths = [
-        w
-        for w in words
-        if not w.opaque and re.search(r"[\\/~]|\.[A-Za-z]", w.text) and not _URL_RE.match(w.text)
+    return [
+        f"{_PUT} {name}" for w in words if _is_path(w) for name in _bash_words(w, powershell, at)
     ]
-    return [f"{_PUT} {name}" for w in paths for name in _bash_words(w, powershell, drive)]
 
 
-def _recursive_delete(word: _Word, drive: str) -> list[str]:
+def _is_path(word: _Word) -> bool:
+    """Is ``word`` literal text that looks like a path?"""
+    if word.opaque or _URL_RE.match(word.text):
+        return False
+    return re.search(r"[\\/~]|\.[A-Za-z]", word.text) is not None
+
+
+def _recursive_delete(word: _Word, at: _Place) -> list[str]:
     """``del /s DIR\\PATTERN``: every matching file below ``DIR``."""
     if word.opaque:
         return [f"{_DELETE} {_UNREADABLE}"]
@@ -403,15 +536,15 @@ def _recursive_delete(word: _Word, drive: str) -> list[str]:
     pattern = "*" if pattern in ("*.*", "") else pattern.replace("[", "\\[")
     lines = [
         f"find {name} -iname {shlex.quote(pattern)} -delete"
-        for name in _bash_words(_Word(folder), False, drive)
+        for name in _bash_words(_Word(folder), False, at)
     ]
     if re.search(r"[*?]", pattern) is None:  # a folder's name empties that folder
-        lines += [f"{_DELETE} {name}" for name in _bash_words(word, False, drive)]
+        lines += [f"{_DELETE} {name}" for name in _bash_words(word, False, at)]
     return lines
 
 
 def _translate(
-    statement: _Statement, powershell: bool, drive: str, deletes: bool, called: bool = False
+    statement: _Statement, powershell: bool, at: _Place, deletes: bool, called: bool = False
 ) -> tuple[list[str], str]:
     """One statement's bash commands, and why it could not be read.
 
@@ -421,7 +554,7 @@ def _translate(
     lines = [
         f"{op} {name}"
         for op, word in statement.writes
-        for name in _bash_words(word, powershell, drive)
+        for name in _bash_words(word, powershell, at)
     ]
     if powershell:
         # ``$x = Remove-Item y``, ``return Remove-Item y``, ``. Remove-Item y``
@@ -455,7 +588,7 @@ def _translate(
     if name.endswith(".ps1" if powershell else _BATCH):
         # Runs in this very shell and may change its directory, as a script
         # bash ``source``s may. PowerShell runs a batch file in a child instead.
-        return [*lines, f". {_bash_words(words[start], powershell, drive)[0]}"], ""
+        return [*lines, f". {_bash_words(words[start], powershell, at)[0]}"], ""
     if name in _RUNS_TEXT:
         # Text held in a variable, or piped in, was written elsewhere in the command.
         named_here = DELETE_WORD_RE.search(" ".join(w.text for w in args)) is not None
@@ -467,10 +600,15 @@ def _translate(
             if run and not run[0].opaque:
                 program = re.split(r"[\\/]", run[0].text)[-1].casefold().removesuffix(".exe")
                 rest = [w._replace(text=t) for w in run[1:] for t in w.text.split() or [""]]
+                if program in _COPY_TOOLS:
+                    return [*lines, *_tool(program, rest, powershell, at)], ""
                 return [*lines, *_program(program, rest)], ""
         return lines, ""
-    if name in ("robocopy", "xcopy") or name in _WINDOWS_WRITERS:
-        return [*lines, *_tool(name, args, powershell, drive)], ""
+    if name in _COPY_TOOLS or name in _WINDOWS_WRITERS:
+        return [*lines, *_tool(name, args, powershell, at)], ""
+    if (writes := _WRITING_SWITCH.get(name)) is not None:
+        saved = [b for a, b in zip(args, args[1:]) if writes.fullmatch(a.text)]
+        lines += [f"{_WRITE} {path}" for w in saved for path in _bash_words(w, powershell, at)]
     verb = verbs.get(name)
     if powershell and name in ("curl", "wget"):  # aliases of iwr in Windows PowerShell
         if any(re.match(r"-outf", w.text, re.IGNORECASE) for w in args if not w.quoted):
@@ -480,7 +618,7 @@ def _translate(
             if _PS_READ_RE.fullmatch(name):
                 return lines, ""
             named, args, dest, _append = _ps_operands(args)
-            return [*lines, *_overwrites([*named, *args, *dest], powershell, drive)], ""
+            return [*lines, *_overwrites([*named, *args, *dest], powershell, at)], ""
         if name in (_PS_READS if powershell else _CMD_READS):
             return lines, ""
         expression = powershell and (
@@ -506,28 +644,31 @@ def _translate(
         args = [w for w in args if w not in switches]
         if verb == _DELETE and name in ("del", "erase"):
             if any(re.search(r"/s", w.text, re.IGNORECASE) for w in switches):
-                found = [line for w in args for line in _recursive_delete(w, drive)]
+                found = [line for w in args for line in _recursive_delete(w, at)]
                 return [*lines, *(found or [f"{_DELETE} {_UNREADABLE}"])], ""
         if verb == _CD and args:
             # ``cmd`` takes the rest of the line, blanks included, as one name.
             args = [_Word(" ".join(w.text for w in args), any(w.opaque for w in args))]
             target = hostpath.internal(args[0].text)
             moves_drive = any(w.text.lower() in ("/d", "//d") for w in switches)
-            if drive and not moves_drive and re.match(r"/[a-z]/", target):
-                if not target.startswith(drive + "/"):
+            if at.drive and not moves_drive and re.match(r"/[a-z]/", target):
+                if not target.startswith(at.drive + "/"):
                     return lines, ""  # without ``/d`` the shell stays where it was
     if verb == _PUT and any(w.text.casefold() in ("directory", "container") for w in args):
         verb = _MKDIR  # makes a folder, and leaves one that is there alone
     if verb in (_WRITE, _APPEND, _PUT, _MKDIR) and powershell:
-        # ``Set-Content PATH VALUE``: only the path is a file, named or first.
-        args = [] if named else args[:1] + [w for w in args[1:] if w.more]
+        # ``Set-Content PATH VALUE``: the path is named or comes first, unless the
+        # value of a parameter this module does not know does.
+        first = [] if named else args[:1]
+        args = first + [w for w in args[len(first) :] if _is_path(w) or (first and w.more)]
     elif verb == _PUT_OUTFILE:
         if not named:
             return lines, ""
         verb, args = _PUT, []
     elif verb == _PUT_DEST:
         # ``-Path`` is read; without a destination the archive opens right here.
-        into = dest or (args if named else args[1:])[:1]
+        rest = args if named else args[1:]
+        into = dest or [w for w in rest if w.opaque or _is_path(w)] or rest[:1]
         splat = [w for w in args if w.opaque and w.text.startswith("@")]
         verb, named, args, dest = _PUT, splat, into or [_Word(".")], []
     elif verb == _RENAME:
@@ -546,7 +687,7 @@ def _translate(
         name
         for word in operands
         # Copying the null device is how ``cmd`` empties a file.
-        for name in _bash_words(word, powershell, drive) or (["/dev/null"] if copies else [])
+        for name in _bash_words(word, powershell, at) or (["/dev/null"] if copies else [])
     ]
     if copies and found and len(operands) > 1 and operands[-1].opaque:
         lines.append(f"{_WRITE} {_UNREADABLE}")  # written over, wherever that is
@@ -574,34 +715,58 @@ def translate(
     text: str, *, powershell: bool, cwd: str | None = None, start_in: str = ""
 ) -> Translation:
     """The bash equivalent of native-shell ``text`` run in ``cwd``."""
-    anchor = re.match(r"/[a-z](?=/|$)", cwd or "") if hostpath.active() else None
-    drive = anchor[0] if anchor else ""
+    at = _place(cwd)
+    if start_in:
+        word = _Word(start_in, opaque=any(c < "\t" for c in start_in))
+        first = "cd " + (_bash_words(word, powershell, at) or [_UNREADABLE])[0]
+        found = _script(text, powershell, at.moved(first))
+        return found._replace(script="\n".join(filter(None, (first, found.script))))
+    return _script(text, powershell, at)
+
+
+def tool(name: str, args: Sequence[tuple[str, bool]], cwd: str | None) -> Translation:
+    """One of :data:`BASH_TOOLS` started from bash, with its ``(text, opaque)`` words."""
+    words = [_Word(name), *(_Word(text, opaque) for text, opaque in args)]
+    deletes = any(DELETE_WORD_RE.search(w.text) for w in words)
+    lines, unresolved = _translate(_Statement(words, [], ""), False, _place(cwd), deletes)
+    return Translation("\n".join(lines), unresolved)
+
+
+def _place(cwd: str | None) -> _Place:
+    drive = re.match(r"/[a-z](?=/|$)", cwd or "") if hostpath.active() else None
+    return _Place() if drive is None else _Place(drive[0], cwd)
+
+
+def _script(text: str, powershell: bool, at: _Place) -> Translation:
+    """:func:`translate`, for a shell that already stands at ``at``."""
     statements, closed = _statements(text, powershell)
     deletes = DELETE_WORD_RE.search(text) is not None
     lines: list[str] = []
     unresolved = ""
-    if start_in:
-        word = _Word(start_in, opaque=any(c < "\t" for c in start_in))
-        lines.append("cd " + (_bash_words(word, powershell, drive) or [_UNREADABLE])[0])
     if deletes and not closed:
         unresolved = "a native shell command with an unclosed quote deletes (not resolved)"
     elif powershell and (
-        _DOTNET_DELETE_RE.search(re.sub(r"'[^']*'|\"[^\"$]*\"", "''", text))
-        or any(_DELETE_HEAD_RE.search(part) for part in re.findall(r'"[^"]*\$\(([^"]*)', text))
+        _METHOD_DELETE_RE.search(_may_run(text, statements))
+        or (deletes and _RUNS_STRING_RE.search(text))
+        # Walked below as well, which can only rank it higher.
+        or any(DELETE_WORD_RE.search(part) for s in statements for part in s.inner)
     ):
         unresolved = "a PowerShell expression deletes (not resolved)"
     called = False
     for statement in statements:
-        found, reason = _translate(statement, powershell, drive, deletes, called)
+        for part in statement.inner:
+            nested = _script(part, powershell, at)
+            lines += filter(None, (nested.script,))
+            unresolved = unresolved or nested.unresolved
+        found, reason = _translate(statement, powershell, at, deletes, called)
         called = statement.end == "&"
         head = statement.words[0].text if statement.words else ""
         if not powershell and re.fullmatch(r"[A-Za-z]:", head):
             found = [*found, f"cd {_UNREADABLE}"]  # that drive's own current directory
-            moved = head
+            at = _Place("/" + head[0].lower()) if at.drive else at
         else:
-            moved = next((m[1] for m in map(_CD_DRIVE_RE.match, found) if m), "")
-        if drive and moved:
-            drive = "/" + moved[0].lower()
+            for line in filter(_CD_LINE_RE.match, found):
+                at = at.moved(line)
         lines += found
         unresolved = unresolved or reason
     return Translation("\n".join(lines), unresolved)

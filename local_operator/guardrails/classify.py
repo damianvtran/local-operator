@@ -41,8 +41,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from local_operator.guardrails import expansion_tripwire, hostpath
+from local_operator.guardrails import expansion_tripwire, git_secrets, hostpath
 from local_operator.guardrails.hostpath import os
+from local_operator.guardrails.repository_reach import git_reach
 from local_operator.guardrails.resolve import (
     OPAQUE_MARK,
     Creation,
@@ -1956,7 +1957,7 @@ def _former_worktree_repo(real: str, *, require_pointer: bool = False) -> str | 
             return None
         try:
             listed = subprocess.run(
-                ["git", "-C", hostpath.reach(repo), "worktree", "list", "--porcelain"],
+                ["git", "-C", git_reach(repo), "worktree", "list", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -2283,7 +2284,7 @@ def _tracked_top_level_keys(repo: str, *, for_declaration: bool = False) -> _Tra
     """
     env = _git_env()
     try:
-        common = hostpath.reach(os.path.join(repo, ".git"))
+        common = git_reach(os.path.join(repo, ".git"))
         refs = subprocess.run(
             ["git", "--git-dir", common, "for-each-ref", "--format=%(objectname)"],
             capture_output=True,
@@ -2552,9 +2553,9 @@ def _remnant_shed_entries(
                 [
                     "git",
                     "--git-dir",
-                    os.path.join(repo, ".git"),
+                    git_reach(os.path.join(repo, ".git")),
                     "--work-tree",
-                    real,
+                    hostpath.reach(real),
                     "check-ignore",
                     "--no-index",
                     "-q",
@@ -2812,7 +2813,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
     budget = min(900.0, 30.0 + len(files) * 0.03)
     try:
         hashed = subprocess.run(
-            ["git", "-C", hostpath.reach(repo), "hash-object", "--no-filters", "--stdin-paths"],
+            ["git", "-C", git_reach(repo), "hash-object", "--no-filters", "--stdin-paths"],
             input="\n".join(hostpath.native(name) for name in files) + "\n",
             capture_output=True,
             text=True,
@@ -2823,7 +2824,7 @@ def _remnant_proof_uncached(path: str) -> str | None:
         if hashed.returncode != 0 or len(oids) != len(files):
             return None
         checked = subprocess.run(
-            ["git", "-C", hostpath.reach(repo), "cat-file", "--batch-check=%(objecttype)"],
+            ["git", "-C", git_reach(repo), "cat-file", "--batch-check=%(objecttype)"],
             input="\n".join(oids) + "\n",
             capture_output=True,
             text=True,
@@ -3315,6 +3316,8 @@ def _rank_target(
     if target.climbs:
         # Neither the starting point nor containment follows from the literal prefix.
         notes.append("whether '..' climbs out of the analysis anchor is unresolved")
+    elif is_opaque and target.native_value:
+        notes.append("the files come from a pipe or variable, so they can't be checked in advance")
     elif is_opaque:
         notes.append("contains an unresolvable substitution or variable (opaque)")
     if target.unknown_cwd:
@@ -5682,6 +5685,8 @@ def _classify_bash_text(
         home=home,
         scratchpad=scratchpad,
     )
+    if uncheckable := git_secrets.uncheckable_repository(command, cwd=cwd, env=env):
+        resolution.opaque_reasons.append(uncheckable)
     # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
     exact_cleanup = _literal_worktree_remove(command, resolution.targets, cwd) or frozenset()
     # The new delegation rule takes just one direct literal invocation. Do
