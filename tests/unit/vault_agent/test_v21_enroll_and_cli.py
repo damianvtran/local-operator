@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ import pytest
 import requests
 
 from local_operator.agent_shell import AGENT_SHELL_ENV
+from local_operator.clients._http import APIError
 from local_operator.providers.oauth.pkce import create_pkce_challenge
 from local_operator.tools.builtin import NON_INTERACTIVE_ENV
 from local_operator.vault_agent import (
@@ -36,6 +37,15 @@ from local_operator.vault_agent.client import VaultClient
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VEI_V2, FixtureAuthority
 from .conftest import FakeResponse
+
+GOOGLE_SECRET = "fixture-google-value"
+
+
+def _enrol_config(*, client_id: str = enroll.DEFAULT_GOOGLE_CLIENT_ID, **google: Any) -> Any:
+    return {
+        "version": 1,
+        "google": {"client_id": client_id, "client_secret": GOOGLE_SECRET, **google},
+    }
 
 
 def _make_fake_jws(claims: dict[str, Any]) -> str:
@@ -226,6 +236,9 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
         observed_http.append((method, url, body))
         if url.endswith("/vaults/agent/bootstrap"):
             return FakeResponse(200, bootstrap)
+        if url.endswith("/vaults/agent/enrol/config"):
+            assert method == "GET"
+            return FakeResponse(200, _enrol_config(client_id="test-google-client"))
         if url.endswith("/vaults/agent/enrol"):
             assert isinstance(body, dict)
             # Zero cleartext id_token in HTTP body!
@@ -301,7 +314,6 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
             authorize_url=f"{oidc.base_url}/authorize",
             token_url=f"{oidc.base_url}/token",
             expected_issuers=("https://accounts.google.com",),
-            client_secret="fixture-google-installed-app-value",
         )
         client = VaultClient(
             base_url="https://api.example.test/v1",
@@ -357,6 +369,16 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
         assert parsed_redir.hostname == "127.0.0.1"
         assert parsed_redir.port is not None and parsed_redir.port > 0
         assert parsed_redir.path == "/callback"
+
+        # Radient's secret goes to Google alone; the code and verifier never reach Radient.
+        (exchange,) = oidc.token_requests
+        assert exchange["client_secret"] == GOOGLE_SECRET
+        relayed = json.dumps(observed_http)
+        assert exchange["code"] not in relayed and exchange["code_verifier"] not in relayed
+        assert sum(url.endswith("/enrol/config") for _m, url, _b in observed_http) == 1
+        assert GOOGLE_SECRET not in relayed + out.getvalue() + err.getvalue()
+        for path in config_dir.rglob("*"):
+            assert not path.is_file() or GOOGLE_SECRET.encode() not in path.read_bytes(), path
 
         # Persisted state is keyed strictly by Authority eid (vep_...), never Team Bridge bep_!
         enr = eligibility.read_enrollment(config_dir)
@@ -466,23 +488,58 @@ def test_headless_refusal_negative_control(config_dir: Path) -> None:
     assert calls == []
 
 
-def test_google_without_client_secret_stops_before_network_or_browser(
-    config_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The default profile with no secret must not send anyone through a doomed sign-in."""
+def _raw(content: str) -> FakeResponse:
+    response = FakeResponse(200, None)
+    response.content = content.encode("utf-8")
+    return response
 
-    monkeypatch.setattr(enroll, "DEFAULT_GOOGLE_CLIENT_SECRET", "")
+
+_UNUSABLE = "Radient returned Google sign-in settings that lop cannot use."
+_UNREACHABLE = "Could not get the Google sign-in settings from Radient."
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            FakeResponse(404, {"error": GOOGLE_SECRET}),
+            "Radient does not offer Google sign-in for Vault devices yet.",
+        ),
+        (FakeResponse(503, {"error": GOOGLE_SECRET}), _UNREACHABLE),
+        (FakeResponse(302, _enrol_config()), _UNREACHABLE),
+        (requests.ConnectionError(GOOGLE_SECRET), _UNREACHABLE),
+        # The server must not be able to move the sign-in to another client.
+        (FakeResponse(200, _enrol_config(client_id="other.apps.googleusercontent.com")), _UNUSABLE),
+        (FakeResponse(200, {**_enrol_config(), "version": 2}), _UNUSABLE),
+        (FakeResponse(200, {**_enrol_config(), "version": True}), _UNUSABLE),
+        (FakeResponse(200, {**_enrol_config(), "extra": 1}), _UNUSABLE),
+        (FakeResponse(200, _enrol_config(token_url="https://example.test")), _UNUSABLE),
+        (FakeResponse(200, {"version": 1}), _UNUSABLE),
+        (FakeResponse(200, [GOOGLE_SECRET]), _UNUSABLE),
+        (FakeResponse(200, _enrol_config(client_secret="")), _UNUSABLE),
+        (FakeResponse(200, _enrol_config(client_secret=None)), _UNUSABLE),
+        (FakeResponse(200, _enrol_config(client_secret=GOOGLE_SECRET + "\n")), _UNUSABLE),
+        (FakeResponse(200, _enrol_config(client_secret="x" * 257)), _UNUSABLE),
+        (_raw(json.dumps(_enrol_config()) + " " * 4_096), _UNUSABLE),
+        (_raw('{"version": 1, ' + json.dumps(_enrol_config())[1:]), _UNUSABLE),
+        (_raw(GOOGLE_SECRET), _UNUSABLE),
+    ],
+)
+def test_google_enroll_stops_before_the_browser_without_usable_settings(
+    config_dir: Path, answer: Any, reason: str
+) -> None:
+    """One request, one short message, no doomed sign-in, and no upstream text."""
+
+    auth = FixtureAuthority()
     calls: list[str] = []
 
-    def record(_method: str, url: str, **_kwargs: Any) -> FakeResponse:
-        calls.append(url)
-        return FakeResponse(500, {})
-
-    client = VaultClient(
-        base_url="https://api.example.test/v1",
-        bearer_headers={"Authorization": "Bearer tok"},
-        request=record,
-    )
+    def request(_method: str, url: str, **_kwargs: Any) -> FakeResponse:
+        calls.append(url.removeprefix("https://api.example.test/v1"))
+        if url.endswith("/bootstrap"):
+            return FakeResponse(200, auth.make_bootstrap())
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def open_browser(url: str) -> bool:
         calls.append(url)
@@ -493,13 +550,49 @@ def test_google_without_client_secret_stops_before_network_or_browser(
         config_dir,
         out=io.StringIO(),
         err=err,
-        client_factory=lambda _root: client,
+        client_factory=lambda _root: VaultClient(
+            base_url="https://api.example.test/v1", bearer_headers={}, request=request
+        ),
+        trust_anchor=auth.anchor(),
         browser_opener=open_browser,
         headless_check=lambda: False,
+        clock=lambda: float(NOW),
     )
     assert rc == cli.EXIT_NOT_CONNECTED
-    assert "Google sign-in" in err.getvalue() and "No browser was opened" in err.getvalue()
-    assert calls == []
+    assert err.getvalue() == f"{reason} No browser was opened. Try again later.\n"
+    assert calls == ["/vaults/agent/bootstrap", "/vaults/agent/enrol/config"]
+
+
+def test_microsoft_enroll_never_asks_for_the_google_settings(config_dir: Path) -> None:
+    auth = FixtureAuthority()
+    calls: list[str] = []
+
+    def request(_method: str, url: str, **_kwargs: Any) -> FakeResponse:
+        calls.append(url)
+        return FakeResponse(200, auth.make_bootstrap())
+
+    def open_browser(url: str) -> bool:
+        calls.append(urllib.parse.urlsplit(url).netloc)
+        return False
+
+    with pytest.raises(enroll.EnrolError, match="could not open a local browser"):
+        enroll.enroll_device(
+            config_dir,
+            client=VaultClient(
+                base_url="https://api.example.test/v1", bearer_headers={}, request=request
+            ),
+            provider_profile=enroll.build_microsoft_profile(
+                tenant_id="22222222-3333-4444-8555-666666666666"
+            ),
+            trust_anchor=auth.anchor(),
+            browser_opener=open_browser,
+            headless_check=lambda: False,
+            clock=lambda: float(NOW),
+        )
+    assert calls == [
+        "https://api.example.test/v1/vaults/agent/bootstrap",
+        "login.microsoftonline.com",
+    ]
 
 
 def _exchange(profile: enroll.ProviderProfile, response: FakeResponse) -> dict[str, str]:
@@ -516,6 +609,7 @@ def _exchange(profile: enroll.ProviderProfile, response: FakeResponse) -> dict[s
         code="fixture-code",
         redirect_uri="http://127.0.0.1:1/callback",
         code_verifier="fixture-verifier",
+        client_secret=GOOGLE_SECRET,
         http_request=request,
     )
     return sent
@@ -523,14 +617,9 @@ def _exchange(profile: enroll.ProviderProfile, response: FakeResponse) -> dict[s
 
 def test_client_secret_is_sent_to_google_and_never_to_microsoft() -> None:
     ok = FakeResponse(200, {"id_token": "a.b.c"})
-    google = enroll.build_google_profile(client_secret="fixture-google-value")
-    assert _exchange(google, ok)["client_secret"] == "fixture-google-value"
-    assert "fixture-google-value" not in repr(google)
-
+    assert _exchange(enroll.build_google_profile(), ok)["client_secret"] == GOOGLE_SECRET
     microsoft = enroll.build_microsoft_profile(tenant_id="22222222-3333-4444-8555-666666666666")
     assert "client_secret" not in _exchange(microsoft, ok)
-    # Even a hand-built Microsoft profile that carries one does not send it.
-    assert "client_secret" not in _exchange(replace(microsoft, client_secret="stray"), ok)
 
 
 @pytest.mark.parametrize(
@@ -548,14 +637,30 @@ def test_failed_exchange_reports_only_rfc6749_codes(body: Any, shown: str) -> No
     if isinstance(body, dict):
         body = {
             **body,
-            "error_description": "fixture-code fixture-verifier fixture-google-value",
+            "error_description": f"fixture-code fixture-verifier {GOOGLE_SECRET}",
             "id_token": "fixture-token",
         }
-    profile = enroll.build_google_profile(client_secret="fixture-google-value")
     with pytest.raises(enroll.EnrolError) as exc:
-        _exchange(profile, FakeResponse(400, body))
+        _exchange(enroll.build_google_profile(), FakeResponse(400, body))
     assert exc.value.code == "token_exchange_failed"
     assert str(exc.value) == f"google OIDC token exchange failed ({shown})."
+
+
+def test_enroll_hints_let_an_agent_start_but_leave_sign_in_and_approval_to_the_user(
+    tmp_path: Path,
+) -> None:
+    for text in (
+        resolve.NATIVE_KEY_UNREADABLE,
+        resolve.NATIVE_EPOCH_GUIDANCE,
+        str(
+            resolve.refusal_for(
+                tmp_path, APIError("x", status_code=409, code="endpoint_revoked"), native=True
+            )
+        ),
+    ):
+        assert "If the user asked you" in text and "run `lop vault enroll` yourself" in text
+        assert "Only the user completes the sign-in" in text
+        assert "activates the device in Console" in text
 
 
 def test_cli_enroll_has_zero_bypass_flags_and_ignores_bypass_env_vars(

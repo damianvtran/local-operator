@@ -14,6 +14,8 @@ SECURITY & INTEROP CONTRACT (Spec §1.3 #1, §4.3, §5.1, §5.4):
   Ed25519 public key, and 16-byte fresh ``lop_nonce16``.
 * Redeems the OAuth authorization code directly at Google or tenant-pinned
   Microsoft (strictly forbidding ``common``, ``organizations``, ``consumers``).
+  Radient supplies only Google's installed-app client secret, before sign-in; it
+  never receives the code or PKCE verifier, and the id_token only sealed.
 * Seals ``{id_token, pk32, label, claimed_bridge_hint, beacon_seq, beacon_digest,
   lop_nonce16, profile_id}`` to the certified ``enrol-recipient`` P-256 key via
   RFC 9180 HPKE, signs outer ``enrol_submit`` with Ed25519, verifies the
@@ -41,7 +43,7 @@ import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -59,19 +61,13 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 
-#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06).
+#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06; zero secrets
+#: in this source: see ``_fetch_google_client_secret``).
 #: Google: ``Radient Vault CLI Enrol (lop)``, Desktop app, GCP project ``778402241192``
 #: (distinct from web login and approval clients).
 DEFAULT_GOOGLE_CLIENT_ID = (
     "778402241192-b3hj7611pah7icu2q94grn8hu8k8si2n.apps.googleusercontent.com"
 )
-#: Google's token endpoint rejects a Desktop client's code exchange without its
-#: ``client_secret``, even with PKCE (HTTP 400 ``invalid_request``). Google documents
-#: that an installed app embeds this value and that it is not confidential there. It
-#: protects nothing by itself: a code cannot be redeemed without the PKCE verifier,
-#: which never leaves this process, and the OIDC nonce binds the resulting token to this
-#: device's key. While it is empty, Google enrolment stops before the browser opens.
-DEFAULT_GOOGLE_CLIENT_SECRET = ""
 #: Microsoft Entra: ``Radient Vault CLI Enrol (lop)``, multitenant public native desktop
 #: app with zero client secrets (distinct from ``ce6f7818-fa68-4063-ae88-5c4888bc4f9f``).
 DEFAULT_MICROSOFT_CLIENT_ID = "3e145baf-714f-40bd-af80-1b537331d7e0"
@@ -122,8 +118,6 @@ class ProviderProfile:
     token_url: str
     expected_issuers: tuple[str, ...]
     microsoft_tenant: str | None = None
-    #: Google installed-app secret (see ``DEFAULT_GOOGLE_CLIENT_SECRET``); unused for Microsoft.
-    client_secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -355,11 +349,7 @@ def _publish_guided_enrollment(
         eligibility.clear_eligibility(config_dir)
 
 
-def build_google_profile(
-    *,
-    client_id: str = DEFAULT_GOOGLE_CLIENT_ID,
-    client_secret: str | None = None,
-) -> ProviderProfile:
+def build_google_profile(*, client_id: str = DEFAULT_GOOGLE_CLIENT_ID) -> ProviderProfile:
     return ProviderProfile(
         profile_id=GOOGLE_ENROL_PROFILE_ID,
         provider="google",
@@ -367,7 +357,6 @@ def build_google_profile(
         authorize_url=GOOGLE_AUTHORIZE_URL,
         token_url=GOOGLE_TOKEN_URL,
         expected_issuers=GOOGLE_ISSUERS,
-        client_secret=DEFAULT_GOOGLE_CLIENT_SECRET if client_secret is None else client_secret,
     )
 
 
@@ -738,6 +727,36 @@ class _LoopbackOAuthServer:
             self._thread = None
 
 
+def _fetch_google_client_secret(client: VaultClient, *, client_id: str) -> str:
+    """Google's installed-app client secret, from Radient, for this process's memory only.
+
+    Google refuses a Desktop client's code exchange without it, even with PKCE. It is not
+    an authority (a code still needs the PKCE verifier, and the nonce binds the token to
+    this device's key), but it is kept out of the source, errors, logs and disk. The
+    client id stays pinned here: an answer for another client is refused, so the server
+    cannot redirect the sign-in.
+    """
+
+    from local_operator.clients._http import APIError
+
+    try:
+        served_id, secret = client.agent_enrol_google_config()
+    except APIError as exc:
+        if exc.status_code == 404:
+            reason = "Radient does not offer Google sign-in for Vault devices yet."
+        elif exc.status_code == 200:
+            reason = "Radient returned Google sign-in settings that lop cannot use."
+        else:
+            reason = "Could not get the Google sign-in settings from Radient."
+    else:
+        if hmac.compare_digest(served_id.encode("utf-8"), client_id.encode("utf-8")):
+            return secret
+        reason = "Radient returned Google sign-in settings that lop cannot use."
+    raise EnrolError(
+        "enrol_config_unavailable", f"{reason} No browser was opened. Try again later."
+    )
+
+
 def _token_error_code(resp: Any) -> str | None:
     """The RFC 6749 §5.2 ``error`` code of a failed exchange, or ``None`` if not one."""
 
@@ -755,6 +774,7 @@ def _exchange_code_for_id_token(
     code: str,
     redirect_uri: str,
     code_verifier: str,
+    client_secret: str | None = None,
     http_request: Callable[..., Any] | None = None,
 ) -> str:
     """Redeem RFC 7636 PKCE authorization code directly at the OIDC provider token endpoint."""
@@ -769,8 +789,8 @@ def _exchange_code_for_id_token(
         "code_verifier": code_verifier,
     }
     # Google only: Entra rejects a secret from a public native client.
-    if profile.provider == "google":
-        form["client_secret"] = profile.client_secret
+    if profile.provider == "google" and client_secret is not None:
+        form["client_secret"] = client_secret
 
     req_fn = http_request or requests.request
     try:
@@ -852,13 +872,6 @@ def enroll_device(
         )
 
     validate_provider_profile(provider_profile)
-    if provider_profile.provider == "google" and not provider_profile.client_secret:
-        # Google would refuse the exchange after the user had already signed in.
-        raise EnrolError(
-            "provider_not_configured",
-            "Google sign-in for lop vault enroll is not available in this build "
-            "(its Google client secret is not set). No browser was opened.",
-        )
     clean_label = sanitize_device_label(label)
     claimed_hint = eligibility.read_claimed_bridge_hint(config_dir)
 
@@ -902,6 +915,11 @@ def enroll_device(
             "signed enrolment beacon.",
         )
     enrol_cert = bootstrap.cert_for("enrol-recipient")
+
+    # Before the browser: without it Google refuses the exchange after a completed sign-in.
+    client_secret: str | None = None
+    if provider_profile.provider == "google":
+        client_secret = _fetch_google_client_secret(client, client_id=provider_profile.client_id)
 
     # 2. Mint fresh Ed25519 keypair + 16-byte device nonce; derive ch_id & OIDC nonce.
     seed = bytes(seed_override) if seed_override is not None else os.urandom(32)
@@ -965,6 +983,7 @@ def enroll_device(
         code=auth_code,
         redirect_uri=redirect_uri,
         code_verifier=verifier,
+        client_secret=client_secret,
         http_request=oidc_http_request,
     )
     _inspect_id_token_claims(id_token, expected_nonce=oidc_nonce, profile=provider_profile)
