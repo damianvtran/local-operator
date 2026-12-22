@@ -158,6 +158,55 @@ def test_only_visible_prose_survives_large_rows_damage_and_host_envelopes(tmp_pa
         assert not db.execute("SELECT term FROM v WHERE term LIKE 'omitted%'").fetchall()
 
 
+def test_wide_mtime_keeps_only_exact_generation_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "a" * 12
+    path = _write(tmp_path, sid, _message("earlier"))
+    # Windows FILETIME starts in 1601, before the signed int64 ns range.
+    # Supply that timestamp at the OS boundary, including both writer checks.
+    native = compression.journal_file_stamp
+    mtime = -11_644_473_600_000_000_000
+    monkeypatch.setattr(compression, "journal_file_stamp", lambda st: (*native(st)[:3], mtime))
+    sources = _sources(tmp_path, sid)
+    assert _warm(tmp_path, sources, "earlier")
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        assert deep._manifest(db)[sid][3] == mtime
+        # A writer racing a completed refresh must recognize the same stamp
+        # and do no work, not delete and replace an already-current index.
+        deep._index(db, sid, sources[sid])
+        assert db.total_changes == 0
+    path.write_bytes(_message("updated"))  # same file ID and size, new time only
+    mtime += 100
+    changed = _sources(tmp_path, sid)
+    assert not deep.deep_matches(tmp_path, changed, "earlier")
+    deep.drain()
+    assert deep.deep_matches(tmp_path, changed, "updated")
+    assert not deep.deep_matches(tmp_path, changed, "earlier")
+
+
+def test_damaged_mtime_reindexes_only_its_source(tmp_path: Path) -> None:
+    for sid in ("good", "damaged"):
+        _write(tmp_path, sid, _message("lunarpine"))
+    sources = _sources(tmp_path, "good", "damaged")
+    assert set(_warm(tmp_path, sources, "lunarpine")) == {"good", "damaged"}
+    rounded = 1.6582292655021697e19  # what a wide value rounds to in an INTEGER column
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        with db:
+            db.execute("UPDATE sources SET mtime = ? WHERE sid = 'damaged'", (rounded,))
+        known = deep._manifest(db)
+        assert known["good"] == deep._stamp(sources["good"])
+        assert known["damaged"][3] != int(rounded)
+    # The good source answers at once; the damaged one waits for its reindex.
+    assert set(deep.deep_matches(tmp_path, sources, "lunarpine")) == {"good"}
+    deep.drain()
+    assert set(deep.deep_matches(tmp_path, sources, "lunarpine")) == {"good", "damaged"}
+    with closing(sqlite3.connect(deep._index_path(tmp_path))) as db:
+        assert deep._manifest(db)["damaged"] == deep._stamp(sources["damaged"])
+        # Replaced, not indexed a second time beside the stale messages.
+        assert db.execute("SELECT count(*) FROM docs WHERE sid = 'damaged'").fetchone() == (1,)
+
+
 def test_append_reads_only_suffix_and_rotation_replaces_prior_terms(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

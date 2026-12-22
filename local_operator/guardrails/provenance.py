@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from local_operator.guardrails import spawned
+from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
 
@@ -600,6 +601,60 @@ _RELATION_WORDS = {
 }
 
 
+def _sqlite_generation(st: os.stat_result) -> tuple[int | bytes, int | bytes, int | bytes]:
+    return encode_stat(st.st_dev), encode_stat(st.st_ino), encode_stat(creation_stamp(st))
+
+
+_RECORD_SELECT = (
+    "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp FROM created"
+)
+
+
+def _read_records(
+    conn: sqlite3.Connection, sql: str, params: Sequence[str]
+) -> list[tuple[str, CreationRecord]]:
+    """Decode at the ledger boundary, without taxing path-only scans with a row factory.
+
+    A damaged identity costs only its own row: failing the read would void
+    every good row beside it, including other sessions' ownership holds.
+
+    * Damaged ``dev``/``ino``: the row can match nothing (no live file has
+      inode -1). It is kept, not dropped, because a ``.git`` companion that
+      does not match is final, while a MISSING one lets the weaker age
+      witness decide (``_gitfile_generation_holds``).
+    * Damaged ``stamp`` only: ``None``, as on a row from before the column.
+      That never matches by itself, but the good ``dev``/``ino`` must survive
+      so a worktree's ``.git`` witness is still asked. Voiding them dropped
+      another session's hold on its live worktree (review M1, PR #5604).
+    """
+    records: list[tuple[str, CreationRecord]] = []
+    for (
+        owner,
+        path,
+        raw_dev,
+        raw_ino,
+        created_at,
+        creator,
+        kind,
+        command,
+        raw_stamp,
+    ) in conn.execute(sql, params):
+        try:
+            dev, ino = decode_stat(raw_dev), decode_stat(raw_ino)
+        except sqlite3.DataError:
+            logger.debug("guardrail ledger row for %s has a damaged identity", path)
+            dev, ino = -1, -1
+        try:
+            stamp = None if raw_stamp is None else decode_stat(raw_stamp)
+        except sqlite3.DataError:
+            logger.debug("guardrail ledger row for %s has a damaged stamp", path)
+            stamp = None
+        records.append(
+            (owner, CreationRecord(path, dev, ino, created_at, creator, kind, command, stamp))
+        )
+    return records
+
+
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS created ("
     " owner TEXT NOT NULL, path TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,"
@@ -668,18 +723,19 @@ def write_records(
         except OSError:
             continue
         written.append(path)
+        dev, ino, stamp = _sqlite_generation(st)
         for owner in owners:
             rows.append(
                 (
                     owner,
                     path,
-                    st.st_dev,
-                    st.st_ino,
+                    dev,
+                    ino,
                     now,
                     creator,
                     kind,
                     command[:500],
-                    creation_stamp(st),
+                    stamp,
                 )
             )
     if not rows:
@@ -760,11 +816,11 @@ def owned_record(
         if conn is None:
             return None
         try:
-            rows = conn.execute(
-                "SELECT path, dev, ino, created_at, creator, kind, command, stamp, owner"
-                " FROM created WHERE path IN (" + ",".join("?" * len(prefixes)) + ")",
+            rows = _read_records(
+                conn,
+                _RECORD_SELECT + " WHERE path IN (" + ",".join("?" * len(prefixes)) + ")",
                 prefixes,
-            ).fetchall()
+            )
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
@@ -781,15 +837,16 @@ def owned_record(
     # may vouch for its generation. A relative's companion must never revive
     # another owner's stale directory row.
     gitfiles_by_owner: dict[str, dict[str, CreationRecord]] = {}
-    for row in rows:
-        if relation_of(row[8], row[4]) is not None and row[5] == WORKTREE_GITFILE_KIND:
-            gitfiles_by_owner.setdefault(row[8], {})[row[0]] = CreationRecord(*row[:8])
-    for row in rows:
-        relation = relation_of(row[8], row[4])
-        if relation is None or row[5] == WORKTREE_GITFILE_KIND:
+    for owner, rec in rows:
+        if relation_of(owner, rec.creator) is not None and rec.kind == WORKTREE_GITFILE_KIND:
+            gitfiles_by_owner.setdefault(owner, {})[rec.path] = rec
+    for owner, rec in rows:
+        relation = relation_of(owner, rec.creator)
+        if relation is None or rec.kind == WORKTREE_GITFILE_KIND:
             continue
-        rec = CreationRecord(*row[:8], relation=relation)
-        gitfiles = gitfiles_by_owner.get(row[8], {})
+        if relation:
+            rec = replace(rec, relation=relation)
+        gitfiles = gitfiles_by_owner.get(owner, {})
         if rec.kind == "symlink":
             # A link row vouches for removing that link entry only
             # (``owned_link``), never for its pointee or anything under it.
@@ -855,26 +912,23 @@ def exact_record(
         if conn is None:
             return None
         try:
-            rows = conn.execute(
-                "SELECT path, dev, ino, created_at, creator, kind, command, stamp, owner"
-                " FROM created WHERE path IN (?, ?)",
-                (real, gitfile),
-            ).fetchall()
+            rows = _read_records(conn, _RECORD_SELECT + " WHERE path IN (?, ?)", (real, gitfile))
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
         return None
     relation_of = _family(session_id, state_root=state_root, kin=False)
     gitfiles: dict[str, dict[str, CreationRecord]] = {}
-    for row in rows:
-        if row[0] == gitfile and row[5] == WORKTREE_GITFILE_KIND:
-            gitfiles.setdefault(row[8], {})[row[0]] = CreationRecord(*row[:8])
-    for row in rows:
-        relation = relation_of(row[8], row[4])
+    for owner, rec in rows:
+        if rec.path == gitfile and rec.kind == WORKTREE_GITFILE_KIND:
+            gitfiles.setdefault(owner, {})[rec.path] = rec
+    for owner, rec in rows:
+        relation = relation_of(owner, rec.creator)
         if relation is None:
             continue
-        rec = CreationRecord(*row[:8], relation=relation)
-        companions = gitfiles.get(row[8], {})
+        if relation:
+            rec = replace(rec, relation=relation)
+        companions = gitfiles.get(owner, {})
         if worktree_generation:
             if rec.path != real or rec.kind != "worktree":
                 continue
@@ -1035,8 +1089,7 @@ def _foreign_query(paths: Iterable[str]) -> tuple[str, list[str]]:
         clauses.append(f"path IN ({','.join('?' * len(ancestors))})")
     clauses += ["(path >= ? AND path < ?)"] * (len(ranges) // 2)
     sql = (
-        "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp"
-        " FROM created WHERE kind NOT IN ('symlink', 'worktree-gitfile')"
+        _RECORD_SELECT + " WHERE kind NOT IN ('symlink', 'worktree-gitfile')"
         f" AND ({' OR '.join(clauses) or '0'})"
     )
     return sql, [*ancestors, *ranges]
@@ -1182,11 +1235,11 @@ class ForeignCreations:
             return False
         gitfile = os.path.join(rec.path, ".git")
         try:
-            companions = conn.execute(
-                "SELECT path, dev, ino, created_at, creator, kind, command, stamp"
-                " FROM created WHERE path = ? AND kind = ? AND owner = ?",
+            companions = _read_records(
+                conn,
+                _RECORD_SELECT + " WHERE path = ? AND kind = ? AND owner = ?",
                 (gitfile, WORKTREE_GITFILE_KIND, owner),
-            ).fetchall()
+            )
         except (sqlite3.Error, ValueError):
             return False
         if not companions:
@@ -1194,7 +1247,7 @@ class ForeignCreations:
             # file's age is the witness (``_gitfile_predates_row``).
             return _gitfile_generation_holds(rec, {})
         return any(
-            _gitfile_generation_holds(rec, {gitfile: CreationRecord(*row)}) for row in companions
+            _gitfile_generation_holds(rec, {gitfile: companion}) for _, companion in companions
         )
 
     def _related(self, owner: str) -> bool:
@@ -1349,7 +1402,7 @@ class ForeignCreations:
             return None
         try:
             sql, params = _foreign_query(reals)
-            rows = conn.execute(sql, params).fetchall()
+            rows = _read_records(conn, sql, params)
         # ValueError covers UnicodeEncodeError: a lone surrogate SQLite cannot
         # bind (m6). ``_foreign_query`` already drops such parameters; this
         # keeps any other unbindable input at "no foreign info" (the rank
@@ -1359,8 +1412,7 @@ class ForeignCreations:
             return None
         # path -> (owners, row, kinds) over rows of the LIVE generation only.
         live: dict[str, tuple[set[str], CreationRecord, set[str]]] = {}
-        for owner, *fields in rows:
-            rec = CreationRecord(*fields)
+        for owner, rec in rows:
             identity = self._live(rec.path)
             # Keep upstream's owner-scoped gitfile witness in the shared loader:
             # root ctime changes must not erase a live foreign ownership hold.
@@ -1517,18 +1569,17 @@ def owned_link(
         if conn is None:
             return None
         try:
-            rows = conn.execute(
-                "SELECT path, dev, ino, created_at, creator, kind, command, stamp FROM created"
-                " WHERE owner = ? AND path = ? AND kind = 'symlink'",
+            rows = _read_records(
+                conn,
+                _RECORD_SELECT + " WHERE owner = ? AND path = ? AND kind = 'symlink'",
                 (session_id, canonical),
-            ).fetchall()
+            )
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
         logger.debug("guardrail ledger unreadable", exc_info=True)
         return None
-    for row in rows:
-        rec = CreationRecord(*row)
+    for _, rec in rows:
         if rec.stamp is not None and (rec.dev, rec.ino, rec.stamp) == identity:
             return rec
     return None
@@ -5751,13 +5802,8 @@ def recorded_creators(
             st = os.stat(real)
             stamp = creation_stamp(st)
             creators = set()
-            rows = conn.execute(
-                "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp"
-                " FROM created WHERE path = ?",
-                (real,),
-            ).fetchall()
-            for owner, *fields in rows:
-                rec = CreationRecord(*fields)
+            rows = _read_records(conn, _RECORD_SELECT + " WHERE path = ?", (real,))
+            for owner, rec in rows:
                 if (rec.dev, rec.ino) == (st.st_dev, st.st_ino) and (
                     rec.stamp == stamp
                     or (worktree_generation and ForeignCreations._gitfile_holds(conn, rec, owner))
@@ -6369,7 +6415,7 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
         if conn is not None:
             try:
                 st = os.stat(real) if strict else None
-                generation = (st.st_dev, st.st_ino, creation_stamp(st)) if st else ()
+                generation = _sqlite_generation(st) if st else ()
                 creators = {
                     str(r[0])
                     for r in conn.execute(
