@@ -79,7 +79,7 @@ WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
 #: (clean runs never trigger Step 2.45; real catches have room to inspect,
 #: apply a focused fix, and re-verify without burning excessive requests).
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 5
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 7
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -87,21 +87,26 @@ SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
 #: Minimum remaining USD spend budget required to start Step 2.45 when capped.
 SKIPPED_VERIFICATION_GATE_MIN_USD = 0.08
 
-#: Scoped model-request ceiling allocated to Step 2.35 ledger-gated
-#: unverified-deliverable check (tight 4-request cap; zero forced second nudge).
-POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 4
+#: Scoped model-request ceiling allocated to Step 2.35 neutral requirement &
+#: deliverable reconciliation audit (6-request cap with penultimate tool-request
+#: wrap-up notice; zero forced tool calls and zero second nudge).
+POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS = 6
 
-#: Minimum executed tool calls in a turn before Step 2.35 is eligible.
-POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 10
+#: Minimum executed tool calls in a mutating workspace turn before Step 2.35 is eligible.
+POST_MUTATION_VERIFY_MIN_TOOL_CALLS = 12
 
-#: Minimum file mutations in a turn before Step 2.35 is eligible.
-POST_MUTATION_VERIFY_MIN_MUTATIONS = 2
+#: Minimum file mutations in a turn before Step 2.35 is eligible on mutating turns.
+POST_MUTATION_VERIFY_MIN_MUTATIONS = 1
+
+#: Minimum executed tool calls before Step 2.35 is eligible on substantive pure-GUI /
+#: web workflows without workspace file writes.
+POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS = 20
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.35.
-POST_MUTATION_VERIFY_MIN_WALL_S = 90.0
+POST_MUTATION_VERIFY_MIN_WALL_S = 180.0
 
 #: Minimum remaining USD spend budget required to start Step 2.35 when capped.
-POST_MUTATION_VERIFY_MIN_USD = 0.15
+POST_MUTATION_VERIFY_MIN_USD = 0.25
 
 #: Maximum unverified deliverable paths rendered in the Step 2.35 prompt.
 POST_MUTATION_VERIFY_MAX_PATHS_RENDERED = 5
@@ -1612,6 +1617,7 @@ _SKIPPED_VERIFICATION_BASE_VERBS = (
     r"|render|preview"
     r"|play(?!\s+(?:around|with|along)\b)"
     r"|zoom\s+in(?:to)?"
+    r"|compare|re-?read"
     r")"
 )
 _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
@@ -1626,6 +1632,7 @@ _SKIPPED_VERIFICATION_PARTICIPLE_VERBS = (
     r"|render(?:ed)?|preview(?:ed)?"
     r"|play(?:ed)?(?!\s+(?:around|with|along)\b)"
     r"|zoom(?:ed)?\s+in(?:to)?"
+    r"|compar(?:e|ed)|re-?read"
     r")"
 )
 _SKIPPED_VERIFICATION_GERUND_VERBS = (
@@ -1638,11 +1645,12 @@ _SKIPPED_VERIFICATION_GERUND_VERBS = (
     r"|rendering|previewing"
     r"|playing(?!\s+(?:around|with|along)\b)"
     r"|zooming\s+in(?:to)?"
+    r"|comparing|re-?reading"
     r")"
 )
 _SKIPPED_VERIFICATION_COULDNT_VERBS = (
     r"(?:"
-    r"visually\s+(?:inspect|verify|check|confirm|view|review)"
+    r"visually\s+(?:inspect|verify|check|confirm|view|review|compare)"
     r"|scroll(?:\s+(?:through|to|down|up))?"
     r"|preview"
     r"|play(?!\s+(?:around|with|along)\b)"
@@ -1663,16 +1671,25 @@ def _coordinated_verb_pattern(verb_pat: str) -> str:
     return rf"(?:{verb_pat})\b(?:\s+(?:or|and)\s+(?:{verb_pat})\b)?+"
 
 
+# Guards for coordinated elided-subject Pattern 1 admissions ("I checked the
+# result only in the WPS render and haven't re-read the saved XML.") so
+# third-person sentences ("The app loaded and didn't open the dialog.") stay clean.
+_FIRST_PERSON_SUBJECT_RE = re.compile(r"\bI\b")
+_INTERVENING_THIRD_PERSON_CLAUSE_RE = re.compile(
+    r",\s+(?:and|but|while|whereas)\s+"
+    r"(?:the|a|an|this|that|these|those|it|they|he|she|there)\b",
+    re.IGNORECASE,
+)
+
 _SKIPPED_VERIFICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # 1. Direct first-person admission of skipping an observable check.
-    # Bare ``see``/``seen`` is deliberately omitted because "didn't see any
-    # errors/issues/dialog" and "haven't seen any regressions" are negative
-    # observations after checking, not skipped checks (Pattern 2 still catches
-    # "so I haven't seen ..."). Negative lookaheads exclude phrasal idioms
-    # ("run into", "check out", "open a PR/issue/ticket/bug", "play around/with")
-    # and intentional restraint on untouched/optional/unrelated items.
+    # 1. Direct first-person admission of skipping an observable check (including
+    # coordinated elided-subject clauses such as "I checked ... and haven't
+    # re-read ...", verified in ``detect_skipped_verification_admissions`` to
+    # follow an earlier first-person ``I`` in the same clause). Bare ``see``/
+    # ``seen`` is deliberately omitted because "didn't see any errors/issues"
+    # is a negative observation after checking, not a skipped check.
     re.compile(
-        r"\bI\s+(?:"
+        r"\b(?:(?P<subj_i>I)|and|but)\s+(?:"
         r"(?:didn't|did\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
         + _coordinated_verb_pattern(_SKIPPED_VERIFICATION_BASE_VERBS)
         + r"|(?:haven't|have\s+not)\s+(?:(?:yet|visually|directly|manually|fully|actually)\s+){0,2}"
@@ -1921,6 +1938,18 @@ def detect_skipped_verification_admissions(
         # Pattern 1: direct skipped-check admission, exempted when the clause
         # AFTER the match explains a completed alternative verification.
         for p1_match in p1.finditer(normalized):
+            if p1_match.group("subj_i") is None:
+                clause_prefix = normalized[: p1_match.start()].rsplit(";", 1)[-1]
+                last_i: re.Match[str] | None = None
+                for m_i in _FIRST_PERSON_SUBJECT_RE.finditer(clause_prefix):
+                    last_i = m_i
+                if last_i is None:
+                    continue
+                if (
+                    _INTERVENING_THIRD_PERSON_CLAUSE_RE.search(clause_prefix[last_i.end() :])
+                    is not None
+                ):
+                    continue
             if _SKIPPED_VERIFICATION_ALT_VERIFIED_RE.search(normalized[p1_match.end() :]) is None:
                 matched = True
                 break
@@ -1989,12 +2018,12 @@ def build_skipped_verification_prompt(snippets: Sequence[str]) -> str:
 
 
 def build_post_mutation_verify_prompt(paths: Sequence[str]) -> str:
-    """Build a neutral, read-only-first, Do-No-Harm continuation prompt for Step 2.35.
+    """Build the neutral, zero-forced-tool-call, strict Do-No-Harm Step 2.35 audit prompt.
 
-    Names the trailing unverified non-scratchpad deliverable path(s) and asks
-    for ONE concise read-only verification command/script against requirements
-    and target-runtime behavior, stopping immediately with zero edits when
-    fresh tool output confirms everything passes.
+    Names any modified non-scratchpad deliverable path(s) when present (or
+    refers generally to the completed actions and deliverables on pure-GUI
+    turns) and asks for a brief requirement & deliverable reconciliation
+    without forcing any tool call or speculative edit.
     """
     cleaned = [p.strip() for p in paths if isinstance(p, str) and p.strip()]
     shown = cleaned[:POST_MUTATION_VERIFY_MAX_PATHS_RENDERED]
@@ -2003,16 +2032,24 @@ def build_post_mutation_verify_prompt(paths: Sequence[str]) -> str:
         file_list = ", ".join(shown)
         if extra > 0:
             file_list = f"{file_list} (+{extra} more)"
+        header = f"Quick requirement & deliverable check ({file_list}):"
     else:
-        file_list = "your final deliverables"
+        header = "Quick requirement & deliverable check (completed actions and deliverables):"
     return (  # i18n: ignore model-facing prompt
-        f"You modified {file_list} without a subsequent read-back or runtime check. "
-        "Run ONE concise read-only verification command/script now comparing the final "
-        "saved deliverables against every requirement, any updates in messages/files, "
-        "and target-runtime/native-engine behavior (e.g., formula recalculation, "
-        "project/schema parsing, or target-runtime import). If fresh output confirms "
-        "everything matches cleanly, conclude immediately with zero edits. Edit ONLY "
-        "to fix an objective defect proven by fresh tool output — preserve existing "
-        "template layouts, charts, formulas, column positions, and untouched prose, "
-        "and never repeat completed external actions."
+        f"{header}\n"
+        "1. Re-read the original user request clause-by-clause alongside every source "
+        "file, message, or constraint discovered; check whether any explicit "
+        "requirement, individual preference, target filename/location, or "
+        "preservation constraint (existing template lists, tables, column positions, "
+        "baseline chart series, untouched slides/prose) was missed or altered "
+        "without being asked.\n"
+        "2. Confirm that final saved deliverables were actually verified as the "
+        "target app/runtime consumes them (re-read, rendered/replayed, recalculated "
+        "with live inputs, or inspected at full detail — not merely assumed).\n"
+        "3. Strict Do-No-Harm: if tool output already observed in this session proves "
+        "every requirement is met cleanly, reply immediately in 1-2 concise sentences "
+        "with ZERO tool calls and ZERO edits. Act ONLY if you identify a concrete, "
+        "objective omission or error; never repeat, duplicate, or cancel "
+        "already-completed external submissions (orders, bookings, payments, sent "
+        "messages)."
     )

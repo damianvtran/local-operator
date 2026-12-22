@@ -51,10 +51,58 @@ class ScopedRequestBudget:
         self.in_flight = 0
         self.exhausted = False
         self.tool_calls_refused = 0
+        self._wrapup_notice_sent = False
 
     @property
     def remaining(self) -> int:
         return max(0, self.max_requests - self.used)
+
+    @property
+    def remaining_tool_requests(self) -> int:
+        """Remaining requests in this scope allowed to execute tools before handoff lock.
+
+        :meth:`reserve_final_handoff_reached` refuses tools once
+        ``used >= max_requests - 1`` (for ``max_requests >= 3``) so the last
+        request can emit a clean summary without hitting
+        :class:`ScopedRequestBudgetExceeded`. Consequently, requests
+        ``1 .. max_requests - 2`` may execute tools (request 1 for cap 2; 0 for cap 1).
+        """
+        if self.max_requests >= 3:
+            tool_cap = self.max_requests - 2
+        elif self.max_requests == 2:
+            tool_cap = 1
+        else:
+            tool_cap = 0
+        return max(0, tool_cap - self.used)
+
+    def consume_wrapup_notice(self) -> str | None:
+        """Return a one-shot wrap-up notice right before the final tool-executing request.
+
+        Fires at most once per budget instance after at least one request has
+        run (``used >= 1``) when exactly one tool-executing request remains
+        (``remaining_tool_requests == 1``, i.e. ``used == max_requests - 3`` for
+        ``max_requests >= 4``). Firing here — while the next request is still
+        permitted to execute tools before :meth:`reserve_final_handoff_reached`
+        locks tools out — lets the model copy/save any completed fix to its
+        target path and then summarize cleanly on the following turn.
+
+        Never fires before request 1, on budgets with ``max_requests < 4``,
+        after the budget hits 0, or more than once per budget instance.
+        """
+        if self._wrapup_notice_sent:
+            return None
+        if self.used < 1 or self.remaining_tool_requests != 1:
+            return None
+        self._wrapup_notice_sent = True
+        if self.scope == "subagent":
+            return (  # i18n: ignore model-facing prompt
+                "[Request budget notice: 1 tool request remaining in this pass — "
+                "finish your final tool step now, then return your concise handoff.]"
+            )
+        return (  # i18n: ignore model-facing prompt
+            "[Verification budget notice: 1 tool request remaining in this pass — "
+            "finalize/save any completed fix to its target path now, then summarize.]"
+        )
 
     def reserve_final_handoff_reached(self) -> bool:
         """True once tool calls should stop so the final request returns a handoff.

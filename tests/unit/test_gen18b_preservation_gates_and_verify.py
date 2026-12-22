@@ -994,7 +994,7 @@ class TestPillar2AStructuralPreservation:
 
 class TestPillar2BStep245Refinement:
     def test_budget_tightened_to_5_and_irreversible_guard_in_prompt(self) -> None:
-        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
+        assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 7
         prompt = build_skipped_verification_prompt(["I haven't played or rendered the final cut."])
         assert "Never re-submit, duplicate, or cancel an already-completed order" in prompt
         assert "already-finalized external submission" in prompt
@@ -1077,27 +1077,32 @@ class TestPillar2BStep245Refinement:
 
 class TestPillar2CStep235PostMutationVerify:
     def test_constants_prompt_and_scoped_budget_refusal(self) -> None:
-        assert POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS == 4
-        assert POST_MUTATION_VERIFY_MIN_TOOL_CALLS == 10
-        assert POST_MUTATION_VERIFY_MIN_MUTATIONS == 2
-        assert POST_MUTATION_VERIFY_MIN_WALL_S == 90.0
-        assert POST_MUTATION_VERIFY_MIN_USD == 0.15
+        from local_operator.harness.completion_gate import (
+            POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,
+        )
+
+        assert POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS == 6
+        assert POST_MUTATION_VERIFY_MIN_TOOL_CALLS == 12
+        assert POST_MUTATION_VERIFY_MIN_MUTATIONS == 1
+        assert POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS == 20
+        assert POST_MUTATION_VERIFY_MIN_WALL_S == 180.0
+        assert POST_MUTATION_VERIFY_MIN_USD == 0.25
 
         prompt = build_post_mutation_verify_prompt(["report.xlsx", "summary.py"])
-        assert "You modified report.xlsx, summary.py without a subsequent read-back" in prompt
-        assert "Run ONE concise read-only verification command/script now" in prompt
-        assert "conclude immediately with zero edits" in prompt
-        assert "preserve existing template layouts, charts, formulas, column positions" in prompt
+        assert "Quick requirement & deliverable check (report.xlsx, summary.py):" in prompt
+        assert "Re-read the original user request clause-by-clause" in prompt
+        assert "with ZERO tool calls and ZERO edits" in prompt
+        assert "existing template lists, tables, column positions" in prompt
         assert "assume at least one subtle defect exists" not in prompt.lower()
 
-        budget = ScopedRequestBudget(4, scope="post-mutation-verify-gate")
-        for idx in range(3):
+        budget = ScopedRequestBudget(6, scope="post-mutation-verify-gate")
+        for idx in range(5):
             assert budget.tool_refusal_message() is None
             finish, _rb = budget.admit(f"pmv-{idx}")
             finish()
         cue = budget.tool_refusal_message()
         assert cue is not None
-        assert "Post-mutation verification request budget reached (3 of 4 requests used)" in cue
+        assert "Post-mutation verification request budget reached (5 of 6 requests used)" in cue
 
     def test_ledger_last_post_mutation_read_seq_tracks_all_read_surfaces(
         self, tmp_path: Path
@@ -1273,7 +1278,7 @@ class TestPillar2CStep235PostMutationVerify:
             reasoning_effort="high",
         )
 
-        # Case 1: 10 tool calls (8 reads + 2 trailing writes) -> fires ONCE, zero forced
+        # Case 1: 12 tool calls (10 reads + 2 writes) -> fires ONCE, zero forced
         # second nudge even when model concludes in text-only without extra tool calls!
         ws1 = tmp_path / "ws_fire"
         ws1.mkdir()
@@ -1284,19 +1289,19 @@ class TestPillar2CStep235PostMutationVerify:
         def reply_fire(req: ChatRequest) -> list[Any]:
             nonlocal step1, seen_pmv_prompt
             step1 += 1
-            if step1 <= 8:
+            if step1 <= 10:
                 return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"r{step1}")
-            if step1 == 9:
+            if step1 == 11:
                 return _usage_tool_turn(
                     "write", {"path": "deliverable_a.py", "content": "x = 1\n"}, call_id="w1"
                 )
-            if step1 == 10:
+            if step1 == 12:
                 return _usage_tool_turn(
                     "write", {"path": "deliverable_b.py", "content": "y = 2\n"}, call_id="w2"
                 )
-            if step1 == 11:
+            if step1 == 13:
                 return _usage_text_turn("Created deliverable_a.py and deliverable_b.py.")
-            if step1 == 12:
+            if step1 == 14:
                 seen_pmv_prompt = req.messages[-1].text or ""
                 # Text-only response -> proves ZERO forced anti-rubber-stamp second nudge!
                 return _usage_text_turn("Confirmed both deliverables cleanly.")
@@ -1316,7 +1321,7 @@ class TestPillar2CStep235PostMutationVerify:
         finally:
             await s1.dispose()
 
-        assert step1 == 12
+        assert step1 == 14
         assert "deliverable_a.py, deliverable_b.py" in seen_pmv_prompt
         tel1 = s1.completion_verification_telemetry
         assert tel1["post_mutation_verify_triggered"] is True
@@ -1324,7 +1329,8 @@ class TestPillar2CStep235PostMutationVerify:
         assert tel1["post_mutation_verify_requests"] == 1
         assert tel1["post_mutation_verify_budget_hit"] is False
 
-        # Case 2: Already verified after final write -> 0 fires!
+        # Case 2: Substantive mutating turn WITH a trailing read-back STILL triggers
+        # Gen 18.1 neutral Step 2.35 reconciliation audit once (exits in 1 text reply)!
         ws2 = tmp_path / "ws_already_read"
         ws2.mkdir()
         (ws2 / "src.txt").write_text("source\n", encoding="utf-8")
@@ -1333,17 +1339,17 @@ class TestPillar2CStep235PostMutationVerify:
         def reply_verified(_req: ChatRequest) -> list[Any]:
             nonlocal step2
             step2 += 1
-            if step2 <= 8:
+            if step2 <= 9:
                 return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"v-r{step2}")
-            if step2 in (9, 10):
+            if step2 in (10, 11):
                 return _usage_tool_turn(
                     "write",
                     {"path": f"out_{step2}.py", "content": "ok = True\n"},
                     call_id=f"v-w{step2}",
                 )
-            if step2 == 11:
-                return _usage_tool_turn("read", {"path": "out_10.py"}, call_id="v-check")
-            return _usage_text_turn("Verified out_10.py.")
+            if step2 == 12:
+                return _usage_tool_turn("read", {"path": "out_11.py"}, call_id="v-check")
+            return _usage_text_turn("Verified out_11.py.")
 
         s2 = Session(
             model=model,
@@ -1358,11 +1364,12 @@ class TestPillar2CStep235PostMutationVerify:
             await s2.prompt("Create outputs and check.")
         finally:
             await s2.dispose()
-        assert step2 == 12
-        assert s2.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+        assert step2 == 14
+        assert s2.completion_verification_telemetry["post_mutation_verify_triggered"] is True
+        assert s2.completion_verification_telemetry["post_mutation_verify_requests"] == 1
 
-        # Case 3: Too few tool calls (< 10) OR too few file mutations (< 2) -> 0 fires!
-        for label, reads_n, writes_n in (("lt10_tools", 6, 2), ("lt2_muts", 9, 1)):
+        # Case 3: Too few tool calls (< 12) OR read-only (< 20 calls, 0 mutations) -> 0 fires!
+        for label, reads_n, writes_n in (("lt12_tools", 9, 2), ("ro_lt20", 15, 0)):
             wsc = tmp_path / f"ws_{label}"
             wsc.mkdir()
             (wsc / "src.txt").write_text("s\n", encoding="utf-8")
@@ -1396,10 +1403,10 @@ class TestPillar2CStep235PostMutationVerify:
                 await sc.dispose()
             assert sc.completion_verification_telemetry["post_mutation_verify_triggered"] is False
 
-        # Case 4: Budget headroom blocks Step 2.35 (wall < 90s OR usd < 0.15) & mode="off".
+        # Case 4: Budget headroom blocks Step 2.35 (wall < 180s OR usd < 0.25) & mode="off".
         headroom_cases: tuple[tuple[str, float, float, Literal["off", "auto", "on"]], ...] = (
-            ("low_wall", 60.0, 1.0, "auto"),
-            ("low_usd", 300.0, 0.10, "auto"),
+            ("low_wall", 120.0, 1.0, "auto"),
+            ("low_usd", 300.0, 0.20, "auto"),
             ("mode_off", 300.0, 1.0, "off"),
         )
         for label, wall_s, usd_val, mode in headroom_cases:
@@ -1411,9 +1418,9 @@ class TestPillar2CStep235PostMutationVerify:
             def reply_b(_req: ChatRequest, lbl: str = label) -> list[Any]:
                 nonlocal st_b
                 st_b += 1
-                if st_b <= 8:
-                    return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"{lbl}-r{st_b}")
                 if st_b <= 10:
+                    return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"{lbl}-r{st_b}")
+                if st_b <= 12:
                     return _usage_tool_turn(
                         "write",
                         {"path": f"out_{st_b}.txt", "content": "ok\n"},
@@ -1449,26 +1456,26 @@ class TestPillar2CStep235PostMutationVerify:
         def reply_stack(_req: ChatRequest) -> list[Any]:
             nonlocal st_s
             st_s += 1
-            if st_s <= 8:
+            if st_s <= 10:
                 return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"st-r{st_s}")
-            if st_s == 9:
+            if st_s == 11:
                 return _usage_tool_turn(
                     "write", {"path": "bad.py", "content": "def broken(:\n"}, call_id="st-w1"
                 )
-            if st_s == 10:
+            if st_s == 12:
                 return _usage_tool_turn(
                     "write", {"path": "good.py", "content": "ok = 1\n"}, call_id="st-w2"
                 )
-            if st_s == 11:
+            if st_s == 13:
                 return _usage_text_turn("Done.")
-            if st_s == 12:
+            if st_s == 14:
                 # Inside Step 2.25: fix bad.py and stop without reading back.
                 return _usage_tool_turn(
                     "write",
                     {"path": "bad.py", "content": "def fixed():\n    return 1\n"},
                     call_id="st-fix",
                 )
-            if st_s == 13:
+            if st_s == 15:
                 return _usage_text_turn("Fixed syntax error.")
             raise AssertionError(f"Step 2.35 must not stack after Step 2.25 (step {st_s})")
 
@@ -1514,15 +1521,13 @@ class TestPillar2CStep235PostMutationVerify:
         finally:
             await s_nowork.dispose()
 
-        # Case 7: Scratchpad-only writes, unmodified baseline files, already-inspected
-        # visual files, and Step 2.30 zero-stacking ALL produce 0 Step 2.35 fires!
+        # Case 7: Step 2.30 and Step 2.75 zero-stacking block Step 2.35, and
+        # scratchpad/unmodified baseline paths are excluded from rendered paths.
         ws_ex = tmp_path / "ws_exclusions"
         ws_ex.mkdir()
         baseline_file = ws_ex / "existing_input.txt"
         baseline_file.write_text("unchanged\n", encoding="utf-8")
         st_base = baseline_file.stat()
-        img_file = ws_ex / "chart.png"
-        img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
         scratch_dir = tmp_path / "scratch_235"
         scratch_dir.mkdir()
         scratch_file = scratch_dir / "notes.txt"
@@ -1545,16 +1550,10 @@ class TestPillar2CStep235PostMutationVerify:
             s_ex._turn_baseline_stats = {
                 "existing_input.txt": (st_base.st_mtime_ns, st_base.st_size)
             }
-            # Simulate scratchpad write + unmodified baseline + inspected visual file.
             ledger._file_mutation_count = 3
-            ledger._step_seq = 10
+            ledger._step_seq = 11
             ledger._add_mutated_file(str(scratch_file), explicit=True, step_seq=8)
             ledger._add_mutated_file("existing_input.txt", explicit=True, step_seq=9)
-            ledger._add_mutated_file("chart.png", explicit=True, step_seq=9, direct_write_seq=9)
-            ledger._last_image_inspection_seq = 10
-            assert await s_ex._post_mutation_verify_continuation() == []
-
-            # Add a real unverified non-visual deliverable, then verify Step 2.30 blocks stacking.
             real_out = ws_ex / "final_output.txt"
             real_out.write_text("result\n", encoding="utf-8")
             ledger._add_mutated_file(
@@ -1565,6 +1564,12 @@ class TestPillar2CStep235PostMutationVerify:
             s_ex._turn_visual_gate_attempted = False
             s_ex._turn_warm_verify_ran = True
             assert await s_ex._post_mutation_verify_continuation() == []
+            s_ex._turn_warm_verify_ran = False
+            msgs = await s_ex._post_mutation_verify_continuation()
+            assert len(msgs) == 1
+            assert s_ex.completion_verification_telemetry["post_mutation_verify_paths"] == [
+                "final_output.txt"
+            ]
         finally:
             await s_ex.dispose()
 
@@ -1632,7 +1637,7 @@ class TestPillar2CStep235PostMutationVerify:
         assert tel_a["post_mutation_verify_triggered"] is False
         assert step_a == 12
 
-        # Scenario B: Step 2.45 writes fixes and exhausts its 5-request budget ->
+        # Scenario B: Step 2.45 writes fixes and exhausts its 7-request budget ->
         # Step 2.35 MUST NOT re-open the turn!
         ws_b = tmp_path / "ws_245_budget"
         ws_b.mkdir()
@@ -1650,14 +1655,14 @@ class TestPillar2CStep235PostMutationVerify:
                 )
             if step_b == 10:
                 return _usage_text_turn("Updated app.py. I didn't check the final output.")
-            if step_b <= 14:
-                # Requests 1..4 of Step 2.45 (5th request receives budget refusal and stops).
+            if step_b <= 16:
+                # Requests 1..6 of Step 2.45 (6th request receives budget refusal; 7th stops).
                 return _usage_tool_turn(
                     "write",
                     {"path": f"fix_{step_b}.py", "content": "ok = True\n"},
                     call_id=f"b-fix-{step_b}",
                 )
-            if step_b == 15:
+            if step_b == 17:
                 return _usage_text_turn("Stopping cleanly at verification budget.")
             raise AssertionError(
                 f"Step 2.35 must not stack after budget-exhausted Step 2.45 (step {step_b})"
@@ -1681,15 +1686,15 @@ class TestPillar2CStep235PostMutationVerify:
         assert tel_b["skipped_verification_triggered"] is True
         assert tel_b["skipped_verification_budget_hit"] is True
         assert tel_b["post_mutation_verify_triggered"] is False
-        assert step_b == 15
+        assert step_b == 17
 
     @pytest.mark.asyncio
     async def test_step235_suppressed_by_verification_bash_commands_and_fires_without_them(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """MAJOR-3 regression: finishing a coding turn with pytest/pyright/ruff/cargo/go/pnpm/
-        ffprobe/non-mutating python -c suppresses Step 2.35, while trailing mutating bash
-        without verification still triggers Step 2.35."""
+        """Gen 18.1 update: Step 2.35 fires ONCE as a neutral reconciliation audit
+        (0 forced tool calls) on substantive >=12-tool mutating turns even after
+        shell checks, while finishing cleanly in 1 text reply when clean."""
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_bash_235"))
         model = ModelSpec(
             provider="anthropic",
@@ -1719,15 +1724,15 @@ class TestPillar2CStep235PostMutationVerify:
             def reply_ok(_req: ChatRequest, cmd: str = verify_cmd, i: int = idx) -> list[Any]:
                 nonlocal step
                 step += 1
-                if step <= 8:
+                if step <= 9:
                     return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"v{i}-r{step}")
-                if step == 9:
+                if step == 10:
                     return _usage_tool_turn(
                         "write",
                         {"path": "app.py", "content": "def add(a, b):\n    return a + b\n"},
                         call_id=f"v{i}-w1",
                     )
-                if step == 10:
+                if step == 11:
                     return _usage_tool_turn(
                         "write",
                         {
@@ -1736,11 +1741,16 @@ class TestPillar2CStep235PostMutationVerify:
                         },
                         call_id=f"v{i}-w2",
                     )
-                if step == 11:
-                    return _usage_tool_turn("bash", {"command": cmd}, call_id=f"v{i}-check")
                 if step == 12:
+                    return _usage_tool_turn("bash", {"command": cmd}, call_id=f"v{i}-check")
+                if step == 13:
                     return _usage_text_turn(f"Implemented and verified via `{cmd}`.")
-                raise AssertionError(f"Step 2.35 false-fired after `{cmd}` (step {step})")
+                if step == 14:
+                    # Neutral Step 2.35 allows immediate text-only confirmation with 0 tool calls.
+                    return _usage_text_turn("Confirmed all requirements met cleanly.")
+                raise AssertionError(
+                    f"Step 2.35 re-entered unexpectedly after `{cmd}` (step {step})"
+                )
 
             sess = Session(
                 model=model,
@@ -1755,9 +1765,12 @@ class TestPillar2CStep235PostMutationVerify:
                 await sess.prompt("Implement app.py and test_app.py.")
             finally:
                 await sess.dispose()
-            assert step == 12, verify_cmd
+            assert step == 14, verify_cmd
             assert (
-                sess.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+                sess.completion_verification_telemetry["post_mutation_verify_triggered"] is True
+            ), verify_cmd
+            assert (
+                sess.completion_verification_telemetry["post_mutation_verify_requests"] == 1
             ), verify_cmd
 
         # Negative case: mutating bash without subsequent read/test STILL fires Step 2.35!
@@ -1769,19 +1782,19 @@ class TestPillar2CStep235PostMutationVerify:
         def reply_mut(_req: ChatRequest) -> list[Any]:
             nonlocal step_m
             step_m += 1
-            if step_m <= 8:
+            if step_m <= 10:
                 return _usage_tool_turn("read", {"path": "src.txt"}, call_id=f"m-r{step_m}")
-            if step_m == 9:
+            if step_m == 11:
                 return _usage_tool_turn(
                     "write", {"path": "test_app.py", "content": "ok = 1\n"}, call_id="m-w1"
                 )
-            if step_m == 10:
+            if step_m == 12:
                 return _usage_tool_turn(
                     "bash", {"command": "echo 'x = 2' > app.py"}, call_id="m-b1"
                 )
-            if step_m == 11:
+            if step_m == 13:
                 return _usage_text_turn("Updated app.py and test_app.py.")
-            if step_m == 12:
+            if step_m == 14:
                 return _usage_text_turn("Verified after nudge.")
             raise AssertionError(f"Unexpected step {step_m}")
 
@@ -1798,7 +1811,7 @@ class TestPillar2CStep235PostMutationVerify:
             await s_mut.prompt("Update app.py.")
         finally:
             await s_mut.dispose()
-        assert step_m == 12
+        assert step_m == 14
         assert s_mut.completion_verification_telemetry["post_mutation_verify_triggered"] is True
 
     @pytest.mark.asyncio
@@ -1824,7 +1837,7 @@ class TestPillar2CStep235PostMutationVerify:
         )
         assert (status, reason, err) == ("completed", "post-mutation-verify-request-budget", None)
 
-        # Full real Session inside run_guest_worker exhausting Step 2.35's 4-request budget.
+        # Full real Session inside run_guest_worker exhausting Step 2.35's 6-request budget.
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_gw_pmv"))
         monkeypatch.delenv("AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP", raising=False)
         ws = tmp_path / "ws_gw_pmv"
@@ -1839,20 +1852,20 @@ class TestPillar2CStep235PostMutationVerify:
             for msg in req.messages:
                 if getattr(msg, "role", None) == "tool":
                     seen_tool_results.append(getattr(msg, "text", "") or "")
-            if call_num["n"] <= 8:
+            if call_num["n"] <= 10:
                 return _usage_tool_turn("read", {"path": "in.txt"}, call_id=f"r-{call_num['n']}")
-            if call_num["n"] in (9, 10):
+            if call_num["n"] in (11, 12):
                 return _usage_tool_turn(
                     "write",
                     {"path": f"deliverable_{call_num['n']}.txt", "content": "ok\n"},
                     call_id=f"w-{call_num['n']}",
                 )
-            if call_num["n"] == 11:
+            if call_num["n"] == 13:
                 return _usage_text_turn("Wrote deliverables.")
-            # Inside Step 2.35 (requests 1..4 -> calls 12..15): keep probing until 4-request cap!
+            # Inside Step 2.35 (requests 1..6 -> calls 14..19): keep probing until 6-request cap!
             return _usage_tool_turn(
                 "read",
-                {"path": "deliverable_10.txt"},
+                {"path": "deliverable_12.txt"},
                 call_id=f"pmv-probe-{call_num['n']}",
                 text=f"Checking {call_num['n']}.",
             )
@@ -1901,18 +1914,18 @@ class TestPillar2CStep235PostMutationVerify:
             session_opener=opener,
             capture_screen_fn=lambda: b"",
         )
-        assert len(stream.requests) == 11 + 4
+        assert len(stream.requests) == 13 + 6
         assert outcome["status"] == "completed"
         assert outcome["terminal_reason"] == "post-mutation-verify-request-budget"
         assert outcome["post_mutation_verify_triggered"] is True
         assert outcome["post_mutation_verify_budget_hit"] is True
-        assert outcome["post_mutation_verify_requests"] == 4
+        assert outcome["post_mutation_verify_requests"] == 6
         assert outcome["post_mutation_verify_paths"] == [
-            "deliverable_9.txt",
-            "deliverable_10.txt",
+            "deliverable_11.txt",
+            "deliverable_12.txt",
         ]
         assert any(
-            "Post-mutation verification request budget reached (3 of 4 requests used)" in t
+            "Post-mutation verification request budget reached (5 of 6 requests used)" in t
             for t in seen_tool_results
         )
 

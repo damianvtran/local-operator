@@ -32,6 +32,14 @@ latency, client version vs latest, teams/skills freshness, guardrail posture,
 and personal advisories. Optional `from_day` / `to_day` (`YYYY-MM-DD`) filter
 the window.
 
+### Local heavy-job queue (native tool only)
+
+`guard(action="diagnose_queue")` reads this computer's retained lease events
+without uploading them. It counts lease timeouts, reports their median wait
+when known, and shows the most timeouts during any one successful hold.
+Attempts can overlap. Do not add waits as time lost or infer causation.
+Partial results describe only the events that could be read.
+
 ### Organization insights (org owners & admins)
 
 Org owners and admins can query org-wide read-only Guard insights directly:
