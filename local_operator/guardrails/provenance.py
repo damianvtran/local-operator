@@ -244,8 +244,9 @@ def open_regular_nofollow(path: str | os.PathLike[str]) -> int:
 
     before = None
     if sys.platform == "win32":
-        import _winapi
         import msvcrt
+
+        import _winapi
 
         # OPEN_REPARSE_POINT opens the link itself, not its target. fstat below
         # must check the attribute: a reparse handle can report S_IFREG.
