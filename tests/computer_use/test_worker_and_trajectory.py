@@ -664,14 +664,20 @@ async def test_real_worker_post_plan_generation_gate_drops_stale_tool_call(
             lease_mode="input",
             max_steps=10,
         )
+        obs_after_bootstrap = sum(
+            1 for req in mock_computer_host.requests if req["path"] == "/observe"
+        )
         record_holder.append(record)
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=8.0)
 
         assert record.state == "completed"
         assert record.final_summary == "Handled stale plan cleanly."
-        # Stale observe call must have been blocked at the gate — zero /observe RPCs!
-        assert not any(req["path"] == "/observe" for req in mock_computer_host.requests)
+        # Stale observe call must have been blocked at the gate — zero post-bootstrap /observe RPCs!
+        assert (
+            sum(1 for req in mock_computer_host.requests if req["path"] == "/observe")
+            == obs_after_bootstrap
+        )
         snap = controller.status(record.worker_id)
         event_types = [e["event_type"] for e in snap["trajectory"]["events"]]
         assert "lease_acquired" in event_types
@@ -1131,8 +1137,14 @@ async def _exercise_failover_worker(
             lease_mode="input",
             max_steps=20,
         )
+        post_bootstrap_idx = len(mock_computer_host.requests)
         assert record._watcher_task is not None
         await asyncio.wait_for(record._watcher_task, timeout=20.0)
+        tool_host_requests = [
+            req
+            for req in mock_computer_host.requests[post_bootstrap_idx:]
+            if req["path"] not in ("/lease", "/cursor/state")
+        ]
         return {
             "attempts": list(rig.attempts),
             "probes": list(rig.probes),
@@ -1141,7 +1153,7 @@ async def _exercise_failover_worker(
             "state": record.state,
             "last_error": record.last_error,
             "final_summary": record.final_summary,
-            "host_requests": len(mock_computer_host.requests),
+            "host_requests": len(tool_host_requests),
             "tool_results": list(tool_results),
         }
     finally:
@@ -1445,3 +1457,1431 @@ async def test_worker_send_name_only_negative_matrix_and_numeric_name_collision(
     finally:
         build_server.close()
         numeric_server.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_fast_bootstrap_preacquires_lease_cursor_and_attaches_sparse_ax_screenshot(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 4A: input workers pre-acquire lease, show cursor at t=0, and seed Turn-1 screenshot."""
+    from local_operator.harness.types import ImageContent
+
+    sparse_tree = {
+        "kind": "full",
+        "base_observation_id": None,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "Notes",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                "actions": ["raise"],
+                "redacted": False,
+            }
+        ],
+        "removed": [],
+        "truncated": False,
+    }
+    mock_computer_host.next_observe_overrides.append({"tree": sparse_tree})
+
+    seen_turn1_prompts: list[str] = []
+    seen_turn1_images: list[ImageContent] = []
+
+    async def turn1_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                seen_turn1_prompts.append(msg.text)
+                for block in getattr(msg, "content", ()) or ():
+                    if isinstance(block, ImageContent):
+                        seen_turn1_images.append(block)
+        yield StreamTextDelta(delta="Clicked Agree on Turn 1.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-fast-bootstrap"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=turn1_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Accept Terms & Conditions",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=10,
+        )
+        # Immediately on return from start(): app-scoped lease is bound (NOT pinned
+        # to a single window_id so multi-window apps keep access to sibling windows),
+        # window_id=w1 is seeded into Turn 1, and .thinking cursor heartbeat is queued!
+        assert record.lease is not None and record.lease_id is not None
+        assert record.lease.target is not None
+        assert record.lease.target.app_id == "com.example.Notes"
+        assert record.lease.target.window_id is None
+        assert record.target is not None and record.target.window_id is None
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+
+        assert record.state == "completed", record.last_error
+        assert any(
+            "Pre-acquired active lease" in p and "window_id=w1" in p for p in seen_turn1_prompts
+        )
+        assert any("Pre-seeded initial screenshot" in p for p in seen_turn1_prompts)
+        assert len(seen_turn1_images) >= 1, "Turn 1 must receive initial screenshot ImageContent"
+        assert any(cs.get("mode") == "thinking" for cs in mock_computer_host.cursor_states)
+        assert mock_computer_host.active_lease is None
+
+        # Policy fail-closed check: hard-denied window title must NEVER pre-acquire or attach!
+        orig_dispatch = mock_computer_host._dispatch
+
+        def keychain_window_dispatch(path: str, env: dict[str, Any]):
+            if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+                return mock_computer_host._ok(
+                    str(env.get("request_id", "req")),
+                    {
+                        "apps": [
+                            {
+                                "app_id": "com.example.Notes",
+                                "name": "Notes",
+                                "pid": 4242,
+                                "active": True,
+                                "windows": [
+                                    {
+                                        "window_id": "w-sec",
+                                        "app_id": "com.example.Notes",
+                                        "title": "Keychain Access wants to sign",
+                                        "bounds": {"x": 0, "y": 0, "width": 500, "height": 300},
+                                        "focused": True,
+                                        "onscreen": True,
+                                    }
+                                ],
+                            }
+                        ],
+                        "focused_window_id": "w-sec",
+                    },
+                )
+            return orig_dispatch(path, env)
+
+        mock_computer_host._dispatch = keychain_window_dispatch  # type: ignore[method-assign]
+        try:
+            seen_turn1_images.clear()
+            rec_sec = await controller.start(
+                goal="Inspect secure window",
+                app_ids=["com.example.Notes"],
+                lease_mode="input",
+                max_steps=5,
+            )
+            assert rec_sec.lease_id is None
+            assert rec_sec._watcher_task is not None
+            await asyncio.wait_for(rec_sec._watcher_task, timeout=8.0)
+            assert seen_turn1_images == []
+        finally:
+            mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+    finally:
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_status_wait_s_wakes_immediately_on_state_step_and_timeout(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 4B: worker_status(wait_s=...) wakes immediately on step/state change and rejects bool."""
+    import time as _time
+
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.harness.types import ToolContext
+
+    step_gate = asyncio.Event()
+    finish_gate = asyncio.Event()
+
+    async def runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        await step_gate.wait()
+        await worker_tool.execute(
+            "w-obs-1",
+            {"op": "observe", "app_id": "com.example.Notes", "mode": "ax"},
+            None,
+            None,
+            ToolContext(session_id=record.session_id),
+        )
+        await finish_gate.wait()
+        return "worker done"
+
+    controller = ComputerUseWorkerController(
+        session_id="sess-wait-status",
+        config_dir=mock_computer_host.config_root,
+        session_dir=tmp_path,
+        runner_factory=runner,
+    )
+    ctx = ToolContext(
+        session_id="sess-wait-status", memory_config_dir=str(mock_computer_host.config_root)
+    )
+    tool = build_computer_tool(ctx, controller_override=controller)
+    assert tool is not None
+
+    try:
+        # 1. Bool wait_s=True must be rejected cleanly by validation.
+        bad = await tool.execute(
+            "ws-bool",
+            {"op": "worker_status", "worker_id": "cw-none", "wait_s": True},
+            None,
+            None,
+            ctx,
+        )
+        assert bad.is_error
+
+        record = await controller.start(goal="Wait status test", app_ids=["com.example.Notes"])
+
+        # 2. Timeout when nothing changes returns quickly after wait_s.
+        t0 = _time.monotonic()
+        r_timeout = await tool.execute(
+            "ws-timeout",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 0.05},
+            None,
+            None,
+            ctx,
+        )
+        dt_timeout = _time.monotonic() - t0
+        assert not r_timeout.is_error and r_timeout.details is not None
+        assert r_timeout.details["state"] == "running"
+        assert r_timeout.details["step_count"] == 0
+        assert dt_timeout < 1.0
+
+        # 3. Wakes immediately when worker advances a step!
+        async def trigger_step() -> None:
+            await asyncio.sleep(0.03)
+            step_gate.set()
+
+        t1 = _time.monotonic()
+        step_task = asyncio.create_task(trigger_step())
+        r_step = await tool.execute(
+            "ws-step",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 5.0},
+            None,
+            None,
+            ctx,
+        )
+        await step_task
+        dt_step = _time.monotonic() - t1
+        assert not r_step.is_error and r_step.details is not None
+        assert r_step.details["step_count"] >= 1
+        assert dt_step < 1.5
+
+        # 4. Wakes immediately when worker completes!
+        async def trigger_finish() -> None:
+            await asyncio.sleep(0.03)
+            finish_gate.set()
+
+        t2 = _time.monotonic()
+        fin_task = asyncio.create_task(trigger_finish())
+        r_done = await tool.execute(
+            "ws-done",
+            {"op": "worker_status", "worker_id": record.worker_id, "wait_s": 5.0},
+            None,
+            None,
+            ctx,
+        )
+        await fin_task
+        dt_done = _time.monotonic() - t2
+        assert not r_done.is_error and r_done.details is not None
+        assert r_done.details["state"] == "completed"
+        assert r_done.details["final_summary"] == "worker done"
+        assert dt_done < 1.5
+    finally:
+        step_gate.set()
+        finish_gate.set()
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_bootstrap_fails_closed_when_denied_app_frontmost_or_onscreen(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Finding #2: denied frontmost apps abort bootstrap; on-screen denied apps skip screenshots."""
+    from local_operator.harness.types import ImageContent
+
+    seen_turn1_images: list[ImageContent] = []
+
+    async def noop_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                for block in getattr(msg, "content", ()) or ():
+                    if isinstance(block, ImageContent):
+                        seen_turn1_images.append(block)
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-bootstrap-denied"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=noop_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    controller.policy_store.block_app("com.example.BlockedApp")
+
+    orig_dispatch = mock_computer_host._dispatch
+    apps_payload: list[dict[str, Any]] = []
+    focused_win = "w-1p"
+
+    def custom_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {"apps": apps_payload, "focused_window_id": focused_win},
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = custom_dispatch  # type: ignore[method-assign]
+    try:
+        # Case A: 1Password frontmost with Notes in background -> zero lease, zero screenshot.
+        apps_payload[:] = [
+            {
+                "app_id": "com.1password.1password",
+                "name": "1Password",
+                "pid": 1111,
+                "active": True,
+                "frontmost": True,
+                "windows": [
+                    {
+                        "window_id": "w-1p",
+                        "app_id": "com.1password.1password",
+                        "title": "1Password",
+                        "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                        "focused": True,
+                        "onscreen": True,
+                    }
+                ],
+            },
+            {
+                "app_id": "com.example.Notes",
+                "name": "Notes",
+                "pid": 4242,
+                "active": False,
+                "windows": [
+                    {
+                        "window_id": "w1",
+                        "app_id": "com.example.Notes",
+                        "title": "Untitled",
+                        "bounds": {"x": 10, "y": 20, "width": 800, "height": 500},
+                        "focused": False,
+                        "onscreen": True,
+                    }
+                ],
+            },
+        ]
+        mock_computer_host.requests.clear()
+        seen_turn1_images.clear()
+        rec_desktop = await controller.start(
+            goal="Open Steam",
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=5,
+        )
+        assert rec_desktop.lease_id is None
+        assert rec_desktop._watcher_task is not None
+        await asyncio.wait_for(rec_desktop._watcher_task, timeout=8.0)
+        assert seen_turn1_images == []
+        assert not any(r["path"] in ("/lease", "/observe") for r in mock_computer_host.requests)
+
+        # Also fail closed for targeted worker when user-blocked app is frontmost!
+        apps_payload[0]["app_id"] = "com.example.BlockedApp"
+        apps_payload[0]["name"] = "BlockedApp"
+        apps_payload[0]["windows"][0]["app_id"] = "com.example.BlockedApp"
+        mock_computer_host.requests.clear()
+        seen_turn1_images.clear()
+        rec_targeted = await controller.start(
+            goal="Inspect Notes",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=5,
+        )
+        assert rec_targeted.lease_id is None
+        assert rec_targeted._watcher_task is not None
+        await asyncio.wait_for(rec_targeted._watcher_task, timeout=8.0)
+        assert seen_turn1_images == []
+        assert not any(r["path"] in ("/lease", "/observe") for r in mock_computer_host.requests)
+
+        # Case B: Safari frontmost, but 1Password has an on-screen background window ->
+        # targetless desktop worker MUST NOT capture a full-display screenshot!
+        focused_win = "w-safari"
+        apps_payload[:] = [
+            {
+                "app_id": "com.apple.Safari",
+                "name": "Safari",
+                "pid": 2222,
+                "active": True,
+                "frontmost": True,
+                "windows": [
+                    {
+                        "window_id": "w-safari",
+                        "app_id": "com.apple.Safari",
+                        "title": "Start Page",
+                        "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800},
+                        "focused": True,
+                        "onscreen": True,
+                    }
+                ],
+            },
+            {
+                "app_id": "com.1password.1password",
+                "name": "1Password",
+                "pid": 1111,
+                "active": False,
+                "frontmost": False,
+                "windows": [
+                    {
+                        "window_id": "w-1p",
+                        "app_id": "com.1password.1password",
+                        "title": "1Password",
+                        "bounds": {"x": 50, "y": 50, "width": 600, "height": 400},
+                        "focused": False,
+                        "onscreen": True,
+                        "minimized": False,
+                    }
+                ],
+            },
+        ]
+        # Case B: Safari frontmost, but 1Password has an on-screen background window ->
+        # targetless desktop worker still pre-acquires a safe desktop lease on Safari
+        # for t=0 cursor visibility, while NEVER capturing any /observe or screenshot!
+        mock_computer_host.requests.clear()
+        seen_turn1_images.clear()
+        rec_bg_denied = await controller.start(
+            goal="Open Steam",
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=5,
+        )
+        assert rec_bg_denied.lease is not None
+        assert rec_bg_denied.lease.cursor_scope == "desktop"
+        assert rec_bg_denied.lease.target.app_id == "com.apple.Safari"
+        assert rec_bg_denied.lease.target.window_id is None
+        assert rec_bg_denied.target is None
+        assert rec_bg_denied._watcher_task is not None
+        await asyncio.wait_for(rec_bg_denied._watcher_task, timeout=8.0)
+        assert seen_turn1_images == []
+        assert not any(r["path"] == "/observe" for r in mock_computer_host.requests)
+    finally:
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_bootstrap_targetless_desktop_scope_not_trapped_in_frontmost_app(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Finding #2: targetless desktop workers don't pin Safari and can launch Steam/observe Dock."""
+    from local_operator.harness.types import ImageContent
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def safari_front_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.apple.Safari",
+                            "name": "Safari",
+                            "pid": 2222,
+                            "active": True,
+                            "frontmost": True,
+                            "windows": [
+                                {
+                                    "window_id": "w-safari",
+                                    "app_id": "com.apple.Safari",
+                                    "title": "Start Page",
+                                    "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800},
+                                    "focused": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        }
+                    ],
+                    "focused_window_id": "w-safari",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = safari_front_dispatch  # type: ignore[method-assign]
+
+    seen_turn1_prompts: list[str] = []
+    seen_turn1_images: list[ImageContent] = []
+    tool_outcomes: list[tuple[str, bool]] = []
+    calls = [
+        ("computer", {"op": "observe", "app_id": "com.apple.dock", "mode": "ax"}),
+        ("computer", {"op": "apps", "operation": "launch", "app_id": "com.valvesoftware.steam"}),
+    ]
+    turn_index = 0
+
+    async def desktop_stream(request: ChatRequest, signal: Any):
+        nonlocal turn_index
+        del signal
+        if turn_index == 0:
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "user":
+                    seen_turn1_prompts.append(msg.text)
+                    for block in getattr(msg, "content", ()) or ():
+                        if isinstance(block, ImageContent):
+                            seen_turn1_images.append(block)
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "tool":
+                tool_outcomes.append((msg.text, bool(getattr(msg, "is_error", False))))
+        if turn_index < len(calls):
+            name, args = calls[turn_index]
+            turn_index += 1
+            yield StreamToolCallDelta(index=0, id=f"desk-{turn_index}", name=name)
+            yield StreamToolCallDelta(index=0, argument_delta=json.dumps(args))
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+        yield StreamTextDelta(delta="Launched Steam.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-desktop-unpinned"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=desktop_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Open Steam",
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=8,
+        )
+        # Targetless desktop worker pre-acquires a t=0 desktop-scope lease on
+        # Safari (window_id=None, record.target=None) so the visible agent cursor
+        # appears immediately, without pinning/trapping it from Dock or Steam!
+        assert record.lease is not None and record.lease_id is not None
+        assert record.lease.cursor_scope == "desktop"
+        assert record.lease.target.app_id == "com.apple.Safari"
+        assert record.lease.target.window_id is None
+        assert record.target is None
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+        assert record.state == "completed", record.last_error
+        assert any(
+            "Visible running apps:" in p and "com.apple.Safari" in p for p in seen_turn1_prompts
+        )
+        assert len(seen_turn1_images) == 1
+        assert len(tool_outcomes) >= 2
+        assert all(not is_err for _, is_err in tool_outcomes), tool_outcomes
+        assert mock_computer_host.active_lease is None
+    finally:
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_bootstrap_keeps_multi_window_scope_unpinned(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Finding #2: caller-unpinned single-app workers can observe/act on sibling window w2."""
+    orig_dispatch = mock_computer_host._dispatch
+
+    def multi_win_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.example.Notes",
+                            "name": "Notes",
+                            "pid": 4242,
+                            "active": True,
+                            "windows": [
+                                {
+                                    "window_id": "w1",
+                                    "app_id": "com.example.Notes",
+                                    "title": "Main",
+                                    "bounds": {"x": 10, "y": 20, "width": 800, "height": 500},
+                                    "focused": True,
+                                    "onscreen": True,
+                                },
+                                {
+                                    "window_id": "w2",
+                                    "app_id": "com.example.Notes",
+                                    "title": "Inspector",
+                                    "bounds": {"x": 820, "y": 20, "width": 300, "height": 500},
+                                    "focused": False,
+                                    "onscreen": True,
+                                },
+                            ],
+                        }
+                    ],
+                    "focused_window_id": "w1",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = multi_win_dispatch  # type: ignore[method-assign]
+
+    seen_prompts: list[str] = []
+    tool_results: list[tuple[str, bool]] = []
+    step = 0
+
+    async def multi_win_stream(request: ChatRequest, signal: Any):
+        nonlocal step
+        del signal
+        if step == 0:
+            for msg in request.messages:
+                if getattr(msg, "role", None) == "user":
+                    seen_prompts.append(msg.text)
+            step = 1
+            yield StreamToolCallDelta(index=0, id="mw-1", name="computer")
+            yield StreamToolCallDelta(
+                index=0,
+                argument_delta=json.dumps(
+                    {
+                        "op": "observe",
+                        "app_id": "com.example.Notes",
+                        "window_id": "w2",
+                        "mode": "ax",
+                    }
+                ),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+            return
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "tool":
+                tool_results.append((msg.text, bool(getattr(msg, "is_error", False))))
+        yield StreamTextDelta(delta="Observed w2.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-multi-win"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=multi_win_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Inspect second window",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=6,
+        )
+        assert record.lease is not None and record.lease.target is not None
+        assert record.lease.target.app_id == "com.example.Notes"
+        assert record.lease.target.window_id is None
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+        assert record.state == "completed", record.last_error
+        assert any("window_id=w1" in p and "window_id=w2" in p for p in seen_prompts)
+        assert tool_results and not tool_results[-1][1], tool_results
+        assert "outside the lease scope" not in tool_results[-1][0]
+    finally:
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_start_stop_race_launch_failure_and_bootstrap_timeout(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #4: stop() during bootstrap, subagent launch errors, and timeout stay clean."""
+    from local_operator.harness import subagent as subagent_mod
+
+    seen_prompts: list[str] = []
+
+    async def simple_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                seen_prompts.append(msg.text)
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-races"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=simple_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    in_lease = asyncio.Event()
+    release_lease = asyncio.Event()
+    try:
+        # Race A: stop() while bootstrap is awaiting lease_acquire -> never spawns run_subagent,
+        # releases any acquired lease, marks record cancelled with ended_at set.
+        orig_lease_acquire = controller.client.lease_acquire
+
+        async def gated_lease_acquire(*args: Any, **kwargs: Any) -> Any:
+            res = await orig_lease_acquire(*args, **kwargs)
+            in_lease.set()
+            await release_lease.wait()
+            return res
+
+        subagent_calls: list[str] = []
+        orig_run_subagent = subagent_mod.run_subagent
+
+        def spy_run_subagent(*args: Any, **kwargs: Any) -> Any:
+            subagent_calls.append(str(args[0]))
+            return orig_run_subagent(*args, **kwargs)
+
+        monkeypatch.setattr(controller.client, "lease_acquire", gated_lease_acquire)
+        monkeypatch.setattr(subagent_mod, "run_subagent", spy_run_subagent)
+
+        start_task = asyncio.create_task(
+            controller.start(
+                goal="Race stop during bootstrap",
+                app_ids=["com.example.Notes"],
+                lease_mode="input",
+                max_steps=5,
+            )
+        )
+        await asyncio.wait_for(in_lease.wait(), timeout=5.0)
+        worker_ids = [w["worker_id"] for w in controller.list_workers()]
+        assert len(worker_ids) == 1
+        await controller.stop(worker_ids[0])
+        release_lease.set()
+        rec_a = await asyncio.wait_for(start_task, timeout=5.0)
+        assert rec_a.state == "cancelled"
+        assert rec_a.ended_at is not None
+        assert rec_a.lease_id is None
+        assert subagent_calls == []
+        assert mock_computer_host.active_lease is None
+
+        # Race B: run_subagent raises -> transitions to failed (never zombie "starting")
+        # and releases pre-acquired lease.
+        monkeypatch.setattr(controller.client, "lease_acquire", orig_lease_acquire)
+
+        def boom_run_subagent(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("boom subagent launch")
+
+        monkeypatch.setattr(subagent_mod, "run_subagent", boom_run_subagent)
+        with pytest.raises(RuntimeError, match="boom subagent launch"):
+            await controller.start(
+                goal="Fail run_subagent",
+                app_ids=["com.example.Notes"],
+                lease_mode="input",
+                max_steps=5,
+            )
+        failed_rows = [w for w in controller.list_workers() if w["goal"] == "Fail run_subagent"]
+        assert len(failed_rows) == 1
+        rec_b = controller._workers[failed_rows[0]["worker_id"]]
+        assert rec_b.state == "failed"
+        assert rec_b.ended_at is not None
+        assert rec_b.lease_id is None
+        assert mock_computer_host.active_lease is None
+        assert any(ev.event_type == "worker_end" for ev in rec_b.trajectory.query().events)
+
+        # Race C: bootstrap times out AFTER lease_acquire -> releases partial lease and
+        # Turn-1 prompt strictly matches runtime state (no stale lease claim).
+        monkeypatch.setattr(subagent_mod, "run_subagent", orig_run_subagent)
+        orig_observe = controller.client.observe
+
+        async def slow_observe(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(1.5)
+            return await orig_observe(*args, **kwargs)
+
+        monkeypatch.setattr(controller.client, "observe", slow_observe)
+        seen_prompts.clear()
+        rec_c = await controller.start(
+            goal="Bootstrap timeout after lease",
+            app_ids=["com.example.Notes"],
+            lease_mode="input",
+            max_steps=5,
+        )
+        assert rec_c.lease_id is None
+        assert mock_computer_host.active_lease is None
+        assert rec_c._watcher_task is not None
+        await asyncio.wait_for(rec_c._watcher_task, timeout=8.0)
+        assert rec_c.state == "completed", rec_c.last_error
+        assert seen_prompts
+        assert not any("Pre-acquired active lease" in p for p in seen_prompts)
+    finally:
+        release_lease.set()
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_bootstrap_preacquires_lease_ignoring_sentinel_windows(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 2: multi-app desktop worker skips 1x1 off-screen sentinels and pre-acquires t=0 lease."""
+    from local_operator.harness.types import ImageContent
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def steam_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam",
+                            "name": "Steam",
+                            "pid": 1001,
+                            "active": True,
+                            "frontmost": True,
+                            "windows": [
+                                {
+                                    "window_id": "99",
+                                    "app_id": "com.valvesoftware.steam",
+                                    "title": "",
+                                    "bounds": {"x": -15000, "y": 16116, "width": 1, "height": 1},
+                                    "focused": False,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 1002,
+                            "active": False,
+                            "frontmost": False,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                                    "focused": True,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    sparse_tree = {
+        "kind": "full",
+        "base_observation_id": None,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "Steam",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                "actions": ["raise"],
+                "redacted": False,
+            }
+        ],
+        "removed": [],
+        "truncated": False,
+    }
+    mock_computer_host.next_observe_overrides.append({"tree": sparse_tree, "window_title": "Steam"})
+    mock_computer_host._dispatch = steam_dispatch  # type: ignore[method-assign]
+    seen_prompts: list[str] = []
+    seen_images: list[ImageContent] = []
+
+    async def steam_stream(request: ChatRequest, signal: Any):
+        del signal
+        for msg in request.messages:
+            if getattr(msg, "role", None) == "user":
+                seen_prompts.append(msg.text)
+                for block in getattr(msg, "content", ()) or ():
+                    if isinstance(block, ImageContent):
+                        seen_images.append(block)
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-steam-boot"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=steam_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+    try:
+        record = await controller.start(
+            goal="Interact with Steam",
+            app_ids=["com.valvesoftware.steam", "com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=6,
+        )
+        # Immediately at t=0: lease acquired on steam.helper (not sentinel steam),
+        # window_id=None, record.target=None, and .thinking cursor heartbeat queued!
+        assert record.lease is not None and record.lease_id is not None
+        assert record.lease.cursor_scope == "desktop"
+        assert record.lease.target.app_id == "com.valvesoftware.steam.helper"
+        assert record.lease.target.window_id is None
+        assert record.target is None
+        assert record._watcher_task is not None
+        await asyncio.wait_for(record._watcher_task, timeout=8.0)
+        assert record.state == "completed", record.last_error
+        assert any("Pre-acquired active lease" in p and "window_id=121" in p for p in seen_prompts)
+        assert any("Pre-seeded initial screenshot" in p for p in seen_prompts)
+        assert len(seen_images) >= 1
+        assert any(cs.get("mode") == "thinking" for cs in mock_computer_host.cursor_states)
+    finally:
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wait_status_wakes_immediately_on_steer_generation_change(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 3: wait_status(wait_s=15) wakes immediately when steer() increments generation."""
+    import time as _time
+
+    gate = asyncio.Event()
+
+    async def runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        del record, worker_tool
+        await gate.wait()
+        return "done"
+
+    controller = ComputerUseWorkerController(
+        session_id="sess-wait-gen",
+        config_dir=mock_computer_host.config_root,
+        session_dir=tmp_path / "wait-gen",
+        runner_factory=runner,
+    )
+    try:
+        record = await controller.start(
+            goal="Wait for steer",
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=6,
+        )
+
+        async def _steer_soon() -> None:
+            await asyncio.sleep(0.05)
+            await controller.steer(
+                record.worker_id,
+                command="instruct",
+                instruction="Can you go to Slack instead?",
+            )
+
+        steer_task = asyncio.create_task(_steer_soon())
+        t0 = _time.monotonic()
+        snap = await controller.wait_status(record.worker_id, wait_s=15.0)
+        elapsed = _time.monotonic() - t0
+        await steer_task
+        assert (
+            elapsed < 2.0
+        ), f"wait_status stayed blocked for {elapsed:.2f}s instead of waking on steer"
+        assert snap["generation"] == 1
+        assert snap["latest_instruction"] == "Can you go to Slack instead?"
+        assert snap["step_count"] == 0
+    finally:
+        gate.set()
+        await controller.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_user_steer_widens_app_ids_while_preserving_security_invariants(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+) -> None:
+    """Fix 3: human user steer widens desktop worker app_ids; background/app/tool stay immutable."""
+    from local_operator.computer_use.policy import ComputerPolicyStore
+    from local_operator.computer_use.session import ComputerSession
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.harness.types import ToolContext
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def multi_app_dispatch(path: str, env: dict[str, Any]):
+        if path == "/apps" and (env.get("params") or {}).get("operation", "list") == "list":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 1002,
+                            "active": True,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.tinyspeck.slackmacgap",
+                            "name": "Slack",
+                            "pid": 2001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-slack",
+                                    "app_id": "com.tinyspeck.slackmacgap",
+                                    "title": "Slack",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.example.BlockedApp",
+                            "name": "BlockedApp",
+                            "pid": 3001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-blk",
+                                    "app_id": "com.example.BlockedApp",
+                                    "title": "BlockedApp",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.1password.1password",
+                            "name": "1Password",
+                            "pid": 4001,
+                            "active": False,
+                            "windows": [
+                                {
+                                    "window_id": "w-1p",
+                                    "app_id": "com.1password.1password",
+                                    "title": "1Password",
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = multi_app_dispatch  # type: ignore[method-assign]
+    policy = ComputerPolicyStore(mock_computer_host.config_root)
+    policy.block_app("com.example.BlockedApp")
+
+    worker_tools: dict[str, Any] = {}
+    ready_events: dict[str, asyncio.Event] = {}
+    hold_gate = asyncio.Event()
+
+    async def capture_runner(record: ComputerUseWorkerRecord, worker_tool: Any) -> str:
+        worker_tools[record.worker_id] = worker_tool
+        if record.worker_id in ready_events:
+            ready_events[record.worker_id].set()
+        await hold_gate.wait()
+        return "done"
+
+    transcript_dir = tmp_path / "sess-steer-widen"
+    session = ComputerSession(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192),
+        stream_fn=lambda req, sig=None: (_ for _ in ()),  # never called directly
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda _m=None: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+        runner_factory=capture_runner,
+    )
+    session._computer_worker = controller
+    ctx = ToolContext(session_id=session.session_id, computer_worker=controller)
+    parent_tool = build_computer_tool(ctx, controller_override=controller)
+    assert parent_tool is not None
+
+    try:
+        # 1) Start desktop-scope worker narrowed initially to Steam apps.
+        desk_rec = await controller.start(
+            goal="Use Steam",
+            app_ids=["com.valvesoftware.steam", "com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=10,
+        )
+        # Wait briefly for custom runner to register worker_tool.
+        for _ in range(50):
+            if desk_rec.worker_id in worker_tools:
+                break
+            await asyncio.sleep(0.01)
+        desk_tool = worker_tools[desk_rec.worker_id]
+
+        # Acquire initial desktop lease on steam.helper.
+        acq = await desk_tool.execute(
+            "w-la-1",
+            {"op": "lease_acquire", "app_id": "com.valvesoftware.steam.helper"},
+            None,
+            None,
+            ctx,
+        )
+        assert acq.is_error is False, acq.text
+
+        # BEFORE user steer: apps(list) shows ONLY Steam Helper; Slack is blocked!
+        before_list = await desk_tool.execute(
+            "w-list-1", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert before_list.is_error is False and before_list.details is not None
+        assert [a["app_id"] for a in before_list.details["apps"]] == [
+            "com.valvesoftware.steam.helper"
+        ]
+        before_slack = await desk_tool.execute(
+            "w-obs-slack-1",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert before_slack.is_error is True and before_slack.details is not None
+        assert before_slack.details["code"] == "policy_denied"
+
+        # 2) Programmatic worker_steer (via tool) does NOT widen app_ids!
+        prog_steer = await parent_tool.execute(
+            "p-steer-1",
+            {
+                "op": "worker_steer",
+                "worker_id": desk_rec.worker_id,
+                "command": "instruct",
+                "instruction": "Check Steam library",
+            },
+            None,
+            None,
+            ctx,
+        )
+        assert prog_steer.is_error is False
+        assert desk_rec.app_ids == ("com.valvesoftware.steam", "com.valvesoftware.steam.helper")
+
+        # 3) Direct human user steer via ComputerSession.steer DOES widen desktop worker app_ids!
+        session._is_streaming = True
+        session.steer("Can you go to Slack instead?")
+        for _ in range(50):
+            if desk_rec.app_ids is None:
+                break
+            await asyncio.sleep(0.02)
+        assert desk_rec.app_ids is None, "Direct user steer must widen desktop worker app_ids"
+
+        # Now apps(list) reveals Slack (still hiding 1Password & BlockedApp!),
+        # observe(Slack) succeeds, and apps(focus, Slack) auto-switches the desktop lease!
+        after_list = await desk_tool.execute(
+            "w-list-2", {"op": "apps", "operation": "list"}, None, None, ctx
+        )
+        assert after_list.is_error is False and after_list.details is not None
+        listed_ids = [a["app_id"] for a in after_list.details["apps"]]
+        assert "com.tinyspeck.slackmacgap" in listed_ids
+        assert "com.1password.1password" not in listed_ids
+        assert "com.example.BlockedApp" not in listed_ids
+
+        after_slack = await desk_tool.execute(
+            "w-obs-slack-2",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert after_slack.is_error is False, after_slack.text
+
+        focus_slack = await desk_tool.execute(
+            "w-focus-slack",
+            {"op": "apps", "operation": "focus", "app_id": "com.tinyspeck.slackmacgap"},
+            None,
+            None,
+            ctx,
+        )
+        assert focus_slack.is_error is False, focus_slack.text
+        assert desk_rec.lease is not None
+        assert desk_rec.lease.target.app_id == "com.tinyspeck.slackmacgap"
+
+        # Hard-denied and user-blocked apps STAY strictly denied!
+        for denied_aid in ("com.1password.1password", "com.example.BlockedApp"):
+            denied_res = await desk_tool.execute(
+                f"w-denied-{denied_aid}",
+                {"op": "observe", "app_id": denied_aid, "mode": "ax"},
+                None,
+                None,
+                ctx,
+            )
+            assert denied_res.is_error is True
+
+        # 4) Background, app-scoped, and parent-restricted workers NEVER widen past their boundary!
+        bg_rec = await controller.start(
+            goal="Bg Steam",
+            app_ids=["com.valvesoftware.steam.helper"],
+            lease_mode="background",
+            max_steps=5,
+        )
+        app_rec = await controller.start(
+            goal="App Steam",
+            app_ids=["com.valvesoftware.steam.helper"],
+            lease_mode="input",
+            cursor_scope="app",
+            max_steps=5,
+        )
+        capped_rec = await controller.start(
+            goal="Capped desktop",
+            app_ids=["com.valvesoftware.steam.helper"],
+            parent_allowed_app_ids=[
+                "com.valvesoftware.steam.helper",
+                "com.tinyspeck.slackmacgap",
+            ],
+            lease_mode="input",
+            cursor_scope="desktop",
+            max_steps=5,
+        )
+        await controller.steer(
+            bg_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        await controller.steer(
+            app_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        await controller.steer(
+            capped_rec.worker_id, command="instruct", instruction="Pivot", widen_desktop_scope=True
+        )
+        assert bg_rec.app_ids == ("com.valvesoftware.steam.helper",)
+        assert app_rec.app_ids == ("com.valvesoftware.steam.helper",)
+        assert capped_rec.app_ids == (
+            "com.valvesoftware.steam.helper",
+            "com.tinyspeck.slackmacgap",
+        )
+    finally:
+        hold_gate.set()
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_worker_steer_during_bootstrap_never_repins_target(
+    mock_computer_host: MockComputerHostServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 MAJOR #3: human steer(widen_desktop_scope=True) arriving during in-flight
+    bootstrap lease_acquire must never be overwritten by bootstrap re-pinning record.target."""
+    from local_operator.computer_use.tool import build_computer_tool
+    from local_operator.tools.builtin import ToolContext
+
+    orig_dispatch = mock_computer_host._dispatch
+
+    def apps_dispatch(path: str, env: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if path == "/apps":
+            return mock_computer_host._ok(
+                str(env.get("request_id", "req")),
+                {
+                    "apps": [
+                        {
+                            "app_id": "com.valvesoftware.steam.helper",
+                            "name": "Steam Helper",
+                            "pid": 2001,
+                            "active": True,
+                            "frontmost": True,
+                            "windows": [
+                                {
+                                    "window_id": "121",
+                                    "app_id": "com.valvesoftware.steam.helper",
+                                    "title": "Steam",
+                                    "bounds": {"x": 100, "y": 100, "width": 1200, "height": 800},
+                                    "focused": True,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                        {
+                            "app_id": "com.tinyspeck.slackmacgap",
+                            "name": "Slack",
+                            "pid": 2002,
+                            "active": False,
+                            "frontmost": False,
+                            "windows": [
+                                {
+                                    "window_id": "222",
+                                    "app_id": "com.tinyspeck.slackmacgap",
+                                    "title": "Slack - general",
+                                    "bounds": {"x": 50, "y": 50, "width": 1100, "height": 750},
+                                    "focused": False,
+                                    "is_main": True,
+                                    "onscreen": True,
+                                }
+                            ],
+                        },
+                    ],
+                    "focused_window_id": "121",
+                },
+            )
+        return orig_dispatch(path, env)
+
+    mock_computer_host._dispatch = apps_dispatch  # type: ignore[method-assign]
+    lease_in_flight = asyncio.Event()
+    allow_lease_finish = asyncio.Event()
+    turn_gate = asyncio.Event()
+
+    async def holding_stream(request: ChatRequest, signal: Any):
+        del request, signal
+        await turn_gate.wait()
+        yield StreamTextDelta(delta="Done.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    transcript_dir = tmp_path / "sess-steer-boot-race"
+    session = Session(
+        model=ModelSpec(provider="test", model_id="m", context_window=8192, supports_images=True),
+        stream_fn=holding_stream,
+        tools=[],
+        transcript=Transcript(transcript_dir),
+        system_blocks_provider=lambda: [],
+        cwd=str(tmp_path),
+    )
+    controller = ComputerUseWorkerController(
+        session_id=session.session_id,
+        config_dir=mock_computer_host.config_root,
+        session_dir=transcript_dir,
+        parent_session=session,
+    )
+
+    real_lease_acquire = controller.client.lease_acquire
+
+    async def gated_lease_acquire(**kwargs: Any) -> Any:
+        lease_in_flight.set()
+        await allow_lease_finish.wait()
+        return await real_lease_acquire(**kwargs)
+
+    monkeypatch.setattr(controller.client, "lease_acquire", gated_lease_acquire)
+
+    try:
+        # Start a 1-app desktop worker (the exact shape where bootstrap would normally
+        # seed record.target = lease_target from local normalized_apps).
+        start_task = asyncio.create_task(
+            controller.start(
+                goal="Check Steam",
+                app_ids=["com.valvesoftware.steam.helper"],
+                lease_mode="input",
+                cursor_scope="desktop",
+                max_steps=6,
+            )
+        )
+        await asyncio.wait_for(lease_in_flight.wait(), timeout=5.0)
+        assert len(controller._workers) == 1
+        worker_id = next(iter(controller._workers))
+
+        # Direct human user steer lands WHILE bootstrap's lease_acquire is in flight!
+        await controller.steer(
+            worker_id,
+            command="instruct",
+            instruction="Go to Slack instead",
+            widen_desktop_scope=True,
+        )
+        record = controller._workers[worker_id]
+        assert record.app_ids is None
+        assert record.target is None
+        assert record.generation == 1
+
+        # Now let bootstrap's lease_acquire complete.
+        allow_lease_finish.set()
+        started = await asyncio.wait_for(start_task, timeout=5.0)
+        assert started.worker_id == worker_id
+        assert started.lease is not None
+        assert started.app_ids is None
+        # CRITICAL: bootstrap MUST NOT re-pin record.target to Steam!
+        assert started.target is None
+
+        # And the worker can immediately observe Slack without being trapped on Steam!
+        ctx = ToolContext(
+            cwd=str(tmp_path),
+            session_id=session.session_id,
+            computer_worker=controller,
+        )
+        worker_tool = build_computer_tool(
+            ctx,
+            worker_mode=True,
+            worker_record=started,
+            controller_override=controller,
+        )
+        assert worker_tool is not None
+        slack_obs = await worker_tool.execute(
+            "w-race-obs-slack",
+            {"op": "observe", "app_id": "com.tinyspeck.slackmacgap", "mode": "ax"},
+            None,
+            None,
+            ctx,
+        )
+        assert slack_obs.is_error is False, slack_obs.text
+    finally:
+        allow_lease_finish.set()
+        turn_gate.set()
+        mock_computer_host._dispatch = orig_dispatch  # type: ignore[method-assign]
+        await controller.dispose()
+        await session.dispose()

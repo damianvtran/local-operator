@@ -1126,10 +1126,26 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
             )
         return msgs
 
-    # 1) Short 4-step visual run (< min_total=5): text receipts stay intact while images 1 & 2
-    #    are replaced with compact frame_id stubs, leaving strictly 2 live ImageContent blocks!
+    # 1) Default epoch-strided compaction (fold_stride=4, image_stride=4):
+    #    Short 4-step visual run stays within the stride window (0 cache-busting mutations),
+    #    while eager image_stride=1 keeps strictly 2 live ImageContent blocks.
     short_msgs = _build_visual_history(4)
-    shaped_4, count_4 = compact_worker_observations(short_msgs)
+    shaped_4_strided, count_4_strided = compact_worker_observations(short_msgs)
+    assert count_4_strided == 0
+    assert (
+        len(
+            [
+                b
+                for m in shaped_4_strided
+                if m.role == "tool"
+                for b in m.content
+                if isinstance(b, ImageContent)
+            ]
+        )
+        == 4
+    )
+
+    shaped_4, count_4 = compact_worker_observations(short_msgs, fold_stride=1, image_stride=1)
     assert count_4 == 2
     live_images_4 = [
         b for m in shaped_4 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
@@ -1142,14 +1158,33 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
     assert any(isinstance(b, ImageContent) for b in by_id_4["t-3"].content)
     assert any(isinstance(b, ImageContent) for b in by_id_4["t-4"].content)
 
-    # 2) Long 20-step visual run: O(1) vision tokens (<= 2 live screenshots total!).
+    # 2) Long 20-step & 520-step visual runs: strictly O(1) vision tokens
+    #    (<= max_screenshots + image_stride - 1 = 5 live screenshots total!)
+    #    AND byte-for-byte prefix stability across consecutive turns inside each stride epoch!
     long_msgs = _build_visual_history(20)
     shaped_20, count_20 = compact_worker_observations(long_msgs)
-    assert count_20 == 18
+    assert count_20 == 16  # ((20 - 2) // 4) * 4 = 16 folded cleanly
     live_images_20 = [
         b for m in shaped_20 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
     ]
-    assert len(live_images_20) == 2
+    assert len(live_images_20) <= 5
+    assert len(live_images_20) == 4
+    # Prefix stability across consecutive turns 6 -> 7 -> 8 -> 9 (same fold epoch = 4):
+    # Slice one growing message stream so shared prefix messages keep their original IDs.
+    stream_msgs = _build_visual_history(9)
+    prev_shaped, _ = compact_worker_observations(stream_msgs[: 1 + 2 * 6])
+    for n in (7, 8, 9):
+        cur_shaped, _ = compact_worker_observations(stream_msgs[: 1 + 2 * n])
+        assert [m.model_dump() for m in cur_shaped[: len(prev_shaped)]] == [
+            m.model_dump() for m in prev_shaped
+        ], f"Prompt prefix mutated between turn {n - 1} and turn {n} inside stride epoch!"
+        prev_shaped = cur_shaped
+    # 520-frame gameplay sequence stays strictly O(1) bounded in live screenshots:
+    shaped_520, _ = compact_worker_observations(_build_visual_history(520))
+    live_images_520 = [
+        b for m in shaped_520 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
+    ]
+    assert len(live_images_520) <= 5
     # Deterministic on repeated calls & original messages never mutated.
     shaped_20_again, _ = compact_worker_observations(long_msgs)
     assert [m.model_dump() for m in shaped_20] == [m.model_dump() for m in shaped_20_again]
@@ -1157,15 +1192,15 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
     assert orig_imgs == 20
 
     # 3) Signed-thinking prefix boundary is never mutated.
-    signed_msgs = _build_visual_history(6, include_signed_prefix=True)
+    signed_msgs = _build_visual_history(7, include_signed_prefix=True)
     shaped_signed, _ = compact_worker_observations(signed_msgs)
     by_id_signed = {m.id: m for m in shaped_signed}
     # t-1 is before signed assistant a-2, so its ImageContent stays untouched.
     assert any(isinstance(b, ImageContent) for b in by_id_signed["t-1"].content)
-    # Post-signed tool messages t-2..t-6 (5 messages) keep only t-5 and t-6 images live.
+    # Post-signed tool messages t-2..t-7 (6 messages -> fold 4) keep only t-6 and t-7 images live.
     post_signed_imgs = [
         b
-        for i in range(2, 7)
+        for i in range(2, 8)
         for b in by_id_signed[f"t-{i}"].content
         if isinstance(b, ImageContent)
     ]
@@ -2104,7 +2139,7 @@ def test_wait_until_rejects_bool_timeout_ms_and_unpaired_action_compaction() -> 
                 ],
             )
         )
-    shaped, count = compact_worker_observations(unpaired_msgs)
+    shaped, count = compact_worker_observations(unpaired_msgs, fold_stride=1, image_stride=1)
     assert count == 2
     live_imgs = [
         b for m in shaped if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
@@ -2113,3 +2148,50 @@ def test_wait_until_rejects_bool_timeout_ms_and_unpaired_action_compaction() -> 
     by_id = {m.id: m for m in shaped}
     assert "[earlier screenshot frame_id=f_1 omitted to save tokens]" in by_id["unpaired-t-1"].text
     assert "[earlier screenshot frame_id=f_2 omitted to save tokens]" in by_id["unpaired-t-2"].text
+
+    # Default epoch-strided screenshot stripping: 6 unpaired visual messages (> 2 + 4 - 1 = 5)
+    # strips images 1..4 in one batch (leaving 2 live) and stays byte-identical on turn 7!
+    six_unpaired = list(unpaired_msgs)
+    for i in (5, 6):
+        six_unpaired.append(
+            Message(
+                id=f"unpaired-t-{i}",
+                role="tool",
+                tool_call_id=f"orphan-call-{i}",
+                content=[
+                    TextContent(
+                        text=(
+                            "Action click succeeded in 3.0ms\n"
+                            f"[screenshot observation_id=obs_{i} frame_id=f_{i}]"
+                        )
+                    ),
+                    ImageContent(data=img_b64, mime_type="image/png"),
+                ],
+            )
+        )
+    shaped_6, count_6 = compact_worker_observations(six_unpaired, min_total=100)
+    assert count_6 == 4
+    live_6 = [
+        b for m in shaped_6 if m.role == "tool" for b in m.content if isinstance(b, ImageContent)
+    ]
+    assert len(live_6) == 2
+    seven_unpaired = [
+        *six_unpaired,
+        Message(
+            id="unpaired-t-7",
+            role="tool",
+            tool_call_id="orphan-call-7",
+            content=[
+                TextContent(
+                    text=(
+                        "Action click succeeded in 3.0ms\n"
+                        "[screenshot observation_id=obs_7 frame_id=f_7]"
+                    )
+                ),
+                ImageContent(data=img_b64, mime_type="image/png"),
+            ],
+        ),
+    ]
+    shaped_7, count_7 = compact_worker_observations(seven_unpaired, min_total=100)
+    assert count_7 == 4
+    assert [m.model_dump() for m in shaped_7[: len(shaped_6)]] == [m.model_dump() for m in shaped_6]

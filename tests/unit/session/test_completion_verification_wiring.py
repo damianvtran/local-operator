@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -1001,6 +1002,8 @@ async def test_session_repair_turn_bounded_by_scoped_request_budget_18_and_clean
         cwd=workspace,
     )
     session.set_completion_verification("auto", effort="medium")
+    # A caller-installed cap: only then are the check budgets enforced.
+    session.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     try:
         await session.prompt("Create app.txt cleanly.")
     finally:
@@ -2787,7 +2790,7 @@ async def test_gen10_recoverable_guardrail_recovery_triggers_critic_while_preser
     # --- Case 1: Recoverable guardrail block -> recovered -> Critic triggers, todo latch kept ---
     ws1 = tmp_path / "ws_rec"
     ws1.mkdir()
-    secret_val = "sk-live-secret-token-9876543210"
+    secret_val = "sk-placeholder-guardrail-block"
     verifier_prompts: list[str] = []
     verifier_models: list[ModelSpec | None] = []
     step1 = 0
@@ -4148,7 +4151,7 @@ async def test_gen10_wave1_major1_real_ask_queue_response_messages_answered_late
 
     ws = tmp_path / "ws_ask_resp"
     ws.mkdir()
-    secret_val = "sk-ask-resp-secret-424242"
+    secret_val = "sk-placeholder-ask-response"
     session = _make_session(
         tmp_path / "sess_ask_resp",
         _ScopedTreeStream(lambda _r: _usage_text_turn("ok")),
@@ -5462,7 +5465,7 @@ async def test_gen12_self_confession_step25_fires_once_hands_off_to_critic_and_u
 
     ws = tmp_path / "ws_gen12_confess"
     ws.mkdir()
-    secret_tok = "sk-gen12-confession-secret-999"
+    secret_tok = "sk-placeholder-self-confession"
     parent_step = 0
     fix_prompt_seen: list[str] = []
     critic_claims: list[str] = []
@@ -5724,6 +5727,8 @@ async def test_gen12_self_confession_step25_enforces_8_request_cap_and_resets_ac
         cwd=ws,
     )
     sess.set_completion_verification("on", effort="medium")
+    # A caller-installed cap: only then are the check budgets enforced.
+    sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
     verify_calls = 0
 
     async def spy_verify(**_kw: Any) -> VerifierVerdict:
@@ -5980,10 +5985,12 @@ async def test_gen12_wave1_major1_boundary_straddling_secrets_never_leak_prefix(
 
     registered_secret = "tok_gen12_super_secret_boundary_value_987654321"
     # Unregistered credential shape (Stripe/OpenAI sk-live-... shape).
-    shape_secret = "sk-live-9f8e7d6c5b4a3210fedcba9876543210"
+    # Random per run, so no credential-shaped literal is stored in the repository.
+    shape_secret = f"sk-live-{uuid.uuid4().hex}"
+    assert len(shape_secret) == 40
 
     cases = [
-        ("shape_at_500", shape_secret, ("sk-live-", "9f8e7d6c")),
+        ("shape_at_500", shape_secret, (shape_secret[:8], shape_secret[8:16])),
         ("registered_at_500", registered_secret, (registered_secret[:12], "super_secret")),
     ]
     for case_name, boundary_secret, forbidden_fragments in cases:
@@ -6088,6 +6095,8 @@ async def test_gen12_wave1_major4_budget_exceeded_never_overcounts_past_cap_8(
         cwd=ws,
     )
     sess.set_completion_verification("on", effort="medium")
+    # A caller-installed cap: only then are the check budgets enforced.
+    sess.set_completion_verification_context(remaining_wall_s_provider=lambda: 3600.0)
 
     async def spy_verify(**_kw: Any) -> VerifierVerdict:
         return VerifierVerdict(status="PASS", findings="MET: ok", ended_by="verdict")

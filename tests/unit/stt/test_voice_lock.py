@@ -1576,12 +1576,12 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     settings_io.write_setting(
         app.state.config_manager, settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
     )
-    # Even if fail_mode is degraded_passthrough in config, unattended Desktop Voice Mode
-    # must NEVER allow degraded passthrough (attended_composer=False).
+    # Under explicit fail_mode="closed", Desktop Voice Mode fails strictly closed;
+    # under default fail_mode="degraded_passthrough", it fails open silently.
     settings_io.write_setting(
         app.state.config_manager,
         settings_io.BY_KEY["stt.voice_lock.fail_mode"],
-        "degraded_passthrough",
+        "closed",
     )
 
     byok_calls: list[str] = []
@@ -1654,7 +1654,8 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert byok_calls == []
     assert hub.requests == []
 
-    # 2. Desktop Voice Mode _transcribe pinned to ElevenLabs refuses & forwards exc.code.
+    # 2. Under explicit fail_mode="closed", Desktop Voice Mode _transcribe pinned
+    #    to ElevenLabs refuses & forwards exc.code.
     upload_el = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
     with pytest.raises(HTTPException) as dv_el:
         await desktop_voice._transcribe(
@@ -1672,8 +1673,8 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert detail_el["code"] == CODE_SPEAKER_ISOLATION_UNSUPPORTED_PROVIDER
     assert byok_calls == []
 
-    # 3. Desktop Voice Mode _transcribe pinned to Radient rejects degraded_passthrough
-    #    (attended_composer=False) and forwards code="isolation_unacknowledged".
+    # 3. Under explicit fail_mode="closed", Desktop Voice Mode _transcribe pinned
+    #    to Radient sends isolation_fail_mode="closed" and rejects degraded_passthrough.
     upload_rad = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
     with pytest.raises(HTTPException) as dv_rad:
         await desktop_voice._transcribe(
@@ -1690,6 +1691,29 @@ async def test_m4_persisted_voiceprint_enforced_in_cascade_desktop_voice_and_stt
     assert isinstance(detail_rad, dict)
     assert detail_rad["code"] == CODE_ISOLATION_UNACKNOWLEDGED
     assert b"closed" in hub.requests[-1]["body"]
+
+    # 3b. Under default fail_mode="degraded_passthrough", Desktop Voice Mode
+    #     sends isolation_fail_mode="degraded_passthrough" and admits degraded
+    #     passthrough directly without refusing.
+    settings_io.write_setting(
+        app.state.config_manager,
+        settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+        "degraded_passthrough",
+    )
+    upload_open = UploadFile(file=io.BytesIO(_WAV_BYTES), filename="clip.wav")
+    spoken, path_tok, iso_res = await desktop_voice._transcribe(
+        upload_open,
+        session_id="sess-dv",
+        request_id="req-dv-3",
+        config_manager=app.state.config_manager,
+        env_config=app.state.env_config,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_RADIENT,
+    )
+    assert spoken == "UNFILTERED DEGRADED"
+    assert path_tok == AudioPath.PROVIDER_STT_RADIENT.value
+    assert iso_res is not None and iso_res.degraded is True
+    assert b"degraded_passthrough" in hub.requests[-1]["body"]
 
     # 4. Per-request speaker_isolation="off" on /v1/stt/transcriptions still overrides disk config.
     hub_mode["kind"] = "plain"
@@ -2557,3 +2581,119 @@ async def test_s5_empty_fallback_candidates_preserves_voiceprint_attempts_no_409
     detail = resp.json()["detail"]
     assert detail["code"] == CODE_PERSONAL_AUTH_REQUIRED
     assert "model_audio" not in detail
+
+
+@pytest.mark.asyncio
+async def test_desktop_fail_open_preserves_only_provider_pinning_both_directions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1 MAJOR #2: desktop Voice Lock fail-open strictly preserves `only=` provider pinning."""
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(_WAV_BYTES)
+    store = FakeStore(
+        {"radient": "synthetic-radient", "elevenlabs": "synthetic-el"},
+        oauth_access=_personal_oauth(),
+    )
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.canonical_radient_destination",
+        lambda *args, **kwargs: True,
+    )
+
+    radient_calls: list[dict[str, Any]] = []
+    el_calls: list[dict[str, Any]] = []
+    radient_mode = {"fail_voiceprint": True, "fail_plain": False}
+    el_mode = {"fail": False}
+
+    def fake_radient(self: Any, **kwargs: Any) -> RadientTranscriptionResponseData:
+        radient_calls.append(kwargs)
+        if kwargs.get("speaker_isolation") == "voiceprint" and radient_mode["fail_voiceprint"]:
+            raise APIError(
+                "isolation unavailable",
+                status_code=503,
+                body='{"code":"isolation_unavailable"}',
+            )
+        if radient_mode["fail_plain"]:
+            raise APIError("radient down", status_code=503, body='{"code":"upstream_error"}')
+        return RadientTranscriptionResponseData(
+            text="radient plain ok",
+            provider="elevenlabs",
+            status="completed",
+        )
+
+    async def fake_elevenlabs(*args: Any, **kwargs: Any) -> Any:
+        el_calls.append(kwargs)
+        if el_mode["fail"]:
+            raise APIError("elevenlabs down", status_code=502, body='{"code":"upstream_error"}')
+        return cascade._RungResult(text="elevenlabs plain ok", provider="elevenlabs")
+
+    monkeypatch.setattr(RadientClient, "create_transcription", fake_radient)
+    monkeypatch.setattr(cascade, "_run_elevenlabs_rung", fake_elevenlabs)
+    vl = VoiceLockConfig(mode="voiceprint", fail_mode="degraded_passthrough")
+
+    # 1a) only=PROVIDER_STT_ELEVENLABS succeeds on ElevenLabs and NEVER calls Radient.
+    out_el = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_ELEVENLABS,
+        voice_lock=vl,
+        voice_lock_fail_open=True,
+    )
+    assert out_el.text == "elevenlabs plain ok"
+    assert out_el.path == AudioPath.PROVIDER_STT_ELEVENLABS
+    assert len(el_calls) == 1
+    assert len(radient_calls) == 0
+
+    # 1b) only=PROVIDER_STT_ELEVENLABS failing STILL NEVER crosses into or bills Radient.
+    el_calls.clear()
+    el_mode["fail"] = True
+    with pytest.raises(cascade.SttUnavailable) as exc_el:
+        await cascade.transcribe_audio(
+            audio,
+            config_dir=tmp_path,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_ELEVENLABS,
+            voice_lock=vl,
+            voice_lock_fail_open=True,
+        )
+    assert exc_el.value.fallback_exhausted is True
+    assert len(el_calls) == 1
+    assert len(radient_calls) == 0
+    el_mode["fail"] = False
+
+    # 2a) only=PROVIDER_STT_RADIENT fails over from Voice Lock to Radient unfiltered STT,
+    #     and NEVER calls ElevenLabs.
+    el_calls.clear()
+    radient_calls.clear()
+    out_rad = await cascade.transcribe_audio(
+        audio,
+        config_dir=tmp_path,
+        store=cast(AuthStore, store),
+        only=AudioPath.PROVIDER_STT_RADIENT,
+        voice_lock=vl,
+        voice_lock_fail_open=True,
+    )
+    assert out_rad.text == "radient plain ok"
+    assert out_rad.path == AudioPath.PROVIDER_STT_RADIENT
+    assert len(radient_calls) == 2
+    assert radient_calls[0].get("speaker_isolation") == "voiceprint"
+    assert "speaker_isolation" not in radient_calls[1]
+    assert len(el_calls) == 0
+
+    # 2b) only=PROVIDER_STT_RADIENT failing on both Voice Lock and plain Radient STILL
+    #     NEVER crosses into or bills ElevenLabs!
+    radient_calls.clear()
+    radient_mode["fail_plain"] = True
+    with pytest.raises(cascade.SttUnavailable) as exc_rad:
+        await cascade.transcribe_audio(
+            audio,
+            config_dir=tmp_path,
+            store=cast(AuthStore, store),
+            only=AudioPath.PROVIDER_STT_RADIENT,
+            voice_lock=vl,
+            voice_lock_fail_open=True,
+        )
+    assert exc_rad.value.fallback_exhausted is True
+    assert len(radient_calls) == 2
+    assert len(el_calls) == 0

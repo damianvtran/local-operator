@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — 已完成",
   "tui.small.goal_panel.judge_absent": "judge: —",
   "tui.small.goal_panel.judge_line": "judge: {words}",
-  "tui.small.goal_panel.judge_run": "第{run}/{cap}次运行",
+  "tui.small.goal_panel.judge_run": "第{run}次运行",
   "tui.small.goal_panel.more_settled_indent": "  ……另有{hidden}项已结束",
   "tui.small.goal_panel.more_settled": "……另有{hidden}项已结束",
   "tui.small.network_panel.relay_checking_indent": "  relay: 正在检查……\n",

@@ -52948,10 +52948,7 @@ class OperatorApp(App[None]):
         chip's lesson: the goal repaints from the stream, never from local UI
         state).
         """
-        from local_operator.session.goal_judge import (
-            MAX_GOAL_CONTINUATIONS,
-            owns_the_session,
-        )
+        from local_operator.session.goal_judge import owns_the_session
 
         panel = self._goal_panel()
         session = self._session
@@ -52982,7 +52979,6 @@ class OperatorApp(App[None]):
             status=getattr(source, "goal_status", "") or "",
             judge=getattr(source, "goal_judge", None),
             history=list(getattr(source, "goal_history", []) or []),
-            cap=MAX_GOAL_CONTINUATIONS,
             actions=owns_the_session(session),
             history_truncated=bool(getattr(state, "goal_history_truncated", False)),
         )
@@ -53607,7 +53603,7 @@ class OperatorApp(App[None]):
     def _goal_judge_driver(self, session: Any, source: SessionInteraction) -> Any:
         """The standing goal's judge for THIS terminal — the runtime's sibling.
 
-        The POLICY (the continuation cap, the failure breaker, the staleness
+        The POLICY (when to continue, the failure breaker, the staleness
         guard, when a verdict is re-judged) lives in
         `session.goal_judge.GoalJudge`, the same object the runtime drives: what
         is TUI-local here is only the three things that differ by host — how a

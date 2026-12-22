@@ -71,7 +71,7 @@
   "tui.small.goal_panel.done_suffix": "  — مکمل",
   "tui.small.goal_panel.judge_absent": "جج: —",
   "tui.small.goal_panel.judge_line": "جج: {words}",
-  "tui.small.goal_panel.judge_run": "رن {run}/{cap}",
+  "tui.small.goal_panel.judge_run": "رن {run}",
   "tui.small.goal_panel.more_settled_indent": "  … {hidden} مزید طے شدہ",
   "tui.small.goal_panel.more_settled": "… {hidden} مزید طے شدہ",
   "tui.small.network_panel.relay_checking_indent": "  ریلے: جانچ ہو رہی ہے…\n",

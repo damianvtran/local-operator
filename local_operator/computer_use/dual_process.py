@@ -483,12 +483,11 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(False, "text_entry_forbidden")
     if decision.action_kind not in REFLEX_SAFE_ACTIONS or decision.action_kind == "hud_answer":
         return SafetyVerdict(False, f"action_not_allowed:{decision.action_kind}")
-    if has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
-        return SafetyVerdict(False, "unsafe_utterance_token")
-    if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
-        return SafetyVerdict(False, "low_confidence")
 
-    # Always verify policy store integrity unconditionally (fail closed on corrupt policy).
+    # Always verify policy store integrity and frontmost/target hard-deny &
+    # blocklist rules BEFORE utterance token heuristics so hard-denied apps
+    # (e.g. "Open Keychain Access") and user-blocked apps (e.g. "Open Slack")
+    # always report their true policy refusal rather than unsafe_utterance_token.
     try:
         policy_store.list_blocked_apps()
     except PolicyError:
@@ -553,6 +552,11 @@ async def evaluate_reflex_safety(
         if not verdict.allowed:
             reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
+
+    if has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
+        return SafetyVerdict(False, "unsafe_utterance_token")
+    if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
+        return SafetyVerdict(False, "low_confidence")
 
     if decision.action_kind == "scroll":
         if decision.scroll_dx == 0 and decision.scroll_dy == 0:
@@ -1560,6 +1564,15 @@ class TurnActionLedger:
                     parts.append(f"worker_id={item.worker_id}")
                 if item.error:
                     parts.append(f"reason={item.error}")
+                if (
+                    item.route == "native_app"
+                    and item.status == "failed"
+                    and item.action_kind in ("open_app", "focus_app")
+                ):
+                    parts.append(
+                        "(direct launch did not focus the app; open it via Dock click, "
+                        "Spotlight ⌘Space, or Finder)"
+                    )
                 lines.append(" ".join(parts))
 
         if controller is not None:
@@ -1783,11 +1796,21 @@ async def execute_safe_reflex_action(
     details = result.details or {}
     if result.is_error:
         # Never copy arbitrary host messages or diagnostics into the ledger.
-        try:
-            code = ErrorCode(details.get("code")).value
-        except ValueError:
-            code = "tool_refused"
-        return False, None, code
+        # Preserve harness-level refusals (guardrail block, approval denial,
+        # disabled tool -> no host error code) as "tool_refused", while mapping
+        # companion error codes (including legacy/JSON-RPC aliases like
+        # "invalid_params") to structured ErrorCode values so operational
+        # launch misses are never misclassified as policy/tool refusals.
+        raw_code = details.get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            norm_code = raw_code.strip().lower()
+            if norm_code in ("invalid_params", "invalid_arguments", "bad_request"):
+                return False, None, ErrorCode.INVALID_REQUEST.value
+            try:
+                return False, None, ErrorCode(norm_code).value
+            except ValueError:
+                return False, None, ErrorCode.ACTION_FAILED.value
+        return False, None, "tool_refused"
     if args["op"] == "apps":
         # A successful launch/activation RPC isn't proof of the visible outcome.
         # A newly launched app may have no window, so verify the app, not a title.

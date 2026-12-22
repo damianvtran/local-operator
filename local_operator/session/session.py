@@ -130,6 +130,7 @@ from local_operator.harness.loop import (
     AgentLoop,
     LoopContext,
     _materialize_asides,
+    is_executed_work,
 )
 
 # The custom-message markers this session journals, renders and allow-lists,
@@ -179,7 +180,10 @@ from local_operator.harness.render import (
     _is_todo_reminder,
 )
 from local_operator.harness.replay_bound import bound_replay_payloads
-from local_operator.harness.request_admission import RequestAdmission
+from local_operator.harness.request_admission import (
+    RequestAdmission,
+    ScopedRequestBudget,
+)
 from local_operator.harness.rows import is_harness_injection
 from local_operator.harness.subagent import (
     TeamLaunchError,
@@ -1097,7 +1101,7 @@ def _git_repo_head_and_turn_committed_paths(
 
 def _scoped_budget_hit(budget: Any) -> bool:
     """Return True when a ScopedRequestBudget reached its cap or handoff refusal limit."""
-    if budget is None:
+    if budget is None or not getattr(budget, "enforced", True):
         return False
     if bool(getattr(budget, "exhausted", False)):
         return True
@@ -2051,9 +2055,11 @@ ATTENTION_BANNER_STAMP_CEILING_S: float = 1.0
 #: with host load, the graph does not). One literal, two spellings.
 _CONTINUATION_PROMPT = _chrome_prompts.CONTINUATION_AFTER_COMPACTION
 
-#: Cap on auto-continuation turns within one user turn
-#: MAX_PAUSED_TURN_CONTINUATIONS): a compaction pass that keeps clearing the
-#: recovery band must not re-prompt forever.
+#: Cap on CONSECUTIVE post-compaction resumes that execute no tool call (the same
+#: rule as ``LoopConfig.max_paused_turn_continuations``): a compaction pass that
+#: keeps clearing the recovery band must not re-prompt forever, but a user turn
+#: that works between resumes is not a runaway. Compaction in the middle of a run
+#: never comes through here; only a reply cut at the output limit owes a resume.
 _MAX_CONTINUATIONS = 8
 
 #: How many turns may be dropped as born-pre-aborted before the session says so
@@ -8011,6 +8017,9 @@ class Session:
         self._project_sync_checked_turn: bool = False
         self._turn_tool_args: dict[str, dict[str, Any]] = {}
         self._turn_work_signals: int = 0
+        # Whether the current post-compaction resume executed a tool call. Owned by
+        # ``_drain_continuation``, its only reader, which clears it per resume.
+        self._resume_executed_work: bool = False
         self._turn_todos_completed: list[str] = []
         self._turn_project_written_since_work: bool = False
         self._turn_milestone_completed_bare: bool = False
@@ -22862,6 +22871,42 @@ class Session:
 
         return uninstall
 
+    def _run_explicitly_capped(self) -> bool:
+        """Whether this run's caller installed its own spend or wall-clock cap."""
+        if (
+            self._completion_remaining_wall_s_provider is not None
+            or self._completion_remaining_usd_provider is not None
+        ):
+            return True
+        # Test for the policy itself: ``_installed_request_admission_owner``
+        # reads ``policy.__self__``, so it reports a plain-function policy as None.
+        root = getattr(self._stream_fn, "_observation_root", None) or self._stream_fn
+        return getattr(root, "_request_admission", None) is not None
+
+    def _install_completion_check_budget(
+        self, max_requests: int, *, scope: str
+    ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
+        """Install one automatic completion check's request budget on the live turn.
+
+        WHY ENFORCEMENT IS CONDITIONAL. These checks run by default at the end of
+        every ordinary workspace turn and share that turn with the real work: the
+        model may keep going for hours after the check's prompt. A check may
+        prompt more work, but must never cap an uncapped turn, or the session
+        starts refusing the user's own tool calls a handful of requests later.
+        So the budget is enforced only when the caller explicitly capped the run
+        (e.g. a benchmark worker with a deadline or spend limit, which must keep
+        a check from eating the remaining allowance). Otherwise it only counts.
+
+        Without the cap, each check's once-per-turn latch is what prevents a
+        nudge loop, so callers must set that latch before calling this.
+        """
+        budget = ScopedRequestBudget(
+            max_requests,
+            scope=scope,
+            enforced=self._run_explicitly_capped(),
+        )
+        return budget, self.install_scoped_request_budget(budget)
+
     def _active_scoped_tool_gate(
         self,
         tool_name: str = "",
@@ -32500,6 +32545,8 @@ class Session:
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
                         self._turn_executed_tool_calls += 1
+                    if is_executed_work(event.result):
+                        self._resume_executed_work = True
                     if event.tool_name == "todo":
                         self._turn_todo_calls += 1
                         self._session_todo_calls += 1
@@ -33402,9 +33449,9 @@ class Session:
 
     async def _drain_continuation(self) -> None:
         """Run queued auto-continuation prompts (post-compaction resume) as
-        sequential turns inside the same lock hold, capped at
-        ``_MAX_CONTINUATIONS`` — the remainder is dropped with a warning
-        notice so a thrashing recovery band cannot re-prompt forever."""
+        sequential turns inside the same lock hold. After ``_MAX_CONTINUATIONS``
+        in a row that execute no tool call, the remainder is dropped with a
+        warning notice so a thrashing recovery band cannot re-prompt forever."""
         if self._quiet_accepted_generation is not None:
             # Do not consume late work into an owner whose terminal boundary
             # has committed. Ordinary ingress owns the next admission.
@@ -33433,8 +33480,11 @@ class Session:
                 return
             message = self._continuation_queue.pop(0)
             self._reset_owed_reply_run()
+            # Per resume, not per user turn: ``_run_turn`` skips the turn-start
+            # resets, so earlier work would otherwise excuse every later resume.
+            self._resume_executed_work = False
             await self._run_turn([message], opener="continuation")
-            continuations += 1
+            continuations = 0 if self._resume_executed_work else continuations + 1
 
     def _spawn_background(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
         """Route a fire-and-forget coroutine through the session task group
@@ -41057,7 +41107,6 @@ class Session:
             INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
             compute_step225_repair_budget,
         )
-        from local_operator.harness.request_admission import ScopedRequestBudget
 
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
         # error, abort, or yield never re-enters Step 2.25 in this turn.
@@ -41074,11 +41123,10 @@ class Session:
             base_requests=ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS,
             max_requests=INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
         )
-        gate_budget = ScopedRequestBudget(
+        gate_budget, uninstall = self._install_completion_check_budget(
             gate_max_requests,
             scope="artifact-integrity-gate",
         )
-        uninstall = self.install_scoped_request_budget(gate_budget)
         self._turn_integrity_gate_budget = gate_budget
         self._turn_integrity_gate_uninstall = uninstall
         self._turn_in_integrity_gate = True
@@ -41236,8 +41284,6 @@ class Session:
         if not uninspected_paths:
             return []
 
-        from local_operator.harness.request_admission import ScopedRequestBudget
-
         secrets = self._verification_secrets()
         shown_paths = [
             scrub_secrets(path_str, secrets)
@@ -41249,11 +41295,10 @@ class Session:
         self._visual_gate_triggered_count += 1
         self._visual_gate_paths.extend(shown_paths)
 
-        visual_budget = ScopedRequestBudget(
+        visual_budget, uninstall = self._install_completion_check_budget(
             VISUAL_INSPECTION_GATE_MAX_REQUESTS,
             scope="visual-inspection-gate",
         )
-        uninstall = self.install_scoped_request_budget(visual_budget)
         self._turn_visual_gate_budget = visual_budget
         self._turn_visual_gate_uninstall = uninstall
         self._turn_in_visual_gate = True
@@ -41397,8 +41442,6 @@ class Session:
                 seen_real.add(real_key)
                 deliverable_paths.append(rel_norm)
 
-        from local_operator.harness.request_admission import ScopedRequestBudget
-
         secrets = self._verification_secrets()
         shown_paths = [
             scrub_secrets(path_str, secrets)
@@ -41411,11 +41454,10 @@ class Session:
         self._post_mutation_verify_triggered = True
         self._post_mutation_verify_paths.extend(shown_paths)
 
-        verify_budget = ScopedRequestBudget(
+        verify_budget, uninstall = self._install_completion_check_budget(
             POST_MUTATION_VERIFY_GATE_BUDGET_REQUESTS,
             scope="post-mutation-verify-gate",
         )
-        uninstall = self.install_scoped_request_budget(verify_budget)
         self._turn_post_mutation_verify_budget = verify_budget
         self._turn_post_mutation_verify_uninstall = uninstall
         self._turn_in_post_mutation_verify = True
@@ -41505,8 +41547,6 @@ class Session:
         if not snippets:
             return []
 
-        from local_operator.harness.request_admission import ScopedRequestBudget
-
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
         # error, abort, or yield never re-enters Step 2.45 in this turn.
         self._turn_skipped_verification_attempted = True
@@ -41514,11 +41554,10 @@ class Session:
         self._skipped_verification_triggered = True
         self._skipped_verification_snippets.extend(scrubbed_snippets)
 
-        skipped_budget = ScopedRequestBudget(
+        skipped_budget, uninstall = self._install_completion_check_budget(
             SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS,
             scope="skipped-verification-gate",
         )
-        uninstall = self.install_scoped_request_budget(skipped_budget)
         self._turn_skipped_verification_budget = skipped_budget
         self._turn_skipped_verification_uninstall = uninstall
         self._turn_in_skipped_verification = True
@@ -41599,8 +41638,6 @@ class Session:
         if not snippets:
             return []
 
-        from local_operator.harness.request_admission import ScopedRequestBudget
-
         # Latch 1/turn BEFORE installing the scoped budget so any subsequent
         # error, abort, or yield never re-enters Step 2.5 in this turn.
         self._turn_self_confession_fix_attempted = True
@@ -41609,11 +41646,10 @@ class Session:
         self._self_confession_fix_triggered = True
         self._self_confession_fix_snippets.extend(scrubbed_snippets)
 
-        fix_budget = ScopedRequestBudget(
+        fix_budget, uninstall = self._install_completion_check_budget(
             SELF_CONFESSION_FIX_MAX_REQUESTS,
             scope="self-confession-fix",
         )
-        uninstall = self.install_scoped_request_budget(fix_budget)
         self._turn_self_confession_fix_budget = fix_budget
         self._turn_self_confession_fix_uninstall = uninstall
         self._turn_in_self_confession_fix = True
@@ -41637,6 +41673,8 @@ class Session:
         if budget is not None:
             max_reqs = int(getattr(budget, "max_requests", 0) or 0)
             used_reqs = max(int(getattr(budget, "used", 0) or 0), self._turn_warm_verify_requests)
+            if not getattr(budget, "enforced", True):
+                used_reqs = 0  # A counting-only budget never runs down.
             budget_remaining = max(0, max_reqs - used_reqs)
         else:
             budget_remaining = 0
@@ -41752,8 +41790,6 @@ class Session:
         ):
             return []
 
-        from local_operator.harness.request_admission import ScopedRequestBudget
-
         # Hard 1/turn latch BEFORE installing the scoped budget so any later
         # error, abort, or yield never re-enters Step 2.75 in this turn.
         self._turn_warm_verify_ran = True
@@ -41761,11 +41797,10 @@ class Session:
         self._turn_warm_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
         self._turn_warm_verify_nudge_sent = False
 
-        verify_budget = ScopedRequestBudget(
+        verify_budget, uninstall = self._install_completion_check_budget(
             WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS,
             scope="warm-adversarial-verify",
         )
-        uninstall = self.install_scoped_request_budget(verify_budget)
         self._turn_warm_verify_budget = verify_budget
         self._turn_warm_verify_uninstall = uninstall
         self._turn_in_warm_verify = True
@@ -41958,7 +41993,6 @@ class Session:
             base_limits = CRITIC_V5_LIMITS
 
         from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
-        from local_operator.harness.request_admission import ScopedRequestBudget
         from local_operator.harness.verifier_evidence import (
             Modality,
             VerifierEvidence,
@@ -42413,11 +42447,10 @@ class Session:
             self._turn_completion_rounds = COMPLETION_VERIFY_MAX_ROUNDS
             self._turn_completion_recheck_eligible = False
 
-            unverified_budget = ScopedRequestBudget(
+            unverified_budget, uninstall = self._install_completion_check_budget(
                 COMPLETION_UNVERIFIED_MAX_REQUESTS,
                 scope="verifier-unverified",
             )
-            uninstall = self.install_scoped_request_budget(unverified_budget)
             self._turn_completion_repair_budget = unverified_budget
             self._turn_completion_repair_uninstall = uninstall
             self._turn_in_completion_repair = True
@@ -42450,8 +42483,10 @@ class Session:
             COMPLETION_REPAIR_R2_MAX_REQUESTS if is_round_2 else COMPLETION_REPAIR_MAX_REQUESTS
         )
         repair_scope = "verifier-repair-r2" if is_round_2 else "verifier-repair"
-        repair_budget = ScopedRequestBudget(repair_cap, scope=repair_scope)
-        uninstall = self.install_scoped_request_budget(repair_budget)
+        repair_budget, uninstall = self._install_completion_check_budget(
+            repair_cap,
+            scope=repair_scope,
+        )
         self._turn_completion_repair_budget = repair_budget
         self._turn_completion_repair_uninstall = uninstall
         self._turn_in_completion_repair = True

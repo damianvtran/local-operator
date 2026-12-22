@@ -207,17 +207,17 @@ class ComputerParams(BaseModel):
     # Target / apps fields
     operation: AppsOperation | None = Field(
         default=None,
-        description="apps: list, focus, launch, move, resize, minimize, zoom, or close.",
+        description="App/window sub-op (apps).",
     )
     app_id: str | None = Field(
         default=None,
         description="Target app bundle/process id.",
     )
     window_id: str | None = Field(default=None, description="Window id within app_id.")
-    x: int | None = Field(default=None, description="Window x coordinate (apps move).")
-    y: int | None = Field(default=None, description="Window y coordinate (apps move).")
-    width: int | None = Field(default=None, gt=0, description="Window width px (apps resize).")
-    height: int | None = Field(default=None, gt=0, description="Window height px (apps resize).")
+    x: int | None = Field(default=None, description="Window x (apps move).")
+    y: int | None = Field(default=None, description="Window y (apps move).")
+    width: int | None = Field(default=None, gt=0, description="Width px (apps resize).")
+    height: int | None = Field(default=None, gt=0, description="Height px (apps resize).")
     # Observe / lease fields
     mode: str | None = Field(
         default=None,
@@ -249,12 +249,10 @@ class ComputerParams(BaseModel):
     wait_ms: int | None = Field(
         default=None, ge=0, le=30_000, description="Long-poll wait ms (stream_frames)."
     )
-    include_ocr: bool | None = Field(
-        default=None, description="Include on-device Vision OCR text boxes (observe)."
-    )
+    include_ocr: bool | None = Field(default=None, description="Add Vision OCR boxes (observe).")
     lease_mode: LeaseMode | None = Field(
         default=None,
-        description="Lease/worker mode: background, input, or stream.",
+        description="Lease/worker mode.",
     )
     capture_stream: dict[str, Any] | None = Field(
         default=None,
@@ -279,11 +277,11 @@ class ComputerParams(BaseModel):
     )
     return_diff: bool = Field(
         default=False,
-        description="Include post-action AX diff (act/batch).",
+        description="Post-action AX diff (act/batch).",
     )
     return_screenshot: bool = Field(
         default=False,
-        description="Include post-action screenshot inline (act/batch).",
+        description="Inline post-action screenshot (act/batch).",
     )
     # Permissions guide
     permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
@@ -303,6 +301,12 @@ class ComputerParams(BaseModel):
     to_step: int | None = Field(default=None, ge=0, description="Trajectory end step.")
     tail: int | None = Field(default=None, ge=1, le=500, description="Last N trajectory events.")
     after_seq: int | None = Field(default=None, ge=0, description="Events with seq > after_seq.")
+    wait_s: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=30.0,
+        description="Wait up to N s for state/step change (worker_status).",
+    )
     command: Literal["instruct", "pause", "resume", "cancel"] | None = Field(
         default=None, description="Steer command (worker_steer)."
     )
@@ -348,19 +352,19 @@ class ComputerParams(BaseModel):
     )
     scope: RecordScope | None = Field(
         default=None,
-        description="window or display (record_start).",
+        description="Capture scope (record_start).",
     )
     fps: int | None = Field(
         default=None,
         ge=RECORD_MIN_FPS,
         le=RECORD_MAX_FPS,
-        description="Target fps 5-60, default 30 (record_start).",
+        description="FPS 5-60, default 30 (record_start).",
     )
     max_width: int | None = Field(
         default=None,
         ge=RECORD_MIN_WIDTH,
         le=RECORD_MAX_WIDTH,
-        description="Max even width 480-3840, default 1920 (record_start).",
+        description="Max width 480-3840, default 1920 (record_start).",
     )
     show_cursor: bool | None = Field(
         default=None,
@@ -370,7 +374,7 @@ class ComputerParams(BaseModel):
         default=None,
         ge=RECORD_MIN_TIMEOUT_S,
         le=RECORD_MAX_TIMEOUT_S,
-        description="Auto-stop ceiling s, 1-600, default 300 (record_start).",
+        description="Auto-stop s 1-600, default 300 (record_start).",
     )
     max_bytes: int | None = Field(
         default=None,
@@ -380,7 +384,7 @@ class ComputerParams(BaseModel):
     )
     record_events: bool | None = Field(
         default=None,
-        description="Write .events.jsonl timeline, default true (record_start).",
+        description="Write events log, default true (record_start).",
     )
     recording_id: str | None = Field(
         default=None,
@@ -388,14 +392,24 @@ class ComputerParams(BaseModel):
     )
 
     @field_validator(
-        "fps", "max_width", "timeout_s", "max_bytes", "x", "y", "width", "height", mode="before"
+        "fps",
+        "max_width",
+        "timeout_s",
+        "max_bytes",
+        "x",
+        "y",
+        "width",
+        "height",
+        "wait_s",
+        mode="before",
     )
     @classmethod
     def _reject_bool_recording_ints(cls, value: Any) -> Any:
-        # Pydantic v2 coerces bool to int (True -> 1) on non-strict int fields;
-        # reject booleans before coercion so timeout_s=True never silently becomes 1.
+        # Pydantic v2 coerces bool to int/float (True -> 1 / 1.0) on non-strict
+        # numeric fields; reject booleans before coercion so wait_s=True or
+        # timeout_s=True never silently becomes 1.
         if isinstance(value, bool):
-            raise ValueError("must be an integer, not a boolean")
+            raise ValueError("must be numeric, not a boolean")
         return value
 
 
@@ -436,6 +450,64 @@ def _describe_computer_approval(args: Mapping[str, Any], cwd: str = "") -> str:
         dest = str(args.get("path") or "").strip()
         return f"computer record_start ({target})" + (f" -> {dest}" if dest else "")
     return f"computer {op}" + (f" ({app_id})" if app_id else "")
+
+
+_SPARSE_AX_CONTAINER_ROLES: frozenset[str] = frozenset(
+    {
+        "axapplication",
+        "axwindow",
+        "axgroup",
+        "axscrollarea",
+        "axsplitgroup",
+        "axunknown",
+        "axpane",
+        "axsheet",
+        "axcanvas",
+        "application",
+        "window",
+        "group",
+        "pane",
+    }
+)
+_SPARSE_AX_ACTIONABLE_OPS: frozenset[str] = frozenset(
+    {
+        "press",
+        "axpress",
+        "set_value",
+        "confirm",
+        "axconfirm",
+        "pick",
+        "axpick",
+        "show_menu",
+        "axshowmenu",
+        "increment",
+        "axincrement",
+        "decrement",
+        "axdecrement",
+    }
+)
+
+
+def is_sparse_ax_tree(tree: Tree | None) -> bool:
+    """Return True when an AX tree is too sparse to drive UI without visual grounding.
+
+    GPU/custom-rendered apps (CapCut, games, canvases) often expose only the
+    bare root window (<=1 container node) or 2-3 container nodes with zero
+    actionable child controls. Compact native trees that already expose an
+    explicit actionable non-container control (e.g. ``AXButton`` with ``press``
+    or ``AXPress``) stay pure Tier-0 AX without extra Screen Recording overhead.
+    """
+    if tree is None or len(tree.nodes) == 0:
+        return True
+    if len(tree.nodes) > 3:
+        return False
+    for node in tree.nodes:
+        role = (node.role or "").strip().lower()
+        if role not in _SPARSE_AX_CONTAINER_ROLES and any(
+            (op or "").strip().lower() in _SPARSE_AX_ACTIONABLE_OPS for op in (node.actions or ())
+        ):
+            return False
+    return True
 
 
 def format_ax_tree(tree: Tree, *, max_lines: int = 120) -> str:
@@ -839,7 +911,10 @@ def _extract_missing_permissions(
     single = exc_details.get("permission")
     if isinstance(single, str) and single.strip():
         return [single.strip()]
-    if params.op == "observe" and params.mode in ("window_screenshot", "screenshot", "ocr"):
+    if params.op == "observe" and (
+        params.mode in ("window_screenshot", "screenshot", "ocr")
+        or (params.mode is None and params.scope == "display" and params.app_id is None)
+    ):
         return ["screen_recording"]
     if params.op in ("ground", "record_start", "record_stop", "record_status"):
         return ["screen_recording"]
@@ -1082,6 +1157,7 @@ class _OpContext:
     lease: ComputerLease | None
     effective_allowed_apps: list[str] | None
     record_event: Callable[..., None]
+    parent_allowed_app_ids: tuple[str, ...] | None = None
 
     @property
     def effective_lease_id(self) -> str | None:
@@ -1101,16 +1177,41 @@ class _OpContext:
         )
         return self.params.cursor_scope or inherited
 
-    def _is_desktop_multiswitch_candidate(self) -> bool:
-        """True when a direct foreground ``input`` lease may switch target seamlessly.
+    def _is_desktop_worker_foreground(self) -> bool:
+        """True when invoked inside an active unpinned foreground desktop input worker.
 
-        Enforces all isolation invariants: never applies to background workers,
-        interrupted sessions, explicit ``lease_id`` calls, ``background`` or
-        ``stream`` leases, or ``app``-scoped leases.
+        Explicitly target-pinned workers (``worker.target is not None``) keep strict
+        target isolation; unpinned ``cursor_scope="desktop"`` input workers (including
+        workers widened by a direct human user steer) may read and auto-switch across
+        allowed apps within ``effective_allowed_apps``.
+        """
+        worker = self.worker_record
+        return (
+            worker is not None
+            and worker.target is None
+            and not self.background
+            and worker.required_mode == "input"
+            and worker.cursor_scope == "desktop"
+            and self.cursor_scope == "desktop"
+            and worker.state in ("starting", "running")
+            and self.params.lease_id is None
+            and self.params.lease_mode not in ("background", "stream")
+        )
+
+    def _is_desktop_multiswitch_candidate(self) -> bool:
+        """True when a foreground ``cursor_scope="desktop"`` input lease may switch target.
+
+        Enforces all isolation invariants: never applies to background or stream
+        leases, ``app``-scoped leases/workers, interrupted/paused/terminal states,
+        or explicit ``lease_id`` calls. Narrowed ``worker.app_ids`` and
+        ``ComputerPolicyStore`` denials remain strictly enforced.
         """
         params = self.params
         lease = self.lease
-        if self.worker_record is not None or self.controller.direct_interrupted:
+        if self.worker_record is None:
+            if self.controller.direct_interrupted:
+                return False
+        elif not self._is_desktop_worker_foreground():
             return False
         if params.lease_id is not None:
             return False
@@ -1145,15 +1246,18 @@ class _OpContext:
     def _is_desktop_cross_target_read(self) -> bool:
         """True when read-only ``observe``/``ground`` may inspect any allowed target.
 
-        Applies ONLY to direct foreground sessions holding a ``cursor_scope="desktop"``
-        ``input`` lease without an explicit ``lease_id``. Preserves strict narrowing
-        for workers, ``background``/``stream`` leases, ``app``-scoped leases,
-        explicit ``app_ids``, tool ``allowed_app_ids``, and ``ComputerPolicyStore``
-        denials.
+        Applies to direct foreground sessions AND foreground ``cursor_scope="desktop"``
+        input workers holding a ``cursor_scope="desktop"`` ``input`` lease without
+        an explicit ``lease_id``. Preserves strict narrowing for ``background``/``stream``
+        leases, ``app``-scoped leases/workers, ``worker.app_ids``, explicit ``app_ids``,
+        tool ``allowed_app_ids``, and ``ComputerPolicyStore`` denials.
         """
         params = self.params
         lease = self.lease
-        if self.worker_record is not None or self.controller.direct_interrupted:
+        if self.worker_record is None:
+            if self.controller.direct_interrupted:
+                return False
+        elif not self._is_desktop_worker_foreground():
             return False
         if params.lease_id is not None:
             return False
@@ -1200,6 +1304,7 @@ class _OpContext:
                 self.worker_record.state = "interrupted"
                 self.worker_record.last_error = code
                 self.worker_record.lease = None
+                self.worker_record.notify_status_change()
             else:
                 self.controller.direct_lease = None
                 self.controller.direct_interrupted = True
@@ -1240,11 +1345,8 @@ class _OpContext:
             return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot substitute a lease id.")
         if worker and params.op == "lease_release" and not lease:
             return _error_result(ErrorCode.LEASE_REQUIRED.value, "No worker lease to release.")
+        can_switch_preacquired_desktop = False
         if params.op == "lease_acquire":
-            if lease or params.lease_id is not None:
-                return _error_result(
-                    ErrorCode.DESKTOP_BUSY.value, "Release the active lease first."
-                )
             # Preserve the legacy mode alias, but never accept conflicting modes.
             if params.mode is not None:
                 if params.mode not in ("input", "stream", "background") or (
@@ -1252,6 +1354,39 @@ class _OpContext:
                 ):
                     return _error_result(ErrorCode.INVALID_REQUEST.value, "Invalid lease mode.")
                 params.lease_mode = params.mode  # type: ignore[assignment]
+            requested_mode = (
+                params.lease_mode or (worker.required_mode if worker else None) or "input"
+            )
+            can_reuse_preacquired = (
+                worker is not None
+                and lease is not None
+                and lease.preacquired
+                and lease.mode == "input"
+                and requested_mode == "input"
+                and params.lease_id is None
+                and params.capture_stream is None
+                and isinstance(params.app_id, str)
+                and bool(params.app_id.strip())
+                and normalize_app_id(params.app_id) == normalize_app_id(lease.target.app_id)
+                and (params.window_id is None or lease.target.window_id == params.window_id)
+            )
+            can_switch_preacquired_desktop = (
+                self._is_desktop_worker_foreground()
+                and lease is not None
+                and lease.preacquired
+                and lease.mode == "input"
+                and lease.cursor_scope == "desktop"
+                and requested_mode == "input"
+                and params.capture_stream is None
+            )
+            if (
+                (lease or params.lease_id is not None)
+                and not can_reuse_preacquired
+                and not can_switch_preacquired_desktop
+            ):
+                return _error_result(
+                    ErrorCode.DESKTOP_BUSY.value, "Release the active lease first."
+                )
         required = lease.mode if lease else worker.required_mode if worker else None
         if required and params.lease_mode and params.lease_mode != required:
             return _error_result(ErrorCode.POLICY_DENIED.value, "Cannot change lease mode.")
@@ -1275,7 +1410,9 @@ class _OpContext:
                     ErrorCode.POLICY_DENIED.value,
                     "No background focus, launch, or window changes.",
                 )
-            if params.op == "observe" and params.mode == "screenshot":
+            if params.op == "observe" and (
+                params.mode == "screenshot" or params.scope == "display"
+            ):
                 return _error_result(ErrorCode.POLICY_DENIED.value, "Use AX or window_screenshot.")
             if params.op in ("act", "batch") and not lease:
                 return _error_result(
@@ -1287,23 +1424,29 @@ class _OpContext:
                     "Background requires window_id; list apps first.",
                 )
         # A parent-specified window also applies before acquisition and after a pause.
-        # Direct foreground input leases with cursor_scope="desktop" may
-        # seamlessly switch apps/windows once the new target passes policy &
-        # guardrails, and direct foreground apps(list) / desktop display
-        # screenshots must not hide running apps or block full-display capture
-        # under the active lease's single target, while preserving explicit
-        # app_ids, tool allowed_app_ids, worker, background, and app-scoped
-        # narrowing.
+        # Foreground input leases with cursor_scope="desktop" (both direct and
+        # desktop-scope workers) may seamlessly switch apps/windows once the new
+        # target passes policy & guardrails, and foreground apps(list) / desktop
+        # display screenshots must not hide running apps or block full-display
+        # capture under the active lease's single target, while preserving
+        # explicit app_ids, tool allowed_app_ids, worker.app_ids, background,
+        # and app-scoped narrowing.
         multiswitch = self._is_desktop_multiswitch_candidate()
         is_desktop_cross_target_read = self._is_desktop_cross_target_read()
+        is_desktop_worker_fg = self._is_desktop_worker_foreground()
         is_direct_foreground_list = (
-            worker is None
+            (worker is None or is_desktop_worker_fg)
             and not self.background
             and params.op == "apps"
             and (params.operation or "list") == "list"
         )
+        display_observe_mode = (
+            params.mode == "screenshot"
+            or (params.mode is None and params.scope == "display")
+            or (params.mode == "ocr" and bool((params.display_id or "").strip()))
+        )
         is_desktop_display_observe = (
-            worker is None
+            (worker is None or (is_desktop_worker_fg and self.effective_allowed_apps is None))
             and not self.background
             and lease is not None
             and lease.mode == "input"
@@ -1312,10 +1455,7 @@ class _OpContext:
             and params.op == "observe"
             and params.app_id is None
             and params.window_id is None
-            and (
-                params.mode == "screenshot"
-                or (params.mode == "ocr" and bool((params.display_id or "").strip()))
-            )
+            and display_observe_mode
         )
         target = lease.target if lease else worker.target if worker else None
         if is_desktop_cross_target_read:
@@ -1331,7 +1471,12 @@ class _OpContext:
                 params.app_id = target.app_id
                 if params.window_id is None and target.window_id is not None:
                     params.window_id = target.window_id
-        elif not multiswitch and not is_direct_foreground_list and not is_desktop_display_observe:
+        elif (
+            not multiswitch
+            and not is_direct_foreground_list
+            and not is_desktop_display_observe
+            and not can_switch_preacquired_desktop
+        ):
             if target and (lease or (worker and worker.app_ids and len(worker.app_ids) == 1)):
                 self.effective_allowed_apps = _effective_allowed_app_ids(
                     self.effective_allowed_apps, [target.app_id]
@@ -1771,6 +1916,132 @@ async def _call_with_reflex_lease(
             raise
 
 
+async def _maybe_auto_switch_worker_desktop_lease(
+    oc: _OpContext,
+    target: Target,
+) -> ToolResult | None:
+    """Auto-switch a foreground ``cursor_scope="desktop"`` worker's input lease to ``target``.
+
+    Mirrors direct desktop lease switching while holding ``worker._lease_lock``
+    and keeping ``window_id=None`` so a desktop-scope worker never gets trapped
+    on its t=0 pre-acquired app or pinned to a single window.
+    """
+    worker = oc.worker_record
+    lease = oc.lease
+    if (
+        worker is None
+        or lease is None
+        or not oc._is_desktop_worker_foreground()
+        or lease.mode != "input"
+        or lease.cursor_scope != "desktop"
+    ):
+        return None
+    target_differs = normalize_app_id(target.app_id) != normalize_app_id(lease.target.app_id) or (
+        lease.target.window_id is not None
+        and target.window_id is not None
+        and target.window_id != lease.target.window_id
+    )
+    if not target_differs:
+        return None
+
+    auto_ttl_s = oc.params.ttl_s if oc.params.ttl_s is not None else DEFAULT_AUTO_DIRECT_INPUT_TTL_S
+    switch_target = Target(app_id=target.app_id, window_id=None)
+    async with worker._lease_lock:
+        if worker.state not in ("starting", "running") or not _same_lease(worker.lease, lease):
+            return _error_result(ErrorCode.POLICY_DENIED.value, "Worker lease changed.")
+        old_lease_id = lease.lease_id
+        old_target = lease.target
+        old_turn_id = lease.turn_id
+        try:
+            await oc.client.lease_release(
+                lease_id=old_lease_id,
+                session_id=oc.session_id,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+            )
+        except ComputerHostError as exc:
+            if exc.code not in (*_EXPIRED_LEASE_CODES, ErrorCode.LEASE_REQUIRED.value):
+                raise
+        oc.clear_bound_lease()
+        oc.lease = None
+
+        async def _rollback_worker_lease() -> None:
+            if worker.state not in ("starting", "running"):
+                return
+            try:
+                rollback = await oc.client.lease_acquire(
+                    mode="input",
+                    cursor_scope="desktop",
+                    target=old_target,
+                    ttl_s=auto_ttl_s,
+                    session_id=oc.session_id,
+                    turn_id=oc.turn_id,
+                    worker_id=oc.worker_id,
+                )
+                restored_id = rollback.get("lease_id")
+                if isinstance(restored_id, str) and restored_id.strip():
+                    restored = ComputerLease(
+                        restored_id,
+                        "input",
+                        old_target,
+                        "desktop",
+                        old_turn_id,
+                        ttl_s=auto_ttl_s,
+                        expires_at_mono=time.monotonic() + float(auto_ttl_s),
+                    )
+                    oc.lease = restored
+                    worker.lease = restored
+                    oc.controller.ensure_cursor_heartbeat(restored, worker_record=worker)
+            except (ComputerHostError, ComputerHostUnreachable):
+                logger.debug("worker desktop lease rollback re-acquire failed", exc_info=True)
+
+        try:
+            result = await oc.client.lease_acquire(
+                mode="input",
+                cursor_scope="desktop",
+                target=switch_target,
+                ttl_s=auto_ttl_s,
+                session_id=oc.session_id,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+            )
+        except ComputerHostError as exc:
+            if exc.code != ErrorCode.USER_INTERRUPTED.value:
+                await _rollback_worker_lease()
+            raise
+        except ComputerHostUnreachable:
+            raise
+
+        lease_id = result.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            await _rollback_worker_lease()
+            return _error_result(ErrorCode.LEASE_REQUIRED.value, "Host did not return a lease id.")
+        switched = ComputerLease(
+            lease_id,
+            "input",
+            switch_target,
+            "desktop",
+            oc.turn_id,
+            ttl_s=auto_ttl_s,
+            expires_at_mono=time.monotonic() + float(auto_ttl_s),
+        )
+        oc.lease = switched
+        worker.lease = switched
+        oc.controller.ensure_cursor_heartbeat(switched, worker_record=worker)
+        oc.record_event(
+            "lease_acquired",
+            target_app=switch_target.app_id,
+            summary=f"Auto-switched worker desktop lease to {switch_target.app_id} ({lease_id})",
+            data={
+                "lease_id": lease_id,
+                "previous_lease_id": old_lease_id,
+                "mode": "input",
+                "auto_switched": True,
+            },
+        )
+    return None
+
+
 async def _call_with_direct_input_lease_retry(
     oc: _OpContext,
     target: Target,
@@ -1791,7 +2062,10 @@ async def _call_with_direct_input_lease_retry(
     """
     if current := REFLEX_FENCE.get():
         return await _call_with_reflex_lease(oc, target, rpc_fn, current)
-    if lease_err := await _ensure_direct_input_lease(oc, target):
+    if oc.worker_record is not None:
+        if switch_err := await _maybe_auto_switch_worker_desktop_lease(oc, target):
+            return None, switch_err
+    elif lease_err := await _ensure_direct_input_lease(oc, target):
         return None, lease_err
     try:
         return await rpc_fn(), None
@@ -1824,17 +2098,19 @@ async def _call_with_direct_input_lease_retry(
 def _observe_lease_id_for_target(oc: _OpContext, target: Target | None) -> str | None:
     """Compute the ``lease_id`` to attach to a read-only ``/observe`` RPC.
 
-    Display-scoped direct reads and cross-target reads under a direct foreground
-    ``cursor_scope="desktop"`` ``input`` lease omit ``lease_id`` so native Swift
-    ``/observe`` does not return ``409 stale_observation`` for another app or
-    window and concurrent ``apps(focus)`` switches cannot race.
+    Display-scoped reads and cross-target reads under a foreground
+    ``cursor_scope="desktop"`` ``input`` lease (direct or desktop worker) omit
+    ``lease_id`` so native Swift ``/observe`` does not return
+    ``409 stale_observation`` for another app or window and concurrent
+    ``apps(focus)`` switches cannot race.
     """
     params = oc.params
-    if target is None and oc.worker_record is None and not oc.background:
+    is_desktop_fg = oc.worker_record is None or oc._is_desktop_worker_foreground()
+    if target is None and is_desktop_fg and not oc.background:
         return params.lease_id
     lease = oc.lease
     if (
-        oc.worker_record is None
+        is_desktop_fg
         and not oc.background
         and params.lease_id is None
         and lease is not None
@@ -2405,9 +2681,10 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
             oc.policy.list_blocked_apps()
         except PolicyError as exc:
             return _error_result(exc.code.value, exc.message)
+        is_desktop_list_owner = oc.worker_record is None or oc._is_desktop_worker_foreground()
         list_lease_id = (
             params.lease_id
-            if (oc.worker_record is None and not oc.background)
+            if (is_desktop_list_owner and not oc.background)
             else oc.effective_lease_id
         )
         result = await oc.client.apps(
@@ -2423,6 +2700,7 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
     apps = result.get("apps") or []
     if operation == "list":
         filtered_apps: list[Any] = []
+        visible_window_ids: set[str] = set()
         for app in apps:
             if not isinstance(app, Mapping):
                 continue
@@ -2436,8 +2714,18 @@ async def _op_apps(oc: _OpContext) -> ToolResult:
             )
             if decision.allowed:
                 filtered_apps.append(app)
+                for win in app.get("windows") or ():
+                    if isinstance(win, Mapping):
+                        wid = win.get("window_id")
+                        if wid is not None and str(wid).strip():
+                            visible_window_ids.add(str(wid).strip())
         apps = filtered_apps
         result = {**result, "apps": apps}
+        # Never leak a foreign/unallowed app's focused_window_id into narrowed
+        # or policy-filtered app listings (which would cause window_not_found).
+        focused_win = result.get("focused_window_id")
+        if focused_win is not None and str(focused_win).strip() not in visible_window_ids:
+            result["focused_window_id"] = None
     elif oc.effective_allowed_apps is not None:
         apps = [
             app
@@ -2570,7 +2858,9 @@ def _check_returned_observation_policy(
 
 async def _op_observe(oc: _OpContext) -> ToolResult:
     params = oc.params
-    obs_mode = params.mode or "ax"
+    obs_mode = params.mode or (
+        "screenshot" if params.scope == "display" and params.app_id is None else "ax"
+    )
     if obs_mode not in ("ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"):
         return _error_result(
             ErrorCode.INVALID_REQUEST.value,
@@ -2694,6 +2984,90 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     if oc.lease is not None and oc.lease.mode == "input":
         oc.controller.ensure_cursor_heartbeat(oc.lease, worker_record=oc.worker_record)
 
+    # Auto-attach one best-effort window screenshot when a foreground `mode="ax"`
+    # observation returns a sparse/empty tree (common on GPU/custom-rendered apps
+    # like CapCut, games, and canvases) so the caller gets visual grounding in
+    # the same turn without burning an extra round-trip.
+    auto_screenshot_attached = False
+    if (
+        obs_mode == "ax"
+        and not oc.background
+        and target is not None
+        and observation.frame is None
+        and not observation.frames
+        and not observation.secure_input
+        and is_sparse_ax_tree(observation.tree)
+    ):
+        from local_operator.imaging import (
+            IMAGE_INGEST_MAX_EDGE,
+            IMAGE_MAX_EDGE,
+            IMAGE_SCREEN_MAX_EDGE,
+        )
+
+        shot_max_edge = min(1280, IMAGE_INGEST_MAX_EDGE, IMAGE_SCREEN_MAX_EDGE, IMAGE_MAX_EDGE)
+        shot_target = observation.target or target
+        shot_lease_id = _observe_lease_id_for_target(oc, shot_target)
+        try:
+            shot_obs = await _observe_with_expired_direct_lease_fallback(
+                oc,
+                initial_lease_id=shot_lease_id,
+                rpc_fn=lambda lid: oc.client.observe(
+                    target=shot_target,
+                    cursor_intent=_cursor_intent(oc, shot_target, cached_obs=base_obs),
+                    mode="window_screenshot",
+                    session_id=oc.session_id,
+                    format="jpeg",
+                    jpeg_quality=params.jpeg_quality,
+                    max_edge=shot_max_edge,
+                    include_ocr=params.include_ocr,
+                    turn_id=oc.turn_id,
+                    worker_id=oc.worker_id,
+                    lease_id=lid,
+                    cursor_scope=oc.cursor_scope,
+                ),
+            )
+        except ComputerHostError as exc:
+            if exc.code in (
+                ErrorCode.USER_INTERRUPTED.value,
+                ErrorCode.LEASE_EXPIRED.value,
+            ):
+                raise
+            logger.debug(
+                "sparse-AX auto window_screenshot skipped (%s): %s",
+                exc.code,
+                exc.message,
+            )
+        except (ComputerHostUnreachable, Exception):  # noqa: BLE001 - best-effort visual upgrade
+            logger.debug("sparse-AX auto window_screenshot skipped", exc_info=True)
+        else:
+            shot_post_err = _check_returned_observation_policy(
+                oc, shot_obs, requested_app_id=requested_app_id
+            )
+            if shot_post_err is None and (shot_obs.frame is not None or shot_obs.frames):
+                # Cache the original AX observation_id too if distinct, then adopt
+                # shot_obs's observation_id on the merged observation so follow-up
+                # pointer actions validate against the live screenshot frame_id.
+                if shot_obs.observation_id != observation.observation_id:
+                    _cache_merged_observation(
+                        oc.controller,
+                        observation,
+                        fallback_base_id=params.base_observation_id,
+                    )
+                merged_updates: dict[str, Any] = {
+                    "observation_id": shot_obs.observation_id,
+                    "frame": shot_obs.frame,
+                    "frames": shot_obs.frames,
+                }
+                if shot_obs.target is not None:
+                    merged_updates["target"] = shot_obs.target
+                if shot_obs.window_title and not observation.window_title:
+                    merged_updates["window_title"] = shot_obs.window_title
+                if shot_obs.ocr_blocks is not None and observation.ocr_blocks is None:
+                    merged_updates["ocr_blocks"] = shot_obs.ocr_blocks
+                    merged_updates["ocr_latency_ms"] = shot_obs.ocr_latency_ms
+                observation = observation.model_copy(update=merged_updates)
+                auto_screenshot_attached = True
+
     obs_app_id = observation.target.app_id if observation.target is not None else requested_app_id
     obs_window_id = (
         observation.target.window_id if observation.target is not None else params.window_id
@@ -2706,6 +3080,11 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     text_lines = [
         f"Observation {observation.observation_id} ({scope_label} mode={observation.mode})"
     ]
+    if auto_screenshot_attached:
+        node_cnt = len(observation.tree.nodes) if observation.tree else 0
+        text_lines.append(
+            f"[sparse AX ({node_cnt} nodes); auto-attached window screenshot for visual grounding]"
+        )
     if observation.stream_telemetry is not None:
         tel = observation.stream_telemetry
         fps_val = tel.delivered_fps if tel.delivered_fps is not None else tel.actual_fps
@@ -4350,20 +4729,125 @@ async def _op_batch(oc: _OpContext) -> ToolResult:
 
 async def _op_lease_acquire(oc: _OpContext) -> ToolResult:
     params = oc.params
-    if not params.app_id:
-        return _error_result(
-            ErrorCode.INVALID_REQUEST.value,
-            "op='lease_acquire' requires app_id.",
+    resolved_app_id = (params.app_id or "").strip() or None
+    resolved_window_id = (params.window_id or "").strip() or None
+    resolved_window_title: str | None = None
+    if resolved_app_id is None:
+        if resolved_window_id is None:
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                "op='lease_acquire' requires app_id.",
+            )
+        # Resolve app_id unambiguously from the host's running windows when a
+        # caller supplies window_id without app_id; fail closed on unreadable
+        # policy BEFORE touching the host and run the FULL policy check below.
+        try:
+            oc.policy.list_blocked_apps()
+        except PolicyError as exc:
+            return _error_result(exc.code.value, exc.message)
+        apps_res = await oc.client.apps(
+            operation="list",
+            cursor_intent=None,
+            target=None,
+            session_id=oc.session_id,
+            turn_id=oc.turn_id,
+            worker_id=oc.worker_id,
+            lease_id=None,
+            cursor_scope=oc.cursor_scope,
         )
+        matched_apps: dict[str, tuple[str, str | None]] = {}
+        for app_row in apps_res.get("apps") or ():
+            if not isinstance(app_row, Mapping):
+                continue
+            aid = app_row.get("app_id")
+            if not isinstance(aid, str) or not aid.strip():
+                continue
+            for win in app_row.get("windows") or ():
+                if not isinstance(win, Mapping):
+                    continue
+                if str(win.get("window_id") or "").strip() == resolved_window_id:
+                    wtitle = win.get("title") if isinstance(win.get("title"), str) else None
+                    matched_apps.setdefault(normalize_app_id(aid), (aid.strip(), wtitle))
+        if not matched_apps:
+            return _error_result(
+                ErrorCode.WINDOW_NOT_FOUND.value,
+                f"No running window found for window_id={resolved_window_id!r}.",
+            )
+        if len(matched_apps) > 1:
+            return _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                f"window_id={resolved_window_id!r} matched multiple apps; "
+                "specify app_id explicitly.",
+            )
+        resolved_app_id, resolved_window_title = next(iter(matched_apps.values()))
     lease_mode = params.lease_mode or "input"
-    target = Target(app_id=params.app_id, window_id=params.window_id)
+    target = Target(app_id=resolved_app_id, window_id=resolved_window_id)
     decision = oc.policy.check_target(
         target,
         session_id=oc.session_id,
         allowed_app_ids=oc.effective_allowed_apps,
+        window_title=resolved_window_title,
     )
     if not decision.allowed:
         return _policy_denied_result(decision, session_id=oc.session_id)
+    # Idempotently adopt an already-preacquired worker input lease for the same
+    # app/window instead of forcing a release/reacquire round-trip.
+    if (
+        oc.worker_record is not None
+        and oc.lease is not None
+        and oc.lease.preacquired
+        and oc.lease.mode == lease_mode == "input"
+        and params.lease_id is None
+        and params.capture_stream is None
+        and normalize_app_id(oc.lease.target.app_id) == normalize_app_id(target.app_id)
+        and (resolved_window_id is None or oc.lease.target.window_id == resolved_window_id)
+    ):
+        adopted = replace(oc.lease, preacquired=False)
+        oc.worker_record.lease = adopted
+        oc.lease = adopted
+        oc.controller.ensure_cursor_heartbeat(adopted, worker_record=oc.worker_record)
+        return _ok_result(
+            content=[
+                TextContent(
+                    text=(
+                        f"Using active {lease_mode} lease {adopted.lease_id} "
+                        f"for {adopted.target.app_id}."
+                    )
+                )
+            ],
+            details={
+                "lease_id": adopted.lease_id,
+                "mode": lease_mode,
+                "target": adopted.target.model_dump(mode="json", exclude_none=True),
+                "reused": True,
+            },
+        )
+    # If an unpinned desktop-scope worker holds a pre-acquired t=0 lease for a
+    # different app/window and explicitly requests lease_acquire for another
+    # allowed target, release the pre-acquired lease cleanly first (already
+    # inside _lease_lock). Target-pinned workers (worker.target is not None)
+    # are excluded by _is_desktop_worker_foreground().
+    if (
+        oc._is_desktop_worker_foreground()
+        and oc.lease is not None
+        and oc.lease.preacquired
+        and oc.lease.mode == lease_mode == "input"
+        and oc.lease.cursor_scope == "desktop"
+        and params.capture_stream is None
+    ):
+        old_pre_id = oc.lease.lease_id
+        try:
+            await oc.client.lease_release(
+                lease_id=old_pre_id,
+                session_id=oc.session_id,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+            )
+        except ComputerHostError as exc:
+            if exc.code not in (*_EXPIRED_LEASE_CODES, ErrorCode.LEASE_REQUIRED.value):
+                raise
+        oc.clear_bound_lease()
+        oc.lease = None
     capture_cfg: CaptureStreamConfig | None = None
     if params.capture_stream is not None:
         if lease_mode == "background":
@@ -4620,6 +5104,7 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
             cursor_scope=params.cursor_scope,
             max_steps=params.max_steps or DEFAULT_WORKER_MAX_STEPS,
             executive_session_id=params.executive_session_id,
+            parent_allowed_app_ids=oc.parent_allowed_app_ids,
         )
     except ExecutiveAuthorizationError as exc:
         return _error_result(ErrorCode.PERMISSION_DENIED.value, str(exc))
@@ -4629,8 +5114,11 @@ async def _op_worker_start(oc: _OpContext) -> ToolResult:
             TextContent(
                 text=(
                     f"Started computer worker {record.worker_id} "
-                    f"(state={record.state}, max_steps={record.max_steps}). "
-                    "Peer with op='worker_status' or steer with op='worker_steer'."
+                    f"(state={record.state}, max_steps={record.max_steps}"
+                    + (f", lease={record.lease_id}" if record.lease_id else "")
+                    + "). "
+                    "Peer with op='worker_status' (pass wait_s=15 to await progress/completion "
+                    "without polling) or steer with op='worker_steer'."
                 )
             )
         ],
@@ -4655,13 +5143,23 @@ async def _op_worker_status(oc: _OpContext) -> ToolResult:
     if refusal is not None:
         return refusal
     assert target_ctrl is not None
-    snap = target_ctrl.status(
-        params.worker_id,
-        from_step=params.from_step,
-        to_step=params.to_step,
-        tail=params.tail,
-        after_seq=params.after_seq,
-    )
+    if params.wait_s is not None and params.wait_s > 0.0:
+        snap = await target_ctrl.wait_status(
+            params.worker_id,
+            wait_s=params.wait_s,
+            from_step=params.from_step,
+            to_step=params.to_step,
+            tail=params.tail,
+            after_seq=params.after_seq,
+        )
+    else:
+        snap = target_ctrl.status(
+            params.worker_id,
+            from_step=params.from_step,
+            to_step=params.to_step,
+            tail=params.tail,
+            after_seq=params.after_seq,
+        )
     traj = snap.get("trajectory", {})
     events = traj.get("events", [])
     lines = [
@@ -5115,11 +5613,18 @@ def build_computer_tool(
             )
             worker_record.step_count = event.step
             worker_record.updated_at = time.time()
+            if step_delta > 0:
+                worker_record.notify_status_change()
 
         handler = _OP_HANDLERS.get(params.op)
         if handler is None:
             return _error_result(ErrorCode.INVALID_REQUEST.value, f"unknown op: {params.op!r}")
 
+        parent_allowed_tuple = (
+            tuple(dict.fromkeys(normalize_app_id(a) for a in allowed_app_ids if str(a).strip()))
+            if allowed_app_ids is not None
+            else None
+        )
         oc = _OpContext(
             params=params,
             active_ctx=active_ctx,
@@ -5133,6 +5638,7 @@ def build_computer_tool(
             lease=lease,
             effective_allowed_apps=effective_allowed,
             record_event=_record_worker_event,
+            parent_allowed_app_ids=parent_allowed_tuple,
         )
 
         try:
@@ -5194,14 +5700,12 @@ def build_computer_tool(
         label="Computer",
         describe_approval=_describe_computer_approval,
         description=(
-            "Drive native desktop apps via the Local Operator Computer companion "
-            "(AX-first observation, single-shot window screenshots, semantic AX and "
-            "pointer/keyboard actions, verified batches, leases, and steerable background "
-            "workers with optional executive_session_id and worker ask_executive escalation). "
-            "Use `browser` first for web work; never bypass denial. Use "
-            "`bash`/`console` for terminals. Choose background for one-window AX without "
-            "activation; input for foreground control. Cursor: app only unless deliberately "
-            "crossing apps. Keep `i` public. Playbook: `guide://computer`."
+            "Drive native desktop apps via Computer companion (AX-first + sparse-AX "
+            "auto-screenshot, pointer/keyboard actions, batches, leases, and steerable "
+            "workers with executive_session_id/ask_executive). Use `browser` for web "
+            "(never bypass denial) and `bash`/`console` for terminals. "
+            "background=one-window AX; input=foreground. Cursor: app unless crossing apps. "
+            "Keep `i` public. Playbook: `guide://computer`."
         ),
         parameters=schema,
         approval_tier="exec",

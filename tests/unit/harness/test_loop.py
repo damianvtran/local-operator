@@ -7270,6 +7270,131 @@ async def test_a_runaway_follow_up_still_ends_the_run_as_a_named_cut_off():
     assert len(stream.requests) <= 6
 
 
+# --- continuation limits count re-entries that did no work ------------------
+
+
+class YieldProducers:
+    """Scripted producers that re-enter a run at its YIELD boundary.
+
+    ``script`` lists one ``(source, tool)`` per re-entry. The message arrives at
+    the yield, then the model answers it with one call to ``tool`` (none when
+    empty) and a closing sentence. Steering and asides are also polled between
+    model steps, which charges no budget, so they are only handed over on the
+    second poll after a model step: the first is the in-flight one. Each yield
+    delivers one message, so two producers never share a re-entry.
+    """
+
+    def __init__(self, script: list[tuple[str, str]]) -> None:
+        self.script = script
+        self.sent: list[str] = []
+        turns: list[list[StreamEvent]] = [self._say("start")]
+        for n, (_source, tool) in enumerate(script):
+            if tool:
+                call = tool_call_delta(0, id=f"c{n}", name=tool, args=json.dumps({"n": n}))
+                turns.append([call, StreamEndEvent(stop_reason="toolUse")])
+            turns.append(self._say(f"done {n}"))
+        self.stream = ScriptedStream(turns)
+        self._turns = turns
+        self._polls: dict[tuple[str, int], int] = {}
+        self._sent_at = 0  # the model step the latest message followed
+
+    @staticmethod
+    def _say(text: str) -> list[StreamEvent]:
+        return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
+
+    def _producer(self, source: str):
+        async def poll() -> list[Message]:
+            step = len(self.stream.requests)
+            self._polls[source, step] = polls = self._polls.get((source, step), 0) + 1
+            spoke = step > 0 and isinstance(self._turns[step - 1][0], StreamTextDelta)
+            due = len(self.sent) < len(self.script) and self.script[len(self.sent)][0] == source
+            if not spoke or not due or self._sent_at == step:
+                return []
+            if source != "follow-up" and polls != 2:
+                return []
+            self._sent_at = step
+            self.sent.append(f"{source} message {len(self.sent)}")
+            return [Message.user(self.sent[-1])]
+
+        return poll
+
+    async def run(self, **config: Any) -> AgentEndEvent:
+        self.executed: list[str] = []
+        context = LoopContext(tools=[echo_tool(self.executed), echo_tool(self.executed, "todo")])
+        loop_config = make_config(
+            self.stream,
+            get_steering_messages=self._producer("steering"),
+            get_aside_messages=self._producer("aside"),
+            get_follow_up_messages=self._producer("follow-up"),
+            **config,
+        )
+        last: Any = None
+        async for event in AgentLoop().run([Message.user("go")], context, loop_config, None):
+            last = event
+        assert isinstance(last, AgentEndEvent)
+        return last
+
+    def delivered(self) -> list[str]:
+        """The producers' messages the model was shown, in order."""
+        return [m.text for m in self.stream.requests[-1].messages if m.text in self.sent]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "count"), [("steering", 20), ("aside", 20), ("follow-up", 80)])
+async def test_reentries_that_do_work_never_reach_the_continuation_limit(
+    source: str, count: int
+) -> None:
+    """A long healthy run: more re-entries than the limit, each doing real work.
+
+    The limits used to be lifetime totals, so the 9th note (or 65th reminder) of
+    a run that had worked for days ended it and discarded that message.
+    """
+    producers = YieldProducers([(source, "echo")] * count)
+    end = await producers.run()
+
+    assert (end.cut_off_cause, end.aborted, end.error) == ("", False, None)
+    assert producers.executed == ["echo"] * count
+    assert len(producers.sent) == count
+    assert producers.delivered() == producers.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["", "todo", "missing"])
+@pytest.mark.parametrize(("source", "limit"), [("aside", 8), ("follow-up", 64)])
+async def test_reentries_without_work_still_stop_at_the_same_limit(
+    source: str, limit: int, tool: str
+) -> None:
+    """Prose, todo bookkeeping and calls that never ran are not work."""
+    # ``missing`` alternates with prose: unchanged failing batches have a guard
+    # of their own, which must not be what ends this run.
+    script = [(source, tool if n % 2 else "") for n in range(limit + 5)]
+    producers = YieldProducers(script)
+    end = await producers.run()
+
+    assert (end.cut_off_cause, end.aborted) == ("continuation-limit", True)
+    assert len(producers.sent) == limit + 1  # the one past the limit is dropped
+    assert producers.delivered() == producers.sent[:limit]
+
+
+@pytest.mark.asyncio
+async def test_one_producers_work_does_not_hide_anothers_runaway() -> None:
+    """Asides that kept the run working buy a runaway follow-up nothing extra,
+    and re-entering in between does not reset the other producer's count."""
+    worked = [("aside", "echo")] * 20
+    producers = YieldProducers([*worked, *[("follow-up", "")] * 10])
+    end = await producers.run(max_follow_up_continuations=3)
+    assert end.cut_off_cause == "continuation-limit"
+    assert len(producers.sent) == len(worked) + 4
+
+    interleaved = [("aside", ""), ("follow-up", "")] * 20
+    producers = YieldProducers([*worked, *interleaved])
+    end = await producers.run()
+    assert end.cut_off_cause == "continuation-limit"
+    # The first of these asides still follows work; the ninth in a row trips.
+    assert producers.sent[-1].startswith("aside")
+    assert sum(m.startswith("aside") for m in producers.sent) == len(worked) + 9
+
+
 # --- final-response output contract -----------------------------------------
 
 
