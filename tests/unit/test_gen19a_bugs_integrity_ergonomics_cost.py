@@ -708,6 +708,101 @@ async def test_1c_session_save_commit_grace_rescues_penultimate_error(
     assert sess.completion_verification_telemetry["integrity_gate_budget_hit"] is False
 
 
+@pytest.mark.asyncio
+async def test_1c_last_tool_batch_error_skips_rendered_injections_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_last_tool_batch_had_error`` and save-commit grace must look past trailing
+    ``RENDERED_INJECTION_KEY`` user notices appended by ``AgentLoop`` (recovery,
+    autonomous checkpoint, unchanged-batch advisory), while still returning
+    ``False`` if an ordinary user turn or assistant message sits after the tool
+    result."""
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.artifact_ledger import ExecutionArtifactLedger
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_inj"))
+    ws = tmp_path / "ws_inj"
+    ws.mkdir()
+    target = ws / "report.csv"
+    target.write_text("a,b\n1,2,3\n", encoding="utf-8")
+    old_ns = time.time_ns() - 5_000_000_000
+    os.utime(target, ns=(old_ns, old_ns))
+    pad = tmp_path / "pad_inj"
+    pad.mkdir()
+    (pad / "repaired_report.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+    sess = Session(
+        model=MODEL,
+        stream_fn=_ScopedStream(lambda _req: _text_turn("ok")),
+        tools=[],
+        transcript=Transcript(tmp_path / "t_inj"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    monkeypatch.setattr(sess, "_scratchpad_dir", lambda: str(pad))
+    ledger = ExecutionArtifactLedger(cwd=str(ws), turn_start_ns=time.time_ns() - 10_000_000_000)
+    ledger.record_tool_execution("write", {"path": str(target)}, "ok")
+    sess._turn_artifact_ledger = ledger
+
+    failed_tool = Message(
+        role="tool",
+        tool_call_id="t1",
+        tool_name="bash",
+        is_error=True,
+        content=[TextContent(text="boom")],
+        provider_payload={"details": {"exit_code": 1}},
+    )
+    injected_checkpoint = Message.user(
+        "Autonomous checkpoint.",
+        provider_payload={RENDERED_INJECTION_KEY: True},
+    )
+    injected_advisory = Message.user(
+        "Unchanged batch advisory.",
+        provider_payload={RENDERED_INJECTION_KEY: True},
+    )
+
+    try:
+        # Trailing harness-injected user notices are skipped -> True, and
+        # save-commit grace triggers cleanly!
+        sess._context.messages = [
+            Message.user("Fix report.csv"),
+            Message.assistant("", tool_calls=[ToolCall(id="t1", name="bash", arguments={})]),
+            failed_tool,
+            injected_checkpoint,
+            injected_advisory,
+        ]
+        assert sess._last_tool_batch_had_error() is True
+
+        budget = ScopedRequestBudget(4, scope="artifact-integrity-gate", enforced=True)
+        # Consume 2 requests so remaining_tool_requests == 0 (max=4, tool_cap=2).
+        for idx in range(2):
+            fin, _ = budget.admit(f"req-{idx}")
+            fin()
+        assert budget.remaining_tool_requests == 0
+        sess._scoped_request_budgets.append(budget)
+        notice = sess._consume_scoped_budget_wrapup_notice()
+        assert notice is not None and "Save-commit grace (+2 requests)" in notice
+        assert budget.max_requests == 6
+
+        # An ordinary user message after the failed tool batch -> False!
+        sess._context.messages = [
+            Message.user("Fix report.csv"),
+            failed_tool,
+            Message.user("Actually do something else."),
+        ]
+        assert sess._last_tool_batch_had_error() is False
+
+        # An assistant message after the failed tool batch -> False!
+        sess._context.messages = [
+            Message.user("Fix report.csv"),
+            failed_tool,
+            Message.assistant("Done."),
+        ]
+        assert sess._last_tool_batch_had_error() is False
+    finally:
+        await sess.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Slice 1D: MLT, CSV, SQLite integrity & PPTX speaker-notes visibility
 # ---------------------------------------------------------------------------
@@ -952,6 +1047,18 @@ async def test_1e_eval_ergonomics_and_scratchpad_grep_glob(
         "gl3", {"pattern": "scratchpad://../*.md"}, None, None, sctx
     )
     assert gl_esc.is_error is True
+    gl_bslash = await builtin.execute_glob(
+        "gl4", {"pattern": r"scratchpad://sub\..\outside_secret.md"}, None, None, sctx
+    )
+    assert gl_bslash.is_error is True
+    gl_qmark = await builtin.execute_glob(
+        "gl5", {"pattern": "scratchpad://note?.md"}, None, None, sctx
+    )
+    assert gl_qmark.is_error is True
+    gl_qmark_rel = await builtin.execute_glob(
+        "gl6", {"pattern": "note?.md", "path": "scratchpad://"}, None, None, sctx
+    )
+    assert gl_qmark_rel.is_error is False and "notes.md" in gl_qmark_rel.text
 
 
 # ---------------------------------------------------------------------------

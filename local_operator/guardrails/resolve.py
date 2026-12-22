@@ -1630,6 +1630,13 @@ class MoveRelation:
     destination_exists: bool | None
     clobber: bool | None
     resolved: bool = False
+    #: True when ``resolved`` is False solely because a proven-temp source
+    #: (unknown basename) is being moved into a cleanly resolved directory
+    #: recorded in ``destination_path`` (after following pre-existing and
+    #: same-command symlinks). Keeps fail-closed ``resolved=False`` cases
+    #: (opaque destinations, ``..``, opaque links) distinct from resolved
+    #: directory moves.
+    destination_dir_resolved: bool = False
 
 
 @dataclass
@@ -2223,9 +2230,12 @@ def _safe_temp_anchor(state: _State) -> str | None:
 
     Returns ``os.path.realpath(tmp_root)`` for
     ``state.env.get("TMPDIR") or tempfile.gettempdir() or "/tmp"``
-    ONLY when it is an absolute, ``..``-free path outside ``state.home`` and
-    outside ``.local-operator`` state roots; otherwise returns ``None`` so
-    suspicious/redirected ``TMPDIR`` fails closed.
+    ONLY when it is an absolute, ``..``-free path that resolves to or strictly
+    inside a genuine OS temp root (``/tmp``, ``/private/tmp``, ``/var/tmp``,
+    ``/private/var/tmp``, or ``os.path.realpath(tempfile.gettempdir())`` when
+    safe) and lies outside ``state.home``, ``.local-operator`` state roots, and
+    ``/``; otherwise returns ``None`` so suspicious/redirected ``TMPDIR`` fails
+    closed.
     """
     import tempfile
 
@@ -2243,16 +2253,55 @@ def _safe_temp_anchor(state: _State) -> str | None:
         real_tmp = os.path.realpath(raw_tmp)
     except OSError:
         return None
-    if ".local-operator" in real_tmp.split("/"):
+    real_tmp_norm = real_tmp.rstrip("/") or "/"
+    if real_tmp_norm == "/" or ".local-operator" in real_tmp_norm.split("/"):
         return None
+    real_home_norm: str | None = None
     if state.home:
         try:
-            real_home = os.path.realpath(state.home)
+            real_home_norm = os.path.realpath(state.home).rstrip("/") or "/"
         except OSError:
             return None
-        home_prefix = real_home.rstrip("/") + "/"
-        if real_tmp == real_home or real_tmp.startswith(home_prefix):
+        home_prefix = "/" if real_home_norm == "/" else real_home_norm + "/"
+        if real_tmp_norm == real_home_norm or real_tmp_norm.startswith(home_prefix):
             return None
+
+    allowed_roots: list[str] = [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+    ]
+    sys_tmp = tempfile.gettempdir()
+    if sys_tmp:
+        try:
+            real_sys_tmp = os.path.realpath(sys_tmp).rstrip("/") or "/"
+        except OSError:
+            real_sys_tmp = ""
+        if (
+            real_sys_tmp
+            and real_sys_tmp != "/"
+            and ".local-operator" not in real_sys_tmp.split("/")
+            and (
+                real_home_norm is None
+                or (
+                    real_sys_tmp != real_home_norm
+                    and not real_sys_tmp.startswith(
+                        "/" if real_home_norm == "/" else real_home_norm + "/"
+                    )
+                )
+            )
+        ):
+            allowed_roots.append(real_sys_tmp)
+
+    def _in_root(path: str, root: str) -> bool:
+        root_norm = root.rstrip("/") or "/"
+        if root_norm == "/":
+            return False
+        return path == root_norm or path.startswith(root_norm + "/")
+
+    if not any(_in_root(real_tmp_norm, root) for root in allowed_roots):
+        return None
     return real_tmp
 
 
@@ -9083,11 +9132,12 @@ class _Walker:
             if src_abs is None:
                 return MoveRelation(
                     source_path=None,
-                    destination_path=dst_abs,
+                    destination_path=dst_landing_follow,
                     landed_path=None,
                     destination_exists=None,
                     clobber=None,
                     resolved=False,
+                    destination_dir_resolved=True,
                 )
             base = os.path.basename(src_abs.rstrip("/"))
             if not base or base in (".", ".."):

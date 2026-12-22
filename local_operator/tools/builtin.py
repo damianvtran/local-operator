@@ -16095,6 +16095,11 @@ def _split_scratchpad_glob(pattern: str) -> tuple[str, str] | str:
         return f"'{pattern}': '?' and '#' open a query or fragment, not a scratchpad glob."
     if rest.startswith("/") or rest.startswith("\\"):
         return f"'{pattern}': absolute paths are not allowed inside {SCRATCHPAD_SCHEME}."
+    if "\\" in rest:
+        return (
+            f"'{pattern}': backslashes are not allowed inside {SCRATCHPAD_SCHEME}; "
+            "use '/' path separators."
+        )
     if not rest:
         return SCRATCHPAD_SCHEME, "*"
     parts = [p for p in rest.split("/") if p != ""]
@@ -16102,7 +16107,9 @@ def _split_scratchpad_glob(pattern: str) -> tuple[str, str] | str:
         return f"'{pattern}': '..' segments are not allowed inside {SCRATCHPAD_SCHEME}."
     prefix_parts: list[str] = []
     idx = 0
-    while idx < len(parts) and not any(ch in parts[idx] for ch in "*?["):
+    # '?' is already rejected above as a URL query delimiter (consistent with
+    # parse_scratchpad_url); only '*' and '[' begin glob wildcards here.
+    while idx < len(parts) and not any(ch in parts[idx] for ch in "*["):
         prefix_parts.append(parts[idx])
         idx += 1
     if idx == len(parts):

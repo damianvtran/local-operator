@@ -2386,6 +2386,12 @@ async def test_glob_refuses_unknown_scheme_and_serves_scratchpad(tmp_path) -> No
     assert matched.is_error is False
     assert "note.md" in matched.text
 
+    bslash = await tools["glob"].execute(
+        "c", {"pattern": r"scratchpad://sub\..\note.md"}, None, None, context
+    )
+    assert bslash.is_error is True
+    assert "backslashes" in bslash.text
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["glob", "grep"])

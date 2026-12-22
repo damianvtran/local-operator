@@ -2804,3 +2804,52 @@ def test_r1_1_credential_shaped_auth_values_stay_blocked_in_artifacts() -> None:
     for line in _R11_CREDENTIAL_LINES:
         findings = check_text_for_credential_leaks("scripts/env.sh", f"{line}\n")
         assert findings, line
+
+
+def test_mlt_native_shotcut_timewarp_producer_resolves_resource(tmp_path: Path) -> None:
+    """Native Shotcut ``timewarp`` producers use ``<speed>:<path>`` in ``resource``
+    and optionally bare ``<path>`` in ``warp_resource``: existing clips must pass
+    without false-positive ``MLT_BROKEN_RESOURCE`` and missing clips must flag it."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"mp4-bytes")
+
+    # 1. resource="2.0:clip.mp4" (no warp_resource) -> passes when clip exists.
+    mlt_speed = tmp_path / "speed_ok.mlt"
+    mlt_speed.write_text(
+        '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
+        '<property name="resource">2.0:clip.mp4</property></producer>'
+        '<tractor id="t0"><multitrack><track producer="p0"/></multitrack></tractor></mlt>',
+        encoding="utf-8",
+    )
+    assert check_artifact_integrity(mlt_speed) == []
+
+    # 2. resource="-0.5:clip.mp4" + warp_resource="clip.mp4" -> passes when clip exists.
+    mlt_warp = tmp_path / "warp_ok.mlt"
+    mlt_warp.write_text(
+        '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
+        '<property name="resource">-0.5:clip.mp4</property>'
+        '<property name="warp_resource">clip.mp4</property></producer>'
+        '<tractor id="t0"><multitrack><track producer="p0"/></multitrack></tractor></mlt>',
+        encoding="utf-8",
+    )
+    assert check_artifact_integrity(mlt_warp) == []
+
+    # 3. Missing clip in both forms -> flags blocking MLT_BROKEN_RESOURCE.
+    mlt_speed_missing = tmp_path / "speed_missing.mlt"
+    mlt_speed_missing.write_text(
+        '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
+        '<property name="resource">2.0:missing.mp4</property></producer></mlt>',
+        encoding="utf-8",
+    )
+    findings_speed = check_artifact_integrity(mlt_speed_missing)
+    assert [f.code for f in findings_speed if f.blocking] == ["MLT_BROKEN_RESOURCE"]
+
+    mlt_warp_missing = tmp_path / "warp_missing.mlt"
+    mlt_warp_missing.write_text(
+        '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
+        '<property name="resource">2.0:clip.mp4</property>'
+        '<property name="warp_resource">missing.mp4</property></producer></mlt>',
+        encoding="utf-8",
+    )
+    findings_warp = check_artifact_integrity(mlt_warp_missing)
+    assert [f.code for f in findings_warp if f.blocking] == ["MLT_BROKEN_RESOURCE"]

@@ -23055,8 +23055,17 @@ class Session:
                 continue
             if saw_tool:
                 break
-            # Skip non-tool messages only if none seen yet? No — this hook runs
-            # immediately after a tool batch was appended to context.messages.
+            # AgentLoop may append harness-injected user notices (recovery
+            # nudge, autonomous checkpoint, unchanged-batch advisory) after the
+            # tool batch and before calling ``consume_budget_wrapup_notice``;
+            # skip those while still stopping on assistant or ordinary user
+            # messages.
+            if (
+                msg.role == "user"
+                and isinstance(msg.provider_payload, Mapping)
+                and msg.provider_payload.get(RENDERED_INJECTION_KEY)
+            ):
+                continue
             break
         return False
 

@@ -3072,6 +3072,7 @@ _MLT_GENERATOR_SERVICES: frozenset[str] = frozenset(
     }
 )
 _MLT_TIMEWARP_PREFIX_RE = re.compile(r"^timewarp:[^:]+:", re.IGNORECASE)
+_MLT_TIMEWARP_SPEED_RE = re.compile(r"^-?\d+(?:\.\d+)?:")
 _MLT_MUTE_REQUEST_RE = re.compile(
     r"\b(?:mute|muted|remove\s+audio|no\s+audio|silent|"
     r"strip\s+audio|without\s+audio|drop\s+audio)\b",
@@ -3233,7 +3234,8 @@ def _check_mlt_integrity(
         props = _mlt_producer_properties(elem)
         service = props.get("mlt_service", "").strip().lower()
         resource = props.get("resource", "").strip()
-        if not resource:
+        warp_resource = props.get("warp_resource", "").strip() if service == "timewarp" else ""
+        if not resource and not warp_resource:
             continue
         if service in _MLT_GENERATOR_SERVICES or service.startswith("frei0r."):
             continue
@@ -3246,6 +3248,14 @@ def _check_mlt_integrity(
         if resource == "0":
             continue
         cleaned = resource
+        if service == "timewarp":
+            # Native Shotcut timewarp producers store ``<speed>:<path>`` in
+            # ``resource`` and optionally the bare path in ``warp_resource``.
+            if warp_resource:
+                cleaned = warp_resource
+            else:
+                cleaned = _MLT_TIMEWARP_PREFIX_RE.sub("", cleaned).strip()
+                cleaned = _MLT_TIMEWARP_SPEED_RE.sub("", cleaned).strip()
         for prefix in ("avformat-novalidate:", "avformat:", "framebuffer:"):
             if cleaned.lower().startswith(prefix):
                 cleaned = cleaned[len(prefix) :].strip()
@@ -3253,7 +3263,9 @@ def _check_mlt_integrity(
         if (
             not cleaned
             or cleaned.upper() == "BLACK"
-            or cleaned.startswith(("http://", "https://", "#", "0x", "<"))
+            or cleaned.startswith(
+                ("http://", "https://", "rtsp://", "rtmp://", "file://", "#", "0x", "<", "color:")
+            )
         ):
             continue
 
