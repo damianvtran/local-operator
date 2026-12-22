@@ -5540,12 +5540,15 @@ def _interrupted_cleanup_state(
             if entry is None:
                 return "unknown"
             physical = os.path.join(real, entry)
-            if not _regenerable(os.path.basename(entry)) or not _own_tree_sheds(physical):
+            if not _regenerable(os.path.basename(entry)):
                 return "dirty"
-            if os.path.isdir(physical) and not os.path.islink(physical):
-                if not _no_repository_below(physical):
-                    return "dirty"
-                verified_shed_dirs.add(physical)
+            try:
+                st = os.lstat(physical)
+            except OSError:
+                return "unknown"
+            if not stat.S_ISDIR(st.st_mode) or not _no_repository_below(physical):
+                return "dirty"
+            verified_shed_dirs.add(physical)
             continue
         if row[:3] not in allowed:
             return "dirty"
