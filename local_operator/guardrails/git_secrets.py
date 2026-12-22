@@ -2402,10 +2402,54 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 if rel not in seen_paths:
                     seen_paths.add(rel)
                     expanded.append(rel)
-        for rel in expanded:
-            _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
-            if len(findings) >= MAX_FINDINGS_REPORTED:
-                break
+        if expanded:
+            # ``git commit -- <path>`` keeps its existing whole-file scan: an
+            # explicit commit operand is reviewed in full even outside the delta.
+            commit_expanded: set[str] = set()
+            for spec in action.commit_paths:
+                remaining = _MAX_UNTRACKED_FILES - len(commit_expanded)
+                if remaining <= 0:
+                    break
+                commit_expanded.update(
+                    _expand_pathspec_targets(
+                        effective_cwd, spec, action=action, env=env, limit=remaining
+                    )
+                )
+            # For same-command ``git add <path> && git commit``, a tracked file's
+            # unchanged lines are already in git history and are not added by the
+            # commit; full-scanning them made an unrelated change fail on an old
+            # line. Scan working-tree additions for those tracked paths and keep
+            # the full scan for untracked paths.
+            tracked_out = _run_git(
+                ["ls-files", "-z", "--", *expanded],
+                cwd=effective_cwd,
+                git_dir=action.git_dir,
+                work_tree=action.work_tree,
+                env=env,
+            )
+            tracked_paths = (
+                set(_parse_null_paths(tracked_out) or []) if tracked_out is not None else None
+            )
+            diff_paths: list[str] = []
+            for rel in expanded:
+                if rel in commit_expanded:
+                    _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                elif tracked_paths is not None and rel in tracked_paths:
+                    diff_paths.append(rel)
+                else:
+                    _scan_worktree_file(effective_cwd, rel, findings, budget=budget)
+                if len(findings) >= MAX_FINDINGS_REPORTED:
+                    break
+            if diff_paths and len(findings) < MAX_FINDINGS_REPORTED:
+                wt_diff = _run_git(
+                    ["diff", "--unified=0", "--no-color", "--no-ext-diff", "--", *diff_paths],
+                    cwd=effective_cwd,
+                    git_dir=action.git_dir,
+                    work_tree=action.work_tree,
+                    env=env,
+                )
+                if wt_diff:
+                    _scan_unified_diff(wt_diff, findings)
 
     if not findings:
         _refuse_missing_objects(action, effective_cwd, env, failures)

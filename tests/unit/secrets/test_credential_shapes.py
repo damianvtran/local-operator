@@ -9191,3 +9191,32 @@ def test_r1_1_credential_shaped_auth_values_stay_masked() -> None:
     for line in _R11_CREDENTIAL_LINES[4:7]:
         masked, _hits = scrub_shapes_with_hits(line)
         assert _R11_SHORT_B64 not in masked and _R11_B64 not in masked, line
+
+
+def test_vendor_prefixed_python_keyword_identifier_is_not_masked() -> None:
+    """A vendor-prefixed keyword bound to a bare local variable is code, not a token.
+
+    Field case (2026-12-22, session 7cbba8fd9620): multiline calls in
+    ``vault_agent/resolve.py`` and its tests use a seven-character keyword name
+    starting with a vendor prefix and pass a bare identifier. The whole pair must
+    stay byte-identical, on one line and inside multiline source; a real env-style
+    value with case or digits must still mask.
+    """
+    keyword = "rk_" + "sec1"
+    text = (
+        "def f():\n"
+        "    return call(\n"
+        "        " + keyword + "=" + "local_" + "x,\n"
+        "    )\n"
+        "    return g(" + keyword + "=" + keyword + ")\n"
+    )
+    masked, hits = scrub_shapes_with_hits(text)
+    assert masked == text and not hits
+
+    real_value = "AbC123" + "DEF456ghi789"
+    env_line = keyword + "=" + real_value
+    masked_env, hits_env = scrub_shapes_with_hits(env_line)
+    assert masked_env != env_line and hits_env
+    indented_env = "    " + env_line
+    masked_indented, hits_indented = scrub_shapes_with_hits(indented_env)
+    assert masked_indented != indented_env and hits_indented

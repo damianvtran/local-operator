@@ -820,6 +820,31 @@ def test_blocks_compound_git_init_add_commit_push_and_initialized_repo_add_all(
     assert secret not in hit_init_add_path[0]
 
 
+def test_same_command_add_commit_skips_unchanged_tracked_lines(tmp_path: Path) -> None:
+    """An unchanged line already in HEAD cannot block an unrelated commit."""
+    repo = _init_repo(tmp_path / "tracked_add")
+    benign = "            rk_" + "sec1=" + "local_" + "x,\n"
+    app = repo / "app.py"
+    original = "def f():\n    return call(\n" + benign + "    )\n"
+    app.write_text(original, encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "base")
+
+    modified = original + "# unrelated change\n"
+    app.write_text(modified, encoding="utf-8")
+    assert (
+        check_git_secret_leak('git add app.py && git commit -m "unrelated change"', cwd=str(repo))
+        is None
+    )
+
+    secret = "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    app.write_text(modified + 'KEY = "' + secret + '"\n', encoding="utf-8")
+    hit = check_git_secret_leak('git add app.py && git commit -m "add secret"', cwd=str(repo))
+    assert hit is not None
+    assert "app.py:" in hit[0]
+    assert secret not in hit[0]
+
+
 def test_uninitialized_walk_respects_gitignore_force_skip_dirs_binaries_symlinks_and_caps(
     tmp_path: Path,
 ) -> None:

@@ -2570,6 +2570,59 @@ _VENDOR_TAIL_IS_A_NAME = re.compile(r"[a-z]+(?:[-_/][a-z]+)+(?:/|=\S*)?")
 _VENDOR_TAIL_IS_ONE_WORD = re.compile(r"[a-z]{8,15}")
 
 
+def _is_vendor_identifier_keyword_argument(match: Match[str]) -> bool:
+    """Whether the match is a Python keyword argument whose value is a reference.
+
+    Field case (2026-12-22, session 7cbba8fd9620): a seven-character Python
+    keyword name starts with a vendor prefix and its value is a bare local
+    variable, so the pair contains no literal credential. ``_VENDOR_PATTERN``
+    allows ``=`` in the tail to catch env assignments, so it read the keyword
+    pair as one token and blocked unrelated commits and reads of source.
+
+    Release only identifier-to-identifier pairs in unambiguous call syntax: a
+    same-line argument after an opening parenthesis or comma inside an open
+    call, a multiline argument line whose only prefix is indentation and whose
+    value is followed by its comma, or an identical self-assignment. A real env
+    value has no call context and stays masked; quoted values are outside the
+    pattern and still handled by the assignment rules.
+    """
+    token = match.group(0)
+    if "=" not in token:
+        return False
+    name, _, value = token.partition("=")
+    if not (name.isidentifier() and value.isidentifier()):
+        return False
+    if name == value:
+        return True
+    text = match.string
+    start = match.start()
+    end = match.end()
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    start -= line_start
+    end -= line_start
+    index = start - 1
+    while index >= 0 and line[index] in " \t":
+        index -= 1
+    if (
+        index >= 0
+        and line[index] in "(,"
+        and line[: index + 1].count("(") > line[: index + 1].count(")")
+    ):
+        return True
+    before = line[:start]
+    after = line[end:]
+    return (
+        before.strip() == ""
+        and bool(before)
+        and before[0] in " \t"
+        and after.lstrip().startswith(",")
+    )
+
+
 def _vendor_tail_guard(match: Match[str]) -> bool:
     """Reject an issuer-looking prefix followed by an ordinary NAME.
 
@@ -2587,6 +2640,8 @@ def _vendor_tail_guard(match: Match[str]) -> bool:
     ``npm``/``pypi`` spell it in the pattern: a name is a name under either, and
     the fixed table was the same defect left half-fixed.
     """
+    if _is_vendor_identifier_keyword_argument(match):
+        return False
     tail = match.group(0)
     for prefix in _VENDOR_SEPARATED_PREFIXES:
         if tail.lower().startswith(prefix.lower()):
