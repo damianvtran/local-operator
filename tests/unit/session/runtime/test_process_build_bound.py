@@ -634,6 +634,75 @@ async def test_a_lost_install_is_never_abandoned(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_lost_install_queues_no_resume_when_no_live_turn_was_cut(monkeypatch) -> None:
+    """F1 (review round 1): ``is_busy()`` is not the question; a cut live turn is.
+
+    A runtime busy only with work that has no live turn (a background bash job, a
+    subagent, a parked wake) used to get DEFAULT_RESUME_MESSAGE with wake=True at the
+    bound; the successor then opened an unrequested "continue" turn after disposal
+    destroyed work that was not a turn at all. Only ``disposal_cuts_a_turn()`` (or a
+    turn already ended owing the successor) may queue a resume.
+    """
+    monkeypatch.setattr(child_mod, "_successor_install_ready", lambda: True)
+    begun = 1_000.0
+    bound = begun + child_mod.GONE_INSTALL_DRAIN_S
+
+    class Leaving(FakeHandle):
+        async def queue_interrupted_work(self) -> None:
+            queued.append(self.disposed)
+
+    class BackgroundOnlySession:
+        turn_owed_to_successor = False
+        graceful_cancel_requested = False
+
+        def disposal_cuts_a_turn(self) -> bool:
+            return False
+
+    queued: list[bool] = []
+    handle = Leaving(busy=True)
+    handle._session = BackgroundOnlySession()
+    lost = _latched(handle, files_gone=True)
+    stop = asyncio.Event()
+    assert not await child_mod._drain_for(lost, handle, FakeRegistrant(), stop, now=begun)
+    assert await child_mod._drain_for(lost, handle, FakeRegistrant(), stop, now=bound + 1)
+    assert stop.is_set() and handle.disposed
+    assert queued == [], "no turn was cut, so no resume is owed"
+
+    class OwingSession(BackgroundOnlySession):
+        turn_owed_to_successor = True
+
+    queued.clear()
+    owed = Leaving(busy=True)
+    owed._session = OwingSession()
+    owed_lost = _latched(owed, files_gone=True)
+    stop = asyncio.Event()
+    assert not await child_mod._drain_for(owed_lost, owed, FakeRegistrant(), stop, now=begun)
+    assert await child_mod._drain_for(owed_lost, owed, FakeRegistrant(), stop, now=bound + 1)
+    assert queued == [False], "a turn that already ended owing a successor is still queued once"
+
+
+@pytest.mark.asyncio
+async def test_a_latched_gone_install_says_why_it_keeps_refusing(monkeypatch, caplog) -> None:
+    """F7 (review round 1): the latched path used to refuse silently.
+
+    The reaper's "reinstall Local Operator" line is gated on ``drain is None or not
+    drain.files_gone``, so once the gone-install drain had latched and the successor
+    install then disappeared, every tick returned False with nothing logged.
+    """
+    handle = FakeHandle(busy=True)
+    handle._session = _WorkingSession()
+    lost = _latched(handle, files_gone=True)
+    stop = asyncio.Event()
+    monkeypatch.setattr(child_mod, "_successor_install_ready", lambda: False)
+    for at in (1_000.0, 1_001.0, 1_002.0):
+        assert not await child_mod._drain_for(lost, handle, FakeRegistrant(), stop, now=at)
+    said = [r for r in caplog.records if "reinstall Local Operator" in r.getMessage()]
+    assert len(said) == 1, "one line per loss, not one per tick"
+    assert said[0].levelname == "ERROR"
+    assert not stop.is_set() and not handle.disposed
+
+
+@pytest.mark.asyncio
 async def test_a_lost_install_waits_for_somewhere_to_go(
     disk, monkeypatch, tmp_path, caplog
 ) -> None:

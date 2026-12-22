@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from local_operator import loaded_tree
 from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE
 from local_operator.harness.message_types import (
     OWED_REPLY_REMINDER_MESSAGE_TYPE,
@@ -472,6 +473,25 @@ async def test_e_a_turn_that_dies_journals_an_incident_and_the_successor_answers
     await third.prompt("wake again", harness_injected=True)
     assert third._owed_reply == [], "the closed marker is not rebuilt again"
     await third.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e_a_turn_that_dies_of_a_gone_install_still_persists_the_owed_reply(tmp_path):
+    """F4 (review round 1): the LoadedTreeGone early return skipped the marker.
+
+    That branch publishes a retirement rather than an incident, but the debt is
+    rebuilt by a respawned runtime from this transcript marker alone; without it
+    the answer a person was owed died with the removed install.
+    """
+    session, _ = make(tmp_path, Stream([]))
+    session._note_run_input(Message.user("where are we on ENG-1?"))
+    gone = loaded_tree.LoadedTreeGone(
+        "local_operator.providers.recovery_probe", "This session is moving.", moving=True
+    )
+    assert await session.journal_turn_failure(gone)
+    raw = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert owed.OWED_REPLY_MARKER_TYPE in raw and "where are we on ENG-1?" in raw
+    await session.dispose()
 
 
 @pytest.mark.asyncio

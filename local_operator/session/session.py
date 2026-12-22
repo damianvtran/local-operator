@@ -26924,6 +26924,23 @@ class Session:
         if skew:
             await self.journal_incident("build skew", rendered=skew)
 
+    async def _persist_owed_reply_marker(self) -> None:
+        """Write an open owed-reply debt to the transcript so a respawn rebuilds it.
+
+        Best-effort: the incident or outcome that follows still lands even when the
+        transcript refuses the row.
+        """
+        if not self._owed_reply:
+            return
+        try:
+            await self._transcript.append_custom(
+                _owed.OWED_REPLY_MARKER_TYPE,
+                {"messages": [item.to_details() for item in self._owed_reply]},
+            )
+            self._owed_reply_marker_open = True
+        except Exception:  # noqa: BLE001 — the incident below still lands
+            logger.debug("could not write the owed-reply marker", exc_info=True)
+
     async def journal_turn_failure(self, exc: BaseException) -> bool:
         """Make a turn that died before the model answered VISIBLE.
 
@@ -26945,6 +26962,11 @@ class Session:
             # of the turn, which goes with it: recorded as the retirement it is.
             cause = "runtime-retired" if exc.moving else ""
             self._cut_off_cause = cause or self._cut_off_cause
+            # The debt is durable before the outcome is published: a respawned
+            # runtime rebuilds it from this marker alone, and this branch returns
+            # without reaching the block below. A turn that dies of the gone
+            # install still owes the person who opened it an answer.
+            await self._persist_owed_reply_marker()
             await self._publish_failed_run_outcome(str(exc), cut_off_cause=cause)
             return await self.journal_incident(str(exc), rendered=str(exc))
         from local_operator.session.runtime import build_skew
@@ -26956,15 +26978,7 @@ class Session:
                 "[session incident] this turn failed before the model answered: "
                 f"{type(exc).__name__}: {exc}"
             )
-        if self._owed_reply:
-            try:
-                await self._transcript.append_custom(
-                    _owed.OWED_REPLY_MARKER_TYPE,
-                    {"messages": [item.to_details() for item in self._owed_reply]},
-                )
-                self._owed_reply_marker_open = True
-            except Exception:  # noqa: BLE001 — the incident below still lands
-                logger.debug("could not write the owed-reply marker", exc_info=True)
+        await self._persist_owed_reply_marker()
         journalled = await self.journal_incident(str(exc) or type(exc).__name__, rendered=rendered)
         await self._publish_failed_run_outcome(rendered)
         return journalled

@@ -19,6 +19,12 @@ A MODULE THAT IS REALLY MISSING STAYS LOUD. With the install present the finder
 declines, and Python raises its ordinary ``ModuleNotFoundError`` with the real name:
 a packaging mistake must never be reported as a move.
 
+A TRANSIENT WINDOW IS NOT A MOVE. The finder has no install-settle of its own, so an
+in-place upgrade (old tree removed before the new one is written) can fail a turn's
+first-party import with :class:`LoadedTreeGone` inside that window. The drain's
+sustained-missing settle means no successor is started for that turn: the failure is
+terminal for THAT turn — try again in a moment — not a handover.
+
 STDLIB ONLY, and loaded at module scope by the runtime: code that explains a missing
 install cannot itself be waiting to be imported from it.
 """

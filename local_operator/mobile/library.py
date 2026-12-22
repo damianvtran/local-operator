@@ -70,6 +70,21 @@ def _refused(error: TagRefused) -> LibraryRouteError:
     return LibraryRouteError(422, error.code, str(error))
 
 
+def _module_present(dotted: str) -> bool:
+    """Whether ``dotted`` can be imported, without importing it.
+
+    ``importlib.util.find_spec`` raises instead of answering ``None`` when the
+    loaded install is gone: ``loaded_tree.TreeWatch`` sits on ``sys.meta_path`` and
+    raises ``LoadedTreeGone`` (a ``ModuleNotFoundError``) for submodule probes.
+    A capability probe describes what this build can offer; a removed install
+    offers nothing, so it must read as absent rather than fail the route.
+    """
+    try:
+        return importlib.util.find_spec(dotted) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def is_available() -> bool:
     """Whether the Library backend is importable on this build.
 
@@ -77,12 +92,12 @@ def is_available() -> bool:
     lazily, but a phone must not render a destination that its relay cannot
     serve; ``find_spec`` answers without importing SQLite or Pillow.
     """
-    return importlib.util.find_spec("local_operator.library") is not None
+    return _module_present("local_operator.library")
 
 
 def librarian_available() -> bool:
     """Whether the Librarian module exists (the capability the design names)."""
-    return importlib.util.find_spec("local_operator.librarian") is not None
+    return _module_present("local_operator.librarian")
 
 
 def _flag(raw: str | None, name: str) -> bool | None:

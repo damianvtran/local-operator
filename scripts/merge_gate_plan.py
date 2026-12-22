@@ -120,6 +120,12 @@ E2E_PROD_PREFIXES: tuple[str, ...] = (
     "local_operator/mcp/",
 )
 
+#: Single product files outside those subtrees that arm the same e2e smoke. The
+#: import-system finder is the whole lost-install path in one module: a PR touching
+#: only it still needs the runtime-refresh e2e that proves a session outlives its
+#: install.
+E2E_PROD_FILES: frozenset[str] = frozenset({"local_operator/loaded_tree.py"})
+
 E2E_TOUCHING_PREFIXES: tuple[str, ...] = (*E2E_PROD_PREFIXES, "tests/e2e/")
 
 #: Above this many targeted e2e files, split across the full 2-shard e2e matrix.
@@ -1259,7 +1265,9 @@ def plan(
         n_shards = 1 if selected_weight <= ONE_SHARD_MAX_SECONDS else 2
         buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
 
-        touches_prod_e2e = any(p.startswith(E2E_PROD_PREFIXES) for p in changed)
+        touches_prod_e2e = any(
+            p.startswith(E2E_PROD_PREFIXES) or p in E2E_PROD_FILES for p in changed
+        )
         e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
             root, changed, include_core_smoke=touches_prod_e2e
         )

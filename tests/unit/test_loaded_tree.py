@@ -64,3 +64,16 @@ def test_an_optional_top_level_package_still_reads_as_not_installed(package) -> 
     shutil.rmtree(root)
     assert importlib.util.find_spec("no_such_top_level_package") is None
     assert not watch.needed
+
+
+def test_a_submodule_probe_on_a_gone_tree_raises_too(package) -> None:
+    """F5 (review round 1): ``find_spec`` is not only called by real imports.
+
+    Capability probes (``mobile.library``'s ``is_available``) call it expecting
+    ``None``; on a gone tree the finder raises for the submodule probe, so those
+    callers must read the exception as absent.
+    """
+    root, watch = package
+    shutil.rmtree(root)
+    with pytest.raises(loaded_tree.LoadedTreeGone):
+        importlib.util.find_spec("gone_probe.absent")

@@ -3205,6 +3205,10 @@ class _Drain:
     #: the drain ends in an exit (:func:`_leave_gone_install`), never in
     #: :func:`_abandon_move`.
     files_gone: bool = False
+    #: Whether the latched-drain path has already said the successor install is
+    #: missing (:func:`_drain_for`). One line per loss, not one per tick: the
+    #: reaper's own ``stranded`` line only covers the pre-latch path.
+    stranded_logged: bool = False
 
 
 def _transcript_footprint(transcript: object) -> "tuple[Any, ...]":
@@ -4253,10 +4257,22 @@ async def _drain_for(
     # than below it.
     if at < drain.stagger_until:
         return False
-    if drain.files_gone and not _successor_install_ready():
-        # The install this was moving to went too. Stay latched and ask again on the
-        # next tick: an exit now would leave the session with nothing to start it.
-        return False
+    if drain.files_gone:
+        if not _successor_install_ready():
+            # The install this was moving to went too. Stay latched and ask again on
+            # the next tick: an exit now would leave the session with nothing to
+            # start it. SAY SO ONCE: the reaper's own "reinstall" line (``_reaper``)
+            # is gated on ``drain is None or not drain.files_gone``, so without this
+            # a latched drain would keep refusing admissions with no reason logged.
+            # Reset when an install is back, so a second loss is stated again.
+            if not drain.stranded_logged:
+                drain.stranded_logged = True
+                logger.error(
+                    "session runtime: the install this process loaded is gone and there is "
+                    "no current install to move to; reinstall Local Operator"
+                )
+            return False
+        drain.stranded_logged = False
     if not _idle_for_refresh(handle):
         # A SIGNAL drain draws no abandonment arms, and the guard is the
         # trigger's own token: ``_abandon_move`` RELEASES the latch and keeps
@@ -4347,8 +4363,27 @@ async def _leave_gone_install(
     path then exits and queues the rest for the successor. Asked again on every tick
     because a prompt admitted before the latch can still open a turn after it.
 
+    THE BOUND IS A FIXED DWELL FROM THE LATCH, NOT PROGRESS-GATED — the explicit
+    trade-off against :class:`_SignalDrainBound`, which refuses a wall-clock
+    ceiling for a turn that keeps reporting movement or has a step in flight
+    (an honest turn measured 2h42m) and reaps only after no movement AND no step
+    for its whole bound. Here the cut is taken at :data:`types.GONE_INSTALL_DRAIN_S`
+    even while a tool call is still executing, so partial side effects of that
+    call can be lost, and the resume queued for the successor (only when a live
+    turn was actually cut, see below) can repeat the step. The bound is kept
+    because the next step may need a module that no longer exists: waiting out a
+    progressing turn trades a cut at a known point for a turn that dies at an
+    arbitrary import, and there is no build to go back to.
+
     A step that never reaches a boundary is cut at :data:`types.GONE_INSTALL_DRAIN_S`.
-    Work was in flight by definition, so its continuation is always queued.
+    Its continuation is queued ONLY when a live turn was actually cut
+    (``disposal_cuts_a_turn()``) or the turn already ended owing a successor
+    (``turn_owed_to_successor``): ``is_busy()`` also counts work that is not a
+    turn (background jobs, subagents, parked wakes, MCP tasks, keepalive fires,
+    background tasks), and spooling a resume for those would start an unrequested
+    model turn after the disposal destroyed the detached work it was doing. Both
+    facts are read BEFORE ``_clean_exit`` because the disposal is what cuts the
+    turn.
     """
     assert drain.progress is not None  # opened by ``_drain_for`` on this same tick
     session = getattr(handle, "_session", None)
@@ -4364,7 +4399,14 @@ async def _leave_gone_install(
         "install; handing it over now",
         GONE_INSTALL_DRAIN_S,
     )
-    await _queue_interrupted_work(handle)
+    # Read before the disposal: ``_clean_exit`` is what cuts a live turn, and the
+    # idle path's own gate (``turn_owed_to_successor``) stays where it is for turns
+    # that reach a boundary on their own.
+    turn_cut = bool(callable(cuts) and cuts()) or bool(
+        getattr(session, "turn_owed_to_successor", False)
+    )
+    if turn_cut:
+        await _queue_interrupted_work(handle)
     await _hand_wakes_to_successor(handle)
     getattr(handle, "_deny_pending_gates", lambda: None)()
     await _clean_exit(handle, runtime, reason=drain.reason, detail=drain.detail)
