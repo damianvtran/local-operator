@@ -167,7 +167,9 @@ class _MockClassifier:
 def _sample_trace(friction_v1: Any = None) -> dict[str, Any]:
     record: dict[str, Any] = {
         "trace_id": "a" * 32,
-        "day": "2026-12-18",
+        # Today, not a literal: the uploader drops rows older than V2_TTL_DAYS, so
+        # a fixed day passes for three days and then fails on every branch.
+        "day": time.strftime("%Y-%m-%d", time.gmtime()),
         "workflow_class": "coder",
         "outcome": "done",
         "spans": [
