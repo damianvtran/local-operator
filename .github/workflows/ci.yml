@@ -195,9 +195,10 @@ jobs:
        needs.changes.outputs.i18n != 'false' ||
        needs.changes.outputs.budget != 'false')
     runs-on: ubuntu-latest
-    # Full-tree lint (flake8 + black + isort on 5,200+ files) runs ~7.5-8.5m;
-    # keep headroom above 10m so legitimate config-change full sweeps never flake.
-    timeout-minutes: 15
+    # Full-tree lint (flake8 + black + isort on 5,200+ files) took ~9-10m until
+    # 2026-12-20. Since 2026-12-21 it passes 15m on the nightly run and on any PR
+    # that edits this file, so the old 15m bound cancelled it mid-black.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
