@@ -446,6 +446,84 @@ def test_finished_downloads_are_bounded(jobs: ForgeJobs, monkeypatch: pytest.Mon
         Rig.until(lambda job=job: jobs.poll(job, DEVICE)["state"] == "done")
 
 
+def test_held_downloads_stay_under_the_per_device_byte_cap(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Eight polled downloads at the cap keep a ninth waiting, and total disk stays at the cap."""
+    monkeypatch.setattr(jobs_mod, "MAX_DOWNLOADS", 8)
+    monkeypatch.setattr(jobs_mod, "MAX_HELD_DOWNLOAD_BYTES", 256)
+
+    def offer(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "pack"
+        path.write_bytes(b"x" * 32)
+        return {"size": job.serve(path)}
+
+    held = [_start(jobs, offer) for _ in range(8)]
+    Rig.until(lambda: sum(jobs.poll(job, DEVICE)["state"] == "done" for job in held) == 8)
+    ninth = _start(jobs, offer)
+    Rig.until(lambda: jobs._jobs[ninth].state == "waiting_download")
+
+    def held_bytes() -> int:
+        return sum(p.stat().st_size for p in jobs.jobs_dir.rglob("*") if p.is_file())
+
+    for _ in range(3):
+        assert all(jobs.poll(job, DEVICE)["state"] == "done" for job in held)
+        assert jobs.poll(ninth, DEVICE)["state"] != "done"
+    assert jobs._jobs[ninth].state == "waiting_download"
+    assert held_bytes() == 8 * 32 <= jobs_mod.MAX_HELD_DOWNLOAD_BYTES
+    # A waiting download holds no second pack on disk.
+    assert not (jobs.jobs_dir / ninth / "pack").exists()
+
+    assert jobs.chunk_get(held[0], DEVICE, 0, 32)["eof"] is True
+    Rig.until(lambda: jobs.poll(ninth, DEVICE)["state"] == "done")
+    assert held_bytes() == 8 * 32 <= jobs_mod.MAX_HELD_DOWNLOAD_BYTES
+
+
+def test_download_bytes_are_capped_before_the_count(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(jobs_mod, "MAX_DOWNLOADS", 8)
+    monkeypatch.setattr(jobs_mod, "MAX_HELD_DOWNLOAD_BYTES", 128)
+
+    def offer(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "pack"
+        path.write_bytes(b"x" * 32)
+        return {"size": job.serve(path)}
+
+    made = [_start(jobs, offer) for _ in range(8)]
+    Rig.until(lambda: all(jobs._jobs[job].state in ("done", "waiting_download") for job in made))
+    done = [job for job in made if jobs._jobs[job].state == "done"]
+    waiting = [job for job in made if jobs._jobs[job].state == "waiting_download"]
+    assert (len(done), len(waiting)) == (4, 4)
+    assert jobs.download_bytes_used(jobs._jobs[waiting[0]]) == 128
+
+    # Reading one frees its bytes for exactly one waiting job, never over the 128-byte cap.
+    assert jobs.chunk_get(done[0], DEVICE, 0, 32)["eof"] is True
+
+    def settled() -> bool:
+        return (
+            all(jobs._jobs[job].state in ("done", "waiting_download") for job in made)
+            and not any(lane.running for lane in jobs._lanes.values())
+            and sum(
+                1
+                for job in jobs._jobs.values()
+                if job.state == "done" and job._download is not None and not job._download_released
+            )
+            == 4
+        )
+
+    Rig.until(settled)
+    assert (
+        sum(
+            job._download_size
+            for job in jobs._jobs.values()
+            if job.state == "done" and job._download is not None and not job._download_released
+        )
+        == 128
+    )
+    assert sum(jobs._jobs[job].state == "waiting_download" for job in made) == 3
+
+
 def test_a_download_touched_recently_is_never_dropped_while_reading(
     jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

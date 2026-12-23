@@ -1300,7 +1300,11 @@ If the lending device's relay is killed outright (SIGKILL), a git command it had
 runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
 
 A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
-objects. A push with a delta chain deeper than 100 objects is refused.
+objects. A push with a delta chain deeper than 100 objects is refused. A push check may use at
+most 384 MiB for the uploaded pack plus the server-side objects a thin pack names as bases;
+each file it writes is capped at 384 MiB (roughly 832 MiB peak including the temporary pack and
+index). A device may hold at most 512 MiB of finished fetch downloads at once; one larger
+download is held only when nothing else is held, and waiting downloads keep no pack on disk.
 
 ## What a remote node can and cannot inherit
 

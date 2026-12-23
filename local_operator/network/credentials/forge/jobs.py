@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import contextlib
 import logging
 import os
 import secrets
@@ -42,6 +43,10 @@ ABANDONED_S = 60.0
 #: Finished jobs kept per device: those that hold a file until it is read, and the rest. Counted
 #: apart, so that many small answers cannot push out a pack somebody is still downloading.
 MAX_DOWNLOADS = 8
+#: Finished downloads one device may hold on disk at once. Ordinary 250 MiB clones and fetches
+#: fit (two of them fit side by side); one download larger than this is admitted only when the
+#: device holds nothing else, so a single very large fetch still completes.
+MAX_HELD_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_ANSWERS = 256
 FINISHED_TTL_S = 600.0
 JOB_DEADLINE_S = 1800.0
@@ -124,6 +129,7 @@ class ForgeJob:
         #: When the last upload byte arrived. A poll does not count.
         self._fed = 0.0
         self._download: Path | None = None
+        self._download_size = 0
         self._download_released = False
         self._setup_done = False
         self._pending: tuple[dict[str, Any] | None, ForgeRefusal | None] | None = None
@@ -168,6 +174,7 @@ class ForgeJob:
         stdout: Path | None = None,
         timeout: float = JOB_DEADLINE_S,
         limited: bool = False,
+        file_bytes: int | None = None,
     ) -> Completed:
         """Run one command in its own process group and wait for it.
 
@@ -183,7 +190,10 @@ class ForgeJob:
         if limited and os.name != "nt":
             # Set by a shell that then becomes the command: a ``preexec_fn`` is not safe here,
             # because the relay has other threads.
-            sizes = (str(UNTRUSTED_MEMORY_BYTES // 1024), str(_UNTRUSTED_FILE_BLOCKS))
+            blocks = _UNTRUSTED_FILE_BLOCKS
+            if file_bytes is not None:
+                blocks = max(1, file_bytes // 512)
+            sizes = (str(UNTRUSTED_MEMORY_BYTES // 1024), str(blocks))
             argv = ["/bin/sh", "-c", _LIMITED, *sizes, *argv]
         self._files += 1
         base = self.dir / f"run-{self._files}"
@@ -283,8 +293,10 @@ class ForgeJob:
 
     def serve(self, path: Path) -> int:
         """Offer ``path`` for ``chunk_get`` once the job is done; returns its size."""
+        size = path.stat().st_size
         self._download = path
-        return path.stat().st_size
+        self._download_size = size
+        return size
 
     # -- for the table -------------------------------------------------------
 
@@ -385,17 +397,26 @@ class ForgeJob:
 
     def _finish(self, result: dict[str, Any] | None, error: ForgeRefusal | None) -> None:
         defer = False
+        dropped: Path | None = None
         with self._jobs._cond:  # jobs -> job lock order everywhere
             with self._cond:
                 self.result, self.error = result, error
                 if error is None and self._download is not None:
-                    if self._jobs.downloads_used(self) < MAX_DOWNLOADS:
+                    if self._jobs.download_slot(self):
                         self.state = "done"
                         self.touched = time.monotonic()
                     elif self._killed is not None:
                         self.state = "failed"
                         self.touched = time.monotonic()
                     else:
+                        # Do not keep a full pack on disk while waiting for a slot: the next
+                        # turn rebuilds it, so a device cannot fill the disk with waiting copies.
+                        dropped = self._download
+                        self._download = None
+                        # Keep _download_size: _next uses it to reserve this job's bytes
+                        # when it is picked again, before the handler rebuilds the pack.
+                        self._pending = None
+                        self._setup_done = False
                         self.state = "waiting_download"
                         self.touched = time.monotonic()
                         defer = True
@@ -404,6 +425,9 @@ class ForgeJob:
                     self.touched = time.monotonic()
             if defer:
                 self._jobs._cond.notify_all()
+        if dropped is not None:
+            with contextlib.suppress(OSError):
+                dropped.unlink()
         if not defer and (
             self.error is not None or self._killed is not None or self._download is None
         ):
@@ -432,6 +456,7 @@ class ForgeJob:
     def _discard(self) -> None:
         with self._cond:  # the job's thread and a cancel can both get here
             self._download = None
+            self._download_size = 0
             self._download_released = True
             shutil.rmtree(self._dir, ignore_errors=True)
 
@@ -575,8 +600,13 @@ class ForgeJobs:
         eof = offset + len(data) >= size
         if eof:
             with self._cond:
-                job._download_released = True
+                with job._cond:
+                    job._download_released = True
+                    job._download_size = 0
                 self._cond.notify_all()
+            # The whole file has been read: free its disk now rather than waiting for a sweep.
+            with contextlib.suppress(OSError):
+                path.unlink()
         return {
             "data": base64.b64encode(data).decode("ascii"),
             "offset": offset,
@@ -584,21 +614,34 @@ class ForgeJobs:
             "eof": eof,
         }
 
-    def downloads_used(self, job: ForgeJob) -> int:
-        """Downloads held by ``job``'s device, excluding ``job`` itself. Holds the lock."""
-        return sum(
-            1
+    def _held_downloads(self, job: ForgeJob) -> list[ForgeJob]:
+        """Other finished downloads held on disk for ``job``'s device. Holds the lock."""
+        return [
+            other
             for other in self._jobs.values()
             if other.device_id == job.device_id
             and other.id != job.id
             and other.state == "done"
             and other._download is not None
             and not other._download_released
-        )
+        ]
+
+    def downloads_used(self, job: ForgeJob) -> int:
+        """Downloads held by ``job``'s device, excluding ``job`` itself. Holds the lock."""
+        return len(self._held_downloads(job))
+
+    def download_bytes_used(self, job: ForgeJob) -> int:
+        """Bytes of other downloads held for ``job``'s device. Holds the lock."""
+        return sum(other._download_size for other in self._held_downloads(job))
 
     def download_slot(self, job: ForgeJob) -> bool:
         """Whether a waiting download may be admitted now. Holds the lock."""
-        return self.downloads_used(job) < MAX_DOWNLOADS
+        if self.downloads_used(job) >= MAX_DOWNLOADS:
+            return False
+        held = self.download_bytes_used(job)
+        if job._download_size > MAX_HELD_DOWNLOAD_BYTES:
+            return held == 0
+        return held + job._download_size <= MAX_HELD_DOWNLOAD_BYTES
 
     def cancel(self, job_id: str, device_id: str) -> dict[str, Any]:
         """End a job, or release a finished one's files."""
@@ -686,12 +729,17 @@ class ForgeJobs:
             reverse=True,
         )
         downloads: collections.Counter[str] = collections.Counter()
+        download_bytes: collections.Counter[str] = collections.Counter()
         answers: collections.Counter[str] = collections.Counter()
         for job in finished:
             expired = now - job.touched > FINISHED_TTL_S
             if job._download is not None:
                 downloads[job.device_id] += 1
-                over = downloads[job.device_id] > MAX_DOWNLOADS
+                download_bytes[job.device_id] += job._download_size
+                over = downloads[job.device_id] > MAX_DOWNLOADS or (
+                    downloads[job.device_id] > 1
+                    and download_bytes[job.device_id] > MAX_HELD_DOWNLOAD_BYTES
+                )
                 # A download touched in the last minute may still be in flight; never drop it.
                 old = now - job.touched > ABANDONED_S
                 if expired or (over and old):
@@ -709,14 +757,10 @@ class ForgeJobs:
         busy = {job.device_id for job in lane.running}
 
         def runnable(job: ForgeJob) -> bool:
-            if (
-                job._setup_done
-                and job._download is not None
-                and not job._download_released
-                and not self.download_slot(job)
-            ):
-                return False
-            return True
+            waiting = job.state == "waiting_download" or (
+                job._setup_done and job._download is not None and not job._download_released
+            )
+            return not waiting or self.download_slot(job)
 
         ready = [j for j in lane.queue if runnable(j)]
         if not ready:

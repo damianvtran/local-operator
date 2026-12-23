@@ -65,6 +65,16 @@ MAX_COMMITS_BYTES = 64 * 1024 * 1024
 #: Delta-chain checking and strict object checks are bounded; a slow pack is stopped with its
 #: process group well before the job deadline.
 PUSH_VERIFY_S = 120.0
+#: What one push check may put in its quarantine folder: the uploaded pack plus the mirror
+#: objects a thin pack names as bases. It fits a full 256 MiB upload and a 128 MiB base object.
+#: ``index-pack`` writes its temporary pack and the completed pack here; a per-file limit of
+#: MAX_CHECK_PACK_BYTES on that child and the post-check below bound the transient peak to
+#: about twice this pack cap plus the index (MAX_CHECK_PEAK_BYTES).
+MAX_CHECK_PACK_BYTES = 384 * 1024 * 1024
+MAX_CHECK_PEAK_BYTES = 2 * MAX_CHECK_PACK_BYTES + 64 * 1024 * 1024
+#: Pack and compression overhead between the uploaded bytes and the completed pack.
+_PACK_SLACK = 1024 * 1024
+_BASE_BATCH = 65536
 
 #: Refused whether or not the forge protects them: these usually deploy.
 ALWAYS_PROTECTED = frozenset({"main", "master", "production"})
@@ -207,12 +217,83 @@ def _check_protected(updates: dict[str, str], repo: RepoFacts) -> None:
     _refuse_protected(updates, (repo.default_branch, *repo.protected))
 
 
+def _thin_base_bytes(git: OwnerGit, bases: frozenset[str], *, stop_over: int) -> int:
+    """Uncompressed bytes of the mirror objects a thin pack names as bases.
+
+    Missing names are not counted: they are either already in the upload (the complete pack
+    carries them) or ``index-pack`` refuses the pack itself. Stops once over ``stop_over``,
+    since only the comparison with the budget remains.
+    """
+    total = 0
+    ordered = sorted(bases)
+    for start in range(0, len(ordered), _BASE_BATCH):
+        batch = ordered[start : start + _BASE_BATCH]
+        done = git.run(
+            "cat-file",
+            "--batch-check=%(objectsize)",
+            stdin="".join(f"{oid}\n" for oid in batch).encode(),
+            what="reading the pushed commits (run git fetch, then push again)",
+        )
+        for line in done.stdout.splitlines():
+            text = line.strip()
+            if text.isdigit():
+                total += int(text)
+        if total > stop_over:
+            return total
+    return total
+
+
+def _check_quarantine(quarantine: Path) -> None:
+    """The post-check for OSes that do not enforce the index-pack file-size limit."""
+    total = 0
+    for path in quarantine.rglob("*"):
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        total += size
+        if size > MAX_CHECK_PACK_BYTES:
+            raise ForgeRefusal(
+                "too_large",
+                "checking this push would need more than "
+                f"{MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of temporary space on the "
+                "owner device",
+            )
+    if total > MAX_CHECK_PEAK_BYTES:
+        raise ForgeRefusal(
+            "too_large",
+            f"checking this push would use more than {MAX_CHECK_PEAK_BYTES // (1024 * 1024)} MiB "
+            "of temporary space on the owner device",
+        )
+
+
 def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -> None:
     (quarantine / "pack").mkdir(mode=0o700, parents=True)
-    git.quarantine = quarantine
     if pack is None:
+        git.quarantine = quarantine
         return
-    packscan.check_pack(pack, git.job.check, id_bytes=id_bytes)
+    info = packscan.check_pack(pack, git.job.check, id_bytes=id_bytes)
+    uploaded = pack.stat().st_size
+    budget = MAX_CHECK_PACK_BYTES - _PACK_SLACK - uploaded
+    if budget < 0:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push needs more than {MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of "
+            "temporary space on the owner device",
+        )
+    left = max(0, packscan.MAX_EXPANDED_BYTES - info.expanded)
+    thin_bytes = _thin_base_bytes(git, info.bases, stop_over=min(budget, left))
+    if thin_bytes > budget:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push needs more than {MAX_CHECK_PACK_BYTES // (1024 * 1024)} MiB of "
+            "temporary space on the owner device",
+        )
+    if info.expanded + thin_bytes > packscan.MAX_EXPANDED_BYTES:
+        raise ForgeRefusal(
+            "too_large",
+            f"this push expands to more than {packscan.MAX_EXPANDED_BYTES // 1024**3} GiB",
+        )
+    git.quarantine = quarantine
     git.run(
         "index-pack",
         f"--threads={gitexec.OWNER_GIT_THREADS}",
@@ -223,7 +304,9 @@ def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -
         stdin=pack,
         what="reading the pushed commits (run git fetch, then push again)",
         timeout=PUSH_VERIFY_S,
+        file_bytes=MAX_CHECK_PACK_BYTES,
     )
+    _check_quarantine(quarantine)
     pack.unlink(missing_ok=True)
 
 

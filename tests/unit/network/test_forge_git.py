@@ -10,6 +10,7 @@ import resource
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from collections.abc import Iterator
@@ -802,7 +803,9 @@ def test_git_has_a_memory_limit_of_its_own(
 ) -> None:
     """The second line, with the first one switched off."""
     sha = rig.commit(work, "a", BOT)
-    monkeypatch.setattr(packscan, "check_pack", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        packscan, "check_pack", lambda *args, **kwargs: packscan.PackInfo(0, frozenset())
+    )
     pack = _bomb(16 * 1024 * 1024 - 1, 20)
     _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
     if sys.platform == "darwin":
@@ -811,6 +814,85 @@ def test_git_has_a_memory_limit_of_its_own(
     monkeypatch.setattr(gitexec, "MAX_OBJECT_BYTES", 2**40)
     monkeypatch.setattr(jobs_mod, "UNTRUSTED_MEMORY_BYTES", 256 * 1024 * 1024)
     _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
+
+
+def _large_thin_pack(rig: Rig) -> tuple[Path, str, bytes]:
+    """A 30 MiB blob on the forge's main, and a small thin pack changing one byte of it."""
+    seed = rig.seed()
+    big = os.urandom(30 * 1024 * 1024)
+    (seed / "big.bin").write_bytes(big)
+    rig.git("add", "-A", cwd=seed)
+    main = rig.commit_index(seed, "big", HUMAN)
+    rig.git("push", "-q", str(rig.bare()), "main", cwd=seed)
+    path = rig.base / "thin-work"
+    rig.git("clone", "-q", str(rig.bare()), str(path))
+    rig.git("switch", "-q", "-c", "feat/thin", cwd=path)
+    changed = bytearray(big)
+    changed[-1] ^= 1
+    (path / "big.bin").write_bytes(bytes(changed))
+    rig.git("add", "-A", cwd=path)
+    sha = rig.commit_index(path, "thin", BOT)
+    return path, sha, rig.pack(path, sha, without=(main,))
+
+
+def test_a_tiny_thin_pack_is_bounded_by_its_base_objects(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer's repro: 1 KiB uploaded, 30 MiB mirror base copied; bounded, not capped out."""
+    path, sha, pack = _large_thin_pack(rig)
+    assert len(pack) < 4096
+    seen: dict[str, int] = {}
+    original = push._check_quarantine
+
+    def observe(quarantine: Path) -> None:
+        files = [p for p in quarantine.rglob("*") if p.is_file()]
+        seen["completed"] = sum(p.stat().st_size for p in files if p.suffix == ".pack")
+        seen["largest"] = max((p.stat().st_size for p in files), default=0)
+        original(quarantine)
+
+    monkeypatch.setattr(push, "_check_quarantine", observe)
+    peak = [0]
+    stop = threading.Event()
+    jobs_dir = rig.root / "network" / "forge" / "jobs"
+
+    def watch() -> None:
+        while not stop.is_set():
+            total = 0
+            if jobs_dir.exists():
+                for item in jobs_dir.rglob("*"):
+                    with contextlib.suppress(OSError):
+                        total += item.stat().st_size
+            peak[0] = max(peak[0], total)
+            stop.wait(0.005)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        assert rig.raw_push(path, {"refs/heads/feat/thin": sha}, pack=pack)["state"] == "done"
+    finally:
+        stop.set()
+        thread.join()
+    assert seen["completed"] >= 30 * 1024 * 1024
+    assert seen["largest"] <= push.MAX_CHECK_PACK_BYTES
+    assert peak[0] <= push.MAX_CHECK_PEAK_BYTES
+
+
+def test_a_thin_pack_over_the_check_budget_is_refused_before_it_runs(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha, pack = _large_thin_pack(rig)
+    monkeypatch.setattr(push, "MAX_CHECK_PACK_BYTES", 4 * 1024 * 1024)
+    called = []
+    monkeypatch.setattr(push, "_check_quarantine", lambda quarantine: called.append(1))
+    _refused(rig.raw_push(path, {"refs/heads/feat/thin": sha}, pack=pack), "too_large")
+    assert called == []
+
+
+def test_a_normal_thin_pack_still_passes(rig: Rig, work: Path) -> None:
+    main = rig.on_forge("refs/heads/main")
+    sha = rig.commit(work, "normal thin", BOT)
+    pack = rig.pack(work, sha, without=(main,))
+    assert rig.raw_push(work, {FEATURE: sha}, pack=pack)["state"] == "done"
 
 
 def test_the_pack_reader_agrees_with_git(rig: Rig, work: Path, tmp_path: Path) -> None:
