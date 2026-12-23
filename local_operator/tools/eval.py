@@ -703,12 +703,14 @@ async def close_session_kernel(session_id: str) -> None:
     Also reaps any read-only kernels (``ro:<digest>:<session_id>``) belonging
     to ``session_id``.
     """
-    suffix = f":{session_id}"
     matching_keys: list[str] = [session_id]
     seen: set[str] = {session_id}
     for store in (_KERNELS, _ACTIVE_KERNELS, _LOST_KERNELS, _SERVED_KERNEL_KEYS):
         for candidate in list(store):
-            if candidate not in seen and candidate.startswith("ro:") and candidate.endswith(suffix):
+            if candidate in seen:
+                continue
+            parts = candidate.split(":", 2)
+            if len(parts) == 3 and parts[0] == "ro" and parts[2] == session_id:
                 seen.add(candidate)
                 matching_keys.append(candidate)
 

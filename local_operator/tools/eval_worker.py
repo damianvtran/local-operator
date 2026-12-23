@@ -1353,7 +1353,12 @@ def _make_show_image(
             )
 
         raw = _capture_image_bytes(source)
-        effective_max_edge = max_edge if max_edge is not None else clamped_default_edge
+        # Keep effective_max_edge as the caller's explicit max_edge (None unless
+        # specified) so parent eval.py applies its tall-portrait 1280px default
+        # (EVAL_IMAGE_TALL_DOC_EDGE) when default_image_max_edge=1024; pass
+        # clamped_default_edge only to _try_shrink_image_for_ipc for >3 MiB IPC
+        # downscaling.
+        effective_max_edge = max_edge
         ipc_raw_cap = sink.remaining_raw_budget(clean_caption, effective_max_edge)
         effective_cap = min(sink.max_raw_bytes, ipc_raw_cap)
 
@@ -1369,14 +1374,17 @@ def _make_show_image(
                 if effective_max_edge is None:
                     # Preserve a worker-selected 1280px tall-doc edge across IPC
                     # so parent ``eval.py`` does not re-downscale a pre-shrunk
-                    # tall portrait page a second time down to 1024px.
+                    # tall portrait page a second time down to the lower base
+                    # default edge.
                     try:
                         from PIL import Image as _PilImage
 
                         with _PilImage.open(io.BytesIO(raw)) as _im:
                             _edge = max(_im.size)
-                        if _edge > _IMAGE_SHRINK_DEFAULT_EDGE:
-                            effective_max_edge = min(_edge, _IMAGE_SHRINK_HIGH_DPI_EDGE)
+                        base_edge_floor = clamped_default_edge or _IMAGE_SHRINK_DEFAULT_EDGE
+                        upper_edge = max(_IMAGE_SHRINK_HIGH_DPI_EDGE, base_edge_floor)
+                        if _edge > base_edge_floor:
+                            effective_max_edge = min(_edge, upper_edge)
                     except Exception:  # noqa: BLE001
                         pass
             elif (
@@ -3011,6 +3019,288 @@ _RO_FIND_FORBIDDEN_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+_RO_FORBIDDEN_SHELL_NAMES: frozenset[str] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "csh",
+        "tcsh",
+        "ksh",
+        "ash",
+        "mksh",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "osascript",
+        "wscript",
+        "cscript",
+    }
+)
+
+# Legitimate realpath targets for allowlisted inspection tools (multi-call
+# binaries like busybox/coreutils and platform binary names like macOS bsdtar).
+# Checked ONLY after confirming the invoked command name is allowlisted and
+# never a shell.
+_RO_REALPATH_ALIAS_EXTRAS: frozenset[str] = frozenset(
+    {
+        "busybox",
+        "coreutils",
+        "toybox",
+        "bsdtar",
+        "gtar",
+        "gnutar",
+        "oosplash",
+        "soffice.bin",
+        "gsc",
+        "gswin64c",
+        "gswin32c",
+        "gs-nox11",
+        "llvm-strings",
+        "eu-strings",
+        "unzip-plain",
+        "zipinfo",
+    }
+)
+
+_RO_DANGEROUS_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "BASH_ENV",
+        "ENV",
+        "PYTHONSTARTUP",
+        "IFS",
+    }
+)
+
+_RO_GIT_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PAGER",
+        "PAGER",
+        "GIT_EDITOR",
+        "EDITOR",
+        "VISUAL",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    }
+)
+
+# Non-interactive no-op values that harness shells (NON_INTERACTIVE_ENV) may
+# already carry in ambient os.environ before hook setup; explicit subprocess
+# env overrides or any non-noop / newly mutated os.environ value are always
+# rejected when invoking git without a kernel sandbox.
+_RO_GIT_BENIGN_AMBIENT_KEYS: frozenset[str] = frozenset(
+    {"PAGER", "GIT_PAGER", "EDITOR", "VISUAL", "GIT_EDITOR"}
+)
+_RO_GIT_BENIGN_AMBIENT_VALUES: frozenset[str] = frozenset({"", "cat", "true", "false", ":"})
+
+# Read-only SQLite PRAGMAs permitted on connections targeting databases outside
+# RO_SCRATCH_DIR in audithook_only mode. Introspection PRAGMAs may accept a
+# target table/index argument; dual get/set PRAGMAs are allowed only when
+# queried without a value (arg2 is None).
+_RO_SQLITE_INTROSPECTION_PRAGMAS: frozenset[str] = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "index_xinfo",
+        "foreign_key_list",
+        "foreign_key_check",
+        "database_list",
+        "collation_list",
+        "function_list",
+        "module_list",
+        "pragma_list",
+        "compile_options",
+        "integrity_check",
+        "quick_check",
+    }
+)
+_RO_SQLITE_QUERY_ONLY_PRAGMAS: frozenset[str] = frozenset(
+    {
+        "page_count",
+        "page_size",
+        "freelist_count",
+        "schema_version",
+        "user_version",
+        "data_version",
+        "application_id",
+        "encoding",
+        "journal_mode",
+        "query_only",
+        "cache_size",
+        "synchronous",
+        "foreign_keys",
+        "busy_timeout",
+        "max_page_count",
+        "auto_vacuum",
+        "temp_store",
+        "locking_mode",
+        "legacy_file_format",
+        "recursive_triggers",
+    }
+)
+
+# Platform AT_FDCWD values (macOS=-2, Linux=-100) for validating dir_fd args.
+_POSIX_AT_FDCWD_VALUES: frozenset[int] = frozenset({-2, -100})
+
+_RO_FFMPEG_VALUE_OPTS: frozenset[str] = frozenset(
+    {
+        "-i",
+        "-f",
+        "-c",
+        "-codec",
+        "-vcodec",
+        "-acodec",
+        "-scodec",
+        "-vf",
+        "-af",
+        "-filter",
+        "-filter_complex",
+        "-filter_complex_script",
+        "-map",
+        "-map_metadata",
+        "-map_chapters",
+        "-ss",
+        "-t",
+        "-to",
+        "-sseof",
+        "-r",
+        "-s",
+        "-b",
+        "-vb",
+        "-ab",
+        "-ar",
+        "-ac",
+        "-pix_fmt",
+        "-preset",
+        "-crf",
+        "-qp",
+        "-q",
+        "-qscale",
+        "-vframes",
+        "-aframes",
+        "-dframes",
+        "-frames",
+        "-loglevel",
+        "-v",
+        "-threads",
+        "-metadata",
+        "-disposition",
+        "-aspect",
+        "-profile",
+        "-level",
+        "-movflags",
+        "-g",
+        "-bf",
+        "-keyint_min",
+        "-sc_threshold",
+        "-maxrate",
+        "-bufsize",
+        "-minrate",
+        "-strict",
+        "-hwaccel",
+        "-hwaccel_output_format",
+        "-stream_loop",
+        "-itsoffset",
+        "-itscale",
+        "-bsf",
+        "-color_primaries",
+        "-color_trc",
+        "-colorspace",
+        "-color_range",
+        "-sws_flags",
+        "-channel_layout",
+        "-sample_fmt",
+        "-vol",
+        "-vsync",
+        "-fps_mode",
+        "-start_number",
+        "-framerate",
+        "-pattern_type",
+        "-probesize",
+        "-analyzeduration",
+        "-fflags",
+        "-flags",
+        "-err_detect",
+        "-max_muxing_queue_size",
+        "-muxdelay",
+        "-muxpreload",
+        "-x264-params",
+        "-x265-params",
+        "-svtav1-params",
+        "-tune",
+        "-rc",
+        "-look_ahead",
+        "-tag",
+        "-timecode",
+        "-timestamp",
+        "-target",
+        "-sub_charenc",
+        "-canvas_size",
+        "-loop",
+        "-update",
+        "-compression_level",
+        "-quality",
+        "-shortest_buf_duration",
+        "-segment_time",
+        "-segment_format",
+        "-hls_time",
+        "-hls_list_size",
+    }
+)
+_RO_FFMPEG_STREAM_SPEC_PREFIXES: tuple[str, ...] = (
+    "-c:",
+    "-codec:",
+    "-b:",
+    "-q:",
+    "-qscale:",
+    "-frames:",
+    "-filter:",
+    "-bsf:",
+    "-tag:",
+    "-metadata:",
+    "-disposition:",
+    "-profile:",
+)
+_RO_FFMPEG_PATH_WRITING_OPTS: frozenset[str] = frozenset(
+    {
+        "-progress",
+        "-vstats_file",
+        "-passlogfile",
+        "-sdp_file",
+        "-hls_segment_filename",
+        "-segment_list",
+        "-master_pl_name",
+        "-dump_attachment",
+    }
+)
+
 
 def _normalize_exe_name(raw_exe: Any) -> str:
     try:
@@ -3053,20 +3343,40 @@ def _resolve_open_fd_path(fd: int) -> str | None:
     return None
 
 
-def _make_readonly_audit_hook(
-    ro_root: pathlib.Path, *, kernel_enforced: bool
-) -> Callable[[str, tuple[Any, ...]], None]:
-    """Build the Layer 3 PEP 578 audit hook confining writes to ``ro_root``."""
-    ro_root_real = os.path.realpath(str(ro_root))
-    ro_root_prefix = ro_root_real.rstrip(os.sep) + os.sep
-    devnull_real = os.path.realpath(os.devnull)
+def _decode_sqlite_file_uri(db_str: str) -> tuple[str, list[str]] | None:
+    """Parse a SQLite ``file:`` URI into ``(decoded_path, lowercase_modes)``."""
+    parsed = urllib.parse.urlsplit(db_str)
+    if parsed.netloc.lower() not in ("", "localhost"):
+        return None
+    decoded_path = urllib.parse.unquote(parsed.path)
+    if (
+        sys.platform == "win32"
+        and len(decoded_path) >= 3
+        and decoded_path[0] == "/"
+        and decoded_path[2] == ":"
+    ):
+        decoded_path = decoded_path[1:]
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    modes = [m.lower() for m in qs.get("mode", [])]
+    return decoded_path, modes
 
-    def _deny(message: str, path_hint: Any = None) -> NoReturn:
+
+class _RoPathConfinement:
+    """Shared path-resolution and RO_SCRATCH_DIR containment helpers."""
+
+    def __init__(self, ro_root: pathlib.Path) -> None:
+        self.ro_root_real = os.path.realpath(str(ro_root))
+        self.ro_root_prefix = self.ro_root_real.rstrip(os.sep) + os.sep
+        self.devnull_real = os.path.realpath(os.devnull)
+
+    @staticmethod
+    def deny(message: str, path_hint: Any = None) -> NoReturn:
         if path_hint is not None:
             raise PermissionError(errno.EACCES, message, str(path_hint))
         raise PermissionError(errno.EACCES, message)
 
-    def _resolve_target(
+    def resolve_target(
+        self,
         raw_path: Any,
         *,
         dir_fd: int | None = None,
@@ -3084,6 +3394,8 @@ def _make_readonly_audit_hook(
                 base = _resolve_open_fd_path(dir_fd)
                 if not base:
                     return None
+            elif dir_fd is not None and dir_fd not in _POSIX_AT_FDCWD_VALUES:
+                return None
             elif base_cwd:
                 base = base_cwd
             else:
@@ -3110,7 +3422,8 @@ def _make_readonly_audit_hook(
             real_parent = os.path.normpath(os.path.abspath(parent or os.sep))
         return os.path.join(real_parent, leaf)
 
-    def _is_within_ro_root(
+    def is_within_ro_root(
+        self,
         raw_path: Any,
         *,
         dir_fd: int | None = None,
@@ -3119,7 +3432,7 @@ def _make_readonly_audit_hook(
         follow_final_symlink: bool = True,
         allow_root_itself: bool = True,
     ) -> bool:
-        resolved = _resolve_target(
+        resolved = self.resolve_target(
             raw_path,
             dir_fd=dir_fd,
             base_cwd=base_cwd,
@@ -3127,11 +3440,103 @@ def _make_readonly_audit_hook(
         )
         if resolved is None:
             return False
-        if allow_devnull and resolved == devnull_real:
+        if allow_devnull and resolved == self.devnull_real:
             return True
-        if allow_root_itself and resolved == ro_root_real:
+        if allow_root_itself and resolved == self.ro_root_real:
             return True
-        return resolved.startswith(ro_root_prefix)
+        return resolved.startswith(self.ro_root_prefix)
+
+    def check_sqlite_target(self, raw_db: Any, *, uri: bool | None) -> str:
+        """Validate a SQLite database target; returns ``'confined_rw'`` or ``'outside_ro'``.
+
+        When ``uri`` is ``None`` (PEP 578 ``sqlite3.connect`` audit event, which
+        omits the ``uri`` bool), ``file:`` targets outside ``ro_root`` still
+        require an absolute path and ``mode=ro``; the ``sqlite3.connect``
+        wrapper passes the actual ``uri`` bool so ``uri=False`` cannot spoof a
+        ``file:...?mode=ro`` URI to create a literal file outside ``ro_root``.
+        """
+        err_msg = (
+            "read-only eval: sqlite3.connect outside RO_SCRATCH_DIR requires read-only mode; "
+            "use sqlite3.connect('file:<path>?mode=ro', uri=True)"
+        )
+        try:
+            db_str = os.fsdecode(os.fspath(raw_db))
+        except (TypeError, ValueError):
+            self.deny(err_msg, raw_db)
+        if db_str in (":memory:", ""):
+            return "confined_rw"
+        if db_str.startswith("file:"):
+            if uri is False:
+                if self.is_within_ro_root(db_str, allow_devnull=False):
+                    return "confined_rw"
+                self.deny(err_msg, db_str)
+            parsed = _decode_sqlite_file_uri(db_str)
+            if parsed is None:
+                self.deny(err_msg, db_str)
+            decoded_path, modes = parsed
+            if decoded_path == ":memory:" or (
+                "memory" in modes and not any(m in ("rw", "rwc") for m in modes)
+            ):
+                return "confined_rw"
+            if decoded_path and self.is_within_ro_root(decoded_path, allow_devnull=False):
+                return "confined_rw"
+            if (
+                decoded_path
+                and os.path.isabs(decoded_path)
+                and self.resolve_target(decoded_path, follow_final_symlink=True) is not None
+                and "ro" in modes
+                and not any(m in ("rw", "rwc") for m in modes)
+            ):
+                return "outside_ro"
+            self.deny(err_msg, db_str)
+        if self.is_within_ro_root(db_str, allow_devnull=False):
+            return "confined_rw"
+        self.deny(err_msg, db_str)
+
+
+def _make_readonly_audit_hook(
+    ro_root: pathlib.Path, *, kernel_enforced: bool
+) -> Callable[[str, tuple[Any, ...]], None]:
+    """Build the Layer 3 PEP 578 audit hook confining writes to ``ro_root``."""
+    confinement = _RoPathConfinement(ro_root)
+    ro_root_real = confinement.ro_root_real
+    _deny = confinement.deny
+    _resolve_target = confinement.resolve_target
+    _is_within_ro_root = confinement.is_within_ro_root
+
+    # Snapshot worker Python executable paths BEFORE hook installation so
+    # ``subprocess.run([sys.executable, ...])`` works under branded
+    # ``procname.spawn_identity`` executables (e.g. ``Local Operator``) when
+    # kernel enforcement (Landlock/Seatbelt) is active.
+    self_exe_raw = sys.executable or ""
+    self_exe_abs = os.path.normpath(os.path.abspath(self_exe_raw)) if self_exe_raw else ""
+    self_exe_real = os.path.realpath(self_exe_raw) if self_exe_raw else ""
+    self_exe_paths: frozenset[str] = frozenset(
+        p for p in (self_exe_raw, self_exe_abs, self_exe_real) if p
+    )
+
+    # Snapshot initial trusted PATH BEFORE hook installation, filtering out
+    # relative entries and any directory inside RO_SCRATCH_DIR.
+    initial_path_env = os.environ.get("PATH", "")
+    trusted_path_dirs: list[str] = []
+    for _dir_entry in initial_path_env.split(os.pathsep):
+        if not _dir_entry or not os.path.isabs(_dir_entry):
+            continue
+        if _is_within_ro_root(
+            _dir_entry, allow_devnull=False, follow_final_symlink=True, allow_root_itself=True
+        ):
+            continue
+        trusted_path_dirs.append(_dir_entry)
+
+    # Snapshot benign ambient pager/editor no-ops (e.g. NON_INTERACTIVE_ENV
+    # ``PAGER=cat``, ``GIT_PAGER=cat``, ``GIT_EDITOR=false``) for direct
+    # in-process hook tests; real workers strip all forbidden git env vars in
+    # ``_configure_readonly_sandbox()`` before installing the hook.
+    benign_ambient_git_env: dict[str, str] = {}
+    for _k in _RO_GIT_BENIGN_AMBIENT_KEYS:
+        _v = os.environ.get(_k)
+        if _v is not None and _v in _RO_GIT_BENIGN_AMBIENT_VALUES:
+            benign_ambient_git_env[_k] = _v
 
     def _check_path_or_fd(
         raw_target: Any,
@@ -3170,64 +3575,236 @@ def _make_readonly_audit_hook(
     def _check_sqlite_uri_or_path(raw_db: Any) -> None:
         if kernel_enforced:
             return
-        try:
-            db_str = os.fsdecode(os.fspath(raw_db))
-        except (TypeError, ValueError):
-            _deny(
-                "read-only eval: sqlite3.connect outside RO_SCRATCH_DIR requires read-only mode; "
-                "use sqlite3.connect('file:<path>?mode=ro', uri=True)",
-                raw_db,
-            )
-        if db_str in (":memory:", ""):
-            return
-        if db_str.startswith("file:"):
-            parsed = urllib.parse.urlsplit(db_str)
-            qs = urllib.parse.parse_qs(parsed.query)
-            modes = [m.lower() for m in qs.get("mode", [])]
-            if "ro" in modes and "rw" not in modes and "rwc" not in modes:
-                return
-            decoded_path = urllib.parse.unquote(parsed.path)
-            if decoded_path and _is_within_ro_root(decoded_path, allow_devnull=False):
-                return
-            _deny(
-                "read-only eval: sqlite3.connect outside RO_SCRATCH_DIR requires read-only mode; "
-                "use sqlite3.connect('file:<path>?mode=ro', uri=True)",
-                db_str,
-            )
-        if _is_within_ro_root(db_str, allow_devnull=False):
-            return
-        _deny(
-            "read-only eval: sqlite3.connect outside RO_SCRATCH_DIR requires read-only mode; "
-            "use sqlite3.connect('file:<path>?mode=ro', uri=True)",
-            db_str,
-        )
+        confinement.check_sqlite_target(raw_db, uri=None)
 
-    def _validate_git_argv(argv: list[str], proc_cwd: str | None) -> None:
+    def _iter_env_items(env_map: Any) -> list[tuple[str, str]]:
+        if not isinstance(env_map, Mapping):
+            _deny("read-only eval: subprocess env must be a mapping")
+        items: list[tuple[str, str]] = []
+        for raw_k, raw_v in env_map.items():
+            try:
+                k_str = os.fsdecode(raw_k)
+                v_str = os.fsdecode(raw_v)
+            except (TypeError, ValueError):
+                _deny("read-only eval: subprocess env keys and values must be strings or bytes")
+            items.append((k_str, v_str))
+        return items
+
+    def _check_subprocess_env(raw_env: Any, proc_cwd: str | None) -> tuple[str, list[str]]:
+        """Validate subprocess env + os.environ for loader/PATH injection; return effective PATH."""
+        env_maps: list[tuple[bool, list[tuple[str, str]]]] = []
+        if raw_env is not None:
+            env_maps.append((True, _iter_env_items(raw_env)))
+        env_maps.append((False, _iter_env_items(os.environ)))
+
+        for _is_explicit, items in env_maps:
+            for k_str, v_str in items:
+                ku = k_str.upper()
+                if ku in _RO_DANGEROUS_SUBPROCESS_ENV_KEYS and (v_str != "" or ku == "IFS"):
+                    _deny(f"read-only eval: forbidden subprocess environment variable {k_str!r}")
+                if not kernel_enforced and ku == "PYTHONPATH" and v_str:
+                    for py_entry in v_str.split(os.pathsep):
+                        target = py_entry if py_entry else "."
+                        if _is_within_ro_root(
+                            target,
+                            base_cwd=proc_cwd,
+                            allow_devnull=False,
+                            follow_final_symlink=True,
+                            allow_root_itself=True,
+                        ):
+                            _deny(
+                                "read-only eval: PYTHONPATH must not point inside RO_SCRATCH_DIR",
+                                py_entry or ".",
+                            )
+
+        effective_items = env_maps[0][1]
+        effective_path_str: str | None = None
+        for k_str, v_str in effective_items:
+            if (sys.platform == "win32" and k_str.upper() == "PATH") or k_str == "PATH":
+                effective_path_str = v_str
+                break
+        if effective_path_str is None:
+            effective_path_str = os.defpath
+        effective_path_dirs = effective_path_str.split(os.pathsep)
+        if not kernel_enforced:
+            for d_entry in effective_path_dirs:
+                if d_entry:
+                    if _is_within_ro_root(
+                        d_entry,
+                        base_cwd=proc_cwd,
+                        allow_devnull=False,
+                        follow_final_symlink=True,
+                        allow_root_itself=True,
+                    ):
+                        _deny(
+                            "read-only eval: subprocess PATH must not include RO_SCRATCH_DIR",
+                            d_entry,
+                        )
+                elif (raw_env is not None or effective_path_str != initial_path_env) and (
+                    _is_within_ro_root(
+                        ".",
+                        base_cwd=proc_cwd,
+                        allow_devnull=False,
+                        follow_final_symlink=True,
+                        allow_root_itself=True,
+                    )
+                ):
+                    _deny("read-only eval: subprocess PATH must not search RO_SCRATCH_DIR")
+        return effective_path_str, effective_path_dirs
+
+    def _resolve_exe_path(
+        target_str: str,
+        *,
+        proc_cwd: str | None,
+        search_dirs: Sequence[str],
+    ) -> str | None:
+        if not target_str:
+            return None
+        has_sep = os.sep in target_str or (os.altsep is not None and os.altsep in target_str)
+        if has_sep:
+            if os.path.isabs(target_str):
+                return os.path.normpath(target_str)
+            base = proc_cwd or os.getcwd()
+            return os.path.normpath(os.path.join(base, target_str))
+
+        exts = [""]
+        if sys.platform == "win32":
+            pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+            lower_target = target_str.lower()
+            if not any(lower_target.endswith(ext.lower()) for ext in pathext if ext):
+                exts = [ext for ext in pathext if ext] + [""]
+
+        for d_entry in search_dirs:
+            if d_entry == "":
+                try:
+                    dir_path = proc_cwd or os.getcwd()
+                except OSError:
+                    continue
+            elif os.path.isabs(d_entry):
+                dir_path = d_entry
+            else:
+                try:
+                    dir_path = os.path.join(proc_cwd or os.getcwd(), d_entry)
+                except OSError:
+                    continue
+            for ext in exts:
+                cand = os.path.join(dir_path, target_str + ext)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return os.path.normpath(cand)
+        return None
+
+    def _is_python_target(
+        raw_str: str,
+        resolved_path: str | None,
+        real_path: str | None,
+        base_name: str,
+    ) -> bool:
+        if _is_python_exe_name(base_name):
+            return True
+        if raw_str and raw_str in self_exe_paths:
+            return True
+        if resolved_path and (
+            resolved_path in self_exe_paths
+            or os.path.normpath(os.path.abspath(resolved_path)) in self_exe_paths
+        ):
+            return True
+        if real_path and (
+            real_path in self_exe_paths or _is_python_exe_name(_normalize_exe_name(real_path))
+        ):
+            return True
+        return False
+
+    def _is_allowed_realpath_target(invoked_base: str, real_base: str, real_path: str) -> bool:
+        if real_base in _RO_FORBIDDEN_SHELL_NAMES:
+            return False
+        if _is_python_exe_name(real_base) or real_path in self_exe_paths:
+            return False
+        if real_base == invoked_base:
+            return True
+        if real_base in _RO_SUBPROCESS_ALLOWLIST:
+            return True
+        if real_base in _RO_REALPATH_ALIAS_EXTRAS:
+            return True
+        if real_base.startswith((invoked_base + "-", invoked_base + ".")):
+            return True
+        if real_base.endswith("-" + invoked_base):
+            return True
+        if real_base == "g" + invoked_base:
+            return True
+        if (
+            real_base.startswith(invoked_base)
+            and real_base[len(invoked_base) :].replace(".", "").isdigit()
+        ):
+            return True
+        return False
+
+    def _check_git_env(raw_env: Any) -> None:
+        if kernel_enforced:
+            return
+        if raw_env is not None:
+            for k_str, v_str in _iter_env_items(raw_env):
+                ku = k_str.upper()
+                if ku in _RO_GIT_FORBIDDEN_ENV_KEYS or ku.startswith("GIT_CONFIG_"):
+                    if v_str != "" or ku in ("GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE"):
+                        _deny(f"read-only eval: forbidden git environment variable {k_str!r}")
+        for k_str, v_str in _iter_env_items(os.environ):
+            ku = k_str.upper()
+            if ku in _RO_GIT_FORBIDDEN_ENV_KEYS or ku.startswith("GIT_CONFIG_"):
+                if (
+                    ku in _RO_GIT_BENIGN_AMBIENT_KEYS
+                    and benign_ambient_git_env.get(ku) == v_str
+                    and v_str in _RO_GIT_BENIGN_AMBIENT_VALUES
+                ):
+                    continue
+                if v_str != "" or ku in ("GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE"):
+                    _deny(f"read-only eval: forbidden git environment variable {k_str!r}")
+
+    def _validate_git_argv(argv: list[str], proc_cwd: str | None, raw_env: Any) -> None:
+        _check_git_env(raw_env)
+        if len(argv) == 2 and argv[1] in ("--version", "-v", "--help", "-h"):
+            return
         idx = 1
         while idx < len(argv):
             tok = argv[idx]
-            if tok in ("--version", "-v", "--help", "-h"):
-                return
-            if tok in ("-C", "--git-dir", "--work-tree", "--namespace"):
+            if tok == "-C":
+                if idx + 1 >= len(argv):
+                    _deny("read-only eval: malformed git -C option")
                 idx += 2
                 continue
-            if tok == "-c":
+            if tok in ("--git-dir", "--work-tree"):
+                if not kernel_enforced:
+                    _deny(f"read-only eval: git {tok!r} is not permitted without kernel sandbox")
                 if idx + 1 >= len(argv):
-                    _deny("read-only eval: malformed git -c option")
-                kv = argv[idx + 1]
-                key = kv.split("=", 1)[0].strip().lower()
-                if not kernel_enforced and key not in (
-                    "safe.directory",
-                    "color.ui",
-                    "core.quotepath",
-                ):
-                    _deny(f"read-only eval: git -c {key!r} is not permitted in read-only mode")
+                    _deny(f"read-only eval: malformed git {tok!r} option")
                 idx += 2
+                continue
+            if tok == "--namespace":
+                if idx + 1 >= len(argv):
+                    _deny("read-only eval: malformed git --namespace option")
+                idx += 2
+                continue
+            if (
+                tok == "-c"
+                or tok.startswith("-c")
+                or tok == "--config-env"
+                or tok.startswith("--config-env=")
+            ):
+                if not kernel_enforced:
+                    _deny(f"read-only eval: git {tok!r} is not permitted without kernel sandbox")
+                if tok in ("-c", "--config-env"):
+                    if idx + 1 >= len(argv):
+                        _deny(f"read-only eval: malformed git {tok!r} option")
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if tok.startswith(("--git-dir=", "--work-tree=")):
+                if not kernel_enforced:
+                    _deny(f"read-only eval: git {tok.split('=', 1)[0]!r} is not permitted")
+                idx += 1
                 continue
             if tok.startswith(
                 (
-                    "--git-dir=",
-                    "--work-tree=",
                     "--namespace=",
                     "--no-pager",
                     "-P",
@@ -3250,15 +3827,20 @@ def _make_readonly_audit_hook(
         rest = argv[idx + 1 :]
         if not kernel_enforced:
             for i, arg in enumerate(rest):
-                if arg in ("-o", "--output") and i + 1 < len(rest):
-                    if not _is_within_ro_root(rest[i + 1], base_cwd=proc_cwd, allow_devnull=True):
+                if arg in ("-o", "--output"):
+                    if i + 1 >= len(rest) or not _is_within_ro_root(
+                        rest[i + 1], base_cwd=proc_cwd, allow_devnull=True
+                    ):
                         _deny(
-                            f"read-only eval: git {sub} output outside RO_SCRATCH_DIR", rest[i + 1]
+                            f"read-only eval: git {sub} output outside RO_SCRATCH_DIR",
+                            rest[i + 1] if i + 1 < len(rest) else arg,
                         )
                 elif arg.startswith("--output="):
                     out_path = arg.split("=", 1)[1]
                     if not _is_within_ro_root(out_path, base_cwd=proc_cwd, allow_devnull=True):
                         _deny(f"read-only eval: git {sub} output outside RO_SCRATCH_DIR", out_path)
+                elif arg == "--ext-diff":
+                    _deny("read-only eval: git --ext-diff is not permitted without kernel sandbox")
         if sub in _RO_GIT_PURE_READ_SUBCOMMANDS:
             return
         if sub == "branch":
@@ -3353,121 +3935,399 @@ def _make_readonly_audit_hook(
 
     def _validate_tar_argv(argv: list[str], proc_cwd: str | None) -> None:
         rest = argv[1:]
+        if not rest:
+            _deny("read-only eval: tar requires explicit read-only or RO_SCRATCH_DIR flags")
+        if len(rest) == 1 and rest[0] in ("--version", "-v", "-h", "--help"):
+            return
         is_list = False
+        is_extract = False
         to_stdout = False
-        extract_dir: str | None = None
+        extract_dirs: list[str] = []
         i = 0
+        # Handle old-style bundled mode letters (first arg without leading '-',
+        # e.g. ``tar cf out.tar ...``, ``tar xf a.tar -C <ro>``, ``tar tf a.tar``).
+        if not rest[0].startswith("-"):
+            old_opts = rest[0]
+            if any(ch in old_opts for ch in ("c", "r", "u", "A", "d", "I", "F")):
+                _deny(f"read-only eval: mutating tar mode {old_opts!r} is not permitted")
+            if "t" in old_opts:
+                is_list = True
+            if "x" in old_opts:
+                is_extract = True
+            if "O" in old_opts:
+                to_stdout = True
+            i = 1
+            for ch in old_opts:
+                if ch in ("f", "b", "T", "X", "s", "L"):
+                    i += 1
+                elif ch == "C":
+                    if i >= len(rest):
+                        _deny("read-only eval: malformed tar old-style C option")
+                    extract_dirs.append(rest[i])
+                    i += 1
         while i < len(rest):
             arg = rest[i]
-            if arg in ("--create", "--append", "--update", "--delete") or arg.startswith(
-                ("--to-command", "--checkpoint-action", "--use-compress-program")
+            if arg in (
+                "--create",
+                "--append",
+                "--update",
+                "--delete",
+                "--concatenate",
+                "--catenate",
+                "--diff",
+                "--compare",
+            ) or arg.startswith(
+                (
+                    "--to-command",
+                    "--checkpoint-action",
+                    "--use-compress-program",
+                    "--rsh-command",
+                    "--rmt-command",
+                    "--info-script",
+                    "--new-volume-script",
+                )
             ):
                 _deny(f"read-only eval: mutating tar flag {arg!r} is not permitted")
             if arg in ("--list", "-t"):
                 is_list = True
+            elif arg in ("--extract", "--get", "-x"):
+                is_extract = True
             elif arg in ("--to-stdout", "-O"):
                 to_stdout = True
-            elif arg in ("-C", "--directory") and i + 1 < len(rest):
-                extract_dir = rest[i + 1]
+            elif arg in ("-C", "--directory"):
+                if i + 1 >= len(rest):
+                    _deny(f"read-only eval: malformed tar {arg!r} option")
+                extract_dirs.append(rest[i + 1])
                 i += 2
                 continue
             elif arg.startswith("--directory="):
-                extract_dir = arg.split("=", 1)[1]
+                extract_dirs.append(arg.split("=", 1)[1])
+            elif arg in ("-f", "--file"):
+                i += 2
+                continue
             elif arg.startswith("-") and not arg.startswith("--"):
                 flags = arg[1:]
-                if any(ch in flags for ch in ("c", "r", "u", "I")):
-                    _deny(f"read-only eval: mutating tar flag {arg!r} is not permitted")
-                if "t" in flags:
-                    is_list = True
-                if "O" in flags:
-                    to_stdout = True
-                if "C" in flags and i + 1 < len(rest):
-                    extract_dir = rest[i + 1]
+                consumed_next = False
+                for pos, ch in enumerate(flags):
+                    if ch in ("c", "r", "u", "A", "d", "I", "F"):
+                        _deny(f"read-only eval: mutating tar flag {arg!r} is not permitted")
+                    if ch == "t":
+                        is_list = True
+                    elif ch == "x":
+                        is_extract = True
+                    elif ch == "O":
+                        to_stdout = True
+                    elif ch == "C":
+                        attached = flags[pos + 1 :]
+                        if attached:
+                            extract_dirs.append(attached)
+                        else:
+                            if i + 1 >= len(rest):
+                                _deny(f"read-only eval: malformed tar {arg!r} option")
+                            extract_dirs.append(rest[i + 1])
+                            consumed_next = True
+                        break
+                    elif ch == "f":
+                        attached = flags[pos + 1 :]
+                        if not attached:
+                            consumed_next = True
+                        break
+                if consumed_next:
                     i += 2
                     continue
             i += 1
+        if is_list and is_extract:
+            _deny("read-only eval: conflicting tar list/extract flags are not permitted")
         if is_list or to_stdout:
             return
-        if extract_dir is not None and _is_within_ro_root(
-            extract_dir, base_cwd=proc_cwd, allow_devnull=False
-        ):
+        if extract_dirs:
+            cur_cwd = proc_cwd
+            for target_dir in extract_dirs:
+                if not _is_within_ro_root(target_dir, base_cwd=cur_cwd, allow_devnull=False):
+                    _deny(
+                        "read-only eval: tar -C/--directory must stay inside RO_SCRATCH_DIR",
+                        target_dir,
+                    )
+                cur_cwd = _resolve_target(target_dir, base_cwd=cur_cwd, follow_final_symlink=True)
             return
-        if extract_dir is None and proc_cwd and _is_within_ro_root(proc_cwd, allow_devnull=False):
+        if proc_cwd and _is_within_ro_root(proc_cwd, allow_devnull=False):
             return
         _deny("read-only eval: tar extraction requires -t, -O, or -C inside RO_SCRATCH_DIR")
 
     def _validate_unzip_argv(argv: list[str], proc_cwd: str | None) -> None:
         rest = argv[1:]
+        if not rest:
+            return
+        if len(rest) == 1 and rest[0] in ("-v", "-h", "--help"):
+            return
         is_readonly = False
-        dest_dir: str | None = None
+        dest_dirs: list[str] = []
         i = 0
+        # Phase 1: parse option flags strictly BEFORE the archive positional arg
+        # so trailing ``-l`` after file/member args cannot spoof list mode.
         while i < len(rest):
             arg = rest[i]
-            if arg in ("-l", "-p", "-Z", "-v", "-t"):
-                is_readonly = True
-            elif arg.startswith("-") and not arg.startswith("--"):
+            if arg == "--":
+                i += 1
+                break
+            if arg == "-d":
+                if i + 1 >= len(rest):
+                    _deny("read-only eval: malformed unzip -d option")
+                dest_dirs.append(rest[i + 1])
+                i += 2
+                continue
+            if arg.startswith("-d") and len(arg) > 2:
+                dest_dirs.append(arg[2:])
+                i += 1
+                continue
+            if arg in ("-P", "-O", "-I"):
+                i += 2
+                continue
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
                 if any(ch in arg[1:] for ch in ("l", "p", "Z", "v", "t")):
                     is_readonly = True
-                if arg == "-d" and i + 1 < len(rest):
-                    dest_dir = rest[i + 1]
-                    i += 2
-                    continue
-                if arg.startswith("-d") and len(arg) > 2:
-                    dest_dir = arg[2:]
+                i += 1
+                continue
+            if arg.startswith("--"):
+                i += 1
+                continue
+            # First positional argument is the archive path; advance past it.
             i += 1
+            break
+        # Phase 2: after archive positional arg, only collect explicit -d targets.
+        while i < len(rest):
+            arg = rest[i]
+            if arg == "-d":
+                if i + 1 >= len(rest):
+                    _deny("read-only eval: malformed unzip -d option")
+                dest_dirs.append(rest[i + 1])
+                i += 2
+                continue
+            if arg.startswith("-d") and len(arg) > 2:
+                dest_dirs.append(arg[2:])
+            i += 1
+        if dest_dirs:
+            for d_target in dest_dirs:
+                if not _is_within_ro_root(d_target, base_cwd=proc_cwd, allow_devnull=False):
+                    _deny(
+                        "read-only eval: unzip -d target must be inside RO_SCRATCH_DIR",
+                        d_target,
+                    )
         if is_readonly:
             return
-        if dest_dir is not None and _is_within_ro_root(
-            dest_dir, base_cwd=proc_cwd, allow_devnull=False
-        ):
+        if dest_dirs:
             return
-        if dest_dir is None and proc_cwd and _is_within_ro_root(proc_cwd, allow_devnull=False):
+        if proc_cwd and _is_within_ro_root(proc_cwd, allow_devnull=False):
             return
-        _deny("read-only eval: unzip requires -l/-p/-Z or -d inside RO_SCRATCH_DIR")
+        _deny(
+            "read-only eval: unzip requires -l/-p/-Z/-t/-v before archive or -d in RO_SCRATCH_DIR"
+        )
 
     def _validate_soffice_argv(argv: list[str], proc_cwd: str | None) -> None:
         rest = argv[1:]
-        if any(a in ("--version", "-V") for a in rest):
+        if len(rest) == 1 and rest[0] in ("--version", "-V", "-h", "--help"):
             return
         has_headless = "--headless" in rest
-        outdir: str | None = None
-        for i, arg in enumerate(rest):
-            if arg == "--outdir" and i + 1 < len(rest):
-                outdir = rest[i + 1]
-            elif arg.startswith("--outdir="):
-                outdir = arg.split("=", 1)[1]
+        outdirs: list[str] = []
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg == "--outdir":
+                if i + 1 >= len(rest):
+                    _deny("read-only eval: malformed soffice --outdir option")
+                outdirs.append(rest[i + 1])
+                i += 2
+                continue
+            if arg.startswith("--outdir="):
+                outdirs.append(arg.split("=", 1)[1])
+            i += 1
         if (
             not has_headless
-            or outdir is None
-            or not _is_within_ro_root(outdir, base_cwd=proc_cwd, allow_devnull=False)
+            or not outdirs
+            or any(
+                not _is_within_ro_root(d, base_cwd=proc_cwd, allow_devnull=False) for d in outdirs
+            )
         ):
             _deny("read-only eval: soffice requires --headless and --outdir inside RO_SCRATCH_DIR")
+
+    def _validate_exiftool_argv(argv: list[str]) -> None:
+        if kernel_enforced:
+            return
+        rest = argv[1:]
+        if len(rest) == 1 and rest[0] in ("-ver", "-v", "--version", "-h", "--help"):
+            return
+        for arg in rest:
+            low = arg.lower()
+            if low in (
+                "-@",
+                "-o",
+                "-out",
+                "-w",
+                "-config",
+                "-tagsfromfile",
+                "-execute",
+            ) or low.startswith(
+                (
+                    "-@",
+                    "-o=",
+                    "-out=",
+                    "-w=",
+                    "-w!",
+                    "-w+",
+                    "-w%",
+                    "-config=",
+                    "-tagsfromfile=",
+                    "-overwrite_original",
+                    "-delete_original",
+                    "-restore_original",
+                    "-execute",
+                )
+            ):
+                _deny(f"read-only eval: mutating exiftool flag {arg!r} is not permitted")
+            if arg.startswith("-") and ("=" in arg or "<=" in arg):
+                _deny(f"read-only eval: mutating exiftool flag {arg!r} is not permitted")
+            if "=" in arg:
+                lhs = arg.split("=", 1)[0]
+                if os.sep not in lhs and (os.altsep is None or os.altsep not in lhs):
+                    _deny(
+                        f"read-only eval: mutating exiftool tag assignment {arg!r} is not permitted"
+                    )
 
     def _validate_output_tool_argv(base: str, argv: list[str], proc_cwd: str | None) -> None:
         if kernel_enforced:
             return
         rest = argv[1:]
-        if any(a in ("-version", "--version", "-h", "--help", "-help") for a in rest):
+        if base == "sqlite3":
+            _deny(
+                "read-only eval: sqlite3 CLI is not permitted without kernel sandbox; "
+                "use in-process sqlite3.connect('file:<path>?mode=ro', uri=True)"
+            )
+        if len(rest) == 1 and rest[0] in ("-version", "--version", "-v", "-h", "--help", "-help"):
+            return
+        if base == "tshark":
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg in ("-w", "--write"):
+                    if i + 1 >= len(rest):
+                        _deny(f"read-only eval: malformed tshark {arg!r} option")
+                    out = rest[i + 1]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny("read-only eval: tshark -w output must be inside RO_SCRATCH_DIR", out)
+                    i += 2
+                    continue
+                if arg.startswith("--write="):
+                    out = arg.split("=", 1)[1]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny("read-only eval: tshark --write must be inside RO_SCRATCH_DIR", out)
+                    i += 1
+                    continue
+                if arg.startswith("-w") and len(arg) > 2:
+                    out = arg[2:]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny("read-only eval: tshark -w output must be inside RO_SCRATCH_DIR", out)
+                    i += 1
+                    continue
+                if arg in (
+                    "-G",
+                    "-X",
+                    "--extension",
+                    "--export-objects",
+                    "--export-tls-session-keys",
+                ) or arg.startswith(
+                    ("-G", "-X", "--extension=", "--export-objects=", "--export-tls-session-keys=")
+                ):
+                    _deny(f"read-only eval: tshark flag {arg!r} is not permitted in read-only mode")
+                i += 1
             return
         if base == "ffmpeg":
-            # Last argument is the output sink (allow '-' or /dev/null or inside ro_root).
             if not rest:
                 return
-            out = rest[-1]
-            if out == "-" or _is_within_ro_root(out, base_cwd=proc_cwd, allow_devnull=True):
-                return
-            _deny("read-only eval: ffmpeg output path must be inside RO_SCRATCH_DIR", out)
+            outputs: list[str] = []
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg in ("-report", "-vstats", "-pass"):
+                    _deny(f"read-only eval: ffmpeg flag {arg!r} is not permitted in read-only mode")
+                if arg in _RO_FFMPEG_PATH_WRITING_OPTS:
+                    if i + 1 >= len(rest):
+                        _deny(f"read-only eval: malformed ffmpeg {arg!r} option")
+                    target = rest[i + 1]
+                    if target != "-" and not _is_within_ro_root(
+                        target, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny(
+                            f"read-only eval: ffmpeg {arg} output must be inside RO_SCRATCH_DIR",
+                            target,
+                        )
+                    i += 2
+                    continue
+                if arg == "-f":
+                    if i + 1 >= len(rest):
+                        _deny("read-only eval: malformed ffmpeg -f option")
+                    if rest[i + 1].lower() == "tee":
+                        _deny("read-only eval: ffmpeg -f tee is not permitted in read-only mode")
+                    i += 2
+                    continue
+                if arg in _RO_FFMPEG_VALUE_OPTS or arg.startswith(_RO_FFMPEG_STREAM_SPEC_PREFIXES):
+                    i += 2
+                    continue
+                if arg == "-":
+                    outputs.append(arg)
+                    i += 1
+                    continue
+                if arg.startswith("-"):
+                    i += 1
+                    continue
+                outputs.append(arg)
+                i += 1
+            for out in outputs:
+                if out == "-" or out.startswith("pipe:"):
+                    continue
+                if "|" in out or "://" in out:
+                    _deny(
+                        "read-only eval: ffmpeg output must be a local path in RO_SCRATCH_DIR", out
+                    )
+                candidate = out[5:] if out.startswith("file:") else out
+                if not _is_within_ro_root(candidate, base_cwd=proc_cwd, allow_devnull=True):
+                    _deny("read-only eval: ffmpeg output path must be inside RO_SCRATCH_DIR", out)
+            return
         if base in ("convert", "magick"):
-            if not rest or rest[0] == "identify":
+            if not rest:
                 return
+            for arg in rest:
+                low = arg.lower()
+                if low in ("-write", "+write"):
+                    _deny(f"read-only eval: {base} -write is not permitted in read-only mode")
+                if low.startswith(("write:", "mpr:", "ephemeral:", "mvg:")):
+                    _deny(
+                        f"read-only eval: {base} protocol {arg.split(':', 1)[0]!r} is not permitted"
+                    )
+            if base == "magick":
+                sub_low = rest[0].lower()
+                if sub_low == "identify":
+                    return
+                if sub_low in ("mogrify", "import", "animate", "display", "stream"):
+                    _deny(f"read-only eval: magick {rest[0]!r} is not permitted in read-only mode")
             out = rest[-1]
-            if out == "-" or out.startswith("info:"):
+            out_low = out.lower()
+            if (
+                out == "-"
+                or out_low in ("info:", "info:-", "histogram:-", "null:")
+                or out_low.endswith(":-")
+            ):
                 return
             # Strip optional ImageMagick format prefix like "png:/tmp/out.png".
             candidate = out
             if ":" in out and not os.path.isabs(out):
                 prefix, maybe_path = out.split(":", 1)
-                if prefix.isalpha() and maybe_path:
+                if prefix.replace("-", "").isalnum() and maybe_path:
                     candidate = maybe_path
             if candidate == "-" or _is_within_ro_root(
                 candidate, base_cwd=proc_cwd, allow_devnull=True
@@ -3475,7 +4335,7 @@ def _make_readonly_audit_hook(
                 return
             _deny(f"read-only eval: {base} output path must be inside RO_SCRATCH_DIR", out)
         if base == "pdftoppm":
-            # Positional args: [PDF-file [PPM-file-prefix]]. Skip options taking a value.
+            # Positional args: [PDF-file [PPM-file-prefix]]. Skip all options taking a value.
             opts_with_val = {
                 "-f",
                 "-l",
@@ -3490,13 +4350,51 @@ def _make_readonly_audit_hook(
                 "-W",
                 "-H",
                 "-sz",
+                "-displayprofile",
+                "-defaultgrayprofile",
+                "-defaultrgbprofile",
+                "-defaultcmykprofile",
                 "-tiffcompression",
                 "-jpegopt",
                 "-sep",
+                "-freetype",
+                "-thinlinemode",
+                "-aa",
+                "-aaVector",
                 "-opw",
                 "-upw",
             }
             pos: list[str] = []
+            i = 0
+            after_sep = False
+            while i < len(rest):
+                arg = rest[i]
+                if not after_sep and arg == "--":
+                    after_sep = True
+                    i += 1
+                    continue
+                if not after_sep and arg in opts_with_val:
+                    i += 2
+                    continue
+                if not after_sep and arg.startswith("-"):
+                    i += 1
+                    continue
+                pos.append(arg)
+                i += 1
+            if len(pos) > 2:
+                _deny("read-only eval: pdftoppm accepts at most 2 positional arguments")
+            if len(pos) == 2 and not _is_within_ro_root(
+                pos[1], base_cwd=proc_cwd, allow_devnull=False
+            ):
+                _deny(
+                    "read-only eval: pdftoppm output prefix must be inside RO_SCRATCH_DIR", pos[1]
+                )
+            return
+        if base == "pdfimages":
+            if "-list" in rest:
+                return
+            opts_with_val = {"-f", "-l", "-opw", "-upw"}
+            pos = []
             i = 0
             while i < len(rest):
                 arg = rest[i]
@@ -3508,23 +4406,12 @@ def _make_readonly_audit_hook(
                     continue
                 pos.append(arg)
                 i += 1
-            if len(pos) >= 2 and not _is_within_ro_root(
+            if len(pos) != 2 or not _is_within_ro_root(
                 pos[1], base_cwd=proc_cwd, allow_devnull=False
             ):
                 _deny(
-                    "read-only eval: pdftoppm output prefix must be inside RO_SCRATCH_DIR", pos[1]
-                )
-            return
-        if base == "pdfimages":
-            if "-list" in rest:
-                return
-            pos = [a for a in rest if not a.startswith("-")]
-            if len(pos) >= 2 and not _is_within_ro_root(
-                pos[-1], base_cwd=proc_cwd, allow_devnull=False
-            ):
-                _deny(
                     "read-only eval: pdfimages output prefix must be inside RO_SCRATCH_DIR",
-                    pos[-1],
+                    pos[1] if len(pos) >= 2 else None,
                 )
             return
         if base == "pdftotext":
@@ -3539,35 +4426,48 @@ def _make_readonly_audit_hook(
                 "-fixed",
                 "-enc",
                 "-eol",
+                "-colspacing",
                 "-opw",
                 "-upw",
             }
             pos = []
             i = 0
+            after_sep = False
             while i < len(rest):
                 arg = rest[i]
-                if arg in opts_with_val:
+                if not after_sep and arg == "--":
+                    after_sep = True
+                    i += 1
+                    continue
+                if not after_sep and arg in opts_with_val:
                     i += 2
                     continue
-                if arg == "-":
+                if not after_sep and arg == "-":
                     pos.append(arg)
                     i += 1
                     continue
-                if arg.startswith("-"):
+                if not after_sep and arg.startswith("-"):
                     i += 1
                     continue
                 pos.append(arg)
                 i += 1
-            if (
-                len(pos) >= 2
-                and pos[1] != "-"
-                and not _is_within_ro_root(pos[1], base_cwd=proc_cwd, allow_devnull=True)
+            if len(pos) < 2 or len(pos) > 2:
+                _deny(
+                    "read-only eval: pdftotext requires explicit output '-' (stdout) "
+                    "or a path inside RO_SCRATCH_DIR"
+                )
+            if pos[1] != "-" and not _is_within_ro_root(
+                pos[1], base_cwd=proc_cwd, allow_devnull=True
             ):
                 _deny("read-only eval: pdftotext output path must be inside RO_SCRATCH_DIR", pos[1])
             return
         if base == "rsvg-convert":
-            for i, arg in enumerate(rest):
-                if arg in ("-o", "--output") and i + 1 < len(rest):
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg in ("-o", "--output"):
+                    if i + 1 >= len(rest):
+                        _deny(f"read-only eval: malformed rsvg-convert {arg!r} option")
                     out = rest[i + 1]
                     if out != "-" and not _is_within_ro_root(
                         out, base_cwd=proc_cwd, allow_devnull=True
@@ -3576,7 +4476,9 @@ def _make_readonly_audit_hook(
                             "read-only eval: rsvg-convert output must be inside RO_SCRATCH_DIR",
                             out,
                         )
-                elif arg.startswith("--output="):
+                    i += 2
+                    continue
+                if arg.startswith("--output="):
                     out = arg.split("=", 1)[1]
                     if out != "-" and not _is_within_ro_root(
                         out, base_cwd=proc_cwd, allow_devnull=True
@@ -3585,26 +4487,47 @@ def _make_readonly_audit_hook(
                             "read-only eval: rsvg-convert output must be inside RO_SCRATCH_DIR",
                             out,
                         )
+                elif arg.startswith("-o") and len(arg) > 2:
+                    out = arg[2:]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny(
+                            "read-only eval: rsvg-convert output must be inside RO_SCRATCH_DIR",
+                            out,
+                        )
+                i += 1
             return
         if base == "gs":
             if "-dNOSAFER" in rest:
                 _deny("read-only eval: gs -dNOSAFER is not permitted")
-            out_path: str | None = None
+            out_paths: list[str] = []
             has_null_device = False
-            for i, arg in enumerate(rest):
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
                 if arg.startswith("-sOutputFile="):
-                    out_path = arg.split("=", 1)[1]
-                elif arg == "-o" and i + 1 < len(rest):
-                    out_path = rest[i + 1]
+                    out_paths.append(arg.split("=", 1)[1])
+                elif arg == "-o":
+                    if i + 1 >= len(rest):
+                        _deny("read-only eval: malformed gs -o option")
+                    out_paths.append(rest[i + 1])
+                    i += 2
+                    continue
                 elif arg.startswith("-o") and len(arg) > 2:
-                    out_path = arg[2:]
+                    out_paths.append(arg[2:])
                 elif arg in ("-sDEVICE=nullpage", "-dNODISPLAY"):
                     has_null_device = True
-            if out_path is not None:
-                if out_path in ("-", "%stdout", "%stdout%"):
-                    return
-                if not _is_within_ro_root(out_path, base_cwd=proc_cwd, allow_devnull=True):
-                    _deny("read-only eval: gs output path must be inside RO_SCRATCH_DIR", out_path)
+                i += 1
+            if out_paths:
+                for out_path in out_paths:
+                    if out_path in ("-", "%stdout", "%stdout%"):
+                        continue
+                    if not _is_within_ro_root(out_path, base_cwd=proc_cwd, allow_devnull=True):
+                        _deny(
+                            "read-only eval: gs output path must be inside RO_SCRATCH_DIR",
+                            out_path,
+                        )
                 return
             if not has_null_device:
                 _deny(
@@ -3613,67 +4536,71 @@ def _make_readonly_audit_hook(
                 )
             return
         if base == "mutool":
-            if rest and rest[0] in ("info", "show", "pages"):
-                return
-            out_path = None
-            for i, arg in enumerate(rest):
-                if arg == "-o" and i + 1 < len(rest):
-                    out_path = rest[i + 1]
-                elif arg.startswith("-o") and len(arg) > 2:
-                    out_path = arg[2:]
-            if (
-                out_path is not None
-                and out_path != "-"
-                and not _is_within_ro_root(out_path, base_cwd=proc_cwd, allow_devnull=True)
-            ):
-                _deny("read-only eval: mutool output must be inside RO_SCRATCH_DIR", out_path)
-            elif out_path is None and rest and rest[0] in ("draw", "convert", "clean", "merge"):
-                _deny("read-only eval: mutool output path must be inside RO_SCRATCH_DIR")
+            if not rest:
+                _deny("read-only eval: mutool subcommand required")
+            sub = rest[0]
+            sub_rest = rest[1:]
+            if sub not in ("info", "show", "draw", "convert"):
+                _deny(
+                    f"read-only eval: mutool subcommand {sub!r} is not permitted in read-only mode"
+                )
+            out_paths = []
+            i = 0
+            while i < len(sub_rest):
+                arg = sub_rest[i]
+                if arg == "-o":
+                    if i + 1 >= len(sub_rest):
+                        _deny("read-only eval: malformed mutool -o option")
+                    out_paths.append(sub_rest[i + 1])
+                    i += 2
+                    continue
+                if arg.startswith("-o") and len(arg) > 2:
+                    out_paths.append(arg[2:])
+                i += 1
+            for out_path in out_paths:
+                if out_path != "-" and not _is_within_ro_root(
+                    out_path, base_cwd=proc_cwd, allow_devnull=True
+                ):
+                    _deny("read-only eval: mutool output must be inside RO_SCRATCH_DIR", out_path)
+            if sub in ("draw", "convert") and not out_paths:
+                _deny(
+                    f"read-only eval: mutool {sub} requires -o '-' or output inside RO_SCRATCH_DIR"
+                )
             return
         if base == "xmllint":
-            for i, arg in enumerate(rest):
-                if arg in ("-o", "--output") and i + 1 < len(rest):
+            i = 0
+            while i < len(rest):
+                arg = rest[i]
+                if arg == "--shell":
+                    _deny("read-only eval: xmllint --shell is not permitted in read-only mode")
+                if arg in ("-o", "--output"):
+                    if i + 1 >= len(rest):
+                        _deny(f"read-only eval: malformed xmllint {arg!r} option")
                     out = rest[i + 1]
                     if out != "-" and not _is_within_ro_root(
                         out, base_cwd=proc_cwd, allow_devnull=True
                     ):
                         _deny("read-only eval: xmllint output must be inside RO_SCRATCH_DIR", out)
-            return
-        if base == "sqlite3":
-            if any(a in ("-readonly", "--readonly") for a in rest):
-                return
-            non_opts: list[str] = []
-            i = 0
-            opts_with_val = {"-cmd", "-init", "-separator", "-newline", "-nullvalue"}
-            while i < len(rest):
-                arg = rest[i]
-                if arg in opts_with_val:
                     i += 2
                     continue
-                if arg.startswith("-"):
-                    i += 1
-                    continue
-                non_opts.append(arg)
+                if arg.startswith("--output="):
+                    out = arg.split("=", 1)[1]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny("read-only eval: xmllint output must be inside RO_SCRATCH_DIR", out)
+                elif arg.startswith("-o") and len(arg) > 2:
+                    out = arg[2:]
+                    if out != "-" and not _is_within_ro_root(
+                        out, base_cwd=proc_cwd, allow_devnull=True
+                    ):
+                        _deny("read-only eval: xmllint output must be inside RO_SCRATCH_DIR", out)
                 i += 1
-            if not non_opts:
-                return
-            db_arg = non_opts[0]
-            if db_arg == ":memory:" or _is_within_ro_root(
-                db_arg, base_cwd=proc_cwd, allow_devnull=False
-            ):
-                return
-            if db_arg.startswith("file:"):
-                parsed = urllib.parse.urlsplit(db_arg)
-                qs = urllib.parse.parse_qs(parsed.query)
-                modes = [m.lower() for m in qs.get("mode", [])]
-                if "ro" in modes and "rw" not in modes and "rwc" not in modes:
-                    return
-            _deny(
-                "read-only eval: sqlite3 CLI outside RO_SCRATCH_DIR requires -readonly",
-                db_arg,
-            )
+            return
 
-    def _validate_ro_subprocess(raw_exe: Any, raw_argv: Any, raw_cwd: Any) -> None:
+    def _validate_ro_subprocess(
+        raw_exe: Any, raw_argv: Any, raw_cwd: Any, raw_env: Any = None
+    ) -> None:
         # Reject shell strings (shell=True) or non-sequence argv outright.
         if isinstance(raw_argv, (str, bytes)):
             _deny("read-only eval: shell=True / string subprocess command is not permitted")
@@ -3690,15 +4617,89 @@ def _make_readonly_audit_hook(
             except (TypeError, ValueError):
                 _deny("read-only eval: invalid subprocess cwd")
 
+        _effective_path_str, effective_path_dirs = _check_subprocess_env(raw_env, proc_cwd)
+
+        if raw_exe is not None:
+            try:
+                exe_str = os.fsdecode(os.fspath(raw_exe))
+            except (TypeError, ValueError):
+                _deny("read-only eval: invalid subprocess executable")
+        else:
+            exe_str = argv[0]
+
         exe_base = _normalize_exe_name(raw_exe) if raw_exe is not None else ""
         argv0_base = _normalize_exe_name(argv[0])
         effective_base = exe_base or argv0_base
         if not effective_base:
             _deny("read-only eval: subprocess executable is empty")
+
+        # Resolve executable path via effective PATH (if bare) or cwd/abs path,
+        # and also cross-check against snapshotted trusted PATH.
+        resolved_eff = _resolve_exe_path(
+            exe_str, proc_cwd=proc_cwd, search_dirs=effective_path_dirs
+        )
+        resolved_trusted = _resolve_exe_path(
+            exe_str, proc_cwd=proc_cwd, search_dirs=trusted_path_dirs
+        )
+        for cand in (resolved_eff, resolved_trusted):
+            if cand is not None and (
+                _is_within_ro_root(
+                    cand, allow_devnull=False, follow_final_symlink=False, allow_root_itself=True
+                )
+                or _is_within_ro_root(
+                    cand, allow_devnull=False, follow_final_symlink=True, allow_root_itself=True
+                )
+            ):
+                _deny(
+                    "read-only eval: executing binaries inside RO_SCRATCH_DIR is not permitted",
+                    cand,
+                )
+        resolved_exe = resolved_eff or resolved_trusted
+
+        if argv[0] != exe_str:
+            resolved_argv0 = _resolve_exe_path(
+                argv[0], proc_cwd=proc_cwd, search_dirs=effective_path_dirs
+            ) or _resolve_exe_path(argv[0], proc_cwd=proc_cwd, search_dirs=trusted_path_dirs)
+            if resolved_argv0 is not None and (
+                _is_within_ro_root(
+                    resolved_argv0,
+                    allow_devnull=False,
+                    follow_final_symlink=False,
+                    allow_root_itself=True,
+                )
+                or _is_within_ro_root(
+                    resolved_argv0,
+                    allow_devnull=False,
+                    follow_final_symlink=True,
+                    allow_root_itself=True,
+                )
+            ):
+                _deny(
+                    "read-only eval: executing binaries inside RO_SCRATCH_DIR is not permitted",
+                    resolved_argv0,
+                )
+        else:
+            resolved_argv0 = resolved_exe
+
+        real_exe = os.path.realpath(resolved_exe) if resolved_exe else None
+        real_argv0 = os.path.realpath(resolved_argv0) if resolved_argv0 else None
+        real_exe_base = _normalize_exe_name(real_exe) if real_exe else ""
+
+        if real_exe_base in _RO_FORBIDDEN_SHELL_NAMES:
+            _deny(
+                f"read-only eval: subprocess {effective_base!r} resolves to forbidden shell "
+                f"{real_exe_base!r}",
+                real_exe,
+            )
+
+        exe_is_py = _is_python_target(exe_str, resolved_exe, real_exe, exe_base or argv0_base)
+        argv0_is_py = _is_python_target(argv[0], resolved_argv0, real_argv0, argv0_base)
+
         if exe_base and argv0_base and exe_base != argv0_base:
-            # Allow python3 -> python3.12 / full interpreter symlink mismatch
-            # when both are python, or soffice -> soffice.bin, otherwise fail closed.
-            both_py = _is_python_exe_name(exe_base) and _is_python_exe_name(argv0_base)
+            # Allow python3 -> python3.12 / branded self-executable symlink
+            # mismatch when both are python, or soffice -> soffice.bin,
+            # otherwise fail closed.
+            both_py = exe_is_py and argv0_is_py
             both_lo = {exe_base, argv0_base} <= {"soffice", "libreoffice", "soffice.bin"}
             if not (both_py or both_lo):
                 _deny(
@@ -3706,7 +4707,7 @@ def _make_readonly_audit_hook(
                     f"({exe_base!r} vs {argv0_base!r})"
                 )
 
-        if _is_python_exe_name(effective_base):
+        if exe_is_py or argv0_is_py:
             if kernel_enforced:
                 return
             _deny(
@@ -3718,9 +4719,16 @@ def _make_readonly_audit_hook(
                 f"read-only eval: subprocess {effective_base!r} is not on the read-only "
                 "inspection allowlist"
             )
+        if real_exe and real_exe_base:
+            if not _is_allowed_realpath_target(effective_base, real_exe_base, real_exe):
+                _deny(
+                    f"read-only eval: subprocess {effective_base!r} resolves to unallowlisted "
+                    f"binary {real_exe_base!r}",
+                    real_exe,
+                )
 
         if effective_base == "git":
-            _validate_git_argv(argv, proc_cwd)
+            _validate_git_argv(argv, proc_cwd, raw_env)
         elif effective_base == "find":
             if any(arg in _RO_FIND_FORBIDDEN_FLAGS for arg in argv[1:]):
                 _deny("read-only eval: mutating/exec find flags are not permitted")
@@ -3731,12 +4739,9 @@ def _make_readonly_audit_hook(
         elif effective_base in ("soffice", "libreoffice", "soffice.bin"):
             _validate_soffice_argv(argv, proc_cwd)
         elif effective_base == "exiftool":
-            for arg in argv[1:]:
-                if arg in ("-o", "-w", "-overwrite_original", "-overwrite_original_in_place"):
-                    _deny(f"read-only eval: mutating exiftool flag {arg!r} is not permitted")
-                if arg.startswith("-") and "=" in arg:
-                    _deny(f"read-only eval: mutating exiftool flag {arg!r} is not permitted")
+            _validate_exiftool_argv(argv)
         elif effective_base in (
+            "tshark",
             "ffmpeg",
             "convert",
             "magick",
@@ -3856,7 +4861,27 @@ def _make_readonly_audit_hook(
         if event == "os.link":
             if len(args) < 2:
                 _deny("read-only eval: malformed os.link invocation")
+            src_dir_fd = args[2] if len(args) > 2 and isinstance(args[2], int) else None
             dst_dir_fd = args[3] if len(args) > 3 and isinstance(args[3], int) else None
+            # Require BOTH src (including symlink target so follow_symlinks=True
+            # cannot hardlink an outside inode into RO_SCRATCH_DIR) and dst to
+            # remain strictly inside RO_SCRATCH_DIR.
+            _check_path_or_fd(
+                args[0],
+                event,
+                dir_fd=src_dir_fd,
+                allow_devnull=False,
+                follow_final_symlink=False,
+                allow_root_itself=False,
+            )
+            _check_path_or_fd(
+                args[0],
+                event,
+                dir_fd=src_dir_fd,
+                allow_devnull=False,
+                follow_final_symlink=True,
+                allow_root_itself=False,
+            )
             _check_path_or_fd(
                 args[1],
                 event,
@@ -3897,21 +4922,36 @@ def _make_readonly_audit_hook(
 
         if event == "subprocess.Popen":
             if len(args) >= 2:
-                _validate_ro_subprocess(args[0], args[1], args[2] if len(args) > 2 else None)
+                _validate_ro_subprocess(
+                    args[0],
+                    args[1],
+                    args[2] if len(args) > 2 else None,
+                    args[3] if len(args) > 3 else None,
+                )
             else:
                 _deny("read-only eval: malformed subprocess.Popen invocation")
             return
 
         if event == "os.posix_spawn":
             if len(args) >= 2:
-                _validate_ro_subprocess(args[0], args[1], None)
+                _validate_ro_subprocess(
+                    args[0],
+                    args[1],
+                    None,
+                    args[2] if len(args) > 2 else None,
+                )
             else:
                 _deny("read-only eval: malformed os.posix_spawn invocation")
             return
 
         if event == "os.spawn":
             if len(args) >= 3:
-                _validate_ro_subprocess(args[1], args[2], None)
+                _validate_ro_subprocess(
+                    args[1],
+                    args[2],
+                    None,
+                    args[3] if len(args) > 3 else None,
+                )
             else:
                 _deny("read-only eval: malformed os.spawn invocation")
             return
@@ -3919,8 +4959,252 @@ def _make_readonly_audit_hook(
     return _audit_hook
 
 
+def _install_readonly_python_wrappers(ro_root: pathlib.Path) -> None:
+    """Wrap Python stdlib surfaces whose PEP 578 audit events omit critical args.
+
+    Installed ONLY when ``kernel_enforced=False`` (``audithook_only`` fallback):
+    - ``os.open``: CPython's ``"open"`` audit event omits ``dir_fd``.
+    - ``os.mkfifo`` / ``os.mknod``: emit no PEP 578 audit event in CPython.
+    - ``sqlite3.connect`` / ``sqlite3.Connection``: audit event omits ``uri``,
+      and ``ATTACH DATABASE`` runs inside libsqlite3 without re-firing
+      ``sqlite3.connect``.
+    """
+    confinement = _RoPathConfinement(ro_root)
+    ro_root_real = confinement.ro_root_real
+    posix_mod = sys.modules.get("posix")
+    nt_mod = sys.modules.get("nt")
+
+    def _validate_dir_fd_target(
+        event: str,
+        path: Any,
+        *,
+        dir_fd: int | None,
+        allow_devnull: bool,
+        follow_final_symlink: bool,
+        allow_root_itself: bool,
+    ) -> None:
+        if dir_fd is not None:
+            if isinstance(dir_fd, bool) or not isinstance(dir_fd, int):
+                confinement.deny(
+                    f"read-only eval: {event} with invalid dir_fd is not permitted", path
+                )
+            if dir_fd < 0 and dir_fd not in _POSIX_AT_FDCWD_VALUES:
+                confinement.deny(
+                    f"read-only eval: {event} with invalid dir_fd is not permitted", path
+                )
+        if not confinement.is_within_ro_root(
+            path,
+            dir_fd=dir_fd,
+            allow_devnull=allow_devnull,
+            follow_final_symlink=follow_final_symlink,
+            allow_root_itself=allow_root_itself,
+        ):
+            confinement.deny(
+                f"read-only eval: {event} denied outside RO_SCRATCH_DIR ({ro_root_real})",
+                path,
+            )
+
+    _real_os_open = os.open
+
+    def _ro_os_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if isinstance(flags, int) and bool(flags & _WRITE_OPEN_FLAGS) and dir_fd is not None:
+            try:
+                path_str = os.fsdecode(os.fspath(path))
+            except (TypeError, ValueError):
+                confinement.deny(
+                    f"read-only eval: os.open denied outside RO_SCRATCH_DIR ({ro_root_real})",
+                    path,
+                )
+            if os.path.isabs(path_str):
+                if not confinement.is_within_ro_root(
+                    path_str, allow_devnull=True, follow_final_symlink=True
+                ):
+                    confinement.deny(
+                        f"read-only eval: os.open denied outside RO_SCRATCH_DIR ({ro_root_real})",
+                        path_str,
+                    )
+            else:
+                _validate_dir_fd_target(
+                    "os.open",
+                    path,
+                    dir_fd=dir_fd,
+                    allow_devnull=True,
+                    follow_final_symlink=True,
+                    allow_root_itself=True,
+                )
+        if dir_fd is None:
+            return _real_os_open(path, flags, mode)
+        return _real_os_open(path, flags, mode, dir_fd=dir_fd)
+
+    os.open = _ro_os_open  # type: ignore[assignment]
+    if posix_mod is not None and getattr(posix_mod, "open", None) is _real_os_open:
+        setattr(posix_mod, "open", _ro_os_open)
+    if nt_mod is not None and getattr(nt_mod, "open", None) is _real_os_open:
+        setattr(nt_mod, "open", _ro_os_open)
+
+    _real_mkfifo = getattr(os, "mkfifo", None)
+    if callable(_real_mkfifo):
+
+        def _ro_os_mkfifo(path: Any, mode: int = 0o666, *, dir_fd: int | None = None) -> None:
+            _validate_dir_fd_target(
+                "os.mkfifo",
+                path,
+                dir_fd=dir_fd,
+                allow_devnull=False,
+                follow_final_symlink=False,
+                allow_root_itself=False,
+            )
+            if dir_fd is None:
+                _real_mkfifo(path, mode)
+            else:
+                _real_mkfifo(path, mode, dir_fd=dir_fd)
+
+        setattr(os, "mkfifo", _ro_os_mkfifo)
+        if posix_mod is not None and getattr(posix_mod, "mkfifo", None) is _real_mkfifo:
+            setattr(posix_mod, "mkfifo", _ro_os_mkfifo)
+
+    _real_mknod = getattr(os, "mknod", None)
+    if callable(_real_mknod):
+
+        def _ro_os_mknod(
+            path: Any, mode: int = 0o600, device: int = 0, *, dir_fd: int | None = None
+        ) -> None:
+            _validate_dir_fd_target(
+                "os.mknod",
+                path,
+                dir_fd=dir_fd,
+                allow_devnull=False,
+                follow_final_symlink=False,
+                allow_root_itself=False,
+            )
+            if dir_fd is None:
+                _real_mknod(path, mode, device)
+            else:
+                _real_mknod(path, mode, device, dir_fd=dir_fd)
+
+        setattr(os, "mknod", _ro_os_mknod)
+        if posix_mod is not None and getattr(posix_mod, "mknod", None) is _real_mknod:
+            setattr(posix_mod, "mknod", _ro_os_mknod)
+
+    try:
+        import sqlite3
+    except ImportError:
+        return
+
+    _sqlite_c_mod = sys.modules.get("_sqlite3")
+    _real_connect = sqlite3.connect
+    _real_conn_cls = sqlite3.Connection
+    _real_set_authorizer = _real_conn_cls.set_authorizer
+
+    _sql_ok = getattr(sqlite3, "SQLITE_OK", 0)
+    _sql_deny = getattr(sqlite3, "SQLITE_DENY", 1)
+    _sql_select = getattr(sqlite3, "SQLITE_SELECT", 21)
+    _sql_read = getattr(sqlite3, "SQLITE_READ", 20)
+    _sql_function = getattr(sqlite3, "SQLITE_FUNCTION", 31)
+    _sql_recursive = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
+    _sql_pragma = getattr(sqlite3, "SQLITE_PRAGMA", 19)
+    _sql_transaction = getattr(sqlite3, "SQLITE_TRANSACTION", 22)
+    _sql_attach = getattr(sqlite3, "SQLITE_ATTACH", 24)
+    _readonly_allowed_actions = frozenset(
+        {_sql_select, _sql_read, _sql_function, _sql_recursive, _sql_transaction}
+    )
+
+    def _outside_ro_authorizer(
+        action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None
+    ) -> int:
+        del dbname, source
+        if action in _readonly_allowed_actions:
+            return _sql_ok
+        if action == _sql_pragma and isinstance(arg1, str):
+            pname = arg1.lower()
+            if pname in _RO_SQLITE_INTROSPECTION_PRAGMAS:
+                return _sql_ok
+            if pname in _RO_SQLITE_QUERY_ONLY_PRAGMAS and arg2 is None:
+                return _sql_ok
+        return _sql_deny
+
+    def _confined_rw_authorizer(
+        action: int, arg1: str | None, arg2: str | None, dbname: str | None, source: str | None
+    ) -> int:
+        del arg2, dbname, source
+        if action != _sql_attach:
+            return _sql_ok
+        if not isinstance(arg1, str):
+            return _sql_deny
+        if arg1 in ("", ":memory:"):
+            return _sql_ok
+        if arg1.startswith("file:"):
+            parsed = _decode_sqlite_file_uri(arg1)
+            if parsed is None:
+                return _sql_deny
+            decoded_path, modes = parsed
+            if decoded_path == ":memory:" or (
+                "memory" in modes and not any(m in ("rw", "rwc") for m in modes)
+            ):
+                return _sql_ok
+            if decoded_path and confinement.is_within_ro_root(decoded_path, allow_devnull=False):
+                return _sql_ok
+            return _sql_deny
+        if confinement.is_within_ro_root(arg1, allow_devnull=False):
+            return _sql_ok
+        return _sql_deny
+
+    def _extract_db_and_uri(
+        args: tuple[Any, ...], kwargs: dict[str, Any], *, uri_pos: int
+    ) -> tuple[Any, bool]:
+        database = args[0] if args else kwargs.get("database")
+        if "uri" in kwargs:
+            uri = bool(kwargs["uri"])
+        elif len(args) > uri_pos:
+            uri = bool(args[uri_pos])
+        else:
+            uri = False
+        return database, uri
+
+    def _apply_authorizer(conn: Any, mode_kind: str) -> None:
+        authorizer = (
+            _outside_ro_authorizer if mode_kind == "outside_ro" else _confined_rw_authorizer
+        )
+        _real_set_authorizer(conn, authorizer)
+
+    class _ReadOnlyGuardedConnection(_real_conn_cls):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            uri_pos = (
+                7 if ("factory" in kwargs or (len(args) > 5 and isinstance(args[5], type))) else 6
+            )
+            database, uri = _extract_db_and_uri(args, kwargs, uri_pos=uri_pos)
+            mode_kind = confinement.check_sqlite_target(database, uri=uri)
+            super().__init__(*args, **kwargs)
+            _apply_authorizer(self, mode_kind)
+
+        def set_authorizer(self, authorizer_callback: Any) -> None:
+            del authorizer_callback
+            confinement.deny(
+                "read-only eval: overriding sqlite3 authorizer is not permitted "
+                "without kernel sandbox"
+            )
+
+    def _ro_sqlite_connect(*args: Any, **kwargs: Any) -> Any:
+        database, uri = _extract_db_and_uri(args, kwargs, uri_pos=7)
+        mode_kind = confinement.check_sqlite_target(database, uri=uri)
+        if "factory" not in kwargs and len(args) <= 5:
+            kwargs = dict(kwargs)
+            kwargs["factory"] = _ReadOnlyGuardedConnection
+        conn = _real_connect(*args, **kwargs)
+        _apply_authorizer(conn, mode_kind)
+        return conn
+
+    sqlite3.connect = _ro_sqlite_connect  # type: ignore[assignment]
+    sqlite3.Connection = _ReadOnlyGuardedConnection  # type: ignore[misc]
+    if _sqlite_c_mod is not None:
+        setattr(_sqlite_c_mod, "connect", _ro_sqlite_connect)
+        setattr(_sqlite_c_mod, "Connection", _ReadOnlyGuardedConnection)
+
+
 def _install_readonly_audit_hook(ro_root: pathlib.Path, *, kernel_enforced: bool) -> None:
     """Install the Layer 3 PEP 578 audit hook unconditionally for read-only workers."""
+    if not kernel_enforced:
+        _install_readonly_python_wrappers(ro_root)
     sys.addaudithook(_make_readonly_audit_hook(ro_root, kernel_enforced=kernel_enforced))
 
 
@@ -3946,6 +5230,15 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
         _READONLY_SANDBOX_MODE = "seatbelt"
     else:
         _READONLY_SANDBOX_MODE = "audithook_only"
+    if not kernel_enforced:
+        # Strip inherited interactive pager/editor/git-hook env vars before user
+        # code runs so ambient laptop settings (e.g. NON_INTERACTIVE_ENV
+        # PAGER=cat / GIT_EDITOR=false) do not break read-only git inspection
+        # while any in-cell override is blocked by Layer 3.
+        for key in list(os.environ):
+            ku = key.upper()
+            if ku in _RO_GIT_FORBIDDEN_ENV_KEYS or ku.startswith("GIT_CONFIG_"):
+                os.environ.pop(key, None)
     _install_readonly_audit_hook(ro_root, kernel_enforced=kernel_enforced)
     return ro_root
 

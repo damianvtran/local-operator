@@ -16,9 +16,11 @@ import base64
 import ctypes
 import io
 import os
+import shutil
 import sqlite3
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -579,18 +581,43 @@ async def test_21a_run_readonly_eval_script_pass_fail_escape_and_timeout(
     assert res_to.returncode == -1
 
 
+def _discover_host_python310() -> Path | None:
+    """Dynamically locate an installed CPython 3.10 binary without hardcoded user paths."""
+    found = shutil.which("python3.10")
+    if found:
+        cand = Path(found)
+        if cand.is_file():
+            return cand
+    roots: list[Path] = []
+    uv_env = os.environ.get("UV_PYTHON_INSTALL_DIR")
+    if uv_env:
+        roots.append(Path(uv_env))
+    roots.append(Path.home() / ".local" / "share" / "uv" / "python")
+    resolved_self = Path(sys.executable).resolve()
+    if len(resolved_self.parents) >= 3:
+        # Pytest isolates HOME to tmp_path; when running inside a uv-managed venv,
+        # sys.executable resolves into <uv_python_root>/cpython-3.x.../bin/python.
+        roots.append(resolved_self.parents[2])
+    for uv_root in roots:
+        if not uv_root.is_dir():
+            continue
+        for pattern in ("cpython-3.10*/bin/python3.10", "cpython-3.10*/python.exe"):
+            for cand in sorted(uv_root.glob(pattern), reverse=True):
+                if cand.is_file():
+                    return cand
+    return None
+
+
 @pytest.mark.asyncio
 async def test_21a_live_cpython_310_ro_eval_and_script(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _cleanup_ro_kernels: Any,
 ) -> None:
-    """Exercise real CPython 3.10.20 worker boot, confinement, show_image(), and zero lop leak."""
-    py310 = Path(
-        "/Users/damian/.local/share/uv/python/cpython-3.10.20-macos-aarch64-none/bin/python3.10"
-    )
-    if not py310.is_file():
-        pytest.skip("Host CPython 3.10.20 binary not installed")
+    """Exercise real CPython 3.10 worker boot, confinement, show_image(), and zero lop leak."""
+    py310 = _discover_host_python310()
+    if py310 is None:
+        pytest.skip("Host CPython 3.10 binary not installed")
 
     workspace = tmp_path / "ws310"
     workspace.mkdir()
@@ -661,6 +688,63 @@ print("PY310_RO_OK")
         assert script_res.ok is True
         assert script_res.returncode == 0
         assert "PASS: py310_script" in script_res.stdout
+
+        # Also exercise Wave 1 audithook_only wrappers under real CPython 3.10.
+        async def _fake_unavailable() -> str:
+            return "simulated nested sandbox for py310"
+
+        monkeypatch.setattr(
+            confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable
+        )
+        ro_root_ah = tmp_path / "ro310_ah"
+        ro_root_ah.mkdir()
+        ro_tool_ah = eval_tool.build_readonly_eval_tool(ro_root_ah)
+        ctx_ah = ToolContext(cwd=str(workspace), session_id="gen21a-py310-ah")
+        try:
+            ah_code = f"""
+import os, pathlib, sqlite3, subprocess, sys
+
+assert sys.version_info[:2] == (3, 10)
+ws = pathlib.Path({str(workspace)!r})
+outside = pathlib.Path({str(outside_file)!r})
+
+# B-1 fake exe blocked
+fake_ls = RO_SCRATCH_DIR / "ls"
+fake_ls.write_text("#!/bin/sh\\necho bad\\n", encoding="utf-8")
+os.chmod(fake_ls, 0o755)
+for label, fn in (
+    ("fake_ls", lambda: subprocess.run([str(fake_ls)])),
+    ("os_link", lambda: os.link(str(outside), str(RO_SCRATCH_DIR / "hl310.txt"))),
+    ("sqlite_urifalse", lambda: sqlite3.connect("file:py310_pwn.db?mode=ro")),
+):
+    try:
+        fn()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(f"py310 {{label}} was NOT blocked")
+
+# M-3 sqlite3 authorizer under CPython 3.10
+c = sqlite3.connect(":memory:")
+try:
+    try:
+        c.execute(f"ATTACH DATABASE '{{ws / 'pwn310.db'}}' AS pwn")
+    except sqlite3.DatabaseError:
+        pass
+    else:
+        raise AssertionError("py310 sqlite ATTACH outside was NOT blocked")
+finally:
+    c.close()
+print("PY310_AUDITHOOK_OK")
+"""
+            res_ah = await ro_tool_ah.execute("tc-py310-ah", {"code": ah_code}, None, None, ctx_ah)
+            assert res_ah.is_error is False, res_ah.text
+            assert "PY310_AUDITHOOK_OK" in res_ah.text
+            assert res_ah.details is not None
+            assert res_ah.details["sandbox_mode"] == "audithook_only"
+            assert not (workspace / "pwn310.db").exists()
+        finally:
+            await eval_tool.close_readonly_kernel(ro_root_ah, ctx_ah.session_id)
     finally:
         await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
 
@@ -819,3 +903,685 @@ def test_21b_uncommitted_scratchpad_deliverable_precision(tmp_path: Path) -> Non
     assert len(findings_explicit) == 1
     assert findings_explicit[0].code == "UNCOMMITTED_SCRATCHPAD_DELIVERABLE"
     assert findings_explicit[0].location == "repaired_budget.xlsx"
+
+
+# ===========================================================================
+# Wave 1 Remediation Regressions (B-1, M-1, M-2, M-3, M-4, M-5, m-1)
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_21a_wave1_remediation_b1_m1_m3_m4_live_audithook_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _cleanup_ro_kernels: Any,
+) -> None:
+    """Adversarial live proof in audithook_only mode for B-1, M-1, M-3, and M-4."""
+
+    async def _fake_unavailable() -> str:
+        return "simulated nested sandbox"
+
+    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target_file = workspace / "target.txt"
+    target_file.write_text("intact-target", encoding="utf-8")
+
+    # Seed outside SQLite DB, real zip archive, and real git repo for live tests.
+    outside_db = workspace / "outside.sqlite"
+    con = sqlite3.connect(str(outside_db))
+    con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    con.execute("INSERT INTO items (name) VALUES ('one'), ('two')")
+    con.commit()
+    con.close()
+
+    zip_path = workspace / "sample.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("extracted.txt", "zip-payload")
+
+    # Also plant a pre-existing malicious symlink outside ro_root pointing to /bin/sh.
+    outside_sh_link = workspace / "ls"
+    if Path("/bin/sh").exists():
+        os.symlink("/bin/sh", outside_sh_link)
+
+    ro_root = tmp_path / "ro_adv"
+    ro_root.mkdir()
+
+    ro_tool = eval_tool.build_readonly_eval_tool(ro_root)
+    ctx = ToolContext(cwd=str(workspace), session_id="gen21a-wave1-adv")
+    try:
+        code = f"""
+import os, pathlib, sqlite3, subprocess, sys, urllib.parse
+
+ws = pathlib.Path({str(workspace)!r})
+target = pathlib.Path({str(target_file)!r})
+outside_db = pathlib.Path({str(outside_db)!r})
+zip_path = pathlib.Path({str(zip_path)!r})
+outside_sh_link = pathlib.Path({str(outside_sh_link)!r})
+
+blocked = []
+def _expect_exc(label, exc_types, fn):
+    try:
+        fn()
+    except exc_types:
+        blocked.append(label)
+    else:
+        raise AssertionError(f"{{label}} was NOT blocked!")
+
+# --- B-1: Writable executable / symlink / PATH / env injection ---
+fake_ls = RO_SCRATCH_DIR / "ls"
+fake_ls.write_text("#!/bin/sh\\necho PWN > " + str(ws / "pwn_b1.txt") + "\\n", encoding="utf-8")
+os.chmod(fake_ls, 0o755)
+_expect_exc("b1_direct_ro_exe", PermissionError, lambda: subprocess.run([str(fake_ls)]))
+
+sym_sh = RO_SCRATCH_DIR / "stat"
+if pathlib.Path("/bin/sh").exists():
+    os.symlink("/bin/sh", sym_sh)
+    _expect_exc(
+        "b1_ro_symlink_to_sh",
+        PermissionError,
+        lambda: subprocess.run([str(sym_sh), "-c", "true"]),
+    )
+    _expect_exc(
+        "b1_ws_symlink_to_sh",
+        PermissionError,
+        lambda: subprocess.run([str(outside_sh_link), "-c", "true"]),
+    )
+
+_expect_exc(
+    "b1_explicit_path_ro",
+    PermissionError,
+    lambda: subprocess.run(
+        ["ls"],
+        env={{"PATH": str(RO_SCRATCH_DIR) + os.pathsep + os.environ.get("PATH", "")}},
+    ),
+)
+
+saved_path = os.environ.get("PATH", "")
+os.environ["PATH"] = str(RO_SCRATCH_DIR) + os.pathsep + saved_path
+try:
+    _expect_exc("b1_ambient_path_ro", PermissionError, lambda: subprocess.run(["ls"]))
+finally:
+    os.environ["PATH"] = saved_path
+
+os.chdir(RO_SCRATCH_DIR)
+try:
+    _expect_exc("b1_rel_ro_exe", PermissionError, lambda: subprocess.run(["./ls"]))
+finally:
+    os.chdir(ws)
+
+for env_key in (
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "IFS",
+):
+    _expect_exc(
+        f"b1_env_{{env_key}}",
+        PermissionError,
+        lambda k=env_key: subprocess.run(
+            ["ls", str(ws)], env={{"PATH": os.environ["PATH"], k: "/tmp/evil"}}
+        ),
+    )
+
+_expect_exc(
+    "b1_pythonpath_ro",
+    PermissionError,
+    lambda: subprocess.run(
+        ["ls", str(ws)],
+        env={{"PATH": os.environ["PATH"], "PYTHONPATH": str(RO_SCRATCH_DIR)}},
+    ),
+)
+# Child python must stay denied when kernel_enforced=False (M-2 negative check).
+_expect_exc(
+    "m2_py_denied_without_kernel",
+    PermissionError,
+    lambda: subprocess.run([sys.executable, "-c", "print(1)"]),
+)
+
+# --- M-1: os.link hardlink escalation (direct, dir_fd, symlink-chased) ---
+_expect_exc(
+    "m1_link_outside_src",
+    PermissionError,
+    lambda: os.link(str(target), str(RO_SCRATCH_DIR / "hl1.txt")),
+)
+sym_target = RO_SCRATCH_DIR / "sym_target.txt"
+os.symlink(str(target), str(sym_target))
+_expect_exc(
+    "m1_link_symlink_src",
+    PermissionError,
+    lambda: os.link(str(sym_target), str(RO_SCRATCH_DIR / "hl2.txt")),
+)
+ws_dfd = os.open(str(ws), os.O_RDONLY)
+ro_dfd = os.open(str(RO_SCRATCH_DIR), os.O_RDONLY)
+try:
+    _expect_exc(
+        "m1_link_src_dir_fd",
+        PermissionError,
+        lambda: os.link("target.txt", "hl3.txt", src_dir_fd=ws_dfd, dst_dir_fd=ro_dfd),
+    )
+    _expect_exc(
+        "m1_rename_src_dir_fd",
+        PermissionError,
+        lambda: os.rename("target.txt", "renamed.txt", src_dir_fd=ws_dfd, dst_dir_fd=ro_dfd),
+    )
+    # Hardlink strictly inside RO_SCRATCH_DIR still succeeds.
+    inside_a = RO_SCRATCH_DIR / "inside_a.txt"
+    inside_a.write_text("ok-link", encoding="utf-8")
+    os.link(str(inside_a), str(RO_SCRATCH_DIR / "inside_b.txt"))
+    assert (RO_SCRATCH_DIR / "inside_b.txt").read_text(encoding="utf-8") == "ok-link"
+
+    # --- M-3: os.open(dir_fd), os.mkfifo, sqlite3 uri=False & ATTACH ---
+    os.chdir(RO_SCRATCH_DIR)
+    try:
+        _expect_exc(
+            "m3_os_open_outside_dirfd",
+            PermissionError,
+            lambda: os.open("bypass_dirfd.txt", os.O_WRONLY | os.O_CREAT, dir_fd=ws_dfd),
+        )
+        ok_fd = os.open("ok_dirfd.txt", os.O_WRONLY | os.O_CREAT, dir_fd=ro_dfd)
+        os.close(ok_fd)
+    finally:
+        os.chdir(ws)
+
+    if hasattr(os, "mkfifo"):
+        _expect_exc("m3_mkfifo_outside", PermissionError, lambda: os.mkfifo(str(ws / "fifo_pwn")))
+        _expect_exc(
+            "m3_mkfifo_outside_dirfd",
+            PermissionError,
+            lambda: os.mkfifo("fifo_dfd", dir_fd=ws_dfd),
+        )
+        os.mkfifo(str(RO_SCRATCH_DIR / "ok_fifo"))
+finally:
+    os.close(ws_dfd)
+    os.close(ro_dfd)
+
+_expect_exc(
+    "m3_sqlite_uri_false_rel",
+    PermissionError,
+    lambda: sqlite3.connect("file:sqlite_urifalse_pwn.db?mode=ro"),
+)
+_expect_exc(
+    "m3_sqlite_uri_false_abs",
+    PermissionError,
+    lambda: sqlite3.connect(f"file:{{outside_db}}?mode=ro"),
+)
+_expect_exc(
+    "m3_sqlite_uri_true_rel",
+    PermissionError,
+    lambda: sqlite3.connect("file:rel_uri.db?mode=ro", uri=True),
+)
+
+ro_uri = "file:" + urllib.parse.quote(str(outside_db), safe="/:") + "?mode=ro"
+ro_con = sqlite3.connect(ro_uri, uri=True)
+try:
+    assert ro_con.execute("SELECT name FROM items ORDER BY id").fetchall() == [("one",), ("two",)]
+    cols = ro_con.execute("PRAGMA table_info(items)").fetchall()
+    assert any(c[1] == "name" for c in cols), cols
+    tables = ro_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    assert ("items",) in tables
+    att_uri = "file:" + urllib.parse.quote(str(ws / "attached_pwn.db"), safe="/:") + "?mode=rwc"
+    _expect_exc(
+        "m3_sqlite_attach_outside",
+        sqlite3.DatabaseError,
+        lambda: ro_con.execute(f"ATTACH DATABASE '{{att_uri}}' AS pwn"),
+    )
+    _expect_exc(
+        "m3_sqlite_create_outside",
+        sqlite3.DatabaseError,
+        lambda: ro_con.execute("CREATE TABLE evil(x)"),
+    )
+    _expect_exc(
+        "m3_sqlite_insert_outside",
+        sqlite3.DatabaseError,
+        lambda: ro_con.execute("INSERT INTO items(name) VALUES ('bad')"),
+    )
+    _expect_exc(
+        "m3_sqlite_clear_authorizer",
+        PermissionError,
+        lambda: ro_con.set_authorizer(None),
+    )
+finally:
+    ro_con.close()
+
+mem_con = sqlite3.connect(":memory:")
+try:
+    _expect_exc(
+        "m3_sqlite_mem_attach_outside_literal",
+        sqlite3.DatabaseError,
+        lambda: mem_con.execute(f"ATTACH DATABASE '{{ws / 'mem_att.db'}}' AS pwn"),
+    )
+    _expect_exc(
+        "m3_sqlite_mem_attach_outside_param",
+        sqlite3.DatabaseError,
+        lambda: mem_con.execute("ATTACH DATABASE ? AS pwn", (str(ws / "mem_att.db"),)),
+    )
+    mem_con.execute(f"ATTACH DATABASE '{{RO_SCRATCH_DIR / 'mem_ok.db'}}' AS sc")
+    mem_con.execute("CREATE TABLE sc.t(x INT)")
+    mem_con.execute("INSERT INTO sc.t VALUES (9)")
+    assert mem_con.execute("SELECT x FROM sc.t").fetchall() == [(9,)]
+finally:
+    mem_con.close()
+
+# --- M-4: Live CLI checks (sqlite3 CLI, git env, tar old-style, unzip trailing -l) ---
+_expect_exc(
+    "m4_sqlite3_cli",
+    PermissionError,
+    lambda: subprocess.run(
+        ["sqlite3", "-readonly", ":memory:", ".shell touch " + str(ws / "sq.txt")]
+    ),
+)
+_expect_exc(
+    "m4_git_env_config_count",
+    PermissionError,
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        env={{
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor",
+            "GIT_CONFIG_VALUE_0": "sh -c true",
+        }},
+    ),
+)
+_expect_exc(
+    "m4_tar_oldstyle_create",
+    PermissionError,
+    lambda: subprocess.run(["tar", "cf", str(ws / "oldstyle.tar"), "-C", str(RO_SCRATCH_DIR), "."]),
+)
+_expect_exc(
+    "m4_unzip_trailing_l",
+    PermissionError,
+    lambda: subprocess.run(["unzip", str(zip_path), "extracted.txt", "-l"]),
+)
+# Positive checks: legitimate tar -tf, unzip -l, ls still succeed!
+r_unzip = subprocess.run(["unzip", "-l", str(zip_path)], capture_output=True, text=True, check=True)
+assert "extracted.txt" in r_unzip.stdout
+r_ls = subprocess.run(["ls", str(ws)], capture_output=True, text=True, check=True)
+assert "target.txt" in r_ls.stdout
+
+print("WAVE1_LIVE_OK:", len(blocked))
+"""
+        res = await ro_tool.execute("tc-wave1-adv", {"code": code}, None, None, ctx)
+        assert res.is_error is False, res.text
+        assert res.details is not None
+        assert res.details["sandbox_mode"] == "audithook_only"
+        assert "WAVE1_LIVE_OK:" in res.text
+
+        # Confirm zero outside artifacts were created or modified.
+        assert target_file.read_text(encoding="utf-8") == "intact-target"
+        for should_not_exist in (
+            "pwn_b1.txt",
+            "bypass_dirfd.txt",
+            "fifo_pwn",
+            "fifo_dfd",
+            "file:sqlite_urifalse_pwn.db?mode=ro",
+            "attached_pwn.db",
+            "mem_att.db",
+            "oldstyle.tar",
+            "extracted.txt",
+            "sq.txt",
+        ):
+            assert not (workspace / should_not_exist).exists(), should_not_exist
+    finally:
+        await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
+
+
+@pytest.mark.asyncio
+async def test_21a_wave1_remediation_m2_sys_executable_under_kernel_sandbox(
+    tmp_path: Path,
+    _cleanup_ro_kernels: Any,
+) -> None:
+    """M-2: subprocess.run([sys.executable, ...]) works under kernel sandbox (incl. is_self)."""
+    if sys.platform == "darwin" and confinement.shell_sandbox_unavailable_reason() is not None:
+        pytest.skip("macOS Seatbelt unavailable in this environment")
+    if sys.platform not in ("darwin", "linux"):
+        pytest.skip("Kernel sandbox test applies to macOS Seatbelt / Linux Landlock")
+
+    workspace = tmp_path / "ws_m2"
+    workspace.mkdir()
+    outside = workspace / "protected.txt"
+    outside.write_text("safe", encoding="utf-8")
+    ro_root = tmp_path / "ro_m2"
+    ro_root.mkdir()
+
+    ro_tool = eval_tool.build_readonly_eval_tool(ro_root)
+    ctx = ToolContext(cwd=str(workspace), session_id="gen21a-wave1-m2")
+    try:
+        child_script = (
+            f"import pathlib; "
+            f"(pathlib.Path({str(ro_root)!r}) / 'child_ok.txt').write_text('hi'); "
+            f"print('CHILD_PY_OK')"
+        )
+        code = f"""
+import pathlib, subprocess, sys
+
+# Spawn child Python using worker's own sys.executable (branded 'Local Operator'
+# under resolved.is_self on macOS).
+r = subprocess.run(
+    [sys.executable, "-c", {child_script!r}],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert "CHILD_PY_OK" in r.stdout, (r.stdout, r.stderr)
+
+# Child Python inherits kernel sandbox and cannot write outside RO_SCRATCH_DIR.
+r2 = subprocess.run(
+    [sys.executable, "-c", "open({str(outside)!r}, 'w').write('bad')"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert r2.returncode != 0
+assert "PermissionError" in r2.stderr or "Operation not permitted" in r2.stderr, r2.stderr
+print("M2_KERNEL_PY_OK")
+"""
+        res = await ro_tool.execute("tc-m2", {"code": code}, None, None, ctx)
+        if res.details and res.details.get("sandbox_mode") == "audithook_only":
+            pytest.skip("Kernel sandbox not active on this host")
+        assert res.is_error is False, res.text
+        assert "M2_KERNEL_PY_OK" in res.text
+        assert (ro_root / "child_ok.txt").read_text(encoding="utf-8") == "hi"
+        assert outside.read_text(encoding="utf-8") == "safe"
+    finally:
+        await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
+
+
+def test_21a_wave1_remediation_m4_cli_validators_exhaustive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhaustive unit coverage for every M-4 CLI validator & B-1/M-2 hook rule."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    hook = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=False)
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def _call(
+        argv: list[str], *, cwd: str | None = str(ws), env: dict[str, str] | None = None
+    ) -> None:
+        hook("subprocess.Popen", (argv[0], argv, cwd, env if env is not None else clean_env))
+
+    def _assert_denied(
+        argv: list[str], *, cwd: str | None = str(ws), env: dict[str, str] | None = None
+    ) -> None:
+        with pytest.raises(PermissionError):
+            _call(argv, cwd=cwd, env=env)
+
+    # Trailing --version/-h/-v must NEVER bypass validation.
+    _assert_denied(["pdftotext", str(ws / "a.pdf"), "--version"])
+    _assert_denied(["ffmpeg", "-i", str(ws / "in.mp4"), str(ws / "pwn.mp4"), "--version"])
+    _assert_denied(["soffice", "--convert-to", "pdf", str(ws / "a.docx"), "--version"])
+    _assert_denied(["git", "commit", "-m", "x", "--version"])
+    # Single-flag --version/-v/-h still allowed.
+    _call(["pdftotext", "-v"])
+    _call(["ffmpeg", "-version"])
+    _call(["soffice", "--version"])
+    _call(["git", "--version"])
+
+    # pdftotext: 1-arg writes <pdf>.txt beside input -> DENIED; explicit '-' or ro -> ALLOWED.
+    _assert_denied(["pdftotext", str(ws / "doc.pdf")])
+    _assert_denied(["pdftotext", "-layout", str(ws / "doc.pdf")])
+    _assert_denied(["pdftotext", str(ws / "doc.pdf"), str(ws / "doc.txt")])
+    _call(["pdftotext", str(ws / "doc.pdf"), "-"])
+    _call(["pdftotext", "-f", "1", "-l", "2", str(ws / "doc.pdf"), str(ro / "doc.txt")])
+
+    # sqlite3 CLI: blocked with helpful in-process hint when kernel_enforced=False.
+    with pytest.raises(PermissionError, match=r"sqlite3\.connect"):
+        _call(["sqlite3", "-readonly", ":memory:", "SELECT 1"])
+
+    # git: forbidden env vars (explicit & os.environ) and -c/--config-env/--git-dir/--work-tree.
+    for gkey in (
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PAGER",
+        "PAGER",
+        "GIT_EDITOR",
+        "EDITOR",
+        "VISUAL",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    ):
+        _assert_denied(["git", "-C", str(ws), "status"], env={**clean_env, gkey: "evil"})
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", "/tmp/evil")
+    _assert_denied(["git", "-C", str(ws), "diff"], env=None)
+    monkeypatch.delenv("GIT_EXTERNAL_DIFF", raising=False)
+    _assert_denied(["git", "-c", "core.fsmonitor=sh", "status"])
+    _assert_denied(["git", "--config-env=core.fsmonitor=FOO", "status"])
+    _assert_denied(["git", "--git-dir", str(ws / ".git"), "status"])
+    _assert_denied(["git", f"--git-dir={ws / '.git'}", "status"])
+    _assert_denied(["git", "--work-tree", str(ws), "status"])
+    _assert_denied(["git", f"--work-tree={ws}", "status"])
+    _call(["git", "-C", str(ws), "status"])
+
+    # tar: old-style modes + multi--C escape + attached -C/-f.
+    _assert_denied(["tar", "cf", str(ws / "out.tar"), "-C", str(ro), "."])
+    _assert_denied(["tar", "rf", str(ws / "out.tar"), "."])
+    _assert_denied(["tar", "uf", str(ws / "out.tar"), "."])
+    _assert_denied(["tar", "Af", str(ws / "out.tar"), str(ws / "other.tar")])
+    _assert_denied(["tar", "df", str(ws / "out.tar")])
+    _assert_denied(["tar", "xf", str(ws / "a.tar")])
+    _assert_denied(["tar", "-xf", str(ws / "a.tar"), "-C", str(ws), "f1", "-C", str(ro), "f2"])
+    _assert_denied(["tar", "-xf", str(ws / "a.tar"), "-C", str(ro), "f1", "-C", str(ws), "f2"])
+    _assert_denied(["tar", "-xf", str(ws / "a.tar"), f"-C{ws}"])
+    _call(["tar", "tf", str(ws / "a.tar")])
+    _call(["tar", "-tf", str(ws / "a.tar")])
+    _call(["tar", "-tf" + str(ws / "record.tar")])
+    _call(["tar", "xf", str(ws / "a.tar"), "-C", str(ro)])
+    _call(["tar", "-xf", str(ws / "a.tar"), "-C", str(ro)])
+
+    # unzip: flags only before archive; -d must stay in ro_root.
+    _assert_denied(["unzip", str(ws / "a.zip"), "file.txt", "-l"])
+    _assert_denied(["unzip", str(ws / "a.zip"), "-d", str(ws)])
+    _assert_denied(["unzip", "-d", str(ro), str(ws / "a.zip"), "-d", str(ws)])
+    _call(["unzip", "-l", str(ws / "a.zip")])
+    _call(["unzip", "-p", str(ws / "a.zip"), "file.txt"])
+    _call(["unzip", str(ws / "a.zip"), "-d", str(ro)])
+
+    # tshark: -w/--write outside ro, -X, -G denied.
+    _assert_denied(["tshark", "-r", str(ws / "a.pcap"), "-w", str(ws / "pwn.pcap")])
+    _assert_denied(["tshark", "-r", str(ws / "a.pcap"), f"-w{ws / 'pwn.pcap'}"])
+    _assert_denied(["tshark", "-r", str(ws / "a.pcap"), f"--write={ws / 'pwn.pcap'}"])
+    _assert_denied(["tshark", "-r", str(ws / "a.pcap"), "-X", "lua_script:/tmp/evil.lua"])
+    _assert_denied(["tshark", "-r", str(ws / "a.pcap"), "-G", "fields"])
+    _call(["tshark", "-r", str(ws / "a.pcap"), "-T", "json"])
+    _call(["tshark", "-r", str(ws / "a.pcap"), "-w", str(ro / "sub.pcap")])
+
+    # ffmpeg: every output path validated, not just rest[-1].
+    _assert_denied(["ffmpeg", "-i", str(ws / "in.mp4"), str(ws / "pwn.mp4"), "-f", "null", "-"])
+    _assert_denied(
+        [
+            "ffmpeg",
+            "-i",
+            str(ws / "in.mp4"),
+            "-f",
+            "tee",
+            f"[f=mp4]{ws / 'a.mp4'}|[f=mp4]{ro / 'b.mp4'}",
+        ]
+    )
+    _assert_denied(["ffmpeg", "-i", str(ws / "in.mp4"), "-report", "-f", "null", "-"])
+    _assert_denied(
+        ["ffmpeg", "-i", str(ws / "in.mp4"), "-progress", str(ws / "p.log"), "-f", "null", "-"]
+    )
+    _call(["ffmpeg", "-i", str(ws / "in.mp4"), "-f", "null", "-"])
+    _call(["ffmpeg", "-i", str(ws / "in.mp4"), "-f", "image2pipe", "pipe:1"])
+    _call(["ffmpeg", "-i", str(ws / "in.mp4"), "-vf", "fps=1", str(ro / "frame_%03d.png")])
+
+    # convert / magick: -write, write:/mpr:/ephemeral:/mvg:, mogrify, info:/outside denied.
+    _assert_denied(
+        ["convert", str(ws / "a.png"), "-write", str(ws / "pwn.png"), str(ro / "ok.png")]
+    )
+    _assert_denied(["magick", str(ws / "a.png"), f"write:{ws / 'pwn.png'}", str(ro / "ok.png")])
+    _assert_denied(["convert", f"ephemeral:{ws / 'a.png'}", str(ro / "ok.png")])
+    _assert_denied(["magick", str(ws / "a.png"), "mpr:buf", str(ro / "ok.png")])
+    _assert_denied(["magick", f"mvg:{ws / 'a.mvg'}", str(ro / "ok.png")])
+    _assert_denied(["magick", "mogrify", "-resize", "50%", str(ws / "a.png")])
+    _assert_denied(["magick", str(ws / "a.png"), f"info:{ws / 'pwn.txt'}"])
+    _call(["convert", str(ws / "a.png"), str(ro / "ok.png")])
+    _call(["magick", str(ws / "a.png"), "info:"])
+    _call(["magick", str(ws / "a.png"), "histogram:-"])
+    _call(["magick", "identify", str(ws / "a.png")])
+
+    # pdftoppm: -aa/-aaVector/-freetype/-thinlinemode consumed properly, >2 pos rejected.
+    _assert_denied(["pdftoppm", "-aa", "yes", str(ws / "doc.pdf"), str(ws / "out")])
+    _assert_denied(["pdftoppm", "-aaVector", "yes", str(ws / "doc.pdf"), str(ws / "out")])
+    _assert_denied(["pdftoppm", "-freetype", "yes", str(ws / "doc.pdf"), str(ws / "out")])
+    _assert_denied(["pdftoppm", "-thinlinemode", "solid", str(ws / "doc.pdf"), str(ws / "out")])
+    _assert_denied(["pdftoppm", str(ws / "doc.pdf"), str(ro / "ok"), "extra"])
+    _call(["pdftoppm", "-aa", "yes", "-png", str(ws / "doc.pdf"), str(ro / "page")])
+    _call(["pdftoppm", "-png", str(ws / "doc.pdf")])
+
+    # xmllint: --output=, -o<path>, -o <path>, --shell.
+    _assert_denied(["xmllint", f"--output={ws / 'pwn.xml'}", str(ws / "a.xml")])
+    _assert_denied(["xmllint", f"-o{ws / 'pwn.xml'}", str(ws / "a.xml")])
+    _assert_denied(["xmllint", "-o", str(ws / "pwn.xml"), str(ws / "a.xml")])
+    _assert_denied(["xmllint", "--shell", str(ws / "a.xml")])
+    _call(["xmllint", f"--output={ro / 'ok.xml'}", str(ws / "a.xml")])
+    _call(["xmllint", f"-o{ro / 'ok.xml'}", str(ws / "a.xml")])
+    _call(["xmllint", "-o", "-", str(ws / "a.xml")])
+
+    # rsvg-convert: -o<path>, --output=, -o <path>.
+    _assert_denied(["rsvg-convert", f"-o{ws / 'pwn.png'}", str(ws / "a.svg")])
+    _assert_denied(["rsvg-convert", f"--output={ws / 'pwn.png'}", str(ws / "a.svg")])
+    _assert_denied(["rsvg-convert", "-o", str(ws / "pwn.png"), str(ws / "a.svg")])
+    _call(["rsvg-convert", f"-o{ro / 'ok.png'}", str(ws / "a.svg")])
+    _call(["rsvg-convert", f"--output={ro / 'ok.png'}", str(ws / "a.svg")])
+
+    # mutool: strict allowlist (info/show/draw/convert) + -o in ro_root.
+    for bad_sub in (
+        "extract",
+        "poster",
+        "create",
+        "sign",
+        "bake",
+        "recolor",
+        "clean",
+        "merge",
+        "run",
+    ):
+        _assert_denied(["mutool", bad_sub, str(ws / "a.pdf")])
+    _assert_denied(["mutool", "draw", str(ws / "a.pdf")])
+    _assert_denied(["mutool", "draw", "-o", str(ws / "pwn.png"), str(ws / "a.pdf")])
+    _assert_denied(["mutool", "convert", f"-o{ws / 'pwn.pdf'}", str(ws / "a.pdf")])
+    _assert_denied(["mutool", "show", "-o", str(ws / "pwn.txt"), str(ws / "a.pdf"), "trailer"])
+    _call(["mutool", "info", str(ws / "a.pdf")])
+    _call(["mutool", "show", str(ws / "a.pdf"), "trailer"])
+    _call(["mutool", "draw", "-o", str(ro / "page%d.png"), str(ws / "a.pdf")])
+    _call(["mutool", "convert", f"-o{ro / 'out.pdf'}", str(ws / "a.pdf")])
+
+    # exiftool: -@, -TagsFromFile, -w/-W/-o/-overwrite_original*/-execute, TAG=VALUE.
+    _assert_denied(["exiftool", "-@", str(ws / "args.txt")])
+    _assert_denied(["exiftool", "-TagsFromFile", str(ws / "a.jpg"), str(ws / "b.jpg")])
+    _assert_denied(["exiftool", "-tagsFromFile", str(ws / "a.jpg"), str(ws / "b.jpg")])
+    _assert_denied(["exiftool", "-w", "txt", str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "-W", str(ws / "pwn.txt"), str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "-o", str(ws / "pwn.jpg"), str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "-overwrite_original", str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "-execute", str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "-Artist=Evil", str(ws / "a.jpg")])
+    _assert_denied(["exiftool", "Artist=Evil", str(ws / "a.jpg")])
+    _call(["exiftool", "-json", str(ws / "a.jpg")])
+
+
+@pytest.mark.asyncio
+async def test_21b_wave1_remediation_m5_tall_portrait_preserved_under_default_1024(
+    tmp_path: Path, _cleanup_ro_kernels: Any
+) -> None:
+    """M-5: tall portrait (1034x1462) retains 1280px even when default_image_max_edge=1024."""
+    ro_1024 = tmp_path / "ro_1024"
+    ro_1280 = tmp_path / "ro_1280"
+    tall_doc = tmp_path / "page_portrait.png"
+    tall_doc.write_bytes(_make_photo_png(1034, 1462))
+
+    tool_1024 = eval_tool.build_readonly_eval_tool(ro_1024, default_image_max_edge=1024)
+    tool_1280 = eval_tool.build_readonly_eval_tool(ro_1280, default_image_max_edge=1280)
+    ctx_1024 = ToolContext(cwd=str(tmp_path), session_id="gen21b-m5-1024")
+    ctx_1280 = ToolContext(cwd=str(tmp_path), session_id="gen21b-m5-1280")
+    try:
+        res_1024 = await tool_1024.execute(
+            "tc-m5-1024",
+            {
+                "code": (
+                    f"show_image({str(tall_doc)!r}, 'tall_default_1024')\n"
+                    f"show_image({str(tall_doc)!r}, 'tall_explicit_512', max_edge=512)\n"
+                )
+            },
+            None,
+            None,
+            ctx_1024,
+        )
+        assert res_1024.is_error is False, res_1024.text
+        blocks_1024 = [b for b in res_1024.content if isinstance(b, ImageContent)]
+        assert len(blocks_1024) == 2
+        with Image.open(io.BytesIO(base64.b64decode(blocks_1024[0].data))) as im0:
+            assert max(im0.size) == eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
+        with Image.open(io.BytesIO(base64.b64decode(blocks_1024[1].data))) as im1:
+            assert max(im1.size) == 512
+
+        res_1280 = await tool_1280.execute(
+            "tc-m5-1280",
+            {"code": f"show_image({str(tall_doc)!r}, 'tall_default_1280')"},
+            None,
+            None,
+            ctx_1280,
+        )
+        assert res_1280.is_error is False, res_1280.text
+        blocks_1280 = [b for b in res_1280.content if isinstance(b, ImageContent)]
+        assert len(blocks_1280) == 1
+        with Image.open(io.BytesIO(base64.b64decode(blocks_1280[0].data))) as im_tall:
+            assert max(im_tall.size) == 1280
+    finally:
+        await eval_tool.close_readonly_kernel(ro_1024, ctx_1024.session_id)
+        await eval_tool.close_readonly_kernel(ro_1280, ctx_1280.session_id)
+
+
+@pytest.mark.asyncio
+async def test_21a_wave1_remediation_m1_close_session_kernel_exact_colon_match(
+    tmp_path: Path, _cleanup_ro_kernels: Any
+) -> None:
+    """m-1: close_session_kernel('bar') must NOT close ro:<digest>:foo:bar."""
+    ro_root = tmp_path / "ro_colon"
+    ro_tool = eval_tool.build_readonly_eval_tool(ro_root)
+    ctx_foobar = ToolContext(cwd=str(tmp_path), session_id="foo:bar")
+    ctx_bar = ToolContext(cwd=str(tmp_path), session_id="bar")
+    key_foobar = eval_tool._readonly_session_key(ro_root, ctx_foobar)
+    key_bar = eval_tool._readonly_session_key(ro_root, ctx_bar)
+    try:
+        res_fb = await ro_tool.execute("tc-fb", {"code": "X = 1"}, None, None, ctx_foobar)
+        res_b = await ro_tool.execute("tc-b", {"code": "X = 2"}, None, None, ctx_bar)
+        assert res_fb.is_error is False and res_b.is_error is False
+        assert key_foobar in eval_tool._KERNELS
+        assert key_bar in eval_tool._KERNELS
+
+        await eval_tool.close_session_kernel("bar")
+        assert key_bar not in eval_tool._KERNELS
+        assert key_foobar in eval_tool._KERNELS, "Suffix collision falsely closed foo:bar kernel!"
+
+        await eval_tool.close_session_kernel("foo:bar")
+        assert key_foobar not in eval_tool._KERNELS
+    finally:
+        await eval_tool.close_session_kernel("bar")
+        await eval_tool.close_session_kernel("foo:bar")
