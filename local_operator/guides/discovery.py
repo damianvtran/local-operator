@@ -46,9 +46,9 @@ def _radient_vault(config_dir: Path | None) -> bool:
     # account whose Vault access and Team Bridge endpoint are in place (operator
     # constraint). The same cached, network-free gate that adds `vault_resolve`
     # to the `secret` tool, so the guide and the verb appear together or not at all.
-    from local_operator.vault_agent.eligibility import is_open  # lazy
+    from local_operator.vault_agent.eligibility import is_offered  # lazy
 
-    return is_open(config_dir)
+    return is_offered(config_dir)
 
 
 def _radient_guard(config_dir: Path | None) -> bool:

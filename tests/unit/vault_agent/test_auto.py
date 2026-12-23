@@ -25,6 +25,8 @@ from local_operator.harness.message_types import (
 )
 from local_operator.hub_org import enrol as hub_enrol
 from local_operator.secrets.access import open_store
+from local_operator.team_bridge import setup_cli
+from local_operator.team_bridge.connector import install
 from local_operator.vault_agent import (
     auto,
     cli,
@@ -47,7 +49,9 @@ from ._clickfree import (
     derived_vault,
     home_env,
     make_home,
+    set_bridge_switch,
     start,
+    turn_bridge_on,
 )
 from .test_item_handoff import _injected
 
@@ -130,7 +134,9 @@ def test_the_shared_vectors_sign_the_same_bytes() -> None:
     # The fixture server derives the same ids, so the trips below use the contract's.
     alice, bob = PRINCIPALS["alice"], PRINCIPALS["bob"]
     assert derived_eid(TEAM, alice, pk32) == VECTORS["derived"]["eid"]
-    assert [derived_vault(TEAM, alice, bob, n) for n in range(4)] == VECTORS["derived"]["vault_ids"]
+    assert [derived_vault(TEAM, alice, bob, n) for n in range(16)] == VECTORS["derived"][
+        "vault_ids"
+    ]
 
 
 def test_neither_receipt_passes_as_the_other(radient: FakeRadient, tmp_path: Path) -> None:
@@ -215,6 +221,101 @@ def test_setup_stays_quiet_and_backs_off(radient, alice, caplog, capfd, case) ->
     # Signing in again asks at once; otherwise the next try is six hours on.
     assert not auto.ensure_device(alice, force=True) and radient.count(DEVICE) == 2
     assert not auto.ensure_device(alice, clock=lambda: later) and radient.count(DEVICE) == 3
+
+
+def _home(radient: FakeRadient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Alice's computer with Team Bridge never turned on, as on a second computer."""
+
+    monkeypatch.setattr(install, "sync_connector_service", lambda root: None)
+    root = make_home(tmp_path / "alice", "alice", radient.url, bridge=False)
+    for name, value in home_env(root, radient.url).items():
+        monkeypatch.setenv(name, value)
+    return root
+
+
+def _offered(root: Path) -> bool:
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools.secret_tool import build_secret_tool
+
+    tool = build_secret_tool(ToolContext())
+    assert tool is not None
+    return "vault_share" in tool.parameters["properties"]["op"]["enum"]
+
+
+def test_setup_does_not_need_team_bridge(radient, tmp_path, monkeypatch) -> None:
+    root = _home(radient, tmp_path, monkeypatch)
+    start(root)
+    enrollment = eligibility.read_enrollment(root)
+    assert enrollment is not None and enrollment.tenant_id == TEAM
+    assert eligibility.gate(root) is not None and radient.count(DEVICE) == 1
+    # Saving something works too, and nothing turned Team Bridge on.
+    mine = derived_vault(TEAM, PRINCIPALS["alice"], PRINCIPALS["bob"])
+    radient.vaults[mine] = {"people": ["bob", "alice"], "ledger": 1}
+    _take(mine)
+    assert radient.count(PAIR) == 1 and radient.count("/vaults/agent/challenge") == 1
+    open_store(root, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    refused = _send()
+    assert refused.details["code"] == "bridge_off" and radient.count(PAIR) == 1
+    assert "Settings > Agent messages and choose Enable" in refused.text
+    assert eligibility._owner(root) is None and not setup_cli._enabled(root)
+
+
+def test_several_teams_are_never_guessed_between(radient, tmp_path, monkeypatch) -> None:
+    root = _home(radient, tmp_path, monkeypatch)
+    radient.second_team = True
+    start(root)
+    assert radient.count(DEVICE) == 0 and _offered(root)
+    refused = _send()
+    assert refused.details["code"] == "bridge_off" and radient.count(DEVICE) == 0
+    assert "choose Enable" in refused.text
+    # Turning Team Bridge on names the Team, and setup follows at once: no restart, no timer.
+    turn_bridge_on(root, "alice", radient.url)
+    deadline = time.monotonic() + 20
+    while eligibility.gate(root) is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    gate = eligibility.gate(root)
+    assert gate is not None and gate.tenant_id == TEAM and radient.count(DEVICE) == 1
+
+
+def test_team_bridge_that_was_turned_off_stays_off(radient, ready) -> None:
+    set_bridge_switch(ready, False)
+    start(ready)
+    refused = _send()
+    assert refused.details["code"] == "bridge_off" and radient.count(PAIR) == 0
+    assert "'Enabled on this machine' under Settings > Agent messages" in refused.text
+    assert not setup_cli._enabled(ready)
+
+
+@pytest.mark.parametrize(
+    "status,code,wait,says",
+    [
+        (409, "team_not_ready", 5 * 60, "Try again in a few minutes"),
+        (422, "identity_unsupported", 6 * 3600, "support@radienthq.com to link one"),
+    ],
+)
+def test_setup_keeps_quiet_and_the_first_send_explains(
+    radient, alice, capfd, status, code, wait, says
+) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    radient.fail = lambda path, body: (status, {"code": code}) if path == DEVICE else None
+    for _ in range(3):
+        start(alice)
+        assert not auto.ensure_device(alice, clock=lambda: time.time() + wait - 60)
+    assert radient.count(DEVICE) == 1 and capfd.readouterr() == ("", "")
+    # The wait doesn't grow while Radient is still creating the Team.
+    for tries in (2, 3):
+        later = time.time() + tries * (wait + 60)
+        assert not auto.ensure_device(alice, clock=lambda: later)
+        assert radient.count(DEVICE) == tries
+    assert _offered(alice)
+    refused = _send()
+    assert refused.is_error and refused.details["code"] == code, refused.text
+    assert says in refused.text and "Nothing was sent" in refused.text
+    # Once Radient is ready, the same request sets up and sends in one turn.
+    radient.fail = lambda path, body: None
+    sent = _send()
+    assert not sent.is_error, sent.text
+    assert len(radient.devices) == 1
 
 
 def _revoked_in_console(radient: FakeRadient, root: Path) -> None:
@@ -429,6 +530,27 @@ def test_every_refusal_says_what_to_do_and_never_adds_a_device(
     assert radient.count(DEVICE) == (2 if code == "device_stale" else 1)
     assert any(word in result.text for word in ("ry again", "sk ", "tell them")), result.text
     assert code not in result.text and _value() not in result.text
+
+
+@pytest.mark.parametrize(
+    "status,code", [(500, "internal_error"), (503, "vault_unavailable"), (507, "")]
+)
+def test_a_server_error_on_upload_is_never_called_unsent(radient, ready, status, code) -> None:
+    radient.fail = lambda path, body: (
+        (status, {"code": code}) if path == "/vaults/agent/share" else None
+    )
+    result = _send()
+    assert result.is_error and result.details["code"] == "outcome_unknown", result.text
+    assert "didn't confirm the upload" in result.text and "Nothing was sent" not in result.text
+    assert "Don't retry. Tell the user" in result.text
+    assert radient.count("/vaults/agent/share") == 1
+
+
+def test_the_transfer_fallback_promises_no_card() -> None:
+    from local_operator.tools.secret_tool import _TRANSFER_RECIPIENT_REMEDY as remedy
+
+    assert "card" not in remedy
+    assert "repeat the request, naming the credential and the person" in remedy
 
 
 def test_a_failed_upload_leaks_nothing(radient, ready, caplog, capfd) -> None:

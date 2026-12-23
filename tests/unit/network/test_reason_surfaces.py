@@ -256,14 +256,6 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "ask_dismiss closed-set token bound into the app attestation key, never rendered",
     ),
-    # Not a mesh surface: the module joined the scan when its warm-import list named
-    # ``local_operator.network.credentials.store`` (#5676). Both reads are older.
-    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
-        2,
-        "the token this device's own spare runtime sends when it declines or retires "
-        "(``_refusal``: ``other-venv``, ``tree-moved``); it goes to this process's log "
-        "and the refill schedule, never to a person's screen and never from a peer",
-    ),
     # ``lop wake``'s booking reason — likewise prose, and not a mesh value at all.
     ("local_operator/cli.py", "wake_command", "reason"): (2, "the wake booking's own prose"),
     # The hub-links CLI is a HUB surface, not a mesh one, and these tokens come

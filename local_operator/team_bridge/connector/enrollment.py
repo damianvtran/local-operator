@@ -31,6 +31,7 @@ anything.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,8 @@ from local_operator.team_bridge.store import (
     Store,
     StoreRefused,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def commit_consent_and_designation(
@@ -157,6 +160,13 @@ def _connector_after_commit(config_dir: Path) -> None:
     from local_operator.team_bridge.connector.install import sync_connector_service
 
     sync_connector_service(config_dir)
+
+    try:
+        from local_operator.hub_org.enrol import set_up_vault_soon
+
+        set_up_vault_soon(config_dir)
+    except Exception:  # noqa: BLE001 - the commit stands whatever Vault does
+        logger.debug("vault setup after enrollment could not start", exc_info=True)
 
 
 def designation(owner: Any, *, config_dir: Path) -> str | None:

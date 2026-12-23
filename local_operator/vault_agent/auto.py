@@ -13,6 +13,9 @@ NEVER A SECOND DEVICE. The key is stored before the first request, so a lost ans
 a crash repeats the same key, and the Authority answers a repeated key with the same
 device.
 
+WHICH TEAM. Team Bridge's, or without Team Bridge the signed-in account's only one. With
+several and no Team Bridge it stays quiet, and the first send says how to turn it on.
+
 NEVER UNDO A REMOVAL. A person who revoked, stopped or disconnected this device must not
 find it back after a restart. A revoke is remembered per Team and key. Any other trace
 of an earlier device without its key, or a record that can't be read, also means "do
@@ -39,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 from . import eligibility, keys, trust, wire
 from .client import VaultClient
 from .resolve import (
+    GATE_CLOSED,
     LOCAL_STOPPED,
     NATIVE_APPROVAL_GUIDANCE,
     NATIVE_EPOCH_GUIDANCE,
@@ -73,6 +77,9 @@ PAIR_ITEM_TTL_SECONDS = 7 * 24 * 3600
 _CLOCK_SKEW_SECONDS = 60
 
 _REVOKED_CODES = frozenset({"device_revoked", "endpoint_revoked"})
+#: Why a background setup failed, when the person can do or wait for something. It stays
+#: quiet until they send or save, and then says so.
+_TOLD_ON_USE = frozenset({"team_not_ready", "identity_unsupported", "endpoint_limit"})
 
 REMOVED = (
     "This computer's Vault access was removed, so it won't set itself up again. If the user "
@@ -163,54 +170,142 @@ def ensure_device(
     Returns whether a device was added, for the caller that refreshes the gate.
     """
 
-    config_dir = Path(config_dir)
     try:
-        if _team_to_set_up(config_dir) is None:
-            return False  # The usual answer, without a lock or a network call.
-        with _SETUP_LOCK, trust._file_lock(eligibility.vault_dir(config_dir) / LOCK_NAME):
-            # Asked again: another process may have finished while this one waited.
-            found = _team_to_set_up(config_dir)
-            if found is None:
-                return False
-            tenant, account = found
-            row = _read_teams(config_dir).get(tenant, {})
-            if not force and clock() < float(row.get("retry_at") or 0):
-                return False
-            person = person_factory(config_dir, read)
-            if person is None or person.account_id != account:
-                return False
-            return _set_up(config_dir, tenant, person, row, clock, trust_anchor)
+        return _ensure(Path(config_dir), force, read, person_factory, clock, trust_anchor)
     except Exception as exc:  # noqa: BLE001 - background work never fails its caller
         # The type only: an upstream message is not ours to write to the log.
         logger.debug("vault device setup skipped (%s)", type(exc).__name__)
         return False
 
 
+def _ensure(
+    config_dir: Path,
+    force: bool,
+    read: TeamRead | None,
+    person_factory: Callable[[Path, TeamRead | None], Person | None],
+    clock: Callable[[], float],
+    trust_anchor: trust.TrustAnchor | None,
+) -> bool:
+    if _team_to_set_up(config_dir) is None:
+        return False  # The usual answer, without a lock or a network call.
+    with _SETUP_LOCK, trust._file_lock(eligibility.vault_dir(config_dir) / LOCK_NAME):
+        # Asked again: another process may have finished while this one waited.
+        found = _team_to_set_up(config_dir)
+        if found is None:
+            return False
+        tenant, account = found
+        row = _read_teams(config_dir).get(tenant, {})
+        if not force and clock() < float(row.get("retry_at") or 0):
+            return False
+        person = person_factory(config_dir, read)
+        if person is None or person.account_id != account:
+            return False
+        return _set_up(config_dir, tenant, person, row, clock, trust_anchor)
+
+
+def set_up_for_use(
+    config_dir: Path,
+    *,
+    sending: bool,
+    person_factory: Callable[[Path, TeamRead | None], Person | None] = signed_in_person,
+    clock: Callable[[], float] = time.time,
+    trust_anchor: trust.TrustAnchor | None = None,
+) -> None:
+    """The same setup, now, because someone wants to send or save something.
+
+    Does nothing when this computer is set up. Otherwise it raises what the background
+    kept quiet about, in words the person can act on. A removal still holds.
+    """
+
+    if eligibility.is_open(config_dir):
+        return
+    if _several_teams(config_dir):
+        raise bridge_off(config_dir, sending=sending)
+    try:
+        added = _ensure(config_dir, True, None, person_factory, clock, trust_anchor)
+    except Exception as exc:  # noqa: BLE001 - classified; no upstream text is repeated
+        raise _setup_refusal(config_dir, exc, sending) from None
+    if added:
+        eligibility.refresh(config_dir, boundary="vault-setup", force=True)
+
+
+def needs_a_send(config_dir: Path) -> bool:
+    """Whether only a send or a save can finish setup, or say what blocks it.
+
+    Local facts only; never raises. Without it the tool would not offer Vault, and the
+    person would never hear the reason.
+    """
+
+    try:
+        if _several_teams(config_dir):
+            return True
+        found = _team_to_set_up(config_dir)
+        return (
+            found is not None
+            and _read_teams(config_dir).get(found[0], {}).get("refusal") in _TOLD_ON_USE
+        )
+    except Exception:  # noqa: BLE001 - an unknown state offers nothing
+        return False
+
+
+def _signed_in_teams(config_dir: Path) -> tuple[list[str], str]:
+    """``(teams, account)`` a device here could belong to. More than one is ambiguous.
+
+    Team Bridge's Team wins: it is the one this person's agents send in. Without Team
+    Bridge (a terminal, a second computer) it is the signed-in account's own Team.
+    """
+
+    from local_operator.hub_org.eligibility import eligible_orgs, team_identity
+
+    owner = eligibility._owner(config_dir)
+    if owner is not None:
+        teams = {org.tenant_id for org in eligible_orgs(config_dir)} & {owner.tenant_id}
+        return list(teams), owner.account_id
+    identity = team_identity(config_dir)
+    if identity is None:
+        return [], ""
+    return [tenant for tenant, _ in identity.memberships], identity.account
+
+
+def _several_teams(config_dir: Path) -> bool:
+    return (
+        _never_set_up(config_dir)
+        and not _had_device(config_dir)
+        and len(_signed_in_teams(config_dir)[0]) > 1
+    )
+
+
+def _never_set_up(config_dir: Path) -> bool:
+    if eligibility.is_locally_stopped(config_dir):
+        return False
+    # Raises when unreadable: an unknown state is not an empty one.
+    _, enrollment, _ = eligibility._read_enrollment_state(config_dir)
+    return enrollment is None and not eligibility._legacy_enrollment_present(config_dir)
+
+
+def _had_device(config_dir: Path) -> bool:
+    """There was a device here, or someone stopped or disconnected it."""
+
+    hwm, _, _ = eligibility._read_enrollment_state(config_dir)
+    with eligibility._grant_lock(config_dir):
+        return bool(hwm.endpoint_row_revs or eligibility._read_device_revision(config_dir))
+
+
 def _team_to_set_up(config_dir: Path) -> tuple[str, str] | None:
     """``(team, account)`` that still needs a device here, from local facts only."""
 
-    from local_operator.hub_org.eligibility import eligible_orgs
-
-    owner = eligibility._owner(config_dir)
-    if owner is None or owner.tenant_id not in {o.tenant_id for o in eligible_orgs(config_dir)}:
+    if not _never_set_up(config_dir):
+        return None  # Stopped here, or set up already, by hand or by this module.
+    teams, account = _signed_in_teams(config_dir)
+    if len(teams) != 1 or not account:
+        return None  # Never guess between Teams; see set_up_for_use.
+    if _read_teams(config_dir).get(teams[0], {}).get("revoked"):
         return None
-    if eligibility.is_locally_stopped(config_dir):
-        return None
-    # Raises when unreadable: an unknown state is not an empty one.
-    hwm, enrollment, _ = eligibility._read_enrollment_state(config_dir)
-    if enrollment is not None or eligibility._legacy_enrollment_present(config_dir):
-        return None  # Set up already, by hand or by this module.
-    if _read_teams(config_dir).get(owner.tenant_id, {}).get("revoked"):
-        return None
-    with eligibility._grant_lock(config_dir):
-        lifecycle = eligibility._read_device_revision(config_dir)
-    if hwm.endpoint_row_revs or lifecycle:
-        # There was a device here, or someone stopped or disconnected it. Only our own
-        # unfinished setup still holds its key; a disconnect erases every key.
-        name = _setup_key_name(owner.tenant_id, owner.account_id)
-        if keys.load_seed(name, config_dir) is None:
+    if _had_device(config_dir):
+        # Only our own unfinished setup still holds its key; a disconnect erases every key.
+        if keys.load_seed(_setup_key_name(teams[0], account), config_dir) is None:
             return None
-    return owner.tenant_id, owner.account_id
+    return teams[0], account
 
 
 def _set_up(
@@ -231,7 +326,11 @@ def _set_up(
     try:
         receipt = _enrol(config_dir, tenant, person, seed, label, clock, anchor)
         if receipt.state != "active":
-            raise VaultAgentRefusal(f"device_{receipt.state}", "The device is not active.")
+            raise VaultAgentRefusal(
+                f"device_{receipt.state}",
+                f"This computer is {receipt.state} in Radient Vault. Ask the user to check it "
+                "under Vaults > Devices in Radient Console, then try again.",
+            )
     except Exception as exc:
         status, code, _ = _code(exc)
         if code in _REVOKED_CODES:
@@ -239,13 +338,22 @@ def _set_up(
         else:
             failures = min(int(row.get("failures") or 0), 16)
             wait = min(_RETRY_SECONDS * 2**failures, _RETRY_MAX_SECONDS)
-            if status == 404:
+            if code == "team_not_ready":
+                # Radient is still creating the Team's record, which takes minutes.
+                wait, failures = _RETRY_SECONDS, -1
+            elif status == 404 or code == "identity_unsupported":
                 wait = _RETRY_MAX_SECONDS
-            _remember(config_dir, tenant, failures=failures + 1, retry_at=clock() + wait)
+            _remember(
+                config_dir,
+                tenant,
+                failures=failures + 1,
+                retry_at=clock() + wait,
+                refusal=code if code in _TOLD_ON_USE else "",
+            )
         raise
     _publish(config_dir, receipt, seed, label, lifecycle, person)
     keys.delete_seed(name, config_dir)
-    _remember(config_dir, tenant, failures=0, retry_at=0)
+    _remember(config_dir, tenant, failures=0, retry_at=0, refusal="")
     return True
 
 
@@ -555,12 +663,28 @@ _REFUSALS: dict[str, tuple[str, str]] = {
         "The person who sent this is no longer in the user's Team. Ask them to send it again "
         "after a Team owner adds them back.",
     ),
+    # Radient has no page that adds a sign-in to an existing account, so support does it.
+    "identity_unsupported": (
+        "Nothing was sent: Vault needs a Google or Microsoft sign-in linked to the user's Radient "
+        "account, and it has none. Ask the user to email support@radienthq.com to link one, then "
+        "to ask again.",
+        "Vault needs a Google or Microsoft sign-in linked to the user's Radient account, and it "
+        "has none. Ask the user to email support@radienthq.com to link one, then to ask again.",
+    ),
     "peer_identity_unsupported": (
-        "Vault needs both people to sign in to Radient with Google or Microsoft, and one of them "
-        "doesn't. Nothing was sent. Ask them to link a Google or Microsoft account in Radient, "
-        "then try again.",
-        "Vault needs both people to sign in to Radient with Google or Microsoft, and one of them "
-        "doesn't. Ask them to link one, then try again.",
+        "Nothing was sent: Vault needs a Google or Microsoft sign-in linked to the teammate's "
+        "Radient account, and it has none. Tell the user: the teammate can email "
+        "support@radienthq.com to link one. Then ask again.",
+        "Vault needs a Google or Microsoft sign-in linked to the sender's Radient account, and it "
+        "has none. The sender can email support@radienthq.com to link one, then send it again.",
+    ),
+    "endpoint_limit": (
+        "Nothing was sent: the user already has the most Vault devices allowed (8). Ask them to "
+        "remove one they no longer use with `lop vault revoke vep_...` (ids are under Vaults > "
+        "Devices in Radient Console), then to ask again.",
+        "The user already has the most Vault devices allowed (8). Ask them to remove one they no "
+        "longer use with `lop vault revoke vep_...` (ids are under Vaults > Devices in Radient "
+        "Console), then to ask again.",
     ),
     "pair_unavailable": (
         "The vault between these two people can't be used: it may be frozen. Nothing was sent. "
@@ -614,11 +738,63 @@ def _refusal(
     return VaultAgentRefusal(known.code, _TEMPORARY[0 if sending else 1])
 
 
+def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> VaultAgentRefusal:
+    if isinstance(exc, VaultAgentRefusal):
+        return exc  # Ours already: it says what to do.
+    status, code, _ = _code(exc)
+    if code in _REVOKED_CODES:
+        return VaultAgentRefusal("device_revoked", REMOVED)
+    if code in _REFUSALS:
+        return VaultAgentRefusal(code, _REFUSALS[code][0 if sending else 1])
+    if status in (404, 405):
+        return VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED if sending else GATE_CLOSED)
+    if status == 401 or (code or "").startswith("org_mfa_"):
+        return refusal_for(
+            config_dir, exc, operation="share" if sending else "resolve", native=True
+        )
+    return VaultAgentRefusal("unavailable", _TEMPORARY[0 if sending else 1])
+
+
+def bridge_off(config_dir: Path, *, sending: bool) -> VaultAgentRefusal:
+    """Team Bridge is needed and not on: how the person turns it on.
+
+    Only they may. It could be off because they turned it off, so this names the switch
+    and never offers to press it.
+    """
+
+    from local_operator.team_bridge.setup_cli import _enabled
+
+    try:
+        owner = eligibility._owner(config_dir)
+    except Exception:  # noqa: BLE001 - unreadable is "not set up here"
+        owner = None
+    if owner is None:
+        how = (
+            "Team Bridge isn't on for this computer. Ask the user to open the Local Operator app, "
+            "go to Settings > Agent messages and choose Enable, then to ask again in a new session."
+        )
+    elif not _enabled(config_dir):
+        how = (
+            "Team Bridge is off on this computer. Ask the user to switch on 'Enabled on this "
+            "machine' under Settings > Agent messages in the Local Operator app, then to ask again "
+            "in a new session."
+        )
+    else:
+        how = (
+            "Team Bridge isn't active in this session. Ask the user to ask again in a new session."
+        )
+    lead = "Nothing was sent. " if sending else ""
+    return VaultAgentRefusal("bridge_off", f"{lead}{how} Don't change that setting yourself.")
+
+
 __all__ = [
     "OpenPair",
     "Person",
+    "bridge_off",
     "ensure_device",
+    "needs_a_send",
     "open_pair",
     "remember_revoked",
+    "set_up_for_use",
     "signed_in_person",
 ]

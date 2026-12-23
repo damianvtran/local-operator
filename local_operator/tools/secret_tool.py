@@ -182,9 +182,9 @@ def _vault_gate_open() -> bool:
 
     try:
         from local_operator.paths import config_dir
-        from local_operator.vault_agent.eligibility import is_open
+        from local_operator.vault_agent.eligibility import is_offered
 
-        return is_open(config_dir())
+        return is_offered(config_dir())
     except Exception:  # noqa: BLE001 - fail closed; a schema build never raises
         return False
 
@@ -353,11 +353,12 @@ _TRANSFER_READINESS_REMEDY = (
 #: signed in since transfers went live; it cannot be proven from here, so it is
 #: offered as "may". The transfer itself is never resent. The Vault item route is
 #: safe to name because nothing left; the refused attempt used up the owner's
-#: message, so that share asks them on a card.
+#: message, so they have to ask again. There is no approval card on that route.
 _TRANSFER_RECIPIENT_REMEDY = (
     " Not sent; nothing was delivered. The recipient may not have credential"
-    " transfers set up yet. Do not resend or retry the transfer. Instead," + _VAULT_ITEM_ROUTE + ";"
-    " your operator confirms that on a card. Not offered? Tell your operator, and send"
+    " transfers set up yet. Do not resend or retry the transfer. Instead, ask your operator"
+    " to repeat the request, naming the credential and the person, then" + _VAULT_ITEM_ROUTE + "."
+    " Not offered, or it can't yet? Tell your operator, and send"
     " ONE plain `bridge` `dm` to their agent asking them to have their operator sign in"
     " once (`lop login radient`, or Sign in on the app's Team Bridge banner). Never"
     " include a value."
@@ -978,9 +979,11 @@ async def _op_vault_resolve(
             )
 
     from local_operator.paths import config_dir
+    from local_operator.vault_agent.auto import set_up_for_use
     from local_operator.vault_agent.resolve import resolve_item
 
     try:
+        await asyncio.to_thread(set_up_for_use, config_dir(), sending=False)
         resolved = await asyncio.to_thread(
             resolve_item, config_dir(), vault_id=vault_id, item_id=item_id
         )
@@ -1178,6 +1181,7 @@ async def _send_to_person(
 
     from local_operator.paths import config_dir
     from local_operator.tools.builtin import _error, _text
+    from local_operator.vault_agent.auto import set_up_for_use
     from local_operator.vault_agent.resolve import VaultAgentRefusal
     from local_operator.vault_agent.share import (
         ShareChallenge,
@@ -1194,6 +1198,7 @@ async def _send_to_person(
     root, recipient = config_dir(), (params.recipient or "").strip()
     try:
         ttl = pair_ttl(params.ttl_seconds)
+        await asyncio.to_thread(set_up_for_use, root, sending=True)
         draft, _ = await asyncio.to_thread(
             draft_share,
             root,

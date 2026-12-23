@@ -912,7 +912,8 @@ def _execute_share_v2(
             extra_secrets=[prepared.name, raw_value, raw_username, wire.b64url(bytes(r_buf))],
         )
     except Exception as exc:  # noqa: BLE001 - single-shot; never auto-resubmit
-        if is_ambiguous_transport_error(exc):
+        # Any 5xx: a server that failed after storing the item can't say that it did.
+        if is_ambiguous_transport_error(exc) or (_code(exc)[0] or 0) >= 500:
             raise refusal_for_ambiguous_op(
                 client,
                 anchor=anchor,

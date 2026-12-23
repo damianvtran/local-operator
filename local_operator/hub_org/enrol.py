@@ -235,6 +235,28 @@ def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | N
         logger.debug("guard consent check point failed (%s)", boundary, exc_info=True)
 
 
+def set_up_vault_soon(config_dir: Path) -> threading.Thread | None:
+    """Team Bridge was just turned on: set Vault up now, not at the next timer.
+
+    On its own thread, so turning Team Bridge on never waits for it or fails with it.
+    """
+
+    if not el.eligible_orgs(config_dir):
+        return None
+    thread = threading.Thread(
+        target=_refresh_vault_gate,
+        args=(config_dir, "bridge-on"),
+        kwargs={"force": True},
+        name="vault-setup",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except RuntimeError:
+        return None
+    return thread
+
+
 def _refresh_vault_gate(
     config_dir: Path, boundary: str, *, force: bool, read: el.TeamRead | None = None
 ) -> None:

@@ -785,6 +785,20 @@ def is_open(config_dir: Path | None) -> bool:
     return gate(config_dir) is not None
 
 
+def is_offered(config_dir: Path | None) -> bool:
+    """Whether to show Vault to an agent: it is ready, or using it would finish setup."""
+
+    if config_dir is None or is_open(config_dir):
+        return config_dir is not None
+    from local_operator.hub_org.eligibility import eligible_orgs
+
+    if not eligible_orgs(config_dir):
+        return False  # Most computers stop here, without importing the setup code.
+    from . import auto
+
+    return auto.needs_a_send(config_dir)
+
+
 # -- refresh (network) ------------------------------------------------------------
 
 

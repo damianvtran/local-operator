@@ -314,11 +314,7 @@ async def request_for_person(
     )
     runtime = context.bridge_runtime if context is not None else None
     if context is None or runtime is None:
-        raise VaultAgentRefusal(
-            "bridge_off",
-            "Nothing was sent: Team Bridge is off in this session. Ask the user to turn it on in "
-            "Local Operator's Team Bridge settings, then to ask again in a new session.",
-        )
+        raise auto.bridge_off(config_dir(), sending=True)
     if not callable(getattr(context.variables, "register_redaction", None)):
         raise ask
     if runtime.owner is None or runtime.owner.tenant_id != draft.gate.tenant_id:

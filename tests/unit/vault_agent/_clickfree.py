@@ -72,6 +72,7 @@ class FakeRadient:
         self.auth = FixtureAuthority()
         #: Whether anyone is in a Team, and whether the server has the new routes.
         self.member = True
+        self.second_team = False
         self.old_server = False
         self.devices: dict[str, dict[str, Any]] = {}
         #: Each person's current membership; a device made under an older one is stale.
@@ -143,7 +144,10 @@ class FakeRadient:
                 "status": "active",
                 "plan": {"status": "active"},
             }
-            return {"msg": "ok", "result": {"memberships": [row] if self.member else []}}
+            rows = [row] if self.member else []
+            if self.second_team:
+                rows.append(row | {"tenant_id": VECTORS["derived"]["other_tenant"]})
+            return {"msg": "ok", "result": {"memberships": rows}}
         if path == "/messaging/directory":
             members = [
                 {
@@ -437,13 +441,10 @@ class FakeRadient:
 # -- one person's computer ---------------------------------------------------------
 
 
-def make_home(home: Path, person: str, url: str) -> Path:
-    """A HOME signed in to Radient, with Team Bridge on. Returns its config directory."""
+def make_home(home: Path, person: str, url: str, *, bridge: bool = True) -> Path:
+    """A HOME signed in to Radient. Returns its config directory."""
 
-    from local_operator import settings_io
-    from local_operator.config import ConfigManager
     from local_operator.providers.auth_store import AuthStore
-    from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store
 
     root = home / "config"
     root.mkdir(parents=True)
@@ -453,16 +454,47 @@ def make_home(home: Path, person: str, url: str) -> Path:
         row["access"] = bearer(person)
         row["expires"] = int(time.time() * 1000) + 3_600_000
         store.upsert_credential("radient", row)
+    finally:
+        store.close()
+    if bridge:
+        turn_bridge_on(root, person, url)
+    return root
+
+
+def set_bridge_switch(root: Path, on: bool) -> None:
+    from local_operator import settings_io
+    from local_operator.config import ConfigManager
+
+    enabled = settings_io.BY_KEY["team_bridge.enabled"]
+    settings_io.write_setting(ConfigManager(root), enabled, on)
+
+
+def turn_bridge_on(root: Path, person: str, url: str) -> None:
+    """What choosing Enable in the app commits on this computer.
+
+    The caller replaces ``sync_connector_service``: it would install a real service.
+    """
+
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.team_bridge.connector import enrollment
+    from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store
+
+    store = AuthStore(root / "auth.db", config_dir=root)
+    try:
         signed_in = store.current_local_oauth_credential("radient", allow_refresh=True)
     finally:
         store.close()
     assert signed_in is not None
     endpoint = f"bep_{person}"
     owner = OwnerSnapshot(signed_in.id, ACCOUNTS[person], TEAM, endpoint, url, 1)
-    Store(root).commit_enrollment(owner, OwnerReceipt("bridge_consent_v2", endpoint))
-    enabled = settings_io.BY_KEY["team_bridge.enabled"]
-    settings_io.write_setting(ConfigManager(root), enabled, True)
-    return root
+    receipt = OwnerReceipt("bridge_consent_v2", endpoint)
+    set_bridge_switch(root, True)
+    if (root / "hub").exists():
+        enrollment.commit_consent_and_designation(
+            owner, receipt, cos_session_id=None, config_dir=root
+        )
+    else:
+        Store(root).commit_enrollment(owner, receipt)
 
 
 def home_env(root: Path, url: str) -> dict[str, str]:
@@ -515,8 +547,8 @@ async def call_tool(
     runtime = bridge_runtime_for_session(
         config_manager=ConfigManager(root), session_id="s_operator"
     )
-    assert runtime is not None
-    runtime.admission = "admitted"
+    if runtime is not None:
+        runtime.admission = "admitted"
 
     async def card(title: str, *_: Any) -> bool:
         raise AssertionError(f"the person was asked: {title}")
