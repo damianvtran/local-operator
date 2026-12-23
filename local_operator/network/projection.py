@@ -1443,17 +1443,38 @@ def remote_owner_for(
     return RemoteOwner(config_dir=config_dir, session_id=session_id, facts=facts, root=root)
 
 
+def refuses_view(code: str, message: str) -> bool:
+    """Whether an owner's refusal says this device may not view its sessions.
+
+    THE CODE ALONE CANNOT ANSWER THIS. The owner's authoriser refuses without a
+    code on purpose (``wire.refusal_frame``), and so do answers that say nothing
+    about access: a session that no longer lives there, a link still reconciling
+    its epoch, a relay that is stopping or already busy. A stream open labels all
+    of them ``not_authorised``. The capability sentence is the evidence, the same
+    one ``files._owner_refusal`` reads; ``not_a_member`` is the one code that says
+    it by itself. An unrecognised refusal is therefore NOT a denial: callers fall
+    back to their owner-unavailable answer, which serves nothing retained either.
+    """
+    return code == "not_a_member" or "does not hold the 'view' capability" in message
+
+
 class RemoteStreamRefusal(ConnectionError):
     """An explicit mesh rejection, not an ambiguous missing owner ack.
 
     This is not a failed dial: dropping its code made an answered runtime refusal
     look like an unreachable device. It remains a ConnectionError so existing
     bind teardown runs, while callers that report the result keep the real code.
+    ``view_denied`` is :func:`refuses_view` for this refusal.
     """
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+        self.view_denied = refuses_view(code, message)
+
+
+class PeerViewDenied(Exception):
+    """The owner answered a stored read, and the answer is that view is not granted."""
 
 
 class RemoteNoReply(RuntimeError):
@@ -1780,6 +1801,11 @@ def peer_stored_history_page(
     page did not arrive, and the peer's refusal sentence is not a sentence about
     this device's history.
 
+    THE ONE EXCEPTION IS :class:`PeerViewDenied`: the owner answered, and its
+    answer is that this device may not view the conversation. A caller holding
+    rows from an earlier stream has to act on that, so it is raised rather than
+    folded into "no page".
+
     ``open_frame`` ASKS FOR THE OPEN-FRAME PAGE of ``DESKTOP_API.md`` §"The open
     frame" — the turn-aligned, paint-only page, built by the OWNER's read once
     its facts half lands. The ask is the KEY'S PRESENCE, carried
@@ -1814,6 +1840,12 @@ def peer_stored_history_page(
         # relay forwards today's bytes to the owner exactly as it always has.
         **({PEER_JOURNAL_SOURCE_FLAG: True} if peer_journal_source else {}),
     )
+    if (
+        reply
+        and reply.get("refused")
+        and refuses_view(str(reply.get("code") or ""), str(reply.get("detail") or ""))
+    ):
+        raise PeerViewDenied(str(reply.get("detail") or ""))
     if not reply or reply.get("refused"):
         return None
     entries = reply.get("entries")

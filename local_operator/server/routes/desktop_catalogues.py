@@ -40,6 +40,7 @@ from local_operator.server.routes.desktop_sessions import (
 )
 from local_operator.server.utils.desktop_auth import DesktopAuth
 from local_operator.server.utils.desktop_commands import command_catalogue
+from local_operator.server.utils.desktop_sessions import facade_of
 from local_operator.server.utils.executors import run_interactive
 from local_operator.slash_commands import slash_command_for
 from local_operator.stat_cache import StatFileCache, StatSig, clone_json, stat_sig
@@ -1665,6 +1666,7 @@ async def skills(
         )
 
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         cwd = bridge.remote.frontend_state.cwd
         roots = default_skill_roots(pathlib.Path(cwd))
@@ -1882,6 +1884,7 @@ async def failovers(session_id: str, request: Request):
     # local config store. Nothing here needs an owner to answer, so a silent one
     # must not refuse the failover chips.
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         state = bridge.remote.frontend_state
         from local_operator.settings_io import read_chains
@@ -1918,6 +1921,7 @@ async def entities(
     # (with their own 503 when even those are unavailable — a durable verdict, not
     # an owner-shaped one). A silent owner must not refuse the pickers.
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         remote = bridge.remote
         assert remote is not None
         assert bridge.remote is not None

@@ -26,7 +26,7 @@ from local_operator.server.routes.desktop_sessions import (
     receipts,
     reply,
 )
-from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+from local_operator.server.utils.desktop_sessions import DesktopSessionBridge, facade_of
 from local_operator.session.errors import (
     LEGACY_ASIDE_ADOPT_BUSY,
     AsideAdoptRefused,
@@ -301,6 +301,7 @@ async def mcp_status(session_id: str, request: Request):
     # The live branch is untouched: a bound owner still answers from its own
     # runtime.
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         if bridge.remote.is_cold:
             from local_operator.mcp.config import (
@@ -403,6 +404,7 @@ async def variables(session_id: str, request: Request):
     them did make has to say so.
     """
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         if bridge.remote.is_cold:
             # THE COLD PAYLOAD DEPENDS ON WHY IT IS COLD, because ``variables: []``

@@ -1555,13 +1555,33 @@ fit that record is refused by name (`page_too_large`), which a reader sees as th
 unservable page above.
 
 When the stored page cannot be SERVED — this device has no relay, the peer
-refuses, or the hop expires — the answer is an empty page marked
+refuses for any reason but the one below, or the hop expires — the answer is an
+empty page marked
 `cursor_missing: true`. That is the contract's existing word for "this page cannot
 be trusted as complete", and it is deliberately not the open path's refusal
 (`409 session_is_remote`): the session exists and the row resolved, so the reader
 is missing a TRANSCRIPT, not a SESSION. A renderer must therefore never claim
 exhaustion over a peer page whose `cursor_missing` is true — the same rule it
 already applies to a local page it could not anchor.
+
+### A peer conversation follows the owner's current access (`403 remote_view_denied`)
+
+Rows and state a peer's stream delivered are served to a new reader only while
+that stream is live. While it is down, the snapshot, `/history` and `/events`
+answer as on a first open: the owner's stored page, or the unservable page above.
+An `epoch`/`after_seq` cursor does not resume in that state (`gap: true`). A stream
+that was already open is not interrupted, and continues when the owner is back; one
+opened meanwhile is sent `gap` and a new snapshot then.
+
+When the owner answers that this device may not view the conversation, those three
+routes answer `403` with `detail.code` `"remote_view_denied"` and a sentence naming
+the device. `/events` does so before the stream starts. So do the other reads of
+the conversation's own state (`children/{id}/status`, `mcp`, `variables`,
+`failovers`, `skills`, command entities, `profile-action-status`) when they are the
+first to hear it. The answer is about now:
+every read asks again, so the next one after access returns is an ordinary `200`
+under a new `epoch`. A device that cannot be reached never produces this code.
+Local conversations are not affected.
 
 ### An unresolved id is not a missing conversation (`409 session_unresolved`)
 
