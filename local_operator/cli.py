@@ -216,6 +216,17 @@ def _runtime_max_seconds(text: str) -> int:
         ) from None
 
 
+def _first_reason(text: str) -> str:
+    """argparse ``type`` for why a heavy job goes first: anything but blank."""
+    from local_operator.heavy_lease import clean_reason
+    from local_operator.i18n.keys import cli_services_heavy as _shv_copy
+
+    reason = clean_reason(text)
+    if not reason:
+        raise argparse.ArgumentTypeError(_tr(_shv_copy.first_blank()))
+    return reason
+
+
 #: RFC §3.1 render point for this slice's copy (the exec verb's help text and
 #: the exec refusals this module prints).
 _t = tr("wire.exec")
@@ -230,7 +241,7 @@ def _add_services_heavy_parser(
     parent_parser: argparse.ArgumentParser,
     help_locale: str | None,
 ) -> None:
-    """``lop services heavy {wait,run,status}`` (``local_operator/heavy_cli.py``).
+    """``lop services heavy {wait,run,first,status}`` (``local_operator/heavy_cli.py``).
 
     Before these verbs, anything outside the agent's ``bash`` tool coordinated
     the machine-wide heavy-job slot (#4104) by hand — peer messages, or
@@ -245,6 +256,7 @@ def _add_services_heavy_parser(
     # Constants, not the live setting: the parser must not open config.yml on
     # every `lop` start for the sake of one help string.
     from local_operator.heavy_lease import (
+        FIRST_MAX,
         HEAVY_JOBS_WAIT_SECONDS_DEFAULT,
         HEAVY_JOBS_WAIT_SECONDS_ENV,
     )
@@ -286,6 +298,14 @@ def _add_services_heavy_parser(
         metavar="WHEN",
         help=_shv.start_by().envelope(locale=help_locale)["text"],
     )
+    # Validated here, so a blank reason is a usage error before any queue wait.
+    run.add_argument(
+        "--first",
+        type=_first_reason,
+        default=None,
+        metavar="REASON",
+        help=_shv.first(most=str(FIRST_MAX)).envelope(locale=help_locale)["text"],
+    )
     # Refuse (exit 69) instead of running uncontained when no systemd user
     # scope can hold the run (local_operator/heavy_scope.py); the same switch
     # as LOCAL_OPERATOR_HEAVY_SCOPE=require, for one invocation.
@@ -325,6 +345,22 @@ def _add_services_heavy_parser(
         nargs=argparse.REMAINDER,
         metavar="COMMAND",
         help=_shv.command().envelope(locale=help_locale)["text"],
+    )
+    move = verbs.add_parser(
+        "first",
+        help=_shv.first_verb(most=str(FIRST_MAX)).envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    move.add_argument(
+        "heavy_target",
+        metavar="JOB",
+        help=_shv.first_target().envelope(locale=help_locale)["text"],
+    )
+    move.add_argument(
+        "heavy_reason",
+        type=_first_reason,
+        metavar="REASON",
+        help=_shv.first_reason().envelope(locale=help_locale)["text"],
     )
     verbs.add_parser(
         "status",
@@ -20619,11 +20655,14 @@ def main() -> int:
                         start_by=getattr(args, "start_by", None),
                         require_scope=bool(getattr(args, "require_scope", False)),
                         runtime_max=getattr(args, "runtime_max", None),
+                        first=getattr(args, "first", None),
                     )
+                if heavy == "first":
+                    return heavy_cli.first_command(args.heavy_target, args.heavy_reason)
                 if heavy == "status":
                     return heavy_cli.status_command()
                 print(
-                    "usage: lop services heavy {wait, run, status}",
+                    "usage: lop services heavy {wait, run, first, status}",
                     file=sys.stderr,  # i18n: ignore usage synopsis: command tokens only
                 )
                 return 2

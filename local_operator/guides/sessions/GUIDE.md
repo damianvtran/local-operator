@@ -139,7 +139,9 @@ such a host), up to four with more. Jobs capped at 1024 MB or less
 small heavy runs (at 1024 or more it makes any command heavy). A call that must wait returns a QUEUED job that keeps its place,
 starts itself and delivers its result: do other work, never re-run it. It gives
 up after an hour. `lop services heavy run -- <cmd>` holds a slot until it exits:
-wrap only a script's heavy step. `lop services status` names the holders. Switch:
+wrap only a script's heavy step. For a production fix or incident only, `heavy run
+--first "<reason>"` or `heavy first <id> "<reason>"` goes ahead of the waiting jobs.
+`lop services heavy status` lists holders and waiters. Switch:
 `bash.heavy_jobs.enabled`; node tuning: `LOCAL_OPERATOR_HEAVY_JOB_SLOTS`,
 `LOCAL_OPERATOR_HEAVY_JOB_WAIT_S`. Watchers and dev servers never queue.
 On Linux a heavy `bash` call also runs in a systemd scope whose kernel limit is
