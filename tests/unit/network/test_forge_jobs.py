@@ -134,13 +134,30 @@ def test_the_queue_is_bounded(jobs: ForgeJobs) -> None:
 
 
 def test_one_device_cannot_fill_the_queues(jobs: ForgeJobs) -> None:
-    """Over all workers, and another device is served before its backlog."""
-    release, order = threading.Event(), []
+    """Over all workers, and another device is served before its backlog on that worker."""
+    release = threading.Event()
     second = replace(WORKER, name="second")
+    other = "e" * 64
+    order: list[tuple[str, str]] = []
+    lock = threading.Lock()
+    all_done = threading.Event()
+    other_place: list[int] = []
+    start_marker = threading.Event()
+    started_count = [0]
 
     def hold(job: ForgeJob) -> dict[str, Any]:
+        if not start_marker.is_set():
+            with lock:
+                started_count[0] += 1
+                if started_count[0] == 2 * jobs_mod.THREADS_PER_WORKER:
+                    start_marker.set()
         release.wait(10)
-        order.append(job.device_id)
+        with lock:
+            order.append((job.worker_name, job.device_id))
+            if job.worker_name == WORKER.name and job.device_id == other:
+                other_place.append(sum(1 for worker, _ in order if worker == WORKER.name) - 1)
+            if len(order) == expected:
+                all_done.set()
         return {}
 
     running = [_start(jobs, hold) for _ in range(jobs_mod.THREADS_PER_WORKER)]
@@ -148,20 +165,19 @@ def test_one_device_cannot_fill_the_queues(jobs: ForgeJobs) -> None:
         jobs.start(second, DEVICE, "verb", hold, "")["job"]
         for _ in range(jobs_mod.THREADS_PER_WORKER)
     ]
-    Rig.until(lambda: all(jobs.poll(job, DEVICE)["state"] == "running" for job in running))
+    assert start_marker.wait(10), "the initial jobs did not all start"
     for number in range(jobs_mod.MAX_WAITING_PER_DEVICE):
         jobs.start((WORKER, second)[number % 2], DEVICE, "verb", hold, "")
     for worker in (WORKER, second):
         with pytest.raises(ForgeRefusal) as refused:
             jobs.start(worker, DEVICE, "verb", hold, "")
         assert refused.value.code == "forge_error"
-    other = "e" * 64
     job = jobs.start(WORKER, other, "verb", hold, "")["job"]
+    expected = len(running) + jobs_mod.MAX_WAITING_PER_DEVICE + 1
     release.set()
-    Rig.until(lambda: jobs.poll(job, other)["state"] == "done")
-    # Behind at most what was running, never behind the backlog of the same device.
-    Rig.until(lambda: len(order) == 4 + jobs_mod.MAX_WAITING_PER_DEVICE + 1)
-    assert order.index(other) <= 2 * jobs_mod.THREADS_PER_WORKER + 4
+    assert all_done.wait(10), "not every job finished"
+    assert other_place and other_place[0] <= jobs_mod.THREADS_PER_WORKER + 1
+    assert jobs.poll(job, other)["state"] == "done"
 
 
 def test_one_device_cannot_push_out_anothers_download(jobs: ForgeJobs) -> None:

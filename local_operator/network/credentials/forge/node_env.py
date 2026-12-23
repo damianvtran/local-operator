@@ -730,12 +730,12 @@ def _git_entries(root: Path, view: Mapping[str, Any]) -> Iterator[tuple[str, str
             # a config file does not.
             yield f"includeIf.hasconfig:remote.*.url:{prefix}**.path", str(include)
     # ``insteadOf`` compares text, so ``https://user@host/`` gets past it, and so does a host in
-    # another case. Git matches these settings by the parts of the URL instead. They make the
-    # connection fail before anything is sent; the first one's text is what git prints.
+    # another case. Git matches these settings by the parts of the URL instead. An invalid
+    # boolean prints its own value, so the address to use is in git's error on every version.
     for owner in _spellings(view):
         block = f"http.https://{view['host']}/{owner}"
         plain = f"https://{view['host']}/{view['owner']}/"
-        yield f"{block}.sslCAInfo", f"/lop: a lent bot works here, write the address as {plain}"
+        yield f"{block}.sslVerify", f"a lent bot works here, write the address as {plain}"
         yield f"{block}.pinnedPubkey", "sha256//blocked"
 
 
