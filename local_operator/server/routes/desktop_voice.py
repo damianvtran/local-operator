@@ -2048,7 +2048,11 @@ async def _gate_text(
         async with host(request).session(session_id, read=True) as bridge:
             remote = bridge.remote
             try:
-                gate = remote.pending_gate if remote is not None else None
+                # A card kept from a stream that has ended is not the pending one: the
+                # owner may have settled it, or no longer share this conversation.
+                if remote is None or bridge.awaits_owner:
+                    return None
+                gate = remote.pending_gate
             except RuntimeError:
                 gate = None
     if gate is None or getattr(gate, "request_id", None) != gate_request_id:

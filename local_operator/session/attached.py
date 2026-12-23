@@ -6905,7 +6905,9 @@ class AttachedSession:
                     break
                 await asyncio.sleep(0)
             if future.done():
-                return future.result()
+                sync = future.result()
+                self._note_wire_answer()  # answered, only later than the clock
+                return sync
             # A remote welcome is historical evidence, not proof that its
             # forwarding path still answers. A silent, non-EOF pipe cannot
             # distinguish a wedged link from a busy runtime. Keep that failure
@@ -10752,7 +10754,7 @@ class AttachedSession:
                 ):
                     try:
                         pending_sync = await self._dial(record)
-                    except (ConnectionError, OSError, TimeoutError) as error:
+                    except (ConnectionError, OSError, TimeoutError):
                         # ``_dial`` closes the client it built on every raise
                         # path and installs ``self._client`` only as its last
                         # statement, so a failed redial leaks no socket. What it
@@ -10771,15 +10773,6 @@ class AttachedSession:
                         # rule — a pass that did not bind leaves no trace of
                         # the runtime it tried.
                         self._discard_rejected_client()
-                        if getattr(error, "view_denied", False):
-                            # AN ANSWER, NOT AN OUTAGE: asking again for the rest
-                            # of the window repeats a question the owner settled.
-                            # Rebindable, so a later grant needs no restart.
-                            self._give_up_recovery(
-                                after=time.monotonic() - (cold_deadline - COLD_FALLBACK_S),
-                                because="its owner does not share it with this device",
-                            )
-                            return
                         await asyncio.sleep(paced(delay))
                         # ``_RECOVERY_DIAL_CAP_S``, not the 0.5 this loop shared
                         # with ``_bind_under_lock``: the ``continue`` below

@@ -130,6 +130,7 @@ from local_operator.server.utils.desktop_sessions import (
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
+    facade_of,
     move_session,
     resolve_working_directory,
     temporary_deleted_refusal,
@@ -4886,6 +4887,7 @@ async def child_status(session_id: str, child_id: str, request: Request):
     effort and its rungs, audio capability. Per-model rungs live here rather
     than on every roster row (§3.5)."""
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         return reply(await bridge.remote.child_status(child_id))
 
@@ -6696,6 +6698,7 @@ async def _answer_delegated_ask(
 async def profile_action_status(session_id: str, body: ProfileActionStatus, request: Request):
     """Read only a bound action's live state; origin is this authenticated route."""
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         return reply(await bridge.remote.profile_action_status(**body.model_dump()))
 

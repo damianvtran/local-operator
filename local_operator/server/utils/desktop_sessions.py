@@ -2234,6 +2234,9 @@ class DesktopSessionBridge:
         #: listing's name and nothing more. It is what a viewer that arrives while
         #: the owner's stream is down is shown (:meth:`_view_is_retained`).
         self._unattached_state: Any | None = None
+        #: A viewer of this epoch was opened on less than the owner's stream holds,
+        #: so a cursor alone no longer proves what its holder has on screen.
+        self._opened_on_less = False
         #: Facades being disposed after :meth:`_forget_remote_view`; asyncio keeps
         #: only a weak reference to a bare task.
         self._disposals: set[asyncio.Task[None]] = set()
@@ -3078,13 +3081,19 @@ class DesktopSessionBridge:
 
         False for a local session, for a live stream, and for a facade nothing was
         ever delivered to (an idle peer conversation has no stream to wait for).
+
+        READ OFF THE CONTENT ITSELF, never off a mark some path had to remember to
+        leave: anything but the state the facade was built with, any row, or a
+        facade that cannot say, counts as delivered. That errs towards asking the
+        owner, which is only ever a slower correct answer.
         """
         remote = self.remote
-        return (
-            self.awaits_owner
-            and remote is not None
-            and getattr(remote, "verified_at", None) is not None
-        )
+        if remote is None or not self.awaits_owner:
+            return False
+        try:
+            return self._canonical_state() is not self._unattached_state or bool(remote.history())
+        except Exception:  # noqa: BLE001 — unreadable is not the same as empty
+            return True
 
     @property
     def awaits_owner(self) -> bool:
@@ -3125,13 +3134,11 @@ class DesktopSessionBridge:
         without a restart. Windows already open keep their stream and their screen
         and are sent nothing more until a stream is live again.
 
-        No-op for a facade nothing was delivered to, so a refusal repeated on
-        every read does not churn the epoch.
+        Unconditional, whatever the facade is thought to hold: the owner's answer
+        is not weighed against this device's own bookkeeping.
         """
         remote = self.remote
         if self.remote_row is None or remote is None:
-            return
-        if getattr(remote, "verified_at", None) is None:
             return
         self.remote = None
         self._unattached_state = None
@@ -3153,7 +3160,7 @@ class DesktopSessionBridge:
         self._wire_inflight = None
         self._order_pending.clear()
         self.attention, self.attention_poll_key = {}, None
-        self.epoch = uuid.uuid4().hex
+        self.epoch, self._opened_on_less = uuid.uuid4().hex, False
         self.replay.clear()
         self.replay_bytes = 0
         self.announced.clear()
@@ -3277,6 +3284,7 @@ class DesktopSessionBridge:
             # A detached interval has no receipt feed. A new epoch makes
             # that gap explicit even when the runtime itself never died.
             self.epoch = uuid.uuid4().hex
+            self._opened_on_less = False
             if not self.subscribers:
                 # A viewer that outlived the last facade compares against its own
                 # cursor, so the count may not run backwards under it.
@@ -5179,8 +5187,7 @@ class DesktopSessionBridge:
         it is safe; a caller that needs a mutable sub-object must copy it.
         A remote without the accessor (test doubles) answers as before.
         """
-        remote = self.remote
-        assert remote is not None
+        remote = facade_of(self)
         reader: Any = getattr(remote, "frontend_state_reference", None)
         if reader is not None:
             return reader()[1]
@@ -5199,12 +5206,7 @@ class DesktopSessionBridge:
         sequence watermark and leave the work proportional to the session to
         :func:`_wire_state_of` on a worker.
         """
-        remote = self.remote
-        if remote is None and self.remote_row is not None:
-            # Every reader acquires a facade first, so its absence here means the
-            # owner refused view while this read was running.
-            raise RemoteViewDenied(self.remote_row)
-        assert remote is not None
+        remote = facade_of(self)
         reader: Any = getattr(remote, "frontend_state_reference", None)
         if arriving and self._view_is_retained():
             reference = self._unattached_state
@@ -5421,7 +5423,13 @@ class DesktopSessionBridge:
         remote = self.remote
         # Whether anything below may have come from a peer's live stream, and so
         # has to be read again if that stream ends before this frame is built.
-        from_stream = self.remote_row is not None and not self._view_is_retained()
+        from_stream = False
+
+        def note_stream() -> None:
+            nonlocal from_stream
+            from_stream |= self.remote_row is not None and not self._view_is_retained()
+
+        note_stream()
         cursor = self._canonical_state().history_cursor if remote is not None else None
         want_history = bool(
             journal_order
@@ -5487,6 +5495,9 @@ class DesktopSessionBridge:
                 **inline_ui_opt_in(inline_ui),
                 **inline_ui_provider_login_opt_in(inline_ui_provider_login),
             )
+            # A stream that came up since the start is what this page was read off,
+            # and it can end again before the reads beside this one have finished.
+            note_stream()
             return page, (time.monotonic() - started) * 1000
 
         attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
@@ -5534,7 +5545,7 @@ class DesktopSessionBridge:
         # became while the build ran off the loop.
         apply_cold_asks = cold_asks is not None and self._cold_verdict()
         cold_fields = self._cold_fields()
-        from_stream |= self.remote_row is not None and not self._view_is_retained()
+        note_stream()
         seq, epoch = self.sequence, self.epoch
         if on_capture is not None:
             on_capture(seq)
@@ -5672,6 +5683,10 @@ class DesktopSessionBridge:
                 session=self.session_id,
                 **trace_fields,
             )
+        if self.remote_row is not None and (
+            history.get("cursor_missing") or self._view_is_retained()
+        ):
+            self._opened_on_less = True
         frame = {
             "session_id": self.session_id,
             "epoch": epoch,
@@ -9478,7 +9493,7 @@ class DesktopSessionBridge:
                         replay = []
                         break
                     replay.append(variant)
-            disconnected = False
+            disconnected = cut_while_down = False
             # NOT `pending`: `events`'s `finally` uses that name for the
             # exception still propagating through it (main's C5 diagnostic), and
             # two different values under one name in one function is the kind of
@@ -9523,6 +9538,7 @@ class DesktopSessionBridge:
                 return order_fact and frame["seq"] not in replayed_sequences
 
             def captured(watermark: int) -> None:
+                nonlocal cut_while_down
                 # THE CAPTURE INSTANT (``snapshot``'s ``on_capture``), still on the
                 # loop and in the same synchronous step as the watermark read: every
                 # frame queued so far is ``<= watermark`` and superseded, so drop it
@@ -9533,7 +9549,7 @@ class DesktopSessionBridge:
                 # what the first one had already set aside.
                 pending_frames[:] = [f for f in pending_frames if kept_past(f, watermark)]
                 sub.captured = True
-                sub.awaiting_live = self._view_is_retained()
+                cut_while_down = sub.awaiting_live = self._view_is_retained()
 
             async def cut_snapshot(trace_id: str | None = None) -> dict[str, Any]:
                 # ONE argument list for the open snapshot and every in-band
@@ -9581,6 +9597,7 @@ class DesktopSessionBridge:
                 and epoch == self.epoch
                 and not gap
                 and live_verified
+                and not self._opened_on_less
             )
             snapshot: dict[str, Any] | None = None
             if delta_resumed:
@@ -9695,19 +9712,33 @@ class DesktopSessionBridge:
                     # split everything behind the marker against it exactly as
                     # the open path does.
                     sub.resync_pending = False
-                    if self._view_is_retained():
+                    if sub.awaiting_live or self._view_is_retained():
                         # An open window keeps its screen across a drop: the resync
                         # it is owed waits for the owner's stream.
                         sub.awaiting_live = True
                         continue
-                    yield {"type": "gap", "session_id": self.session_id}
-                    resynced = await cut_snapshot()
+                    # READ BEFORE THE BREAK IS ANNOUNCED: a client clears its rows on
+                    # ``gap``, so it is sent only with the snapshot that refills them.
+                    try:
+                        resynced = await cut_snapshot()
+                    except RemoteViewDenied:
+                        # The view ended under this read. An open window keeps its
+                        # screen and its stream, like every other one here.
+                        outbox.clear()
+                        pending_frames.clear()
+                        continue
                     drain(resynced["seq"])
                     outbox = deque(
                         [prior for prior in outbox if kept_past(prior, resynced["seq"])]
                         + pending_frames
                     )
                     pending_frames.clear()
+                    if cut_while_down:
+                        # The stream ended while it was read, so this is a new
+                        # reader's snapshot, not this window's. It is still owed
+                        # one, and gets it when the stream is back.
+                        continue
+                    yield {"type": "gap", "session_id": self.session_id}
                     yield resynced
                 if disconnected:
                     yield {"type": "gap", "session_id": self.session_id}
@@ -9947,6 +9978,19 @@ class RemoteViewDenied(Exception):
             f"{device} is not sharing this conversation with this device right now. "
             "Turn on viewing for this device there, then open it again."
         )
+
+
+def facade_of(bridge: DesktopSessionBridge) -> AttachedSession:
+    """The facade of an acquired bridge, for a read.
+
+    Acquiring builds one, so a peer's bridge without it means the owner refused view
+    since (:meth:`DesktopSessionBridge._forget_remote_view`): that is the answer.
+    """
+    remote = bridge.remote
+    if remote is None and getattr(bridge, "remote_row", None) is not None:
+        raise RemoteViewDenied(bridge.remote_row)
+    assert remote is not None
+    return remote
 
 
 class PeerSessionOwnerChanged(Exception):
