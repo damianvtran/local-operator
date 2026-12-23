@@ -1,0 +1,21 @@
+{
+  "network.move_tree.travelled": "{count, plural, one {# उप-एजेंट इस बातचीत के साथ {device} पर ले जाया गया।} other {# उप-एजेंट इस बातचीत के साथ {device} पर ले जाए गए।}}",
+  "network.move_tree.left_id_exists": "{count, plural, one {# उप-एजेंट {device} पर ही रहेगा} other {# उप-एजेंट {device} पर ही रहेंगे}} क्योंकि गंतव्य पर उसी id वाला सत्र पहले से मौजूद है: {sessions}।",
+  "network.move_tree.left_missing_transcript": "{count, plural, one {# उप-एजेंट {device} पर ही रहेगा} other {# उप-एजेंट {device} पर ही रहेंगे}} क्योंकि ट्रांसक्रिप्ट मौजूद नहीं है या पढ़ी नहीं जा सकती: {sessions}।",
+  "network.move_tree.left_too_large": "{count, plural, one {# उप-एजेंट {device} पर ही रहेगा} other {# उप-एजेंट {device} पर ही रहेंगे}} क्योंकि आकार मूव की {limit} प्रति उप-एजेंट सीमा से बड़ा है: {sessions}।",
+  "network.move_tree.left_not_owned": "{count, plural, one {# उप-एजेंट {device} पर ही रहेगा} other {# उप-एजेंट {device} पर ही रहेंगे}} क्योंकि वह डिवाइस स्वामी नहीं है, या उसी उप-एजेंट का कोई दूसरा मूव पहले से चल रहा है: {sessions}।",
+  "network.move_tree.member_running": "उप-एजेंट {session} अभी भी चल रहा है ({cause}), इसलिए कुछ नहीं बदला गया। उसके पूरा होने की प्रतीक्षा करें, या --queue के साथ मूव को कतार में लगाएँ।",
+  "network.move_tree.member_busy": "मूव का डेटा कॉपी होते समय उप-एजेंट {session} खोला गया, इसलिए कुछ नहीं ले जाया गया। उसके निष्क्रिय होने पर दोबारा कोशिश करें।",
+  "network.move_tree.member_changed": "मूव का डेटा कॉपी होते समय उप-एजेंट {session} बदल गया, इसलिए कुछ नहीं ले जाया गया। दोबारा कोशिश करें।",
+  "network.move_tree.member_digest": "गंतव्य पर उप-एजेंट {session} की कॉपी इस डिवाइस के भेजे हुए डेटा से मेल नहीं खाती, इसलिए कुछ नहीं ले जाया गया और बातचीत और उसके उप-एजेंट अब भी इसी डिवाइस पर हैं।",
+  "network.move_tree.unknown_member": "गंतव्य ने उप-एजेंट {session} की सूचना दी, जिसे इस मूव में पेश ही नहीं किया गया था, इसलिए कुछ नहीं ले जाया गया।",
+  "network.move_tree.refused_destination_too_old": "{device} पर lop का पुराना संस्करण है, जो इस बातचीत के {count, plural, one {# उप-एजेंट} other {# उप-एजेंट}} प्राप्त नहीं कर सकता, इसलिए कुछ नहीं ले जाया गया। {device} पर lop अपडेट करें, फिर दोबारा मूव करें।",
+  "network.move_tree.refused_keep_unsupported": "{count, plural, one {इस बातचीत का # उप-एजेंट है} other {इस बातचीत के # उप-एजेंट हैं}}, और कॉपी (--keep) में उप-एजेंट अभी शामिल नहीं हो सकते, इसलिए कुछ भी कॉपी नहीं किया गया। इसे --keep के बिना मूव करें।",
+  "network.move_tree.refused_recall_unsupported": "{count, plural, one {इस बातचीत का # उप-एजेंट है} other {इस बातचीत के # उप-एजेंट हैं}}, और इसे यहाँ वापस लाने (--to local) में उप-एजेंट अभी शामिल नहीं हो सकते, इसलिए कुछ नहीं ले जाया गया। इसके बजाय मूव कमांड {device} पर चलाएँ और --to में इस मौजूदा डिवाइस का नाम दें।",
+  "network.move_tree.missing_map": "गंतव्य ने अपने कॉपी किए हुए हर उप-एजेंट का हैश नहीं बताया, इसलिए कुछ नहीं ले जाया गया और बातचीत और उसके उप-एजेंट अब भी इसी डिवाइस पर हैं।",
+  "network.move_tree.will_travel": "{count, plural, one {# उप-एजेंट इस बातचीत के साथ {device} पर ले जाया जाएगा।} other {# उप-एजेंट इस बातचीत के साथ {device} पर ले जाए जाएँगे।}}",
+  "network.move_tree.not_adopted": "{count, plural, one {# उप-एजेंट {device} पर पहुँचा, लेकिन वहाँ खोला नहीं जा सका} other {# उप-एजेंट {device} पर पहुँचे, लेकिन वहाँ खोले नहीं जा सके}}; सत्यापित कॉपी उस डिवाइस के स्टेजिंग फ़ोल्डर में रखी है: {sessions}।",
+  "network.move_tree.member_too_large": "उप-एजेंट {session} का आकार मूव की {limit} प्रति उप-एजेंट सीमा से बड़ा है",
+  "network.move_tree.answer_too_large": "इस बातचीत के {count, plural, one {# उप-एजेंट} other {# उप-एजेंट}} के रिकॉर्ड का आकार {size} है, जो एक मूव में भेजी जा सकने वाली सीमा {limit} से ज़्यादा है, इसलिए कुछ नहीं ले जाया गया। जो पूरे हो चुके उप-एजेंट अब नहीं चाहिए उन्हें हटाएँ, फिर दोबारा मूव करें।",
+  "network.move_tree.replica_conversation_only": "इससे सिर्फ़ बातचीत बहाल होती है। अगर उसके उप-एजेंट थे, तो वे शामिल नहीं हैं।"
+}
