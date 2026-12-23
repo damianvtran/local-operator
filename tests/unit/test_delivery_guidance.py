@@ -115,8 +115,12 @@ def test_loaded_role_routes_to_bounded_delivery_authority(name, budget):
 
 def test_delivery_authority_keeps_cost_and_safety_controls_together():
     policy = (ROOT / "local_operator/guides/delivery/GUIDE.md").read_text()
+    # Listing is free; running the whole selection held a workstation's one heavy
+    # slot for up to 50 minutes and mostly got killed (12 runs, 2026-12-20..21).
+    assert "make test-affected" not in policy
     for required in (
-        "make test-affected",
+        "`pytest <files> -n 0`",
+        "`scripts/affected_tests.py` lists candidates; CI runs the rest",
         "Targeted test evidence",
         "ci-main-red",
         "negative control",
@@ -149,7 +153,7 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     # Raised to 12300 for the `WIDE:` clause (+81 chars net after trimming the
     # lease and CI paragraphs; 12199 -> 12280 measured with `len(read_text())`):
     # without it "no local full suite" reads as forbidding the one sanctioned
-    # full-suite dispatch that `make test-affected` asks for on infra changes.
+    # full-suite dispatch that `affected_tests.py` asks for on infra changes.
     #
     # Raised to 12600 for the merge gate (+260 measured with `len(read_text())`,
     # 12280 -> 12540): "no local full suite" had become the whole rule, and the

@@ -71,10 +71,10 @@ env -i HOME="$ISO" LOCAL_OPERATOR_CONFIG_DIR="$ISO/.local-operator" \
 ```
 
 Name the test files that cover the code you changed and run them in one process,
-as above; the full suite is CI's. A full local unit run measured 40–55 min under
-fleet load (~108 test-minutes serial). If you
-cannot tell which, use `make test-affected`
-(`scripts/affected_tests.py`). Post `## Targeted test evidence`. PR push CI runs the fast
+as above; the wider set is CI's. If you cannot tell which,
+`scripts/affected_tests.py` lists candidates. Do not run them all on a
+workstation (`make test-affected`): 3 changed files took 50 min. Post
+`## Targeted test evidence`. PR push CI runs the fast
 `guards` slice, not the unit matrix. Use the required risk-tiered, labeled-PR
 `Merge gate (full suite)` once rounds are clean and the head is final. For the
 actual tiers, 6-hourly/nightly main cadence and release-commit treatment, see

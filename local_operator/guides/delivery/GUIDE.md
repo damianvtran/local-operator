@@ -48,7 +48,7 @@ Use a disposable peer, or test revocation at the grant/token layer. Before chang
 
 ## Spend coverage once
 
-**Local Operator only.** Never run the full suite locally. Name the test files covering your change and run them in one process (`pytest <files> -n 0`; both interpreters when version/OS-sensitive); if unsure which, `make test-affected`. `WIDE:` (test infra changed) authorizes `gh workflow run full-suite.yml --ref <branch>`. Post fresh-on-head `## Targeted test evidence` (SHA, commands, counts, wall time, not run + why). Open `ci-main-red`: fix forward; its area's merges wait.
+**Local Operator only.** Never run the full suite locally. Run the test files covering your change: `pytest <files> -n 0` (both interpreters when version/OS-sensitive). `scripts/affected_tests.py` lists candidates; CI runs the rest. `WIDE:` (test infra changed) authorizes `gh workflow run full-suite.yml --ref <branch>`. Post fresh-on-head `## Targeted test evidence` (SHA, commands, counts, wall time, not run + why). Open `ci-main-red`: fix forward; its area's merges wait.
 
 Read concurrent CI once per wave; no `--watch`, never sleep-poll it mid-cycle. Require green `CI Gate` AND `Merge gate (full suite)`. Arm once on the reviewed-clean head via `ready-to-merge`; red blocks merge. After a push, re-arm with `make merge-gate PR=<n>` per `docs/ci-merge-gate.md`. CI never replaces real-path QA. Investigate even out-of-slice fails.
 
