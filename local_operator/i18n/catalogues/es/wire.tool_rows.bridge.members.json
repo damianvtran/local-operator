@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "No se pudo añadir un miembro a la conversación",
+  "wire.tool_rows.bridge.members.add.running": "Añadiendo un miembro a la conversación",
+  "wire.tool_rows.bridge.members.add.settled": "Se añadió un miembro a la conversación",
+  "wire.tool_rows.bridge.members.add.unchanged": "Ya está en la conversación",
+  "wire.tool_rows.bridge.members.remove.failed": "No se pudo quitar un miembro de la conversación",
+  "wire.tool_rows.bridge.members.remove.running": "Quitando un miembro de la conversación",
+  "wire.tool_rows.bridge.members.remove.settled": "Se quitó un miembro de la conversación",
+  "wire.tool_rows.bridge.members.remove.unchanged": "Ya no está en la conversación"
+}
