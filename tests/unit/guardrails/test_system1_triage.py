@@ -1335,3 +1335,51 @@ async def test_m4_stale_cleanup_consent_routes_to_system1_instead_of_fast_allow(
     assert outcome is not None and outcome.blocked
     assert len(s1.calls) == 1, "stale consent must route to System 1, never fast-allow"
     assert any("no longer fresh" in f for f in s1.calls[0].facts)
+
+
+# ---------------------------------------------------------------------------
+# Cross-session scratchpad note writes reach System 1 (not a deterministic block)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cross_session_scratchpad_note_write_reaches_system1_with_scratchpad_facts(
+    tmp_path: Path,
+) -> None:
+    """Field case 2026-12-22 (session 85d585cb05f5): a reviewer subagent wrote
+    its review comment files into the coordinator session's scratchpad/review/
+    and System 1 blocked it as "harness state". The deterministic layer must
+    route this write to System 1 with the scratchpad facts, where the tuned
+    guidance allows note writes (and still blocks transcript/config deletes)."""
+    sid = "sess_notes_1"
+    home, pad, env = _make_home(tmp_path, sid)
+    other = "sess_other_notes"
+    review = home / ".local-operator" / "sessions" / other / "scratchpad" / "review"
+    review.mkdir(parents=True)
+    cmd = f"cat > {review}/reviewer-1.md <<'EOF'\n### Agent review\nclean\nEOF\n"
+    s1 = _RecordingSystem1(allowed=True)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": cmd},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=_RecordingJudge("BLOCK: should not run"),
+        system1=s1,
+        settings=GuardSettings(enabled=False),
+    )
+    assert outcome is None or not outcome.blocked
+    assert len(s1.calls) == 1, "a cross-session scratchpad note write is HIGH, not LOW"
+    facts = "\n".join(s1.calls[0].facts)
+    assert "overwrites a file inside the local-operator state root" in facts
+
+    # The sibling control: the same scratchpad cannot be deleted wholesale.
+    s1_block = _RecordingSystem1(allowed=False, reason="unapproved scratchpad deletion")
+    blocked = await check_tool_call(
+        "bash",
+        {"command": f"rm -rf {review}"},
+        CallContext(cwd=str(home), env=env, scratchpad=str(pad), session_id=sid),
+        judge=_RecordingJudge("BLOCK: should not run"),
+        system1=s1_block,
+        settings=GuardSettings(enabled=False),
+    )
+    assert blocked is not None and blocked.blocked
+    assert len(s1_block.calls) == 1
