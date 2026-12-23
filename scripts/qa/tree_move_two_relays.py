@@ -587,13 +587,13 @@ for sid in json.loads(sys.argv[1]):
 print(json.dumps(out))
 """
 
-#: Names a move's ARRIVAL rewrites on the destination by design, so a byte compare of
-#: "what travelled" must leave them out. MEASURED on this rig (2026-12-23, legacy
-#: parent move at 3e837543fa, per-file diff of A's pre-move copy vs B): ``cwd.json``
-#: is re-stamped (``cwd: ""``, ``at`` = arrival; the source's working directory means
-#: nothing here) and ``attachment.json`` gains ``skill_manifest_pinned: true`` (the
-#: destination pins the skill manifest it adopted). Every other copy-set entry was
-#: byte-equal. The raw product digest is still recorded beside the compared one.
+#: Names a move's ARRIVAL rewrites on the destination by design, left out when A-before
+#: is compared with B-after: ``cwd.json`` is remapped or blanked for this home
+#: (``network/carry.py`` ``contained_cwd``) and ``attachment.json`` gains the skill
+#: manifest pin (``mobility.py`` ``record_session_skill_manifest``). MEASURED on this rig
+#: (2026-12-23, parent move at 3e837543fa, per-file diff of A's pre-move copy vs B):
+#: every other copy-set entry was byte-equal. Never excused when A is compared with
+#: itself (see ``digest_table``).
 ARRIVAL_REWRITTEN = ("cwd.json", "attachment.json")
 
 
