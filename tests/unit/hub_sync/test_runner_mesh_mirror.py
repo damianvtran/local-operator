@@ -224,6 +224,44 @@ async def test_a_pull_the_user_asks_for_still_works_on_a_mirrored_row(fleet: _Fl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_case", [True, False])
+async def test_a_row_made_here_keeps_its_hub_updates_whatever_a_push_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_case: bool
+) -> None:
+    """Only a row that was mirrored here is left to its origin. An incoming row carrying
+    the id of one made here gets an id of its own, so the hub link is not affected."""
+    hub = Hub()
+    hub.teams["ht1"] = _doc(BRIEF)
+    node = _Device(tmp_path / "node", hub, NODE)
+    fields = {k: _doc(BRIEF)[k] for k in ("description", "manager", "members", "project")}
+    own = node.teams.create_team(TeamEditFields(name="writers", instructions=BRIEF, **fields))
+    node.link()
+    await node.runner.tick(reason="startup")
+    server = SimpleNamespace(root=node.root, audit=SimpleNamespace(record=lambda _event: None))
+    handle = definitions.make_handler(server)  # type: ignore[arg-type]
+    row = definitions.local_bundle(node.root)["teams"][0]
+    row["id"] = own.id if same_case else own.id.swapcase()
+    for name in ("drafts", "writers"):
+        handle(
+            SimpleNamespace(device_id=HEAD, network_id="n_test", epoch=1),
+            {
+                "phase": "apply",
+                "bundle": {
+                    "kind": definitions.BUNDLE_KIND,
+                    "version": definitions.BUNDLE_VERSION,
+                    "teams": [{**row, "name": name}],
+                },
+            },
+        )
+    assert ("team", own.id) not in definitions.rows_kept_by_an_active_origin(node.root)
+    assert {team.name for team in node.teams.list_teams()} == {"writers", "drafts"}
+
+    hub.teams["ht1"] = _doc(BRIEF + "\n\n## New\nFrom the hub.")
+    assert (await node.hub_tick()).applied == 1
+    assert "From the hub." in node.text()
+
+
+@pytest.mark.asyncio
 async def test_hub_and_mirror_take_turns_and_the_operators_text_stays(fleet: _Fleet) -> None:
     """Several rounds of both syncs, with an operator edit in each."""
     for turn in range(4):

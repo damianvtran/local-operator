@@ -2647,6 +2647,77 @@ def test_a_changed_mirror_follows_the_head_again_over_two_real_relays(
     assert conflicts_logged(server_a) == conflicts_logged(server_b) == 0
 
 
+def test_a_stuck_team_is_told_once_and_the_named_fix_lets_the_create_run(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team made on both devices, then one deleted and made again on the operator's.
+
+    Every tick runs on a RESTARTED relay, so "once" is the record on disk and not a
+    variable in memory. The create goes through the real verb on both ends.
+    """
+    from local_operator.network import definitions, mirror_authority
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    server_a, server_b, _host, _port = devices
+    _dialable_devices(devices, monkeypatch, role="admin")
+    monkeypatch.setattr(
+        mirror_authority,
+        "_resolve",
+        lambda root: mirror_authority.Authority(key_id="k_op", signs=root == server_a.root),
+    )
+    mirror_authority.reset_cache()
+    monkeypatch.setattr(server_b, "_warm_after_create", lambda *a, **k: None)
+    monkeypatch.setattr(server_b, "_engage_locally", lambda *a, **k: "")
+
+    def make(server: relay.RelayServer, text: str) -> None:
+        TeamRegistry(server.root).create_team(
+            TeamEditFields(name="writers", manager="manager", instructions=text)
+        )
+
+    def delete(server: relay.RelayServer) -> None:
+        teams = TeamRegistry(server.root)
+        row = teams.get_team_by_name("writers")
+        assert row is not None
+        teams.delete_team(row.id)
+
+    def tick() -> str:
+        [(_device, outcome)] = definitions.DefinitionsSyncer(_fresh_relay(server_a)).tick()
+        return outcome
+
+    def inbox(server: relay.RelayServer) -> list[dict[str, Any]]:
+        return NotificationStore(server.root).list_items(state="all")[0]
+
+    def create() -> dict[str, Any]:
+        return _fresh_relay(server_a)._ctl_peer_create(  # noqa: SLF001
+            {"peer": "device-b", "team": "writers"}
+        )
+
+    make(server_a, "the operator's")
+    make(server_b, "the node's own")
+    assert [tick() for _ in range(3)] == ["conflict"] * 3
+    [item] = inbox(server_a)
+    assert item["title"] == "device-b can't use your latest team writers"
+    assert "`lop teams delete --name writers` on device-b" in item["body_md"]
+    assert inbox(server_b) == []
+    with pytest.raises(types.MeshRefusal, match="lop teams delete --name writers"):
+        create()
+
+    delete(server_b)
+    assert tick() == "applied" and inbox(server_a) == []
+    assert create()["session_id"]
+
+    # Made again here: the node keeps the id it has, and still runs the new text.
+    delete(server_a)
+    make(server_a, "the operator's, made again")
+    assert tick() == "applied"
+    assert create()["session_id"]
+    row = TeamRegistry(server_b.root).get_team_by_name("writers")
+    assert row is not None and row.instructions == "the operator's, made again"
+    assert inbox(server_a) == []
+
+
 def _live_link(
     devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
     monkeypatch: pytest.MonkeyPatch,

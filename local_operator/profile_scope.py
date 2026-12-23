@@ -335,7 +335,9 @@ async def durable_write_decision(
 
 def profile_field_label(field: str) -> str:
     """One vocabulary shared by approval, receipt and diff."""
-    return {"effort": "model/effort", "action_class": "class"}.get(field, field)
+    return {"effort": "model/effort", "action_class": "class", "hosting": "provider"}.get(
+        field, field
+    )
 
 
 def profile_diff_summary(summary: str) -> str:
@@ -567,9 +569,6 @@ def save_profile_backup(
     transcript): the save still lands, the receipt just cannot offer a revert.
     Written atomically so a crash never leaves a half backup a revert would trust.
     """
-    import json
-    import os
-    import tempfile
     import time
     from pathlib import Path
 
@@ -579,32 +578,42 @@ def save_profile_backup(
     directory.mkdir(parents=True, exist_ok=True)
     backup_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     body = dict(payload, backup_id=backup_id, created_at=time.time())
-    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".backup-", suffix=".json")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(body, stream, indent=2, sort_keys=True, default=str)
-        os.replace(tmp, directory / f"{backup_id}.json")
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    _write_backup(directory / f"{backup_id}.json", body)
     if on_saved is not None:
         on_saved(body)
     return backup_id
 
 
+def _write_backup(path: Any, body: dict[str, Any]) -> None:
+    """Replace ``path`` atomically, readable by this user only (``mkstemp``'s 0600).
+
+    One writer for the save and the later update: a plain ``write_text`` in the update
+    took the umask's mode and left the prior row readable by other accounts.
+    """
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    handle, tmp = tempfile.mkstemp(dir=path.parent, prefix=".backup-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(body, stream, indent=2, sort_keys=True, default=str)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def update_profile_backup(session_dir: str | None, backup_id: str, **fields: Any) -> None:
     """Record the post-save revision on an existing backup (best effort)."""
-    import json
     from pathlib import Path
 
     record = load_profile_backup(session_dir, backup_id)
     if record is None or not session_dir:
         return
     record.update(fields)
-    path = Path(session_dir) / PROFILE_BACKUPS_DIRNAME / f"{backup_id}.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True, default=str), encoding="utf-8")
-    tmp.replace(path)
+    _write_backup(Path(session_dir) / PROFILE_BACKUPS_DIRNAME / f"{backup_id}.json", record)
 
 
 def load_profile_backup(session_dir: str | None, backup_id: str) -> dict[str, Any] | None:

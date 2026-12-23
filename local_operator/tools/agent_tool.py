@@ -57,7 +57,7 @@ import asyncio
 import difflib
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence, cast
@@ -2307,7 +2307,20 @@ PROPOSAL_ASK_GUIDANCE = (
 )
 
 
-def _proposed_profile_receipt(tool_call_id: str, tool_name: str, proposed: Any) -> ToolResult:
+def _not_restored_note(fields: list[str]) -> str:
+    """The sentence naming what a revert leaves alone, or ``""``."""
+    from local_operator.profile_scope import profile_field_label
+
+    if not fields:
+        return ""
+    names = ", ".join(profile_field_label(field) for field in fields)
+    keeps = "it keeps its current value" if len(fields) == 1 else "they keep their current values"
+    return f" Not restored: {names}; {keeps}."
+
+
+def _proposed_profile_receipt(
+    tool_call_id: str, tool_name: str, proposed: Any, *, note: str = ""
+) -> ToolResult:
     """The receipt for a write the host filed as a proposal instead of applying.
 
     TOKEN-LEAN AND POINTS AT AGENTS, NEVER MESH: the person reviews proposals in
@@ -2344,6 +2357,8 @@ def _proposed_profile_receipt(tool_call_id: str, tool_name: str, proposed: Any) 
         text += "\n" + "\n".join(proposed.summary)
     elif proposed.diff:
         text += "\n" + profile_diff_summary("\n".join(proposed.diff))
+    if note:
+        text += "\n" + note.strip()
     if state == "pending":
         # Producer-side half of the bounded ask card: the model relays what
         # it was told, so tell it what a good ask looks like.
@@ -2704,9 +2719,30 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
                 f"{profile_field_label(key)}: {_format_field(fields.get(key))} -> "
                 f"{_format_field(before.get(key))}"
             )
+    from local_operator.profile_actions import agent_row_fields, restore_bound_profile
+    from local_operator.profile_approval import AgentImage
+
+    # A mirror update replaces more than the signed image carries (the provider and the
+    # sampling settings). Those come back from the stored row, shown and compared like
+    # every other field; one the backup does not hold is named instead of passed over.
+    beyond_image = [
+        key for key in record.get("replaced_fields") or () if key not in AgentImage.model_fields
+    ]
+    not_restored = [key for key in beyond_image if key not in row]
+    fields_now = agent_row_fields(
+        registry, agent_id, [key for key in beyond_image if key not in not_restored]
+    )
+    fields_then = {key: row[key] for key in fields_now}
+    moved = tuple(key for key in fields_now if fields_now[key] != fields_then[key])
+    moved_lines = [
+        f"{profile_field_label(key)}: {_format_field(fields_now[key])} -> "
+        f"{_format_field(fields_then[key])}"
+        for key in moved
+    ]
+    changes += moved
+    summary_lines.extend(moved_lines)
     if instruction_section:
         summary_lines.append(instruction_section)
-    from local_operator.profile_approval import AgentImage
 
     before_image = {
         key: registry.get_agent(agent_id).model_dump(mode="json")[key]
@@ -2741,17 +2777,28 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
     )
     authorized_by, reason = await durable_write_decision(context, intent)
     if reason == "proposed":
-        return _proposed_profile_receipt(tool_call_id, "agent", authorized_by)
+        # A filed proposal is the signed image alone, so it cannot carry these.
+        filed = replace(
+            authorized_by,
+            changes=tuple(key for key in authorized_by.changes if key not in moved),
+            diff=tuple(line for line in authorized_by.diff if line not in moved_lines),
+        )
+        return _proposed_profile_receipt(
+            tool_call_id, "agent", filed, note=_not_restored_note([*moved, *not_restored])
+        )
     if authorized_by is None:
         return _error(tool_call_id, "agent", durable_write_refusal(intent, reason))
 
     # Both the typed receipt gesture and this already-authorized tool path use
     # the same exact inverse/CAS transaction, not a second metadata/prompt write.
-    from local_operator.profile_actions import restore_bound_profile
-
     try:
         restore_bound_profile(
-            Path(registry.config_dir), "agent", agent_id, before_image, after_image
+            Path(registry.config_dir),
+            "agent",
+            agent_id,
+            before_image,
+            after_image,
+            row_fields=(fields_now, fields_then) if moved else None,
         )
     except DefinitionRevisionMismatch:
         return _error(
@@ -2763,7 +2810,7 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
         tool_call_id,
         "agent",
         f"reverted agent {identifier_text(context, repr(name))} in your account to its state "
-        f"before backup {backup_id}.",
+        f"before backup {backup_id}.{_not_restored_note(not_restored)}",
         details={
             "name": name,
             "scope": "global",

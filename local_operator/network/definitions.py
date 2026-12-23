@@ -114,14 +114,25 @@ is **the author owns the row, and a mirror follows its origin**:
   alone (:func:`rows_kept_by_an_active_origin`): the origin takes hub updates and
   the mirror carries them on. "Active member" is about membership, not
   reachability, so with the origin OFFLINE the node keeps the mirrored text and a
-  hub update waits for the origin to come back. Taking it here instead would only
-  put a text on the node that the origin replaces on its return.
+  hub update waits for the origin to come back and send it. Taking it here instead
+  would only put a text on the node that the origin replaces on its return. So a hub
+  item the origin itself does not take is not updated here automatically either; a
+  pull somebody asks for on this device still works, until the origin's next change.
 * **A stale record heals.** When the text here already equals the origin's, only the
   record is corrected.
 * **A mirror follows its own origin only.** A row installed from device A is
   updated by A and by nobody else; a row from device B for the same name is a
   conflict, because adopting it would silently transfer authorship of a name the
   user knows.
+* **A row keeps its own id.** A mirror is installed under the origin's id only while
+  no row here holds that id, in any letter case (the id is a directory name, and the
+  usual macOS and Windows filesystems ignore case). Otherwise it gets a fresh id
+  here, and the record remembers what the row then looks like on disk (``held``), so
+  the different id is not mistaken for an edit. ``held`` is written only when every
+  field a person writes landed exactly as sent.
+* **A rename on the origin arrives as a new name.** The copy under the old name stays
+  here, for agents and teams alike, because removing it would be a deletion (see
+  below). It is no longer updated and can be deleted here.
 * **Idempotent.** An incoming row whose digest equals the recorded digest takes
   the ``unchanged`` path and touches no file, so the same bundle applied twice is
   a no-op and the cadence cannot churn the disk.
@@ -138,12 +149,14 @@ node's copy is not installed on the device it came from, and is not offered to i
 
 THE OPERATOR CLAIM THAT ALLOWS A REPLACEMENT IS NOT SIGNED (``mirror_authority``
 says why a signature per push is not workable). It is a key id every node under
-that operator already knows, so a dishonest peer could write it. What limits the
-damage is everything around it: the bundle arrives on an authenticated link and
-``origin`` is THAT link's device, never a field of the bundle; it must be the same
-device the row was mirrored from, so a peer can only replace rows it installed here
-itself; ``net_definitions`` already needs the ``admin`` capability; and the version
-it replaces is kept.
+that operator already knows, so it says which operator is meant and proves nothing.
+What it can lead to is limited by everything around it: the bundle arrives on an
+authenticated link and ``origin`` is THAT link's device, never a field of the bundle;
+it must be the same device the row was mirrored from, so only the recorded origin
+updates a row, and a row made here has no origin and is never replaced or renamed by
+an incoming one; ``net_definitions`` already needs the ``admin`` capability; and a
+version that changed here is kept before it is replaced. A device that cannot check
+whether it holds the operator's key accepts no claim at all until it can.
 
 WHAT A SENDER CHOOSES, AND WHAT THIS MODULE WILL NOT BELIEVE
 ============================================================
@@ -182,6 +195,7 @@ import os
 import shlex
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -326,6 +340,16 @@ CONFLICT_OWN = "own"
 CONFLICT_OTHER_ORIGIN = "other_origin"
 CONFLICT_EDITED = "edited"
 CONFLICT_BACKUP_FAILED = "backup_failed"
+#: The two REFUSED cases (nothing of the peer's own is in the way) with a stable word.
+#: A failed write needs one most: the exception names a new temporary file every time,
+#: so comparing its text made each retry look like a different refusal.
+REFUSED_WRITE_FAILED = "write_failed"
+REFUSED_SHAPE = "looks_like_a_secret"
+
+#: Bounds on what a peer's answer may put into this device's record, log and inbox.
+#: Only names that were offered are kept at all; these cap the rest.
+MAX_ANSWERED_ROWS = 100
+MAX_PEER_TEXT_CHARS = 300
 
 #: Bounds, all of them the ones the product already applies locally where one
 #: exists: a definition rides in front of a session's prompt on every turn, so an
@@ -1593,8 +1617,8 @@ def row_conflict_notice(row: Mapping[str, Any], *, peer_label: str) -> str:
         )
     if code == CONFLICT_EDITED:
         return (
-            f"{peer_label} has its own changed version of {kind} {name!r} and does not "
-            "recognize this device as its operator's, so it kept that version; to use this "
+            f"{peer_label} has its own changed version of {kind} {name!r} and could not "
+            "confirm this device as its operator's, so it kept that version; to use this "
             f"device's, {delete} (that removes the changed version)"
         )
     if code == CONFLICT_BACKUP_FAILED:
@@ -1602,6 +1626,11 @@ def row_conflict_notice(row: Mapping[str, Any], *, peer_label: str) -> str:
             f"{peer_label} has its own changed version of {kind} {name!r} and could not "
             "save a copy of it first, so it kept that version; check that its disk has "
             "free space, and the next sync tries again"
+        )
+    if code == REFUSED_WRITE_FAILED:
+        return (
+            f"{peer_label} did not install {_describe_rows([row])}; check that its disk has "
+            "free space and that its files can be written, and the next sync tries again"
         )
     if row.get("local_id"):
         # An older peer: no code, but ``local_id`` says it kept a row of its own.
@@ -1722,6 +1751,7 @@ def _apply_bundle_locked(
                             f"its text is shaped like a credential ({label}), which is never "
                             "installed"
                         ),
+                        "code": REFUSED_SHAPE,
                     }
                 )
                 continue
@@ -1733,7 +1763,14 @@ def _apply_bundle_locked(
                 )
             except Exception as exc:  # noqa: BLE001 — one bad row must not stop the rest
                 logger.debug("definitions: could not apply %s %s", kind, name, exc_info=True)
-                summary["refused"].append({"kind": row["kind"], "name": name, "reason": str(exc)})
+                summary["refused"].append(
+                    {
+                        "kind": row["kind"],
+                        "name": name,
+                        "reason": _write_failure(exc),
+                        "code": REFUSED_WRITE_FAILED,
+                    }
+                )
                 # A backup taken before the write failed is noted in the index; publish
                 # it so the retry reuses that backup instead of taking another.
                 healed = True
@@ -1768,7 +1805,7 @@ def _apply_bundle_locked(
                 result = _apply_operator_instructions_locked(root, instructions, origin, index)
             except Exception as exc:  # noqa: BLE001 — the rows above already landed
                 logger.debug("definitions: could not apply operator instructions", exc_info=True)
-                result = {"outcome": "refused", "reason": str(exc)}
+                result = {"outcome": "refused", "reason": _write_failure(exc)}
             index_dirty = index_dirty or bool(result.pop("index_dirty", False))
             summary[OPERATOR_INSTRUCTIONS_KIND] = result
     raw_routing = bundle.get(routing_sync.ROUTING_KIND)
@@ -1779,7 +1816,7 @@ def _apply_bundle_locked(
             routing_result = routing_sync.apply_routing_locked(root, raw_routing, origin, index)
         except Exception as exc:  # noqa: BLE001 — the rows above already landed
             logger.debug("definitions: could not apply routing", exc_info=True)
-            routing_result = {"outcome": "refused", "reason": str(exc)}
+            routing_result = {"outcome": "refused", "reason": _write_failure(exc)}
         index_dirty = index_dirty or bool(routing_result.pop("index_dirty", False))
         summary[routing_sync.ROUTING_KIND] = routing_result
     raw_tiers = bundle.get(SUBAGENT_TIERS_KIND)
@@ -2084,6 +2121,25 @@ def _judge_local_row(
     return None, backup_id
 
 
+def _write_failure(exc: BaseException) -> str:
+    """Why a write failed, in words that are the same on every retry and name no path.
+
+    The registries wrap the ``OSError`` and quote the temporary file it was about,
+    which is a new name each time and means nothing on another device. The full text
+    stays in this device's debug log.
+    """
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, OSError):
+            why = os.strerror(cause.errno) if cause.errno else type(cause).__name__
+            return f"it could not be saved there: {why}"
+        cause = cause.__cause__ or cause.__context__
+    text = " ".join(str(exc).split())
+    if isinstance(exc, ValueError) and text and "/" not in text and "\\" not in text:
+        return f"it could not be saved there: {text[:MAX_PEER_TEXT_CHARS]}"
+    return f"it could not be saved there ({type(exc).__name__})"
+
+
 def _is_mirrored_text(recorded: Mapping[str, Any], digest: str) -> bool:
     """Is the row on disk what the mirror last wrote here, unchanged since?
 
@@ -2118,6 +2174,11 @@ def _keep_local_version(
     # The revision covers the fields a person authors; the digest covers every field
     # the mirror carries. Both have to match for the kept copy to be this row.
     payload["mirrored_digest"] = held
+    if kind == "agent":
+        # An account save never touches the provider or the sampling settings, so its
+        # revert does not either. The mirror replaces them, so the revert of THIS
+        # backup has to put them back (``agent_tool._op_revert`` reads the list).
+        payload["replaced_fields"] = list(AGENT_DEFINITION_FIELDS)
     home = mesh_backup_home(root)
     prior_id = _superseded_backup_id(recorded)
     prior = load_profile_backup(home, prior_id) if prior_id else None
@@ -2145,10 +2206,14 @@ def _record_mirror(
     origin: str,
     index: dict[str, Any],
     replaced: bool,
-    claim: Any,
     read_back: Callable[[], Mapping[str, Any] | None],
 ) -> None:
     """Record what was just written here, and keep the last backup revertable.
+
+    ``held`` IS A STATEMENT ABOUT THE DISK, so it is written only when the row reads
+    back as the sent one in everything but its id and creation date. Recording
+    whatever was there would call other text "what the mirror wrote", and the next
+    update would replace that text without keeping it.
 
     THE BACKUP'S ``saved_revision`` FOLLOWS THE MIRROR. A revert refuses a row that
     moved since the save it undoes, and every later update from the origin moves it,
@@ -2187,12 +2252,22 @@ def _record_mirror(
                 name,
                 exc_info=True,
             )
-    if mirror_authority.accepts_from(root, claim)[0]:
-        landed = read_back()
-        held = digest_of(landed) if landed is not None else ""
-        if held and held != entry["digest"]:
+    landed = read_back()
+    if landed is not None and _same_but_identity(landed, row):
+        held = digest_of(landed)
+        if held != entry["digest"]:
             entry["held"] = held
     rows[name] = entry
+
+
+def _same_but_identity(landed: Mapping[str, Any], sent: Mapping[str, Any]) -> bool:
+    """Equal in every field except the ones that name the row rather than define it."""
+    identity = ("id", "origin_id", "created_date")
+
+    def text(row: Mapping[str, Any]) -> str:
+        return canonical({key: value for key, value in row.items() if key not in identity})
+
+    return text(landed) == text(sent)
 
 
 def _apply_agent(
@@ -2384,7 +2459,6 @@ def _apply_agent_locked(
         origin=origin,
         index=index,
         replaced=current is not None,
-        claim=claim,
         read_back=lambda: _agent_row_here(AgentRegistry(root), name)[1],
     )
     return {
@@ -2395,7 +2469,9 @@ def _apply_agent_locked(
 
 
 def registry_has_id(registry: Any, agent_id: str) -> bool:
-    """Is this id already taken HERE? ``KeyError`` is the registry's own not-found.
+    """Is this id already taken HERE, in any letter case?
+
+    ``KeyError`` is the registry's own not-found.
 
     Narrowed from ``except (KeyError, Exception)`` — which is just ``except
     Exception`` — because a REGISTRY FAULT (an unreadable ``agents_dir``, a row that
@@ -2407,8 +2483,23 @@ def registry_has_id(registry: Any, agent_id: str) -> bool:
     try:
         registry.get_agent(agent_id)
     except KeyError:
-        return False
+        folder = getattr(registry, "agents_dir", None)
+        return folder is not None and _id_in_use(Path(folder), agent_id)
     return True
+
+
+def _id_in_use(folder: Path, row_id: str) -> bool:
+    """Does a row directory under ``folder`` already answer to ``row_id``?
+
+    The id IS the directory name, and the usual macOS and Windows filesystems ignore
+    case: writing ``AB`` beside ``ab`` lands in the same row. Read from the directory
+    rather than the registry so a row this build cannot parse still counts.
+    """
+    wanted = row_id.casefold()
+    try:
+        return any(name.casefold() == wanted for name in os.listdir(folder))
+    except FileNotFoundError:
+        return False
 
 
 def _index_rows_mut(index: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -2508,8 +2599,10 @@ def _apply_team_locked(
     else:
         created = registry.create_team(fields)
         team_id = str(row.get("id") or "")
-        if team_id and team_id != created.id:
-            # Keep the AUTHOR's id so both devices address one row by the same id.
+        if team_id and team_id != created.id and not _id_in_use(registry.teams_dir, team_id):
+            # Keep the AUTHOR's id so both devices address one row by the same id,
+            # unless a row here already has it: saving under it would rename that row
+            # and keep its text. This one then stays under the id minted above.
             # A create mints its own, so the row is re-saved under the origin's id
             # and the minted one removed — done through the registry's own verbs,
             # never by touching ``teams/`` here.
@@ -2536,7 +2629,6 @@ def _apply_team_locked(
         origin=origin,
         index=index,
         replaced=current is not None,
-        claim=claim,
         read_back=lambda: _team_row_here(TeamRegistry(root), name)[1],
     )
     return {
@@ -2817,8 +2909,8 @@ def push_to_peer(
         }
     summary_in = reply.get("detail")
     summary: dict[str, Any] = summary_in if isinstance(summary_in, dict) else {}
-    conflicts = list(summary.get("conflicts") or [])
-    refused = list(summary.get("refused") or [])
+    conflicts = _answered_rows(summary.get("conflicts"), outbound)
+    refused = _answered_rows(summary.get("refused"), outbound)
     # The singleton's outcome never enters ``ok``: see
     # ``_apply_operator_instructions_locked`` for why a node's own instructions are
     # a state to report rather than a failed push.
@@ -2936,12 +3028,16 @@ def note_refusals(
     """Keep what ``device_id`` refuses from here, and SAY each stuck row once.
 
     WHY: a refused row was retried for weeks with nobody told. The record is what
-    ``lop network definitions state`` lists; the log line is written when a row is
-    first refused or its reason changes, and again only after the row was accepted
-    in between. On disk, so a relay restart does not repeat it.
+    ``lop network definitions state`` lists; the log line and the Notifications item
+    are written when a row is first refused or its ``code`` changes, and again only
+    after the row was accepted in between. On disk, so a relay restart does not repeat
+    them. The CODE decides, never the reason: a reason can be worded differently on
+    every retry (an older peer quotes a temporary file name).
 
     ``rows`` is a FULL push's answer, so a row missing from it is no longer refused.
     """
+    from local_operator.network import definitions_inbox
+
     now: dict[str, dict[str, Any]] = {}
     for row in rows:
         kind = "team" if str(row.get("kind") or "") == "team" else "agent"
@@ -2964,26 +3060,84 @@ def note_refusals(
             fresh = []
             for key, entry in now.items():
                 old = before.get(key)
-                if isinstance(old, Mapping) and all(
-                    old.get(part) == entry[part] for part in ("code", "reason")
-                ):
-                    now[key] = {**entry, "at": old.get("at")}
+                if isinstance(old, Mapping) and old.get("code") == entry["code"]:
+                    now[key] = {**entry, "at": old.get("at"), "item": str(old.get("item") or "")}
                 else:
-                    now[key] = {**entry, "at": time.time()}
+                    now[key] = {**entry, "at": time.time(), "item": ""}
                     fresh.append(entry)
-            if now == before:
-                return
-            if now:
-                peers[device_id] = now
-            else:
-                peers.pop(device_id, None)
-            index[PEER_REFUSALS_KEY] = peers
-            write_index(root, index)
+            if now != before:
+                if now:
+                    peers[device_id] = now
+                else:
+                    peers.pop(device_id, None)
+                index[PEER_REFUSALS_KEY] = peers
+                write_index(root, index)
     except OSError:
         logger.debug("definitions: could not keep the refused rows", exc_info=True)
         return
     for entry in fresh:
         logger.warning("definitions: %s", row_conflict_notice(entry, peer_label=peer_label))
+    standing = {str(entry.get("item") or "") for entry in now.values()}
+    for item in {str(old.get("item") or "") for old in before.values() if isinstance(old, Mapping)}:
+        if item and item not in standing:
+            definitions_inbox.clear(root, item)
+    # Not only ``fresh``: a row whose item could not be written yet is tried again.
+    untold = {key: entry for key, entry in now.items() if not entry["item"]}
+    if not untold:
+        return
+    item = definitions_inbox.tell(root, device_id, peer_label=peer_label, rows=untold)
+    if not item:
+        return
+    try:
+        with definition_lock(root):
+            index = read_index(root)
+            rows_in = (index.get(PEER_REFUSALS_KEY) or {}).get(device_id) or {}
+            for key, entry in untold.items():
+                if rows_in.get(key, {}).get("at") == entry["at"]:
+                    rows_in[key]["item"] = item
+            write_index(root, index)
+    except OSError:
+        logger.debug("definitions: could not note the inbox item", exc_info=True)
+
+
+def _answered_rows(rows: Any, sent: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The rows of a peer's answer that are about something ``sent`` offered it.
+
+    The answer is another device's text, and it ends up in this device's record, log,
+    command output and inbox. So a name that was not offered is dropped, the count and
+    each text are bounded, and control characters go.
+    """
+    offered = {
+        (kind[:-1], str(row.get("name") or ""))
+        for kind in ("agents", "teams")
+        for row in sent.get(kind) or []
+    }
+    kept: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        kind = "team" if str(row.get("kind") or "") == "team" else "agent"
+        name = str(row.get("name") or "")
+        if (kind, name) in offered and (kind, name) not in kept:
+            texts = {
+                key: _peer_text(row[key])
+                for key in ("reason", "code", "local_id", "origin")
+                if row.get(key)
+            }
+            kept[(kind, name)] = {"kind": kind, "name": name, **texts}
+    return [kept[key] for key in sorted(kept)][:MAX_ANSWERED_ROWS]
+
+
+def _peer_text(value: Any) -> str:
+    """One bounded line of another device's text, without control or format characters."""
+    # Cut before the per-character walk, so a huge value costs nothing.
+    raw = str(value or "")[: MAX_PEER_TEXT_CHARS * 4]
+    shown = "".join(
+        " " if char.isspace() else char
+        for char in raw
+        if char.isspace() or not unicodedata.category(char).startswith("C")
+    )
+    return " ".join(shown.split())[:MAX_PEER_TEXT_CHARS]
 
 
 def refusal_lines(root: Path) -> list[str]:
@@ -3496,7 +3650,9 @@ def name_for_agent_id(root: Path, agent_id: str) -> str:
     return ""
 
 
-def check_expected(root: Path, expect: Any) -> str:
+def check_expected(
+    root: Path, expect: Any, *, requester: str = "", here: str = "this device"
+) -> str:
     """Compare a create frame's ``expect`` with what this device holds.
 
     ``expect`` is ``{"agents": {name: digest}, "teams": {...}}``: the revision the
@@ -3505,10 +3661,18 @@ def check_expected(root: Path, expect: Any) -> str:
     a third device pushing a newer row in between must not silently change what
     their session runs.
 
-    Returns ``""`` when it agrees, or the sentence naming the disagreement.
+    A ROW THAT HAD TO KEEP ANOTHER ID STILL AGREES. Made again on the requester, or
+    renamed there while its old id is in use here, a row can never hash to the pin;
+    the record says it IS that revision (``digest``) and what it looks like on this
+    disk (``held``), and both have to match.
+
+    Returns ``""`` when it agrees, or the sentence naming the disagreement and what
+    ends it. ``here`` is this device's own name: the sentence is read on the
+    requester, where "this device" would be the wrong machine to act on.
     """
     if not isinstance(expect, Mapping):
         return ""
+    index = read_index(root)
     held_agents = {str(row["name"]): digest_of(row) for row in _read_agents(root)}
     held_teams = {str(row["name"]): digest_of(row) for row in _read_teams(root)}
     for key, held in (("agents", held_agents), ("teams", held_teams)):
@@ -3519,16 +3683,68 @@ def check_expected(root: Path, expect: Any) -> str:
             mine = held.get(str(name))
             if mine is None:
                 return (
-                    f"this device holds no {key[:-1]} named {name!r} anymore, so the session was "
-                    "not created — the definition it was asked to run is not here"
+                    f"{here} holds no {key[:-1]} named {name!r} anymore, so the session was "
+                    "not created. The next sync installs it, usually within a minute; try "
+                    "again then"
                 )
-            if str(digest) != mine:
-                return (
-                    f"this device's {key[:-1]} {name!r} is a different revision from the one that "
-                    "was sent, so the session was not created: creating it would have run a "
-                    "definition you did not choose"
+            if str(digest) == mine:
+                continue
+            entry = _recorded(index, key, str(name))
+            if (
+                entry is not None
+                and str(entry.get("digest") or "") == str(digest)
+                and str(entry.get("held") or "") == mine
+            ):
+                continue
+            return (
+                f"{here}'s {key[:-1]} {name!r} is a different revision from the one that "
+                "was sent, so the session was not created: creating it would have run a "
+                "definition you did not choose. "
+                + _what_ends_the_difference(
+                    entry, mine, kind=key[:-1], name=str(name), requester=requester, here=here
                 )
+            )
     return ""
+
+
+def _what_ends_the_difference(
+    entry: Mapping[str, Any] | None,
+    mine: str,
+    *,
+    kind: str,
+    name: str,
+    requester: str,
+    here: str,
+) -> str:
+    """Why the row here is not the requested revision, and the action that settles it."""
+    delete = f"run `lop {kind}s delete --name {shlex.quote(name)}` on {here}"
+    if entry is None:
+        return f"It was made on {here}; to use yours, {delete} (that removes its version)"
+    if requester and str(entry.get("origin") or "") != requester:
+        return f"It came to {here} from another device; to use yours, {delete}"
+    if not _is_mirrored_text(entry, mine):
+        return (
+            f"It changed on {here} after the last sync. The next sync replaces it and keeps a "
+            f"copy of the change; if it does not, {delete}"
+        )
+    return f"{here} does not have your latest version yet; the next sync sends it, then try again"
+
+
+def changed_mirrors(root: Path, state: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Mirrored rows whose text here is not what the last sync wrote, by kind.
+
+    ``state`` is :func:`definition_state`'s answer, so the rows are read once.
+    """
+    index = read_index(root)
+    return {
+        kind: sorted(
+            name
+            for name, digest in (state.get(kind) or {}).items()
+            if (entry := _recorded(index, kind, name)) is not None
+            and not _is_mirrored_text(entry, str(digest))
+        )
+        for kind in ("agents", "teams")
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3567,10 +3783,18 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
             # A RETRY THAT CHANGED NOTHING AND SAYS THE SAME IS NOT A SECOND EVENT: a
             # refused row is offered again every tick, which wrote one identical
             # record a minute for weeks. The first and every change are recorded; an
-            # apply that wrote anything always is.
+            # apply that wrote anything always is. A row is compared by its CODE where
+            # it has one, for ``note_refusals``'s reason.
             said = canonical(
                 {
-                    key: value
+                    key: (
+                        [
+                            [row.get("kind"), row.get("name"), row.get("code") or row.get("reason")]
+                            for row in value
+                        ]
+                        if key in ("conflicts", "refused")
+                        else value
+                    )
                     for key, value in summary.items()
                     if key not in ("digests", "unchanged")
                 }

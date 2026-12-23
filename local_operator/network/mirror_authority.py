@@ -74,6 +74,11 @@ class Authority:
     key_id: str = ""
     #: Whether THIS host holds the private half (can sign for that anchor).
     signs: bool = False
+    #: ``False`` when the host could not say whether it holds that half (a locked
+    #: keychain, a missing key agent). NOT the same as "it does not": reading it that
+    #: way made the operator's own device look like a node, which accepts a mirror. An
+    #: unchecked device neither authors nor accepts until a probe answers.
+    checked: bool = True
 
 
 def _probe_host(root: Path) -> Authority:
@@ -85,7 +90,7 @@ def _probe_host(root: Path) -> Authority:
     """
     del root
     try:
-        from local_operator.network.readiness import _can_sign_here
+        from local_operator.network.readiness import probe_signer
         from local_operator.operator import authority_level_load
 
         level, loaded = authority_level_load()
@@ -94,7 +99,11 @@ def _probe_host(root: Path) -> Authority:
         key_id = str(loaded.anchor.key_id or "")
         # The key this host can load must be THE ANCHOR's (review r2, M3): another
         # Mac's own operator key is a verify-only node here, not a second authority.
-        return Authority(key_id=key_id, signs=_can_sign_here(expected_key_id=key_id))
+        try:
+            return Authority(key_id=key_id, signs=probe_signer(expected_key_id=key_id))
+        except Exception:  # noqa: BLE001 — unknown is its own answer, see ``checked``
+            logger.debug("mirror authority: could not check for the signer", exc_info=True)
+            return Authority(key_id=key_id, checked=False)
     except Exception:  # noqa: BLE001 — no authority is a fact here, not a crash
         logger.debug("mirror authority: could not read the operator anchor", exc_info=True)
         return Authority()
@@ -126,8 +135,13 @@ def state_fact(root: Path) -> dict[str, Any]:
 
     The key id is public anchor data (``lop operator anchor export`` prints it as
     the value to compare). No key material or backend detail travels.
+
+    An unchecked device names no key, so a sender of any build sends it nothing it
+    would only refuse; ``checked`` says why to a reader here.
     """
     authority = local_authority(root)
+    if not authority.checked:
+        return {"key_id": "", "signs": False, "checked": False}
     return {"key_id": authority.key_id, "signs": authority.signs}
 
 
@@ -159,6 +173,11 @@ def accepts_from(root: Path, claimed_key_id: Any) -> tuple[bool, str]:
     mine = local_authority(root)
     if not mine.key_id:
         return False, "this device has no operator authority installed, so it takes no mirror"
+    if not mine.checked:
+        return False, (
+            "this device could not check whether it holds the operator's key, so it takes "
+            "no mirror for now"
+        )
     if mine.signs:
         return False, "this device signs for the operator itself, so it takes no mirror"
     if not isinstance(claimed_key_id, str) or claimed_key_id != mine.key_id:

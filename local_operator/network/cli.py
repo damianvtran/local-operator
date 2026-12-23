@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -15059,6 +15060,7 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
         for kind in ("agents", "teams")
     }
     replaced = definitions.replaced_versions(root)
+    changed_here = definitions.changed_mirrors(root, state)
     lines = []
     for kind in ("agents", "teams"):
         for name in sorted(state.get(kind) or {}):
@@ -15075,6 +15077,15 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
                     f"ask a session here to run {kind[:-1]} op=revert "
                     f"backup_id={kept['backup_id']}. That lasts until the next sync, so to keep "
                     "it, make the change on that device"
+                )
+            if name in changed_here[kind]:
+                # The one case where that device's sync can succeed and its next create
+                # still be refused, so it is said where the row is.
+                lines.append(
+                    "  this copy changed here after the last sync, so that device cannot start "
+                    "a session here with it yet; the next sync replaces it and keeps a copy of "
+                    f"the change. If it does not, run `lop {kind} delete --name "
+                    f"{shlex.quote(name)}` here to take that device's"
                 )
     # The operator's custom instructions (``system_prompt.md``): whose they are, and
     # the last revision a peer offered that this device kept its own copy against.
@@ -15166,7 +15177,12 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
     authority = routing.get("authority")
     if isinstance(authority, dict):
         key_id = str(authority.get("key_id") or "")
-        if not key_id:
+        if authority.get("checked") is False:
+            lines.append(
+                "routing authority: could not check whether this device holds the operator's "
+                "key, so it sends and accepts no routing for now"
+            )
+        elif not key_id:
             lines.append(
                 "routing authority: no operator anchor (the operator's failover routing "
                 "is not accepted here)"
@@ -15185,6 +15201,7 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
             "teams": state.get("teams") or {},
             "mirrored": mirrored,
             "replaced": replaced,
+            "changed_here": changed_here,
             "refused_by_peers": refused_by_peers,
             definitions.OPERATOR_INSTRUCTIONS_KIND: instructions,
             routing_sync.ROUTING_KIND: routing,
