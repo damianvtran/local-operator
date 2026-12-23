@@ -3499,8 +3499,8 @@ def _queue_as_job(
         )
     except Exception:  # noqa: BLE001 - no job slot free: wait in the foreground instead
         return None
-    # Most hosts dispose the session when its turn ends, which would cancel this
-    # job before it ever ran: such a session waits for it first.
+    # A session that ends would cancel this job before it ever ran, so the turn
+    # stays open for it.
     hold = getattr(context.jobs, "hold_turn_for", None)
     if callable(hold):
         hold(job_id)
@@ -3521,7 +3521,8 @@ def _queue_as_job(
         f"job {job_id}: QUEUED, not started yet. It is a heavy job ({heavy.reason}): {place}"
         f"behind {heavy_lease.describe_holders(queued.holders)}. It starts by itself when "
         "admitted, on the files as they are then, and its result auto-delivers. Do other "
-        "work; do not run it again. "
+        "work; do not run it again, unless this session is cut off or restarted before "
+        "the result: then it may not have run. "
         f"jobs(op='cancel') withdraws it.{hint}\ncommand: {params.command}",
         details={"job_id": job_id, "backgrounded": True, "heavy_job_queued": True},
     )

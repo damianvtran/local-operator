@@ -18874,10 +18874,6 @@ async def _run_headless_repl(
     session = await create_session(
         args, config_manager, agent_registry, has_ui=False, owner_prompt_consent=True
     )
-    # It stays open at the prompt, so a queued command need not hold a turn.
-    declare = getattr(session, "declare_outlives_turn", None)
-    if callable(declare):
-        declare()
     renderer = PrintRenderer(stream_text=True)
     unsubscribe = renderer.attach(session)
     console.print(

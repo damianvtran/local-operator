@@ -4892,7 +4892,14 @@ class LoopConfig(BaseModel):
     #: "fix" this). ``None`` (the default) leaves every turn byte-identical to
     #: today's behaviour: no check, no event, no retry.
     final_response_gate: Any = Field(default=None, exclude=True)
-    on_before_yield: Callable[[], Awaitable[None] | None] | None = Field(default=None, exclude=True)
+    #: Runs when the turn would end, before the last injections are collected.
+    #: Returning True says a graceful stop arrived while the turn still owed work:
+    #: it then ends as aborted, so the host's cut-off handling applies. Without
+    #: that, a runtime leaving a removed install saw a finished turn and left its
+    #: successor nothing (PR #5654 round 3, M5).
+    on_before_yield: Callable[[], Awaitable[bool | None] | bool | None] | None = Field(
+        default=None, exclude=True
+    )
     #: Optional terminal assistant-message producer polled at the yield boundary
     #: right after late follow-ups/continuations settle and BEFORE
     #: ``final_response_gate`` / ``AgentEndEvent``. Used by the Independent

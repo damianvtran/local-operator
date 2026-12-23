@@ -5834,9 +5834,14 @@ class AgentLoop:
                 # ---- outer loop tail: yield boundary ----------------------
                 before_yield = config.on_before_yield
                 if before_yield is not None:
-                    outcome = before_yield()
-                    if inspect.isawaitable(outcome):
-                        await outcome
+                    cut_short = before_yield()
+                    if inspect.isawaitable(cut_short):
+                        cut_short = await cut_short
+                    if cut_short:
+                        yield AgentEndEvent(
+                            messages=new_messages, aborted=True, generation=generation
+                        )
+                        return
 
                 late = await self._collect_yield_injections(config)
                 if late:

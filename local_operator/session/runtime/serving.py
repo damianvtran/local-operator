@@ -14948,12 +14948,6 @@ async def spawn_owned_session(
         defer_mcp_wiring=True,
         mcp_publication_gate=mcp_publication_gate,
     )
-    # This process keeps serving after a turn, so a queued command need not hold
-    # one open. Declared here and not in the handle, which one-shot
-    # ``exec --control`` shares.
-    declare = getattr(session, "declare_outlives_turn", None)
-    if callable(declare):
-        declare()
     # NOT pinned: this value came from config, so it must keep following
     # config. ``create_session`` has already started the process watcher for
     # this directory (``attach_config_watch``), so ``process_watcher`` returns

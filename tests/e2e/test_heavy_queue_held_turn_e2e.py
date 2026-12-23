@@ -1,14 +1,14 @@
 """A queued heavy command is never lost behind a finished turn (PR #5654, M1).
 
-Most hosts dispose the session when its turn ends, and dispose cancels background
-jobs. Each case runs in its own HOME against a scripted loopback model while THIS
-process holds the one heavy-job slot: ``lop exec`` and a subagent through the real
-CLI, a scheduled run, a chat request and an SDK session through their own classes.
+A session that ends cancels its background jobs, and one that is killed drops them,
+so every turn stays open for the commands it queued. Each case runs in its own HOME
+against a scripted loopback model while THIS process holds the one heavy-job slot:
+``lop exec``, a subagent, the headless REPL and the session runtime as real processes,
+a scheduled run, a chat request and an SDK session through their own classes.
 """
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -28,6 +28,8 @@ import pytest
 from local_operator import heavy_lease
 from local_operator.agents import AgentRegistry
 from local_operator.config import ConfigManager
+from local_operator.session.attached import AttachedSession
+from local_operator.session.runtime import registry
 from tests.e2e.harness import NO_NOTIFY_ENV
 
 pytestmark = [
@@ -95,13 +97,22 @@ class Rig:
         return "Started the tests; they are queued."
 
     # -- the process
-    def start(self, env: dict[str, str], wait_s: str = "") -> subprocess.Popen[str]:
+    def start(
+        self, env: dict[str, str], wait_s: str = "", piped: str = ""
+    ) -> subprocess.Popen[str]:
+        """``lop exec``, or the headless REPL when its input is ``piped``."""
         if wait_s:
             env = {**env, heavy_lease.HEAVY_JOBS_WAIT_SECONDS_ENV: wait_s}
+        stdin: Any = subprocess.DEVNULL
+        if piped:
+            source = self.tmp / "piped"
+            source.write_text(piped)
+            stdin = source.open()
+        args = ["--yolo"] if piped else ["exec", "--yolo", "QUEUE_FIXTURE"]
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "local_operator.cli", "exec", "--yolo", "QUEUE_FIXTURE"],
+            [sys.executable, "-m", "local_operator.cli", *args],
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -433,55 +444,212 @@ async def test_a_scheduled_run_that_times_out_names_the_command(
     assert "did not run: it was still waiting for the heavy-job slot" in answer
 
 
+def test_piped_repl_input_runs_the_command_it_queued(rig: Started) -> None:
+    """The REPL ends at the end of its input, so it must not leave the turn early."""
+    state, env = rig
+    process = state.start(env, piped="QUEUE_FIXTURE\n")
+    assert state.idle.wait(90)
+    time.sleep(2)
+    assert process.poll() is None and not state.marker.exists()
+    state.release()
+    status, out, _ = state.finish()
+    assert status == 0 and state.marker.read_text() == "payload\n"
+    assert "The tests ran, exit 0" in out
+
+
+# -- the session runtime, which stays open between turns but can die or be replaced
+
+SESSION = "queuedheld01"
+
+#: The real runtime with a removable stand-in for its install, and short clocks.
+GONE_INSTALL = """
+import sys
+from pathlib import Path
+from local_operator.session.runtime import process
+tree = Path(sys.argv.pop())
+process.REAP_CHECK_S = 0.1
+process.BUILD_CHECK_S = 0.2
+process.GONE_INSTALL_DRAIN_S = 4.0
+process.random.uniform = lambda a, b: 0.0
+process._successor_install_ready = lambda: True
+process._tree_is_replaceable = lambda: True
+process._loaded_tree_paths = lambda: (tree,)
+sys.exit(process.main())
+"""
+
+
+class Runtime:
+    """One real session runtime at a time over one conversation."""
+
+    def __init__(self, state: Rig) -> None:
+        self.state = state
+        self.root = heavy_lease.lease_dir().parents[1]
+        self.directory = self.root / "sessions" / SESSION
+        self.child: subprocess.Popen[bytes] | None = None
+        self.viewer: Any = None
+        config = ConfigManager(self.root)
+        config.update_config({"tool_approval_mode": "auto"})
+        self.directory.mkdir(parents=True)
+        (self.directory / "transcript.jsonl").write_text("")
+
+    async def start(self, *command: str) -> None:
+        from tests.e2e.test_cut_off_turns_e2e import _child_env, _never_take_over
+
+        self.child = subprocess.Popen(
+            [sys.executable, *(command or ("-m", "local_operator.session.runtime.process"))],
+            env=_child_env(self.root, SESSION) | {"LOP_BUILD_SETTLE_S": "0.2"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # Its own record, not the one its killed predecessor left behind.
+        pid = self.child.pid
+        await _settled(lambda: any(r.pid == pid for r, _ in registry.scan(self.root)))
+        (record,) = [r for r, _ in registry.scan(self.root) if r.pid == pid]
+        self.viewer = await AttachedSession.connect(
+            record, SESSION, config_dir=self.root, takeover_factory=_never_take_over
+        )
+
+    async def say(self, text: str) -> None:
+        """Prompt, and return once the scripted model has said its last word."""
+        self.state.idle.clear()
+        await self.viewer.prompt(text)
+        assert await asyncio.to_thread(self.state.idle.wait, 90)
+
+    async def stop(self) -> None:
+        """SIGKILL: no exit path runs."""
+        if self.child is not None and self.child.poll() is None:
+            os.killpg(self.child.pid, signal.SIGKILL)
+            await asyncio.to_thread(self.child.wait)
+        if self.viewer is not None:
+            try:
+                await self.viewer.dispose()
+            except Exception:  # noqa: BLE001 - its owner was just killed
+                pass
+            self.viewer = None
+
+    def incidents(self) -> int:
+        from tests.e2e.test_cut_off_turns_e2e import _incidents
+
+        return len(_incidents(self.directory))
+
+
+async def _settled(check: Callable[[], object], timeout: float = 60) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.asyncio
-async def test_only_a_host_that_declares_it_outlives_the_turn_is_not_held(
-    rig: Started, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The default waits; the session runtime and the headless REPL opt out."""
-    from local_operator import cli
+async def test_a_killed_runtime_reports_the_queued_command_once(rig: Started) -> None:
+    from tests.e2e.test_cut_off_turns_e2e import _successor_boot
+
+    state, _ = rig
+    runtime = Runtime(state)
+    try:
+        await runtime.start()
+        await runtime.say("QUEUE_FIXTURE")
+        await asyncio.sleep(1)
+        await runtime.stop()
+        state.release()  # the slot is free, but its waiter is gone
+
+        await runtime.start()
+        await runtime.say("what happened?")
+        # The system prompt explains incidents, so read past it.
+        wire = json.dumps([m for m in json.loads(state.wires[-1]) if m["role"] != "system"])
+        print(wire)
+        assert wire.count("[session incident]") == 1 and "cut-off" in wire
+        assert "then it may not have run" in wire and str(state.marker) in wire
+        await _settled(lambda: not runtime.viewer.frontend_state.streaming)
+        await runtime.stop()
+
+        again = await _successor_boot(runtime.directory)
+        await again.dispose()
+        assert runtime.incidents() == 1 and not state.marker.exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_that_lost_its_install_leaves_the_successor_a_turn(rig: Started) -> None:
+    state, _ = rig
+    tree = state.tmp / "installed"
+    tree.write_text("x")
+    runtime = Runtime(state)
+    try:
+        await runtime.start("-c", GONE_INSTALL, str(tree))
+        await runtime.say("QUEUE_FIXTURE")
+        tree.unlink()
+        child = runtime.child
+        assert child is not None
+        await _settled(lambda: child.poll() is not None)
+        await runtime.stop()
+
+        state.idle.clear()
+        await runtime.start()  # nobody types: the turn is the one left for it
+        assert await asyncio.to_thread(state.idle.wait, 90)
+        assert "Continue the task from where it left off" in state.wires[-1]
+        assert "then it may not have run" in state.wires[-1] and not state.marker.exists()
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_finished_is_never_reported_as_lost(rig: Started) -> None:
+    state, _ = rig
+    runtime = Runtime(state)
+    try:
+        await runtime.start()
+        await runtime.say("QUEUE_FIXTURE")
+        await asyncio.sleep(1)
+        assert runtime.viewer.frontend_state.streaming, "the turn did not wait"
+        # A person who types meanwhile is answered now, and the wait goes on.
+        await runtime.viewer.prompt("are you there?")
+        await _settled(lambda: "are you there?" in state.wires[-1], 10)
+        await asyncio.sleep(1)
+        assert runtime.viewer.frontend_state.streaming and not state.marker.exists()
+        state.release()
+        await _settled(state.marker.exists)
+        await _settled(lambda: not runtime.viewer.frontend_state.streaming)
+        assert "payload-output" in state.wires[-1]
+        await runtime.stop()
+
+        await runtime.start()
+        await runtime.viewer.prompt("what happened?")
+        await _settled(lambda: "what happened?" in state.wires[-1])
+        assert runtime.incidents() == 0
+        assert state.marker.read_text() == "payload\n"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_what_else_happens_during_the_wait_reaches_the_model(rig: Started) -> None:
+    """Another job's result is not held back, and a cancel from outside is told."""
     from local_operator.session.runtime.serving import spawn_owned_session
 
     state, _ = rig
-    root = heavy_lease.lease_dir().parents[1]
-    config, registry = ConfigManager(root), AgentRegistry(root)
-    args = argparse.Namespace(
-        hosting=None, model=None, agent_name=None, agent_id=None, yolo=True, train=False
-    )
-    built: list[Any] = []
-    create = cli.create_session
-
-    async def _create(*a: Any, **kw: Any) -> Any:
-        built.append(await create(*a, **kw))
-        return built[-1]
-
-    async def _held(session: Any) -> bool:
-        async def _never(*_: Any) -> str:
-            await asyncio.sleep(3600)
-            return ""
-
-        session.jobs.hold_turn_for(session.jobs.register("bash", "bash: x", _never))
-        try:
-            await asyncio.wait_for(session._wait_for_held_jobs(), 1)
-        except asyncio.TimeoutError:
-            return True
-        return False
-
-    plain = await create(args, config, registry)
-    try:
-        assert await _held(plain)
-    finally:
-        await plain.dispose()
-
+    ConfigManager(heavy_lease.lease_dir().parents[1]).update_config({"tool_approval_mode": "auto"})
     handle = await spawn_owned_session(asyncio.get_running_loop(), cwd=str(state.tmp))
+    session: Any = handle._session
     try:
-        assert not await _held(handle._session)
+        turn = asyncio.create_task(session.prompt("QUEUE_FIXTURE"))
+        assert await asyncio.to_thread(state.idle.wait, 90)
+
+        async def _child(*_: Any) -> str:
+            return "child-report"
+
+        session.jobs.register("task", "child", _child)
+        await _settled(lambda: "child-report" in state.wires[-1], 20)
+        await asyncio.sleep(1)
+        assert not turn.done()
+
+        (queued,) = session.jobs.turn_holds()
+        await session.jobs.cancel(queued)
+        await asyncio.wait_for(turn, 20)
+        assert "cancelled" in state.wires[-1].split("child-report")[-1]
+        assert not state.marker.exists()
     finally:
         await handle.dispose()
-
-    def _eof(_: str) -> str:
-        raise EOFError
-
-    monkeypatch.setattr(cli, "create_session", _create)
-    monkeypatch.setattr("builtins.input", _eof)
-    await cli._run_headless_repl(args, config, registry)
-    assert built[0]._outlives_turn
