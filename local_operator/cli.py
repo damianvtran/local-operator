@@ -7971,6 +7971,8 @@ def _carry_lines(result: dict[str, Any]) -> list[str]:
         "monitors_notice",
         "session_roles_notice",
         "definitions_notice",
+        # ``tree_move.NOTICE_CARRY_KEY``: subagents that travelled / stayed.
+        "subagents_notice",
     ):
         text = carry.get(key)
         if isinstance(text, str) and text:
@@ -8906,6 +8908,9 @@ def _sessions_move_dry_run(session_id: str, *, to: str, as_json: bool) -> int:
     block: dict[str, Any] = raw if isinstance(raw, dict) else {}
     for line in workset_text.summary_lines(block, session=session_id, device=to):
         print(line)  # i18n: ignore rendered from cli.sessions_move_workset keys
+    subagents = answer.get("subagents")
+    for line in subagents.get("lines") or [] if isinstance(subagents, dict) else []:
+        print(line)  # i18n: ignore rendered from network.move_tree keys
     if answer.get("confirmation_required") and block.get("scope_digest"):
         print(f"scope_digest: {block['scope_digest']}")  # i18n: ignore machine token
     return 0
