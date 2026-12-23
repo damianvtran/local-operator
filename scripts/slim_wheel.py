@@ -37,8 +37,9 @@ positions) and the ``\\n`` count must be equal. A file that ``tokenize`` or
 non-zero exit naming the file and leaves the wheel untouched: a half-slimmed or
 unverified wheel must never reach PyPI, where an upload is irreversible.
 
-THE WHEEL STAYS A VALID WHEEL. Non-``.py`` members keep their bytes; every entry keeps
-its ``date_time`` and ``external_attr`` (an executable bit lost here is a helper that
+THE WHEEL STAYS A VALID WHEEL. Non-``.py`` members keep their bytes, except the i18n
+message catalogues below; every entry keeps its ``date_time`` and ``external_attr`` (an
+executable bit lost here is a helper that
 cannot run); ``.dist-info/RECORD`` is rebuilt from the bytes actually written, exactly
 as ``packaging/macos/make_macos_wheel.py`` does, so its sha256/size rows agree with the
 contents and RECORD's own row stays empty. The new wheel is written to a temporary file
@@ -67,8 +68,20 @@ project cap forces (``scripts/check_dist_size.py``) that is dead weight, so it g
   ``install._verify_bundle`` skips when ``scripts/check-bundle.mjs`` is absent, so a
   shipped ``dist/`` is never discarded with nothing to rebuild it from.
 
-IDEMPOTENT: a second run finds only kept comments and rewrites identical bytes, and
-finds no web inputs left to drop.
+THE I18N MESSAGE CATALOGUES ARE MINIFIED LOSSLESSLY. ``local_operator/i18n/catalogues/**.json``
+is committed pretty-printed (indent 2) so a reviewer reads a readable diff, and is read
+back with ``json.loads`` (``i18n/catalogues.py``), which never looks at whitespace.
+Measured on the 0.130.24 wheel, its 1,904 catalogue files are therefore dead
+indentation: minifying them saves ~19 KB compressed, enough to keep the PR CI budget at
+23.25 MiB without a product change. ``ensure_ascii=False`` keeps the non-ASCII messages
+(Urdu, Chinese, ...) as UTF-8 rather than ``\\uXXXX`` escapes that would make the files
+LARGER, and ``json.loads``/``json.dumps`` preserve key order. Each rewritten file is
+verified (the parsed value before and after must be equal, and a duplicate key —
+which ``json.loads`` would silently collapse — aborts) or the run raises
+:class:`SlimError` with the wheel untouched. No other ``.json`` is touched.
+
+IDEMPOTENT: a second run finds only kept comments, already-minified catalogues and
+rewrites identical bytes, and finds no web inputs left to drop.
 
 Usage::
 
@@ -84,6 +97,7 @@ import ast
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -91,6 +105,7 @@ import tempfile
 import tokenize
 import zipfile
 from pathlib import Path
+from typing import Any
 
 # Spend build CPU, not the fixed PyPI storage budget: level 9 changes only ZIP
 # framing, never runtime bytes/docstrings. Pass it on each ZipInfo write as well;
@@ -108,6 +123,9 @@ _CODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
 #: The phone UI's web tree inside the wheel, and the built bundle the daemon serves.
 _WEB_PREFIX = "local_operator/mobile/web/"
 _DIST_PREFIX = _WEB_PREFIX + "dist/"
+
+#: The i18n message catalogues: the only ``.json`` the slimmer rewrites (by minifying).
+_CATALOGUE_PREFIX = "local_operator/i18n/catalogues/"
 
 
 class SlimError(Exception):
@@ -170,6 +188,49 @@ def slim_module(name: str, data: bytes) -> bytes:
     return out
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json.loads`` hook that refuses duplicate keys, which a load would silently collapse.
+
+    Minifying must be lossless: dropping the earlier member of a repeated key would
+    change the catalogue's parsed value while producing equal objects on both sides of
+    the check below, so a repeated key fails closed instead.
+    """
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate key {key!r}")
+        seen[key] = value
+    return seen
+
+
+def is_catalogue(name: str) -> bool:
+    """Whether ``name`` is an i18n message catalogue the slimmer may minify."""
+    return name.startswith(_CATALOGUE_PREFIX) and name.endswith(".json")
+
+
+def minify_catalogue(name: str, data: bytes) -> bytes:
+    """The minified bytes of one catalogue, verified against the original or raising.
+
+    JSON has no whitespace sensitivity, so dropping the indentation from a pretty-printed
+    catalogue changes no value; the parsed object is compared before and after to prove
+    it. ``ensure_ascii=False`` keeps non-ASCII messages as UTF-8 instead of ``\\uXXXX``
+    escapes (which would grow the file), and both ``json.loads`` and ``json.dumps`` keep
+    dict insertion order, so key order is unchanged. ``allow_nan=False`` keeps the output
+    strict JSON. The dump is a pure function of the parsed value, so minifying a
+    minified catalogue rewrites identical bytes.
+    """
+    try:
+        original = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+        text = json.dumps(original, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        out = text.encode("utf-8")
+        after = json.loads(text, object_pairs_hook=_unique_keys)
+    except (UnicodeError, ValueError) as exc:
+        raise SlimError(f"{name}: cannot be parsed as JSON: {exc}") from exc
+    if after != original:
+        raise SlimError(f"{name}: the minified catalogue's value differs from the original")
+    return out
+
+
 def web_inputs_to_drop(infos: list[zipfile.ZipInfo]) -> list[zipfile.ZipInfo]:
     """The ``mobile/web/`` build inputs a wheel can shed, or ``[]``; raises if unsafe.
 
@@ -226,6 +287,8 @@ def slim_wheel(wheel: Path) -> tuple[int, int]:
             data = src.read(info)
             if info.filename.endswith(".py"):
                 data = slim_module(info.filename, data)
+            elif is_catalogue(info.filename):
+                data = minify_catalogue(info.filename, data)
             written.append((info, data))
 
     if dropped:
@@ -265,8 +328,9 @@ def slim_wheel(wheel: Path) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Strip comments from a built py3-none-any wheel and drop the phone UI's web "
-            "build inputs when its built bundle is present, in place, verified"
+            "Strip comments from a built py3-none-any wheel, minify its i18n catalogues "
+            "losslessly and drop the phone UI's web build inputs when its built bundle is "
+            "present, in place, verified"
         )
     )
     parser.add_argument("wheels", nargs="+", type=Path, help="py3-none-any wheel(s)")
