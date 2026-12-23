@@ -721,7 +721,11 @@ async def test_the_message_typed_after_a_watched_cut_off_is_served(
             )
             # A FRESH runtime, not the killed one: the give-up releases the
             # viewer to engage, and engaging must not resurrect the dead pid.
-            owners = [record.pid for record, _ in registry.scan(config)]
+            # ``stale`` is the registry saying that pid is dead, not that it owns
+            # anything: the engage loop sweeps the whole run directory at most once
+            # a second, so this scan may be the one that finds (and removes) the
+            # killed runtime's record. Any other state for it is the bug.
+            owners = [record.pid for record, state in registry.scan(config) if state != "stale"]
             assert owners and killed_pid not in owners, (owners, killed_pid)
             assert viewer._recovering is False, "the facade is still latched"
             # The rebind is what makes the release a repair — the wait must be
