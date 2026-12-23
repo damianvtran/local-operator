@@ -127,7 +127,11 @@ from uuid import uuid4
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 
-from smoke_team_session_upgrade import OWNER_ENV, owned_processes, reap_owned  # noqa: E402
+from smoke_team_session_upgrade import (  # noqa: E402
+    OWNER_ENV,
+    owned_processes,
+    reap_owned,
+)
 from smoke_wheel import _free_loopback_port, _reap, _tail  # noqa: E402
 
 PYTHON = REPO / ".venv" / "bin" / "python"
@@ -1161,7 +1165,8 @@ def compare_tree(tree: dict[str, Any], before: dict[str, Any], after: dict[str, 
 def require_unlisted(label: str, body: dict[str, Any], expected: list[str]) -> None:
     """The JSON ``subagents`` block names every child the roster cannot show."""
     block = body.get("subagents")
-    require(isinstance(block, dict), f"{label}: no JSON 'subagents' block")
+    if not isinstance(block, dict):
+        raise RigError(f"{label}: no JSON 'subagents' block")
     rows = block.get("unlisted")
     got = {str(r.get("session_id") if isinstance(r, dict) else r) for r in rows or []}
     print(f"  {label}: subagents.unlisted names {len(got & set(expected))}/{len(expected)}")
@@ -1513,7 +1518,8 @@ def lost_rollback(a: Device, b: Device, variant: str) -> None:
     skip = len(log_path.read_text(errors="replace")) if log_path.is_file() else 0
     b.start_relay(f"VARIANT = {variant!r}\n" + LOST_ROLLBACK_SHIM)
     relay = a.relay_proc
-    require(relay is not None, "A has no relay (rig bug)")
+    if relay is None:
+        raise RigError("A has no relay (rig bug)")
 
     def shim_log() -> list[str]:
         text = log_path.read_text(errors="replace")[skip:]
