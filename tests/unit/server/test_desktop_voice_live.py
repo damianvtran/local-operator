@@ -998,11 +998,22 @@ def test_live_insufficient_audio_fails_open_via_buffered_pcm_to_admitted(
     assert isinstance(admitted["segment_seq"], int) and admitted["segment_seq"] >= 1
     assert admitted["path"] == "radient_voice_lock_live"
     iso = admitted["speaker_isolation"]
-    assert iso["applied"] is True
+    assert iso["applied"] is False
     assert iso["mode"] == "voiceprint"
     assert iso["outcome"] == "degraded_passthrough"
     assert iso["degraded"] is True
     assert iso["degraded_reason"] == "insufficient_audio"
+    from local_operator.stt.voice_lock import validate_voiceprint_response
+
+    validated = validate_voiceprint_response(
+        iso,
+        fail_mode="degraded_passthrough",
+        attended_composer=True,
+    )
+    assert validated.applied is False
+    assert validated.degraded is True
+    assert validated.outcome == "degraded_passthrough"
+    assert validated.degraded_reason == "insufficient_audio"
     assert len(seen_calls) == 1
     assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
     assert seen_calls[0]["voice_lock"].mode == "off"
@@ -1439,3 +1450,158 @@ def test_live_insufficient_audio_fallback_error_is_quiet_and_keeps_stream_open(
         assert ws.receive_json() == {"type": "pong", "ts_ms": 99}
 
     assert live.pool.remote.admissions == []
+
+
+def test_live_back_to_back_insufficient_audio_same_episode_id_both_admit(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-1: two short commands in the same hysteresis episode_id get distinct
+    request_ids and both admit cleanly without 409 collision or silent replay dedupe."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    transcripts = iter(["Open Steam", "Open Slack"])
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        return SttOutcome(
+            text=next(transcripts),
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    first_frames, next_offset = _voiced_pcm_frames(
+        duration_ms=280, start_offset_samples=0, sample_value=1400
+    )
+    second_frames, _ = _voiced_pcm_frames(
+        duration_ms=280, start_offset_samples=next_offset, sample_value=1900
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in first_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 15})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 15})
+        for _ in second_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 15})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 15})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in first_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 15}
+        first_admitted = ws.receive_json()
+        for frame in second_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 15}
+        second_admitted = ws.receive_json()
+
+    assert first_admitted["type"] == "transcript.admitted"
+    assert first_admitted["text"] == "Open Steam"
+    assert second_admitted["type"] == "transcript.admitted"
+    assert second_admitted["text"] == "Open Slack"
+    assert first_admitted["segment_seq"] != second_admitted["segment_seq"]
+    assert first_admitted["admission"]["command_id"] != second_admitted["admission"]["command_id"]
+    assert [row["text"] for row in live.pool.remote.admissions] == ["Open Steam", "Open Slack"]
+    assert len({row["command_id"] for row in live.pool.remote.admissions}) == 2
+
+
+def test_live_transcript_resets_state_so_ep1_tail_never_bleeds_into_ep2(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-3: LiveTranscript resets live_state to 'listening' so trailing Ep1 tail
+    followed by audio.silence_gap is discarded before Ep2's insufficient_audio fallback."""
+    import io
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del kwargs
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    ep1_frames, off1 = _voiced_pcm_frames(duration_ms=200, start_offset_samples=0, sample_value=800)
+    ep1_tail_frames, off2 = _voiced_pcm_frames(
+        duration_ms=600, start_offset_samples=off1, sample_value=400
+    )
+    ep2_frames, _ = _voiced_pcm_frames(
+        duration_ms=240, start_offset_samples=off2 + 16_000, sample_value=2400
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in ep1_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send(verified(conn.session_id, 1, "check the logs"))
+        # Hub does NOT emit status: listening before Ep1 trailing tail + silence_gap arrive.
+        for _ in ep1_tail_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.receive_until(
+            lambda item: isinstance(item, dict) and item.get("type") == "audio.silence_gap"
+        )
+        for _ in ep2_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 2})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 2})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in ep1_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        ep1_admitted = ws.receive_json()
+        assert ep1_admitted["type"] == "transcript.admitted"
+        assert ep1_admitted["text"] == "check the logs"
+
+        # Now send Ep1 trailing squelch tail, then silence_gap, then Ep2 short burst.
+        for frame in ep1_tail_frames:
+            ws.send_bytes(frame)
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "audio.silence_gap",
+                    "duration_ms": 1000,
+                    "pcm_offset_samples": off2 + 16_000,
+                }
+            )
+        )
+        for frame in ep2_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 2}
+        ep2_admitted = ws.receive_json()
+
+    assert ep2_admitted["type"] == "transcript.admitted"
+    assert ep2_admitted["text"] == "Open Steam"
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        # Only Ep2's 240 ms PCM reached unfiltered STT; Ep1's 600 ms tail was discarded.
+        assert wav_in.getnframes() == 16 * 240

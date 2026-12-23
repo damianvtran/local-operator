@@ -3224,7 +3224,7 @@ async def test_computer_draft_preserves_authoritative_isolation(
         assert response.status_code == 200, response.text
         result = response.json()["result"]
         assert result["text"] == review.text
-        assert result["speaker_isolation"]["applied"] is True
+        assert result["speaker_isolation"]["applied"] is False
         assert result["speaker_isolation"]["mode"] == "voiceprint"
         assert result["speaker_isolation"]["outcome"] == "degraded_passthrough"
         assert result["speaker_isolation"]["degraded"] is True
@@ -3790,12 +3790,24 @@ async def test_stage_a_insufficient_audio_fails_open_preserving_pinned_provider(
     assert resp.status_code == 200, resp.text
     result = resp.json()["result"]
     assert result["text"] == "Open Steam"
-    assert result["speaker_isolation"]["applied"] is True
+    assert result["speaker_isolation"]["applied"] is False
     assert result["speaker_isolation"]["mode"] == "voiceprint"
     assert result["speaker_isolation"]["outcome"] == "degraded_passthrough"
     assert result["speaker_isolation"]["degraded"] is True
     assert result["speaker_isolation"]["degraded_reason"] == "insufficient_audio"
     assert result["speaker_isolation"]["profile_id"] == "vp_0123456789abcdef01234567"
+    # Confirm emitted metadata conforms to validate_voiceprint_response / cascade contract.
+    from local_operator.stt.voice_lock import validate_voiceprint_response
+
+    validated = validate_voiceprint_response(
+        result["speaker_isolation"],
+        fail_mode="degraded_passthrough",
+        attended_composer=True,
+    )
+    assert validated.applied is False
+    assert validated.degraded is True
+    assert validated.outcome == "degraded_passthrough"
+    assert validated.degraded_reason == "insufficient_audio"
     assert len(seen_calls) == 2
     assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
     assert seen_calls[1]["only"] == AudioPath.PROVIDER_STT_RADIENT

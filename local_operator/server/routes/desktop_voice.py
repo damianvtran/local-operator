@@ -1150,8 +1150,10 @@ async def _transcribe(
                     voice_lock=VoiceLockConfig(mode="off"),
                     attended_composer=False,
                 )
+                # Match validate_voiceprint_response / cascade.py contract:
+                # degraded_passthrough (unfiltered STT) MUST report applied=False.
                 speaker_isolation_override = SpeakerIsolationResult(
-                    applied=True,
+                    applied=False,
                     mode=effective_voice_lock.mode,
                     outcome=DEGRADED_PASSTHROUGH_OUTCOME,
                     degraded=True,
@@ -2035,8 +2037,12 @@ async def _run_insufficient_audio_fallback(
         fallback_seq = stream.next_fallback_segment_seq()
         live_sid = stream.live_session_id or stream.session_id
         ep_num = episode_id if episode_id is not None else 0
-        ep_token = episode_id if episode_id is not None else f"seq-{fallback_seq}"
-        dedupe_key = f"live-insufficient-audio:{live_sid}:{stream.stream_uid}:{ep_token}"
+        ep_token = str(episode_id) if episode_id is not None else "none"
+        # Always include fallback_seq so multiple short commands within the same
+        # hysteresis episode_id get distinct receipt-journal request_ids.
+        dedupe_key = (
+            f"live-insufficient-audio:{live_sid}:{stream.stream_uid}:{ep_token}:{fallback_seq}"
+        )
         transcript = LiveTranscript(
             session_id=live_sid,
             segment_seq=fallback_seq,
@@ -2044,8 +2050,10 @@ async def _run_insufficient_audio_fallback(
             segment_index=0,
             dedupe_key=dedupe_key,
             text=text,
+            # Unfiltered degraded_passthrough MUST report applied=False per
+            # validate_voiceprint_response / cascade.py / desktop bridge contract.
             speaker_isolation=SpeakerIsolationResult(
-                applied=True,
+                applied=False,
                 mode=capture.policy.mode,
                 outcome=DEGRADED_PASSTHROUGH_OUTCOME,
                 degraded=True,
@@ -2195,6 +2203,10 @@ async def _on_live_event(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )
     elif isinstance(event, rl.LiveTranscript):
+        # Episode 1 has completed: return to idle listening so subsequent
+        # audio.silence_gap / next-episode speech_detected discard any trailing
+        # Episode 1 tail instead of letting it bleed into Episode 2.
+        stream.live_state = "listening"
         stream.clear_pcm_buffer()
         stream.record_segment_seq(event.segment_seq)
         await _admit_live(stream, websocket, event)
