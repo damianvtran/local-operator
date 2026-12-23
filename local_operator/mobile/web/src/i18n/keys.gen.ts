@@ -1056,6 +1056,7 @@ export type MessageParams = {
   "wire.github.age_minutes": { "count": number };
   "wire.github.age_now": undefined;
   "wire.github.age_unknown": undefined;
+  "wire.github.app_key_stays": undefined;
   "wire.github.borrower_limited_required": { "owner": string; "url": string; "command": string };
   "wire.github.borrower_overflow": { "owner": string; "detail": string };
   "wire.github.borrower_token_not_limited": { "owner": string };

@@ -671,6 +671,11 @@ def request(
     filed_by_session: str = "",
 ) -> dict[str, Any]:
     subject = _subject(network, owner, recipient, key, root)
+    from local_operator.network.credentials import offers as offers_mod
+
+    refused_code, refused_why = offers_mod.share_refusal(key, placement._config_root(root))
+    if refused_code:
+        raise MeshRefusal(refused_code, refused_why)
     if scope not in {"device", "session"} or (key == "github" and scope != "device"):
         consent.refuse("finite_scope_mismatch")
     authority = consent.ConsentDocument(network, owner, root)
@@ -755,6 +760,11 @@ def _apply(approval_id: str, expected: dict[str, Any], root: Path | None = None)
     for field in ("owner_device", "network_id", "recipient_device", "key", "scope"):
         if data[field] != expected.get(field):
             consent.refuse("finite_subject_mismatch")
+    from local_operator.network.credentials import offers as offers_mod
+
+    refused_code, refused_why = offers_mod.share_refusal(data["key"], root)
+    if refused_code:
+        raise MeshRefusal(refused_code, refused_why)
     current = _subject(
         data["network_id"], data["owner_device"], data["recipient_device"], data["key"], root
     )

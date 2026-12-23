@@ -394,6 +394,43 @@ def credential_here(key: str, config: Path) -> bool:
     return bool(provider_rows(key, config))
 
 
+def share_refusal(key: str, config: Path) -> tuple[str, str]:
+    """``(code, why)`` ``key`` may not be shared or copied from this device, or ``("", "")``.
+
+    THE POLICY BOUNDARY for routes that WRITE a share: the GitHub App key stays
+    on the device that holds it; a GitHub-hosted MCP server login and the stored
+    ``GITHUB_MCP_TOKEN`` are shared only once GitHub confirms the token is a
+    limited (fine-grained) one. Fail closed: an unanswered check is a refusal.
+    """
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials.types import (
+        is_mcp_key,
+        mcp_url_from_key,
+        secret_name_from_key,
+    )
+
+    if github_mod.is_app_secret_key(key):
+        return github_mod.app_key_refusal()
+    if github_mod.is_mcp_token_secret_key(key):
+        try:
+            github_mod.check_mcp_token_secret(config, name=secret_name_from_key(key))
+        except github_mod.GithubTokenError as exc:
+            if exc.kind == "absent":
+                return "", ""
+            step = github_mod.limited_token_step(
+                github_mod.SOURCE_TOKEN, name=github_mod.MCP_TOKEN_SECRET_NAME
+            )
+            return github_mod.token_refusal_code(exc.kind), f"{exc} {step}"
+    if is_mcp_key(key):
+        url = mcp_url_from_key(key)
+        if github_mod.is_github_mcp_url(url):
+            try:
+                github_mod.check_github_mcp_login(url, config)
+            except github_mod.GithubTokenError as exc:
+                return github_mod.token_refusal_code(exc.kind), str(exc)
+    return "", ""
+
+
 # ---------------------------------------------------------------------------
 # Candidates (the strict read the offer builds from)
 # ---------------------------------------------------------------------------
@@ -500,6 +537,8 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
         rows.append({"key": provider, "kind": kind, "label": label})
 
     from local_operator.network import readiness as readiness_mod
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials import sync as sync_mod
 
     fact = readiness_mod.mcp_servers_fact(config)
     for server in fact.get("servers") or []:
@@ -513,9 +552,17 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
             # no login either: the runtime here would itself borrow, so offering
             # an mcp-rotating item would advertise a grant this device cannot mint.
             continue
+        key = credential_key_for_mcp(url)
+        if github_mod.is_github_mcp_url(url):
+            # A GitHub-hosted MCP server's login is a GitHub credential: offer it
+            # only when its token passes the limited-token check. Unanswered or
+            # unreadable fails closed — the owner serve refuses it either way, and
+            # an offer must not promise a grant this device cannot mint.
+            if share_refusal(key, config)[0]:
+                continue
         rows.append(
             {
-                "key": credential_key_for_mcp(url),
+                "key": key,
                 "kind": "mcp-rotating",
                 "label": "",
                 # Advisory only: canonical_rows and admission still decide the
@@ -528,12 +575,13 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
             }
         )
 
-    from local_operator.network.credentials import github as github_mod
-    from local_operator.network.credentials import sync as sync_mod
-
     marks_state = sync_mod.SyncState.load(network_id) if network_id else None
     for name in _secret_candidate_names(config):
         key = credential_key_for_secret(name)
+        if github_mod.is_app_secret_key(key):
+            # The GitHub App key stays on this device: never a candidate, whatever
+            # the operator chose or the copy marks say.
+            continue
         if marks_state is not None and marks_state.mark_for(key) == sync_mod.MARK_LOCAL_ONLY:
             continue
         if (
@@ -623,16 +671,38 @@ def build_items(config: Path, *, network_id: str = "") -> list[dict[str, Any]]:
         else frozenset()
     )
     items: list[dict[str, Any]] = []
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials.types import is_mcp_key, mcp_url_from_key
+
     for row in rows:
+        key = str(row["key"])
         kind = str(row["kind"])
         if kind == SECRET_KIND:
-            mark = state.mark_for(str(row["key"])) if state is not None else ""
-            share = sync_mod.secret_mark_default(mark, secret_name_from_key(str(row["key"])), needs)
+            if github_mod.is_app_secret_key(key):
+                # The App key is never offered or copied, even if a caller handed
+                # the row in directly.
+                continue
+            mark = state.mark_for(key) if state is not None else ""
+            share = sync_mod.secret_mark_default(mark, secret_name_from_key(key), needs)
+            if share and github_mod.is_mcp_token_secret_key(key):
+                # Never preselected for copying unless GitHub confirms it is a
+                # limited token; an unanswered check is not a pass.
+                try:
+                    github_mod.check_mcp_token_secret(config, name=secret_name_from_key(key))
+                except github_mod.GithubTokenError:
+                    share = False
         else:
             share = share_default(kind)
+            if share and kind == "mcp-rotating" and is_mcp_key(key):
+                url = mcp_url_from_key(key)
+                if github_mod.is_github_mcp_url(url):
+                    try:
+                        github_mod.check_github_mcp_login(url, config)
+                    except github_mod.GithubTokenError:
+                        share = False
         items.append(
             {
-                "key": row["key"],
+                "key": key,
                 "kind": kind,
                 "label": mask_label(str(row["label"] or "")),
                 "share": share,
@@ -744,16 +814,11 @@ def is_pool_excluded_key(key: str) -> bool:
 
     ONE ADAPTER, TWO SPELLINGS, which is why this is not
     :func:`local_operator.network.credentials.github.is_github_key`: the GitHub
-    adapter's own placement row is ``github``, and its installation key is the
-    ``lop secret`` store row ``secret:GITHUB_APP`` (``github.APP_SECRET_NAME``) —
-    an ordinary class-2 store secret by every other rule this package has, and
-    therefore enumerated, offered and grantable like any other. Widening
-    ``is_github_key`` to cover the secret instead would move the device-scope
-    decision that EVERY device member's grant relies on (``relay`` writes
-    ``scope="device"`` from it, and the broker refuses ``CODE_DEVICE_SCOPE`` from
-    it); the pool exclusion is a narrower question about one member kind, so it
-    gets its own name (QA round 1, Q1: only the first spelling was excluded, so a
-    pool invite could be shown — and then granted — the installation key).
+    adapter's own placement row is ``github``; the installation key is the
+    ``lop secret`` store row ``secret:GITHUB_APP`` (``github.APP_SECRET_NAME``),
+    which is never offered, shared or copied at all
+    (``github_app_not_shareable``). The pool exclusion keeps both spellings out of
+    a pool member's key list.
 
     The secret name is compared without regard to case. Store names are
     operator-typed, and withholding is the closed direction: a pool member shown

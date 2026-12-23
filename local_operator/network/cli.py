@@ -4887,7 +4887,7 @@ def _credential_mark(args: argparse.Namespace, record: Any, identity: Any) -> in
     return _emit(args, payload, lines)
 
 
-def _require_limited_token(check: Callable[[], Any]) -> None:
+def _require_limited_token(check: Callable[[], Any], *, name: str = "GITHUB_TOKEN") -> None:
     """Refuse a share of a GitHub token that every borrow or copy would refuse.
 
     Asked at the share because the operator is looking, with the step that fixes it.
@@ -4903,7 +4903,7 @@ def _require_limited_token(check: Callable[[], Any]) -> None:
         if exc.kind != "unverified":
             raise MeshRefusal(
                 github_mod.token_refusal_code(exc.kind),
-                f"{exc} {github_mod.limited_token_step(github_mod.SOURCE_TOKEN)}",
+                f"{exc} {github_mod.limited_token_step(github_mod.SOURCE_TOKEN, name=name)}",
             ) from exc
 
 
@@ -4931,6 +4931,24 @@ def _require_local_credential(key: str, provider: str) -> None:
     )
     from local_operator.network.types import MeshRefusal
 
+    if github_mod.is_app_secret_key(key):
+        code, why = github_mod.app_key_refusal()
+        raise MeshRefusal(code, why)
+    if github_mod.is_mcp_token_secret_key(key):
+        # The desktop GitHub integration's stored token follows the same
+        # limited-token rule as GITHUB_TOKEN: a classic or OAuth token is refused.
+        if not offers.credential_here(key, _config_dir()):
+            raise MeshRefusal(
+                "no_local_credential",
+                f"this device has no secret named '{secret_name_from_key(key)}'",
+            )
+        _require_limited_token(
+            lambda: github_mod.check_mcp_token_secret(
+                _config_dir(), name=secret_name_from_key(key)
+            ),
+            name=secret_name_from_key(key),
+        )
+        return
     if github_mod.is_github_key(key):
         # Before the shared presence read below: a stored token is PRESENT whatever
         # kind it is, and only this branch asks whether it may be lent.
@@ -4957,6 +4975,13 @@ def _require_local_credential(key: str, provider: str) -> None:
             return
         raise MeshRefusal("no_local_credential", github_mod.no_source_message())
     if offers.credential_here(key, _config_dir()):
+        if is_mcp_key(key):
+            url = mcp_url_from_key(key)
+            if github_mod.is_github_mcp_url(url):
+                try:
+                    github_mod.check_github_mcp_login(url, _config_dir())
+                except github_mod.GithubTokenError as exc:
+                    raise MeshRefusal(github_mod.token_refusal_code(exc.kind), str(exc)) from exc
         if github_mod.is_token_secret_key(key):
             # The copy of the token is held to the lend's rule (``sync.owner_copy``).
             _require_limited_token(lambda: github_mod.check_token_copy(key, _config_dir()))

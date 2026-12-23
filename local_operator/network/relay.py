@@ -20987,6 +20987,16 @@ def _grant_pair_shares(
             )
             reduced.append(key)
         wanted = [key for key in wanted if key in session_scoped]
+    # A key this device may not share (the GitHub App key; a GitHub-hosted MCP
+    # login or GITHUB_MCP_TOKEN that does not pass the limited-token check) is
+    # refused at the write too: an old offer or a hand-written decision must not
+    # place it. ``share_refusal`` is the same policy the offer build and share verb
+    # read, failing closed on an unreadable or unanswered check.
+    refused_pair = {key: offers_mod.share_refusal(key, root)[0] for key in wanted}
+    for key in [key for key, code in refused_pair.items() if code]:
+        _audit_pair_grant(audit, record, joiner_id, key, holders=0, skipped=refused_pair[key])
+        reduced.append(key)
+    wanted = [key for key in wanted if not refused_pair.get(key)]
     if not wanted:
         return [], reduced
     granted: list[str] = []
