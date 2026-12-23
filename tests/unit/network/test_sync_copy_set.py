@@ -457,6 +457,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "on writable Vault access state. It coordinates local store mutations and is not "
         "an entry in any session directory, so it must never travel with a session.",
     ),
+    "local_operator/vault_agent/enroll.py": (
+        1,
+        "``PENDING_NAME`` ('enroll_pending.json') lives in the per-MACHINE <config>/vault/ "
+        "directory, never inside a session directory. It names an unfinished enrolment of THIS "
+        "device, whose key is only in this machine's encrypted store, so a copy on another "
+        "machine could not finish it. It must never travel with a session.",
+    ),
     "local_operator/vault_agent/trust.py": (
         2,
         "``HWM_NAME`` ('trust_hwm.json') and ``HWM_LOCK_NAME`` ('.trust_hwm.lock') live "

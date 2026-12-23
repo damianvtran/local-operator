@@ -54,7 +54,7 @@ files or commits; credentials go only into the secret store. Report resolution a
 Use the `guide://credentials` filter: `transfer_state` shows `transfers.state`, independent of Vault `available`. `ready` means local device setup
 only, not permission. Missing, unknown or `unavailable`? No transfer. Stop if locally disabled. For Vault operations, stop if access is
 unavailable or unknown. Native `enroll_required` (Vault access, not transfers): if your operator asked, on a desktop run `lop vault enroll`
-yourself in the background (allow 30 min) and relay its fingerprint and link; else ask them to. It is the whole setup: only they sign in, compare
+yourself in the background (`timeout=1800`) and relay its fingerprint and link; else ask them to. It is the whole setup: only they sign in, compare
 the fingerprint, activate and approve in Console, then press Send approved access. Stopped early? Run it again: it continues with the same device.
 `awaiting_sync`: `lop vault connect --sync` syncs approvals. Native `can_share: false` does not rule out a write grant: status verifies reads, not
 writes. Legacy `lop vault connect` opens approval. Report the exact refusal. Never auto-grant, bypass approval or retry an uncertain upload.

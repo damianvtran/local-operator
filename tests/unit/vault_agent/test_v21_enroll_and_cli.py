@@ -670,6 +670,7 @@ def test_enroll_hints_let_an_agent_start_but_leave_sign_in_and_approval_to_the_u
             )
         ),
     ):
+        assert "`timeout=1800`" in text
         assert "If the user asked you" in text and "run `lop vault enroll` yourself" in text
         assert "Only the user completes the sign-in" in text
         assert "activates the device in Console" in text

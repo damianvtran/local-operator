@@ -111,6 +111,10 @@ class EnrolError(Exception):
         self.code = code
 
 
+class EnrolRefused(EnrolError):
+    """The Authority refused this intake's status check; asking again may not change that."""
+
+
 @dataclass(frozen=True)
 class ProviderProfile:
     """Typed OIDC provider configuration (injected directly in tests; never env/CLI bypass)."""
@@ -191,14 +195,18 @@ def read_pending(config_dir: Path) -> PendingEnrollment | None:
 def _remember_pending(config_dir: Path, pending: PendingEnrollment, seed: bytes) -> None:
     # Key first: a record without its key reads as "nothing to continue".
     keys.store_seed(pending.intake_id, seed, config_dir)
-    eligibility._write_json(eligibility.vault_dir(config_dir) / PENDING_NAME, asdict(pending))
+    with eligibility._grant_lock(config_dir):
+        eligibility._write_json(eligibility.vault_dir(config_dir) / PENDING_NAME, asdict(pending))
 
 
 def forget_pending(config_dir: Path, pending: PendingEnrollment) -> None:
     """Drop a finished or dead intake and its key. Never touches an activated device's key."""
 
-    with contextlib.suppress(OSError):
-        (eligibility.vault_dir(config_dir) / PENDING_NAME).unlink(missing_ok=True)
+    path = eligibility.vault_dir(config_dir) / PENDING_NAME
+    with contextlib.suppress(OSError), eligibility._grant_lock(config_dir):
+        # Another run may have recorded its own intake since; that one is not ours to drop.
+        if (eligibility._read_json(path) or {}).get("intake_id") == pending.intake_id:
+            path.unlink(missing_ok=True)
     with contextlib.suppress(Exception):
         keys.delete_seed(pending.intake_id, config_dir)
 
@@ -1257,7 +1265,7 @@ def _await_activation(
                 "endpoint_revoked",
                 "floor_unavailable",
             ):
-                raise EnrolError(
+                raise EnrolRefused(
                     str(err_code or f"http_{http_status}"),
                     f"Vault enrolment status refused ({err_code or http_status}).",
                 ) from None

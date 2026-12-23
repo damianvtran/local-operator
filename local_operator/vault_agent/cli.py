@@ -568,6 +568,10 @@ def _native_epoch_message() -> str:
     return _t(_v.sync_epoch_changed(enroll="lop vault enroll", connect=SYNC_COMMAND))
 
 
+class _ActivationMoved(Exception):
+    """During ``enroll``: the Authority signed a newer activation than this device holds."""
+
+
 def _connect_native(
     root: Path,
     gate: Gate,
@@ -627,26 +631,28 @@ def _connect_native(
         print(next_step or _t(_v.sync_interrupted()), file=err)
         return EXIT_INTERRUPTED
     except (OSError, ValueError):
-        print(_t(_v.error()), file=err)
+        print(next_step or _t(_v.error()), file=err)
         return EXIT_NOT_CONNECTED
     if candidates is None:
         print(next_step or _t(_v.sync_timeout(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     if eligibility.gate(root) != gate:
-        print(_t(_v.sync_unverified(command=command)), file=err)
+        print(next_step or _t(_v.sync_unverified(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     if not candidates:
         # The browser snapshot is evidence of what it sent, not a revoke signal.
         # An empty snapshot and a missing reply both preserve independent candidates.
-        print(_t(_v.sync_empty(command=command)), file=err)
+        print(next_step or _t(_v.sync_empty(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     verified, state, proof = _confirm_native_scopes(root, gate, candidates, seed, client_factory)
     if not verified or proof is None:
+        if next_step and state == "enroll_required":
+            raise _ActivationMoved
         print(
             (
                 _native_epoch_message()
                 if state == "enroll_required"
-                else _t(_v.sync_unverified(command=command))
+                else next_step or _t(_v.sync_unverified(command=command))
             ),
             file=err,
         )
@@ -655,9 +661,11 @@ def _connect_native(
         committed = native_grants.commit(root, gate, revision, candidates, proof)
     except OSError:
         print(_t(_v.sync_store_error()), file=err)
+        if next_step:
+            print(next_step, file=err)
         return EXIT_NOT_CONNECTED
     if not committed:
-        print(_t(_v.sync_unverified(command=command)), file=err)
+        print(next_step or _t(_v.sync_unverified(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     _print_native_verified(committed, out=out)
     return EXIT_OK
@@ -680,7 +688,8 @@ def connect(
     """Refusals, timeouts and errors go to ``err`` (stderr), as ``hub_org`` and
     the tunnel CLI do; the key block, the link and success go to ``out``.
 
-    ``next_step`` is what ``enroll`` tells a person whose hand-off did not finish."""
+    ``next_step`` is ``enroll``'s last line when the hand-off gives no access. With it, signed
+    evidence of a newer activation raises ``_ActivationMoved`` instead of ending the run."""
 
     from local_operator.vault_agent import eligibility, keys, wire
     from local_operator.vault_agent.resolve import default_client_factory, pick_up_all
@@ -1164,8 +1173,15 @@ def pause(root: Path, *, local: bool = False, out: Any = None, err: Any = None) 
 
 #: The one next step once this device is enrolled but its access has not arrived.
 _FINISH_SETUP = (
-    "This device is enrolled, but its access has not arrived yet. Approve access for it in "
+    "This device is enrolled, but its access is not confirmed yet. Approve access for it in "
     "Console, then run `lop vault connect --sync` to finish."
+)
+#: The same for a device enrolled earlier. The Authority does not tell a device that it was
+#: paused and resumed, which only a new enrolment repairs; Console does tell the person.
+_FINISH_OR_START_OVER = (
+    "No access was confirmed. If this device still needs approval, approve it in Console, then "
+    "run `lop vault connect --sync`. If Console says its activation changed or doesn't recognize "
+    "it, run `lop vault disconnect`, then `lop vault enroll`."
 )
 
 
@@ -1208,9 +1224,23 @@ def _live_access(
     return grants, state
 
 
+def _device_retired(root: Path, client: VaultClient) -> bool:
+    """Whether the Authority says this enrolled device is revoked or paused."""
+
+    from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent.resolve import endpoint_is_retired
+
+    enr = eligibility.read_enrollment(root)
+    seed = keys.load_seed(enr.eid, root) if enr is not None else None
+    if enr is None or seed is None:
+        return False
+    return endpoint_is_retired(client, seed=seed, eid=enr.eid)
+
+
 def _sync_after_enroll(
     root: Path,
     *,
+    next_step: str,
     timeout: int,
     out: Any,
     err: Any,
@@ -1227,7 +1257,7 @@ def _sync_after_enroll(
         err=err,
         opener=opener,
         client_factory=client_factory,
-        next_step=_FINISH_SETUP,
+        next_step=next_step,
     )
     if code == EXIT_OK:
         print("Vault setup is complete.", file=out)  # i18n: ignore v2.1 enroll completion
@@ -1380,23 +1410,30 @@ def enroll(
                 )
                 print(_link(f"{CONSOLE_ORIGIN}{AGENTS_PATH}", out), file=out)
                 return EXIT_OK
-            if state != "enroll_required":
+            if state != "enroll_required" and not _device_retired(root, client):
                 print(  # i18n: ignore v2.1 already enrolled, access still to sync
                     "This device is already enrolled, so only its access needs syncing. If "
-                    "Console says its activation changed or it was revoked, run "
+                    "Console says its activation changed or doesn't recognize it, run "
                     "`lop vault disconnect`, then `lop vault enroll`.",
                     file=out,
                 )
-                return _sync_after_enroll(
-                    root,
-                    timeout=timeout,
-                    out=out,
-                    err=err,
-                    opener=browser_opener,
-                    client_factory=make_client,
-                )
+                with contextlib.suppress(_ActivationMoved):
+                    return _sync_after_enroll(
+                        root,
+                        next_step=_FINISH_OR_START_OVER,
+                        timeout=timeout,
+                        out=out,
+                        err=err,
+                        opener=browser_opener,
+                        client_factory=make_client,
+                    )
+            print(  # i18n: ignore v2.1 this device's old enrolment is unusable
+                "This device's old entry in Console Devices is no longer valid, so this enrolls "
+                "it again as a new one.",
+                file=out,
+            )
     except KeyboardInterrupt:
-        print(_FINISH_SETUP, file=err)
+        print(_FINISH_OR_START_OVER, file=err)
         return EXIT_INTERRUPTED
 
     try:
@@ -1424,7 +1461,13 @@ def enroll(
         return EXIT_INTERRUPTED
     except enrol_mod.EnrolError as exc:
         print(str(exc), file=err)
-        if enrol_mod.read_pending(root) is not None:
+        if isinstance(exc, enrol_mod.EnrolRefused):
+            print(  # i18n: ignore v2.1 enroll status refused
+                "Run `lop vault enroll` again to continue with this device. If it is refused "
+                "again, run `lop vault disconnect` first to start over.",
+                file=err,
+            )
+        elif enrol_mod.read_pending(root) is not None:
             print(  # i18n: ignore v2.1 enroll can be continued
                 "Run `lop vault enroll` again to continue with this device.", file=err
             )
@@ -1445,12 +1488,16 @@ def enroll(
         sleep(APPROVAL_SETTLE_SECONDS)
         return _sync_after_enroll(
             root,
+            next_step=_FINISH_SETUP,
             timeout=timeout,
             out=out,
             err=err,
             opener=browser_opener,
             client_factory=make_client,
         )
+    except _ActivationMoved:
+        print(_native_epoch_message(), file=err)
+        return EXIT_NOT_CONNECTED
     except KeyboardInterrupt:
         print(_FINISH_SETUP, file=err)
         return EXIT_INTERRUPTED

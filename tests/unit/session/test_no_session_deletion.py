@@ -5121,6 +5121,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes the fixed <config>/vault/agent_access.json grant cache (disconnect, revoke)",
     ),
     (
+        "local_operator/vault_agent/enroll.py::forget_pending",
+        "<path>.unlink",
+        "Removes the fixed <config>/vault/enroll_pending.json record of a finished or expired "
+        "device enrolment, and only while it still names that intake",
+    ),
+    (
         "local_operator/vault_agent/eligibility.py::_clear_enrollment_unlocked",
         "<path>.unlink",
         "Removes the fixed <config>/vault/enrollment.json sidecar only in a known legacy layout",

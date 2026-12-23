@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -69,8 +70,9 @@ NATIVE_NOT_CONNECTED = "This device has no live Radient Vault access. " + NATIVE
 #: Model-facing. Starting the command is delegable; signing in and approving never are.
 ENROLL_GUIDANCE = (
     "If the user asked you to set up this device and it has a browser, run `lop vault enroll` "
-    "yourself in the background and relay its fingerprint; otherwise ask them to run it. Only the "
-    "user completes the sign-in, compares the fingerprint and activates the device in Console."
+    "yourself in the background with `timeout=1800` and relay its fingerprint; otherwise ask them "
+    "to run it. Only the user completes the sign-in, compares the fingerprint and activates the "
+    "device in Console."
 )
 _NATIVE_REENROLL = (
     ENROLL_GUIDANCE + " They then approve access again, and the same command picks it up; if it "
@@ -463,6 +465,31 @@ def query_op_status(
         config_dir=config_dir,
         now=clock(),
     )
+
+
+def endpoint_is_retired(client: VaultClient, *, seed: bytes, eid: str) -> bool:
+    """Whether the Authority says this device itself is revoked or paused.
+
+    A refused challenge cannot say so: an expired or missing approval on a live device gets
+    the same 403. ``op_status`` involves no approval. It answers "none" for an op that never
+    existed while the endpoint is active, and refuses only when the endpoint is not. Pausing
+    ends the activation as surely as revoking, so neither can be used again. Any other
+    failure is not evidence. A device that was paused AND resumed looks active here.
+    """
+
+    from local_operator.clients._http import APIError
+
+    op_id, ts = f"vrv_{secrets.token_hex(16)}", int(time.time())
+    sig = keys.sign_proof(seed, wire.op_status_req_sig_message(op_id=op_id, eid=eid, ts_unix=ts))
+    try:
+        client.agent_op_status({"op": op_id, "eid": eid, "ts": ts, "sig": sig})
+    except APIError as exc:
+        return exc.code in ("endpoint_revoked", "endpoint_paused") or (
+            exc.status_code == 403 and exc.code == "delegation_required"
+        )
+    except Exception:  # noqa: BLE001 - no answer is not an answer
+        return False
+    return False
 
 
 def refusal_for_ambiguous_op(

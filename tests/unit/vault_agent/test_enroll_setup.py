@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -89,6 +90,12 @@ class World:
         self.intake: dict[str, Any] = {}
         self.receipts: list[str] = []
         self.activated = self.approved = False
+        #: The current device. A second submission gets a new intake and endpoint id.
+        self.intake_id, self.eid = VEI_V2, EID_V2
+        #: The live endpoint: its epoch, and what a status question about it answers.
+        self.epoch = 1
+        self.refusal: tuple[int, str] | None = None
+        self.poll_refusal: tuple[int, str] | None = None
         self.member = True
         self.nonce = ""
         #: What the person does when the browser shows a page.
@@ -161,9 +168,14 @@ class World:
         body = json.loads(raw or b"{}")
         if route == "/vaults/agent/enrol":
             self.submissions += 1
+            if self.submissions > 1:
+                self.intake_id = f"vei_{self.submissions:032x}"
+                self.eid = f"vep_{self.submissions:032x}"
+                self.activated = self.approved = False
+                self.epoch, self.refusal = 1, None
             self.pk32 = crypto.b64url_decode_strict(body["pk"])
             self.intake = self.auth.sign_intake_receipt(
-                intake_id=VEI_V2,
+                intake_id=self.intake_id,
                 ch_id=crypto.b64url_decode_strict(body["ch"]),
                 pk32=self.pk32,
                 exp_unix=now + 900,
@@ -171,18 +183,35 @@ class World:
             )
             return 200, self.intake
         if route == "/vaults/agent/enrol/status":
-            assert body["intake_id"] == VEI_V2
+            assert body["intake_id"] == self.intake_id
+            if self.poll_refusal is not None:
+                return self.poll_refusal[0], {"code": self.poll_refusal[1]}
             assert crypto.b64url_decode_strict(body["pk"]) == self.pk32
             if not self.activated:
                 return 200, {"status": "pending", "receipt": self.intake}
             return 200, {
                 "status": "active",
-                "receipt": self.auth.sign_endpoint_receipt(pk32=self.pk32, authority_time=now),
+                "receipt": self.auth.sign_endpoint_receipt(
+                    eid=self.eid, pk32=self.pk32, authority_time=now
+                ),
             }
+        if route == "/vaults/agent/op-status":
+            assert crypto.verify_ed25519_strict(
+                self.pk32,
+                wire.op_status_req_sig_message(op_id=body["op"], eid=self.eid, ts_unix=body["ts"]),
+                crypto.b64url_decode_strict(body["sig"]),
+            )
+            if self.refusal is not None:
+                return self.refusal[0], {"code": self.refusal[1]}
+            return 200, self.auth.sign_op_status(
+                op_id=body["op"], state="none", row_rev=0, authority_time=now
+            )
         if route == "/vaults/agent/challenge":
             if not self.approved:
                 return 403, {"code": "delegation_required"}
-            return 200, self.auth.sign_challenge(op_kind="resolve", exp_unix=now + 60)
+            return 200, self.auth.sign_challenge(
+                op_kind="resolve", eid=self.eid, ae=self.epoch, exp_unix=now + 60
+            )
         self.unknown.append(path)
         return 404, {}
 
@@ -199,7 +228,7 @@ class World:
         elif parts.path == SETUP:
             self.on_setup()
         elif parts.path == SYNC:
-            assert dict(parse_qsl(parts.query)) == {"eid": EID_V2}
+            assert dict(parse_qsl(parts.query)) == {"eid": self.eid}
             self.on_sync(parts.fragment)
 
     def press_setup(self) -> None:
@@ -225,7 +254,7 @@ class World:
         now = int(time.time())
         row = {
             "id": DLG_V2,
-            "eid": EID_V2,
+            "eid": self.eid,
             "ae": 1,
             "tm_inc": 1,
             "fingerprint": wire.key_fingerprint(self.pk32),
@@ -455,6 +484,99 @@ def test_interrupt_and_rerun_continue_with_the_same_device(config_dir: Path, wor
     assert world.pages() == ["/authorize", SETUP, SETUP, SYNC, SYNC]
 
 
+# -- a device that was already enrolled --------------------------------------------------
+#
+# The Authority refuses a challenge with the same 403 whether the approval ended or the
+# device did. World.approved=False is that 403 in every case below.
+
+
+START_OVER = "run `lop vault disconnect`, then `lop vault enroll`."
+
+
+def _set_up(config_dir: Path, world: World) -> None:
+    code, text = world.run(config_dir, "enroll")
+    assert code == 0, text
+    world.approved = False
+
+
+def _device(config_dir: Path) -> str | None:
+    enrolled = eligibility.read_enrollment(config_dir)
+    return None if enrolled is None else enrolled.eid
+
+
+def test_a_revoked_device_is_enrolled_again_in_the_same_run(config_dir: Path, world: World) -> None:
+    _set_up(config_dir, world)
+    world.refusal = (403, "delegation_required")
+    code, text = world.run(config_dir, "enroll")
+    assert code == 0 and "Vault setup is complete." in text, text
+    assert text.count("no longer valid") == 1
+    assert (world.sign_ins, world.submissions) == (2, 2)
+    assert world.pages() == ["/authorize", SETUP, SYNC] * 2
+    assert _device(config_dir) == world.eid != EID_V2
+
+
+def test_a_signed_newer_epoch_enrolls_again_in_the_same_run(config_dir: Path, world: World) -> None:
+    world.on_setup = lambda: setattr(world, "activated", True)
+    world.on_sync = lambda _fragment: None
+    assert world.run(config_dir, "enroll", "--timeout", "2")[0] == 1
+
+    world.approved, world.epoch = True, 2
+    world.on_setup, world.on_sync = world.press_setup, world.send_once_allowed
+    code, text = world.run(config_dir, "enroll")
+    assert code == 0 and text.count("no longer valid") == 1, text
+    assert world.submissions == 2 and _device(config_dir) == world.eid != EID_V2
+
+
+def test_a_paused_and_resumed_device_ends_with_the_route_that_works(
+    config_dir: Path, world: World
+) -> None:
+    """Active again, but its approvals are dead: only Console knows, and it sends nothing."""
+
+    _set_up(config_dir, world)
+    world.on_sync = lambda _fragment: None
+    code, text = world.run(config_dir, "enroll", "--timeout", "2")
+    assert code == 1 and text.rstrip().endswith(START_OVER), text
+    assert world.submissions == 1
+
+    world.on_sync = world.send_once_allowed
+    assert world.run(config_dir, "disconnect")[0] == 0
+    code, text = world.run(config_dir, "enroll")
+    assert code == 0 and world.submissions == 2, text
+
+
+def test_an_ended_approval_on_a_live_device_never_enrolls_again(
+    config_dir: Path, world: World
+) -> None:
+    _set_up(config_dir, world)
+
+    def approve_then_send(fragment: str) -> None:
+        world.approved = True
+        world.send_access(fragment)
+
+    world.on_sync = approve_then_send
+    code, text = world.run(config_dir, "enroll")
+    assert code == 0 and "already enrolled" in text and "no longer valid" not in text, text
+    assert (world.sign_ins, world.submissions) == (1, 1)
+    assert _device(config_dir) == EID_V2
+
+
+@pytest.mark.parametrize("refusal", [(503, "vault_unavailable"), (403, "vault_no_access")])
+def test_unclear_evidence_never_enrolls_again(
+    config_dir: Path, world: World, refusal: tuple[int, str]
+) -> None:
+    _set_up(config_dir, world)
+    world.refusal, world.on_sync = refusal, world.send_access  # An empty result.
+    code, text = world.run(config_dir, "enroll")
+    assert code == 1 and text.rstrip().endswith(START_OVER), text
+    assert world.submissions == 1 and _device(config_dir) == EID_V2
+
+
+def test_a_lasting_refusal_names_the_way_to_start_over(config_dir: Path, world: World) -> None:
+    world.poll_refusal = (403, "vault_no_access")
+    code, text = world.run(config_dir, "enroll")
+    assert code == 1 and "run `lop vault disconnect` first to start over" in text, text
+
+
 # -- the local record ----------------------------------------------------------------
 
 
@@ -479,6 +601,50 @@ def test_pending_record_holds_no_key_and_dies_with_it(config_dir: Path) -> None:
     # `lop vault disconnect` is the way to start over.
     eligibility.clear_device_access(config_dir)
     assert enroll.read_pending(config_dir) is None
+
+
+def test_pending_record_for_another_key_is_ignored(config_dir: Path) -> None:
+    enroll._remember_pending(config_dir, _pending(NOW + 600), bytes([9]) * 32)
+    assert enroll.read_pending(config_dir) is None
+
+
+def test_finishing_one_run_keeps_the_record_of_another(config_dir: Path) -> None:
+    seed = FixtureAuthority().dev_seed
+    first = _pending(NOW + 600)
+    second = replace(first, intake_id="vei_" + "2" * 32)
+    enroll._remember_pending(config_dir, first, seed)
+    enroll._remember_pending(config_dir, second, seed)
+    enroll.forget_pending(config_dir, first)
+    assert keys.load_seed(first.intake_id, config_dir) is None
+    assert enroll.read_pending(config_dir) == second
+
+
+def test_activation_for_another_key_is_refused(config_dir: Path) -> None:
+    auth = FixtureAuthority()
+    pending = _pending(NOW + 600)
+    enroll._remember_pending(config_dir, pending, auth.dev_seed)
+    other = keys.public_key_from_seed(bytes([9]) * 32)
+
+    class Client:
+        def agent_bootstrap(self) -> Any:
+            return auth.make_bootstrap()
+
+        def agent_enrol_status(self, _payload: Any) -> Any:
+            return {"status": "active", "receipt": auth.sign_endpoint_receipt(pk32=other)}
+
+    client: Any = Client()
+    with pytest.raises(enroll.EnrolError):
+        enroll.enroll_device(
+            config_dir,
+            client=client,
+            provider_profile=enroll.build_google_profile(),
+            trust_anchor=auth.anchor(),
+            headless_check=lambda: False,
+            clock=lambda: float(NOW),
+            pending=pending,
+        )
+    assert eligibility.read_enrollment(config_dir) is None
+    assert keys.load_seed(EID_V2, config_dir) is None
 
 
 def test_expired_pending_starts_over_and_names_the_old_key(
