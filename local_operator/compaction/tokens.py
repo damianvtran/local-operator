@@ -501,7 +501,7 @@ def _release_rank_table(encoding: object | None) -> None:
     if getattr(encoding, "_mergeable_ranks", None):
         try:
             setattr(encoding, "_mergeable_ranks", {})
-        except AttributeError:
+        except Exception:  # noqa: BLE001 - a kept table is waste, never a failed load
             logger.debug("tokenizer rank table could not be released", exc_info=True)
 
 
