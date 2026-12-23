@@ -19,6 +19,7 @@ Everything runs under the test's own ``tmp_path`` root with synthetic ids.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 from contextlib import aclosing
@@ -700,6 +701,84 @@ async def test_non_paint_and_unauthorized_pages_never_defer_a_scan(early) -> Non
     await client.get(f"/v1/desktop/sessions/{SID}/history?before_id=a1")
     assert (await client.get(OLDER, headers={"Authorization": ""})).status_code == 401
     assert seen["inner"] == [{}, {}, {}, {}]
+    assert ti._PAINT_HOLDS == {}
+
+
+@pytest.mark.asyncio
+async def test_a_settings_pick_makes_scans_yield_until_its_response(early) -> None:
+    """The first pick after opening a conversation must not fight its index scan
+    for the GIL. An unauthenticated pick, and any other POST, hold nothing."""
+    client, _app, root, seen = early
+    _write_session(root, big=True)
+    pick = f"/v1/desktop/sessions/{SID}/settings-intents"
+    body = {"request_id": "0" * 32, "kind": "model", "value": "nobody/nothing"}
+
+    async def start_scan() -> None:
+        seen["yielding"] = ti._young_hold_besides(None)
+        seen["scan"], _ = ti.start_refresh(root, SID)
+        seen["deferred"] = ti.refresh_deferred(root, SID)
+
+    seen["hook"] = start_scan
+    await client.post(pick, json=body)
+    assert seen["yielding"] and not seen["deferred"]
+    assert seen["inner"] == [{ti._key(root, f"pick:{SID}"): 1}]
+    assert ti._PAINT_HOLDS == {}
+    assert await asyncio.wait_for(seen["scan"], 30) is not None
+
+    seen["hook"] = None
+    await client.post(pick, json=body, headers={"Authorization": ""})
+    await client.post(f"/v1/desktop/sessions/{SID}/messages", json={})
+    assert seen["inner"][1:] == [{}, {}]
+    assert ti._PAINT_HOLDS == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["one stuck pick", "picks that never stop"])
+async def test_a_scan_finishes_however_long_picks_go_on(
+    api, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """The pause is a budget per scan, not a wait for the picks to end."""
+    _client, _app, root = api
+    _write_session(root, big=True)
+    monkeypatch.setattr(ti, "_YIELD_BUDGET_S", 0.05)
+    slept: list[float] = []
+    real = ti._yield_to_other_opens
+
+    def counted(*args: Any) -> Any:
+        pause = real(*args)
+
+        def timed() -> None:
+            began = ti.time.monotonic()
+            pause()
+            slept.append(ti.time.monotonic() - began)
+
+        return timed
+
+    monkeypatch.setattr(ti, "_yield_to_other_opens", counted)
+    holds = [ti.hold_pick(root, SID)]
+
+    async def keep_picking() -> None:
+        # Always at least one FRESH hold: the staleness cap never helps here.
+        for number in itertools.count():
+            holds.append(ti.hold_pick(root, f"{number:012x}"))
+            holds.pop(0)()
+            await asyncio.sleep(0.002)
+
+    picking = asyncio.create_task(keep_picking()) if shape != "one stuck pick" else None
+    try:
+        scan, _ = ti.start_refresh(root, SID)
+        assert not ti.refresh_deferred(root, SID)
+        # Inside ``_PAINT_HOLD_CEILING_S``: a pick that deferred the start fails here.
+        assert await asyncio.wait_for(asyncio.shield(scan), 10) is not None
+        assert ti._PAINT_HOLDS, "the scan finished while a pick was still held"
+        assert max(slept) >= 0.05, "the scan did pause"
+        assert sum(part > 0.01 for part in slept) == 1, "and spent its budget only once"
+    finally:
+        if picking is not None:
+            picking.cancel()
+            await asyncio.gather(picking, return_exceptions=True)
+        for release in holds:
+            release()
     assert ti._PAINT_HOLDS == {}
 
 

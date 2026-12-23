@@ -45,6 +45,7 @@ from local_operator.server.utils.settings_intents import (
     classify_exception,
     retry_delay,
 )
+from local_operator.session import transcript_index
 
 SID = "a1b2c3d4e5f6"
 TOKEN = "test-desktop-token"
@@ -186,6 +187,31 @@ async def _submit(applier: SettingsApplier, kind: str, value: Any, rid: str, **k
         request_id=rid,
         base=kw.get("base", (await applier.driver.current(SID)).of(kind)),
     )
+
+
+@pytest.mark.asyncio
+async def test_index_scans_yield_to_an_attempt_but_not_between_attempts(tmp_path: Path) -> None:
+    """The pick keeps its priority after the 202, and gives it up while it waits."""
+    _session(tmp_path)
+    holds = transcript_index._PAINT_HOLDS
+    driver = FakeDriver({"model": [Outcome("retry", "runtime_unreachable", "later")]})
+    driver.gate = asyncio.Event()
+    waiting: list[dict[tuple[str, str], int]] = []
+
+    class Clock(FakeClock):
+        async def sleep(self, delay: float) -> None:
+            waiting.append(dict(holds))
+            await super().sleep(delay)
+
+    applier = _applier(tmp_path, driver, Clock())
+    await _submit(applier, "model", "openai/gpt-6-mini", "r1")
+    await _until(lambda: driver.calls)
+    assert holds == {transcript_index._key(tmp_path, f"pick:{SID}"): 1}
+    driver.gate.set()
+    await _settle(applier)
+    assert len(driver.calls) == 2
+    assert waiting and not any(waiting)
+    assert holds == {}
 
 
 # -- routes -------------------------------------------------------------------
