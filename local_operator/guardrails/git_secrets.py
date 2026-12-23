@@ -1063,13 +1063,6 @@ def _extract_git_actions(
     return actions
 
 
-#: What to do about a read that timed out, with ``(busy hold)`` in the reason.
-_RETRY_WHEN_LESS_BUSY = (
-    "Wait for the machine to be less busy, then re-issue the identical command "
-    "once; Guard checks it afresh. Nothing in the repository needs to change."
-)
-
-
 def _run_git(
     args: Sequence[str],
     *,
@@ -1080,6 +1073,7 @@ def _run_git(
     timeout: float = GIT_SUBPROCESS_TIMEOUT_S,
     fail_on_truncation: bool = False,
     failures: list[int] | None = None,
+    timed_out: list[bool] | None = None,
 ) -> bytes | None:
     """Run one stream-capped read-only git command.
 
@@ -1094,7 +1088,10 @@ def _run_git(
     ``fail_on_truncation`` is True, returns ``None`` if stdout exceeded
     ``MAX_DIFF_BYTES`` so security-sensitive set-exclusion callers never act on
     an incomplete result. ``failures`` collects the exit code when git itself
-    reported an error, as opposed to a timeout.
+    reported an error, as opposed to a timeout. ``timed_out`` (when given)
+    receives ``True`` when the read was cut short by the timeout, for callers
+    that cannot treat ``None`` as a negative answer (a slow probe is not a
+    repository fact).
     """
     if not os.path.isdir(cwd):
         return None
@@ -1141,7 +1138,8 @@ def _run_git(
             raise _Unscannable(
                 f"the git settings read for {cwd} timed out while the machine was busy "
                 "(busy hold); this is not a repository setting",
-                _RETRY_WHEN_LESS_BUSY,
+                "Wait for the machine to be less busy, then re-issue the identical command "
+                "once; Guard checks it afresh. Nothing in the repository needs to change.",
             ) from exc
         raise _Unscannable(
             f"{cwd} has git settings this check cannot switch off, so it cannot "
@@ -1193,6 +1191,8 @@ def _run_git(
     if reader.is_alive():
         proc.kill()
         proc.wait()
+        if timed_out is not None:
+            timed_out.append(True)
         return None
     truncated = sum(map(len, chunks)) >= cap
     if truncated:
@@ -1208,6 +1208,8 @@ def _run_git(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+            if timed_out is not None:
+                timed_out.append(True)
             return None
 
     if truncated and fail_on_truncation:
@@ -1232,32 +1234,26 @@ def _refuse_unnamed_bare(
 ) -> None:
     """Raise when git finds a repository here only because it is laid out as a bare one."""
 
-    def found(*settings: str) -> bool | None:
-        """Git's own answer; ``None`` when it gave none in time."""
-        failures: list[int] = []
+    def found(*settings: str) -> bool:
+        timed_out: list[bool] = []
         probe = _run_git(
             [*settings, "rev-parse", "--git-dir"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
-            failures=failures,
+            timed_out=timed_out,
         )
-        return False if failures else True if probe is not None else None
+        if timed_out:
+            raise _Unscannable(
+                f"the git read for {effective_cwd} timed out while the machine was busy "
+                "(busy hold); the repository layout could not be checked",
+                "Wait for the machine to be less busy, then re-issue the identical command "
+                "once; Guard checks it afresh. Nothing in the repository needs to change.",
+            )
+        return probe is not None
 
-    ordinary = found()
-    if ordinary or not found("-c", "safe.bareRepository=all"):
-        return
-    if ordinary is None:
-        # There is a repository, and a slow machine says nothing about its layout.
-        ordinary = found()
-    if ordinary is None:
-        raise _Unscannable(
-            f"looking up the git repository in {effective_cwd} timed out while the machine "
-            "was busy (busy hold)",
-            _RETRY_WHEN_LESS_BUSY,
-        )
-    if not ordinary:
+    if not found() and found("-c", "safe.bareRepository=all"):
         raise _Unscannable(
             f"{effective_cwd} is laid out as a bare repository, which this check reads "
             "only when the command names it",

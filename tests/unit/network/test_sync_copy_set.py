@@ -443,6 +443,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "identifier for the Critic v5 completion verifier, not a file or "
         "session-directory entry.",
     ),
+    "local_operator/harness/contract_verifier.py": (
+        2,
+        "``BROWSER_INSPECT_TOOL_NAME`` ('browser_inspect') is a registered host tool "
+        "identifier and ``CONTRACT_DIR_PREFIX`` ('lop-verify-') is the prefix of ephemeral "
+        "OS temp directories created outside ``cwd`` and ``session_dir``, never a "
+        "session-directory entry.",
+    ),
     "local_operator/harness/finisher.py": (
         1,
         "``FINISH_QA_TOOL_NAME`` ('finish_qa') is a registered host tool "
@@ -463,6 +470,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "per-machine encrypted store in <config>/secrets/ so signer erasure does not depend "
         "on writable Vault access state. It coordinates local store mutations and is not "
         "an entry in any session directory, so it must never travel with a session.",
+    ),
+    "local_operator/vault_agent/auto.py": (
+        2,
+        "``STATE_NAME`` ('auto_setup.json') and ``LOCK_NAME`` ('.auto_setup.lock') live in the "
+        "per-MACHINE <config>/vault/ directory, never inside a session directory. The record "
+        "says that THIS device was revoked or when its setup may be tried again, so a copy "
+        "would stop or restart setup on another machine. It must never travel with a session.",
     ),
     "local_operator/vault_agent/trust.py": (
         2,

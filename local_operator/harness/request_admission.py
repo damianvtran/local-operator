@@ -220,6 +220,18 @@ class ScopedRequestBudget:
                 f"{self.max_requests} requests used): stop calling tools and present your "
                 "concise final summary now."
             )
+        if self.scope.startswith("contract-verify-repair"):
+            return (
+                f"Contract verification repair request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
+        if self.scope.startswith("contract-verify-recheck"):
+            return (
+                f"Contract verification re-check request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and present your "
+                "concise final summary now."
+            )
         if self.scope.startswith("skipped-verification-gate"):
             return (
                 f"Skipped-verification check request budget reached ({self.used} of "

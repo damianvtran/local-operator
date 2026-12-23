@@ -3108,8 +3108,18 @@ async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
     fake_elapsed["offset"] = 0.0
     det_step = 0
 
-    def det_reply(_r: ChatRequest) -> list[Any]:
+    def det_reply(req: ChatRequest) -> list[Any]:
         nonlocal det_step
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            return _usage_tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Clean.", "passing_checks": ["ok"], "defects": []},
+                call_id="det-h1-pass",
+            )
         det_step += 1
         if det_step == 1:
             return _usage_tool_turn(
@@ -3133,11 +3143,11 @@ async def test_gen15_step275_warm_adversarial_verify_gating_nudge_and_mode_off(
     finally:
         await s_det.dispose()
 
-    assert det_step == 14
-    assert s_det.completion_verification_telemetry["evidence_audit_ran"] is True
-    assert s_det.completion_verification_telemetry["evidence_audit_verdict"] == "PASS"
-    assert s_det.completion_verification_telemetry["post_mutation_verify_triggered"] is False
-    assert s_det.completion_verification_telemetry["post_mutation_verify_requests"] == 0
+    assert det_step == 13
+    assert s_det.completion_verification_telemetry["contract_verifier_ran"] is True
+    assert s_det.completion_verification_telemetry["contract_verifier_verdict"] == "PASS"
+    assert s_det.completion_verification_telemetry["contract_repair_triggered"] is False
+    assert s_det.completion_verification_telemetry["contract_repair_requests"] == 0
     assert s_det.completion_verification_telemetry["warm_verify_triggered"] is False
     assert s_det.completion_verification_telemetry["warm_verify_requests"] == 0
 
@@ -3728,6 +3738,16 @@ async def test_gen15_step225_multiline_git_scripts_and_post_commit_eviction(
 
     def reply_c(req: ChatRequest) -> list[Any]:
         nonlocal step_c
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            return _usage_tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Clean.", "passing_checks": [], "defects": []},
+                call_id="ml-c-h1-pass",
+            )
         if req.purpose == "evidence_audit":
             return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
         step_c += 1
@@ -3901,8 +3921,18 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     ws1.mkdir()
     step1 = 0
 
-    def reply1(_r: ChatRequest) -> list[Any]:
+    def reply1(req: ChatRequest) -> list[Any]:
         nonlocal step1
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            return _usage_tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Clean.", "passing_checks": ["ok"], "defects": []},
+                call_id="d-h1-pass",
+            )
         step1 += 1
         if step1 <= 12:
             return _usage_tool_turn(
@@ -3931,13 +3961,13 @@ async def test_gen16_det_default_skips_25_275_and_verified_blocks_25_after_275(
     finally:
         await s_det.dispose()
 
-    assert step1 == 15
+    assert step1 == 14
     tel1 = s_det.completion_verification_telemetry
     assert tel1["strategy"] == "deterministic"
-    assert tel1["evidence_audit_ran"] is True
-    assert tel1["evidence_audit_verdict"] == "PASS"
-    assert tel1["post_mutation_verify_triggered"] is False
-    assert tel1["post_mutation_verify_requests"] == 0
+    assert tel1["contract_verifier_ran"] is True
+    assert tel1["contract_verifier_verdict"] == "PASS"
+    assert tel1["contract_repair_triggered"] is False
+    assert tel1["contract_repair_requests"] == 0
     assert tel1["self_confession_fix_triggered"] is False
     assert tel1["self_confession_fix_requests"] == 0
     assert tel1["warm_verify_triggered"] is False
@@ -4570,7 +4600,7 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     from local_operator.session.session import ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS
 
     del config_dir
-    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 10
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 12
 
     ws = tmp_path / "ws_step225_cap12"
     ws.mkdir()
@@ -4610,13 +4640,13 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
             )
         if step == 2:
             return _usage_text_turn("Wrote broken.py.")
-        # Step 2.25 requests 1..9 (steps 3..11): keep calling read; step 11 (9/10)
+        # Step 2.25 requests 1..11 (steps 3..13): keep calling read; step 13 (11/12)
         # triggers the reserve handoff refusal cue!
-        if 3 <= step <= 11:
+        if 3 <= step <= 13:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-r-{step}")
-        # Step 12 (request 10/10): honors refusal cue and returns final summary cleanly.
-        if step == 12:
-            return _usage_text_turn("Final repair summary at request 10 of 10.")
+        # Step 14 (request 12/12): honors refusal cue and returns final summary cleanly.
+        if step == 14:
+            return _usage_text_turn("Final repair summary at request 12 of 12.")
         raise AssertionError(f"Unexpected step {step}")
 
     sess = _make_session(
@@ -4650,14 +4680,14 @@ async def test_gen16_1_step225_budget_cap_12_refusal_and_budget_hit_latch(
     finally:
         await sess.dispose()
 
-    assert step == 12
+    assert step == 14
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered"] is True
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 10
+    assert tel["integrity_gate_requests"] == 12
     assert tel["integrity_gate_budget_hit"] is True
     assert any(
-        "Artifact integrity repair request budget reached (9 of 10 requests used)" in txt
+        "Artifact integrity repair request budget reached (11 of 12 requests used)" in txt
         for txt in seen_tool_texts
     )
     assert not any("Subagent request budget reached" in txt for txt in seen_tool_texts)
@@ -5092,11 +5122,11 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
             return _usage_tool_turn("write", {"path": "chart.png", "content": ""}, call_id="c-2")
         if step == 3:
             return _usage_text_turn("Wrote broken.py and chart.png.")
-        # Steps 4..12 (requests 1..9 of Step 2.25): keep reading until request 9 refuses.
-        if 4 <= step <= 12:
+        # Steps 4..14 (requests 1..11 of Step 2.25 cap=12): keep reading until request 11 refuses.
+        if 4 <= step <= 14:
             return _usage_tool_turn("read", {"path": "broken.py"}, call_id=f"ig-{step}")
-        # Step 13 (request 10/10): honors refusal cue cleanly with stop_reason="stop".
-        if step == 13:
+        # Step 15 (request 12/12): honors refusal cue cleanly with stop_reason="stop".
+        if step == 15:
             return _usage_text_turn("Repair budget reached; concluding honestly.")
         raise AssertionError(f"Step 2.30 must not chain after Step 2.25 budget hit (step={step})")
 
@@ -5131,10 +5161,10 @@ async def test_gen16_1_step230_skipped_when_step225_exhausts_budget(
     finally:
         await sess.dispose()
 
-    assert step == 13
+    assert step == 15
     tel = sess.completion_verification_telemetry
     assert tel["integrity_gate_triggered_count"] == 1
-    assert tel["integrity_gate_requests"] == 10
+    assert tel["integrity_gate_requests"] == 12
     assert tel["integrity_gate_budget_hit"] is True
     assert tel["visual_gate_triggered_count"] == 0
     assert tel["visual_gate_requests"] == 0
@@ -5387,7 +5417,7 @@ async def test_gen17_pre_mutation_ooxml_backup_adaptive_budget_and_cleanup(
     try:
         await sess.prompt("Update Desktop/board_deck.pptx in place.")
         assert step == 4
-        assert observed_budget_limit == 12
+        assert observed_budget_limit == 14
         assert "Original pre-mutation template copy preserved at " in observed_gate_prompt
         assert str(backup_dir) in observed_gate_prompt
         assert observed_backup_bytes == pristine_bytes

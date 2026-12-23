@@ -16,13 +16,12 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-from local_operator.guardrails import git_launcher, git_secrets
+from local_operator.guardrails import git_launcher
 from local_operator.guardrails import provenance as prov
 from local_operator.guardrails.git_secrets import check_git_secret_leak
 from local_operator.harness import artifact_integrity, artifact_ledger
@@ -495,6 +494,58 @@ def test_unnamed_bare_repository_is_not_read_and_not_passed(
     assert "laid out as a bare repository" in refused[0] and "--git-dir" in refused[0]
 
 
+def test_run_git_marks_a_timed_out_read_in_the_timed_out_list(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_git appends True to ``timed_out`` when the read is cut by the timeout."""
+    from local_operator.guardrails import git_secrets
+
+    def slow_prepare(cmd: list[str], **kwargs: object) -> tuple[list[str], dict[str, str]]:
+        return ["/bin/sleep", "5"], dict(kwargs.get("base") or {})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_secrets.git_launcher, "prepare", slow_prepare)
+    timed_out: list[bool] = []
+    result = git_secrets._run_git(
+        ["rev-parse", "--git-dir"], cwd=str(repo), timeout=0.05, timed_out=timed_out
+    )
+    assert result is None
+    assert timed_out == [True]
+
+
+def test_a_timed_out_bare_probe_is_a_busy_hold_not_a_bare_repository(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow 3 s read under load must not be read as a bare-repository layout."""
+    from local_operator.guardrails import git_secrets
+
+    path = home / "clean"
+    path.mkdir()
+    _git(path, "init", "-q")
+    (path / "f.txt").write_text("one\n")
+    _git(path, "add", ".")
+    _git(path, "commit", "-qm", "one")
+    _git(home, "init", "-q", "--bare", "clean-origin.git")
+    _git(path, "remote", "add", "origin", str(home / "clean-origin.git"))
+    _git(path, "push", "-q", "origin", "main")
+    _git(path, "fetch", "-q", "origin")
+
+    real = git_secrets._run_git
+
+    def slow(args: object, **kwargs: object) -> object:
+        if "rev-parse" in args and "--git-dir" in args:  # type: ignore[operator]
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)  # type: ignore[union-attr]
+            return None
+        return real(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_secrets, "_run_git", slow)
+    refused = check_git_secret_leak("git push", cwd=str(path))
+    assert refused is not None
+    assert "timed out" in refused[0] and "(busy hold)" in refused[0]
+    assert "laid out as a bare repository" not in refused[0]
+
+
 def test_named_bare_repository_is_scanned_as_before(home: Path, repo: Path) -> None:
     bare = home / "mirror.git"
     _git(home, "clone", "-q", "--bare", str(repo), "mirror.git")
@@ -726,69 +777,6 @@ async def test_checkpoint_keeps_the_busy_hold_on_a_settings_read_timeout(
     assert outcome is not None and outcome.blocked
     assert outcome.rule == "pre-push-secret-leak"
     assert "(busy hold)" in outcome.text
-
-
-def _busy(monkeypatch: pytest.MonkeyPatch, *, lookups: int) -> list[int]:
-    """No answer in time to the reads of the changes, nor to the first ``lookups`` lookups.
-
-    A timeout is ``None`` without an exit code in ``failures``. Returns the lookups asked.
-    """
-    run_git = git_secrets._run_git
-    asked: list[int] = []
-
-    def run(args: Sequence[str], **kwargs: Any) -> bytes | None:
-        if args[0] in ("diff", "rev-list", "log"):
-            return None
-        if list(args) == ["rev-parse", "--git-dir"]:
-            asked.append(len(asked))
-            if len(asked) <= lookups:
-                return None
-        return run_git(args, **kwargs)
-
-    monkeypatch.setattr(git_secrets, "_run_git", run)
-    return asked
-
-
-@pytest.mark.parametrize("command", ["git commit -m x", "git push"])
-def test_a_lookup_that_timed_out_once_does_not_make_the_repository_bare(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, command: str
-) -> None:
-    asked = _busy(monkeypatch, lookups=1)
-    assert check_git_secret_leak(command, cwd=str(repo)) is None
-    assert len(asked) == 2
-
-
-@pytest.mark.parametrize("command", ["git commit -m x", "git push"])
-def test_a_lookup_that_keeps_timing_out_is_a_busy_hold(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, command: str
-) -> None:
-    asked = _busy(monkeypatch, lookups=2)
-    refused = check_git_secret_leak(command, cwd=str(repo))
-    assert refused is not None
-    assert "timed out" in refused[0] and "(busy hold)" in refused[0]
-    assert "bare" not in refused[0] and "--git-dir" not in refused[0]
-    assert len(asked) == 2
-
-
-def test_a_bare_layout_is_still_named_when_the_first_lookup_timed_out(
-    home: Path, repo: Path, marker: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    folder = _lay_out_bare(home, repo, marker)
-    explicit = ("-c", "safe.bareRepository=explicit", "-C", str(folder))
-    if _git(home, *explicit, "rev-parse", "--git-dir", check=False):
-        pytest.skip("this git does not tell named and unnamed bare repositories apart")
-    _busy(monkeypatch, lookups=1)
-    refused = check_git_secret_leak("git commit -m x", cwd=str(folder))
-    assert refused is not None
-    assert "laid out as a bare repository" in refused[0] and "(busy hold)" not in refused[0]
-
-
-def test_a_folder_without_a_repository_is_no_busy_hold(
-    home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (home / "plain").mkdir()
-    _busy(monkeypatch, lookups=2)
-    assert check_git_secret_leak("git commit -m x", cwd=str(home / "plain")) is None
 
 
 def test_inherited_variables_do_not_steer_a_read(

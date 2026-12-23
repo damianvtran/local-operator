@@ -7169,9 +7169,9 @@ class TestMatchedEvaluationHooks:
         [
             (
                 "integrity",
-                10,
+                12,
                 "integrity-gate-request-budget",
-                "Artifact integrity repair request budget reached (9 of 10 requests used)",
+                "Artifact integrity repair request budget reached (11 of 12 requests used)",
                 "integrity_gate_budget_hit",
                 "integrity_gate_requests",
             ),
@@ -7351,7 +7351,7 @@ class TestMatchedEvaluationHooks:
     @pytest.mark.parametrize(
         ("gate_kind", "expected_limit", "hit_key"),
         [
-            ("integrity", 10, "integrity_gate_budget_hit"),
+            ("integrity", 12, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
             ("skipped_verification", 5, "skipped_verification_budget_hit"),
         ],
@@ -7651,6 +7651,13 @@ class TestMatchedEvaluationHooks:
             system_blocks_provider=lambda: ["stable", "env"],
         )
         real_session.set_completion_verification("auto", strategy="deterministic")
+        # Route Step 2.35 to the preserved legacy warm-fork evidence auditor to verify
+        # backwards-compatible Gen 19B/20 telemetry forwarding alongside Gen 21B.
+        monkeypatch.setattr(
+            real_session,
+            "_contract_verification_continuation",
+            real_session._post_mutation_verify_continuation,
+        )
 
         @asynccontextmanager
         async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):

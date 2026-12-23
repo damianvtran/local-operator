@@ -5830,24 +5830,24 @@ def _wiped_slide_count(finding: Any) -> int:
 
 
 #: Default adaptive Step 2.25 request-budget ceiling for large multi-slide /
-#: multi-sheet structural repairs (tightened from 24 -> 14 in Gen 20B so
-#: template restorations batch concisely; Save-Commit Grace +2 still protects
+#: multi-sheet structural repairs (restored to 16 in Gen 21B so multi-slide
+#: template restorations never starve; Save-Commit Grace +2 still protects
 #: against commit-cliff tracebacks).
-INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 14
+INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 16
 
 
 def compute_step225_repair_budget(
     blocking_findings: Sequence[Any],
     *,
-    base_requests: int = 10,
+    base_requests: int = 12,
     max_requests: int = INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
 ) -> int:
     """Compute adaptive Step 2.25 repair request budget for structural wipes.
 
-    Keeps ``base_requests`` (10) for all normal findings (syntax errors, stale
+    Keeps ``base_requests`` (12) for all normal findings (syntax errors, stale
     caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
-    ``max_requests`` (14) only when multi-slide template wipes (3-4 slides ->
-    12, 5+ slides -> 14) or >=2 distinct blocking structural findings (14)
+    ``max_requests`` (16) only when multi-slide template wipes (3-4 slides ->
+    14, 5+ slides -> 16) or >=2 distinct blocking structural findings (16)
     require multi-step XML extraction and visual re-verification.
     """
     budget = base_requests

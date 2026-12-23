@@ -1077,6 +1077,17 @@ class TestPillar2BStep245Refinement:
 
 
 class TestPillar2CStep235PostMutationVerify:
+    @pytest.fixture(autouse=True)
+    def _route_legacy_step235(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Gen 21B replaced live Step 2.35 with ``_contract_verification_continuation``;
+        route Step 2.35 in this legacy test class to the preserved
+        ``_post_mutation_verify_continuation`` helper."""
+        monkeypatch.setattr(
+            Session,
+            "_contract_verification_continuation",
+            Session._post_mutation_verify_continuation,
+        )
+
     def test_constants_prompt_and_scoped_budget_refusal(self) -> None:
         from local_operator.harness.completion_gate import (
             POST_MUTATION_VERIFY_PURE_GUI_MIN_TOOL_CALLS,

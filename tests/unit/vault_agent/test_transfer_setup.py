@@ -299,8 +299,11 @@ async def test_prepare_denied_while_ready_here_suggests_one_dm_never_a_resend(re
     assert "recipient may not have credential transfers set up" in text
     assert "ONE plain `bridge` `dm`" in text and "lop login radient" in text
     assert "Do not resend or retry the transfer" in text
-    # Nothing left, so the Vault item route is open; it brings its own card.
-    assert "use `vault_share` if this tool offers it" in text and "confirms that on a card" in text
+    # Nothing left, so the Vault item route is open, once the person asks again.
+    assert (
+        "use `vault_share` if this tool offers it" in text
+        and "repeat the request, naming the credential and the person" in text
+    )
     assert "upstream" not in text and "Guard" not in text
     assert not any(p.endswith(("/seal", "/commit")) for p in relay.paths)
 

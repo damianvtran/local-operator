@@ -1,0 +1,533 @@
+{
+  "note": "Every answer of the Vault session routes, checked by TestVaultAS3SessionDevicesAnswers. A refusal's body is {\"error\": <text for a person>, \"code\", \"details\"}; code and details are left out when absent here. Ids, org_name and retry_after_seconds are examples.",
+  "routes": {
+    "/v1/vaults/agent/device": [
+      {
+        "when": "success",
+        "status": 200,
+        "body": {
+          "receipt": {
+            "tenant": "11111111-2222-4333-8444-555555555555",
+            "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+            "state": "active",
+            "ae": 1,
+            "row_rev": 1,
+            "tm_inc": 1,
+            "pk": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            "generation": 2,
+            "floor_serial": 1,
+            "krl_epoch": 1,
+            "authority_time": 1900000001,
+            "kid": "intake-test-1",
+            "sig": "iyhkDF1q4C_4FmsPOsvCkOnrf42WY5ZH-RtcTbeMiFlgQa9zesxvoVOOunfCeVTKS-xQsomRuR1-9l3RDMbyBA"
+          }
+        }
+      },
+      {
+        "when": "VAULT_SESSION_DEVICES_ENABLED is off",
+        "status": 404
+      },
+      {
+        "when": "no usable sign-in: bad token, or a session that is revoked, expired or someone else's",
+        "status": 401,
+        "code": "identity_required"
+      },
+      {
+        "when": "not a Local Operator session, not an active Team member, or no usable Vault plan",
+        "status": 403,
+        "code": "vault_no_access"
+      },
+      {
+        "when": "the Team requires single sign-on",
+        "status": 403,
+        "code": "sso_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org",
+          "connection_id": "conn_example",
+          "owner_backup_eligible": false
+        }
+      },
+      {
+        "when": "the Team requires MFA and the person has none",
+        "status": 403,
+        "code": "org_mfa_enrollment_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the Team requires MFA and this session has not satisfied it",
+        "status": 403,
+        "code": "org_mfa_reauth_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the single sign-on rule could not be read",
+        "status": 503,
+        "code": "enterprise_auth_unavailable"
+      },
+      {
+        "when": "the MFA rule could not be read",
+        "status": 503,
+        "code": "org_mfa_unavailable"
+      },
+      {
+        "when": "a value has the wrong form",
+        "status": 400,
+        "code": "invalid_request"
+      },
+      {
+        "when": "unknown or private field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "unknown_field"
+        }
+      },
+      {
+        "when": "repeated field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "duplicate_key"
+        }
+      },
+      {
+        "when": "not the expected JSON",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "invalid_shape"
+        }
+      },
+      {
+        "when": "body over 4 KiB",
+        "status": 413,
+        "code": "payload_too_large",
+        "details": {
+          "limit_bytes": 4096
+        }
+      },
+      {
+        "when": "too many calls",
+        "status": 429,
+        "code": "rate_limited",
+        "details": {
+          "retry_after_seconds": 7
+        }
+      },
+      {
+        "when": "temporary fault: try again",
+        "status": 503,
+        "code": "vault_unavailable"
+      },
+      {
+        "when": "no answer: repeat the call",
+        "status": 502,
+        "code": "outcome_unknown"
+      },
+      {
+        "when": "bad device signature, or a clock more than 60 s off",
+        "status": 403,
+        "code": "assertion_invalid",
+        "details": {
+          "reason": "proof_invalid"
+        }
+      },
+      {
+        "when": "this key's device was revoked",
+        "status": 409,
+        "code": "device_revoked"
+      },
+      {
+        "when": "the person already has 8 devices",
+        "status": 409,
+        "code": "endpoint_limit"
+      },
+      {
+        "when": "the Team already has 256 people in Vault",
+        "status": 409,
+        "code": "roster_full"
+      },
+      {
+        "when": "the Team or person is still being set up: try again shortly",
+        "status": 409,
+        "code": "team_not_ready"
+      },
+      {
+        "when": "the caller has no Google or Microsoft sign-in that Vault accepts",
+        "status": 422,
+        "code": "identity_unsupported"
+      }
+    ],
+    "/v1/vaults/agent/pair": [
+      {
+        "when": "success",
+        "status": 200,
+        "body": {
+          "vault_id": "vlt_2fd1a9f1dd47251e2fd594f5",
+          "created": true,
+          "peer_has_device": false,
+          "grant": {
+            "id": "vdl_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+            "ae": 1,
+            "tm_inc": 1,
+            "fingerprint": "18e1d0fe43fd1e7fed445079b2bb27d6a9bc8f575247baafe0be84d3fe3edf9f",
+            "vaults": [
+              "vlt_2fd1a9f1dd47251e2fd594f5"
+            ],
+            "write": true,
+            "max_ttl": 604800,
+            "expires_at": 1900003600
+          }
+        }
+      },
+      {
+        "when": "VAULT_SESSION_DEVICES_ENABLED is off",
+        "status": 404
+      },
+      {
+        "when": "no usable sign-in: bad token, or a session that is revoked, expired or someone else's",
+        "status": 401,
+        "code": "identity_required"
+      },
+      {
+        "when": "not a Local Operator session, not an active Team member, or no usable Vault plan",
+        "status": 403,
+        "code": "vault_no_access"
+      },
+      {
+        "when": "the Team requires single sign-on",
+        "status": 403,
+        "code": "sso_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org",
+          "connection_id": "conn_example",
+          "owner_backup_eligible": false
+        }
+      },
+      {
+        "when": "the Team requires MFA and the person has none",
+        "status": 403,
+        "code": "org_mfa_enrollment_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the Team requires MFA and this session has not satisfied it",
+        "status": 403,
+        "code": "org_mfa_reauth_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the single sign-on rule could not be read",
+        "status": 503,
+        "code": "enterprise_auth_unavailable"
+      },
+      {
+        "when": "the MFA rule could not be read",
+        "status": 503,
+        "code": "org_mfa_unavailable"
+      },
+      {
+        "when": "a value has the wrong form",
+        "status": 400,
+        "code": "invalid_request"
+      },
+      {
+        "when": "unknown or private field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "unknown_field"
+        }
+      },
+      {
+        "when": "repeated field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "duplicate_key"
+        }
+      },
+      {
+        "when": "not the expected JSON",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "invalid_shape"
+        }
+      },
+      {
+        "when": "body over 4 KiB",
+        "status": 413,
+        "code": "payload_too_large",
+        "details": {
+          "limit_bytes": 4096
+        }
+      },
+      {
+        "when": "too many calls",
+        "status": 429,
+        "code": "rate_limited",
+        "details": {
+          "retry_after_seconds": 7
+        }
+      },
+      {
+        "when": "temporary fault: try again",
+        "status": 503,
+        "code": "vault_unavailable"
+      },
+      {
+        "when": "no answer: repeat with a new grant_id",
+        "status": 502,
+        "code": "outcome_unknown"
+      },
+      {
+        "when": "bad device signature, unknown device, or a clock more than 60 s off",
+        "status": 403,
+        "code": "assertion_invalid",
+        "details": {
+          "reason": "proof_invalid"
+        }
+      },
+      {
+        "when": "this device was revoked",
+        "status": 409,
+        "code": "device_revoked"
+      },
+      {
+        "when": "this device is paused in Console",
+        "status": 409,
+        "code": "endpoint_paused"
+      },
+      {
+        "when": "the device belongs to an earlier membership: enrol the same key once, then retry with a new grant_id",
+        "status": 409,
+        "code": "device_stale"
+      },
+      {
+        "when": "grant_id was already used",
+        "status": 409,
+        "code": "op_conflict"
+      },
+      {
+        "when": "no usable vault for these two people",
+        "status": 409,
+        "code": "pair_unavailable"
+      },
+      {
+        "when": "the Team already has 256 people in Vault",
+        "status": 409,
+        "code": "roster_full"
+      },
+      {
+        "when": "the other person has no Google or Microsoft sign-in that Vault accepts",
+        "status": 422,
+        "code": "peer_identity_unsupported"
+      },
+      {
+        "when": "the other person is not an active Team member",
+        "status": 422,
+        "code": "peer_not_in_team"
+      },
+      {
+        "when": "the Team or person is still being set up: try again shortly",
+        "status": 409,
+        "code": "team_not_ready"
+      },
+      {
+        "when": "the caller has no Google or Microsoft sign-in that Vault accepts",
+        "status": 422,
+        "code": "identity_unsupported"
+      }
+    ],
+    "/v1/vaults/agent/device/revoke": [
+      {
+        "when": "success",
+        "status": 200,
+        "body": {
+          "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+          "state": "revoked",
+          "signed_out": true
+        }
+      },
+      {
+        "when": "VAULT_SESSION_DEVICES_ENABLED is off",
+        "status": 404
+      },
+      {
+        "when": "no usable sign-in: bad token, or a session that is revoked, expired or someone else's",
+        "status": 401,
+        "code": "identity_required"
+      },
+      {
+        "when": "not a Local Operator session, not an active Team member, or no usable Vault plan",
+        "status": 403,
+        "code": "vault_no_access"
+      },
+      {
+        "when": "the Team requires single sign-on",
+        "status": 403,
+        "code": "sso_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org",
+          "connection_id": "conn_example",
+          "owner_backup_eligible": false
+        }
+      },
+      {
+        "when": "the Team requires MFA and the person has none",
+        "status": 403,
+        "code": "org_mfa_enrollment_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the Team requires MFA and this session has not satisfied it",
+        "status": 403,
+        "code": "org_mfa_reauth_required",
+        "details": {
+          "tenant_id": "11111111-2222-4333-8444-555555555555",
+          "org_name": "Example Org"
+        }
+      },
+      {
+        "when": "the single sign-on rule could not be read",
+        "status": 503,
+        "code": "enterprise_auth_unavailable"
+      },
+      {
+        "when": "the MFA rule could not be read",
+        "status": 503,
+        "code": "org_mfa_unavailable"
+      },
+      {
+        "when": "a value has the wrong form",
+        "status": 400,
+        "code": "invalid_request"
+      },
+      {
+        "when": "unknown or private field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "unknown_field"
+        }
+      },
+      {
+        "when": "repeated field",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "duplicate_key"
+        }
+      },
+      {
+        "when": "not the expected JSON",
+        "status": 400,
+        "code": "invalid_request",
+        "details": {
+          "field": "body",
+          "rule": "invalid_shape"
+        }
+      },
+      {
+        "when": "body over 4 KiB",
+        "status": 413,
+        "code": "payload_too_large",
+        "details": {
+          "limit_bytes": 4096
+        }
+      },
+      {
+        "when": "too many calls",
+        "status": 429,
+        "code": "rate_limited",
+        "details": {
+          "retry_after_seconds": 7
+        }
+      },
+      {
+        "when": "temporary fault: try again",
+        "status": 503,
+        "code": "vault_unavailable"
+      },
+      {
+        "when": "no record of the device, and confirm_sign_out not sent: nothing changed",
+        "status": 404,
+        "code": "not_found",
+        "details": {
+          "reason": "device_not_recorded",
+          "signed_out": false
+        }
+      },
+      {
+        "when": "confirm_sign_out sent, but the device is not the caller's",
+        "status": 404,
+        "code": "not_found",
+        "details": {
+          "signed_out": true
+        }
+      },
+      {
+        "when": "the sign-out failed: still signed in, no device revoked, try again",
+        "status": 503,
+        "code": "vault_unavailable",
+        "details": {
+          "signed_out": false
+        }
+      },
+      {
+        "when": "signed out, but a device was not revoked: sign in and repeat",
+        "status": 503,
+        "code": "vault_unavailable",
+        "details": {
+          "signed_out": true
+        }
+      },
+      {
+        "when": "signed out, revocation not confirmed: sign in and repeat",
+        "status": 502,
+        "code": "outcome_unknown",
+        "details": {
+          "signed_out": true
+        }
+      },
+      {
+        "when": "the Team or person is still being set up: try again shortly",
+        "status": 409,
+        "code": "team_not_ready"
+      },
+      {
+        "when": "the caller has no Google or Microsoft sign-in that Vault accepts",
+        "status": 422,
+        "code": "identity_unsupported"
+      }
+    ]
+  }
+}

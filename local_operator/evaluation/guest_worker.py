@@ -1274,6 +1274,7 @@ def _resolve_guest_worker_terminal_outcome(
     warm_verify_stopped_at_budget: bool,
     warm_audit_stopped_at_budget: bool,
     post_mutation_verify_stopped_at_budget: bool = False,
+    contract_verify_stopped_at_budget: bool = False,
 ) -> tuple[str, str, str | None]:
     """Resolve terminal ``(status, terminal_reason, error_diagnostic)`` for a run.
 
@@ -1311,6 +1312,8 @@ def _resolve_guest_worker_terminal_outcome(
         budget_reason = "visual-gate-request-budget"
     elif post_mutation_verify_stopped_at_budget:
         budget_reason = "post-mutation-verify-request-budget"
+    elif contract_verify_stopped_at_budget:
+        budget_reason = "contract-verify-request-budget"
     elif skipped_verification_stopped_at_budget:
         budget_reason = "skipped-verification-request-budget"
     elif warm_verify_stopped_at_budget:
@@ -2340,6 +2343,7 @@ async def run_guest_worker(
             integrity_gate_stopped_at_budget = False
             visual_gate_stopped_at_budget = False
             post_mutation_verify_stopped_at_budget = False
+            contract_verify_stopped_at_budget = False
             skipped_verification_stopped_at_budget = False
             warm_verify_stopped_at_budget = False
             warm_audit_stopped_at_budget = False
@@ -2702,6 +2706,10 @@ async def run_guest_worker(
                         visual_gate_stopped_at_budget = True
                     if core_cv_telemetry.get("post_mutation_verify_budget_hit"):
                         post_mutation_verify_stopped_at_budget = True
+                    if core_cv_telemetry.get("contract_repair_budget_hit") or bool(
+                        getattr(session, "_contract_recheck_budget_hit", False)
+                    ):
+                        contract_verify_stopped_at_budget = True
                     if core_cv_telemetry.get("skipped_verification_budget_hit"):
                         skipped_verification_stopped_at_budget = True
                     if core_cv_telemetry.get("warm_verify_budget_hit"):
@@ -2775,6 +2783,7 @@ async def run_guest_worker(
             integrity_gate_stopped_at_budget=integrity_gate_stopped_at_budget,
             visual_gate_stopped_at_budget=visual_gate_stopped_at_budget,
             post_mutation_verify_stopped_at_budget=post_mutation_verify_stopped_at_budget,
+            contract_verify_stopped_at_budget=contract_verify_stopped_at_budget,
             skipped_verification_stopped_at_budget=skipped_verification_stopped_at_budget,
             warm_verify_stopped_at_budget=warm_verify_stopped_at_budget,
             warm_audit_stopped_at_budget=warm_audit_stopped_at_budget,
@@ -3160,6 +3169,118 @@ async def run_guest_worker(
             core_evidence_audit_nudge_sent = bool(
                 core_cv_telemetry.get("evidence_audit_nudge_sent", False)
             )
+            core_contract_verifier_ran = bool(core_cv_telemetry.get("contract_verifier_ran", False))
+            raw_cv_verdict = core_cv_telemetry.get("contract_verifier_verdict")
+            core_contract_verifier_verdict = (
+                str(raw_cv_verdict)
+                if isinstance(raw_cv_verdict, str) and raw_cv_verdict.strip()
+                else None
+            )
+            raw_cv_outcome = core_cv_telemetry.get("contract_verifier_outcome")
+            core_contract_verifier_outcome = (
+                str(raw_cv_outcome)
+                if isinstance(raw_cv_outcome, str) and raw_cv_outcome.strip()
+                else None
+            )
+            raw_cv_defects = core_cv_telemetry.get("contract_verifier_defect_count", 0)
+            core_contract_verifier_defect_count = (
+                int(raw_cv_defects)
+                if isinstance(raw_cv_defects, int) and not isinstance(raw_cv_defects, bool)
+                else 0
+            )
+            raw_cv_reqs = core_cv_telemetry.get("contract_verifier_requests", 0)
+            core_contract_verifier_requests = (
+                int(raw_cv_reqs)
+                if isinstance(raw_cv_reqs, int) and not isinstance(raw_cv_reqs, bool)
+                else 0
+            )
+            raw_cv_cost = core_cv_telemetry.get("contract_verifier_cost_usd", 0.0)
+            core_contract_verifier_cost_usd = (
+                float(raw_cv_cost)
+                if isinstance(raw_cv_cost, (int, float))
+                and not isinstance(raw_cv_cost, bool)
+                and math.isfinite(raw_cv_cost)
+                else 0.0
+            )
+            raw_cv_sandbox = core_cv_telemetry.get("contract_verifier_sandbox_mode")
+            core_contract_verifier_sandbox_mode = (
+                str(raw_cv_sandbox)
+                if isinstance(raw_cv_sandbox, str) and raw_cv_sandbox.strip()
+                else None
+            )
+            core_contract_verifier_script_written = bool(
+                core_cv_telemetry.get("contract_verifier_script_written", False)
+            )
+            core_visual_inspector_ran = bool(core_cv_telemetry.get("visual_inspector_ran", False))
+            raw_vi_verdict = core_cv_telemetry.get("visual_inspector_verdict")
+            core_visual_inspector_verdict = (
+                str(raw_vi_verdict)
+                if isinstance(raw_vi_verdict, str) and raw_vi_verdict.strip()
+                else None
+            )
+            raw_vi_outcome = core_cv_telemetry.get("visual_inspector_outcome")
+            core_visual_inspector_outcome = (
+                str(raw_vi_outcome)
+                if isinstance(raw_vi_outcome, str) and raw_vi_outcome.strip()
+                else None
+            )
+            raw_vi_defects = core_cv_telemetry.get("visual_inspector_defect_count", 0)
+            core_visual_inspector_defect_count = (
+                int(raw_vi_defects)
+                if isinstance(raw_vi_defects, int) and not isinstance(raw_vi_defects, bool)
+                else 0
+            )
+            raw_vi_crops = core_cv_telemetry.get("visual_inspector_crops_attached", 0)
+            core_visual_inspector_crops_attached = (
+                int(raw_vi_crops)
+                if isinstance(raw_vi_crops, int) and not isinstance(raw_vi_crops, bool)
+                else 0
+            )
+            raw_vi_reqs = core_cv_telemetry.get("visual_inspector_requests", 0)
+            core_visual_inspector_requests = (
+                int(raw_vi_reqs)
+                if isinstance(raw_vi_reqs, int) and not isinstance(raw_vi_reqs, bool)
+                else 0
+            )
+            raw_vi_cost = core_cv_telemetry.get("visual_inspector_cost_usd", 0.0)
+            core_visual_inspector_cost_usd = (
+                float(raw_vi_cost)
+                if isinstance(raw_vi_cost, (int, float))
+                and not isinstance(raw_vi_cost, bool)
+                and math.isfinite(raw_vi_cost)
+                else 0.0
+            )
+            core_contract_repair_triggered = bool(
+                core_cv_telemetry.get("contract_repair_triggered", False)
+            )
+            raw_cr_reqs = core_cv_telemetry.get("contract_repair_requests", 0)
+            core_contract_repair_requests = (
+                int(raw_cr_reqs)
+                if isinstance(raw_cr_reqs, int) and not isinstance(raw_cr_reqs, bool)
+                else 0
+            )
+            core_contract_repair_budget_hit = bool(
+                core_cv_telemetry.get("contract_repair_budget_hit", False)
+            )
+            core_contract_repair_edited = bool(
+                core_cv_telemetry.get("contract_repair_edited", False)
+            )
+            core_deterministic_recheck_ran = bool(
+                core_cv_telemetry.get("deterministic_recheck_ran", False)
+            )
+            raw_dr_passed = core_cv_telemetry.get("deterministic_recheck_passed")
+            core_deterministic_recheck_passed = (
+                raw_dr_passed if isinstance(raw_dr_passed, bool) else None
+            )
+            core_deterministic_recheck_followup_triggered = bool(
+                core_cv_telemetry.get("deterministic_recheck_followup_triggered", False)
+            )
+            raw_dr_reqs = core_cv_telemetry.get("deterministic_recheck_followup_requests", 0)
+            core_deterministic_recheck_followup_requests = (
+                int(raw_dr_reqs)
+                if isinstance(raw_dr_reqs, int) and not isinstance(raw_dr_reqs, bool)
+                else 0
+            )
             core_skipped_verification_triggered = bool(
                 core_cv_telemetry.get("skipped_verification_triggered", False)
             )
@@ -3294,6 +3415,33 @@ async def run_guest_worker(
                 "evidence_audit_cache_read_share": core_evidence_audit_cache_read_share,
                 "evidence_audit_cost_usd": core_evidence_audit_cost_usd,
                 "evidence_audit_nudge_sent": core_evidence_audit_nudge_sent,
+                "contract_verifier_ran": core_contract_verifier_ran,
+                "contract_verifier_verdict": core_contract_verifier_verdict,
+                "contract_verifier_outcome": core_contract_verifier_outcome,
+                "contract_verifier_defect_count": core_contract_verifier_defect_count,
+                "contract_verifier_requests": core_contract_verifier_requests,
+                "contract_verifier_cost_usd": core_contract_verifier_cost_usd,
+                "contract_verifier_sandbox_mode": core_contract_verifier_sandbox_mode,
+                "contract_verifier_script_written": core_contract_verifier_script_written,
+                "visual_inspector_ran": core_visual_inspector_ran,
+                "visual_inspector_verdict": core_visual_inspector_verdict,
+                "visual_inspector_outcome": core_visual_inspector_outcome,
+                "visual_inspector_defect_count": core_visual_inspector_defect_count,
+                "visual_inspector_crops_attached": core_visual_inspector_crops_attached,
+                "visual_inspector_requests": core_visual_inspector_requests,
+                "visual_inspector_cost_usd": core_visual_inspector_cost_usd,
+                "contract_repair_triggered": core_contract_repair_triggered,
+                "contract_repair_requests": core_contract_repair_requests,
+                "contract_repair_budget_hit": core_contract_repair_budget_hit,
+                "contract_repair_edited": core_contract_repair_edited,
+                "deterministic_recheck_ran": core_deterministic_recheck_ran,
+                "deterministic_recheck_passed": core_deterministic_recheck_passed,
+                "deterministic_recheck_followup_triggered": (
+                    core_deterministic_recheck_followup_triggered
+                ),
+                "deterministic_recheck_followup_requests": (
+                    core_deterministic_recheck_followup_requests
+                ),
                 "skipped_verification_triggered": core_skipped_verification_triggered,
                 "skipped_verification_snippets": core_skipped_verification_snippets,
                 "skipped_verification_requests": core_skipped_verification_requests,

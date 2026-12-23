@@ -1307,7 +1307,14 @@ class TrustAnchor:
         expected_tenant: str | None = None,
         config_dir: Path | None = None,
         now: float | None = None,
+        session_setup: bool = False,
     ) -> VerifiedEndpointReceipt:
+        """Verify a device's signed state.
+
+        ``session_setup`` is the receipt of ``POST /vaults/agent/device``: the same fields,
+        signed by the ``intake-receipt`` key under its own domain. The caller says which
+        one it asked for; the answer never chooses its own key or domain.
+        """
         tenant = _parse_str(raw, "tenant")
         eid = _parse_str(raw, "eid")
         if not wire.ENDPOINT_ID_V2_RE.fullmatch(eid):
@@ -1336,7 +1343,7 @@ class TrustAnchor:
         kid = _parse_str(raw, "kid")
         sig = _parse_b64u(raw, "sig", expected_len=64)
 
-        cert = bootstrap.cert_for("endpoint-receipt", kid)
+        cert = bootstrap.cert_for("intake-receipt" if session_setup else "endpoint-receipt", kid)
         bootstrap.check_valid_at(now, cert=cert)
         msg = wire.endpoint_receipt_sig_message(
             tenant=tenant,
@@ -1351,6 +1358,7 @@ class TrustAnchor:
             krl_epoch=krl_epoch,
             authority_time=authority_time,
             kid=kid,
+            domain=wire.DEVICE_RECEIPT_DOMAIN if session_setup else wire.ENDPOINT_RECEIPT_DOMAIN,
         )
         if not crypto.verify_ed25519_strict(cert.pk_bytes, msg, sig):
             raise TrustError("trust_invalid_signature", "endpoint_receipt signature invalid.")
