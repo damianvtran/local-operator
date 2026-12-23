@@ -517,6 +517,18 @@ class Runtime:
         await self.viewer.prompt(text)
         assert await asyncio.to_thread(self.state.idle.wait, 90)
 
+    async def turn_closed(self) -> None:
+        """Wait until a kill can no longer cut the turn off.
+
+        The turn journal closes last, after the viewer and the transcript have the
+        end. A kill before that is reported as a cut-off for any turn, queued
+        command or not, so it would add an incident these cases are not about.
+        """
+        await _settled(lambda: not self.viewer.frontend_state.streaming)
+        await _settled(
+            lambda: (registry.read_turn_journal(self.directory) or {}).get("open") is False
+        )
+
     async def stop(self) -> None:
         """SIGKILL: no exit path runs."""
         if self.child is not None and self.child.poll() is None:
@@ -562,7 +574,7 @@ async def test_a_killed_runtime_reports_the_queued_command_once(rig: Started) ->
         print(wire)
         assert wire.count("[session incident]") == 1 and "cut-off" in wire
         assert "then it may not have run" in wire and str(state.marker) in wire
-        await _settled(lambda: not runtime.viewer.frontend_state.streaming)
+        await runtime.turn_closed()
         await runtime.stop()
 
         again = await _successor_boot(runtime.directory)
@@ -612,13 +624,8 @@ async def test_a_command_that_finished_is_never_reported_as_lost(rig: Started) -
         assert runtime.viewer.frontend_state.streaming and not state.marker.exists()
         state.release()
         await _settled(state.marker.exists)
-        await _settled(lambda: not runtime.viewer.frontend_state.streaming)
+        await runtime.turn_closed()
         assert "payload-output" in state.wires[-1]
-        # The turn journal closes last. A kill before that is reported as a cut-off
-        # for any turn, queued command or not, so it is not what this case is about.
-        await _settled(
-            lambda: (registry.read_turn_journal(runtime.directory) or {}).get("open") is False
-        )
         await runtime.stop()
 
         await runtime.start()
@@ -626,6 +633,35 @@ async def test_a_command_that_finished_is_never_reported_as_lost(rig: Started) -
         await _settled(lambda: "what happened?" in state.wires[-1])
         assert runtime.incidents() == 0
         assert state.marker.read_text() == "payload\n"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_any_number_of_messages_typed_during_the_wait_reach_the_model(rig: Started) -> None:
+    """More than the loop's limit of 8, one at a time and then all at once."""
+    state, _ = rig
+    runtime = Runtime(state)
+    one_by_one = [f"typed-{n}-alone" for n in range(12)]
+    at_once = [f"typed-{n}-burst" for n in range(12)]
+    try:
+        await runtime.start()
+        await runtime.say("QUEUE_FIXTURE")
+        for text in one_by_one:
+            await runtime.viewer.prompt(text)
+            await _settled(lambda: text in state.wires[-1], 10)
+        for text in at_once:
+            await runtime.viewer.prompt(text)
+        await _settled(lambda: all(text in state.wires[-1] for text in at_once), 20)
+        assert all(text in state.wires[-1] for text in one_by_one)
+        await asyncio.sleep(1)
+        assert runtime.viewer.frontend_state.streaming and not state.marker.exists()
+
+        state.release()
+        await runtime.turn_closed()
+        assert "payload-output" in state.wires[-1] and runtime.incidents() == 0
+        assert state.marker.read_text() == "payload\n"
+        assert "kept being asked" not in (runtime.directory / "transcript.jsonl").read_text()
     finally:
         await runtime.stop()
 

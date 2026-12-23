@@ -7377,6 +7377,28 @@ async def test_reentries_without_work_still_stop_at_the_same_limit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["steering", "aside"])
+async def test_a_message_that_ends_an_idle_wait_is_not_a_runaway(source: str) -> None:
+    """A turn held open for an hour takes any number of messages, but the limit is
+    whole again once the waiting is over (PR #5654 round 4, M6)."""
+    waits = 20
+    producers = YieldProducers([(source, "")] * (waits + 12))
+    yields = 0
+
+    async def held() -> str | None:
+        nonlocal yields
+        yields += 1
+        return "waited" if yields <= waits else None
+
+    end = await producers.run(on_before_yield=held)
+
+    limit = LoopConfig.model_fields["max_paused_turn_continuations"].default
+    assert (end.cut_off_cause, end.aborted) == ("continuation-limit", True)
+    assert producers.delivered() == producers.sent[: waits + limit]
+    assert len(producers.sent) == waits + limit + 1
+
+
+@pytest.mark.asyncio
 async def test_one_producers_work_does_not_hide_anothers_runaway() -> None:
     """Asides that kept the run working buy a runaway follow-up nothing extra,
     and re-entering in between does not reset the other producer's count."""

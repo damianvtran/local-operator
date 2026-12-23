@@ -256,6 +256,7 @@ from local_operator.harness.types import (
     TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
+    YieldOutcome,
     invoke_tool_gate,
 )
 from local_operator.harness.wake import (
@@ -43392,11 +43393,13 @@ class Session:
             )
         ]
 
-    async def _wait_for_held_jobs(self) -> bool:
+    async def _wait_for_held_jobs(self) -> YieldOutcome:
         """Keep this turn open while a command it queued has not finished.
 
-        True means a graceful stop ended the wait with a command still owed: the
-        loop then ends the turn as cut off, not as a finished answer.
+        ``"cut"`` means a graceful stop ended the wait with a command still owed:
+        the loop then ends the turn as cut off, not as a finished answer.
+        ``"waited"`` means the turn really sat idle, so what ended the wait does
+        not count towards the limit on re-entries without work.
 
         In EVERY session. A dispose cancels every job, so a heavy command told
         "it starts by itself" never ran, behind an answer that read as a success
@@ -43414,6 +43417,7 @@ class Session:
         follows this hook.
         """
         held: set[str] = set()
+        idled: YieldOutcome = None
         while self.jobs.turn_holds():
             held.update(self.jobs.turn_holds())
             for job_id in self.jobs.turn_holds():
@@ -43427,9 +43431,9 @@ class Session:
                     self._deferred_job_results[job_id] = (job, "", message)
                     self.jobs.release_turn_hold(job_id)
             if not self.jobs.turn_holds():
-                return False
+                return idled
             if self._graceful_cancel_requested:
-                return True
+                return "cut"
             signal = self._signal
             if (
                 self._disposed
@@ -43439,9 +43443,10 @@ class Session:
                 # A subagent that finished must not wait out someone's build.
                 or self._deferred_job_results.keys() - held
             ):
-                return False
+                return idled
             await asyncio.sleep(_HELD_JOB_POLL_S)
-        return False
+            idled = "waited"
+        return idled
 
     def take_unrun_commands(self) -> list[str]:
         """What this ending session queued and will now cancel, one line each.
