@@ -68,6 +68,11 @@ OP_STATUS_REQ_DOMAIN = "radient-vault-op-status-req-v2.1"
 OP_STATUS_RESP_DOMAIN = "radient-vault-op-status-v2.1"
 
 ENDPOINT_RECEIPT_DOMAIN = "radient-vault-endpoint-receipt-v2.1"
+#: Vault session setup v1 (VAULT-SESSION-SETUP-V1.md §3). The receipt has the endpoint
+#: receipt's fields under its own domain, so neither can be used as the other.
+DEVICE_ENROL_DOMAIN = "radient-vault-device-enrol-v1"
+PAIR_OPEN_DOMAIN = "radient-vault-pair-open-v1"
+DEVICE_RECEIPT_DOMAIN = "radient-vault-device-receipt-v1"
 INTAKE_RECEIPT_DOMAIN = "radient-vault-intake-receipt-v2.1"
 
 CERT_BODY_DOMAIN = "radient-vault-cert-v2.1"
@@ -1147,9 +1152,10 @@ def endpoint_receipt_sig_message(
     krl_epoch: int,
     authority_time: int,
     kid: str,
+    domain: str = ENDPOINT_RECEIPT_DOMAIN,
 ) -> bytes:
     return (
-        s(ENDPOINT_RECEIPT_DOMAIN)
+        s(domain)
         + s(tenant)
         + s(eid)
         + s(state)
@@ -1162,6 +1168,45 @@ def endpoint_receipt_sig_message(
         + n(krl_epoch)
         + n(authority_time)
         + s(kid)
+    )
+
+
+def device_enrol_sig_message(
+    *, tenant: str, account_id: str, pk32: bytes, label: str, ts_unix: int
+) -> bytes:
+    """What the device key signs to add itself to its owner's Team."""
+
+    return (
+        s(DEVICE_ENROL_DOMAIN)
+        + s(tenant)
+        + s(account_id)
+        + y(_check_len(pk32, 32, "pk32"))
+        + s(label)
+        + n(ts_unix)
+    )
+
+
+def pair_open_sig_message(
+    *,
+    tenant: str,
+    eid: str,
+    grant_id: str,
+    peer_account_id: str,
+    vault_id: str,
+    write: bool,
+    ts_unix: int,
+) -> bytes:
+    """What the device key signs to open a two-person vault. Empty strings are signed too."""
+
+    return (
+        s(PAIR_OPEN_DOMAIN)
+        + s(tenant)
+        + s(eid)
+        + s(grant_id)
+        + s(peer_account_id)
+        + s(vault_id)
+        + b(write)
+        + n(ts_unix)
     )
 
 

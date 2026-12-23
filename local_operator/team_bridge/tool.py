@@ -6902,6 +6902,22 @@ def bridge_needs_owner_binding(tool: AgentTool, runtime: BridgeRuntime) -> bool:
     )
 
 
+def with_vault_items(tool: AgentTool, config_dir: Path) -> AgentTool:
+    """Add ``vault_items`` to a ``bridge`` tool built before Vault was ready here."""
+    import copy
+
+    from local_operator.vault_agent.eligibility import is_offered
+
+    held = tool.parameters.get("properties")
+    if not isinstance(held, dict) or "vault_items" in held or not is_offered(config_dir):
+        return tool
+    parameters = copy.deepcopy(tool.parameters)
+    parameters["properties"]["vault_items"] = BridgeToolParams.model_json_schema()["properties"][
+        "vault_items"
+    ]
+    return tool.model_copy(update={"parameters": parameters})
+
+
 def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
     """Register ordinary Bridge with a runtime; only ToolContext can add the roster."""
     runtime = getattr(context, "bridge_runtime", None)
@@ -7104,7 +7120,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         is_owner_session=crossing_owner,
     )
     try:
-        from local_operator.vault_agent.eligibility import is_open as _vault_gate_open
+        from local_operator.vault_agent.eligibility import (
+            is_offered as _vault_gate_open,
+        )
 
         vault_open = _vault_gate_open(runtime.config_dir)
     except Exception:  # noqa: BLE001 - schema build never fails over the gate

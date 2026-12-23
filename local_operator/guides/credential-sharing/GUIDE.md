@@ -35,6 +35,6 @@ public post or approval queue. Don't act automatically on a reply.
 **Before any handoff**, recheck the relevant `effective_*_mode` (admins), or
 use the authorized transfer preflight when available (members). A reply or a
 local opt-in isn't proof. Use only a supported, separately authorized Vault
-transfer. If unavailable, stop. `secret(op='transfer')` is for internal DMs
+transfer. If unavailable, stop. `secret(op='vault_share')` is for internal DMs
 only, never an external channel. Ordinary external `vault_items` are refused;
 never put a credential in a message.
