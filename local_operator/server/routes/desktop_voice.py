@@ -1022,11 +1022,12 @@ class _CaptureAuthority:
 
 
 def _live_fallback_stt_only(capture: _CaptureAuthority) -> AudioPath:
-    """Resolve the pinned STT rung for live Voice Lock fallback paths.
+    """Resolve the pinned STT rung for live Voice Lock and Computer voiceprint Stage A paths.
 
     Preserves an explicit ``speech.provider`` choice (V17). When unset, pins to
-    ``AudioPath.PROVIDER_STT_RADIENT`` because ``/v1/desktop/voice/live`` is
-    already an authenticated Radient Voice Lock Live stream billing Radient OAuth.
+    ``AudioPath.PROVIDER_STT_RADIENT`` because both ``/v1/desktop/voice/live``
+    and Computer sessions with ``stt.voice_lock.mode == "voiceprint"`` are
+    already enrolled on and authenticated against Radient OAuth.
     """
     if capture.provider is not None:
         return speech_provider.PINNED_STT[capture.provider]
@@ -1330,13 +1331,16 @@ async def voice_utterance(
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
-        # Pinned live -> Stage A handoffs (require_voiceprint == "true" with
-        # active voiceprint lock, verified against _LIVE_FALLBACK_ATTR above)
-        # default to Radient STT when speech.provider is unset because the live
-        # stream already bills Radient.
+        # Computer sessions with Voice Lock (voiceprint) enabled are already
+        # enrolled on Radient, so Stage A fail-open paths (which intentionally
+        # clear require_voiceprint) and pinned live -> Stage A handoffs
+        # (require_voiceprint == "true" with active voiceprint lock) default to
+        # Radient STT when speech.provider is unset instead of failing with 409
+        # voice_provider_unset, while plain chat sessions and voice_lock.mode ==
+        # "off" sessions still strictly require an explicit speech.provider (V17).
         assert capture is not None
         if capture.provider is None and not (
-            require_voiceprint == "true" and capture.policy.is_voiceprint
+            capture.policy.is_voiceprint and (capture.computer or require_voiceprint == "true")
         ):
             raise _refuse(409, "voice_provider_unset", _wv.provider_unset())
         transcription = await _transcribe(

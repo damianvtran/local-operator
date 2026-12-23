@@ -1886,3 +1886,117 @@ def test_live_handoff_refuses_provider_unset_when_voice_lock_is_off(
     assert refused.json()["detail"]["code"] == "voice_provider_unset"
     assert called is False
     assert live.pool.remote.admissions == []
+
+
+def test_computer_voiceprint_stage_a_fail_open_defaults_to_radient_when_provider_unset(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Computer session with voiceprint lock and unset speech.provider succeeds on
+    Stage A POST /v1/desktop/voice/utterance WITHOUT require_voiceprint='true',
+    using AudioPath.PROVIDER_STT_RADIENT and voice_lock.is_voiceprint=True."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt.cascade import AudioPath, SttOutcome
+    from local_operator.stt.voice_lock import SpeakerIsolationResult
+    from local_operator.voice import provider as speech_provider
+
+    _computer(live)
+    assert speech_provider.configured_provider(live.root) is None
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path
+        calls.append(dict(kwargs))
+        return SttOutcome(
+            text="Open Slack.",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            speaker_isolation=SpeakerIsolationResult(
+                applied=True, mode="voiceprint", outcome="matched"
+            ),
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    resp = live.client.post(
+        "/v1/desktop/voice/utterance",
+        headers=AUTH,
+        data={"session_id": SESSION_A, "request_id": str(uuid.uuid4())},
+        files={"file": ("computer-stage-a.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(calls) == 1
+    assert calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert calls[0]["voice_lock"].is_voiceprint is True
+    assert [row["text"] for row in live.pool.remote.admissions] == ["Open Slack."]
+
+
+def test_computer_stage_a_refuses_provider_unset_when_voice_lock_is_off(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Computer session with speech.provider=None and voice_lock.mode='off' still
+    refuses Stage A POST /v1/desktop/voice/utterance with 409 voice_provider_unset."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.voice import provider as speech_provider
+
+    _computer(live)
+    assert speech_provider.configured_provider(live.root) is None
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.mode"], "off"
+    )
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    called = False
+
+    async def forbid_stt(path: Path, **kwargs: Any) -> Any:
+        nonlocal called
+        del path, kwargs
+        called = True
+        raise AssertionError("STT must not run when provider is unset and voice_lock is off")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", forbid_stt)
+
+    resp = live.client.post(
+        "/v1/desktop/voice/utterance",
+        headers=AUTH,
+        data={"session_id": SESSION_A, "request_id": str(uuid.uuid4())},
+        files={"file": ("computer-off.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "voice_provider_unset"
+    assert called is False
+    assert live.pool.remote.admissions == []
+
+
+def test_non_computer_voiceprint_stage_a_still_refuses_provider_unset(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-computer session with speech.provider=None and voice_lock.mode='voiceprint'
+    still refuses plain Stage A POST /v1/desktop/voice/utterance with 409 voice_provider_unset."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.voice import provider as speech_provider
+
+    assert speech_provider.configured_provider(live.root) is None
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    called = False
+
+    async def forbid_stt(path: Path, **kwargs: Any) -> Any:
+        nonlocal called
+        del path, kwargs
+        called = True
+        raise AssertionError("STT must not run for plain non-computer Stage A with provider unset")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", forbid_stt)
+
+    resp = live.client.post(
+        "/v1/desktop/voice/utterance",
+        headers=AUTH,
+        data={"session_id": SESSION_A, "request_id": str(uuid.uuid4())},
+        files={"file": ("chat-voiceprint.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "voice_provider_unset"
+    assert called is False
+    assert live.pool.remote.admissions == []
