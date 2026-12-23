@@ -817,7 +817,8 @@ async def test_plain_own_checkout_holds_unverified_payload(
     if payload == "tracked-deletion":
         assert "tracked deletions remain; plain Git refuses a dirty checkout" in text
         assert "Do not ask for approval or re-issue the plain removal" in text
-        assert "read-only `preview_tool_call` to assess a separate" in text
+        assert "read-only `preview_tool_call` Python check" in text
+        assert "on a separate" in text
         assert "A preview is not authority to execute or to lift this refusal" in text
         assert "identical call before asking" not in text
         assert "tracked deletions remain" in judge.prompts[0]
