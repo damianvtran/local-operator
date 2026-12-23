@@ -635,6 +635,7 @@ def test_run_first_and_a_moved_job_start_before_earlier_waiters(
         out, err = full.communicate(timeout=60)
         assert full.returncode == heavy_cli.EXIT_TIMED_OUT, out + err
         assert "prod is down" in out and "same incident" in out
+        assert f"{heavy_lease.FIRST_MAX} jobs are already first" in out
 
         shown = io.StringIO()
         assert heavy_cli.status_command(out=shown) == 0
@@ -660,5 +661,5 @@ def test_going_first_needs_a_reason(env: dict[str, str], args: tuple[str, ...]) 
     proc = _lop(env, *args)
     _, err = proc.communicate(timeout=60)
     assert proc.returncode == 2
-    assert "stated reason" in err
+    assert "the reason is blank" in err
     assert heavy_audit.tail(heavy_lease.lease_dir(), 5) == []

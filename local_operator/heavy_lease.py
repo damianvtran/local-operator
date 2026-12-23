@@ -3005,8 +3005,15 @@ class Ticket:
             return ""
 
     def note(self, **fields: Any) -> None:
-        """Add ``fields`` to what the ticket tells others; best effort."""
-        _note_ticket(self.locate(), fields)
+        """Add ``fields`` to what the ticket tells others; best effort.
+
+        Under :func:`put_first`'s lock, because it writes the same file: two writers
+        at once left invalid JSON, which reads as an older build's ticket. Blocks
+        for as long as that lock does.
+        """
+        with _first_lock(self.path.parent.parent) as alone:
+            if alone:
+                _note_ticket(self.locate(), fields)
 
     def touch(self) -> None:
         """Refresh the heartbeat (:data:`_TICKET_STALE_SECONDS`), at most every few seconds."""
@@ -3100,16 +3107,16 @@ def join_line(directory: Path, *, small: bool = False, **info: Any) -> Ticket | 
     return Ticket(line / name, fd)
 
 
-def waiting_line(directory: Path) -> list[Waiting]:
-    """Everyone still waiting, in the order they will start; removes dead waiters' files.
+def _look(directory: Path, gone: set[str]) -> list[Waiting] | None:
+    """One pass over the tickets in name order; None when it must be repeated.
 
-    Jobs put first, then the others, each by arrival. The one exception keeps the
-    line fair: once :data:`FIRST_MAX` first jobs have started past the longest
-    waiting ordinary job, that one is next.
+    A listed ticket that is no longer there may have been moved by
+    :func:`put_first`. Leaving it out would let the job behind it start, so its name
+    goes into ``gone`` and the caller lists again.
     """
+    assert fcntl is not None
     line: list[Waiting] = []
-    if fcntl is None:
-        return line
+    missed = len(gone)
     try:
         names = sorted(os.listdir(directory / "queue"))
     except OSError:
@@ -3117,11 +3124,14 @@ def waiting_line(directory: Path) -> list[Waiting]:
     stale_before = time.time() - _TICKET_STALE_SECONDS
     for name in names:
         match = _TICKET_NAME.fullmatch(name)
-        if match is None:
+        if match is None or name in gone:
             continue
         path = directory / "queue" / name
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        except FileNotFoundError:
+            gone.add(name)
+            continue
         except OSError:
             continue
         try:
@@ -3132,7 +3142,7 @@ def waiting_line(directory: Path) -> list[Waiting]:
             try:
                 if os.fstat(fd).st_mtime >= stale_before:
                     arrived = int(match.group(1))
-                    first = arrived < _FIRST_NS
+                    first = arrived < _FIRST_BELOW_NS
                     line.append(
                         Waiting(
                             name,
@@ -3152,6 +3162,21 @@ def waiting_line(directory: Path) -> list[Waiting]:
                 pass
         finally:
             os.close(fd)
+    return line if len(gone) == missed else None
+
+
+def waiting_line(directory: Path) -> list[Waiting]:
+    """Everyone still waiting, in the order they will start; removes dead waiters' files.
+
+    Jobs put first, then the others, each by arrival. The one exception keeps the
+    line fair: once :data:`FIRST_MAX` first jobs have started past the longest
+    waiting ordinary job, that one is next.
+    """
+    if fcntl is None:
+        return []
+    gone: set[str] = set()
+    while (line := _look(directory, gone)) is None:
+        pass  # ends: each name is missed once, and names are never reused
     if line and line[0].first:
         starts = _first_starts(directory)
         owed = next((other for other in line if not other.first), None)
@@ -3189,9 +3214,32 @@ def _note_start(directory: Path, first: bool) -> None:
 
 
 def clean_reason(reason: str) -> str:
-    """``reason`` as one printable line; ``""`` when it says nothing."""
+    """``reason`` as one printable line without secrets; ``""`` when it says nothing.
+
+    Every copy of a reason passes here: it goes to the audit log, which outlives the
+    session, and to status, which any session can read. Scrubbed before the cut,
+    which could leave a part of a token too short to recognise.
+    """
+    from local_operator.redaction_shapes import scrub_shapes
+
     line = " ".join(reason.split())
-    return "".join(c for c in line if c.isprintable()).strip()[:_FIRST_REASON_CHARS]
+    line = "".join(c for c in line if c.isprintable()).strip()
+    return scrub_shapes(line)[:_FIRST_REASON_CHARS]
+
+
+@contextmanager
+def _first_lock(directory: Path) -> Iterator[bool]:
+    """Yield True as the only process that changes tickets; False if that took too long.
+
+    Not the admission lock: that one is held through memory probes.
+    """
+    deadline = time.monotonic() + _FIRST_LOCK_SECONDS
+    while True:
+        with _admission(directory, "first.lock") as alone:
+            if alone or time.monotonic() >= deadline:
+                yield alone
+                return
+        time.sleep(0.05)
 
 
 @dataclass(frozen=True)
@@ -3216,18 +3264,12 @@ def put_first(directory: Path, target: str, reason: str, *, by: str = "") -> Mov
     is never touched. The reason goes on the ticket, so status shows it, and on
     the audit trail (``first``), so it can be asked about later.
     """
-    if not clean_reason(reason):
+    reason = clean_reason(reason)
+    if not reason:
         raise ValueError("a job is only put first for a stated reason")
-    deadline = time.monotonic() + _FIRST_LOCK_SECONDS
-    while True:
-        # Its own lock, not the admission lock: that one is held through memory
-        # probes, and only two simultaneous moves can break the FIRST_MAX count.
-        with _admission(directory, "first.lock") as alone:
-            if alone:
-                return _put_first(directory, target, clean_reason(reason), by)
-        if time.monotonic() >= deadline:
-            return Moved("busy")
-        time.sleep(0.05)
+    # Locked, or two simultaneous moves could break the FIRST_MAX count.
+    with _first_lock(directory) as alone:
+        return _put_first(directory, target, reason, by) if alone else Moved("busy")
 
 
 def _put_first(directory: Path, target: str, reason: str, by: str) -> Moved:
@@ -3565,7 +3607,12 @@ async def acquire(
     else:
         # A resumed wait can have another limit (every job slot was taken).
         waited = time.monotonic() - ticket.started
-        ticket.note(until=time.time() + wait_seconds - waited)
+        try:
+            # On a thread, since it can wait for a lock.
+            await asyncio.to_thread(ticket.note, until=time.time() + wait_seconds - waited)
+        except BaseException:
+            ticket.close()
+            raise
     arrived = ticket.started if ticket is not None else time.monotonic()
     resumed = time.monotonic()
     # Once per wait, not once per 0.25 s poll (see try_acquire's ``owner``).

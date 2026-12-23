@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -968,3 +969,73 @@ def test_a_waiter_says_when_it_gives_up() -> None:
         "waited 780s, 2 of 5 in line, gives up in 47m"
     )
     assert heavy_lease.queued_line([], 3570, None, 3600).endswith("gives up in 30s")
+
+
+def test_a_secret_in_a_reason_is_stored_and_shown_nowhere(tmp_path: Path, host: Host) -> None:
+    """The audit log outlives the session, and every session can read status."""
+    secret = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"  # the shape only
+    tickets = {"job": _wait(tmp_path, "job")}
+    # Long enough that cutting before scrubbing would leave part of it.
+    reason = "rollback " + "x" * 170 + f" {secret} now"
+    assert _put_first(tmp_path, tickets["job"], reason) == "moved"
+    shown = heavy_lease.status_line(tmp_path, 1) + heavy_lease.waiting_line(tmp_path)[0].reason
+    lease = heavy_lease.try_acquire(tmp_path, 1, first=tickets["job"].reason())
+    assert lease is not None
+    shown += heavy_lease.status_line(tmp_path, 1)
+    assert shown.count("rollback") == 4
+    stored = [path.read_text() for path in tmp_path.rglob("*") if path.is_file()]
+    assert sum("rollback" in text for text in stored) == 3  # ticket, slot record, audit log
+    assert not [text for text in [shown, *stored] if secret[:12] in text]
+    lease.release()
+    tickets["job"].close()
+
+
+def test_a_move_during_a_look_does_not_hide_the_job(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename lands after the names were listed; the job behind must not start."""
+    tickets = {name: _wait(tmp_path, name) for name in ("moved", "behind")}
+    real, pending = os.listdir, [True]
+
+    def listdir(path: Any) -> list[str]:
+        names = real(path)
+        if pending and Path(path).name == "queue":
+            pending.clear()
+            assert _put_first(tmp_path, tickets["moved"]) == "moved"
+        return names
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    assert _run_next(tmp_path, tickets) == "moved"
+
+
+def test_first_still_means_first_in_2040(
+    tmp_path: Path, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    later = 14 * 365 * 24 * 3600
+    now, now_ns = time.time, time.time_ns
+    monkeypatch.setattr(time, "time", lambda: now() + later)
+    monkeypatch.setattr(time, "time_ns", lambda: now_ns() + later * 10**9)
+    # File times still come from the real clock, so no ticket may count as stale.
+    monkeypatch.setattr(heavy_lease, "_TICKET_STALE_SECONDS", 2 * later)
+    tickets = {name: _wait(tmp_path, name) for name in ("a", "b")}
+    assert _put_first(tmp_path, tickets["b"]) == "moved"
+    assert [(w.label, w.first) for w in heavy_lease.waiting_line(tmp_path)] == [
+        ("b", True),
+        ("a", False),
+    ]
+    assert heavy_lease.waiting_line(tmp_path)[0].arrived_at == pytest.approx(time.time(), abs=60)
+
+
+def test_an_owners_note_waits_for_a_move_in_progress(tmp_path: Path, host: Host) -> None:
+    """Both write the ticket; at once they left invalid JSON."""
+    ticket = _wait(tmp_path, "job")
+    with heavy_lease._first_lock(tmp_path) as alone:
+        assert alone
+        writer = threading.Thread(target=ticket.note, kwargs={"until": 5.0})
+        writer.start()
+        writer.join(0.3)
+        assert writer.is_alive()
+        assert heavy_lease.waiting_line(tmp_path)[0].until != 5.0
+    writer.join(10)
+    (waiting,) = heavy_lease.waiting_line(tmp_path)
+    assert (waiting.label, waiting.until) == ("job", 5.0)

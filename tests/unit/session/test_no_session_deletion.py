@@ -1891,7 +1891,7 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "The fixed file <config>/run/heavy-jobs/queue/first-starts; unlink refuses directories",
     ),
     (
-        "local_operator/heavy_lease.py::waiting_line",
+        "local_operator/heavy_lease.py::_look",
         "<path>.unlink",
         "Only a listed name that fully matches `_TICKET_NAME` and whose lock is free: no "
         "session or transcript file has that form, a name cannot hold a slash, a symlink "

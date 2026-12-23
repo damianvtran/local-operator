@@ -41,8 +41,8 @@ def first_busy() -> Msg:
     return Msg("cli.services_heavy.first_busy", {})
 
 
-def first_full(*, jobs: str) -> Msg:
-    return Msg("cli.services_heavy.first_full", {"jobs": jobs})
+def first_full(*, most: str, jobs: str) -> Msg:
+    return Msg("cli.services_heavy.first_full", {"most": most, "jobs": jobs})
 
 
 def first_moved(*, job: str) -> Msg:

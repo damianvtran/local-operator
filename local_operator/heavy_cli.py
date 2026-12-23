@@ -510,7 +510,7 @@ def _moved_line(moved: heavy_lease.Moved, target: str = "", *, waits: bool = Fal
         line = copy.first_already(job=names)
     elif moved.outcome == "full":
         reasons = "; ".join(f"{_waiter_name(w)} ({w.reason})" for w in moved.waiting)
-        line = copy.first_full(jobs=reasons)
+        line = copy.first_full(most=str(heavy_lease.FIRST_MAX), jobs=reasons)
     elif moved.outcome == "several":
         ids = "; ".join(f"{waiter.id} {_waiter_name(waiter)}" for waiter in moved.waiting)
         line = copy.first_several(target=target, jobs=ids)

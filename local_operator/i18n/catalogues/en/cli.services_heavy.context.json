@@ -162,7 +162,7 @@
   "cli.services_heavy.first_full": {
     "role": "lop CLI refusal",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
-    "note": "{jobs} lists each job with its reason in parentheses, separated by semicolons; literal."
+    "note": "{most} is a small whole number. {jobs} lists each job with its reason in parentheses, separated by semicolons; literal. Keep the final full stop: `first_waits` can follow on the same line."
   },
   "cli.services_heavy.first_several": {
     "role": "lop CLI refusal",
@@ -182,12 +182,12 @@
   "cli.services_heavy.first_busy": {
     "role": "lop CLI refusal",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
-    "note": "The queue's own lock or directory was unavailable; retrying later may work."
+    "note": "The queue's own lock or directory was unavailable; retrying later may work. Keep the final full stop: `first_waits` can follow on the same line."
   },
   "cli.services_heavy.first_waits": {
     "role": "lop CLI note",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
-    "note": "A full sentence appended after a 'not moved: …' line when `run --first` was refused; the job is still in line."
+    "note": "A full sentence appended after a 'not put first: …' line when `run --first` was refused; the job is still in line."
   },
   "cli.services_heavy.waiter": {
     "role": "lop CLI status row",
