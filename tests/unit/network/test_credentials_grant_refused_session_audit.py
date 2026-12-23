@@ -27,8 +27,8 @@ from tests.unit.network.test_credentials_owner import (  # noqa: F401
     BORROWER_TWO,
     OWNER_DEVICE,
     STUB_PROVIDER,
-    _Link,
     _ask_grant,
+    _Link,
     idp,
     stub_provider,
 )
@@ -147,11 +147,14 @@ def _mcp_broker(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         audit.close()
         auth.close()
 
-    return type(
-        "McpOwner",
-        (),
-        {"root": root, "auth": auth, "broker": broker, "audit": audit, "key": key},
-    ), cleanup
+    return (
+        type(
+            "McpOwner",
+            (),
+            {"root": root, "auth": auth, "broker": broker, "audit": audit, "key": key},
+        ),
+        cleanup,
+    )
 
 
 def _last(rows: list[dict[str, Any]], event: str) -> dict[str, Any]:
