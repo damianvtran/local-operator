@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.github",
-  "history_sha256": "56be56977ef8a6fa5226e9b29dda4c8a9fa2a4f969492f78e5d4bd3483687b94",
+  "history_sha256": "5e44edbadb5b374de5de2211da385ee369f55bb388b6c3c2bbe68c2010ac07bd",
   "entries": [
     {
       "locale": "zh-CN",
@@ -103,6 +103,32 @@
       },
       "status": "passed",
       "note": "Independent audit at adf387e957: 26 new keys. Refusals, fix step, placeholders, plurals (1/2/5/14), width checked on rendered text. No findings; 68 other keys unchanged."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.github",
+      "source_sha256": "ccf69c5c5822cb44d8be77cf36ef7a8bc40c266e1bd4c05ad721e210fe3eee4c",
+      "context_sha256": "c8f31203a301ee88662b41bc0aee909754fb6a568d7370063f1727782c96d7b1",
+      "target_sha256": "c117e261c4e48c53d421c2eeb3b047f781661b2a27a6d5c2756faa7b49587665",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits c4cbba7923)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at c4054d459c: 1 new key, GitHub App key stays local and points to credential share. Command, GitHub App name, punctuation and Urdu order checked; 94 keys unchanged. No findings."
     }
   ]
 }
