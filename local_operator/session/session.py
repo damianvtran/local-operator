@@ -15947,7 +15947,8 @@ class Session:
             # ``_prompt_messages`` would queue it behind this one (round 3,
             # M2). One turn, user message LAST, so the model reads the folded
             # wakes first and the reply still answers the user.
-            catchup = self._take_resume_catchup()
+            # A held session must not spend the fold either: it runs no turn.
+            catchup = None if self._team_suspends_schedules() else self._take_resume_catchup()
             if catchup is not None:
                 # Folded ahead of a real user prompt, the catch-up precedes
                 # the work it shares the turn with — the same busy-path
@@ -53958,6 +53959,12 @@ class Session:
         the boot path; the shim installed at prepare swallows the scheduler's
         per-schedule fires until then, so a resume with three overdue wakes
         costs one turn, not three."""
+        if self._team_suspends_schedules():
+            # Held: no turn can open, and taking the fold would spend it on a
+            # message this device will not run. The rows stay due, so the first
+            # fire after the hold clears delivers the fold through
+            # ``_deliver_wake_catchup``.
+            return
         catchup = self._take_resume_catchup()
         if catchup is not None:
             self._deliver_resume_catchup(catchup)

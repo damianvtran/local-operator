@@ -430,10 +430,12 @@ async def test_a_wake_due_while_held_runs_once_after_the_hold(
     every_ms: int | None,
     restarted: bool,
 ) -> None:
+    from local_operator.session import session as session_module
     from tests.unit.session.test_session import wait_for
 
     monkeypatch.setattr(wake_module, "SUSPENDED_RECHECK_MS", 30)
     monkeypatch.setattr(wake_module, "LOAD_GRACE_MS", 30)
+    monkeypatch.setattr(session_module, "LOAD_GRACE_MS", 30)
     await _move(devices)
     _widen(devices, "bash")
     session, stream = _open(devices.here)
@@ -461,6 +463,44 @@ async def test_a_wake_due_while_held_runs_once_after_the_hold(
         assert _times_recorded(devices, text) == 1
         assert session.active_team_name == TEAM
         assert [row.fired_count for row in session._wake.schedules] == ([1] if every_ms else [])
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_catchup_due_at_grace_while_held_runs_once_after_the_hold(
+    devices: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The restart's fold is not spent on a turn the hold refuses."""
+    from local_operator.session import session as session_module
+    from tests.unit.session.test_session import wait_for
+
+    monkeypatch.setattr(wake_module, "SUSPENDED_RECHECK_MS", 30)
+    monkeypatch.setattr(wake_module, "LOAD_GRACE_MS", 40)
+    monkeypatch.setattr(session_module, "LOAD_GRACE_MS", 40)
+    await _move(devices)
+    _widen(devices, "bash")
+    text = "the alarm from before the restart"
+    session, _ = _open(devices.here)
+    try:
+        await session._wake.update([_wake("w1", text, ago_ms=300_000)])
+    finally:
+        await session.dispose()
+
+    session, stream = _open(devices.here)
+    try:
+        await session.async_init()
+        # Held past the grace deadline: the fold is due and no turn may run.
+        await asyncio.sleep(0.5)
+        assert _turns(stream) == 0 and _times_recorded(devices, text) == 0
+        _undo(devices)
+        await wait_for(lambda: _turns(stream) == 1 and not session.is_streaming)
+        await asyncio.sleep(0.3)
+        await session._wake.pump()
+        assert _turns(stream) == 1
+        assert _times_recorded(devices, text) == 1
+        assert session.active_team_name == TEAM
+        assert [row.id for row in session._wake.schedules] == []
     finally:
         await session.dispose()
 
