@@ -259,8 +259,12 @@ def _native_host_probe(argv: list[str]) -> str | None:
             if value is None or len(value) != 1:
                 return None
             pages.append(value[0])
-        page_size = _kernel_page_size()
-        if page_size is None:
+        page_size, total_mb = _kernel_page_size(), _total_memory_mb()
+        if page_size is None or total_mb is None:
+            return None
+        if sum(pages) * page_size > total_mb * 1024 * 1024:
+            # More than the machine holds is a counter caught below zero and read as
+            # unsigned. Believing it would admit everything.
             return None
         return (
             f"Mach Virtual Memory Statistics: (page size of {page_size} bytes)\n"

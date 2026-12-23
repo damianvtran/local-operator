@@ -1490,6 +1490,7 @@ _COUNTERS: dict[str, tuple[int, ...]] = {
 def _native_host(monkeypatch: pytest.MonkeyPatch, counters: dict[str, tuple[int, ...]]) -> None:
     monkeypatch.setattr(mg, "_platform", lambda: "darwin")
     monkeypatch.setattr(mg.sys, "platform", "darwin")
+    monkeypatch.setattr(mg, "_total_memory_mb", lambda: 36864)
     monkeypatch.setattr(mg, "_kernel_page_size", lambda: 16384, raising=False)
     monkeypatch.setattr(mg.procstate, "sysctl_uints", counters.get, raising=False)
 
@@ -1519,6 +1520,18 @@ def test_a_counter_this_macos_lacks_sends_the_reading_to_the_program(
     probe = mg._free_swap_mb if swap else mg._available_memory_mb
     assert probe(mg._default_runner) is None
     assert started == [["sysctl", "-n", "vm.swapusage"] if swap else ["vm_stat"]]
+
+
+@pytest.mark.parametrize("wrapped", [(1 << 64) - 3, (1 << 32) - 3])
+def test_a_wrapped_page_counter_is_not_read_as_free_memory(
+    monkeypatch: pytest.MonkeyPatch, wrapped: int
+) -> None:
+    """A per-CPU counter caught below zero must not admit everything."""
+    started: list[object] = []
+    monkeypatch.setattr(mg, "_run_probe", lambda argv, timeout_s: started.append(argv) or (1, ""))
+    _native_host(monkeypatch, {**_COUNTERS, "vm.page_free_cpu_count": (wrapped,)})
+    assert mg._available_memory_mb(mg._default_runner) is None
+    assert started == [["vm_stat"]]
 
 
 def test_every_macos_reading_is_taken_afresh(monkeypatch: pytest.MonkeyPatch) -> None:

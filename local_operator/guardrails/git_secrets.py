@@ -2030,41 +2030,6 @@ def _is_uninitialized_init_target(action: _GitAction, effective_cwd: str) -> boo
     return not os.path.exists(os.path.join(action.init_root or effective_cwd, ".git"))
 
 
-def _no_merge_in_progress(
-    action: _GitAction, effective_cwd: str, env: Mapping[str, str] | None
-) -> bool:
-    """Whether the enclosing repository plainly has no ``MERGE_HEAD``.
-
-    ``True`` spares every ordinary ``git commit`` a program start just to ask git
-    where that file would be. It can only make the check stricter: it means "no merge
-    parents to leave out", so the whole change is scanned. Anything but the plain
-    layout (a located repository, a ``.git`` this cannot follow) is git's to answer.
-    """
-    if action.git_dir or action.work_tree or "GIT_DIR" in os.environ or "GIT_DIR" in (env or {}):
-        return False
-    folder = os.path.realpath(hostpath.reach(effective_cwd))
-    while not os.path.lexists(git_dir := os.path.join(folder, ".git")):
-        parent = os.path.dirname(folder)
-        if parent == folder:
-            return False
-        folder = parent
-    try:
-        if os.path.isfile(git_dir):  # a linked worktree or submodule names its own
-            with open(git_dir, encoding="utf-8") as handle:
-                label, _, named = handle.read(4096).partition(":")
-            if label != "gitdir":
-                return False
-            git_dir = os.path.join(folder, named.strip())
-        # ``HEAD`` proves this is the repository's folder and that it can be read.
-        os.stat(os.path.join(git_dir, "HEAD"))
-        os.stat(os.path.join(git_dir, "MERGE_HEAD"))
-    except FileNotFoundError as missing:
-        return os.path.basename(missing.filename or "") == "MERGE_HEAD"
-    except (OSError, ValueError):
-        return False
-    return False
-
-
 def _read_remote_merge_parents(
     action: _GitAction,
     effective_cwd: str,
@@ -2084,8 +2049,6 @@ def _read_remote_merge_parents(
     3. Full ``rev-list --max-count=1 <sha>^{commit} --not --remotes`` fallback
        with an extended timeout for older non-tip commits on non-default remotes.
     """
-    if _no_merge_in_progress(action, effective_cwd, env):
-        return []
     mh_out = _run_git(
         ["rev-parse", "--git-path", "MERGE_HEAD"],
         cwd=effective_cwd,

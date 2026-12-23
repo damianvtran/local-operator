@@ -2209,38 +2209,35 @@ def test_remote_reachability_tiers_origin_head_remote_tip_non_tip_and_local_reje
     assert "local_leak.py:1 (vendor-prefixed-token)" in local_hit[0]
 
 
-def test_an_ordinary_commit_check_does_not_start_git_for_merge_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No open merge is plain from the repository's folder; an open one, wherever its
-    ``MERGE_HEAD`` lives, is still read through git."""
-    repo = _init_repo(tmp_path / "repo")
-    linked = tmp_path / "linked"
-    _git(repo, "worktree", "add", "-b", "side", str(linked))
-    (repo / "sub").mkdir()
-    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    (action,) = _extract_git_actions('git commit -m "x"', str(repo), None)
-    asked: list[object] = []
-    real_run_git = git_secrets_mod._run_git
+def test_a_folder_git_would_not_accept_does_not_hide_an_open_merge(tmp_path: Path) -> None:
+    """Which repository a commit belongs to, and whether its merge is open, is git's answer.
 
-    def spy(args: Any, **kwargs: Any) -> bytes | None:
-        asked.append(args)
-        return real_run_git(args, **kwargs)
+    A ``.git`` holding only ``HEAD`` is not a repository, so git keeps climbing. A
+    shortcut that stopped there read "no merge open" and fell back to scanning the
+    whole diff, which is cut at ``MAX_DIFF_BYTES``. The merge brings in more than that
+    ahead of the token, so the token went unseen.
+    """
+    _, repo = _init_repo_with_remote(tmp_path)
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("FEATURE = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: diverge")
+    _git(repo, "checkout", "main")
+    line = "x" * 99 + "\n"
+    bulk = line * (git_secrets_mod.MAX_DIFF_BYTES // len(line) + 100)
+    (repo / "a_bulk.txt").write_text(bulk, encoding="utf-8")
+    _git(repo, "add", "a_bulk.txt")
+    _git(repo, "commit", "-m", "main: bulk data")
+    _git(repo, "push", "origin", "main")
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    (repo / "z_own.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "z_own.py")
+    sub = repo / "sub"
+    (sub / ".git").mkdir(parents=True)
+    (sub / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
 
-    monkeypatch.setattr(git_secrets_mod, "_run_git", spy)
-    for folder in (repo, repo / "sub", linked):
-        assert _read_remote_merge_parents(action, str(folder), None) == []
-    assert asked == []
-
-    # Each case below must reach git: a merge open in the linked worktree only, a
-    # repository named by the environment, and a folder in no repository.
-    (repo / ".git" / "worktrees" / "linked" / "MERGE_HEAD").write_text(head + "\n")
-    assert _read_remote_merge_parents(action, str(repo), None) == [] and asked == []
-    for folder, env in (
-        (linked, None),
-        (repo, {"GIT_DIR": str(repo / ".git" / "worktrees" / "linked")}),
-        (tmp_path, None),
-    ):
-        asked.clear()
-        _read_remote_merge_parents(action, str(folder), env)
-        assert asked, folder
+    for folder in (repo, sub):
+        hit = check_git_secret_leak('git commit -m "merge"', cwd=str(folder))
+        assert hit is not None, folder
+        assert "z_own.py:1 (vendor-prefixed-token)" in hit[0]
