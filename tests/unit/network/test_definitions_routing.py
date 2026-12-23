@@ -776,3 +776,58 @@ def test_m3_definitions_state_names_routing_authority(
     assert line in text, text
     # A bare device still says it has nothing, before the authority line.
     assert text[0] == "no agent or team definitions on this device", text
+
+
+def _host_whose_check_fails(monkeypatch: pytest.MonkeyPatch, how: str, tmp_path: Path) -> None:
+    from local_operator.operator import keychain
+
+    _host_with_signer(monkeypatch, ANCHOR_KEY)
+    if how == "raises":
+
+        def broken() -> Any:
+            raise keychain.KeyBackendError("the keychain is locked")
+
+        backend = SimpleNamespace(load=broken)
+    else:
+        key_file = tmp_path / "operator.key"
+        key_file.write_text("x", encoding="utf-8")
+        backend = SimpleNamespace(load=lambda: None, path=key_file)
+    monkeypatch.setattr(keychain, "choose_backend", lambda *a, **k: backend)
+    mirror_authority.reset_cache()
+
+
+@pytest.mark.parametrize("how", ["raises", "unreadable-file"])
+def test_a_device_that_cannot_check_for_the_key_accepts_and_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Unknown is not "a node": the operator's own device with a locked keychain would
+    otherwise take a mirror of its own settings."""
+    _host_whose_check_fails(monkeypatch, how, tmp_path)
+    probed = mirror_authority._probe_host(tmp_path)  # noqa: SLF001
+    _with_probed(monkeypatch, {"here": probed})
+    here = _root(tmp_path, "here")
+
+    accepted, why = mirror_authority.accepts_from(here, ANCHOR_KEY)
+    assert not accepted and "could not check" in why
+    assert probed == mirror_authority.Authority(key_id=ANCHOR_KEY, checked=False)
+    assert mirror_authority.claim(here) == ""
+    # No key id on the wire, so a sender of any build sends it nothing it would refuse.
+    fact = mirror_authority.state_fact(here)
+    assert (fact["key_id"], fact["signs"], fact["checked"]) == ("", False, False)
+
+
+def test_a_key_kept_in_a_macs_enclave_is_a_plain_no_on_another_system(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every Linux node under a Mac's anchor: asking there fails, and the answer is known."""
+    from local_operator.network import readiness
+    from local_operator.operator import keychain, trust
+
+    _host_whose_check_fails(monkeypatch, "raises", tmp_path)
+    trust.load_anchor().anchor.backend = keychain.SECURE_ENCLAVE  # type: ignore[union-attr]
+    monkeypatch.setattr(readiness.sys, "platform", "linux")
+    assert mirror_authority._probe_host(tmp_path) == mirror_authority.Authority(  # noqa: SLF001
+        key_id=ANCHOR_KEY, signs=False
+    )
+    monkeypatch.setattr(readiness.sys, "platform", "darwin")
+    assert not mirror_authority._probe_host(tmp_path).checked  # noqa: SLF001

@@ -579,6 +579,17 @@ def _lease_holder_present(root: Path, session_id: str) -> bool:
         return True
 
 
+def _subagent_writer_present(root: Path, session_id: str) -> bool:
+    """Whether a subagent child of the session holds a runtime or lease (fail closed)."""
+    try:
+        from local_operator.network import tree_move
+
+        return tree_move.writer_present(Path(root), session_id)
+    except Exception:  # noqa: BLE001 — unknown reads as held, like the lease probe
+        logger.debug("move queue: subagent writer probe failed for %s", session_id, exc_info=True)
+        return True
+
+
 def drive(server: "RelayServer", session_id: str) -> str:
     """The driver body. Returns the terminal phase it left the record in.
 
@@ -644,7 +655,9 @@ def drive(server: "RelayServer", session_id: str) -> str:
                     # The intent is installed: from here the record's own word
                     # for the state is "waiting for the safe point".
                     transition(root, session_id, QUEUE_PHASE_FINISHING, writer="relay")
-                elif _retire_if_idle(root, session_id):
+                elif _retire_if_idle(root, session_id) and not _subagent_writer_present(
+                    root, session_id
+                ):
                     # THE IDLE RUNTIME'S SAFE POINT (2026-11-13 incident: a
                     # ``--queue`` move of ce6fcb93c28a sat at ``queued`` for six
                     # minutes after its session had finished the turn and gone
@@ -665,7 +678,10 @@ def drive(server: "RelayServer", session_id: str) -> str:
             continue
 
         delivered_pid = None
-        if _lease_holder_present(root, session_id):
+        # A RUNNING SUBAGENT is a writer too: a child engaged as its own runtime
+        # (in-process children already keep the parent's runtime busy). The queue
+        # waits for it exactly as for the parent's lease, never fails over it.
+        if _lease_holder_present(root, session_id) or _subagent_writer_present(root, session_id):
             # A lease without a record is still a writer (``lop exec``, a
             # headless REPL, a runtime mid-boot). The queue waits for it — the
             # design's "refused, not drained" at its most literal.

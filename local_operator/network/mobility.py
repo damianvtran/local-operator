@@ -392,6 +392,12 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         # explicitly allowed to exist (see the contract's own note).
         "already_local",  # --to local for a session that is already here
         "third_device",  # a move asked for by a device that is neither end
+        # A session with subagents (``tree_move.REFUSAL_REASONS``); ``running`` is
+        # reported as ``busy``, the parent's own word for a turn in flight.
+        "destination_too_old",
+        "keep_unsupported",
+        "recall_unsupported",
+        "too_large",
         "no_replica",  # --from-replica with nothing synced
         "unconfirmed",  # committed here, never confirmed at the destination (QA R1 Q1)
         # This slice's fourth, and it is a data-integrity refusal rather than a
@@ -604,6 +610,9 @@ class MoveCarryBlock(TypedDict, total=False):
     #: role/team definition(s) stayed on <device> — a mesh move does not carry
     #: them in this version". Present only with ``session_roles``.
     session_roles_notice: str
+    #: How many subagents arrived, and every one that did not and why
+    #: (``tree_move.receipt_notice``); on a replica recovery, that none are included.
+    subagents_notice: str
     #: The working directory the destination REWROTE, ``{"from": old, "to": new}``
     #: (``carry.rewrite_host_cwd``). Present only when there was something to
     #: rewrite: the recorded path did not exist on the destination and was mapped,
@@ -2110,6 +2119,7 @@ def _destination_move(
     from local_operator import fork as fork_mod
     from local_operator.network import move_team
     from local_operator.network import sync as sync_mod
+    from local_operator.network import tree_move
     from local_operator.resume import ORIGIN_FORK, mark_session_origin
     from local_operator.session.placement import (
         HANDOFF_PHASE_HANDING_OFF,
@@ -2232,6 +2242,10 @@ def _destination_move(
                     # is the record's own transfer and not a third party's
                     # second move — see ``_source_prepare``'s queue guard.
                     "resume_queued": bool(resume_queued),
+                    # A RECALL says so, so a source holding subagents refuses it
+                    # before anything moves (``tree_move.RECALL_KEY``; PR2 carries
+                    # the tree on a recall too). An older source ignores the key.
+                    tree_move.RECALL_KEY: not asked,
                     # LOH-9 S2: without this the SOURCE refuses a conversation that
                     # owns session definitions (see ``_source_prepare``); sent on
                     # every prepare so the key's presence does not depend on a
@@ -2567,6 +2581,7 @@ def _destination_move(
     tree_move_active = not keep and tree_move.MEMBERS_KEY in prepared
     member_digests: dict[str, str] = {}
     members_left: list[dict[str, str]] = []
+    tree_left_all: list[dict[str, str]] = []
     if tree_move_active:
         try:
             member_digests, members_left = tree_move.stage_members(
@@ -2581,6 +2596,8 @@ def _destination_move(
                 unattended=unattended,
                 parent_team=team_identity,
             )
+            # Every child that stays, whoever decided it: the source's rows + ours.
+            tree_left_all = tree_move.merged_left(prepared.get(tree_move.LEFT_KEY), members_left)
         except Exception as failure:  # noqa: BLE001 — every member failure is one rollback
             # NOTHING HAS COMMITTED (the owner commits only on ``ready``): stage_members
             # already swept every child it touched, so this sweeps the parent and tells
@@ -2705,6 +2722,7 @@ def _destination_move(
         # marker: crash recovery (``_finish_from_tombstone``) reads it to promote the
         # children before the parent, as the live path does.
         ready[tree_move.JOURNAL_MEMBERS_KEY] = dict(member_digests)
+        ready[tree_move.LEFT_KEY] = tree_left_all  # a recovered receipt names them too
         # The roster rides the PREPARE frame, already filtered by the source; the
         # sync copy set keeps excluding it for every copy (replica, --keep, fork).
         # Filtered again to what was actually staged, ``session_dir`` rewritten to
@@ -2890,6 +2908,17 @@ def _destination_move(
             "",
         )
     carry_block = _receipt_carry(promote_outcome)
+    if tree_move_active:
+        # On the carry, so it reaches the completion frame and an offload's inviter.
+        subagents_notice = tree_move.receipt_notice(
+            landed_members,
+            list(member_digests),
+            tree_left_all,
+            to=str(_own_block(server)["name"]),
+            source=owner_name or owner_device,
+        )
+        if subagents_notice:
+            carry_block = {**(carry_block or {}), tree_move.NOTICE_CARRY_KEY: subagents_notice}
     if session_roles_left:
         # THE NOTICE THE TARGET RECORDS (design §3.5): the count came from the
         # source, the device name is the source's, and the sentence rides the
@@ -3026,7 +3055,7 @@ def _destination_move(
         # THE DESTINATION'S FACTS about the tree (additive, tree moves only): which
         # children landed here and which it declined. The source's own receipt names
         # the children IT left behind; together they account for every member.
-        receipt["subagents"] = {"carried": landed_members, "left": members_left}
+        receipt["subagents"] = {"carried": landed_members, "left": tree_left_all}
     return (
         cast(SessionMoveResult, receipt),
         None,
@@ -3323,13 +3352,14 @@ def _finish_from_tombstone(
     from local_operator.network import tree_move
 
     members = ready.get(tree_move.JOURNAL_MEMBERS_KEY)
+    subagents_notice = ""
     if isinstance(members, dict) and members:
         # THE TREE'S CRASH WINDOW (``tree_move``): the parent's tombstone is the commit
         # point for every child it listed, so the children are verified and promoted
         # BEFORE the parent here exactly as on the live path. A child already adopted
         # by its own per-id reconcile counts as landed; a damaged one refuses and keeps
         # every staging dir, like the parent's own re-hash above.
-        _landed, member_refusal = tree_move.adopt_members(
+        landed, member_refusal = tree_move.adopt_members(
             server, checked, {str(key): str(value or "") for key, value in members.items()}
         )
         if member_refusal is not None:
@@ -3345,6 +3375,13 @@ def _finish_from_tombstone(
                 ),
                 "",
             )
+        subagents_notice = tree_move.receipt_notice(
+            landed,
+            [str(key) for key in members],
+            tree_move.merged_left(ready.get(tree_move.LEFT_KEY), []),
+            to=str(_own_block(server)["name"]),
+            source=str(_device_block(server, owner_device)["name"]),
+        )
     promote_outcome = _promote(server, staging, session_id)
     if not promote_outcome.ok:
         return (
@@ -3359,6 +3396,8 @@ def _finish_from_tombstone(
             "",
         )
     carry_block = _receipt_carry(promote_outcome)
+    if subagents_notice:
+        carry_block = {**(carry_block or {}), tree_move.NOTICE_CARRY_KEY: subagents_notice}
     clear_handoff_entry(server.root, session_id)
     progress.note(session_id, "committed")
     _audit(server, AUDIT_DONE, session_id, owner_device, resumed=True)
@@ -5802,13 +5841,21 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
     # Unknown cwd with mentioned worktrees (``Manifest.cwd_gap``): nothing is planned,
     # but they may be the session's real work, so the user decides (retest, v0.111.4).
     required = required or bool(block.get("cwd_known") is False and block.get("mentioned"))
-    return {
+    preview: dict[str, Any] = {
         "ok": True,
         "dry_run": True,
         "session_id": session_id,
         "confirmation_required": required,
         "working_set": block,
     }
+    if to != "local":
+        # Additive: how many subagents travel, and every one that stays and why.
+        from local_operator.network import tree_move
+
+        subagents = tree_move.preview_block(server, session_id, to=target_name or to)
+        if subagents is not None:
+            preview[tree_move.PREVIEW_KEY] = subagents
+    return preview
 
 
 def _arrival_active(server: "RelayServer", session_id: str, *, resuming: bool) -> bool:
@@ -5831,15 +5878,16 @@ def _arrival_active(server: "RelayServer", session_id: str, *, resuming: bool) -
     if resuming:
         return True
     try:
-        from local_operator.network import workset
-
         # From ``types``, never ``process``: the relay must not import a session
         # owner (test_relay_e2e::test_the_relay_never_becomes_a_session_owner).
         from local_operator.session.runtime.types import DEFAULT_KEEP_ALIVE_SECONDS
 
         root = Path(server.root)
         horizon = time.time() - float(DEFAULT_KEEP_ALIVE_SECONDS)
-        for member in workset.session_tree(root, session_id):
+        from local_operator.network import tree_move
+
+        # The tree seam, not the receipt walk alone (``tree_move.enumerate_members``).
+        for member in tree_move.enumerate_members(root, session_id):
             if _last_row_ts(root / "sessions" / member / "transcript.jsonl") >= horizon:
                 return True
     except Exception:  # noqa: BLE001 — unknown is "not active" (cold, as before)
@@ -6208,6 +6256,83 @@ def _source_prepare(
         expected_team = team_offer()
     except move_team.TeamIdentityRefused as error:
         return team_refusal(error)
+    # THE SUBAGENT TREE (``tree_move``), read before ANY mutation: a session with
+    # children moves as one transaction or not at all. The paths that cannot carry
+    # children yet (``--keep``, a recall, an older destination) refuse HERE, so the
+    # parent never leaves without its subagents. A childless session reads an empty
+    # tree and takes every path exactly as before.
+    from local_operator.network import tree_move
+
+    tree_ids = tree_move.enumerate_members(Path(server.root), session_id)
+    tree_present = [
+        child for child in tree_ids[1:] if (Path(server.root) / "sessions" / child).is_dir()
+    ]
+    tree_refusal = ""
+    if tree_present:
+        if keep:
+            tree_refusal = tree_move.REASON_KEEP_UNSUPPORTED
+        elif bool(frame.get(tree_move.RECALL_KEY) or False):
+            tree_refusal = tree_move.REASON_RECALL_UNSUPPORTED
+        elif tree_move.TREE_MOVE_CAPABILITY not in tuple(getattr(link, "capabilities", ()) or ()):
+            tree_refusal = tree_move.REASON_DESTINATION_TOO_OLD
+    if tree_refusal:
+        device = (
+            str(server._own_label())  # noqa: SLF001
+            if tree_refusal != tree_move.REASON_DESTINATION_TOO_OLD
+            else (server._member_name(link.device_id) or link.device_id)  # noqa: SLF001
+        )
+        return {
+            "result": "refused",
+            "code": tree_refusal,
+            "message": tree_move.refusal_sentence(
+                tree_refusal, count=len(tree_present), device=device
+            ),
+            "session_id": session_id,
+        }
+    tree_travelling: list[str] = []
+    tree_left: list[dict[str, str]] = []
+    if not keep and len(tree_ids) > 1:
+        tree_travelling, tree_left = tree_move.check_members(server, session_id, tree_ids)
+        # The rest of the parent's own "would this lose anything" questions, per child,
+        # and whether the answer fits one record: all BEFORE a runtime is retired.
+        for child in tree_travelling:
+            try:
+                sync_mod.assert_complete(Path(server.root) / "sessions" / child)
+                child_roles = _session_role_definitions(server.root, child)
+            except sync_mod.SyncRefused as incomplete:
+                return {
+                    "result": "refused",
+                    "code": incomplete.code,
+                    "message": f"{child}: {incomplete.message}",
+                    "session_id": session_id,
+                }
+            except _SessionRolesUnreadable as unreadable:
+                return {
+                    "result": "refused",
+                    "code": "session_roles_unreadable",
+                    "message": f"{child}: {unreadable}",
+                    "session_id": session_id,
+                }
+            if child_roles and not bool(frame.get("drop_session_roles") or False):
+                refused_roles = _session_roles_refusal(server, child, child_roles)
+                return {**refused_roles, "session_id": session_id}
+        too_big = tree_move.answer_refusal(
+            len(tree_travelling),
+            tree_move.source_rows(
+                Path(server.root),
+                session_id,
+                "0" * 71,  # a plan id's length ("sha256:" + 64 hex)
+                {child: {"plan_id": "0" * 71} for child in tree_travelling},
+                tree_left,
+            ),
+        )
+        if too_big:
+            return {
+                "result": "refused",
+                "code": tree_move.REASON_TOO_LARGE,
+                "message": too_big,
+                "session_id": session_id,
+            }
     # THE ROLE-DEFINITION GATE (LOH-9 S2). The copy set excludes ``roles/`` for
     # v1, so this is the one place that can stop a deleting move from losing
     # definitions no other device has. It runs for BOTH modes (a ``--keep`` copy
@@ -6490,6 +6615,21 @@ def _source_prepare(
         whole_transcript=sync_mod.whole_transcript_for(sync_mod.COPY_PURPOSE_MOVE),
     )
     outcome = _retire_local_runtime(server.root, session_id)
+    if outcome["result"] in ("retired", "cold") and tree_travelling:
+        # A RUNNING SUBAGENT IS A TURN IN FLIGHT. In-process children already made
+        # the parent's retire answer ``busy``; this catches a child engaged as its
+        # own runtime. Same verdict, same branch below: refused, or queued with
+        # ``--queue`` (the driver waits on ``tree_move.writer_present``). Nothing
+        # here stops, cancels or re-labels the child's job.
+        running = tree_move.running_member(Path(server.root), tree_travelling)
+        if running is not None:
+            child, child_outcome = running
+            outcome = {
+                "result": child_outcome["result"],
+                "sentence": tree_move.running_sentence(
+                    child, str(child_outcome.get("sentence") or child_outcome["result"])
+                ),
+            }
     if outcome["result"] != "retired" and outcome["result"] != "cold":
         if queue_requested and outcome["result"] != "too_old":
             # THE QUEUED MOVE (design note §5.4): instead of today's refusal, record
@@ -6746,10 +6886,41 @@ def _source_prepare(
         whole_transcript=sync_mod.whole_transcript_for(sync_mod.COPY_PURPOSE_MOVE),
         stamps=stamps,
     )
+    # Each travelling child is restored to its plain transcript (the parent's own
+    # rule) and its plan id journaled, so the commit can re-derive every member and
+    # crash recovery knows the whole tree (``tree_move.JOURNAL_MEMBERS_KEY``).
+    tree_members = tree_move.prepare_children(Path(server.root), tree_travelling, tree_left)
+    tree_rows: dict[str, Any] = {}
+    if len(tree_ids) > 1:
+        tree_rows = tree_move.source_rows(
+            Path(server.root),
+            session_id,
+            str(manifest.get("plan_id") or ""),
+            tree_members,
+            tree_left,
+        )
+        # Again with the real manifest beside it, still before anything is journaled.
+        too_big = tree_move.answer_refusal(len(tree_members), tree_rows, manifest)
+        if too_big:
+            if workset_bound is not None:
+                from local_operator.network import workset_move
+
+                workset_move.discard_outgoing(server.root, session_id)
+            return {
+                "result": "refused",
+                "code": tree_move.REASON_TOO_LARGE,
+                "message": too_big,
+                "session_id": session_id,
+            }
     write_handoff_entry(
         server.root,
         session_id,
         {
+            **(
+                {tree_move.JOURNAL_MEMBERS_KEY: tree_members, "network_id": str(link.network_id)}
+                if tree_members
+                else {}
+            ),
             "role": "source",
             "phase": HANDOFF_PHASE_PREPARED,
             "to_device": to_device,
@@ -6824,6 +6995,7 @@ def _source_prepare(
     linked_projects = _carry.linked_project_rows(server.root, session_id)
     if linked_projects:
         answer["projects"] = linked_projects
+    answer.update(tree_rows)
     return answer
 
 
@@ -6911,6 +7083,32 @@ def _retire_moved_follow_chain(root: Path, chain: str) -> None:
         logger.warning("mobility: could not retire team follow chain %s", chain, exc_info=True)
 
 
+def _commit_tree_members(
+    server: "RelayServer",
+    session_id: str,
+    entry: Mapping[str, Any],
+    to_device: str,
+    network_id: str,
+) -> None:
+    """Hand off every carried child after the parent committed; never raises.
+
+    A commit already landed, so nothing here may turn it into a refusal frame
+    (the destination answers a refusal by sweeping its copy). A child that could
+    not be removed keeps its tombstone and journal entry for reconcile.
+    """
+    from local_operator.network import tree_move
+
+    carried = [str(c) for c in entry.get(tree_move.CARRIED_KEY) or []]
+    if not carried:
+        return
+    try:
+        tree_move.commit_members(
+            server, session_id, entry, carried, to_device=to_device, network_id=network_id
+        )
+    except Exception:  # noqa: BLE001 — the child entries stay; reconcile finishes them
+        logger.exception("mobility: carried subagents of %s were not all handed off", session_id)
+
+
 def _source_commit(
     server: "RelayServer", link: "PeerLink", frame: dict[str, Any]
 ) -> dict[str, Any]:
@@ -6978,6 +7176,8 @@ def _source_commit(
             device_name=server._member_name(to_device),  # noqa: SLF001
             network_id=link.network_id,
         )
+        # The tree committed with the parent's rename; finish every carried child.
+        _commit_tree_members(server, session_id, entry, to_device, str(link.network_id))
         _note_committed(server, session_id, to_device)
         return {
             "result": "committed",
@@ -7064,6 +7264,28 @@ def _source_commit(
                 refusal_code = incomplete.code
                 refusal_cause = "unlisted_content"
                 refusal_message = incomplete.message
+    # EVERY MEMBER OF THE TREE IS RE-DERIVED BEFORE ANY SOURCE COPY IS REMOVED
+    # (``tree_move``). The ready frame's per-member map must cover exactly what the
+    # destination staged; one child that does not verify refuses the whole commit,
+    # and this branch removes nothing, so the source keeps the entire tree.
+    from local_operator.network import tree_move
+
+    tree_offered = entry.get(tree_move.JOURNAL_MEMBERS_KEY) or {}
+    raw_digests = frame.get(tree_move.DIGESTS_KEY)
+    tree_reported: dict[str, str] = {}
+    if not refusal_code and tree_offered:
+        if not isinstance(raw_digests, dict):
+            refusal_code = "digest_mismatch"
+            refusal_cause = "member_content"
+            refusal_message = tree_move.missing_map_sentence()
+        else:
+            tree_reported = {
+                str(k): str(v or "") for k, v in raw_digests.items() if str(k) != session_id
+            }
+            failed = tree_move.verify_digest_map(server, entry, tree_reported)
+            if failed is not None:
+                refusal_code, refusal_message = failed
+                refusal_cause = "member_content"
     if refusal_code:
         clear_handoff_entry(server.root, session_id)
         progress_for(server).note(session_id, "prepared")
@@ -7077,7 +7299,16 @@ def _source_commit(
     entry = dict(entry)
     entry["phase"] = HANDOFF_PHASE_HANDING_OFF
     entry["at"] = time.time()
+    if tree_offered:
+        # THE CARRIED MEMBER LIST is journaled AT the commit point, and each child
+        # gets its own handing-off entry right after, so a crash anywhere later
+        # leaves every member named on disk; reconcile decides each child from the
+        # parent's fate (``tree_move.resolve_member_entry``).
+        entry[tree_move.CARRIED_KEY] = sorted(tree_reported)
+        entry.setdefault("network_id", str(link.network_id))
     write_handoff_entry(server.root, session_id, entry)
+    if tree_offered:
+        tree_move.write_member_entries(Path(server.root), session_id, entry)
     progress_for(server).note(session_id, "handing_off")
     _audit(server, AUDIT_HANDING_OFF, session_id, to_device)
 
@@ -7102,6 +7333,7 @@ def _source_commit(
         # the helper is a no-op when there is nothing to restore.
         _unstash_session_roles(server.root, session_id)
         clear_handoff_entry(server.root, session_id)
+        tree_move.clear_member_entries(Path(server.root), entry)
         progress_for(server).note(session_id, "prepared")
         _audit(server, AUDIT_ROLLED_BACK, session_id, to_device, cause="cleanup_refused")
         return {
@@ -7156,6 +7388,7 @@ def _source_commit(
         # reading it can act on it (QA round 1, Q-4).
         _unstash_session_roles(server.root, session_id)
         clear_handoff_entry(server.root, session_id)
+        tree_move.clear_member_entries(Path(server.root), entry)
         progress_for(server).note(session_id, "prepared")
         _audit(server, AUDIT_ROLLED_BACK, session_id, to_device, cause="cleanup_refused")
         return {
@@ -7179,6 +7412,9 @@ def _source_commit(
         device_name=server._member_name(to_device),  # noqa: SLF001
         network_id=link.network_id,
     )
+    # Children leave only now, once the whole tree has committed (the parent's
+    # rename above is the tree's commit point).
+    _commit_tree_members(server, session_id, entry, to_device, str(link.network_id))
     _note_committed(server, session_id, to_device)
     if retiring_chain is not None:
         _retire_moved_follow_chain(Path(server.root), retiring_chain)
@@ -8060,6 +8296,26 @@ def _reconcile_source(
     root: Path, session_id: str, entry: dict[str, Any], *, server: "RelayServer | None"
 ) -> dict[str, Any]:
     """The source's half of the table: roll back at ``prepared``, complete after."""
+    from local_operator.network import tree_move
+
+    if entry.get(tree_move.TREE_ROOT_KEY):
+        # A carried child: its fate is the parent's (§6.5 for a tree).
+        member = tree_move.resolve_member_entry(Path(root), session_id, entry)
+        if member is not None:
+            return member
+    if entry.get(tree_move.CARRIED_KEY) and str(entry.get("phase") or "") != "prepared":
+        # Re-journal every carried child (idempotent) BEFORE the parent resolves,
+        # so no crash between the two can lose a member; then decide them after.
+        tree_move.write_member_entries(Path(root), session_id, entry)
+        report = _reconcile_source_one(root, session_id, entry, server=server)
+        tree_move.resolve_carried(Path(root), entry)
+        return report
+    return _reconcile_source_one(root, session_id, entry, server=server)
+
+
+def _reconcile_source_one(
+    root: Path, session_id: str, entry: dict[str, Any], *, server: "RelayServer | None"
+) -> dict[str, Any]:
     from local_operator.session.placement import clear_handoff_entry
 
     to_device = str(entry.get("to_device") or "")
@@ -9324,6 +9580,7 @@ def _recover_from_replica(
 ) -> SessionMoveResult | SessionMoveRefusal:
     """``--from-replica``: a new-id fork of the last synced copy (§1.6, §6.5)."""
     from local_operator.network import sync as sync_mod
+    from local_operator.network import tree_move
 
     try:
         promoted = sync_mod.promote_replica(server.root, session_id)
@@ -9344,6 +9601,9 @@ def _recover_from_replica(
                 {"phase": "committed", "at": time.time()},
             ],
             "recovered": True,
+            # Always true, whether or not the session had any: a replica does not
+            # record subagents, so this device cannot tell.
+            "carry": {tree_move.NOTICE_CARRY_KEY: tree_move.recovery_notice()},
             # A replica promote is a new-id COPY of bytes this device holds; the
             # source was never asked to retire anything, so nothing is in flight.
             "state": "completed",

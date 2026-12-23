@@ -1263,68 +1263,30 @@ def _backup(
     op=revert backup_id=…`` works from that conversation; falls back to the
     proposals dir when retention already collected the session directory.
     """
-    from local_operator.profile_scope import save_profile_backup, team_revision
+    from local_operator.profile_scope import (
+        definition_backup_payload,
+        save_profile_backup,
+    )
 
     session_id = str((record.get("origin") or {}).get("session_id") or "")
     session_dir = Path(root) / "sessions" / session_id if session_id else None
     if session_dir is None or not session_dir.is_dir():
         session_dir = proposals_dir(root)
-    kind, target_id = record["kind"], record["target_id"]
-    authorized_by = f"profile-proposal:{record['id']}:{actor}"
-    if kind == "agent":
-        from local_operator.agent_profiles import profile_from_agent
-        from local_operator.agents import AgentRegistry
-        from local_operator.hub_sync.definition import definition_revision
-
-        registry = AgentRegistry(root, migrate=False)
-        row = registry.get_agent(target_id)
-        fields = dict(registry.definition_revision_fields(target_id))
-        fields["saver"] = profile_from_agent(registry, row).saver
-        payload = {
-            "kind": "agent",
-            "name": str(row.name),
-            "id": target_id,
-            "scope": "global",
-            "row": row.model_dump(mode="json"),
-            "instructions": registry.get_agent_system_prompt(target_id) or "",
-            "definition_fields": fields,
-            "base_revision": definition_revision("agent", target_id, fields),
-            "authorized_by": authorized_by,
-            "proposal_id": record["id"],
-        }
-    else:
-        from local_operator.teams import TeamRegistry
-
-        team = TeamRegistry(root).get_team(target_id)
-        payload = {
-            "kind": "team",
-            "name": team.name,
-            "id": target_id,
-            "scope": "global",
-            "row": team.model_dump(mode="json"),
-            "base_revision": team_revision(team),
-            "authorized_by": authorized_by,
-            "proposal_id": record["id"],
-        }
+    payload = definition_backup_payload(
+        root,
+        record["kind"],
+        record["target_id"],
+        authorized_by=f"profile-proposal:{record['id']}:{actor}",
+    )
+    payload["proposal_id"] = record["id"]
     backup_id = save_profile_backup(str(session_dir), payload)
     return backup_id, session_dir
 
 
 def _saved_revision(root: Path, kind: str, target_id: str) -> str:
-    from local_operator.profile_scope import team_revision
+    from local_operator.profile_scope import definition_revision_on_disk
 
-    if kind == "agent":
-        from local_operator.agent_profiles import profile_from_agent
-        from local_operator.agents import AgentRegistry
-        from local_operator.hub_sync.definition import definition_revision
-
-        registry = AgentRegistry(root, migrate=False)
-        fields = dict(registry.definition_revision_fields(target_id))
-        fields["saver"] = profile_from_agent(registry, registry.get_agent(target_id)).saver
-        return definition_revision("agent", target_id, fields)
-    from local_operator.teams import TeamRegistry
-
-    return team_revision(TeamRegistry(root).get_team(target_id))
+    return definition_revision_on_disk(root, kind, target_id)
 
 
 def _pending(root: Path, proposal_id: str) -> dict[str, Any]:

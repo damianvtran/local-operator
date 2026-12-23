@@ -632,6 +632,20 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # sentence (``push_to_peer``) or the conflict the peer recorded for this exact
     # revision (``_instructions_to_send``) into its per-peer result, which the CLI
     # line above renders. Relayed, never composed from a token.
+    # Kept in the sender's own index to tell "still the same refusal" from a new one.
+    # What a person reads is ``row_conflict_notice``, which quotes a peer's sentence
+    # only through ``_describe_rows`` above.
+    ("local_operator/network/definitions.py", "note_refusals", "reason"): (
+        1,
+        "the peer's row-refusal sentence, stored to dedupe the one-time notice",
+    ),
+    # The hub subscription runner joined this scan only because it asks the mesh which
+    # rows a paired device keeps up to date. Both reads are the HUB's skip codes for an
+    # unattended push, saved on the item; no peer or relay writes them.
+    ("local_operator/hub_sync/runner.py", "HubSyncRunner._push_due", "reason"): (
+        2,
+        "hub push skip codes persisted on the item, not mesh reasons",
+    ),
     ("local_operator/network/definitions.py", "push_to_peer", "reason"): (
         2,
         "the peer's custom-instructions and subagent-tiers apply sentences, relayed "

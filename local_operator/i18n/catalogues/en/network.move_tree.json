@@ -1,0 +1,21 @@
+{
+  "network.move_tree.travelled": "{count, plural, one {# subagent moved} other {# subagents moved}} with this conversation to {device}.",
+  "network.move_tree.left_id_exists": "{count, plural, one {# subagent stays} other {# subagents stay}} on {device} because the destination already has a session with that id: {sessions}.",
+  "network.move_tree.left_missing_transcript": "{count, plural, one {# subagent stays} other {# subagents stay}} on {device} because the transcript is missing or unreadable: {sessions}.",
+  "network.move_tree.left_too_large": "{count, plural, one {# subagent stays} other {# subagents stay}} on {device} because it is larger than the {limit} a move carries per subagent: {sessions}.",
+  "network.move_tree.left_not_owned": "{count, plural, one {# subagent stays} other {# subagents stay}} on {device} because that device does not hold it, or another move of it is under way: {sessions}.",
+  "network.move_tree.member_running": "Subagent {session} is still running ({cause}), so nothing was changed. Wait for it to finish, or queue the move with --queue.",
+  "network.move_tree.member_busy": "Subagent {session} was opened while the move was being copied, so nothing was moved. Try again once it is idle.",
+  "network.move_tree.member_changed": "Subagent {session} changed while the move was being copied, so nothing was moved. Try again.",
+  "network.move_tree.member_digest": "The destination's copy of subagent {session} does not match what this device served, so nothing was moved and this device still holds the conversation and its subagents.",
+  "network.move_tree.unknown_member": "The destination reported subagent {session}, which this move did not offer, so nothing was moved.",
+  "network.move_tree.refused_destination_too_old": "{device} runs an older lop that cannot receive this conversation's {count, plural, one {# subagent} other {# subagents}}, so nothing was moved. Update lop on {device}, then move again.",
+  "network.move_tree.refused_keep_unsupported": "This conversation has {count, plural, one {# subagent} other {# subagents}}, and a copy (--keep) cannot carry them yet, so nothing was copied. Move it without --keep.",
+  "network.move_tree.refused_recall_unsupported": "This conversation has {count, plural, one {# subagent} other {# subagents}}, and pulling it here (--to local) cannot carry them yet, so nothing was moved. Run the move on {device} with --to naming this device instead.",
+  "network.move_tree.missing_map": "The destination did not report a digest for each subagent it copied, so nothing was moved and this device still holds the conversation and its subagents.",
+  "network.move_tree.will_travel": "{count, plural, one {# subagent} other {# subagents}} will move with this conversation to {device}.",
+  "network.move_tree.not_adopted": "{count, plural, one {# subagent} other {# subagents}} reached {device} but could not be opened there; the verified copy is kept in that device's staging folder: {sessions}.",
+  "network.move_tree.member_too_large": "subagent {session} is larger than the {limit} a move carries per subagent",
+  "network.move_tree.answer_too_large": "The records for this conversation's {count, plural, one {# subagent} other {# subagents}} are {size}, more than the {limit} one move can send, so nothing was moved. Delete finished subagents you no longer need, then move again.",
+  "network.move_tree.replica_conversation_only": "This recovers only the conversation. Any subagents it had are not included."
+}
