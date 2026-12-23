@@ -1350,6 +1350,11 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
     tail_facts = _valid_tail_facts(raw.get("tail_facts"), size)
     if tail_facts is None:
         return None
+    # A scan shares these strings between rows and tables; JSON gives every use its
+    # own copy. Every process that opens the session holds them, so share again.
+    kinds: dict[str, str] = {}
+    for fact in facts:
+        fact["source_class"] = kinds.setdefault(fact["source_class"], fact["source_class"])
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1365,7 +1370,10 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
         source_projection_facts=facts,
-        journal_ranges={id_: tuple(span) for id_, span in raw_ranges.items()},
+        journal_ranges={
+            (row_id if row_id == id_ else id_): tuple(span)
+            for row_id, (id_, span) in zip(raw_rows, raw_ranges.items(), strict=True)
+        },
         journal_rows=(
             {
                 str(key): value

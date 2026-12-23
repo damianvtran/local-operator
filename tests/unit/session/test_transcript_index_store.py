@@ -1117,3 +1117,15 @@ def test_a_build_without_batches_reads_the_same_snapshot(tmp_path):
     one_line = json.dumps(document, separators=(",", ":")).encode()
     assert batched_json.decode([one_line]) == batched_json.decode([text]) == document
     assert list(document) == [k for k in ti._document(_full_scan(tmp_path)) if k in document]
+
+
+def test_a_cold_load_shares_row_strings_between_tables_as_a_scan_does(tmp_path):
+    """Each process that opens a session holds these; JSON stores every use again."""
+    _append(tmp_path, _rows(0, 50))
+    ti.refresh_index(tmp_path, SID)
+    index = _cold(tmp_path)
+    assert index is not None
+    facts = index.source_projection_facts
+    ranges = {id_: id_ for id_ in index.journal_ranges}
+    assert len(facts) == 100 and all(ranges[fact["id"]] is fact["id"] for fact in facts)
+    assert len({id(fact["source_class"]) for fact in facts}) == 1
