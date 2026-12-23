@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "10c61f6d599e0f28037e9d5671fb8e73e23400418151087c7b024b993b3d11e9",
+  "history_sha256": "b56450bb65a98d1c135615c9d58b1ab7002fb8dbeea80e54a56e22758e62ab05",
   "entries": [
     {
       "locale": "vi",
@@ -323,6 +323,34 @@
       },
       "status": "passed",
       "note": "Independent audit, PR #5683 @ 271eceee714: 16 new keys: meaning, limit and refusals exact. MINOR open: 'thứ {place}' in waiter/waiter_no_limit can read as a weekday; 'vị trí {place}' is clearer. 25 other keys unchanged."
+    },
+    {
+      "locale": "vi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "7184321f7ea6a8cca98a98dfc9901e6a0f6167f5e4311446d07f793153fc0946",
+      "context_sha256": "51fcae11626425407dc72719cb1d8757083baf79b882ccd712144297d4c04842",
+      "target_sha256": "af8a860e713ccf53a4fd0e122c86a29be79e96a47bd93fb78f21213af449671d",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent, session 5e4e9f670c17; did not author the en source. waiter and waiter_no_limit edited later in commit 9cecf2e377d (editing session not relayed), applying the auditor's suggested wording",
+        "session": "5e4e9f670c17",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 6ea945f62bc3; did not author the en source or the translation (session 5e4e9f670c17); suggested the 'vị trí {place}' wording of 2 values but did not edit the catalogue",
+        "session": "6ea945f62bc3",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Re-check, PR #5683 @ 9cecf2e377d: waiter and waiter_no_limit now say 'vị trí {place}', closing the MINOR; rendered with places 1, 2 and 7. The wording was the auditor's own suggestion. The other 39 values are unchanged since the last passed receipt."
     }
   ]
 }
