@@ -181,11 +181,12 @@ async def test_removed_view_refuses_new_windows_and_a_new_grant_restores_them(
             assert bridge.epoch != epoch
             # The open window is not closed and is sent nothing more.
             assert sub.id in bridge.subscribers and sub.awaiting_live
+            lease = {"subscription_id": sub.id, "visible": True, "can_notify": False}
+            watched = await client.post(f"/v1/desktop/sessions/{sid}/watch", json=lease)
+            assert watched.status_code == 200, watched.text
 
-            refused_epoch = bridge.epoch
             again = await client.get(f"/v1/desktop/sessions/{sid}")
             assert again.status_code == 403
-            assert bridge.epoch == refused_epoch or bridge.remote is not None
 
             await asyncio.to_thread(_set_view, created.server_b, created.server_a, granted=True)
             back = await client.get(f"/v1/desktop/sessions/{sid}")
@@ -271,6 +272,73 @@ async def test_a_drop_serves_nothing_kept_and_the_open_window_resumes(
             assert bridge.epoch == epoch
             await window.aclose()
             await late_window.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["refusal", "drop"])
+async def test_a_sync_that_landed_late_changes_nothing(
+    peer_pair: Any, monkeypatch: pytest.MonkeyPatch, ends: str  # noqa: F811
+) -> None:
+    """The viewer's loop was busy across the sync's deadline and adopted it just after."""
+    from local_operator.session.attached import AttachedSession
+
+    on_time = AttachedSession._await_frontend
+    pending: list[bool] = []
+
+    async def busy(self: Any, future: Any, *, timeout: float, **options: Any) -> Any:
+        pending.append(not future.done())
+        asyncio.get_running_loop().call_soon(lambda: time.sleep(timeout + 0.05))
+        return await on_time(self, future, timeout=timeout, **options)
+
+    monkeypatch.setattr(AttachedSession, "_await_frontend", busy)
+    async with _live_conversation(peer_pair, monkeypatch) as (created, pool, client):
+        sid = created.session_id
+        async with pool.session(sid, read=True) as bridge:
+            assert await _wait(lambda: not bridge.remote.is_cold)
+            assert MARKER in json.dumps(await bridge.snapshot()) and any(pending)
+            epoch, cursor = bridge.epoch, bridge.sequence
+            if ends == "refusal":
+                await asyncio.to_thread(
+                    _set_view, created.server_b, created.server_a, granted=False
+                )
+                assert await _wait(lambda: bridge.remote is None or bridge.remote.is_cold)
+                assert await _reads(client, sid, epoch=epoch, after_seq=cursor) == REFUSED
+                return
+            facade = bridge.remote
+            with monkeypatch.context() as cut:
+                cut.setattr(created.server_a, "_ensure_link", lambda *_a, **_k: None)
+                await asyncio.to_thread(_drop_stream, created)
+                assert await _wait(lambda: facade.is_cold)
+                answers = await _reads(client, sid, epoch=epoch, after_seq=cursor)
+                assert set(answers.values()) == {(200, False)}
+
+
+@pytest.mark.asyncio
+async def test_every_read_that_hears_the_refusal_first_says_so(
+    peer_pair: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """The other routes that read the conversation's state, each on a bridge just built."""
+    from local_operator.server.routes import desktop_catalogues, desktop_lifecycle
+
+    async with _live_conversation(peer_pair, monkeypatch) as (created, _pool, client):
+        for module in (desktop_catalogues, desktop_lifecycle):
+            client._transport.app.include_router(module.router)
+        base = f"/v1/desktop/sessions/{created.session_id}"
+        assert (await client.get(base)).status_code == 200
+        await asyncio.to_thread(_set_view, created.server_b, created.server_a, granted=False)
+        action = {
+            "action_id": "prv_" + "a" * 32,
+            "receipt_id": "r",
+            "tool_call_id": "t",
+            "profile_kind": "agent",
+            "profile_name": "n",
+        }
+        for path in ("children/a1b2c3d4e5f6/status", "mcp", "variables", "failovers"):
+            answer = await client.get(f"{base}/{path}")
+            assert answer.status_code == 403, (path, answer.text)
+            assert answer.json()["detail"]["code"] == "remote_view_denied"
+        answer = await client.post(f"{base}/profile-action-status", json=action)
+        assert answer.status_code == 403, answer.text
 
 
 @pytest.mark.asyncio

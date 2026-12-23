@@ -23,13 +23,20 @@ from local_operator.network.projection import (
     RemoteStreamRefused,
     refuses_view,
 )
+from local_operator.server.utils import desktop_sessions as ds
 from local_operator.server.utils.desktop_sessions import (
     DesktopSessionBridge,
     RemoteViewDenied,
 )
 from local_operator.session import attached
 from local_operator.session.attached import AttachedSession
-from tests.unit.server.test_desktop_remote_open import StubRemoteOwner, _peer_row
+from tests.unit.server.test_desktop_remote_open import (  # noqa: F401 — remote_api is a fixture
+    StubRemoteOwner,
+    _answer_rows,
+    _peer_row,
+    _remote_facade,
+    remote_api,
+)
 
 KEPT = "a row the stream delivered"
 FRESH = "a row the owner just served"
@@ -282,31 +289,300 @@ def test_the_authoriser_still_says_it_in_the_words_this_reads() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("message", "dials"), [(NO_VIEW, 1), ("session ab12 does not live on this device", 2)]
+    ("message", "refused"), [(NO_VIEW, True), ("session ab12 does not live on this device", False)]
 )
-async def test_recovery_stops_at_a_refused_view_and_at_nothing_else(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, dials: int
+async def test_the_redial_ends_with_a_refused_view_and_with_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, refused: bool
 ) -> None:
+    """The refusal drops the facade, and the loop goes with it: no stop of its own."""
     from local_operator.session.frontend_state import FRONTEND_CAPABILITY
 
     bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
     monkeypatch.setattr(attached, "COLD_FALLBACK_S", 1.0)
     record = SimpleNamespace(protocol=99, capabilities=[FRONTEND_CAPABILITY], pid=1)
     facade._owner.locate = lambda: (record, 1)
+    facade._owner.make_client = lambda *_a, **_k: SimpleNamespace(
+        connected=False, close=lambda: None
+    )
     dialled = []
 
-    async def dial(_record: Any) -> Any:
+    async def connect(*_args: Any, **_kwargs: Any) -> None:
         dialled.append(time.monotonic())
         raise RemoteStreamRefused("not_authorised", message)
 
-    facade._dial = dial
+    facade._connect_client = connect
     try:
         facade._client.connected = False
         facade._on_disconnected("owner exited")
-        await asyncio.wait_for(facade._recovery_task, 10)
-        assert len(dialled) == 1 if dials == 1 else len(dialled) >= dials
-        assert facade.is_cold and not facade._recovering
-        # Rebindable either way: a later read can pick up access that came back.
-        assert facade._can_go_cold and facade._runtime_ready.is_set()
+        await asyncio.wait_for(asyncio.gather(facade._recovery_task, return_exceptions=True), 10)
+        await asyncio.gather(*bridge._disposals)
+        assert not facade._recovering
+        if refused:
+            assert len(dialled) == 1 and bridge.remote is None
+        else:
+            assert len(dialled) > 1 and bridge.remote is facade and facade.is_cold
     finally:
         await _close(bridge)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["drop", "refusal"])
+@pytest.mark.parametrize("route", ["snapshot", "history", "events"])
+async def test_a_sync_that_lands_late_is_held_to_the_same_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_answer: dict[str, Any],
+    route: str,
+    ends: str,
+) -> None:
+    """A sync adopted after its deadline delivers the same content as one inside it."""
+    bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
+    facade._verified_at = None
+    late = asyncio.get_running_loop().create_future()
+    landing = asyncio.create_task(asyncio.sleep(0, None))
+    landing.add_done_callback(lambda _task: late.set_result("sync"))
+
+    async def read() -> Any:
+        if route != "events":
+            return await getattr(bridge, route)()
+        stream = bridge.events(bridge.subscribe(), epoch=bridge.epoch, after_seq=bridge.sequence)
+        try:
+            return [await anext(stream), await anext(stream)]
+        finally:
+            await stream.aclose()
+
+    try:
+        assert await facade._await_frontend(late, timeout=0) == "sync"
+        assert facade.verified_at is not None
+        # ...and the rule does not rest on that mark: the content is its own evidence.
+        facade._verified_at = None
+        facade._client.connected = False
+        if ends == "refusal":
+            owner_answer["denied"] = True
+            with pytest.raises(RemoteViewDenied):
+                await read()
+            assert bridge.remote is None
+        else:
+            answer = json.dumps(await read())
+            assert KEPT not in answer and FRESH in answer
+            assert bridge.remote is facade
+    finally:
+        await _close(bridge)
+
+
+@pytest.mark.asyncio
+async def test_content_no_one_vouched_for_is_still_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_answer: dict[str, Any]
+) -> None:
+    """Each thing a facade can hold is enough by itself, and so is not knowing."""
+    bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
+    state = bridge._canonical_state()
+    try:
+        facade._client.connected, facade._verified_at = False, None
+        bridge._unattached_state = state  # the state as built, and rows
+        assert bridge._view_is_retained()
+        facade.history = lambda: []
+        assert not bridge._view_is_retained(), "nothing was delivered: an idle conversation"
+        bridge._unattached_state = None  # another state, and no rows
+        assert bridge._view_is_retained()
+        bridge._unattached_state = state
+
+        def unreadable() -> Any:
+            raise RuntimeError("not hydrated")
+
+        facade.history = unreadable
+        assert bridge._view_is_retained()
+        bridge._owner_view_changed(False)
+        assert bridge.remote is None
+    finally:
+        await _close(bridge)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["drop", "drop_and_return", "refusal"])
+async def test_an_open_window_is_never_emptied_by_its_own_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_answer: dict[str, Any], ends: str
+) -> None:
+    """The stream ends while the snapshot an open window is owed is being read."""
+    bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
+    sub = bridge.subscribe(frontend_replace=True)
+    stream = bridge.events(sub, epoch=None, after_seq=0)
+    build = bridge._wire_state_off_loop
+    told: asyncio.Task[dict[str, Any]] | None = None
+    drops = 1
+
+    async def ends_during(capture: Any) -> Any:
+        nonlocal drops
+        built = await build(capture)
+        if drops:
+            drops -= 1
+            facade._client.connected = False
+        elif ends == "drop_and_return" and not facade._client.connected:
+            facade._client.connected = True
+            facade._note_owner_view(True)
+        return built
+
+    async def next_break() -> dict[str, Any]:
+        while (frame := await anext(stream))["type"] not in ("gap", "snapshot"):
+            pass
+        return frame
+
+    try:
+        assert (await anext(stream))["type"] == "open"
+        assert KEPT in json.dumps(await anext(stream))
+        # The owner cannot be asked either, or refuses: both would be an empty page.
+        if ends == "refusal":
+            owner_answer["denied"] = True
+        else:
+            monkeypatch.setattr(projection, "peer_stored_history_page", lambda *_a, **_k: None)
+        monkeypatch.setattr(bridge, "_wire_state_off_loop", ends_during)
+        bridge.sequence += 1
+        bridge._request_resync(sub, bridge.sequence)
+        told = asyncio.create_task(next_break())
+        if ends != "drop_and_return":
+            await asyncio.wait({told}, timeout=0.5)
+            assert not told.done(), "an open window was sent a snapshot with nothing in it"
+            assert sub.awaiting_live and sub.id in bridge.subscribers
+            if ends == "refusal":
+                assert bridge.remote is None
+                return
+            facade._client.connected = True
+            facade._note_owner_view(True)
+        assert (await asyncio.wait_for(told, 10))["type"] == "gap"
+        assert KEPT in json.dumps(await next_break())
+    finally:
+        if told is not None and not told.done():
+            told.cancel()
+            await asyncio.gather(told, return_exceptions=True)
+        await stream.aclose()
+        await _close(bridge)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_comes_and_goes_within_one_read_leaves_nothing_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_answer: dict[str, Any]
+) -> None:
+    bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
+    facade._client.connected = False
+    page_read = asyncio.Event()
+    history = bridge.history
+
+    async def lands(**_budget: Any) -> bool:
+        facade._client.connected = not page_read.is_set()
+        return facade._client.connected
+
+    async def read_page(**ask: Any) -> Any:
+        page = await history(**ask)
+        page_read.set()
+        return page
+
+    async def title() -> str:
+        await page_read.wait()
+        facade._client.connected = False
+        return ""
+
+    facade.attach_existing = lands
+    monkeypatch.setattr(bridge, "history", read_page)
+    monkeypatch.setattr(bridge, "_stored_title_fallback", title)
+    try:
+        frame = json.dumps(await bridge.snapshot())
+        assert KEPT not in frame and FRESH in frame
+    finally:
+        await _close(bridge)
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_from_an_empty_page_is_not_resumed_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_answer: dict[str, Any]
+) -> None:
+    """Opened while the owner was away, back once it returned: the rows are still owed."""
+    bridge, facade = await _attached_bridge(tmp_path, monkeypatch)
+
+    async def reopen() -> list[dict[str, Any]]:
+        cursor = {"epoch": bridge.epoch, "after_seq": bridge.sequence, "delta_resume": True}
+        stream = bridge.events(bridge.subscribe(), **cursor)
+        try:
+            return [await anext(stream), await asyncio.wait_for(anext(stream), 5)]
+        finally:
+            await stream.aclose()
+
+    try:
+        live = bridge.events(
+            bridge.subscribe(), epoch=bridge.epoch, after_seq=bridge.sequence, delta_resume=True
+        )
+        assert (await anext(live))["payload"].get("delta_resumed") is True
+        await live.aclose()
+
+        monkeypatch.setattr(projection, "peer_stored_history_page", lambda *_a, **_k: None)
+        facade._client.connected = False
+        page = (await bridge.snapshot())["payload"]["history"]
+        assert page["entries"] == [] and page["cursor_missing"] is True
+        facade._client.connected = True
+        opened, snapshot = await reopen()
+        assert not opened["payload"].get("delta_resumed")
+        assert KEPT in json.dumps(snapshot)
+    finally:
+        await _close(bridge)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["failure", "cancelled", "client_left"])
+async def test_an_events_read_that_ends_early_gives_everything_back(
+    remote_api: Any, monkeypatch: pytest.MonkeyPatch, ends: str  # noqa: F811
+) -> None:
+    """``/events`` reads its first frame before responding; nothing may outlive that."""
+    client, root = remote_api
+    monkeypatch.setattr(ds, "RECONNECT_DWELL_S", 0)
+    row = _peer_row()
+    _answer_rows(monkeypatch, row)
+    _remote_facade(monkeypatch, root)
+    reading, answer = asyncio.Event(), asyncio.Event()
+    held: list[Any] = []
+
+    async def stored(bridge: Any, **_ask: Any) -> dict[str, Any]:
+        held.append((bridge, *bridge.subscribers.values()))
+        reading.set()
+        await answer.wait()
+        if ends == "failure":
+            raise RuntimeError("the read broke")
+        return {"entries": [], "has_more": False, "cursor_missing": True, "has_newer": None}
+
+    monkeypatch.setattr(DesktopSessionBridge, "_peer_stored_history", stored)
+    request = client.build_request("GET", f"/v1/desktop/sessions/{row.id}/events")
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": request.url.path,
+        "raw_path": request.url.raw_path,
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(key.lower(), value) for key, value in request.headers.raw],
+        "server": ("localhost", 80),
+        "client": ("127.0.0.1", 1),
+    }
+    started: list[Any] = []
+
+    async def receive() -> Any:
+        return {"type": "http.disconnect"}
+
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            started.append(message["status"])
+
+    call = asyncio.create_task(client._transport.app(scope, receive, send))
+    await asyncio.wait_for(reading.wait(), 10)
+    ((bridge, sub),) = held
+    assert bridge.users == 1 and not started, "the read comes before the response"
+    if ends == "cancelled":
+        call.cancel()
+    else:
+        answer.set()
+    await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 10)
+    assert bridge.users == 0
+    assert not bridge.subscribers and not bridge._dwell_tasks
+    # What is published from here on reaches no queue nobody reads.
+    queued = sub.queue.qsize()
+    bridge.publish("event", {"type": "probe"})
+    assert sub.queue.qsize() == queued

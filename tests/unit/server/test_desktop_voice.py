@@ -75,6 +75,8 @@ class FakeRemote:
 
 
 class FakeBridge:
+    awaits_owner = False
+
     def __init__(self, remote: FakeRemote) -> None:
         self.remote = remote
         self.published: list[tuple[str, dict[str, Any]]] = []
@@ -742,6 +744,19 @@ async def test_text_announces_a_pending_approval_from_its_card_and_answers_nothi
     assert ask.status_code == 404
     assert rig.pool.remote.gate_answers == []
     assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_text_does_not_announce_a_card_kept_from_a_stream_that_ended(
+    rig: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    rig.pool.remote.pending_gate = SimpleNamespace(
+        request_id="gate-1", kind="approval", title="bash", detail="rm -rf build/"
+    )
+    monkeypatch.setattr(FakeBridge, "awaits_owner", True)
+    kept = await _text(rig, SESSION_A, {"kind": "gate", "request_id": "gate-1"})
+    assert kept.status_code == 404 and "rm -rf" not in kept.text
 
 
 @pytest.mark.asyncio

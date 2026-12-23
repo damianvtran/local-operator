@@ -1575,7 +1575,10 @@ opened meanwhile is sent `gap` and a new snapshot then.
 
 When the owner answers that this device may not view the conversation, those three
 routes answer `403` with `detail.code` `"remote_view_denied"` and a sentence naming
-the device. `/events` does so before the stream starts. The answer is about now:
+the device. `/events` does so before the stream starts. So do the other reads of
+the conversation's own state (`children/{id}/status`, `mcp`, `variables`,
+`failovers`, `skills`, command entities, `profile-action-status`) when they are the
+first to hear it. The answer is about now:
 every read asks again, so the next one after access returns is an ordinary `200`
 under a new `epoch`. A device that cannot be reached never produces this code.
 Local conversations are not affected.
