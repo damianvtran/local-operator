@@ -53,8 +53,8 @@ GATE_CLOSED = (
     "Do not send the value or switch channels."
 )
 UNAVAILABLE = (
-    "Radient Vault returned 'unavailable' for this request. Stop and report that refusal; "
-    "do not retry now."
+    "Radient Vault is temporarily unavailable, so do not retry now. Tell the user, and try "
+    "again in a few minutes."
 )
 NOT_CONNECTED = (
     "This agent has no live Radient Vault access. Ask the user to run "

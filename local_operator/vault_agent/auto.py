@@ -79,7 +79,15 @@ _CLOCK_SKEW_SECONDS = 60
 _REVOKED_CODES = frozenset({"device_revoked", "endpoint_revoked"})
 #: Why a background setup failed, when the person can do or wait for something. It stays
 #: quiet until they send or save, and then says so.
-_TOLD_ON_USE = frozenset({"team_not_ready", "identity_unsupported", "endpoint_limit"})
+_TOLD_ON_USE = frozenset(
+    {
+        "team_not_ready",
+        "identity_unsupported",
+        "endpoint_limit",
+        "roster_full",
+        "vault_unavailable",
+    }
+)
 
 REMOVED = (
     "This computer's Vault access was removed, so it won't set itself up again. If the user "
@@ -214,36 +222,69 @@ def set_up_for_use(
     """The same setup, now, because someone wants to send or save something.
 
     Does nothing when this computer is set up. Otherwise it raises what the background
-    kept quiet about, in words the person can act on. A removal still holds.
+    kept quiet about, in words the person can act on. A removal still holds. It skips
+    the retry wait, so a send may call it only after checking who asked.
     """
+
+    from local_operator.hub_org import eligibility as hub
 
     if eligibility.is_open(config_dir):
         return
+    if not hub.eligible_orgs(config_dir):
+        hub.refresh(config_dir, boundary="explicit")  # Nothing has looked up the Team yet.
     if _several_teams(config_dir):
         raise bridge_off(config_dir, sending=sending)
     try:
         added = _ensure(config_dir, True, None, person_factory, clock, trust_anchor)
     except Exception as exc:  # noqa: BLE001 - classified; no upstream text is repeated
         raise _setup_refusal(config_dir, exc, sending) from None
-    if added:
-        eligibility.refresh(config_dir, boundary="vault-setup", force=True)
+    if not added and not _recheck_due(config_dir):
+        if _team_to_set_up(config_dir) is not None:  # Only a missing sign-in leaves this.
+            raise VaultAgentRefusal("identity_required", SIGNED_OUT)
+        return
+    seen = eligibility.refresh(config_dir, boundary="vault-setup", force=True)
+    if seen.state == "error" and not eligibility.is_open(config_dir):
+        raise VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
+    if seen.state == "signed_out":
+        raise VaultAgentRefusal("identity_required", SIGNED_OUT)
+
+
+def _recheck_due(config_dir: Path) -> bool:
+    """Set up here, and closed only because the last status check failed or is old.
+
+    One failed check closes Vault until the next timer. That is an outage, not a "no".
+    """
+
+    from local_operator.hub_org.eligibility import eligible_orgs
+
+    if eligibility.is_locally_stopped(config_dir) or eligibility.is_open(config_dir):
+        return False
+    enrollment = eligibility.read_enrollment(config_dir)
+    if (
+        enrollment is None
+        or enrollment.state != "active"
+        or enrollment.tenant_id not in {org.tenant_id for org in eligible_orgs(config_dir)}
+    ):
+        return False
+    data = eligibility._read_json(eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME)
+    return data is None or bool(data.get("last_error_at")) or data.get("eligible") is True
 
 
 def needs_a_send(config_dir: Path) -> bool:
-    """Whether only a send or a save can finish setup, or say what blocks it.
+    """Whether a send or a save could finish setup, or say what blocks it.
 
     Local facts only; never raises. Without it the tool would not offer Vault, and the
     person would never hear the reason.
     """
 
     try:
-        if _several_teams(config_dir):
+        if _several_teams(config_dir) or _recheck_due(config_dir):
             return True
         found = _team_to_set_up(config_dir)
-        return (
-            found is not None
-            and _read_teams(config_dir).get(found[0], {}).get("refusal") in _TOLD_ON_USE
-        )
+        if found is None:
+            return False
+        row = _read_teams(config_dir).get(found[0], {})
+        return not row or row.get("refusal") in _TOLD_ON_USE  # No row: not tried yet.
     except Exception:  # noqa: BLE001 - an unknown state offers nothing
         return False
 
@@ -341,8 +382,10 @@ def _set_up(
             if code == "team_not_ready":
                 # Radient is still creating the Team's record, which takes minutes.
                 wait, failures = _RETRY_SECONDS, -1
-            elif status == 404 or code == "identity_unsupported":
+            elif status == 404 or code in ("identity_unsupported", "roster_full"):
                 wait = _RETRY_MAX_SECONDS
+            elif is_ambiguous_transport_error(exc) or (status or 0) >= 500:
+                code = "vault_unavailable"  # An outage, whatever it was called.
             _remember(
                 config_dir,
                 tenant,
@@ -698,12 +741,18 @@ _REFUSALS: dict[str, tuple[str, str]] = {
         "The user's Team can't use Vault now. Ask a Team owner to check the Team plan and that "
         "Vault is on.",
     ),
+    "roster_full": (
+        "Nothing was sent: the user's Team already has the most people Vault allows, so no one "
+        "can be added. Ask a Team owner to remove people who have left the Team, then try again.",
+        "The user's Team already has the most people Vault allows, so no one can be added. Ask a "
+        "Team owner to remove people who have left the Team, then try again.",
+    ),
     "rate_limited": (
         "Too many Vault sends in a short time. Nothing was sent. Wait an hour, then try again.",
         "Too many Vault requests in a short time. Wait an hour, then try again.",
     ),
 }
-_TEMPORARY = (
+TEMPORARY = (
     "Radient Vault didn't answer. Nothing was sent. Try again in a few minutes.",
     "Radient Vault didn't answer. Try again in a few minutes.",
 )
@@ -728,14 +777,14 @@ def _refusal(
             return VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED)
         return VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
     if status is None or status >= 500 or code in ("op_conflict", "outcome_unknown"):
-        return VaultAgentRefusal("unavailable", _TEMPORARY[0 if sending else 1])
+        return VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
     # Sign-in, Team MFA, a paused device and the clock already have a clear next step.
     known = refusal_for(config_dir, exc, operation="share" if sending else "resolve", native=True)
     if known.code in ("identity_required", "proof_invalid", "endpoint_paused") or (
         known.code.startswith("org_mfa_")
     ):
         return known
-    return VaultAgentRefusal(known.code, _TEMPORARY[0 if sending else 1])
+    return VaultAgentRefusal(known.code, TEMPORARY[0 if sending else 1])
 
 
 def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> VaultAgentRefusal:
@@ -752,7 +801,7 @@ def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> Vault
         return refusal_for(
             config_dir, exc, operation="share" if sending else "resolve", native=True
         )
-    return VaultAgentRefusal("unavailable", _TEMPORARY[0 if sending else 1])
+    return VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
 
 
 def bridge_off(config_dir: Path, *, sending: bool) -> VaultAgentRefusal:

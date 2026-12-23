@@ -283,16 +283,17 @@ async def _verify(
     )
 
 
-async def request_for_person(
-    context: ToolContext | None, draft: ShareDraft, recipient: str
-) -> OwnerRequest:
-    """The operator's own request for this send, or a refusal that says what to ask.
+async def check_who_asked(
+    context: ToolContext | None, *, name: str, second_secret: str | None, recipient: str
+) -> None:
+    """Refuse a send this person did not ask for, from local facts only.
 
-    A turn started by a peer, Team Bridge, a wake, a monitor or a subagent ends here,
-    whatever its text says: ``_verify`` asks the session who typed, not the model.
+    Runs before anything that could reach Radient: a peer, Team Bridge, a wake, a monitor
+    or a subagent must not even start this computer's setup. Every message that passes
+    :func:`request_for_person` passes here; that one still decides, with the Team's
+    member list and every stored credential.
     """
-    name = draft.source_secret
-    if draft.source_username_secret is not None:
+    if second_secret is not None:
         raise VaultAgentRefusal(
             "one_credential",
             "One request sends one credential, so nothing was sent. Pass a username that isn't "
@@ -307,16 +308,75 @@ async def request_for_person(
             "the teammate's display name only words. Ask the user to store the credential under "
             "such a name, or to use a vault they already share with that person (pass vault_id).",
         )
-    ask = VaultAgentRefusal(
+    if context is None or context.bridge_runtime is None:
+        raise auto.bridge_off(config_dir(), sending=True)
+    if not callable(
+        getattr(context.variables, "register_redaction", None)
+    ) or not owner_request_plausible(context, {"name": name, "recipient": recipient}):
+        raise _ask_the_user(command)
+
+    def described() -> str:
+        store = open_store(config_dir())
+        store.revision(name)  # Raises SecretNotFound. No value is opened.
+        return next((r.description or "" for r in store.list() if r.name == name), "")
+
+    try:
+        description = await asyncio.to_thread(described)
+    except SecretNotFound:
+        raise _not_stored(name) from None
+    except Exception as exc:  # noqa: BLE001 - closed copy; the type only
+        logger.debug("vault_share: store not read (%s)", type(exc).__name__)
+        raise _not_checked() from None
+    # Only the named credential and person: the message has to point at both. Anything
+    # ambiguous between two of either is left to the full check, which knows them all.
+    only = TransferSnapshot(
+        name=name, recipient=recipient, labels=(recipient,), secrets=((name, description),)
+    )
+    ask = context.owner_turn_witness
+    witness = ask(command, only) if ask is not None else None
+    if not (isinstance(witness, OwnerTurnWitness) and witness.ok):
+        raise _ask_the_user(command)
+
+
+def _ask_the_user(command: str) -> VaultAgentRefusal:
+    return VaultAgentRefusal(
         "ask_the_user",
         "Nothing was sent: the user's latest message has to name both the credential and the "
         f'person. Ask them in chat to reply: "{command}". Then call this again.',
     )
-    runtime = context.bridge_runtime if context is not None else None
-    if context is None or runtime is None:
-        raise auto.bridge_off(config_dir(), sending=True)
-    if not callable(getattr(context.variables, "register_redaction", None)):
-        raise ask
+
+
+def _not_stored(name: str) -> VaultAgentRefusal:
+    return VaultAgentRefusal(
+        "secret_not_found",
+        f"Nothing was sent: no stored credential is named {name}. Check op='list', then ask "
+        "the user which one they mean. One held for this session only has to be stored first: "
+        f"they can run `lop secret set {name}` in a terminal.",
+    )
+
+
+def _not_checked() -> VaultAgentRefusal:
+    return VaultAgentRefusal(
+        "not_checked",
+        "Nothing was sent: the user's request couldn't be checked on this computer. Try "
+        "again in a minute.",
+    )
+
+
+async def request_for_person(
+    context: ToolContext | None, draft: ShareDraft, recipient: str
+) -> OwnerRequest:
+    """The operator's own request for this send, or a refusal that says what to ask.
+
+    A turn started by a peer, Team Bridge, a wake, a monitor or a subagent ends here,
+    whatever its text says: ``_verify`` asks the session who typed, not the model.
+    """
+    name = draft.source_secret
+    await check_who_asked(
+        context, name=name, second_secret=draft.source_username_secret, recipient=recipient
+    )
+    assert context is not None and context.bridge_runtime is not None
+    runtime = context.bridge_runtime
     if runtime.owner is None or runtime.owner.tenant_id != draft.gate.tenant_id:
         raise VaultAgentRefusal(
             "wrong_team",
@@ -326,12 +386,7 @@ async def request_for_person(
     try:
         request = await _verify(context, draft, recipient)
     except SecretNotFound:
-        raise VaultAgentRefusal(
-            "secret_not_found",
-            f"Nothing was sent: no stored credential is named {name}. Check op='list', then ask "
-            "the user which one they mean. One held for this session only has to be stored first: "
-            f"they can run `lop secret set {name}` in a terminal.",
-        ) from None
+        raise _not_stored(name) from None
     except _DirectoryUnavailable:
         raise VaultAgentRefusal(
             "directory_unavailable",
@@ -352,13 +407,9 @@ async def request_for_person(
         ) from None
     except Exception as exc:  # noqa: BLE001 - closed copy; the type only
         logger.debug("vault_share: request not verified (%s)", type(exc).__name__)
-        raise VaultAgentRefusal(
-            "not_checked",
-            "Nothing was sent: the user's request couldn't be checked on this computer. Try "
-            "again in a minute.",
-        ) from None
+        raise _not_checked() from None
     if request is None:
-        raise ask
+        raise _ask_the_user(f"send {name} to {recipient}'s agent")
     return request
 
 
@@ -409,6 +460,8 @@ async def send_to_person(
                 "Don't retry. Tell the user, and ask them to repeat the request if they still "
                 "want to send it.",
             ) from None
+        if exc.code == "unavailable":
+            raise VaultAgentRefusal(exc.code, auto.TEMPORARY[0]) from None
         if isinstance(exc, ChallengeRefused) or exc.code in _CHANGED_CODES:
             raise VaultAgentRefusal(
                 exc.code,

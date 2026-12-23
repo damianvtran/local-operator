@@ -47,24 +47,37 @@ def test_one_message_sends_and_the_other_agent_saves_and_uses_it(
         assert done.returncode == 0, text + "\n".join(radient.calls)
         return done.stdout
 
-    # Both computers start. Each sets itself up, silently and once.
+    # Alice's computer sets itself up, silently and once. Ola's has done nothing yet.
     assert step("Alice", alice, STEP, "start") == ""
-    assert step("Ola", ola, STEP, "start") == ""
     assert step("Alice", alice, STEP, "start") == ""
-    assert len(radient.devices) == 2 and radient.count("/vaults/agent/device") == 2
+    assert len(radient.devices) == 1 and radient.count("/vaults/agent/device") == 1
 
     send = {"op": "vault_share", "source_secret": "OPENAI_KEY", "recipient": "Ola"}
     sent = step("Alice", alice, STEP, "tool", json.dumps(send), "Send Ola my OpenAI key")
     found = re.search(r'"vault_id": "(vlt_\w+)", "item_id": "(vit_\w+)"', sent)
     assert found, sent
-    assert "expires on 20" in sent and "isn't set up" not in sent
+    assert "Ola's Local Operator isn't set up for Vault yet" in sent
+    assert re.search(r"20\d\d-\d\d-\d\d", sent)
 
     # What Ola's agent is shown with the message, and the call it names.
     hint = VaultItemPill(found[1], found[2]).agent_hint()
     transcript.append(f"[Ola] message reference\n{hint}")
     take = {"op": "vault_resolve", "vault_id": found[1], "item_id": found[2], "save_as": "OLA_KEY"}
     assert all(f'"{part}"' in hint for part in (take["op"], found[1], found[2]))
-    step("Ola", ola, STEP, "tool", json.dumps(take), "Save the key Alice sent")
+    message = "Save the key Alice sent"
+    # Radient is still creating Ola's Team record: one plain sentence, and nothing saved.
+    radient.fail = lambda path, body: (
+        (409, {"code": "team_not_ready"}) if path == "/vaults/agent/device" else None
+    )
+    early = run(ola, radient.url, STEP, "tool", json.dumps(take), message)
+    transcript.append(f"[Ola] {json.dumps(take)} (too early)\n{early.stdout.rstrip()}")
+    assert early.returncode == 1 and early.stdout.strip() == (
+        "Vault is still being set up for the user's Team. Try again in a few minutes."
+    )
+    # The same call later sets this computer up and saves, with no other step.
+    radient.fail = lambda path, body: None
+    step("Ola", ola, STEP, "tool", json.dumps(take), message)
+    assert len(radient.devices) == 2
     assert open_store(ola).get("OLA_KEY").decode() == value
 
     used = step(

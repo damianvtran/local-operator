@@ -60,9 +60,9 @@ def derived_vault(tenant: str, one: str, two: str, number: int = 0) -> str:
 
 
 class Refused(Exception):
-    def __init__(self, status: int, code: str) -> None:
+    def __init__(self, status: int, code: str, **details: Any) -> None:
         super().__init__(code)
-        self.answer = (status, {"code": code})
+        self.answer = (status, {"code": code} | ({"details": details} if details else {}))
 
 
 class FakeRadient:
@@ -73,6 +73,8 @@ class FakeRadient:
         #: Whether anyone is in a Team, and whether the server has the new routes.
         self.member = True
         self.second_team = False
+        #: Whose sign-ins a revoke ended.
+        self.signed_out: list[str] = []
         self.old_server = False
         self.devices: dict[str, dict[str, Any]] = {}
         #: Each person's current membership; a device made under an older one is stale.
@@ -309,9 +311,21 @@ class FakeRadient:
         }
 
     def _revoke(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
+        """agent-server's rule: with no record of the device, only a sign-out can find out.
+
+        ``by_hand`` is a device the Authority knows and agent-server has no record of.
+        """
         device = self.devices.get(body["eid"])
+        recorded = device is not None and not device.get("by_hand")
+        if recorded:
+            known = device is not None and device["person"] == person
+        else:
+            known = body.get("confirm_sign_out") is True
+        if not known:
+            raise Refused(404, "not_found", reason="device_not_recorded", signed_out=False)
+        self.signed_out.append(person)
         if device is None or device["person"] != person:
-            raise Refused(404, "not_found")
+            raise Refused(404, "not_found", signed_out=True)
         device["state"] = "revoked"
         return {"eid": body["eid"], "state": "revoked", "signed_out": True}
 

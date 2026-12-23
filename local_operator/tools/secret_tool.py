@@ -282,6 +282,28 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
     return with_transfer_schema(tool, context)
 
 
+def with_vault_schema(tool: AgentTool) -> AgentTool:
+    """Add the Vault ops to a ``secret`` tool built before Vault was ready here.
+
+    Without this a session opened before setup finished could never take what a teammate
+    sent it. Only extends the schema, like :func:`with_transfer_schema`.
+    """
+    import copy
+
+    held = tool.parameters.get("properties", {}).get("op", {}).get("enum")
+    if not isinstance(held, list) or _VAULT_OPS[0] in held or not _vault_gate_open():
+        return tool
+    full = SecretParams.model_json_schema()["properties"]
+    parameters = copy.deepcopy(tool.parameters)
+    properties = parameters["properties"]
+    properties["op"]["enum"] += _VAULT_OPS
+    for name in _VAULT_PROPERTIES:
+        properties.setdefault(name, full[name])
+    return tool.model_copy(
+        update={"parameters": parameters, "description": tool.description + _VAULT_CLAUSE}
+    )
+
+
 def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
     """Extend only the built-in schema, never replace an executor or its approval policy."""
     runtime = getattr(context, "bridge_runtime", None)
@@ -1061,6 +1083,7 @@ async def _save_vault_item(
     from local_operator.paths import config_dir
     from local_operator.secrets.access import session_id
     from local_operator.tools.builtin import _error, _text
+    from local_operator.vault_agent.auto import set_up_for_use
     from local_operator.vault_agent.resolve import VaultAgentRefusal, resolve_and_save
 
     if params.name is not None:
@@ -1072,6 +1095,9 @@ async def _save_vault_item(
             tool_call_id, "secret", "save_as needs a session that can redact the value."
         )
     try:
+        # A teammate's message may lead here. Setup is safe to finish for it: every
+        # signed-in Team member gets it anyway, and it shares nothing.
+        await asyncio.to_thread(set_up_for_use, config_dir(), sending=False)
         saved = await asyncio.to_thread(
             resolve_and_save,
             config_dir(),
@@ -1082,8 +1108,15 @@ async def _save_vault_item(
             session_id=session_id(),
         )
     except VaultAgentRefusal as exc:
+        text = str(exc)
+        if exc.code in ("outcome_unknown", "possibly_released"):
+            # The read comes before the save, so nothing was stored.
+            text = (
+                "Radient Vault didn't confirm the read, so nothing was saved. Try again in a few "
+                "minutes. If that fails too, ask the sender to send it again."
+            )
         return _error(
-            tool_call_id, "secret", str(exc), details={"op": "vault_resolve", "code": exc.code}
+            tool_call_id, "secret", text, details={"op": "vault_resolve", "code": exc.code}
         )
     lines = [
         f"Saved {item_id} from Radient Vault, unread, as {saved.name} in the encrypted "
@@ -1191,6 +1224,7 @@ async def _send_to_person(
         pair_ttl,
     )
     from local_operator.vault_agent.share_consent import (
+        check_who_asked,
         request_for_person,
         send_to_person,
     )
@@ -1198,6 +1232,13 @@ async def _send_to_person(
     root, recipient = config_dir(), (params.recipient or "").strip()
     try:
         ttl = pair_ttl(params.ttl_seconds)
+        # Who asked comes first: only the person's own message may start setup from here.
+        await check_who_asked(
+            context,
+            name=(params.source_secret or "").strip(),
+            second_secret=params.source_username_secret,
+            recipient=recipient,
+        )
         await asyncio.to_thread(set_up_for_use, root, sending=True)
         draft, _ = await asyncio.to_thread(
             draft_share,

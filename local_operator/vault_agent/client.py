@@ -649,13 +649,22 @@ class VaultClient:
             max_response_bytes=4_096,
         )
 
-    def agent_device_revoke(self, *, tenant_id: str, eid: str) -> dict[str, Any]:
-        """``POST /v1/vaults/agent/device/revoke``. Not device-signed: the key may be lost."""
+    def agent_device_revoke(
+        self, *, tenant_id: str, eid: str, confirm_sign_out: bool = False
+    ) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/device/revoke``. Not device-signed: the key may be lost.
 
+        ``confirm_sign_out`` is the person's yes to being signed out everywhere for a
+        device Radient has no record of. Sent only when true.
+        """
+
+        body: dict[str, Any] = {"tenant_id": tenant_id, "eid": eid}
+        if confirm_sign_out:
+            body["confirm_sign_out"] = True
         return self._call(
             "POST",
             "/vaults/agent/device/revoke",
-            json_body={"tenant_id": tenant_id, "eid": eid},
+            json_body=body,
             action="remove a Vault device",
             max_response_bytes=4_096,
         )

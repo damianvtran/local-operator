@@ -291,6 +291,7 @@ def test_team_bridge_that_was_turned_off_stays_off(radient, ready) -> None:
     [
         (409, "team_not_ready", 5 * 60, "Try again in a few minutes"),
         (422, "identity_unsupported", 6 * 3600, "support@radienthq.com to link one"),
+        (409, "roster_full", 6 * 3600, "Ask a Team owner to remove people"),
     ],
 )
 def test_setup_keeps_quiet_and_the_first_send_explains(
@@ -400,7 +401,7 @@ def _nothing(session: Any, context: Any) -> None:
     pass
 
 
-@pytest.mark.parametrize(
+NOT_ASKED = pytest.mark.parametrize(
     "rows,arrange",
     [
         ((_injected(PEER_MESSAGE_MESSAGE_TYPE, ASK),), _nothing),
@@ -433,6 +434,27 @@ def _nothing(session: Any, context: Any) -> None:
         "negated",
     ],
 )
+
+
+@NOT_ASKED
+def test_a_send_nobody_asked_for_never_starts_setup(radient, alice, rows, arrange) -> None:
+    """Not one request, although the server is ready and only the retry wait is left."""
+
+    store = open_store(alice, create=True)
+    store.set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    store.set("OTHER_KEY", b"synthetic-other", description="Other")
+    radient.fail = lambda path, body: (409, {"code": "team_not_ready"}) if path == DEVICE else None
+    start(alice)
+    radient.fail = lambda path, body: None
+    before = list(radient.calls)
+    result = _send(*rows, arrange=arrange)
+    assert result.is_error and result.details["code"] == "ask_the_user", result.text
+    assert radient.calls == before and radient.devices == {}
+    # The same call for the person's own message does finish it.
+    assert not _send().is_error and len(radient.devices) == 1
+
+
+@NOT_ASKED
 def test_only_the_persons_own_clear_message_opens_anything(radient, ready, rows, arrange) -> None:
     open_store(ready).set("OTHER_KEY", b"synthetic-other", description="Other")
     result = _send(*rows, arrange=arrange)
@@ -517,6 +539,7 @@ def test_a_readmitted_person_sends_with_the_same_device(radient, ready) -> None:
         (404, "not_found", "pair_unsupported", 1),
         (401, "unauthorized", "identity_required", 1),
         (503, "vault_unavailable", "unavailable", None),
+        (409, "roster_full", "roster_full", 1),
     ],
 )
 def test_every_refusal_says_what_to_do_and_never_adds_a_device(
@@ -584,6 +607,124 @@ def test_a_vault_that_is_not_ours_is_refused_after_one_try(radient, ready) -> No
     asked = [json.loads(body) for body in radient.wire if "grant_id" in body]
     assert [(row["peer_account_id"], row["write"]) for row in asked] == [("", False)]
     assert radient.vaults == {}
+
+
+STATUS = "/vaults/status"
+BOOTSTRAP = "/vaults/agent/bootstrap"
+CHALLENGE = "/vaults/agent/challenge"
+
+
+def _down(path: str) -> Callable[[str, Any], Any]:
+    return lambda asked, body: (
+        (503, {"code": "vault_unavailable"}) if asked.endswith(path) else None
+    )
+
+
+def _ours(radient: FakeRadient) -> str:
+    mine = derived_vault(TEAM, PRINCIPALS["alice"], PRINCIPALS["bob"])
+    radient.vaults[mine] = {"people": ["bob", "alice"], "ledger": 1}
+    return mine
+
+
+@pytest.mark.parametrize(
+    "path", [DEVICE, STATUS, BOOTSTRAP, PAIR, CHALLENGE, "/vaults/agent/resolve"]
+)
+def test_an_outage_during_a_save_says_to_try_again(radient, alice, path) -> None:
+    radient.fail = _down(path)
+    result = _take(_ours(radient))
+    assert radient.count(path) >= 1 and result.is_error
+    assert "ry again in a few minutes" in result.text, result.text
+    assert "not available" not in result.text and "access" not in result.text
+
+
+@pytest.mark.parametrize("path", [DEVICE, STATUS, BOOTSTRAP, PAIR, "/readers", CHALLENGE])
+def test_an_outage_during_a_send_says_to_try_again(radient, alice, path) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    radient.fail = _down(path)
+    result = _send()
+    assert [call for call in radient.calls if call.endswith(path)] and result.is_error
+    assert "ry again in a few minutes" in result.text, result.text
+    assert "Nothing was sent" in result.text and "access" not in result.text
+    assert radient.items == {}
+
+
+def _bridge_fields(root: Path) -> set[str]:
+    from local_operator.config import ConfigManager
+    from local_operator.harness.types import ToolContext
+    from local_operator.team_bridge.host import bridge_runtime_for_session
+    from local_operator.team_bridge.tool import build_bridge_tool
+
+    runtime = bridge_runtime_for_session(config_manager=ConfigManager(root), session_id="s_1")
+    tool = build_bridge_tool(ToolContext(bridge_runtime=runtime, session_id="s_1"))
+    assert tool is not None
+    return set(tool.parameters["properties"])
+
+
+@pytest.mark.parametrize("status,code", [(503, "vault_unavailable"), (502, "")])
+def test_an_outage_during_setup_is_retried_quietly(radient, alice, capfd, status, code) -> None:
+    radient.fail = lambda path, body: (status, {"code": code}) if path == DEVICE else None
+    start(alice)
+    start(alice)
+    assert radient.count(DEVICE) == 1 and capfd.readouterr() == ("", "")
+    assert _offered(alice)  # So a save hears "try again", not "no such tool".
+    # A send that finishes setup passes the reference on in the same turn.
+    assert "vault_items" in _bridge_fields(alice)
+    radient.fail = lambda path, body: None
+    waits = auto._read_teams(alice)[TEAM]["retry_at"] - time.time()
+    assert 4 * 60 < waits <= 5 * 60
+    auto._remember(alice, TEAM, retry_at=0)
+    assert auto.ensure_device(alice)
+
+
+def test_one_failed_status_check_does_not_lock_a_set_up_computer_out(radient, ready) -> None:
+    radient.fail = _down(STATUS)
+    eligibility.refresh(ready, boundary="timer", force=True)
+    assert eligibility.gate(ready) is None and _offered(ready)
+    assert "ry again in a few minutes" in _take(_ours(radient)).text
+    radient.fail = lambda path, body: None
+    assert not _send().is_error and radient.count(DEVICE) == 1
+
+
+def test_a_session_opened_before_setup_gains_vault_at_its_next_turn(radient, alice) -> None:
+    """Ola's agent, open since before the update, with the reference already in front of it."""
+
+    from local_operator.config import ConfigManager
+    from local_operator.harness.types import ToolContext
+    from local_operator.team_bridge.host import bridge_runtime_for_session
+    from local_operator.team_bridge.tool import build_bridge_tool
+    from local_operator.tools.secret_tool import build_secret_tool
+    from tests.unit.team_bridge.test_channel_rename_owner_turn import _session
+
+    async def turns() -> None:
+        session = _session(alice.parent)
+        runtime = bridge_runtime_for_session(
+            config_manager=ConfigManager(alice), session_id="s_operator"
+        )
+        assert runtime is not None
+        context = ToolContext(bridge_runtime=runtime, session_id="s_operator")
+        built = [build_secret_tool(context), build_bridge_tool(context)]
+        session.refresh_tools([tool for tool in built if tool is not None])
+        session.bridge_runtime = runtime
+
+        def offered() -> tuple[set[str], set[str], set[str]]:
+            tools = {tool.name: tool.parameters["properties"] for tool in session._wire_tools()}
+            secret = tools["secret"]
+            return set(secret["op"]["enum"]), set(secret), set(tools["bridge"])
+
+        try:
+            ops, fields, bridge = offered()
+            assert "vault_resolve" not in ops and "vault_items" not in bridge
+            await asyncio.to_thread(start, alice)
+            assert offered() == (ops, fields, bridge)  # A turn keeps the tools it began with.
+            session._published_tools = None
+            now_ops, now_fields, now_bridge = offered()
+            assert now_ops == ops | {"vault_resolve", "vault_share"}
+            assert now_fields >= fields | {"vault_id", "item_id", "save_as", "recipient"}
+            assert now_bridge >= bridge | {"vault_items"}
+        finally:
+            await session.dispose()
+
+    asyncio.run(turns())
 
 
 def test_a_received_vault_must_be_the_one_requested(radient, ready) -> None:
@@ -669,3 +810,75 @@ def test_revoking_another_device_warns_first_and_needs_a_yes(radient, ready, mon
     assert text.index("everywhere") < text.index("Removed")
     # This computer's own device is untouched.
     assert eligibility.gate(ready) is not None and LABELS["bob"] == "Ola"
+
+
+def _by_hand(radient: FakeRadient, eid: str, person: str) -> None:
+    """Added with ``lop vault enroll``: the Authority knows it, agent-server doesn't."""
+
+    radient.devices[eid] = {"person": person, "state": "active", "by_hand": True}
+
+
+def _confirmed(radient: FakeRadient) -> list[bool]:
+    sent = [json.loads(body) for body in radient.wire if '"eid"' in body and '"sig"' not in body]
+    return [body.get("confirm_sign_out", False) for body in sent]
+
+
+def test_a_device_radient_has_no_record_of_needs_its_own_yes(radient, ready) -> None:
+    lost = "vep_" + "5" * 32
+    _by_hand(radient, lost, "alice")
+    asked: list[str] = []
+
+    def first_only(question: str) -> str:
+        asked.append(question)
+        return "y" if len(asked) == 1 else ""
+
+    code, text = _revoke(ready, lost, ask=first_only)
+    assert code != 0 and len(asked) == 2 and "Nothing was removed" in text
+    assert f"Radient has no record of {lost}, and nothing has changed" in text
+    assert text.index("has no record") < text.rindex("signs you out of Radient everywhere")
+    assert radient.signed_out == [] and _confirmed(radient) == [False]
+    code, text = _revoke(ready, lost, yes=True)
+    assert code == 0 and radient.devices[lost]["state"] == "revoked", text
+    assert radient.signed_out == ["alice"] and _confirmed(radient) == [False, False, True]
+
+
+def test_a_hand_enrolled_computer_can_remove_itself(radient, ready, monkeypatch) -> None:
+    gate = eligibility.gate(ready)
+    assert gate is not None
+    radient.devices[gate.endpoint_id]["by_hand"] = True
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    code, text = _revoke(ready)
+    assert code != 0 and "run it again with --yes" in text and radient.signed_out == []
+    assert keys.load_seed(gate.endpoint_id, ready) is not None
+    code, text = _revoke(ready, yes=True)
+    assert code == 0 and keys.load_seed(gate.endpoint_id, ready) is None, text
+
+
+@pytest.mark.parametrize("whose", ["recorded", "by_hand", "nobody"])
+def test_someone_elses_device_is_never_removed(radient, ready, whose) -> None:
+    theirs = "vep_" + "6" * 32
+    if whose != "nobody":
+        _by_hand(radient, theirs, "bob")
+        radient.devices[theirs]["by_hand"] = whose == "by_hand"
+    code, text = _revoke(ready, theirs, yes=True)
+    assert code != 0 and "That isn't your Vault device, so nothing was removed" in text
+    assert whose == "nobody" or radient.devices[theirs]["state"] == "active"
+    # Said only when it happened.
+    assert ("You're signed out of Radient here" in text) is (radient.signed_out == ["alice"])
+    assert (radient.signed_out == []) is (whose == "recorded")
+
+
+def test_every_team_is_asked_before_anyone_is_signed_out(radient, ready) -> None:
+    radient.second_team = True
+    hub_enrol.on_boundary(ready, "sign-in", force=True, background=False)
+    _revoke(ready, "vep_" + "7" * 32, yes=True)
+    assert _confirmed(radient) == [False, False, True]
+    teams = [json.loads(body)["tenant_id"] for body in radient.wire if "vep_" + "7" * 32 in body]
+    assert len(set(teams[:2])) == 2
+
+
+def test_a_server_that_cannot_remove_devices_is_not_a_wrong_id(radient, ready) -> None:
+    radient.old_server = True
+    code, text = _revoke(ready, "vep_" + "8" * 32, yes=True)
+    assert code != 0 and "can't remove devices from here yet" in text
+    assert radient.count(REVOKE) == 1 and radient.signed_out == []
