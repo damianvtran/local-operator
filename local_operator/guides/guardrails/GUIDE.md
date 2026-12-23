@@ -29,11 +29,11 @@ byte-identical arguments (still guard-checked):
    the exact full path.
 3. **Transient busy hold.** Only when the refusal itself is marked
    `(busy hold)` (a worktree cleanup held solely because a confirmed live
-   process held its cwd inside the checkout, or a git settings read that timed
-   out because the machine was busy). Wait for the named cwd holder(s)
+   process held its cwd inside the checkout, or a git read that timed out
+   because the machine was busy). Wait for the named cwd holder(s)
    to exit — stopping only your own orphaned test or probe processes, never
    another session's — verify no process still holds a cwd inside the worktree,
-   then re-issue the identical call once. A settings-read timeout marked
+   then re-issue the identical call once. A git-read timeout marked
    `(busy hold)` names no holder: wait for the machine's busy work to settle,
    then re-issue the identical call once. Guard checks it afresh, and any
    non-busy refusal is final. Never applies to `busy=unknown`, unreadable-cwd
