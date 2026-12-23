@@ -1152,20 +1152,23 @@ class TrustAnchor:
         signed by us". Every other outcome counts against "unknown key".
         """
 
-        nothing_revoked = KRL(0, 0, 0, 0, frozenset(), b"", b"")  # Read only after a signature.
-        checks: list[Callable[[], object]] = [
-            lambda: self.verify_krl(raw_krl),
-            lambda: self.verify_floor(raw_floor),
-            *(lambda raw=raw: self.verify_cert(raw, krl=nothing_revoked) for raw in raw_certs),
-        ]
-        for check in checks:
+        def only_unknown_signer(check: Callable[[], object]) -> bool:
             try:
                 check()
             except TrustError as exc:
-                if exc.code == "trust_invalid_signature":
-                    continue
+                return exc.code == "trust_invalid_signature"
             return False
-        return True
+
+        # verify_cert checks the signature before it reads the KRL's revocations.
+        revocation_unchecked = KRL(0, 0, 0, 0, frozenset(), b"", b"")
+        return (
+            only_unknown_signer(lambda: self.verify_krl(raw_krl))
+            and only_unknown_signer(lambda: self.verify_floor(raw_floor))
+            and all(
+                only_unknown_signer(lambda raw=raw: self.verify_cert(raw, krl=revocation_unchecked))
+                for raw in raw_certs
+            )
+        )
 
     def verify_bootstrap(
         self,
