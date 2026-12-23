@@ -74,6 +74,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from local_operator.async_http import tls_options
 from local_operator.config import ConfigManager
 from local_operator.i18n.keys import wire_remote_compute as _wr
 from local_operator.i18n.text import tr
@@ -644,7 +645,7 @@ async def _transport() -> AsyncIterator[Any]:
     """
     import httpx
 
-    async with httpx.AsyncClient(follow_redirects=False) as client:
+    async with httpx.AsyncClient(follow_redirects=False, **tls_options()) as client:
         yield client
 
 

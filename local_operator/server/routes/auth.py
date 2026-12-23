@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, SecretStr
 
+from local_operator.async_http import tls_options
 from local_operator.config import ConfigManager
 from local_operator.i18n.keys import wire_errors_auth as w
 from local_operator.model.defaults import (
@@ -726,7 +727,7 @@ async def probe_provider(provider_id: str, host: DesktopAuth = Depends(get_deskt
     if not base_url:
         raise HTTPException(422, w.server_address_missing().envelope())
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=5.0, **tls_options()) as client:
             response = await client.get(base_url.rstrip("/") + "/models")
     except httpx.HTTPError:
         # The exception text can carry the resolved endpoint and proxy details.

@@ -19,6 +19,7 @@ import certifi
 import httpx
 import pytest
 
+from local_operator import async_http
 from local_operator.team_bridge import client as tb_client
 from local_operator.team_bridge import http_pool
 from local_operator.team_bridge.client import BridgeRefusal, TeamBridgeClient
@@ -57,11 +58,11 @@ def bundled_ca(tmp_path, monkeypatch):
     bundle = tmp_path / "cacert.pem"
     shutil.copyfile(certifi.where(), bundle)
     monkeypatch.setattr(certifi, "where", lambda: str(bundle))
-    http_pool._bundled_ssl_context.cache_clear()
+    async_http.bundled_ssl_context.cache_clear()
     try:
         yield bundle
     finally:
-        http_pool._bundled_ssl_context.cache_clear()
+        async_http.bundled_ssl_context.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -80,7 +81,7 @@ async def test_clients_keep_verified_trust_after_removal(bundled_ca, built, monk
             await client.status()
             await client.status()
     assert len(built) == 5 and all(http.is_closed for http in built)
-    context = http_pool._bundled_ssl_context()
+    context = async_http.bundled_ssl_context()
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     assert context.get_ca_certs()
 
@@ -95,7 +96,7 @@ async def test_explicit_ca_and_injected_transport_bypass_bundled_trust(bundled_c
         http_pool.build_hub_client(None)
     monkeypatch.delenv("SSL_CERT_FILE")
     # With an unusable bundle and an empty cache, neither path may load it.
-    http_pool._bundled_ssl_context.cache_clear()
+    async_http.bundled_ssl_context.cache_clear()
     monkeypatch.setenv("SSL_CERT_DIR", str(bundled_ca.parent))
     async with http_pool.build_hub_client(None):
         pass
