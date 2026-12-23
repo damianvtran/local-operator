@@ -31,6 +31,13 @@ Scenarios:
 ``running`` a child holds a LIVE transcript lease (a helper process calling
             ``session_lease.acquire_session_lease``): the move without ``--queue`` is
             refused with reason ``running``; nothing changes on either device.
+``large``   67 small settled children, 65 in the roster (2 reachable only by a ledger
+            receipt in the parent dir), moved for real; digests compared on both sides.
+``role``    KNOWN-DEPENDENCY (reported, never sets the exit code): parent bound to a
+            real team, children to a real role (``lop exec --team`` / ``--profile``);
+            move, stop every session process, edit the role on A through the desktop
+            profiles route, ``lop network definitions push``, then peek + resume a
+            settled child on B.
 ``old``     B's relay restarted WITHOUT ``wire.SESSION_MOVE_TREE_V1`` in its link
             capabilities (a shim that edits ``wire.LINK_CAPABILITIES`` before the
             CLI runs — no product flag): refused ``destination_too_old`` before
@@ -318,9 +325,9 @@ def pair(a: Device, b: Device) -> str:
 # ----------------------------------------------------------------------------- seeding
 
 
-def exec_session(dev: Device, prompt: str) -> str:
+def exec_session(dev: Device, prompt: str, *flags: str) -> str:
     """A REAL session (mock provider): real transcript, title, cwd sidecars."""
-    out = dev.lop("exec", "--json", prompt).stdout
+    out = dev.lop("exec", "--json", *flags, prompt).stdout
     for line in reversed(out.strip().splitlines()):
         with contextlib.suppress(json.JSONDecodeError):
             sid = json.loads(line).get("session_id")
@@ -347,8 +354,14 @@ sessions = Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"]) / "sessions"
 parent = spec["parent"]
 jobs = FakeJobs()
 comms = SubagentComms(FakeParent(jobs))
+import shutil
 for child in spec["children"]:
     cdir = sessions / child["id"]
+    if child.get("clone_from"):
+        # Cheap synthetic child for the LARGE tree: a real exec session's bytes under
+        # a fresh id (locks and run-scoped sidecars are not copied).
+        shutil.copytree(sessions / child["clone_from"], cdir,
+                        ignore=shutil.ignore_patterns(".*", "tail-anchor.v1.json"))
     # The launcher's own writer and shape (harness/subagent.py).
     mark_session_origin(cdir, ORIGIN_SUBAGENT, label=child["label"], agent=child["role"],
                         parent=child["launched_by"])
@@ -359,6 +372,15 @@ for child in spec["children"]:
                 fh.write(os.urandom(1024 * 1024))
         (pad / "notes.md").write_text("findings\n", encoding="utf-8")
     jid = child["job_id"]
+    if not child.get("in_roster", True):
+        # Roster-less child: reachable ONLY through a ledger receipt in the PARENT's
+        # directory (``workset.session_tree``'s walk), the other half of
+        # ``tree_move.enumerate_members``' union. Not in the comms roster.
+        ledger.write_stop_receipt(sessions / parent, ledger.build_stop_payload(
+            job_id=jid, label=child["label"], child_session_id=child["id"],
+            parent_session_id=parent, deliberate=True, actor="parent",
+            mechanism="hub-cancel", reason="receipt-only child"))
+        continue
     jobs.add(jid, status="running")
     comms.record_launch(jid, child["label"], prompt=f"Do the {child['label']} work.",
                         launch_message_id=f"subagent-launch:{jid}",
@@ -378,7 +400,8 @@ payload = {"version": 1, "generation": 1, "jobs": [], "records": records, "accou
 path = sessions / parent / SUBAGENT_ROSTER_SIDECAR
 _write_roster_sidecar_if_changed(path, payload, None)
 back = read_roster_sidecar(path)
-assert back and len(back["records"]) == len(spec["children"]), back
+expected = sum(1 for c in spec["children"] if c.get("in_roster", True))
+assert back and len(back["records"]) == expected, (len(back["records"]), expected)
 print(json.dumps({"roster": str(path), "records": len(back["records"])}))
 """
 
@@ -446,6 +469,48 @@ def seed_tree(dev: Device, tag: str, big_mb: int) -> dict[str, Any]:
         + f" roster_records={seeded['records']}"
     )
     return tree
+
+
+def seed_large_tree(dev: Device, tag: str, n_children: int, n_roster: int) -> dict[str, Any]:
+    """A WIDE tree: ``n_children`` small settled children, ``n_roster`` in the roster.
+
+    Sized from the manager brief (a real parent with 65 roster records and 67
+    children). The two beyond the roster are reachable only by a ledger receipt in the
+    parent's directory, so both halves of member enumeration are exercised at scale.
+    """
+    parent = exec_session(dev, f"[{tag}] parent: coordinate a wide fan-out")
+    template = exec_session(dev, f"[{tag}] child template")
+    ids = [template] + [secrets.token_hex(6) for _ in range(n_children - 1)]
+    children = [
+        {
+            "key": f"c{i:02d}",
+            "label": f"worker-{i:02d}",
+            "role": "coder",
+            "outcome": "completed",
+            "big_mb": 0,
+            "launched_by": parent,
+            "parent_job": None,
+            "id": sid,
+            "job_id": f"job-{tag}-{i:02d}",
+            "clone_from": template if i else "",
+            "in_roster": i < n_roster,
+        }
+        for i, sid in enumerate(ids)
+    ]
+    seeded = dev.py(
+        SEED,
+        json.dumps({"parent": parent, "children": children}),
+        extra_env={"PYTHONPATH": str(REPO)},
+    )
+    print(
+        f"[{dev.name}] seeded wide tree {tag}: parent={parent} children={len(children)} "
+        f"roster_records={seeded['records']}"
+    )
+    return {
+        "parent": parent,
+        "children": {c["key"]: c for c in children},
+        "members": [parent] + ids,
+    }
 
 
 # ----------------------------------------------------------------------------- reads
@@ -624,9 +689,12 @@ def desktop_server(dev: Device) -> Iterator[tuple[int, str]]:
         _reap(proc)
 
 
-def http(port: int, token: str, path: str, body: Any = None) -> tuple[int, Any]:
+def http(
+    port: int, token: str, path: str, body: Any = None, method: str | None = None
+) -> tuple[int, Any]:
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
+        method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
     )
@@ -773,6 +841,26 @@ def scenario_move(a: Device, b: Device, args: argparse.Namespace) -> None:
     hub_resume_on(b, tree, "nested")
 
 
+def scenario_large(a: Device, b: Device, args: argparse.Namespace) -> None:
+    tree = seed_large_tree(a, "lg", n_children=67, n_roster=65)
+    before = digests(a, tree["members"])
+    receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
+    summarize("receipt (67 children, 65 roster records)", receipt)
+    require(receipt.get("ok"), f"MOVE FAILED: {receipt.get('code')}: {receipt.get('message')}")
+    after = digests(b, tree["members"])
+    rows = [
+        s
+        for s in tree["members"]
+        if (before.get(s) or {}).get("digest") != (after.get(s) or {}).get("digest")
+    ]
+    total = len(tree["members"])
+    print(f"  digests compared on both sides: {total - len(rows)}/{total} equal")
+    left_on_a = present(a, tree["members"])
+    require(not left_on_a, f"A still holds {len(left_on_a)} member dirs, e.g. {left_on_a[:3]}")
+    require(not rows, f"{len(rows)} member digests differ, e.g. {rows[:3]}")
+    require(not staging_residue(b), f"B staging residue: {staging_residue(b)}")
+
+
 def scenario_fault(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_tree(a, "ft", args.big_mb)
     before = digests(a, tree["members"])
@@ -865,11 +953,102 @@ def rig_root() -> Path:
     raise RigError("no scratch root free of .local-operator ancestors")
 
 
+ROLE = "rigrole"
+TEAM = "rigteam"
+
+
+def role_profile(dev: Device, instructions: str, *, create: bool) -> None:
+    """Create or edit a role the way the desktop Agents editor does (its HTTP route)."""
+    with desktop_server(dev) as (port, token):
+        if create:
+            body = {
+                "request_id": str(uuid4()),
+                "name": ROLE,
+                "kind": "role",
+                "description": "tree-move rig role",
+                "instructions": instructions,
+            }
+            status, reply = http(port, token, "/v1/desktop/profiles", body)
+        else:
+            body = {"request_id": str(uuid4()), "instructions": instructions}
+            status, reply = http(port, token, f"/v1/desktop/profiles/{ROLE}", body, "PATCH")
+    require(status == 200, f"role {'create' if create else 'edit'}: HTTP {status} {reply}")
+
+
+def stop_all_sessions(dev: Device) -> int:
+    """``lop stop`` every session the device lists (runtimes only; relays stay up)."""
+    rows = json.loads(dev.lop("sessions", "--json", ok=False).stdout or "[]")
+    rows = rows.get("sessions", []) if isinstance(rows, dict) else rows
+    stopped = 0
+    for row in rows:
+        sid = str(row.get("session_id") or row.get("id") or "")
+        if sid and str(row.get("state") or "") not in ("", "idle", "stopped", "stale"):
+            dev.lop("stop", sid, "--json", ok=False)
+            stopped += 1
+    return stopped
+
+
+def scenario_role(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """KNOWN-DEPENDENCY: a role edited + synced after the move; resume a child on B.
+
+    Children carry a REAL role binding (created by ``lop exec --profile rigrole``)
+    under a parent bound to a real team (``lop exec --team rigteam``). The parent
+    version of this bug is fixed separately (move_team.py / session.py), so this
+    case reports its real result on its own line and never sets the exit code.
+    """
+    role_profile(a, "You are the rig role. Version one.", create=True)
+    a.lop("teams", "create", TEAM, "--manager", "manager", "--member", ROLE)
+    a.lop("network", "definitions", "push", "--peer", b.device_id, "--json")
+    parent = exec_session(a, "[rl] parent with a team", "--team", TEAM)
+    kids = {k: exec_session(a, f"[rl] {k} child", "--profile", ROLE) for k in ("one", "two")}
+    jobs = {k: f"job-rl-{k}" for k in kids}
+    children = [
+        {
+            "key": k,
+            "label": f"role-{k}",
+            "role": ROLE,
+            "outcome": "completed",
+            "big_mb": 0,
+            "launched_by": parent,
+            "parent_job": None,
+            "id": sid,
+            "job_id": jobs[k],
+        }
+        for k, sid in kids.items()
+    ]
+    a.py(
+        SEED,
+        json.dumps({"parent": parent, "children": children}),
+        extra_env={"PYTHONPATH": str(REPO)},
+    )
+    tree = {
+        "parent": parent,
+        "children": {c["key"]: c for c in children},
+        "members": [parent, *kids.values()],
+    }
+    receipt = move(a, b, parent, "--yes", "--no-engage-on-arrival")
+    summarize("receipt (team/role tree)", receipt)
+    require(receipt.get("ok"), f"MOVE FAILED: {receipt.get('code')}: {receipt.get('message')}")
+    print(f"  stopped session processes: A={stop_all_sessions(a)} B={stop_all_sessions(b)}")
+    role_profile(a, "You are the rig role. Version TWO, edited after the move.", create=False)
+    a.lop("network", "definitions", "push", "--peer", b.device_id, "--json")
+    hub_b = hub_on(b, tree, "one")
+    print(f"  hub peek on B after role edit: {hub_b['peek']}")
+    require(not hub_b["peek"]["error"], f"peek failed: {hub_b['peek']['error']}")
+    hub_resume_on(b, tree, "one")
+
+
+#: Cases whose result is reported but never sets the exit code (manager brief).
+KNOWN_DEPENDENCY = {"role"}
+
+
 SCENARIOS = {
     "move": scenario_move,
+    "large": scenario_large,
     "fault": scenario_fault,
     "running": scenario_running,
     "old": scenario_old,
+    "role": scenario_role,
 }
 
 
@@ -898,10 +1077,14 @@ def main() -> int:
             banner(f"scenario: {name}")
             try:
                 SCENARIOS[name](a, b, args)
-                results.append((name, "PASS", ""))
+                verdict = "PASS"
+                why = ""
             except RigError as err:
                 print(f"  FAIL: {err}")
-                results.append((name, "FAIL", str(err).splitlines()[0][:160]))
+                verdict, why = "FAIL", str(err).splitlines()[0][:160]
+            if name in KNOWN_DEPENDENCY:
+                verdict = f"KNOWN-DEPENDENCY: {verdict}"
+            results.append((name, verdict, why))
     except RigError as err:
         print(f"SETUP FAIL: {err}")
         results.append(("setup", "FAIL", str(err).splitlines()[0][:160]))
@@ -913,8 +1096,8 @@ def main() -> int:
             shutil.rmtree(scratch, ignore_errors=True)
     banner("summary")
     for name, verdict, why in results:
-        print(f"  {verdict:<4} {name:<8} {why}")
-    failed = [r for r in results if r[1] != "PASS"]
+        print(f"  {name:<8} {verdict:<4} {why}")
+    failed = [r for r in results if r[1] != "PASS" and r[0] not in KNOWN_DEPENDENCY]
     print("RESULT:", "FAIL" if failed else "PASS")
     return 1 if failed else 0
 
