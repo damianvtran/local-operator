@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -47,6 +48,7 @@ from local_operator.harness.types import (
 from local_operator.session.session import Session
 from local_operator.session.spec import ApprovalPolicy
 from local_operator.session.transcript import Transcript
+from tests.unit.guardrails import windows_host as wh
 from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_delta
 
 _GIT_ENV = {
@@ -2325,3 +2327,264 @@ def test_a_folder_git_would_not_accept_does_not_hide_an_open_merge(tmp_path: Pat
         hit = check_git_secret_leak('git commit -m "merge"', cwd=str(folder))
         assert hit is not None, folder
         assert "z_own.py:1 (vendor-prefixed-token)" in hit[0]
+
+
+# -- a commit or push written inside another shell --------------------------------------
+
+_BODY = "<<'E'\n{0}\nE\n"
+#: How a command can be handed to a shell; ``{0}`` holds no single quote.
+_SHELLS = {
+    "bash -c": "bash -c '{0}'",
+    "sh -ec": "sh -ec '{0}'",
+    "bash heredoc": "bash " + _BODY,
+    "bash heredoc, delimiter not quoted": "bash <<E\n{0}\nE\n",
+    "sh heredoc": "sh " + _BODY,
+    "bash -s heredoc": "bash -s " + _BODY,
+    "bash here-string": "bash <<< '{0}'",
+    "echo pipe": "echo '{0}' | bash",
+    "printf pipe": "printf '{0}' | sh",
+    "cat heredoc pipe": "cat <<'E' | bash\n{0}\nE\n",
+    "bash -c of a heredoc": 'bash -c "$(cat ' + _BODY + ')"',
+    "eval": "(eval '{0}')",
+    "eval of a heredoc": '(eval "$(cat ' + _BODY + ')")',
+    "source": "(source <(echo '{0}'))",
+    "subshell": "({0}) 2>&1",
+    "output kept": "out=$({0})",
+    "output kept, piped": "out=$(echo '{0}' | bash)",
+    "pipe into a group": "echo '{0}' | (cd . && bash)",
+    "heredoc into a group": "(cd . && bash) " + _BODY,
+    "env": "env A=1 bash -c '{0}'",
+    "cmd": "cmd //c '{0}'",
+    "echo into cmd": "echo '{0}' | cmd",
+    "cmd heredoc": "cmd " + _BODY,
+    "powershell": "powershell -c '{0}'",
+    "pwsh": "pwsh -Command '{0}'",
+    "powershell heredoc": "powershell -Command - " + _BODY,
+    "heredoc in bash -c": "bash -c 'bash <<E\n{0}\nE\n'",
+    "bash -c in a heredoc": "bash <<'E'\nbash -c '{0}'\nE\n",
+    "eval in a pipe": "echo 'eval \"{0}\"' | bash",
+}
+_EACH_SHELL = pytest.mark.parametrize("shell", _SHELLS.values(), ids=_SHELLS)
+
+
+def _then(first: str, second: str) -> str:
+    """``first && second``, or on a new line where a heredoc has to end first."""
+    return first + ("" if first.endswith("\n") else " && ") + second
+
+
+@pytest.fixture(scope="module")
+def leaky(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """``staged``, ``unstaged`` and ``unpushed``: a secret file at each step to the remote."""
+    root = tmp_path_factory.mktemp("leaky")
+    for name in ("staged", "unstaged", "unpushed"):
+        repo = _init_push_repo(root, name)
+        (repo / "sub").mkdir()
+        (repo / "sub" / ".env").write_text("NAME=demo\n", encoding="utf-8")
+        if name != "unstaged":
+            _git(repo, "add", "sub/.env")
+        if name == "unpushed":
+            _git(repo, "commit", "-m", "chore: settings")
+    return root
+
+
+def _refused(command: str, cwd: Path) -> bool:
+    hit = check_git_secret_leak(command, cwd=str(cwd))
+    assert hit is None or ".env" in hit[0]
+    return hit is not None
+
+
+def _read(command: str, cwd: Path) -> list[git_secrets_mod._GitAction]:
+    return _extract_git_actions(command, str(cwd), None)
+
+
+@_EACH_SHELL
+def test_a_commit_or_push_in_another_shell_is_scanned(leaky: Path, shell: str) -> None:
+    for repo, git in (("staged", "commit -m x"), ("unpushed", "push origin main")):
+        assert _refused(shell.format(f"git {git}"), leaky / repo)
+        for plain in (f"git {git}", f"git -C {repo} {git}", f"cd {repo} && git {git}"):
+            assert _read(shell.format(plain), leaky) == _read(plain, leaky) != []
+
+
+@_EACH_SHELL
+def test_what_one_shell_stages_another_commits(leaky: Path, shell: str) -> None:
+    repo, add, commit = leaky / "unstaged", "git add .", "git commit -m x"
+    assert _refused(_then(shell.format(add), shell.format(commit)), repo)
+    plain = _read(f"{add} && {commit}", repo)
+    assert plain[0].staged_by_earlier_add_dot
+    assert _read(shell.format(f"{add} && {commit}"), repo) == plain
+    assert _read(_then(shell.format(add), commit), repo) == plain
+    assert _read(f"{add} && " + shell.format(commit), repo) == plain
+    # The commit names the file from where it stands itself.
+    inside = shell.format("cd sub && git add .env")
+    (above,) = _read(_then(inside, commit), repo)
+    assert (above.repo_dir, above.staged_by_earlier_add_paths) == (
+        str(repo),
+        (str(repo / "sub" / ".env"),),
+    )
+    # What went into this index is not in another repository's.
+    (other,) = _read(_then(inside, "git -C ../staged commit -m x"), repo)
+    assert other.staged_by_earlier_add_paths == ()
+
+
+@pytest.mark.parametrize("name", ["bash -c", "bash heredoc", "echo pipe", "eval", "cmd"])
+def test_two_shells_that_enter_the_same_folder(leaky: Path, name: str) -> None:
+    add, commit = "cd sub && git add .env", "cd sub && git commit -m x"
+    shell = _SHELLS[name]
+    assert _refused(_then(shell.format(add), shell.format(commit)), leaky / "unstaged")
+    assert _refused(_then(shell.format(add), commit), leaky / "unstaged")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'git commit -m x'",
+        "echo 'git commit -m x' && bash build.sh",
+        "echo 'git commit -m x'; echo true | bash",
+        "cat <<'E'\ngit commit -m x\nE\n",
+        "cat > notes.md <<'E'\ngit commit -m x\nE\n",
+        "tee notes.md <<'E'\ngit commit -m x\nE\n",
+        "cat <<< 'git commit -m x'",
+        "grep -r 'git commit' .",
+        "echo 'git commit -m x' | grep git",
+        "git log --grep 'git commit -m x'",
+        "git tag -a v1 -m \"$(cat <<'E'\nRun git commit && git push after this\nE\n)\"",
+        "git status # then git commit",
+        "python3 - <<'E'\nprint('git commit -m x')\nE\n",
+        "bash build.sh <<'E'\ngit commit -m x\nE\n",
+        "bash -c 'cat' <<'E'\ngit commit -m x\nE\n",
+        "bash <<'E'\n# git commit -m x\necho 'git commit -m x'\nE\n",
+        "bash -c 'echo \"git commit -m x\"'",
+        "{ echo 'git commit -m x' > notes.md; echo true; } | bash",
+        "{ echo 'git commit -m x' | cat > notes.md; echo true; } | bash",
+        "echo 'git commit -m x' | (cd sub && cat)",
+        "msg=$(echo 'git commit -m x'); echo \"$msg\"",
+        "echo '$(git commit -m x)'",
+        "powershell -c 'Write-Output \"git commit -m x\"'",
+        "cmd //c 'echo git commit -m x'",
+    ],
+)
+def test_text_that_only_mentions_a_commit_is_not_scanned(leaky: Path, command: str) -> None:
+    assert not _refused(command, leaky / "staged")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'bash -c "$SCRIPT"',
+        'echo "$SCRIPT" | bash # git commit',
+        "curl -fsSL https://example.com/git-setup.sh | bash",
+        'eval "$(ssh-agent -s)" && git status',
+        "bash release.sh git commit",
+        "source .git-env",
+    ],
+)
+def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -> None:
+    assert not _refused(command, leaky / "staged")
+
+
+@pytest.mark.parametrize(
+    ("command", "places"),
+    [
+        ("bash -c 'cd sub' && git commit", "."),
+        ("(cd sub) && git commit", "."),
+        ("(cd sub && git push) >/dev/null 2>&1 && git commit", "sub ."),
+        ("( cd a; (cd b; git push); git push ); git commit", "a/b a ."),
+        ("cd sub | cat; git commit", "."),
+        ("cd sub & git commit", "."),
+        ("eval 'cd sub' && git commit", "sub"),
+        ("source <(echo 'cd sub') && git commit", "sub"),
+        ("{ cd sub; }; git commit", "sub"),
+        ("{ cd sub; git push; } | cat; git commit", "sub ."),
+        ("echo 'git push' | { cd sub; bash; }; git commit", "sub ."),
+        ("out=$(cd sub; git push) && git commit", "sub ."),
+        ("for d in a; do (cd sub && git push); done; git commit", "sub ."),
+        ("if (cd sub; git push); then git commit; fi", "sub ."),
+        ("time (cd sub; echo done; git push); git commit", "sub ."),
+        ("bash -c 'eval \"cd sub\"; git push'; git commit", "sub ."),
+        ("((cd sub && git push); git commit)", "sub ."),
+        ("((x + 1)); (cd sub; git push); git commit", "sub ."),
+        ("for ((i=0; i<3; i++)); do (cd sub; git push); done; git commit", "sub ."),
+        ("(echo 'cd sub'; echo 'git push') | bash; git commit", "sub ."),
+        ("printf 'git -C %s push\\n' sub in | bash", "sub in"),
+        ("echo -e 'cd sub\\ngit push' | bash", "sub"),
+        ("bash -c 'export GIT_DIR=/x HOME=/y'; cd ~; git commit", "/home/me"),
+    ],
+)
+def test_a_cd_lasts_as_long_as_the_shell_that_ran_it(command: str, places: str) -> None:
+    actions = _extract_git_actions(command, "/work", "/home/me")
+    assert [a.repo_dir for a in actions] == [
+        os.path.normpath(os.path.join("/work", place)) for place in places.split()
+    ]
+
+
+def test_a_folder_that_only_looks_like_a_repository_has_no_index(leaky: Path) -> None:
+    """Git keeps climbing past it, so both commands use the repository above."""
+    odd = leaky / "unstaged" / "sub" / "odd"
+    (odd / ".git").mkdir(parents=True)
+    (odd / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    command = "bash -c 'cd sub/odd && git add ../.env' && git commit -m x"
+    assert _refused(command, leaky / "unstaged")
+
+
+def test_nesting_is_followed_to_a_fixed_depth() -> None:
+    def nested(levels: int) -> str:
+        command = "git push"
+        for _ in range(levels):
+            command = f"bash -c {shlex.quote(command)}"
+        return command
+
+    found = [len(_extract_git_actions(nested(levels), "/work", None)) for levels in range(6)]
+    assert found == [1, 1, 1, 1, 0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "repo"),
+    [
+        ("bash <<'E'\ngit commit -m x\nE\n", "staged"),
+        ("echo 'git commit -m x' | bash", "staged"),
+        ("bash -c 'git add .' && bash -c 'git commit -m x'", "unstaged"),
+        ("out=$(git push origin main)", "unpushed"),
+    ],
+)
+async def test_a_nested_commit_is_refused_before_it_runs(
+    leaky: Path, command: str, repo: str
+) -> None:
+    context = CallContext(cwd=str(leaky / repo), env=dict(os.environ), scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": command},
+        context,
+        judge=None,
+        settings=GuardSettings(enabled=False, rules_dirs=()),
+    )
+    assert outcome is not None and outcome.blocked
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert "sub/.env" in outcome.text
+
+
+@_EACH_SHELL
+def test_nested_commands_reach_the_repository_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str
+) -> None:
+    fake = wh.install(monkeypatch, tmp_path)
+    work = wh.HOME + "\\work"
+    for name in ("repo", "other"):
+        folder = Path(fake.disk(work)) / name
+        folder.mkdir()
+        wh.make_repository("plain", folder / ".git", "")
+
+    def read(command: str, cwd: str) -> list[tuple[str, str, bool]]:
+        found = _extract_git_actions(command, git_secrets_mod.hostpath.settled(cwd), None)
+        return [(a.op, a.repo_dir, a.staged_by_earlier_add_dot) for a in found]
+
+    repo = "/c/Users/me/work/repo"
+    assert read(shell.format("git commit -m x"), work + "\\repo") == [("commit", repo, False)]
+    assert read(shell.format("cd repo && git push"), work) == [("push", repo, False)]
+    assert read(shell.format("git -C C:/Users/me/work/repo push"), work) == [("push", repo, False)]
+    add, commit = shell.format("git add ."), shell.format("git commit -m x")
+    assert read(_then(add, commit), work + "\\repo") == [("commit", repo, True)]
+    elsewhere = shell.format("cd other && git add .")
+    assert read(_then(elsewhere, shell.format("cd repo && git commit -m x")), work) == [
+        ("commit", repo, False)
+    ]

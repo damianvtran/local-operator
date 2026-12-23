@@ -44,6 +44,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
 from local_operator.guardrails import hostpath, native_shell
 from local_operator.guardrails.hostpath import os
@@ -863,7 +864,11 @@ def _decode_ansi_c(body: str) -> str:
     def one(m: re.Match[str]) -> str:
         tok = m.group(1)
         if tok[0] in "xuU" and len(tok) > 1:
-            return chr(int(tok[1:], 16))
+            code = int(tok[1:], 16)
+            # Past the last character ``chr`` raises, and a surrogate cannot be
+            # passed to a program or a file call.
+            valid = code < 0xD800 or 0xE000 <= code <= 0x10FFFF
+            return chr(code) if valid else "\\" + tok
         if tok[0] in "01234567":
             return chr(int(tok, 8) & 0xFF)
         return _ANSI_ESCAPES.get(tok, "\\" + tok)
@@ -3287,9 +3292,9 @@ def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
         if name == "xargs":
             stdin_fed = True
         value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
-        rest = words[1:]
-        while rest:
-            t = rest[0].text
+        at = 1  # an index, not ``rest[1:]``: that copies the list for every flag
+        while at < len(words):
+            t = words[at].text
             if t.startswith("-") and t != "-":
                 takes = (
                     (len(t) == 2 and t[1] in value_flags)
@@ -3299,13 +3304,13 @@ def _peel_wrappers(words: list[Expanded]) -> tuple[list[Expanded], bool]:
                     # ``_env_split`` uses, so both agree on the program word.
                     or (name == "env" and _env_takes_next_word(t))
                 )
-                rest = rest[2:] if takes else rest[1:]
+                at += 2 if takes else 1
                 continue
             if _DURATION_RE.match(t) or (_ASSIGN_RE.match(t) and name == "env"):
-                rest = rest[1:]
+                at += 1
                 continue
             break
-        words = rest
+        words = words[at:]
     return words, stdin_fed
 
 
@@ -3739,6 +3744,20 @@ def _strip_grouping(text: str) -> str:
     while text[:1] in ("(", "{") and text[:2] != "((":
         text = text[1:].lstrip()
     return _drop_unopened_closers(text, {")": "(", "}": "{"})[0]
+
+
+def _subshell_edges(text: str) -> tuple[int, int]:
+    """How many ``( … )`` subshells open at the head of a piece, and close at its end.
+
+    A subshell spans several pieces (``( cd x && rm y )``), so whoever follows the
+    directory keeps a stack: one entry per opener, dropped after the closing piece.
+    """
+    rest = _peel_subshell_keyword(text.strip())
+    opens = 0
+    while rest.startswith("(") and not rest.startswith("(("):
+        opens += 1
+        rest = rest[1:].lstrip()
+    return opens, _drop_unopened_closers(rest, {")": "("})[1]
 
 
 def _tilde_value(value: str, home: str) -> str:
@@ -4802,6 +4821,81 @@ class _Feed:
     earlier: list[_Produced] = field(default_factory=list)
 
 
+class _PipeFlow:
+    """What a command's pieces print into the pipe the next piece reads.
+
+    R3-1: a heredoc/herestring bound to an upstream stage (``cat <<EOF | bash``) is
+    the script a pipe-fed shell runs. Call :meth:`enter` before a piece and
+    :meth:`leave` after it, in order. The rating and the secret scan
+    (``nested_shell``) both follow pipes with this; what a piece prints is the
+    caller's to say.
+
+    The rating counts every text anywhere upstream, because a delete it overlooks is
+    the worse mistake. ``exact`` follows each text only to the stage that reads it:
+    the scan refuses, so it must not claim a shell read what another program took.
+    """
+
+    def __init__(self, pieces: Sequence[tuple[str, bool, str]], *, exact: bool = False) -> None:
+        self._pieces = pieces
+        self._exact = exact
+        # R4-1: whether a stage reads the previous one's stdout comes from the
+        # PREVIOUS piece's operator. ``_split`` reports ``|&`` as a ``|`` run
+        # followed by an ``&`` that clears its own ``piped`` flag, so the flag
+        # cannot be trusted for ``|&``; the operator can.
+        self.piped_in = [i > 0 and pieces[i - 1][2] == "|" for i in range(len(pieces))]
+        #: The texts on their way to the piece entered last.
+        self.arriving: list[str] = []
+        # R4-1: what is printed inside a ``{ …; }``/``( … )`` group or a compound
+        # command is the group's output, which a ``} |``/``) |`` closer pipes
+        # onward. Innermost last; its texts join the outer group's when it closes.
+        self._groups: list[list[str]] = []
+        #: What was piped into each of those groups, until a shell in it reads it.
+        self._inputs: list[list[str]] = []
+
+    @property
+    def grouped(self) -> bool:
+        """Whether a group is still open, so its output has not gone anywhere yet."""
+        return bool(self._groups)
+
+    def enter(self, index: int, opens: int) -> None:
+        """``opens``: how many groups and compound commands start with this piece."""
+        if not self.piped_in[index]:
+            self.arriving = []
+        if opens:
+            # ``echo … | (cd x && bash)``: the pipe feeds whatever in the group reads it.
+            outer = self._inputs[-1] if self._inputs else []
+            self._inputs += [list(self.arriving) if self.piped_in[index] else outer] * opens
+            self._groups += ([] for _ in range(opens))
+
+    def read(self, index: int) -> list[str]:
+        """What a shell at ``index``, not entered yet, finds on its standard input."""
+        if self.piped_in[index]:
+            return self.arriving
+        if not self._inputs:
+            return []
+        found = list(self._inputs[-1])
+        self._inputs[-1].clear()  # read to the end, for the outer groups too
+        return found
+
+    def leave(self, index: int, printed: Sequence[str], closes: int) -> None:
+        """``closes``: how many of them end with it."""
+        if self._exact:
+            self.arriving = []
+        if self._groups:
+            ending = min(closes, len(self._groups))
+            # Read by the next stage alone, so not part of what the group prints.
+            taken = self._exact and self._pieces[index][2] == "|"
+            if ending or not taken:
+                self._groups[-1] += printed
+            for left in reversed(range(ending)):
+                self._inputs.pop()
+                printed = self._groups.pop()
+                if self._groups and (left or not taken):
+                    self._groups[-1] += printed
+        # The closer's stage pipes the WHOLE group's output onward.
+        self.arriving += printed
+
+
 @dataclass
 class _Produced:
     """One heredoc/herestring body and what is known about where it went."""
@@ -5130,6 +5224,59 @@ def _herestring_texts(segment: str) -> list[str]:
         if op == "<<<":
             out.append("".join(p.text for p in raw.parts))
     return out
+
+
+class _ShellCall(NamedTuple):
+    """What a shell's own arguments say it runs; positions count its arguments."""
+
+    #: ``-c`` is given, whether or not its script was found.
+    wants_c: bool = False
+    #: The ``-c`` script.
+    script: int | None = None
+    #: The script file, which leaves standard input to the script.
+    file: int | None = None
+
+
+def _shell_call(args: Sequence[str]) -> _ShellCall:
+    """Read ``bash``'s arguments (R1/S2).
+
+    ``-c`` may sit inside a short-flag cluster (``-lc``, ``-euc``). Option words
+    may come before AND after it (S2-1: ``bash -c -x 'script'`` runs ``script``),
+    so options are skipped until the first non-option word. ``-o``/``+o``/``-O``/
+    ``+O`` and any cluster containing ``o``/``O`` (``-euo pipefail``) consume the
+    next word as their value (S2-2).
+    """
+    wants_c = reads_stdin = False
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t == "--":
+            i += 1
+            break
+        if t in ("--rcfile", "--init-file"):
+            i += 2
+            continue
+        if t in ("-c", "--command"):
+            wants_c = True
+            i += 1
+            continue
+        if t.startswith("--"):
+            i += 1
+            continue
+        if len(t) > 1 and t[0] in "-+":
+            cluster = t[1:]
+            wants_c = wants_c or "c" in cluster
+            reads_stdin = reads_stdin or (t[0] == "-" and "s" in cluster)
+            # ``-o pipefail``/``-euo pipefail``: the option name is a value.
+            i += 2 if ("o" in cluster or "O" in cluster) else 1
+            continue
+        break
+    at = i if i < len(args) else None
+    if wants_c:
+        return _ShellCall(True, script=at)
+    if at is not None and args[at] == "-":  # ends the options, as ``--`` does
+        at = at + 1 if at + 1 < len(args) else None
+    return _ShellCall(file=None if reads_stdin else at)
 
 
 def _stage_program(stage: str) -> str | None:
@@ -6616,19 +6763,11 @@ class _Walker:
                 if peeled[2]:
                     coproc_jobs.add(at)
         # R3-1: what each pipeline stage writes to its stdout is the NEXT
-        # stage's stdin. A heredoc/herestring bound to an upstream stage
-        # (``cat <<EOF | bash``) is therefore the script a pipe-fed shell runs.
-        upstream_bodies: list[str] = []
+        # stage's stdin (see ``_PipeFlow``).
+        flow = _PipeFlow(pieces)
+        piped_in = flow.piped_in
         groups: list[_Snapshot] = []
         compound_opens: list[_Snapshot] = []
-        # R4-1: whether a stage reads the previous one's stdout comes from the
-        # PREVIOUS piece's operator. ``_split`` reports ``|&`` as a ``|`` run
-        # followed by an ``&`` that clears its own ``piped`` flag, so the flag
-        # cannot be trusted for ``|&``; the operator can.
-        piped_in = [i > 0 and pieces[i - 1][2] == "|" for i in range(len(pieces))]
-        # R4-1: bodies produced inside a ``{ …; }``/``( … )`` group are the
-        # group's output, which a ``} |``/``) |`` closer pipes onward.
-        group_bodies: list[list[str]] = []
         # R5 structural fallback: every body produced so far, with whether it is
         # PROVABLY not a shell's script — redirected into a file by its own
         # segment, or consumed by a non-shell in a pipeline that has ended.
@@ -6712,15 +6851,12 @@ class _Walker:
                     item.pipeline_ended = True
             # R4: a subshell ``( … )``, any pipeline stage and a ``&`` job run in
             # a child process, so their cd/assignments do not reach later
-            # segments. A subshell spans several pieces (``( cd x && rm y )``),
-            # so it is tracked as a stack: state is saved at its ``(`` and
-            # restored after the piece holding its unmatched ``)``.
-            stripped = _peel_subshell_keyword(text.strip())
-            while stripped.startswith("(") and not stripped.startswith("(("):
+            # segments. State is saved at a subshell's ``(`` and restored after
+            # the piece holding its unmatched ``)``.
+            opens, closes = _subshell_edges(text)
+            for _ in range(opens):
                 groups.append(self._save())
                 self.subshell_depth += 1
-                stripped = stripped[1:].lstrip()
-            closes = _drop_unopened_closers(stripped, {")": "("})[1]
             # S2-1 (PR #5070 round 2): the state each open compound command
             # started in, so the piece closing it walks a trailing redirect
             # process substitution where bash runs it (``_segment``). Its own
@@ -6731,9 +6867,7 @@ class _Walker:
             compound_closes = _compound_closes(text, case_pattern=pattern_position[index])
             if compound_closes and _REDIRECT_PSUB_RE.search(text) and compound_opens:
                 self.compound_open_snap = compound_opens[-min(compound_closes, len(compound_opens))]
-            brace_opens = _group_opens(text)
-            for _ in range(brace_opens):
-                group_bodies.append([])
+            flow.enter(index, _group_opens(text))
             nxt_piped = index + 1 < len(pieces) and piped_in[index + 1]
             isolated = piped or nxt_piped or op == "&" or index in coproc_jobs
             heredocs = owned_bodies[index]
@@ -6749,10 +6883,8 @@ class _Walker:
                 while end + 1 < len(pieces) and piped_in[end + 1]:
                     end += 1
                 stages = _Pipeline([p[0] for p in pieces[start : end + 1]])
-            if not piped:
-                upstream_bodies = []
             feed = _Feed(
-                bodies=list(upstream_bodies),
+                bodies=list(flow.arriving),
                 pipeline=stages,
                 stage=index - start,
                 earlier=[item for item in produced_so_far if not item.provably_sunk()],
@@ -6783,19 +6915,13 @@ class _Walker:
                     case_position=pattern_position[index],
                 )
             produced = heredocs + _herestring_texts(text)
-            upstream_bodies = upstream_bodies + produced
-            for bodies in group_bodies:
-                bodies.extend(produced)
+            flow.leave(index, produced, closes + _group_closes(text))
             to_file = _redirects_stdout_to_file(text) or (
                 not nxt_piped and _stage_program(text) in _NON_SHELL_CONSUMERS
             )
             consumer = pieces[index + 1][0] if nxt_piped else None
             for body in produced:
                 produced_so_far.append(_Produced(body=body, to_file=to_file, consumer=consumer))
-            group_closes = closes + _group_closes(text)
-            for _ in range(min(group_closes, len(group_bodies))):
-                # The closer's stage pipes the WHOLE group's output onward.
-                upstream_bodies = upstream_bodies + group_bodies.pop()
             for _ in range(closes):
                 if groups:
                     self._restore(groups.pop())
@@ -8458,48 +8584,14 @@ class _Walker:
     ) -> None:
         """A shell word: walk its ``-c`` script, or whatever feeds its stdin.
 
-        R1/S2: ``-c`` may sit inside a short-flag cluster (``-lc``, ``-euc``).
-        Option words may come before AND after it (S2-1: ``bash -c -x 'script'``
-        runs ``script``), so options are skipped until the first non-option
-        word. ``-o``/``+o``/``-O``/``+O`` and any cluster containing ``o``/``O``
-        (``-euo pipefail``) consume the next word as their value (S2-2).
-
         Without ``-c`` the shell runs a script file or its stdin. A heredoc or
         herestring body is walked (R2). A pipe or a file is invisible here, and
         running a repo script through ``bash`` is everyday work, so it is opaque
         ONLY when the segment (or, for a pipe, the whole pipeline) names a
         delete, or when the pipe comes from a network fetch (S2-2/R2-1).
         """
-        i = 0
-        script: Expanded | None = None
-        wants_c = False
-        while i < len(args):
-            t = args[i].text
-            if t == "--":
-                i += 1
-                if wants_c and i < len(args):
-                    script = args[i]
-                break
-            if t in ("--rcfile", "--init-file"):
-                i += 2
-                continue
-            if t in ("-c", "--command"):
-                wants_c = True
-                i += 1
-                continue
-            if (t.startswith("-") or t.startswith("+")) and len(t) > 1 and not t.startswith("--"):
-                cluster = t[1:]
-                if "c" in cluster:
-                    wants_c = True
-                # ``-o pipefail``/``-euo pipefail``: the option name is a value.
-                i += 2 if ("o" in cluster or "O" in cluster) else 1
-                continue
-            if t.startswith("--"):
-                i += 1
-                continue
-            if wants_c:
-                script = args[i]
-            break  # the script (with -c) or a script file operand
+        call = _shell_call([w.text for w in args])
+        script = None if call.script is None else args[call.script]
         if script is not None:
             # R3-1: like ``eval``, ``-c`` re-parses the script's EXPANDED
             # text, dropping the refs span that marks a credential path value;
@@ -8514,7 +8606,7 @@ class _Walker:
                 return
             self._isolated_walk(script.text, depth + 1)
             return
-        if wants_c:
+        if call.wants_c:
             if _DELETE_WORD_RE.search(segment):
                 self.result.opaque_reasons.append("shell -c script could not be located")
             return
