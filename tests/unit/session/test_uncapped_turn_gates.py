@@ -69,9 +69,9 @@ _TWO_WRITES = (("write", "a.txt"), ("write", "b.txt"), ("read", "a.txt"))
 _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- holds 1"
 
 GATES = [
-    Gate("artifact-integrity-gate", 10, (("write", "broken.py"),)),
+    Gate("artifact-integrity-gate", 12, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
-    Gate("post-mutation-verify-gate", 8, (("write", "notes.txt"), *_READS)),
+    Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS)),
     Gate(
         "skipped-verification-gate",
         5,
@@ -150,8 +150,13 @@ class GateRun:
         self.ends: list[AgentEndEvent] = []
         self._setup = list(gate.setup)
         self._repaired: set[int] = set()
+        self._h1_step = 0
         self._cwd = root / "ws"
         self._cwd.mkdir(parents=True)
+        monkeypatch.setattr(
+            "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+            lambda **_kw: [],
+        )
 
         async def scripted(
             _stream: SessionStreamFn, request: ChatRequest, *_a: Any, **_kw: Any
@@ -223,15 +228,38 @@ class GateRun:
         )
 
     def _reply(self, request: ChatRequest) -> list[Any]:
+        first_user = next(
+            (m.text or "" for m in request.messages if isinstance(m, Message) and m.role == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_user:
+            self._h1_step += 1
+            if self.gate.scope == "contract-verify-repair":
+                if self._h1_step == 1:
+                    return tool_turn("eval", {"code": "print(open('notes.txt').read())"})
+                return tool_turn(
+                    "submit_verdict",
+                    {
+                        "verdict": "FAIL",
+                        "summary": "notes.txt has placeholder syntax error.",
+                        "passing_checks": [],
+                        "defects": [
+                            {
+                                "check_name": "check_notes",
+                                "expected": "valid notes content",
+                                "actual": "def broken(:",
+                                "observed_evidence": "eval read of notes.txt printed: def broken(:",
+                                "target_path": "notes.txt",
+                            }
+                        ],
+                    },
+                )
+            return tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Clean.", "passing_checks": [], "defects": []},
+            )
         self.requests.append(request)
         if request.purpose == "evidence_audit":
-            if self.gate.scope == "post-mutation-verify-gate":
-                return text_turn(
-                    '{"verdict":"REPAIR","gaps":[{"requirement":"Verify notes.txt",'
-                    '"status":"CONTRADICTED","evidence":"notes.txt still contains '
-                    'placeholder syntax error in tool output.","target":"notes.txt",'
-                    '"check":"read notes.txt and fix"}]}'
-                )
             return text_turn('{"verdict":"PASS","gaps":[]}')
         if self._setup:
             name, path = self._setup.pop(0)

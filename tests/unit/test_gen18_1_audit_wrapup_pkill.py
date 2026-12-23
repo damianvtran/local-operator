@@ -278,7 +278,7 @@ class TestPillar1BudgetWrapupAndCalibration:
 
     def test_gate_budget_constants_and_step225_ceiling_20(self) -> None:
         assert SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS == 5
-        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 14
+        assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 16
         assert (
             compute_step225_repair_budget(
                 [
@@ -290,7 +290,7 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 14
+            == 16
         )
         assert (
             compute_step225_repair_budget(
@@ -303,13 +303,13 @@ class TestPillar1BudgetWrapupAndCalibration:
                     )
                 ]
             )
-            == 12
+            == 14
         )
         assert (
             compute_step225_repair_budget(
                 [IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")]
             )
-            == 10
+            == 12
         )
 
     @pytest.mark.parametrize(
@@ -528,6 +528,10 @@ class TestPillar3OrderingAndNeutralStep235Audit:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_order"))
+        monkeypatch.setattr(
+            "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+            lambda **_kw: [],
+        )
         ws = tmp_path / "ws_order"
         ws.mkdir()
         (ws / "src.txt").write_text("source\n", encoding="utf-8")
@@ -538,18 +542,37 @@ class TestPillar3OrderingAndNeutralStep235Audit:
 
         def reply(req: ChatRequest) -> list[Any]:
             nonlocal step, seen_gate_prompt, audit_ran
-            if req.purpose == "evidence_audit":
+            first_u = next(
+                (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+                "",
+            )
+            if "[role: visual_inspector]" in first_u:
+                return _tool_turn(
+                    "submit_verdict",
+                    {"verdict": "PASS", "summary": "Visual ok", "defects": []},
+                    call_id="g6-h2-pass",
+                )
+            if "[role: contract_verifier]" in first_u:
                 audit_ran = True
-                return _text_turn('{"checked":["out.xml written"],"verdict":"PASS","gaps":[]}')
+                return _tool_turn(
+                    "submit_verdict",
+                    {
+                        "verdict": "PASS",
+                        "summary": "out.xml written",
+                        "passing_checks": [],
+                        "defects": [],
+                    },
+                    call_id="h1-pass",
+                )
             step += 1
             if step <= 11:
                 return _tool_turn("read", {"path": "src.txt"}, call_id=f"r-{step}")
             if step == 12:
                 return _tool_turn("write", {"path": "out.xml", "content": "<ok/>\n"}, call_id="w1")
             if step == 13:
-                # Gen 20B order: Step 2.35 Stage 1 runs FIRST; when Stage 1 returns PASS
-                # on a draft admitting an unfinished preview dialog (Pattern 3), Step 2.45
-                # fires cleanly as $0 fallback and Step 2.35 MUST NOT re-stack afterward!
+                # Gen 21B order: Step 2.35 runs FIRST; when H1 returns PASS on a draft
+                # admitting an unfinished preview dialog (Pattern 3), Step 2.45 fires
+                # cleanly as $0 fallback and Step 2.35 MUST NOT re-stack afterward!
                 return _text_turn("Updated out.xml and left the import preview open.")
             if step == 14:
                 seen_gate_prompt = req.messages[-1].text or ""
@@ -574,109 +597,159 @@ class TestPillar3OrderingAndNeutralStep235Audit:
         assert step == 14
         assert "left a requested action or dialog incomplete" in seen_gate_prompt
         tel = sess.completion_verification_telemetry
-        assert tel["evidence_audit_ran"] is True
+        assert tel["contract_verifier_ran"] is True
         assert tel["skipped_verification_triggered"] is True
-        assert tel["post_mutation_verify_triggered"] is False
+        assert tel["contract_repair_triggered"] is False
 
     @pytest.mark.asyncio
     async def test_step235_pure_gui_20_tools_fires_19_skips_and_headroom_boundaries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_gui"))
+        monkeypatch.setattr(
+            "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+            lambda **_kw: [],
+        )
         ws = tmp_path / "ws_gui"
         ws.mkdir()
         (ws / "src.txt").write_text("source\n", encoding="utf-8")
 
-        # 17 read-only calls (0 mutations) -> Step 2.35 skips.
-        step17 = 0
+        async def gui_exec(
+            tool_call_id: str, args: dict[str, Any], *_a: Any, **_kw: Any
+        ) -> ToolResult:
+            del args
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="mcp__desktop_actions",
+                content=[TextContent(text="gui ok")],
+            )
 
-        def reply_17(_req: ChatRequest) -> list[Any]:
-            nonlocal step17
-            step17 += 1
-            if step17 <= 17:
-                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g17-{step17}")
-            return _text_turn("Finished 17-step workflow.")
+        gui_tools = [
+            *_make_tools(ws),
+            AgentTool(
+                name="mcp__desktop_actions",
+                description="gui",
+                approval_tier="exec",
+                execute=gui_exec,
+            ),
+        ]
 
-        s17 = Session(
+        # 5 GUI calls (0 mutations) -> below CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS (6), skips!
+        step5 = 0
+
+        def reply_5(_req: ChatRequest) -> list[Any]:
+            nonlocal step5
+            step5 += 1
+            if step5 <= 5:
+                return _tool_turn("mcp__desktop_actions", {"actions": []}, call_id=f"g5-{step5}")
+            return _text_turn("Finished 5-step GUI workflow.")
+
+        s5 = Session(
             model=MODEL,
-            stream_fn=ForkableBudgetStream(reply_17),
-            tools=_make_tools(ws),
-            transcript=Transcript(tmp_path / "t_17"),
+            stream_fn=ForkableBudgetStream(reply_5),
+            tools=gui_tools,
+            transcript=Transcript(tmp_path / "t_5"),
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s17.set_completion_verification("auto", strategy="deterministic")
+        s5.set_completion_verification("auto", strategy="deterministic")
         try:
-            await s17.prompt("Inspect workflow.")
+            await s5.prompt("Inspect workflow.")
         finally:
-            await s17.dispose()
-        assert step17 == 18
-        assert s17.completion_verification_telemetry["evidence_audit_ran"] is False
-        assert s17.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+            await s5.dispose()
+        assert step5 == 6
+        assert s5.completion_verification_telemetry["contract_verifier_ran"] is False
+        assert s5.completion_verification_telemetry["contract_repair_triggered"] is False
 
-        # 18 read-only/GUI calls (0 file mutations) -> Step 2.35 runs Stage 1 warm fork;
-        # when Stage 1 returns a proof-gated VERIFY gap, Stage 2 fires once (0 paths)!
-        step18 = 0
+        # 6 GUI calls (0 file mutations) -> Step 2.35 runs H1; when H1 returns proof-gated
+        # FAIL, repair handoff fires once and Step 2.45 does NOT stack!
+        step6 = 0
+        h1_gui = 0
         seen_gui_prompt = ""
 
-        def reply_18(req: ChatRequest) -> list[Any]:
-            nonlocal step18, seen_gui_prompt
-            if req.purpose == "evidence_audit":
-                return _text_turn(
-                    '{"verdict":"VERIFY","gaps":[{"requirement":"Verify submitted form",'
-                    '"status":"UNVERIFIED","evidence":"No post-submit confirmation screen '
-                    'appeared in tool output.","target":"web form","check":"check confirmation"}]}'
+        def reply_6(req: ChatRequest) -> list[Any]:
+            nonlocal step6, h1_gui, seen_gui_prompt
+            first_u = next(
+                (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+                "",
+            )
+            if "[role: visual_inspector]" in first_u:
+                return _tool_turn(
+                    "submit_verdict",
+                    {"verdict": "PASS", "summary": "Visual ok", "defects": []},
+                    call_id="g6-h2-pass",
                 )
-            step18 += 1
-            if step18 <= 18:
-                return _tool_turn("read", {"path": "src.txt"}, call_id=f"g18-{step18}")
-            if step18 == 19:
+            if "[role: contract_verifier]" in first_u:
+                h1_gui += 1
+                if h1_gui == 1:
+                    return _tool_turn(
+                        "eval", {"code": "print(open('src.txt').read())"}, call_id="g6-h1-r"
+                    )
+                return _tool_turn(
+                    "submit_verdict",
+                    {
+                        "verdict": "FAIL",
+                        "summary": "Form not submitted",
+                        "passing_checks": [],
+                        "defects": [
+                            {
+                                "check_name": "check_form",
+                                "expected": "submitted",
+                                "actual": "source",
+                                "observed_evidence": "read of src.txt showed source still pending",
+                            }
+                        ],
+                    },
+                    call_id="g6-h1-v",
+                )
+            step6 += 1
+            if step6 <= 6:
+                return _tool_turn("mcp__desktop_actions", {"actions": []}, call_id=f"g6-{step6}")
+            if step6 == 7:
                 return _text_turn("Completed GUI workflow.")
-            if step18 == 20:
+            if step6 == 8:
                 seen_gui_prompt = req.messages[-1].text or ""
-                return _tool_turn("read", {"path": "src.txt"}, call_id="g18-verify")
-            if step18 == 21:
-                # Even if model confesses here, Step 2.45 does NOT stack after Step 2.35.
+                return _tool_turn("read", {"path": "src.txt"}, call_id="g6-verify")
+            if step6 == 9:
                 return _text_turn("Confirmed all GUI actions cleanly.")
-            raise AssertionError(f"Unexpected step {step18}")
+            raise AssertionError(f"Unexpected step {step6}")
 
-        s18 = Session(
+        s6 = Session(
             model=MODEL,
-            stream_fn=ForkableBudgetStream(reply_18),
-            tools=_make_tools(ws),
-            transcript=Transcript(tmp_path / "t_18"),
+            stream_fn=ForkableBudgetStream(reply_6),
+            tools=gui_tools,
+            transcript=Transcript(tmp_path / "t_6"),
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        s18.set_completion_verification("auto", strategy="deterministic")
-        s18.set_completion_verification_context(
+        s6.set_completion_verification("auto", strategy="deterministic")
+        s6.set_completion_verification_context(
             remaining_wall_s_provider=lambda: 120.0,
-            remaining_usd_provider=lambda: 0.20,
+            remaining_usd_provider=lambda: 0.25,
         )
         try:
-            await s18.prompt("Complete web workflow.")
+            await s6.prompt("Complete web workflow.")
         finally:
-            await s18.dispose()
-        assert step18 == 21
-        assert "[UNVERIFIED]" in seen_gui_prompt
-        tel18 = s18.completion_verification_telemetry
-        assert tel18["evidence_audit_ran"] is True
-        assert tel18["evidence_audit_verdict"] == "VERIFY"
-        assert tel18["post_mutation_verify_triggered"] is True
-        assert tel18["post_mutation_verify_paths"] == []
-        assert tel18["post_mutation_verify_requests"] == 2
-        assert tel18["skipped_verification_triggered"] is False
+            await s6.dispose()
+        assert step6 == 9
+        assert "FAIL: check_form" in seen_gui_prompt
+        tel6 = s6.completion_verification_telemetry
+        assert tel6["contract_verifier_ran"] is True
+        assert tel6["contract_verifier_verdict"] == "FAIL"
+        assert tel6["contract_repair_triggered"] is True
+        assert tel6["contract_repair_requests"] == 2
+        assert tel6["skipped_verification_triggered"] is False
 
-        # Exact headroom below threshold (119.9s or $0.19) blocks Step 2.35.
-        for lbl, wall_v, usd_v in (("wall_119", 119.9, 1.0), ("usd_019", 300.0, 0.19)):
+        # Exact headroom below threshold (119.9s or $0.24) blocks Step 2.35.
+        for lbl, wall_v, usd_v in (("wall_119", 119.9, 1.0), ("usd_024", 300.0, 0.24)):
             st = 0
 
             def reply_h(_req: ChatRequest, tag: str = lbl) -> list[Any]:
                 nonlocal st
                 st += 1
-                if st <= 9:
+                if st <= 5:
                     return _tool_turn("read", {"path": "src.txt"}, call_id=f"{tag}-r{st}")
-                if st == 10:
+                if st == 6:
                     return _tool_turn(
                         "write", {"path": f"{tag}.txt", "content": "ok\n"}, call_id=f"{tag}-w"
                     )
@@ -699,8 +772,8 @@ class TestPillar3OrderingAndNeutralStep235Audit:
                 await sh.prompt("Write output.")
             finally:
                 await sh.dispose()
-            assert sh.completion_verification_telemetry["evidence_audit_ran"] is False
-            assert sh.completion_verification_telemetry["post_mutation_verify_triggered"] is False
+            assert sh.completion_verification_telemetry["contract_verifier_ran"] is False
+            assert sh.completion_verification_telemetry["contract_repair_triggered"] is False
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,19 @@ from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
 
+
+@pytest.fixture(autouse=True)
+def _route_step235_to_legacy_warm_fork_auditor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gen 21B replaced live Step 2.35 with ``_contract_verification_continuation``;
+    route Step 2.35 to the preserved legacy ``_post_mutation_verify_continuation``
+    in this module so warm-fork evidence-auditor tests keep full regression coverage."""
+    monkeypatch.setattr(
+        Session,
+        "_contract_verification_continuation",
+        Session._post_mutation_verify_continuation,
+    )
+
+
 ANTHROPIC_MODEL = ModelSpec(
     provider="anthropic",
     model_id="claude-sonnet-4-6",

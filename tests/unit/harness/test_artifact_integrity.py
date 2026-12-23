@@ -2531,9 +2531,9 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
         "Original pre-mutation template copy" not in f.remediation_hint for f in tex_findings
     )
 
-    # 2. Adaptive Step 2.25 repair budget matrix (Gen 20B: base 10, max 14).
+    # 2. Adaptive Step 2.25 repair budget matrix (Gen 21B: restored base 12, max 16).
     syntax_err = IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")
-    assert compute_step225_repair_budget([syntax_err]) == 10
+    assert compute_step225_repair_budget([syntax_err]) == 12
     assert (
         compute_step225_repair_budget(
             [
@@ -2542,7 +2542,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 10
+        == 12
     )
     assert (
         compute_step225_repair_budget(
@@ -2552,7 +2552,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 12
+        == 14
     )
     assert (
         compute_step225_repair_budget(
@@ -2562,7 +2562,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 12
+        == 14
     )
     assert (
         compute_step225_repair_budget(
@@ -2572,7 +2572,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 14
+        == 16
     )
     assert (
         compute_step225_repair_budget(
@@ -2582,7 +2582,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 14
+        == 16
     )
     # Message fallback when affected_count=0:
     assert (
@@ -2596,9 +2596,9 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 )
             ]
         )
-        == 12
+        == 14
     )
-    # >=2 distinct blocking structural findings -> max 14.
+    # >=2 distinct blocking structural findings -> max 16.
     assert (
         compute_step225_repair_budget(
             [
@@ -2608,7 +2608,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 IntegrityFinding(code="PPTX_CHART_DROPPED", severity="error", path="d.pptx"),
             ]
         )
-        == 14
+        == 16
     )
     assert (
         compute_step225_repair_budget(
@@ -2617,7 +2617,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 IntegrityFinding(code="XLSX_CHART_DROPPED", severity="error", path="m.xlsx"),
             ]
         )
-        == 14
+        == 16
     )
     # Non-blocking warnings never expand budget.
     assert (
@@ -2629,7 +2629,7 @@ def test_gen17_backup_hint_adaptive_budget_and_scratch_xlsx_exclusion(tmp_path: 
                 ),
             ]
         )
-        == 10
+        == 12
     )
 
     # 3. Scratch-workbook FP exclusion matrix.

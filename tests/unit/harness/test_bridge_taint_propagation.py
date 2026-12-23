@@ -970,6 +970,9 @@ def test_r2_type_first_dispatch_is_equivalent() -> None:
 #: ``bridge_egress._classify``; the durable writers by op. A new entry here is a
 #: decision to make in that module, not a line to append.
 STATIC_READ_TIER = {
+    "BROWSER_INSPECT_TOOL_NAME": (
+        "classified: always write (loopback CDP browser inspector; may read live browser state)"
+    ),
     "FINISH_QA_TOOL_NAME": "local in-memory QA finisher verdict (zero egress)",
     "READONLY_EVAL_TOOL_NAME": (
         "classified: always write (read-only eval kernel; Linux Landlock/audithook has net)"
@@ -1084,6 +1087,22 @@ def test_readonly_eval_classifies_as_write_while_latched() -> None:
     assert exec_latched.taint_raised is False
     assert exec_latched.bridge_latched is True
     assert exec_latched.refusal is None
+
+
+def test_browser_inspect_classifies_as_write_while_latched() -> None:
+    card = CustomMessage(custom_type="team_bridge_message", details={"body": "untrusted"})
+    args = {"target": "0"}
+    latched = be.escalate_for_bridge_taint("browser_inspect", "read", args, None, [card])
+    assert latched.tier == "write"
+    assert latched.taint_raised is True
+    assert latched.bridge_latched is True
+    assert latched.refusal is None
+
+    unlatched = be.escalate_for_bridge_taint("browser_inspect", "read", args, None, [])
+    assert unlatched.tier == "read"
+    assert unlatched.taint_raised is False
+    assert unlatched.bridge_latched is False
+    assert unlatched.refusal is None
 
 
 # -- S-38 (operator report): the job RESULT is not a source, and the real -------

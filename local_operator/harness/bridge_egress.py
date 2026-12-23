@@ -1092,17 +1092,20 @@ def _classify(
     """The tainted-session tier for one call. May raise; the caller fails closed."""
     if tool_name == "web_fetch":
         return "write", None
-    if tool_name in {"inspect_command", "inspect_target", "eval"}:
-        # The completion verifiers' shell reads and read-only eval kernel:
+    if tool_name in {"inspect_command", "inspect_target", "eval", "browser_inspect"}:
+        # The completion verifiers' shell reads, read-only eval kernel, and
+        # loopback CDP browser inspector:
         # ``inspect_command`` (evaluation/completion_verifier.py) runs on the
         # task machine and in its ``audit`` mode (no working bwrap) nothing
         # unshares the network; ``inspect_target`` (evaluation/guest_worker.py)
         # also runs a local shell command without network unsharing; read-only
         # ``eval`` (tools/eval.py, ``approval_tier="read"``) enforces filesystem
         # read-only via Linux Landlock or PEP 578 audit hooks, neither of which
-        # filters outbound TCP sockets (S-38). Normal ``eval`` has
-        # ``approval_tier="exec"`` and short-circuits before ``_classify``.
-        # Treat read-tier ``eval`` as egress while latched so untrusted bridge
+        # filters outbound TCP sockets (S-38); ``browser_inspect``
+        # (harness/contract_verifier.py) reads live local browser DOM/screenshots
+        # via loopback CDP. Normal ``eval`` has ``approval_tier="exec"`` and
+        # short-circuits before ``_classify``. Treat read-tier ``eval`` and
+        # ``browser_inspect`` as egress while latched so untrusted bridge
         # context cannot exfiltrate.
         return "write", None
     if tool_name == "read":

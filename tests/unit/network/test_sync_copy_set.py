@@ -443,6 +443,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "identifier for the Critic v5 completion verifier, not a file or "
         "session-directory entry.",
     ),
+    "local_operator/harness/contract_verifier.py": (
+        2,
+        "``BROWSER_INSPECT_TOOL_NAME`` ('browser_inspect') is a registered host tool "
+        "identifier and ``CONTRACT_DIR_PREFIX`` ('lop-verify-') is the prefix of ephemeral "
+        "OS temp directories created outside ``cwd`` and ``session_dir``, never a "
+        "session-directory entry.",
+    ),
     "local_operator/harness/finisher.py": (
         1,
         "``FINISH_QA_TOOL_NAME`` ('finish_qa') is a registered host tool "
