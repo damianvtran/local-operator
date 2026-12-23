@@ -287,7 +287,7 @@ class MediaRef:
 # process holds tens of thousands of them for as long as a conversation is open.
 # CPython shares instance-dict keys only up to 30 attributes; a wider record
 # (this one, ``CondensedSegmentSummary``) pays a private ~1.5 KB dict EACH, which
-# was 32 MB of a 75 MB index on an 86 MB transcript (21,000 segments).
+# was 32 MB of an ~80 MB index on an 86 MB transcript (21,000 segments).
 @dataclass(frozen=True, slots=True)
 class CondenseRecord:
     """Host-free representation of one projected desktop TranscriptRecord.

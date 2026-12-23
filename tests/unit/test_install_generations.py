@@ -480,7 +480,7 @@ class TestInstallIntoGeneration:
         self, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """uv ships no ``.pyc`` unless asked, and then every session started on a
-        fresh build compiles the import graph itself and keeps the memory. An
+        fresh build compiles the import graph itself, slower and larger. An
         operator's own value still wins."""
         monkeypatch.delenv("UV_COMPILE_BYTECODE", raising=False)
         fake = FakeUv(version="0.52.0")

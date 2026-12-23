@@ -3719,10 +3719,10 @@ def _generation_env(generation: Path) -> dict[str, str]:
     ``UV_COMPILE_BYTECODE`` MAKES A GENERATION SHIP ITS BYTECODE. uv leaves it
     out by default, so the first sessions on every new build each compiled the
     whole import graph themselves, all at once, because a release is exactly
-    when the fleet restarts. That is not only CPU: a runtime that compiled its
-    own imports published at 364 MB against 266 MB for one that read a ``.pyc``,
-    and the difference is never handed back. An explicit value in the
-    environment still wins.
+    when the fleet restarts. Measured on a loaded host (n=3 each, medians): a
+    runtime that compiled its own imports took 20.9 s to bind and published at
+    315 MB, against 8.5 s and 258 MB for one that read a ``.pyc``. An explicit
+    value in the environment still wins.
     """
     return {
         "UV_COMPILE_BYTECODE": "1",

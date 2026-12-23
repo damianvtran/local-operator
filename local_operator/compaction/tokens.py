@@ -491,8 +491,7 @@ def _release_rank_table(encoding: object | None) -> None:
 
     ``tiktoken.Encoding`` copies ``mergeable_ranks`` into its Rust core and then
     keeps the source dict too: 100,256 ``bytes`` -> ``int`` pairs, about 12 MB in
-    EVERY session process (twice that for an o200k model). Counting only calls
-    the core. The dict's remaining readers are ``tiktoken._educational`` and the
+    EVERY session process. Counting only calls the core. The dict's remaining readers are ``tiktoken._educational`` and the
     pickling of an UNREGISTERED encoding; the harness does neither.
 
     A private attribute, so its absence in another tiktoken release simply means
