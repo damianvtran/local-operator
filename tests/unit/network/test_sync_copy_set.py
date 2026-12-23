@@ -1552,12 +1552,6 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``LIMITED_TOKEN_PREFIX`` is the prefix GitHub gives a fine-grained token, compared "
         "with a value and never a path",
     ),
-    "local_operator/network/credentials/gitlab.py": (
-        1,
-        "``TOKEN_SECRET_NAME``: the secret-store NAME the GitLab adapter's token will "
-        "live under (the stub module pinning §3.6's decided names) — an identifier, "
-        "not a path, and never a file in a session directory",
-    ),
     "local_operator/network/file_put.py": (
         2,
         "``RECEIVED_DIRNAME`` ('received') is a sub-folder INSIDE ``scratchpad/`` (already "

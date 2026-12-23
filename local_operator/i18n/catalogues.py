@@ -142,6 +142,9 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     "wire.settings.hub_org": (
         "org Agent Hub settings section rendered in-process by settings_io._t as plain strings"
     ),
+    "wire.settings.network_forge": (
+        "forge worker settings labels/help rendered in-process by settings_io._t as plain strings"
+    ),
     "wire.settings.network_preauth": (
         "relay pre-auth settings labels/help rendered in-process by settings_io._t as plain strings"
     ),

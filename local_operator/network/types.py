@@ -696,6 +696,9 @@ LOCAL_OPS: tuple[str, ...] = (
     "credential_grant",
     "credential_catalogue",
     "credential_report",
+    # One frame of a git or merge request operation, for the device that runs it
+    # (``credentials/forge``). Local: the link to that device lives in the relay.
+    "credential_forge",
     "credential_placement",
     # The mint-revoke contract's operator half (github adapter, F4): the CLI's
     # ``credential revoke`` tells THIS device's relay to DELETE the outstanding

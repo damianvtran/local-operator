@@ -55,6 +55,9 @@ LOCAL_CREDENTIAL_OPS: tuple[str, ...] = (
     "credential_grant",
     "credential_catalogue",
     "credential_report",
+    # One frame of a git or merge request operation, for the device that runs it
+    # (``credentials/forge``). Local: the link to that device lives in the relay.
+    "credential_forge",
     "credential_placement",
     # The revoke half of the mint-revoke contract (github adapter, F4): the CLI
     # asks THIS device's relay to DELETE the outstanding GitHub tokens for one
@@ -113,11 +116,29 @@ BrokerKind = Literal[
     "refresh_return",
     "renewal_claim",
     "renewal_push",
+    "forge_describe",
+    "forge_start",
+    "forge_poll",
+    "forge_chunk_put",
+    "forge_chunk_get",
+    "forge_cancel",
 ]
 #: ``renewal_claim`` / ``renewal_push`` (owner -> renewing node, design
 #: mesh-credential-renewal §B.3 R3): "are you renewing?" and "here is the pair I just
 #: renewed". Gated on ``renewal.RENEWAL_CAP_STRING`` by the sender.
-BROKER_KINDS: frozenset[str] = frozenset(
+#: The borrower → owner kinds of the forge workers (``forge/``). They run an operation on
+#: the owner and return its result; no reply ever carries a credential.
+FORGE_KINDS: frozenset[str] = frozenset(
+    {
+        "forge_describe",
+        "forge_start",
+        "forge_poll",
+        "forge_chunk_put",
+        "forge_chunk_get",
+        "forge_cancel",
+    }
+)
+BROKER_KINDS: frozenset[str] = FORGE_KINDS | frozenset(
     {
         "grant",
         "report",
@@ -202,6 +223,54 @@ def secret_name_from_key(key: str) -> str:
     return key[len(SECRET_KEY_PREFIX) :]
 
 
+#: ``forge:<worker>``: the switch for one configured forge worker (``forge/workers.py``).
+#: Its holder rows are the whole authority; nothing is lent under it.
+FORGE_KEY_PREFIX = "forge:"
+FORGE_KIND = "forge-worker"
+
+
+def credential_key_for_forge(name: str) -> str:
+    """The placement key for a forge worker. Identity, spelled once."""
+    return f"{FORGE_KEY_PREFIX}{name}"
+
+
+def is_forge_key(key: str) -> bool:
+    return key.startswith(FORGE_KEY_PREFIX)
+
+
+def forge_name_from_key(key: str) -> str:
+    """The worker name inside a ``forge:<name>`` key. Raises on any other key."""
+    if not is_forge_key(key):
+        raise ValueError(f"{key!r} is not a forge:<worker> placement key")
+    return key[len(FORGE_KEY_PREFIX) :]
+
+
+def lent_forge_key(key: str, owner_device: str) -> str:
+    """Where a borrower keeps ANOTHER device's row for ``key``.
+
+    Worker names are chosen on each lending device, so two devices can use the same one. By
+    name alone the first to send a row would shut the other out.
+    """
+    return f"{key}@{owner_device}"
+
+
+def split_lent_forge_key(key: str) -> tuple[str, str]:
+    """``(key as its owner knows it, owner device)``; the device is ``""`` for an own key."""
+    own, _, device = key.partition("@")
+    return own, device
+
+
+def is_device_scoped_key(key: str) -> bool:
+    """Whether ``key`` can only be shared with a whole device, never with one session.
+
+    True for the GitHub credential and every forge worker: neither has a session identity
+    the owner could check, so a session-scoped row would claim a limit nobody enforces.
+    """
+    from local_operator.network.credentials.github import is_github_key
+
+    return is_github_key(key) or is_forge_key(key)
+
+
 # ---------------------------------------------------------------------------
 # Device-bound providers
 # ---------------------------------------------------------------------------
@@ -239,7 +308,7 @@ def is_device_bound_provider(provider: str) -> bool:
     import boundary; MCP URLs and secret names are not provider ids and never
     reach that registry.
     """
-    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX)):
+    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX, FORGE_KEY_PREFIX)):
         return False
     if provider.startswith("plugin:"):
         # Built-in plugin OAuth accounts (Google Workspace, Microsoft 365) are
@@ -1092,6 +1161,14 @@ class CredentialPlacementEntry:
     holders: list[Holder] = dataclasses.field(default_factory=list)
     declared_at: float = 0.0
     doc_rev: int = 1
+    #: A forge row that came from the device it belongs to (:func:`lent_forge_key`). Local to
+    #: this device's file, so it is in neither ``to_json`` nor the digest both ends compare.
+    lent: bool = False
+
+    @property
+    def slot(self) -> str:
+        """The key this row is kept under in a placement document."""
+        return lent_forge_key(self.key, self.owner_device) if self.lent else self.key
 
     def holder(self, device: str) -> Holder | None:
         for row in self.holders:

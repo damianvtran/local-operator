@@ -378,6 +378,12 @@ def _read_secret_value(key: str, root: Path | None) -> dict[str, Any] | None:
         name = secret_name_from_key(key)
     except ValueError:
         return None
+    from local_operator.network.credentials.forge.workers import is_worker_secret
+
+    if is_worker_secret(name, root):
+        # The one place a stored secret's value is read for another device, so this holds
+        # for any caller that did not ask ``mark_for`` first.
+        return None
     try:
         from local_operator.secrets import access
 
@@ -810,7 +816,16 @@ class SyncState:
     # -- selection marks (§4.2) ----------------------------------------------
 
     def mark_for(self, key: str) -> str:
-        """The operator's mark for ``key``: ``sync``/``local-only``/``""``."""
+        """The operator's mark for ``key``: ``sync``/``local-only``/``""``.
+
+        A forge worker's secret is local-only whatever was recorded. Answering here is what
+        makes every reader of the mark withhold it, and turns a copy made before the worker
+        was configured into a wipe.
+        """
+        from local_operator.network.credentials.forge.workers import worker_secret_state
+
+        if worker_secret_state(key, self.root):
+            return MARK_LOCAL_ONLY
         row = self.marks.get(key)
         return str(row.get("mark") or "") if isinstance(row, dict) else ""
 
@@ -1604,6 +1619,8 @@ class SyncEngine:
         # A lost delivery ACK does not end the owner's duty to wipe a copy it
         # sent. Use the same conservative union as member removal, without ever
         # letting a dispatch count as an ACK or bypass the serveability guard.
+        from local_operator.network.credentials.forge.workers import worker_secret_state
+
         wipes: list[dict[str, Any]] = []
         for row in state.open_copies(device_id):
             key = str(row["key"])
@@ -1619,7 +1636,12 @@ class SyncEngine:
                     and copies_by_class(str(entry.kind))
                     and entry.is_holder(device_id)
                     and state.mark_for(key) != MARK_LOCAL_ONLY
-                    and self._read_value(key, entry) is not None
+                    # Settings too damaged to say which secrets are a worker's stop new
+                    # copies (``_read_value`` is empty then), but end none that are out.
+                    and (
+                        worker_secret_state(key, self._root) is None
+                        or self._read_value(key, entry) is not None
+                    )
                 ):
                     continue
             expected = state.prepare_ending(device_id, key)

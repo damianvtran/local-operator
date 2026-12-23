@@ -1,0 +1,162 @@
+{
+  "cli.forge_agent.help.about": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "first line of `forge-agent --help`"
+  },
+  "cli.forge_agent.help.check": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `check`"
+  },
+  "cli.forge_agent.help.commit": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `commit`; `git commit` is a command and stays"
+  },
+  "cli.forge_agent.help.push": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `push`; `git push` is a command and stays"
+  },
+  "cli.forge_agent.help.open": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `open`"
+  },
+  "cli.forge_agent.help.comment": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `comment`"
+  },
+  "cli.forge_agent.help.reply": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `reply`; a discussion is a comment thread on a merge request"
+  },
+  "cli.forge_agent.help.edit": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `edit`; title and description only"
+  },
+  "cli.forge_agent.help.ready": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `ready`; ends the draft state"
+  },
+  "cli.forge_agent.help.request": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `request`"
+  },
+  "cli.forge_agent.help.diff": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `diff`; the file changes of a merge request"
+  },
+  "cli.forge_agent.help.discussions": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `discussions`"
+  },
+  "cli.forge_agent.help.commits": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `commits`; those of a merge request"
+  },
+  "cli.forge_agent.help.pipelines": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `pipelines`; CI runs"
+  },
+  "cli.forge_agent.help.jobs": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `jobs`; CI jobs"
+  },
+  "cli.forge_agent.help.job_log": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "command `job-log`; CI job output"
+  },
+  "cli.forge_agent.help.repo": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "option --repo; GROUP/REPO is a placeholder and `origin` is git's name for the remote, both stay"
+  },
+  "cli.forge_agent.help.from_file": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "options --body-file and --description-file; the lone hyphen is typed as is"
+  },
+  "cli.forge_agent.help.source": {
+    "role": "forge-agent command help",
+    "tone": "terse, describes one command or option",
+    "note": "option --source, the branch a merge request comes from"
+  },
+  "cli.forge_agent.note.origin_now": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "the checkout's git remote `origin` was respelled; {address} is host/group/repo"
+  },
+  "cli.forge_agent.note.diff_cut": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "a file's changes were too long to show whole"
+  },
+  "cli.forge_agent.note.page_cut": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "a page of results was too large; --per-page is an option and stays"
+  },
+  "cli.forge_agent.note.next_page": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "there is another page; --page and its number are typed as is"
+  },
+  "cli.forge_agent.note.log_cut": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "{start} to {end} is the part that IS shown, not the part left out; --offset is an option and stays"
+  },
+  "cli.forge_agent.note.log_cut_open": {
+    "role": "terminal line under a forge-agent result",
+    "tone": "plain and short",
+    "note": "as note.log_cut when the log is longer than what was read"
+  },
+  "cli.forge_agent.reason.no_repository": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "no repository was named and the checkout has no origin, or an origin that is not a repository address. Also used by `commit` and `push`, which take no --repo, and by `check`, which takes GROUP/REPO without it, so do not name --repo. GROUP/REPO and `origin` stay"
+  },
+  "cli.forge_agent.reason.no_bot": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "{where} is a repository path"
+  },
+  "cli.forge_agent.reason.many_bots": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "{where} is a repository path, with its host when that is known. Two hosts may have the path, or two devices may lend a bot for it; the https address only helps with the first"
+  },
+  "cli.forge_agent.reason.no_identity": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "the owner device is the one that holds the bot's credential"
+  },
+  "cli.forge_agent.reason.author_option": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "--author is a git option and stays"
+  },
+  "cli.forge_agent.reason.origin_elsewhere": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "`origin` is git's name for the remote; {address} is an https address"
+  },
+  "cli.forge_agent.reason.not_here": {
+    "role": "the reason after a refusal's own sentence in forge-agent",
+    "tone": "plain and direct; says what happened and what to do",
+    "note": "{command} is the word the person typed: merge, approve, unapprove, auto-merge, rerun, retry or close; keep it as is and write a sentence that fits all of them"
+  }
+}

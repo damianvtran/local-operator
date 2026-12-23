@@ -142,6 +142,9 @@ def test_shipped_wire_namespaces_exist() -> None:
         # Account-routing policy copy is an approved English-only child, not
         # an edit to the already-audited wire.settings or translated ledgers.
         "wire.settings.account_policy",
+        # Git through another device's bot accounts: a child so the audited parent
+        # stays byte-identical and hi stays under its size ceiling.
+        "wire.settings.network_forge",
         # Only the two new relay controls are here; existing settings copy
         # keeps the audited parent catalogue and its own message IDs.
         "wire.settings.network_preauth",
@@ -285,6 +288,7 @@ def test_shipped_wire_namespaces_exist() -> None:
     # below still reject undeclared additions, removals and emptied namespaces.
     assert catalogues.load_catalogue("en", "wire.settings.hub_defaults") != {}
     assert catalogues.load_catalogue("en", "wire.settings.account_policy") != {}
+    assert catalogues.load_catalogue("en", "wire.settings.network_forge") != {}
     assert catalogues.load_catalogue("en", "wire.settings.network_preauth") != {}
     assert catalogues.load_catalogue("en", "wire.settings.heavy_jobs_scope") != {}
     assert catalogues.load_catalogue("en", "wire.settings.recovery_probe") != {}

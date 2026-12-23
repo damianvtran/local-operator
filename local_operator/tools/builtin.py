@@ -6366,6 +6366,14 @@ async def _execute_bash(
         injections.update({str(name): str(value) for name, value in extra.items()})
     if github_env:
         injections.update(github_env)
+    if context is not None and shell_write is None:
+        # After the github login and the launcher folder: this adds to the same numbered git
+        # settings and the same PATH, and must not renumber or replace either.
+        from local_operator.network.credentials.forge import node_env as forge_node_env
+
+        injections.update(
+            await asyncio.to_thread(forge_node_env.session_env, {**os.environ, **injections})
+        )
 
     # Lever 2: a generated ripgrep config so an `rg` the guard did NOT block
     # (a scoped search, or one under an inline grant) still prunes vendor and

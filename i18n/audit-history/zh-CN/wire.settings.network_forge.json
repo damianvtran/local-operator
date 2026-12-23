@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "wire.settings.network_forge",
+  "history_sha256": "d15105c329f07e929ba98d7dd24636cf0161be52cc519025596402df2c1d8513",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings.network_forge",
+      "source_sha256": "04319358b02822b358f35840dbb5a727a78791f0f421e1b3c63339680cb69b27",
+      "context_sha256": "e2f5b989e14b609a5239c2391e5a0d61348817eb69f39a79ee5f7918e6758aab",
+      "target_sha256": "a0122d5e4be60c18cc06799974fab2e8d27eca1098d1c15a87642247f602e053",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 2d044d2b26, 5376993f9e, moved in 5c4c7f0349)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation; wrote the corrections named in the note",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2 keys moved from wire.settings, byte-identical to the texts audited at 4a3c9ada07 (unmerged). Meaning, on-behalf-of direction, terms, config.yml and label width checked. The auditor's own 可 fix in help is kept."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings.network_forge",
+      "source_sha256": "17effa5aad2ad3709c49f660728245c486708756f6009767b3f5b0742fe677df",
+      "context_sha256": "b331b0ab2d09e85639ddc29e9f9ad059f5c6392b2fa7e85fa3adf8b3f3bb41b4",
+      "target_sha256": "8a56e4c500755cbb127d7f07cf44bc71142d23a95fe628312c6c0bf44d6dae1d",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 073660204e)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at 50da64e9ff: 2 new keys, GitHub bot switch. Label fits maxCells 29 in all seven; help names config.yml and the on/off meaning. No findings. 2 keys unchanged."
+    }
+  ]
+}

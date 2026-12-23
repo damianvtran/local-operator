@@ -200,9 +200,14 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindows:
         text = os.fspath(path) if not isinstance(path, int) else ""
         return builtins.open(fake.disk(path) if ntpath.splitdrive(text)[0] else path, *args, **kw)
 
+    # Import every Guard module before hostpath.os becomes the facade: a module
+    # first imported here binds ``from ...hostpath import os`` at import time and
+    # would keep the facade after the monkeypatch is undone, leaking this test's
+    # temp folder into every test that runs later in the same worker.
+    modules = guard_modules()
     monkeypatch.setattr(hostpath, "_HOST", host)
     monkeypatch.setattr(hostpath, "os", facade)
-    for module in guard_modules():
+    for module in modules:
         if getattr(module, "os", None) is os:
             monkeypatch.setattr(module, "os", facade)
         monkeypatch.setattr(module, "open", fake_open, raising=False)

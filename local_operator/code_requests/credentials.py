@@ -14,11 +14,9 @@ the two ladders:
   ``read_gh_token`` for ``github.com`` and its off-PATH ``find_gh`` probe for a
   self-hosted (GHES) host, where the token is asked of gh itself with
   ``--hostname <host>``.
-* **GitLab** — ``network/credentials/gitlab.py`` is a stub (it pins the names and
-  contains no behaviour), so the sibling is built here: ``glab config get token
-  --host <host>``, then the ``GITLAB_TOKEN`` store secret. Read-only and
-  fetch-time only; the stub's eventual delivery slice can grow its own ladder
-  without inheriting this one.
+* **GitLab** — ``glab config get token --host <host>``, then the ``GITLAB_TOKEN``
+  store secret. Read-only and fetch-time only. The mesh lends no GitLab token: a peer's
+  GitLab work runs on the owner (``network/credentials/forge/``).
 
 THE RULES THIS MODULE KEEPS, because it is the one place a token exists as a value:
 

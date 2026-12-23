@@ -851,6 +851,9 @@ SLICE_LOCAL_OPS: frozenset[str] = frozenset(
         "credential_grant",
         "credential_catalogue",
         "credential_report",
+        # One frame of a git or merge request operation, for the device that runs it
+        # (``credentials/forge``). Local: the link to that device lives in the relay.
+        "credential_forge",
         "credential_placement",
         "credential_revoke",
         # The share push: ``credential share`` hands the new row to its holder now.
@@ -18469,6 +18472,9 @@ class RelayServer:
         owner_mod._end_renewal_lends(  # noqa: SLF001
             self, resolved.network_id, devices=None, cause="left"
         )
+        # Work for its members ends too. The next switch read would refuse the write, but a
+        # read already running would go on using this device's bot for a network it left.
+        owner_mod.forge_dispatch.kill_jobs(self, cause="left")
         secrets_file = store.secrets_path(resolved.network_id, self.root)
         if secrets_file.exists():
             secrets_file.unlink()
@@ -20969,10 +20975,12 @@ def _grant_pair_shares(
         if decision.shares:
             _audit_pair_grant(audit, record, joiner_id, "", holders=0, skipped="invite_policy_none")
         return [], []
-    from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import offers as offers_mod
     from local_operator.network.credentials import placement as placement_mod
-    from local_operator.network.credentials.types import BROKER_CAPABILITY
+    from local_operator.network.credentials.types import (
+        BROKER_CAPABILITY,
+        is_device_scoped_key,
+    )
 
     servable = offers_mod.served_keys(offer_items)
     wanted = [key for key in decision.shares if key in servable]
@@ -21027,7 +21035,7 @@ def _grant_pair_shares(
                 # here dropped every github-app grant as a per-key refusal, which
                 # was invisible while the row's default was False and is exactly
                 # what the §1.4 flip would have had the offer promise.
-                scope = "device" if github_mod.is_github_key(key) else "session"
+                scope = "device" if is_device_scoped_key(key) else "session"
                 entry = document.grant(key, joiner_id, scope=scope, by=record.self_device_id)
                 granted.append(key)
                 _audit_pair_grant(audit, record, joiner_id, key, holders=len(entry.holders))

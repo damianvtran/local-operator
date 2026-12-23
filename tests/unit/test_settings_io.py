@@ -561,6 +561,10 @@ def _consumer_defaults() -> dict[str, object]:
         # at mint time — so the registry default and the reader's fallback must
         # stay the same "none designated" answer.
         "network.credentials.github.repositories": list(DEFAULT_REPOSITORIES),
+        # No workers: the reader (``forge.workers.load_workers``) answers the same for unset.
+        "network.credentials.forge.workers": {},
+        # Off, as the reader (``forge.workers.is_kind_on``) takes anything but ``true``.
+        "network.credentials.forge.github_enabled": False,
         # The reader's own fallback, which is also what every unrecognised
         # shape resolves to — so the page cannot advertise a default the
         # delegating model's tier picker disagrees with.

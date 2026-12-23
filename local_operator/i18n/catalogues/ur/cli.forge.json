@@ -1,0 +1,18 @@
+{
+  "cli.forge.refusal.access_off": "اس ڈیوائس کو اس کام کے لیے کسی بوٹ تک رسائی حاصل نہیں ہے۔ {detail}",
+  "cli.forge.refusal.wrong_org": "ریپوزیٹری کے اس پتے کے ساتھ یہ بوٹ استعمال نہیں ہو سکتا۔ {detail}",
+  "cli.forge.refusal.mac_only": "یہ کام صرف اسی ڈیوائس پر ہو سکتا ہے جو بوٹ کی مالک ہے۔ {detail}",
+  "cli.forge.refusal.mac_offline": "بوٹ کی مالک ڈیوائس سے کوئی جواب نہیں آیا۔ آپ کے commits یہیں، اسی ڈیوائس پر محفوظ ہیں۔ {detail}",
+  "cli.forge.refusal.protected_branch": "بوٹ کو اس برانچ پر push کرنے کی اجازت نہیں، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.branches_only": "صرف برانچز push کی جا سکتی ہیں، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.no_delete": "بوٹ برانچز حذف نہیں کرتا۔ {detail}",
+  "cli.forge.refusal.no_force": "اس push سے برانچ پر پہلے سے موجود commits ضائع ہو جاتے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.author_not_bot": "ہر نئے commit کا مصنف اور committer بوٹ ہی ہونا چاہیے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.branch_not_ours": "یہ برانچ کسی اور کی ہے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.auto_merge_on": "کھلی merge درخواست خودکار طور پر merge ہونے کے لیے سیٹ ہے، اس لیے کچھ بھی تبدیل نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.workflow_file": "ایک commit کسی workflow فائل میں تبدیلی کرتا ہے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.quick_action": "متن میں ایک ایسی سطر ہے جسے GitLab یا GitHub کمانڈ کے طور پر چلا دے گا، اس لیے کچھ بھی نہیں بھیجا گیا۔ {detail}",
+  "cli.forge.refusal.not_ours": "یہ merge درخواست بوٹ نے نہیں کھولی، اس لیے کچھ بھی تبدیل نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.too_large": "یہ ایک حد سے زیادہ ہے، اس لیے کارروائی روک دی گئی۔ {detail}",
+  "cli.forge.refusal.forge_error": "کارروائی مکمل نہیں ہو سکی۔ {detail}"
+}

@@ -82,6 +82,63 @@ def test_rating_a_long_run_stays_quick(command: str, risk: str | None, tmp_path:
     assert risk is None or done.stdout.strip() == risk
 
 
+_SCAN = """
+import resource, sys
+resource.setrlimit(resource.RLIMIT_CPU, ({limit}, {limit} + 5))
+from local_operator.guardrails.git_secrets import _extract_git_actions
+print(len(set(_extract_git_actions(sys.stdin.read(), {cwd!r}, {cwd!r}))))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_CPU is POSIX only")
+@pytest.mark.parametrize(
+    ("command", "found"),
+    [
+        # The one the scan already had: it split the text again for every keyword.
+        pytest.param("if " * 40_000 + "git push", 1, id="keywords"),
+        pytest.param("env " + "-i " * 60_000 + "bash -c 'git push'", 1, id="wrapper-flags"),
+        pytest.param("echo 'git push'" + "|sh" * 40_000, 1, id="shells-in-one-pipeline"),
+        pytest.param("echo 'git push'" + "|cat" * 40_000 + "|sh", 1, id="filters-in-one-pipeline"),
+        pytest.param("sh <<E\ngit push\nE\n" * 12_000, 1, id="heredocs"),
+        pytest.param("(cd a; " * 20_000 + "git push" + ")" * 20_000, 1, id="nested-subshells"),
+        pytest.param("(" * 60_000 + "git push" + ")" * 60_000, 1, id="double-parentheses"),
+        pytest.param("(" * 20_000 + "git push" + " > f)" * 20_000, 1, id="redirected-groups"),
+        pytest.param("git push" + " > f )" * 20_000 + " x", 1, id="closers-of-nothing"),
+        pytest.param(
+            "{ " + "echo 'git push';" * 6_000 + "} | { " + "sh;" * 30_000 + " }",
+            1,
+            id="shells-reading-one-pipe",
+        ),
+        pytest.param(
+            "printf '" + "git push %s;" * 6_000 + "' " + "a " * 30_000 + "| sh",
+            1,
+            id="printf-repeating-its-format",
+        ),
+        pytest.param('bash -c "' + "$(git push)" * 12_000 + '"', 1, id="substitutions"),
+        pytest.param("x=$(" * 40_000 + "git push" + ")" * 40_000, 0, id="nested-substitutions"),
+        pytest.param(
+            """bash -c "$(echo "$(bash -c "$(echo '""" + "git push;" * 8_000 + """')")")\"""",
+            1,
+            id="shells-in-substitutions",
+        ),
+        pytest.param(
+            "".join(f"git -C d{k} add .;" for k in range(8_000)) + "git commit;" * 8_000,
+            1,
+            id="adds-then-commits",
+        ),
+        # Each push is read in two places: ``/x/a``, and ``/x`` should ``cd ..`` last.
+        pytest.param("cd /x/a; (cd ..; ls); git push;" * 6_000, 2, id="guessed-folders"),
+    ],
+)
+def test_finding_nested_commits_stays_quick(command: str, found: int, tmp_path: Path) -> None:
+    script = _SCAN.format(limit=_CPU_LIMIT_S, cwd=str(tmp_path))
+    done = subprocess.run(
+        [sys.executable, "-c", script], input=command, capture_output=True, text=True
+    )
+    assert done.returncode == 0, f"stopped at {_CPU_LIMIT_S} s of CPU\n{done.stderr[-2000:]}"
+    assert int(done.stdout) == found
+
+
 _READ = """
 import resource, sys
 resource.setrlimit(resource.RLIMIT_CPU, ({limit}, {limit} + 5))

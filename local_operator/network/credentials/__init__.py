@@ -331,6 +331,12 @@ class _LocalOps:
             demote_credential_ids=peer_credential_ids(frame.get("demote_credential_ids")),
         )
 
+    def forge(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Pass one ``forge_*`` frame to the device that runs the worker."""
+        from local_operator.network.credentials.forge import node_env
+
+        return node_env.forward(self._source(), frame)
+
     def report(self, frame: dict[str, Any]) -> dict[str, Any]:
         from local_operator.network.credentials.types import (
             MAX_PEER_RETRY_AFTER_MS,
@@ -371,9 +377,17 @@ class _LocalOps:
         """
         from local_operator.network.credentials import github as github_mod
         from local_operator.network.credentials import owner as owner_mod
+        from local_operator.network.credentials.forge import dispatch as forge_dispatch
+        from local_operator.network.credentials.types import is_forge_key
 
         key = str(frame.get("credential_key") or "")
         holder = str(frame.get("holder") or "")
+        if is_forge_key(key) and holder:
+            # Not through the broker: running operations must end even if it is gone.
+            ended = forge_dispatch.kill_jobs(
+                self._server, key=key, device_id=holder, cause="revoked"
+            )
+            return {"kind": "ack", "key": key, "revoked": 0, "ended": ended}
         if not github_mod.is_github_key(key):
             return {"kind": "ack", "key": key, "revoked": 0}
         broker = owner_mod.broker_for_relay(self._server)
@@ -494,7 +508,11 @@ def _stop_slice(server: RelayServer) -> None:
     """
     from local_operator.network.credentials import owner as owner_mod
     from local_operator.network.credentials import sync as sync_mod
+    from local_operator.network.credentials.forge import dispatch as forge_dispatch
 
+    # Before the broker: an operation holds real processes, and it must not write to a forge
+    # while the relay that could revoke it is going away.
+    forge_dispatch.close_jobs(server)
     owner_mod.stop_broker_for_relay(server)
     sync_mod.stop_engine_for_relay(server)
     # A pending renew nudge must not fire into a relay that is going away.
@@ -545,6 +563,7 @@ def install(server: RelayServer) -> None:
             "credential_grant": ops.grant,
             "credential_catalogue": ops.catalogue,
             "credential_report": ops.report,
+            "credential_forge": ops.forge,
             "credential_placement": ops.placement,
             "credential_revoke": ops.revoke,
             "credential_share_push": ops.share_push,

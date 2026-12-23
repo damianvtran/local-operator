@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -24,7 +25,9 @@ from local_operator.guardrails.git_secrets import (
     HIGH_PRECISION_CREDENTIAL_SHAPES,
     PRE_PUSH_SECRET_LEAK_RULE,
     _collect_added_diff_lines,
+    _Earlier,
     _extract_git_actions,
+    _read_git_actions,
     _read_remote_merge_parents,
     _walk_uninitialized_worktree,
     check_git_secret_leak,
@@ -47,6 +50,7 @@ from local_operator.harness.types import (
 from local_operator.session.session import Session
 from local_operator.session.spec import ApprovalPolicy
 from local_operator.session.transcript import Transcript
+from tests.unit.guardrails import windows_host as wh
 from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_delta
 
 _GIT_ENV = {
@@ -2325,3 +2329,654 @@ def test_a_folder_git_would_not_accept_does_not_hide_an_open_merge(tmp_path: Pat
         hit = check_git_secret_leak('git commit -m "merge"', cwd=str(folder))
         assert hit is not None, folder
         assert "z_own.py:1 (vendor-prefixed-token)" in hit[0]
+
+
+# -- a commit or push written inside another shell --------------------------------------
+
+_BODY = "<<'E'\n{0}\nE\n"
+#: How a command can be handed to a shell; ``{0}`` holds no single quote.
+_SHELLS = {
+    "bash -c": "bash -c '{0}'",
+    "sh -ec": "sh -ec '{0}'",
+    "bash heredoc": "bash " + _BODY,
+    "bash heredoc, delimiter not quoted": "bash <<E\n{0}\nE\n",
+    "sh heredoc": "sh " + _BODY,
+    "bash -s heredoc": "bash -s " + _BODY,
+    "bash here-string": "bash <<< '{0}'",
+    "echo pipe": "echo '{0}' | bash",
+    "printf pipe": "printf '{0}' | sh",
+    "cat heredoc pipe": "cat <<'E' | bash\n{0}\nE\n",
+    "bash -c of a heredoc": 'bash -c "$(cat ' + _BODY + ')"',
+    "eval": "(eval '{0}')",
+    "eval of a heredoc": '(eval "$(cat ' + _BODY + ')")',
+    "source": "(source <(echo '{0}'))",
+    "subshell": "({0}) 2>&1",
+    "output kept": "out=$({0})",
+    "output kept, piped": "out=$(echo '{0}' | bash)",
+    "pipe into a group": "echo '{0}' | (cd . && bash)",
+    "heredoc into a group": "(cd . && bash) " + _BODY,
+    "env": "env A=1 bash -c '{0}'",
+    "cmd": "cmd //c '{0}'",
+    "echo into cmd": "echo '{0}' | cmd",
+    "cmd heredoc": "cmd " + _BODY,
+    "powershell": "powershell -c '{0}'",
+    "pwsh": "pwsh -Command '{0}'",
+    "powershell heredoc": "powershell -Command - " + _BODY,
+    "heredoc in bash -c": "bash -c 'bash <<E\n{0}\nE\n'",
+    "bash -c in a heredoc": "bash <<'E'\nbash -c '{0}'\nE\n",
+    "eval in a pipe": "echo 'eval \"{0}\"' | bash",
+}
+_EACH_SHELL = pytest.mark.parametrize("shell", _SHELLS.values(), ids=_SHELLS)
+
+
+def _then(first: str, second: str) -> str:
+    """``first && second``, or on a new line where a heredoc has to end first."""
+    return first + ("" if first.endswith("\n") else " && ") + second
+
+
+@pytest.fixture(scope="module")
+def leaky(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """``staged``, ``unstaged`` and ``unpushed``: a secret file at each step to the remote."""
+    root = tmp_path_factory.mktemp("leaky")
+    for name in ("staged", "unstaged", "unpushed"):
+        repo = _init_push_repo(root, name)
+        (repo / "sub").mkdir()
+        (repo / "sub" / ".env").write_text("NAME=demo\n", encoding="utf-8")
+        if name != "unstaged":
+            _git(repo, "add", "sub/.env")
+        if name == "unpushed":
+            _git(repo, "commit", "-m", "chore: settings")
+    return root
+
+
+def _refused(command: str, cwd: Path) -> bool:
+    hit = check_git_secret_leak(command, cwd=str(cwd))
+    assert hit is None or ".env" in hit[0]
+    return hit is not None
+
+
+def _read(command: str, cwd: Path) -> list[git_secrets_mod._GitAction]:
+    """What the first reading finds: the second only adds places, never takes one away."""
+    found = _read_git_actions(command, str(cwd), None, _Earlier(str(cwd)))
+    assert _extract_git_actions(command, str(cwd), None)[: len(found)] == found
+    return found
+
+
+@_EACH_SHELL
+def test_a_commit_or_push_in_another_shell_is_scanned(leaky: Path, shell: str) -> None:
+    for repo, git in (("staged", "commit -m x"), ("unpushed", "push origin main")):
+        assert _refused(shell.format(f"git {git}"), leaky / repo)
+        for plain in (f"git {git}", f"git -C {repo} {git}", f"cd {repo} && git {git}"):
+            assert _read(shell.format(plain), leaky) == _read(plain, leaky) != []
+
+
+@_EACH_SHELL
+def test_what_one_shell_stages_another_commits(leaky: Path, shell: str) -> None:
+    repo, add, commit = leaky / "unstaged", "git add .", "git commit -m x"
+    assert _refused(_then(shell.format(add), shell.format(commit)), repo)
+    plain = _read(f"{add} && {commit}", repo)
+    assert plain[0].staged_by_earlier_add_dot
+    assert _read(shell.format(f"{add} && {commit}"), repo) == plain
+    assert _read(_then(shell.format(add), commit), repo) == plain
+    assert _read(f"{add} && " + shell.format(commit), repo) == plain
+    # The commit names the file from where it stands itself.
+    inside = shell.format("cd sub && git add .env")
+    (above,) = _read(_then(inside, commit), repo)
+    assert (above.repo_dir, above.staged_by_earlier_add_paths) == (
+        str(repo),
+        (str(repo / "sub" / ".env"),),
+    )
+    # What went into this index is not in another repository's.
+    (other,) = _read(_then(inside, "git -C ../staged commit -m x"), repo)
+    assert other.staged_by_earlier_add_paths == ()
+
+
+@pytest.mark.parametrize("name", ["bash -c", "bash heredoc", "echo pipe", "eval", "cmd"])
+def test_two_shells_that_enter_the_same_folder(leaky: Path, name: str) -> None:
+    add, commit = "cd sub && git add .env", "cd sub && git commit -m x"
+    shell = _SHELLS[name]
+    assert _refused(_then(shell.format(add), shell.format(commit)), leaky / "unstaged")
+    assert _refused(_then(shell.format(add), commit), leaky / "unstaged")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'git commit -m x'",
+        "echo 'git commit -m x' && bash build.sh",
+        "echo 'git commit -m x'; echo true | bash",
+        "cat <<'E'\ngit commit -m x\nE\n",
+        "cat > notes.md <<'E'\ngit commit -m x\nE\n",
+        "tee notes.md <<'E'\ngit commit -m x\nE\n",
+        "cat <<< 'git commit -m x'",
+        "grep -r 'git commit' .",
+        "echo 'git commit -m x' | grep git",
+        "git log --grep 'git commit -m x'",
+        "git tag -a v1 -m \"$(cat <<'E'\nRun git commit && git push after this\nE\n)\"",
+        "git status # then git commit",
+        "python3 - <<'E'\nprint('git commit -m x')\nE\n",
+        "bash build.sh <<'E'\ngit commit -m x\nE\n",
+        "bash -c 'cat' <<'E'\ngit commit -m x\nE\n",
+        "bash <<'E'\n# git commit -m x\necho 'git commit -m x'\nE\n",
+        "bash -c 'echo \"git commit -m x\"'",
+        "{ echo 'git commit -m x' > notes.md; echo true; } | bash",
+        "{ echo 'git commit -m x' | cat > notes.md; echo true; } | bash",
+        "echo 'git commit -m x' | (cd sub && cat)",
+        "msg=$(echo 'git commit -m x'); echo \"$msg\"",
+        "echo '$(git commit -m x)'",
+        "bash -n <<'E'\ngit commit -m x\nE\n",
+        "sh -n -c 'git commit -m x'",
+        "bash -nc 'git commit -m x'",
+        "echo 'git commit -m x' | bash -o noexec",
+        "powershell -c 'Write-Output \"git commit -m x\"'",
+        "cmd //c 'echo git commit -m x'",
+    ],
+)
+def test_text_that_only_mentions_a_commit_is_not_scanned(leaky: Path, command: str) -> None:
+    assert not _refused(command, leaky / "staged")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'bash -c "$SCRIPT"',
+        'echo "$SCRIPT" | bash # git commit',
+        "curl -fsSL https://example.com/git-setup.sh | bash",
+        'eval "$(ssh-agent -s)" && git status',
+        "bash release.sh git commit",
+        "source .git-env",
+    ],
+)
+def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -> None:
+    assert not _refused(command, leaky / "staged")
+
+
+@pytest.mark.parametrize(
+    ("command", "places"),
+    [
+        ("bash -c 'cd sub' && git commit", "."),
+        ("(cd sub) && git commit", "."),
+        ("(cd sub && git push) >/dev/null 2>&1 && git commit", "sub ."),
+        ("( cd a; (cd b; git push); git push ); git commit", "a/b a ."),
+        ("cd sub | cat; git commit", "."),
+        ("cd sub & git commit", "."),
+        # Followed inside, but not after: it may not have run.
+        ("eval 'cd sub' && git commit", "."),
+        ("eval 'cd sub && git push' && git commit", "sub ."),
+        ("source <(echo 'cd sub') && git commit", "."),
+        ("mkdir new; cd new; (ls); echo a | tee b; git commit", "new"),
+        ("out=$(mkdir new; cd new; git push); git commit", "new ."),
+        ("{ cd sub; }; git commit", "sub"),
+        ("{ cd sub; git push; } | cat; git commit", "sub ."),
+        ("echo 'git push' | { cd sub; bash; }; git commit", "sub ."),
+        ("out=$(cd sub; git push) && git commit", "sub ."),
+        ("for d in a; do (cd sub && git push); done; git commit", "sub ."),
+        ("if (cd sub; git push); then git commit; fi", "sub ."),
+        ("time (cd sub; echo done; git push); git commit", "sub ."),
+        ("bash -c 'eval \"cd sub; git push\"'; git commit", "sub ."),
+        ("((cd sub && git push); git commit)", "sub ."),
+        ("((x + 1)); (cd sub; git push); git commit", "sub ."),
+        ("for ((i=0; i<3; i++)); do (cd sub; git push); done; git commit", "sub ."),
+        # A redirect behind the last command, behind the ``)``, or both.
+        ("(cd sub && make > /dev/null); git commit", "."),
+        ("(cd sub && npm test 2>&1) && git commit", "."),
+        ("(cd sub && make >/dev/null 2>&1); git commit", "."),
+        ("(cd sub && make >> f); git commit", "."),
+        ("(cd sub && make &> f); git commit", "."),
+        ("(cd sub && make < f); git commit", "."),
+        ("(cd sub && make <<'E'); git commit\nx\nE\n", "."),
+        ("(cd sub && make > f) 2>&1 | cat; git commit", "."),
+        ("(cd a; (cd b; ls) > f); git push", "."),
+        ("(cd a; (cd b; ls > f) > g); git push", "."),
+        ("(cd a; (cd b; ls > f) > g; git push); git commit", "a ."),
+        ("(cd a; (cd b; git push > f)); git commit", "a/b ."),
+        ("{ cd a; (cd b; ls > f); git push; } > g; git commit", "a a"),
+        ("if true; then (cd sub; git push > f) fi; git commit", "sub ."),
+        ("(cd sub && echo ')' > f); git commit", "."),
+        ("(cd sub && echo '> f)'; git push); git commit", "sub ."),
+        ("(cd sub && a=(1 2) > f; git push); git commit", "sub ."),
+        ("(cd sub; case $x in a) ls > f;; esac; git push); git commit", "sub ."),
+        ("(cd sub; case $x in\na)\nls > f;;\nesac; git push); git commit", "sub ."),
+        ("(echo 'cd sub'; echo 'git push') | bash; git commit", "sub ."),
+        ("printf 'git -C %s push\\n' sub in | bash", "sub in"),
+        ("echo -e 'cd sub\\ngit push' | bash", "sub"),
+        ("bash -c 'export GIT_DIR=/x HOME=/y'; cd ~; git commit", "/home/me"),
+    ],
+)
+def test_a_cd_lasts_as_long_as_the_shell_that_ran_it(command: str, places: str) -> None:
+    actions = _read_git_actions(command, "/work", "/home/me", _Earlier("/work"))
+    assert [a.repo_dir for a in actions] == [
+        os.path.normpath(os.path.join("/work", place)) for place in places.split()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "places"),
+    [
+        # In the starting folder, whatever a child shell did before.
+        ("(cd ../app && make > /dev/null); git add . && git commit", "."),
+        ("cd sub | cat; git push", "."),
+        ("cd sub && git push", "sub"),
+        ("(cd sub && git push)", "sub"),
+        # Not if ``sub`` is missing, or the ``cd`` was skipped.
+        ("out=$(cd sub; git push)", "sub ."),
+        ("cd sub; (cd ..; ls); git push", "sub ."),
+        ("cd sub; cd .. | cat; git push", "sub ."),
+        ("cd sub; x=$(ls; cd ..; pwd); git push", "sub ."),
+        ("(cd sub; git add .) && git commit", ". sub"),
+    ],
+)
+def test_a_guessed_folder_is_scanned_in_both_places(command: str, places: str) -> None:
+    actions = _extract_git_actions(command, "/work", "/home/me")
+    assert [os.path.relpath(a.repo_dir, "/work") for a in actions] == places.split()
+
+
+def test_a_folder_that_only_looks_like_a_repository_has_no_index(leaky: Path) -> None:
+    """Git keeps climbing past it, so both commands use the repository above."""
+    odd = leaky / "unstaged" / "sub" / "odd"
+    (odd / ".git").mkdir(parents=True)
+    (odd / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    command = "bash -c 'cd sub/odd && git add ../.env' && git commit -m x"
+    assert _refused(command, leaky / "unstaged")
+
+
+@pytest.mark.parametrize("command", ["bash -n +n -c '{0}'", "bash -c '{0}' -n", "bash +n -c '{0}'"])
+def test_a_shell_that_does_run_its_script_is_scanned(command: str) -> None:
+    assert len(_extract_git_actions(command.format("git push"), "/work", None)) == 1
+
+
+@pytest.fixture(scope="module")
+def env_at_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A repository with an untracked secret file at its root, and a clean ``sub``."""
+    repo = _init_push_repo(tmp_path_factory.mktemp("root"), "repo")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "git add -A && git commit -m x",
+        "git add -A . && git commit -m x",
+        "cd sub && git add -A .. && cd .. && git commit -m x",
+        "cd sub\ncd -\ngit add -A .\ngit commit -m x",
+        'cd sub\ncd "$OLDPWD"\ngit add -A .\ngit commit -m x',
+        "pushd sub\npopd\ngit add -A .\ngit commit -m x",
+        "(cd sub; cd -; git add -A .)\ngit commit -m x",
+        'if [ -n "$NOPE" ]; then cd sub; fi\ngit add -A .\ngit commit -m x',
+        "build() { cd sub; make; }\ngit add -A .\ngit commit -m x",
+        "git add -A :/ && git commit -m x",
+        'git add -A "$DIR" && git commit -m x',
+    ],
+)
+def test_add_all_with_a_path_counts_as_the_whole_repository(env_at_root: Path, script: str) -> None:
+    """The path is no proof: after such a ``cd`` it names a folder the scan has wrong."""
+    assert _refused(script, env_at_root)
+    assert _refused(f"bash <<'E'\n{script}\nE\n", env_at_root)
+
+
+@pytest.fixture(scope="module")
+def env_files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """A folder with a secret file at its root, by how far git has it."""
+    folders = {"no repository": tmp_path_factory.mktemp("none") / "repo"}
+    for name in ("loose", "staged", "unpushed"):
+        folders[name] = _init_push_repo(tmp_path_factory.mktemp(name), "repo")
+    for name, folder in folders.items():
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+        (folder / ".env").write_text("NAME=demo\n", encoding="utf-8")
+        if name in ("staged", "unpushed"):
+            _git(folder, "add", "-f", ".env")
+    _git(folders["unpushed"], "commit", "-m", "x")
+    for name in ("no repository", "staged"):
+        (folders[name] / "sub" / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    return folders
+
+
+_ADD_SUB = "git add -A sub\ngit commit -m x"
+_ADD_SRC = "git add -A src && git commit -m x"
+
+
+@pytest.mark.parametrize("shell", ["{0}", "bash <<'E'\n{0}\nE\n"])
+@pytest.mark.parametrize(
+    ("layout", "script"),
+    [
+        ("staged", f"f() {{\ncd ..\ngit init -q\ncd -\n{_ADD_SUB}\n}}\nf"),
+        ("staged", f'f() {{\ncd sub\ngit init -q .\ncd "$OLDPWD"\n{_ADD_SUB}\n}}\nf'),
+        ("staged", f'O=$PWD\ncd "$O/sub"\ngit init -q\ncd ..\n{_ADD_SRC}'),
+        ("staged", f'f() {{\ncd ..\ngit init -q .\ncd "$O"\n{_ADD_SRC}\n}}\nf'),
+        ("staged", f'(cd "$O/sub"\ntrue\ncd ..\n{_ADD_SRC})'),
+        ("staged", f"(cd ..\ngit init -q .)\n{_ADD_SRC}"),
+        ("staged", f"(cd ..\ngit init -q .\ncd -\n{_ADD_SRC})"),
+        # A ``cd`` that fails or is skipped, where the lines after it still run.
+        ("staged", "out=$(cd none; git init; git add -A; git commit -m init)"),
+        ("no repository", "out=$(cd none; git init; git add -A; git commit -m init)"),
+        ("staged", "eval 'cd none'; git commit -m x"),
+        ("staged", "[ -n \"$NOPE\" ] && eval 'cd sub'\ngit add .\ngit commit -m x"),
+        ("staged", "(cd none; (cd ..; ls); git add .; git commit -m x)"),
+        ("staged", "out=$(pushd .. >/dev/null; popd >/dev/null; git commit -m x)"),
+        ("loose", "out=$(cd sub; cd - >/dev/null; git add .; git commit -m x)"),
+        ("loose", '[ -n "$NOPE" ] && cd sub; (cd ..; ls); git add .; git commit -m x'),
+        ("loose", 'if [ -n "$NOPE" ]; then cd sub; cd .. | cat; fi; git add . && git commit -m x'),
+        # A new repository above this one is not the one the commit goes to.
+        ("staged", "bash -c 'cd ..; git init -q'; git add src; git commit -m x"),
+        ("staged", "out=$(git -C .. init -q; git add src; git commit -m x)"),
+        ("unpushed", "bash -c 'cd ..; git init -q'; git push origin main"),
+        ("no repository", f'if [ -n "$tmp" ]; then\ncd ..\ngit init -q\ncd "$O"\n{_ADD_SUB}\nfi'),
+        ("no repository", f'f() {{\ncd ..\ngit init -q\ncd "$O"\n{_ADD_SUB}\n}}\nf'),
+    ],
+)
+def test_no_commit_with_a_secret_is_lost_to_a_wrong_folder(
+    env_files: dict[str, Path], layout: str, script: str, shell: str
+) -> None:
+    """Real git commits a ``.env`` in each of these, and main refuses them."""
+    assert _refused(shell.format(script), env_files[layout])
+
+
+#: A new repository in a folder the scan cannot name.
+_NEW_REPO = 'cd "$tmp"\ngit init -q\ngit commit -q --allow-empty -m seed\n'
+_COMMIT_ALL = "git add .\ngit commit -m x"
+#: Scripts with a ``cd`` that cannot be read and a ``git init``, whose last commit still
+#: takes the files of the folder they start in.
+_COMMITS_HERE = {
+    "-C with a variable": f'{_NEW_REPO}git -C "$REPO" add .; git -C "$REPO" commit -m x',
+    "-C $OLDPWD": f'{_NEW_REPO}git -C "$OLDPWD" add .; git -C "$OLDPWD" commit -m x',
+    "--git-dir and --work-tree": _NEW_REPO
+    + 'git --git-dir="$O/.git" --work-tree="$O" add -A\n'
+    + 'git --git-dir="$O/.git" --work-tree="$O" commit -m x',
+    "GIT_DIR": _NEW_REPO
+    + 'export GIT_DIR="$O/.git" GIT_WORK_TREE="$O"\ngit add -A\ngit commit -m x',
+    "the project itself": f'cd "$PROJECT"; git init; {_COMMIT_ALL}',
+    "cd $PWD": f'cd "$PWD"; git init; {_COMMIT_ALL}',
+    "cd $(pwd)": f'cd "$(pwd)"; git init; {_COMMIT_ALL}',
+    "cd to the top": f'cd "$(git rev-parse --show-toplevel)"; git init; {_COMMIT_ALL}',
+    "cd -": f"{_NEW_REPO}cd -\n{_COMMIT_ALL}",
+    "cd $OLDPWD": f'{_NEW_REPO}cd "$OLDPWD"\n{_COMMIT_ALL}',
+    "popd": f"{_NEW_REPO.replace('cd', 'pushd')}popd\n{_COMMIT_ALL}",
+    "subshell": f"({_NEW_REPO})\n{_COMMIT_ALL}",
+    "loop": f'for d in "$tmp" .; do cd "$d"; git init; {_COMMIT_ALL}; done',
+    "function": f"setup() {{\n{_NEW_REPO}}}\n{_COMMIT_ALL}",
+    "if": f'if [ -n "$tmp" ]; then\n{_NEW_REPO}fi\n{_COMMIT_ALL}',
+    "after &&": f'[ -d "$tmp" ] && cd "$tmp" && git init\n{_COMMIT_ALL}',
+    "git init with a name": f'git init "$tmp"\n{_COMMIT_ALL}',
+}
+
+
+@pytest.mark.parametrize("script", _COMMITS_HERE.values(), ids=_COMMITS_HERE)
+def test_a_new_repository_elsewhere_excuses_no_commit(env_at_root: Path, script: str) -> None:
+    assert _refused(script, env_at_root)
+    assert _refused(f"bash <<'E'\n{script}\nE\n", env_at_root)
+
+
+@pytest.mark.parametrize("cd", ['cd "$PROJECT"', 'cd "$PWD"', 'cd "$(pwd)"', "true"])
+@pytest.mark.parametrize("shell", ["{0}", "bash <<'E'\n{0}\nE\n"])
+def test_the_first_commit_of_a_project_is_scanned(tmp_path: Path, shell: str, cd: str) -> None:
+    (tmp_path / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    assert _refused(shell.format(f"{cd}; git init; {_COMMIT_ALL}"), tmp_path)
+
+
+@pytest.mark.parametrize("shell", ["{0}", "({0})", "bash <<'E'\n{0}\nE\n", "bash -c '{0}'"])
+def test_a_throwaway_repository_does_not_answer_for_this_one(
+    env_at_root: Path, tmp_path: Path, shell: str
+) -> None:
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    named = f"cd {tmp_path} && git init -q && git add . && git commit -m x"
+    assert not _refused(shell.format(named), env_at_root)
+    # One the scan cannot name is read as this folder, which holds no secret here.
+    assert not _refused(shell.format(_NEW_REPO + _COMMIT_ALL), env_at_root / "sub")
+
+
+@pytest.mark.parametrize("escape", ["\\UFFFFFFFF", "\\U00110000", "\\U7fffffff", "\\ud800"])
+def test_an_escape_that_is_no_character_hides_nothing(leaky: Path, escape: str) -> None:
+    for command in (
+        "git commit -m $'x{0}'",
+        "echo $'{0}'; bash -c 'git commit -m x'",
+        "bash <<E\necho $'{0}'\ngit commit -m x\nE\n",
+        "echo -e 'git commit -m x{0}' | bash",
+        "printf 'git commit -m x{0}' | sh",
+        "(cd $'sub{0}'; ls); git commit -m x",
+        "out=$(echo $'{0}'); git commit -m x",
+    ):
+        assert _refused(command.format(escape), leaky / "staged"), command
+
+
+def test_nesting_is_followed_to_a_fixed_depth() -> None:
+    def nested(levels: int) -> str:
+        command = "git push"
+        for _ in range(levels):
+            command = f"bash -c {shlex.quote(command)}"
+        return command
+
+    found = [len(_extract_git_actions(nested(levels), "/work", None)) for levels in range(6)]
+    assert found == [1, 1, 1, 1, 0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "repo"),
+    [
+        ("bash <<'E'\ngit commit -m x\nE\n", "staged"),
+        ("echo 'git commit -m x' | bash", "staged"),
+        ("bash -c 'git add .' && bash -c 'git commit -m x'", "unstaged"),
+        ("out=$(git push origin main)", "unpushed"),
+    ],
+)
+async def test_a_nested_commit_is_refused_before_it_runs(
+    leaky: Path, command: str, repo: str
+) -> None:
+    context = CallContext(cwd=str(leaky / repo), env=dict(os.environ), scratchpad=None)
+    outcome = await check_tool_call(
+        "bash",
+        {"command": command},
+        context,
+        judge=None,
+        settings=GuardSettings(enabled=False, rules_dirs=()),
+    )
+    assert outcome is not None and outcome.blocked
+    assert outcome.rule == PRE_PUSH_SECRET_LEAK_RULE
+    assert "sub/.env" in outcome.text
+
+
+@_EACH_SHELL
+def test_nested_commands_reach_the_repository_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str
+) -> None:
+    fake = wh.install(monkeypatch, tmp_path)
+    work = wh.HOME + "\\work"
+    for name in ("repo", "other"):
+        folder = Path(fake.disk(work)) / name
+        folder.mkdir()
+        wh.make_repository("plain", folder / ".git", "")
+
+    def read(command: str, cwd: str) -> list[tuple[str, str, bool]]:
+        start = git_secrets_mod.hostpath.settled(cwd)
+        found = _read_git_actions(command, start, None, _Earlier(start))
+        # In the starting folder there is no second place to scan.
+        places = [a.repo_dir for a in _extract_git_actions(command, start, None)]
+        assert places[: len(found)] == [a.repo_dir for a in found]
+        assert len(places) == len(found) or set(places) != {start}
+        return [(a.op, a.repo_dir, a.staged_by_earlier_add_dot) for a in found]
+
+    repo = "/c/Users/me/work/repo"
+    assert read(shell.format("git commit -m x"), work + "\\repo") == [("commit", repo, False)]
+    assert read(shell.format("cd repo && git push"), work) == [("push", repo, False)]
+    assert read(shell.format("git -C C:/Users/me/work/repo push"), work) == [("push", repo, False)]
+    add, commit = shell.format("git add ."), shell.format("git commit -m x")
+    assert read(_then(add, commit), work + "\\repo") == [("commit", repo, True)]
+    elsewhere = shell.format("cd other && git add .")
+    assert read(_then(elsewhere, shell.format("cd repo && git commit -m x")), work) == [
+        ("commit", repo, False)
+    ]
+
+
+def test_timed_out_staged_names_without_git_add_is_busy_hold_not_silent_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out staged listing must never let a plain ``git commit`` pass unscanned."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(
+        'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n', encoding="utf-8"
+    )
+    _git(repo, "add", "leak.py")  # staged before the command; no `git add` in it
+
+    real = git_secrets_mod._run_git
+    timed_out_calls = 0
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        nonlocal timed_out_calls
+        if list(args) == ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"]:
+            timed_out_calls += 1
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git commit -m x", cwd=str(repo))
+
+    assert refused is not None, "a timed-out staged listing must not pass unscanned"
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert timed_out_calls == 2  # retried once before refusing
+
+
+@pytest.mark.parametrize(
+    "read_args",
+    [
+        ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
+        ["diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff"],
+        ["ls-files", "-z", "--"],
+        ["diff", "HEAD", "--unified=0", "--no-color", "--no-ext-diff", "--"],
+    ],
+    ids=["staged-names", "staged-diff", "tracked-ls-files", "commit-path-diff"],
+)
+def test_timed_out_commit_scan_read_retries_once_then_busy_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_args: list[str]
+) -> None:
+    """A slow scan read must not fall back to a whole-file scan or skip the change."""
+    repo = _init_repo(tmp_path / "repo")
+    fixture = repo / "fixture.py"
+    old_fixture = 'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n'
+    fixture.write_text(old_fixture, encoding="utf-8")
+    _git(repo, "add", "fixture.py")
+    _git(repo, "commit", "-q", "-m", "old fixture")
+    # Only a non-secret line changes; the old fixture line stays unchanged in history.
+    fixture.write_text(old_fixture + "new = 1\n", encoding="utf-8")
+
+    real = git_secrets_mod._run_git
+    timed_out_calls: list[list[str]] = []
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        if list(args[: len(read_args)]) == read_args:
+            timed_out_calls.append(list(args))
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git add fixture.py && git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert "fixture.py:" not in refused[0]  # no unchanged-line whole-file finding
+    assert len(timed_out_calls) == 2  # the read is retried once before refusing
+
+
+def test_timed_out_commit_all_read_is_busy_hold_not_silent_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``git commit -a`` with a timed-out worktree listing must refuse, not skip."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "app.py").write_text("safe = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "app.py").write_text(
+        'safe = 1\nwandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n',
+        encoding="utf-8",
+    )
+
+    real = git_secrets_mod._run_git
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        if args and args[0] == "diff" and "--ignore-submodules=dirty" in args:
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git commit -a -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert "app.py:" not in refused[0]
+
+
+def test_timed_out_commit_scan_read_retry_succeeds_and_scans_normally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One transient timeout is retried once and the real staged leak is reported."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(
+        'header = 1\nwandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "leak.py")
+
+    real = git_secrets_mod._run_git
+    calls = 0
+
+    def slow_first(args: Any, **kwargs: Any) -> bytes | None:
+        nonlocal calls
+        if list(args) == ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"]:
+            calls += 1
+            if calls == 1:
+                timed_out = kwargs.get("timed_out")
+                if timed_out is not None:
+                    timed_out.append(True)
+                return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow_first)
+        refused = check_git_secret_leak("git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert calls == 2
+    assert "leak.py:2" in refused[0]
+
+
+def test_real_git_error_still_uses_whole_file_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real git error (not a timeout) keeps the whole-file fallback for tracked paths."""
+    repo = _init_repo(tmp_path / "repo")
+    fixture = repo / "fixture.py"
+    old_fixture = 'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n'
+    fixture.write_text(old_fixture, encoding="utf-8")
+    _git(repo, "add", "fixture.py")
+    _git(repo, "commit", "-q", "-m", "old fixture")
+    fixture.write_text(old_fixture + "new = 1\n", encoding="utf-8")
+
+    real = git_secrets_mod._run_git
+
+    def fail_head_diff(args: Any, **kwargs: Any) -> bytes | None:
+        if list(args[:2]) == ["diff", "HEAD"]:
+            return None  # a real git error, not a timeout
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", fail_head_diff)
+        refused = check_git_secret_leak("git add fixture.py && git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "fixture.py:1" in refused[0]
+    assert "busy hold" not in refused[0]

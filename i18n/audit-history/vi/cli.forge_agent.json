@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "cli.forge_agent",
+  "history_sha256": "50939aa83a1bba0cae72b780794bd9160bd2947e663c182af7d4ec502e6562b2",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "cli.forge_agent",
+      "source_sha256": "9fc27242636eb6aeb0c7d3313b9760b07f861b3a5fe76dbd997e5fd5bd98646e",
+      "context_sha256": "3cb7a1a7a82796a9a8bf3d9e26a03a80a13bf388aa7f1824d0222a0e010a9f4a",
+      "target_sha256": "7d0813a99f86b04881a1ff48051a6f388ed69582d3e25ae5a3f4465727de7f87",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 8a2671a89b)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation; wrote the corrections named in the note",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at 743245b3a9: 32 new forge-agent keys. Placeholders, options, plurals, shown byte range and refusals checked against agent_cli.py and in rendered output. Fixed reason.no_bot: added được so the bot is lent, not lending."
+    }
+  ]
+}
