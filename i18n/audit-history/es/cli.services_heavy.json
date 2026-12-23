@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.services_heavy",
-  "history_sha256": "6b63066731f4de1f5acf108c28d904ee00fbad860fef392dcb6cbf1d3ce74339",
+  "history_sha256": "89effb8ba6437e8d1ec3a0a757c45778d6d7de687aae73d8e7321300030013bc",
   "entries": [
     {
       "locale": "es",
@@ -274,6 +274,27 @@
       },
       "status": "passed",
       "note": "Independent audit, PR #5071 @ e8c0e4b3f: new key start_unconfirmed keeps all 3 sidecar facts (may have partly run; stopped, not re-run; check side effects before retry), literal stopped/systemd, {reason}, namespace scope term; other 24 keys byte-identical. 0 findings."
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "7184321f7ea6a8cca98a98dfc9901e6a0f6167f5e4311446d07f793153fc0946",
+      "context_sha256": "51fcae11626425407dc72719cb1d8757083baf79b882ccd712144297d4c04842",
+      "target_sha256": "ece71e4454f6fa3f95bf0bbb7486875807eaea3ea1b16a763d36d9aeac20f210",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent, session 5e4e9f670c17; did not author the en source",
+        "session": "5e4e9f670c17",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5683 at 14a694d8bf2: 16 new keys (first, first_*, waiter*) translated by direct LLM reasoning (no MT). 'job', 'slot' and 'queue' follow this namespace's existing renderings. The other 25 values are byte-identical to the last passed target (sha256 9d1636247b936d82e7a8cb4e625b52815a798d3cd5f0946ca245eb6fc215d002). The en source changed, so es must not ship cli.services_heavy until an independent i18n auditor appends a passed receipt against this source hash. No native audit claimed."
     }
   ]
 }

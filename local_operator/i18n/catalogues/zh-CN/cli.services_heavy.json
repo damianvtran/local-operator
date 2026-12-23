@@ -23,5 +23,21 @@
   "cli.services_heavy.not_runtime_max": "{value}不是{low}到{high}之间的整数秒数",
   "cli.services_heavy.runtime_exceeded": "stopped：本次运行超出了{limit}秒的运行时长限制（退出状态为{code}）；请用--runtime-max SECONDS调高该限制，或在其包装的run_bounded.py上用--timeout调高",
   "cli.services_heavy.teardown_unproven": "teardown unproven：SIGKILL后{wait}秒，本次运行仍有部分残留；槽位照常释放（退出状态为{code}）",
-  "cli.services_heavy.start_unconfirmed": "stopped：无法确认systemd scope是否已启动（{reason}）；命令可能已部分运行，已被停止且未再次运行；重试前请先检查是否产生了副作用"
+  "cli.services_heavy.start_unconfirmed": "stopped：无法确认systemd scope是否已启动（{reason}）；命令可能已部分运行，已被停止且未再次运行；重试前请先检查是否产生了副作用",
+  "cli.services_heavy.first": "仅用于生产环境修复或事故：将此任务排到普通等待任务之前。必须提供原因，原因会由status显示，并保留在审计日志中。正在运行的任务绝不会被中断。最多可有{most}个任务排在最前等待；其中{most}个连续启动后，下一个轮到等待最久的普通任务",
+  "cli.services_heavy.first_verb": "仅用于生产环境修复或事故：将一个已在等待的任务排到普通等待任务之前。正在运行的任务绝不会被中断。最多可有{most}个任务排在最前等待",
+  "cli.services_heavy.first_target": "等待中任务的pid或id，以`lop services heavy status`显示的为准",
+  "cli.services_heavy.first_reason": "为什么不能按顺序等待；由status显示，并保留在审计日志中",
+  "cli.services_heavy.first_blank": "原因为空；只有说明原因，任务才能排到最前",
+  "cli.services_heavy.first_moved": "已排到普通等待任务之前：{job}。正在运行的任务不会被中断",
+  "cli.services_heavy.first_already": "此前已排到最前：{job}",
+  "cli.services_heavy.first_full": "未排到最前：已有{most}个任务排在最前，达到允许的上限：{jobs}。",
+  "cli.services_heavy.first_several": "未排到最前：{target}有多个任务在等待。请用id指定其中一个：{jobs}",
+  "cli.services_heavy.first_old": "未排到最前：{job}由旧版lop加入队列，旧版的任务无法移动",
+  "cli.services_heavy.first_none": "未排到最前：没有与{target}匹配的等待中任务。`lop services heavy status`会列出等待中的任务",
+  "cli.services_heavy.first_busy": "未排到最前：暂时无法更改等待队列。",
+  "cli.services_heavy.first_waits": "此任务按到达顺序等待。",
+  "cli.services_heavy.waiter": "  排队第{place}位：{job}，id {id}，已等待{age}，{left}后放弃等待",
+  "cli.services_heavy.waiter_no_limit": "  排队第{place}位：{job}，id {id}，已等待{age}",
+  "cli.services_heavy.waiter_first": "    已排到最前：{reason}（操作者：{by}）"
 }

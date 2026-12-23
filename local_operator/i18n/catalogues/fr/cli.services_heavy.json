@@ -23,5 +23,21 @@
   "cli.services_heavy.not_runtime_max": "{value} n’est pas un nombre entier de secondes compris entre {low} et {high}",
   "cli.services_heavy.runtime_exceeded": "stopped : l’exécution a dépassé sa limite de durée de {limit} s (code de sortie {code}) ; augmentez-la avec --runtime-max SECONDS, ou avec --timeout sur le run_bounded.py qu’elle encapsule",
   "cli.services_heavy.teardown_unproven": "teardown unproven : une partie de l’exécution était encore présente {wait} s après SIGKILL ; l’emplacement est tout de même libéré (code de sortie {code})",
-  "cli.services_heavy.start_unconfirmed": "stopped : le démarrage du scope systemd n’a pas pu être confirmé ({reason}) ; la commande s’est peut-être exécutée en partie, a été arrêtée et n’a pas été relancée ; vérifiez les effets de bord avant de réessayer"
+  "cli.services_heavy.start_unconfirmed": "stopped : le démarrage du scope systemd n’a pas pu être confirmé ({reason}) ; la commande s’est peut-être exécutée en partie, a été arrêtée et n’a pas été relancée ; vérifiez les effets de bord avant de réessayer",
+  "cli.services_heavy.first": "Uniquement pour un correctif en production ou un incident : placer cette tâche devant les tâches ordinaires en attente. Le motif est obligatoire, affiché par status et conservé dans le journal d’audit. Une tâche en cours n’est jamais interrompue. Au plus {most} tâches peuvent attendre en tête et, après le démarrage de {most} d’entre elles à la suite, la suivante est la tâche ordinaire qui attend depuis le plus longtemps",
+  "cli.services_heavy.first_verb": "Uniquement pour un correctif en production ou un incident : placer une tâche déjà en attente devant les tâches ordinaires en attente. Une tâche en cours n’est jamais interrompue. Au plus {most} tâches peuvent attendre en tête",
+  "cli.services_heavy.first_target": "Le pid ou l’id de la tâche en attente, tel que l’affiche `lop services heavy status`",
+  "cli.services_heavy.first_reason": "Pourquoi la tâche ne peut pas attendre son tour ; motif affiché par status et conservé dans le journal d’audit",
+  "cli.services_heavy.first_blank": "le motif est vide ; une tâche ne passe en tête que pour un motif énoncé",
+  "cli.services_heavy.first_moved": "placée devant les tâches ordinaires en attente : {job}. Les tâches en cours ne sont pas interrompues",
+  "cli.services_heavy.first_already": "déjà placée en tête : {job}",
+  "cli.services_heavy.first_full": "non placée en tête : {most} tâches sont déjà en tête, le maximum autorisé : {jobs}.",
+  "cli.services_heavy.first_several": "non placée en tête : {target} a plusieurs tâches en attente. Désignez-en une par son id : {jobs}",
+  "cli.services_heavy.first_old": "non placée en tête : {job} a été mise en file par une version plus ancienne de lop, dont les tâches ne peuvent pas être déplacées",
+  "cli.services_heavy.first_none": "non placée en tête : aucune tâche en attente ne correspond à {target}. `lop services heavy status` liste les tâches en attente",
+  "cli.services_heavy.first_busy": "non placée en tête : la file d’attente n’a pas pu être modifiée pour le moment.",
+  "cli.services_heavy.first_waits": "Cette tâche attend dans l’ordre d’arrivée.",
+  "cli.services_heavy.waiter": "  en attente, nº {place} : {job}, id {id}, attend depuis {age}, abandonne dans {left}",
+  "cli.services_heavy.waiter_no_limit": "  en attente, nº {place} : {job}, id {id}, attend depuis {age}",
+  "cli.services_heavy.waiter_first": "    placée en tête : {reason} (par {by})"
 }
