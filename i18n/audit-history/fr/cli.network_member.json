@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "locale": "fr",
+  "namespace": "cli.network_member",
+  "history_sha256": "4fb12b6d14fc107222be2259b081fac72a084d44320481e9dc034c017544ee64",
+  "entries": [
+    {
+      "locale": "fr",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "850676c14bf2222692039ff51010cbd88e247d5171e633e45cae274aa3f9cdc2",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the fr catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/fr.md. French: relais (glossary), autorisation (as in the pool-grant copy), modifier l’autorisation for the grant change, fine insécable (U+202F) before ; as the fr punctuation rule requires, curly apostrophe U+2019 throughout; 'View' kept Latin as the named permission; addresses vous (relancez/redémarrez), 'le relais actif' as in cli.network_sessions.relay_unpaged. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the fr locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    }
+  ]
+}

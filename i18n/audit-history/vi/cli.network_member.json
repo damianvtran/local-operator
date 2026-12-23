@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "cli.network_member",
+  "history_sha256": "2dc6384a40945bc838a0d0dff78bcc1e03b7f6530d8bb7bd9cf2a48d4dcc2d5f",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "df725ffc07196e7dcfc8e1619dae47307c0e0c5f342a326d7a74baf8d5299762",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the vi catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/vi.md. Vietnamese: bộ chuyển tiếp (glossary 'chuyển tiếp', as wire.sessions_remote_stop.relay_restart), cấp quyền for grant (as the pool-grant copy), thu hồi for withdraw/revoke, xác nhận for confirm, xác minh for verify, «Hãy thử lại / Hãy khởi động lại» as the shipped imperative, phiên bản hiện tại (as session.loaded_install.moving), thay đổi cấp quyền; 'View' kept Latin as the named permission; plain verbs carry the sentence per the vi guide. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the vi locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    }
+  ]
+}

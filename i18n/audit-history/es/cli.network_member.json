@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "cli.network_member",
+  "history_sha256": "90753cbcfa83937f14624a113e7a41be9af5bf8d651f85368e1f625285951491",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "b7f3c189d79c8a0c1ea0aaef8f3dbfe92e144021af49ab2fc276b02fad41ab69",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the es catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/es.md. Spanish: relé (glossary), concesión (as in cli.network_join 'concesión de pool'), reinicia/reintenta (tú register, as shipped), 'Puede que ya lo haya aplicado' subjunctive, 'el relé en ejecución' as in cli.network_sessions.relay_unpaged; 'View' kept Latin as the named permission; ; used as Latin semicolon, no space before it. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the es locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    }
+  ]
+}
