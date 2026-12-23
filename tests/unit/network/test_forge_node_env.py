@@ -6,25 +6,26 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from local_operator.network import relay, store
+from local_operator.network import audit, identity, relay, store
 from local_operator.network.credentials import placement as placement_mod
-from local_operator.network.credentials.forge import (
-    dispatch,
-    facts,
-    gitexec,
-    node_env,
-)
+from local_operator.network.credentials.forge import dispatch, facts, gitexec, node_env
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 from local_operator.network.credentials.github import git_env_for_token
-from local_operator.network.credentials.types import CredentialPlacementEntry
+from local_operator.network.credentials.types import (
+    CredentialPlacementEntry,
+    lent_forge_key,
+    split_lent_forge_key,
+)
 from tests.unit.network import conftest as net_fixtures  # noqa: F401
 from tests.unit.network.forge_git_rig import (
     BOT,
@@ -32,6 +33,7 @@ from tests.unit.network.forge_git_rig import (
     KEY,
     Rig,
     clean_env,
+    tls_forge,
 )
 from tests.unit.network.test_forge_workers import (
     ACME,
@@ -45,6 +47,7 @@ from tests.unit.network.test_forge_workers import (
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by import
     _pair,
     devices,
+    serve_shaped_relay,
 )
 
 VIEW = {
@@ -180,6 +183,7 @@ def test_a_peers_message_cannot_control_the_terminal(monkeypatch: pytest.MonkeyP
 class _Client:
     self_device = "me"
     network_id = "net"
+    placement = SimpleNamespace(root=None)
 
     def __init__(self, owner: str = "mac") -> None:
         self.owner = owner
@@ -196,7 +200,10 @@ class _Client:
         return None
 
 
-def test_the_local_op_carries_only_forge_kinds_to_the_owner() -> None:
+def test_the_local_op_carries_only_forge_kinds_to_the_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(node_env, "may_lend", lambda root, network_id, device: device == "mac")
     client = _Client()
     body = {"job": "j", "op": "net_exec", "kind": "grant", "key": "openai", "from_device": "x"}
     reply = node_env.forward(client, {"credential_key": KEY, "kind": "forge_poll", "body": body})
@@ -214,7 +221,7 @@ def test_the_local_op_carries_only_forge_kinds_to_the_owner() -> None:
         {"credential_key": KEY, "kind": "forge_poll", "body": "x"},
     ):
         assert node_env.forward(client, bad)["kind"] == "error"
-    for nobody in (None, _Client(""), _Client("me")):
+    for nobody in (None, _Client(""), _Client("me"), _Client("stranger")):
         frame_ = {"credential_key": KEY, "kind": "forge_poll", "body": {}}
         assert node_env.forward(nobody, frame_)["code"] == "access_off"
     assert len(client.sent) == 1
@@ -265,6 +272,10 @@ def mesh(
     finally:
         server_b.stop()
         rig.close()
+
+
+def _lent(mesh: Any) -> str:
+    return lent_forge_key(KEY, mesh.owner)
 
 
 def _share(mesh: Any) -> None:
@@ -328,7 +339,7 @@ def test_a_worker_switched_off_keeps_its_repositories_away_from_other_logins(mes
 
 def _refusal(mesh: Any) -> ForgeRefusal:
     with pytest.raises(ForgeRefusal) as refused:
-        node_env.ask(KEY, "forge_describe", root=mesh.b.root)
+        node_env.ask(_lent(mesh), "forge_describe", root=mesh.b.root)
     assert mesh.owner in refused.value.message
     return refused.value
 
@@ -351,9 +362,97 @@ def test_an_owner_lost_after_the_start_leaves_a_write_unknown(
     assert (caught.value.params.get("outcome") == "unknown") is writes
 
 
+OFFLINE = ForgeRefusal("mac_offline", "the owner is not reachable.")
+NO_JOB = ForgeRefusal("forge_error", "there is no such operation")
+
+
+@pytest.mark.parametrize(
+    ("size", "fails", "unknown"),
+    [
+        (0, {"forge_start": [OFFLINE]}, True),
+        (0, {"forge_start": [ForgeRefusal("access_off", "it is off")]}, False),
+        (0, {"forge_poll": [NO_JOB]}, True),
+        (2, {"forge_start": [OFFLINE]}, False),
+        (2, {"chunk 0": [NO_JOB]}, False),
+        (2, {"chunk 1": [OFFLINE] * 9}, True),
+        (2, {"chunk 1": [OFFLINE, NO_JOB]}, True),
+        (2, {"chunk 1": [ForgeRefusal("access_off", "it is off")]}, False),
+        (2, {"chunk 0": [OFFLINE], "chunk 1": [NO_JOB]}, False),
+        (2, {"last poll": [NO_JOB]}, True),
+    ],
+)
+def test_a_missing_answer_is_unknown_once_the_owner_can_have_begun(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    size: int,
+    fails: dict[str, list[ForgeRefusal]],
+    unknown: bool,
+) -> None:
+    left = {name: list(answers) for name, answers in fails.items()}
+    done: list[str] = []
+
+    def ask(_key: str, kind: str, body: Any, **_more: Any) -> dict[str, Any]:
+        name = f"chunk {body['offset']}" if kind == "forge_chunk_put" else kind
+        if kind == "forge_poll" and "chunk 1" in done:
+            name = "last poll"
+        if left.get(name):
+            raise left[name].pop(0)
+        done.append(name)
+        return {"job": "j", "state": "running", "receiving": bool(size)}
+
+    monkeypatch.setattr(node_env, "ask", ask)
+    monkeypatch.setattr(node_env, "RECONNECT_S", 2.0)
+    monkeypatch.setattr(node_env.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("local_operator.network.sync.SYNC_CHUNK_BYTES", 1)
+    clock = iter(range(10**6))
+    monkeypatch.setattr(node_env.time, "monotonic", lambda: next(clock) / 2)
+    upload = tmp_path / "pack"
+    upload.write_bytes(b"x" * size)
+    with pytest.raises(ForgeRefusal) as caught:
+        node_env.run_job(KEY, "git_push", {}, upload=upload if size else None, writes=True)
+    assert (caught.value.params.get("outcome") == "unknown") is unknown, caught.value
+
+
+@pytest.mark.parametrize("lost", ["forge_chunk_put", "forge_start"])
+def test_a_push_whose_answer_was_lost_is_not_called_refused(
+    mesh: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lost: str
+) -> None:
+    """The owner handles the frame, and only then does the link go away."""
+    _share(mesh)
+    rig, ref = mesh.rig, "refs/heads/feat/a"
+    if lost == "forge_start":  # a new branch on a commit the forge has: nothing to upload
+        sha, pack = rig.on_forge("refs/heads/main"), b""
+    else:
+        sha = rig.commit(rig.seed(), "a", BOT)
+        pack = rig.pack(rig.seed(), sha)
+    (tmp_path / "pack").write_bytes(pack)
+    real, cut = node_env.ask, []
+
+    def ask(key: str, kind: str, *args: Any, **more: Any) -> dict[str, Any]:
+        reply = {} if cut else real(key, kind, *args, **more)
+        if cut or kind == lost:
+            cut.append(kind)
+            raise ForgeRefusal("mac_offline", "the owner is not reachable.")
+        return reply
+
+    monkeypatch.setattr(node_env, "ask", ask)
+    monkeypatch.setattr(node_env, "RECONNECT_S", 0.0)
+    with pytest.raises(ForgeRefusal) as caught:
+        node_env.run_job(
+            _lent(mesh),
+            "git_push",
+            {"repo": "acme/widget", "updates": [{"ref": ref, "sha": sha}], "pack_size": len(pack)},
+            upload=tmp_path / "pack" if pack else None,
+            root=mesh.b.root,
+            writes=True,
+        )
+    assert caught.value.params["outcome"] == "unknown"
+    rig.until(lambda: rig.on_forge(ref) == sha)
+
+
 def test_access_off_and_offline_are_told_apart(mesh: Any) -> None:
     _share(mesh)
-    assert node_env.ask(KEY, "forge_describe", root=mesh.b.root)["workers"]
+    assert node_env.ask(_lent(mesh), "forge_describe", root=mesh.b.root)["workers"]
     # A full revoke takes the permission to ask as well, so the owner's relay answers alone.
     _switch(mesh, False)
     with store.mutate(mesh.network_id, mesh.a.root) as mine:
@@ -369,7 +468,7 @@ def test_the_forge_is_asked_with_the_relays_own_config_folder(
 ) -> None:
     _share(mesh)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "somebody-elses"))
-    bot = node_env.run_job(KEY, "git_identity", {}, root=mesh.b.root)
+    bot = node_env.run_job(_lent(mesh), "git_identity", {}, root=mesh.b.root)
     assert bot == {"name": BOT[0], "email": BOT[1]}
     assert set(mesh.rig.facts.roots) == {mesh.a.root}
 
@@ -399,7 +498,7 @@ def test_a_key_from_another_device_cannot_name_a_file_elsewhere(mesh: Any) -> No
     keys = ("forge:../../sessions/x", "forge:..", "forge:a/b", "forge:")
     with placement_mod.mutate(mesh.network_id, mesh.b.root, self_device=mesh.borrower) as document:
         for key in keys:
-            document.entries[key] = CredentialPlacementEntry.from_json(
+            entry = CredentialPlacementEntry.from_json(
                 {
                     "key": key,
                     "owner_device": mesh.owner,
@@ -407,11 +506,306 @@ def test_a_key_from_another_device_cannot_name_a_file_elsewhere(mesh: Any) -> No
                     "holders": [{"device": mesh.borrower, "scope": "device"}],
                 }
             )
+            entry.lent = True
+            document.entries[entry.slot] = entry
     asked: list[str] = []
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(node_env, "ask", lambda key, *args, **kwargs: asked.append(key))
         assert node_env.known_workers(mesh.b.root) == []
     assert asked == []
+
+
+SPELLINGS = [
+    "https://gitlab.example/acme/widget",
+    "https://gitlab.example:443/acme/widget.git",
+    "http://gitlab.example/acme/widget",
+    "https://gitlab.example/ACME/widget",
+    "https://gitlab.example/Acme/widget",
+    "git@gitlab.example:acme/widget.git",
+    "gitlab.example:acme/widget.git",
+    "git@gitlab.example:/acme/widget.git",
+    "ssh://git@gitlab.example/acme/widget.git",
+    "ssh://git@gitlab.example:22/acme/widget.git",
+    "ssh://gitlab.example/Acme/widget.git",
+]
+
+
+@pytest.mark.parametrize("url", SPELLINGS)
+def test_every_spelling_of_the_address_goes_to_the_worker(
+    lent: None, tmp_path: Path, url: str
+) -> None:
+    env = {**clean_env(tmp_path), **node_env.session_env({}, root=tmp_path)}
+    env["PATH"] = os.environ["PATH"]
+    for extra in ([], ["--push"]):
+        subprocess.run(["git", "init", "-q", "r"], cwd=tmp_path, env=env, check=True)
+        subprocess.run(["git", "config", "remote.o.url", url], cwd=tmp_path / "r", env=env)
+        done = subprocess.run(
+            ["git", "remote", "get-url", *extra, "o"],
+            cwd=tmp_path / "r",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert done.stdout.startswith("lop-forge::https://gitlab.example/acme/widget"), done
+
+
+def test_addresses_that_git_cannot_rewrite_are_blocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Over real TLS: nothing reaches the server, and another owner on the host still works."""
+    host, asked, stop = tls_forge(tmp_path)
+    try:
+        view = {**VIEW, "host": host}
+        monkeypatch.setattr(node_env, "known_workers", lambda root=None, refresh=True: [view])
+        env = {
+            **clean_env(tmp_path),
+            **node_env.session_env({"PATH": os.environ["PATH"]}, root=tmp_path),
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        upper = host.replace("localhost", "LOCALHOST")
+
+        def ask(url: str, **more: str) -> str:
+            done = subprocess.run(
+                ["git", "ls-remote", url], env={**env, **more}, capture_output=True, text=True
+            )
+            assert done.returncode != 0
+            return done.stderr
+
+        for url in (f"https://me@{host}/acme/w", f"https://me:pw@{upper}/Acme/w"):
+            said = ask(url)
+            assert f"write the address as https://{host}/acme/" in said
+            # With the settings a person may have for their own certificates, too.
+            ask(url, GIT_SSL_NO_VERIFY="1", GIT_SSL_CAINFO=str(tmp_path / "cert.pem"))
+        assert asked == []
+        ask(f"https://me@{host}/acme-other/w", GIT_SSL_NO_VERIFY="1")
+        assert asked and all("/acme-other/w/" in path for path in asked)
+    finally:
+        stop()
+
+
+def test_the_first_commands_all_go_to_the_worker(mesh: Any) -> None:
+    _share(mesh)
+    ready = threading.Barrier(3)
+
+    def first(_number: int) -> tuple[str, bool]:
+        ready.wait()
+        env = _session(mesh)
+        found = subprocess.run(
+            ["git", "ls-remote", "--get-url", URL], env=env, capture_output=True, text=True
+        )
+        return found.stdout.strip(), any(key.startswith("includeIf") for key, _ in _config(env))
+
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(first, range(3)))
+    assert results == [(f"lop-forge::{URL}", True)] * 3
+
+
+def test_an_owner_offline_at_first_use_does_not_send_git_elsewhere(mesh: Any) -> None:
+    _share(mesh)
+    mesh.a.stop()
+    for _ in range(2):  # the second is inside the pause before the owner is asked again
+        env = _session(mesh)
+        done = subprocess.run(
+            ["git", "ls-remote", URL], env=env, capture_output=True, text=True, timeout=60
+        )
+        assert done.returncode != 0 and "[mac_offline]" in done.stderr, done.stderr
+    # Switched off before it was ever reached: still not handed to this device's own login.
+    _write_row_without_holder(mesh)
+    assert _goes_to(mesh) == mesh.owner
+
+
+def test_a_folder_that_cannot_be_written_does_not_send_git_elsewhere(
+    mesh: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _share(mesh)
+
+    def full(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(node_env, "_write", full)
+    assert _goes_to(mesh) == mesh.owner
+
+
+@pytest.mark.asyncio
+async def test_code_in_an_eval_cell_gets_the_settings_too(
+    lent: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_operator.harness.types import ToolContext
+    from local_operator.tools import eval as eval_mod
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    code = (
+        "import subprocess\n"
+        f"subprocess.run(['git', 'ls-remote', '--get-url', {URL!r}], "
+        "capture_output=True, text=True).stdout"
+    )
+    context = ToolContext(cwd=str(tmp_path), session_id="forge-eval")
+    try:
+        result = await eval_mod.execute_eval("call", {"code": code}, None, None, context)
+    finally:
+        await eval_mod.close_session_kernel("forge-eval")
+    text = json.dumps([getattr(part, "text", "") for part in result.content])
+    assert f"lop-forge::{URL}" in text, text
+
+
+def _write_row_without_holder(mesh: Any) -> None:
+    with placement_mod.mutate(mesh.network_id, mesh.b.root, self_device=mesh.borrower) as document:
+        document.entries[_lent(mesh)].holders = []
+
+
+# -- a third device ----------------------------------------------------------------
+
+
+@pytest.fixture()
+def third(mesh: Any, root: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """C: a real relay in the same network, which has NO rights on B. It lends B a worker of the
+    same name as A's, for whatever owner a test configures."""
+    server = serve_shaped_relay(
+        root / "c",
+        monkeypatch,
+        identity=identity.mint(root / "c", name="device-c"),
+        audit=audit.AuditLog(root / "c"),
+    )
+    host, port = server.bind()
+    server.bind_control()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(mesh.a.root))
+    me = server.identity
+    with store.mutate(mesh.network_id, mesh.b.root) as record:
+        relay.admit(
+            record,
+            device_id=me.device_id,
+            public_key=me.public_key,
+            name=me.name,
+            role="read",
+            capabilities=["list", "view"],
+            added_by=mesh.owner,
+            added_via="invite",
+            root=mesh.b.root,
+            persist=False,
+        )
+        row = record.member(me.device_id)
+        assert row is not None
+        row.endpoints = [f"{host}:{port}"]
+        store.save(record, mesh.b.root)
+    # C's own copy of the network: everybody is in it, and B may use what C lends.
+    copy = store.load(mesh.network_id, mesh.b.root)
+    assert copy is not None
+    copy.self_device_id = me.device_id
+    copy.self_role = "read"
+    copy.self_capabilities = ["list", "view"]
+    borrower = copy.member(mesh.borrower)
+    assert borrower is not None
+    borrower.capabilities = sorted({*borrower.capabilities, "broker_credential"})
+    store.save(copy, server.root)
+    store.save_secrets(store.load_secrets(mesh.network_id, mesh.b.root), server.root)
+    _seed_secret(server.root, SECRET_NAME, SECRET_VALUE)
+    server.start()
+    try:
+        yield SimpleNamespace(
+            a=server,
+            b=mesh.b,
+            network_id=mesh.network_id,
+            owner=me.device_id,
+            borrower=mesh.borrower,
+            rig=mesh.rig,
+        )
+    finally:
+        server.stop()
+
+
+def _may_prompt(mesh: Any, device: str, on: bool) -> None:
+    with store.mutate(mesh.network_id, mesh.b.root) as record:
+        row = record.member(device)
+        assert row is not None
+        row.capabilities = ["list", "view", *(["prompt"] if on else [])]
+        store.save(record, mesh.b.root)
+
+
+def _goes_to(mesh: Any, url: str = URL) -> str:
+    """The device that B's git would ask for ``url``; ``""`` for none."""
+    done = subprocess.run(
+        ["git", "ls-remote", "--get-url", url], env=_session(mesh), capture_output=True, text=True
+    )
+    if not done.stdout.startswith("lop-forge::"):
+        return ""
+    host, _, path = done.stdout.strip().partition("https://")[2].partition("/")
+    view = node_env.worker_for_url(host, path, mesh.b.root)
+    assert view is not None
+    return split_lent_forge_key(view["key"])[1]
+
+
+def test_a_device_without_rights_here_cannot_route_git(mesh: Any, third: Any) -> None:
+    other = "https://github.example/localorg/app"
+    _configure(third.a.root, {"acme": {**ACME, "host": "github.example", "owner": "localorg"}})
+    _share(third)
+    # Its row did arrive, and its relay does answer; it is still not listened to.
+    placement = placement_mod.PlacementDocument.load(mesh.network_id, mesh.b.root)
+    assert placement.is_holder(_lent(third), mesh.borrower)
+    assert _goes_to(mesh, other) == ""
+    env = _session(mesh)
+    assert "GIT_CONFIG_COUNT" not in env and not node_env.node_dir(mesh.b.root).exists()
+    with pytest.raises(ForgeRefusal) as refused:
+        node_env.ask(_lent(third), "forge_describe", root=mesh.b.root)
+    assert refused.value.code == "access_off"
+
+    # The name it took first does not shut out the device that may lend.
+    _share(mesh)
+    assert _goes_to(mesh) == mesh.owner
+    assert _goes_to(mesh, other) == ""
+
+    # With the right to prompt here, both work, under the same worker name.
+    _may_prompt(mesh, third.owner, True)
+    assert _goes_to(mesh, other) == third.owner
+    assert _goes_to(mesh) == mesh.owner
+    # And it ends with that right, for a device that was in use too.
+    _may_prompt(mesh, third.owner, False)
+    assert _goes_to(mesh, other) == ""
+
+
+@pytest.mark.parametrize("owner", ["acme", "ACME", "acme/widget"])
+def test_a_newcomer_does_not_take_over_a_route(mesh: Any, third: Any, owner: str) -> None:
+    _may_prompt(mesh, third.owner, True)
+    url = "https://gitlab.example/acme/widget/app.git"
+    _share(mesh)
+    assert _goes_to(mesh, url) == mesh.owner
+    # The host is the same one in another spelling.
+    _configure(third.a.root, {"acme": {**ACME, "host": "gitlab.example:443", "owner": owner}})
+    _share(third)
+    for _ in range(3):
+        assert _goes_to(mesh, url) == mesh.owner
+    # It takes over when the first device no longer lends to this one, and then it stays.
+    _switch(mesh, False)
+    _share_again(mesh)
+    assert _goes_to(mesh, url) == third.owner
+    _share(mesh)
+    assert _goes_to(mesh, url) == third.owner
+
+
+def _share_again(mesh: Any) -> None:
+    found = store.find_own_relay(mesh.b.root)
+    assert found is not None
+    relay.control_request(found, "credential_placement", timeout=30.0)
+
+
+def test_the_first_choice_between_two_devices_is_stable(tmp_path: Path) -> None:
+    views = {
+        f"{KEY}@{device}": {**VIEW, "key": f"{KEY}@{device}"} for device in ("one", "two", "three")
+    }
+    first = node_env._settle_routes(tmp_path, dict(reversed(views.items())), set(views))
+    assert first == node_env._settle_routes(tmp_path, views, set(views))
+    assert len(first) == 1
+    # A device that sorts first, and arrives later, changes nothing.
+    early = {**VIEW, "key": f"{KEY}@a"}
+    more = {**views, early["key"]: early}
+    again = node_env._settle_routes(tmp_path, more, set(more))
+    assert again == first
+
+
+def test_a_worker_configured_here_is_not_replaced_by_a_lent_one(mesh: Any) -> None:
+    _share(mesh)
+    assert _goes_to(mesh) == mesh.owner
+    _configure(mesh.b.root, {"mine": {**ACME, "owner": "acme/widget"}})
+    assert node_env.known_workers(mesh.b.root) == []
 
 
 def test_the_owner_device_keeps_its_own_tools(mesh: Any) -> None:

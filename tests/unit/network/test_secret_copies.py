@@ -562,3 +562,46 @@ def test_the_snapshot_survives_a_half_built_mesh() -> None:
     text = _sync_snapshot(SimpleNamespace(), step_code=None)
     assert text.startswith("sync snapshot:")
     assert text.count("<unavailable: AttributeError>") >= 5, text
+
+
+_WORKER = "host: gitlab.example, owner: acme, login: acme-bot, bot_id: 1"
+_SETTINGS = "values:\n  network: {credentials: {forge: {workers: {acme: {%s}}}}}\n"
+
+
+@pytest.mark.parametrize("damage", ["no secret line", "not yaml", "moved aside", "no worker ever"])
+def test_unreadable_worker_settings_wipe_no_copy_and_make_no_new_one(
+    secret_mesh: Any, damage: str
+) -> None:
+    """Which secrets belong to a worker is unknown then: enough to withhold, not to wipe."""
+    mesh = secret_mesh
+    owed = mesh.engine_a._pending_announces  # noqa: SLF001 — what one sync pass would send
+
+    def settled() -> bool:
+        sync.credentials_sync_step(mesh.a, mesh.member)
+        return _member_has(mesh.b.root, SECRET_NAME) and not owed(mesh.member)[1]
+
+    assert net_fixtures.wait_for(settled), _sync_snapshot(mesh)
+    config = mesh.a.root / "config.yml"
+    (config.parent / "config.yml.bad.1" if damage == "moved aside" else config).write_text(
+        {
+            "no secret line": _SETTINGS % _WORKER,
+            "no worker ever": "values: [unclosed",
+        }.get(damage, "network: {credentials: {forge: [unclosed")
+    )
+    if damage == "moved aside":
+        config.unlink(missing_ok=True)
+    mesh.store_a.update(SECRET_NAME, VALUE_2)
+    frames = owed(mesh.member)[1]
+    if damage == "no worker ever":
+        assert [frame["value_state"] for frame in frames] == ["present"]
+        return
+    assert frames == []
+    sync.credentials_sync_step(mesh.a, mesh.member)
+    _pull(SimpleNamespace(b=mesh.b, borrower=mesh.member))
+    assert _member_has(mesh.b.root, SECRET_NAME)
+    # Nothing new crosses, whichever secret it is.
+    mesh.store_a.set("ANOTHER_ONE", VALUE_1)
+    assert _lop_network("credential", "share", "ANOTHER_ONE", "--with", mesh.b.identity.name) != 0
+    # Once the settings say that the secret is a worker's, its copy does go.
+    config.write_text(_SETTINGS % f"{_WORKER}, secret: {SECRET_NAME}")
+    assert [frame["value_state"] for frame in owed(mesh.member)[1]] == ["absent"]

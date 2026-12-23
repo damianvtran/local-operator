@@ -6,6 +6,7 @@ own tests.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -220,7 +221,7 @@ def test_open_comment_reply_edit_ready_and_reads(
     capsys.readouterr()
     assert agent_cli.main(["diff", "1"]) == 0
     shown = capsys.readouterr()
-    assert shown.out == "--- a\n+++ b\n+red\n" and shown.err.startswith("Cut: ")
+    assert shown.out == "--- a\n+++ b\n+\\u001b[31mred\n" and shown.err.startswith("Cut: ")
     assert agent_cli.main(["job-log", "9"]) == 0
     assert capsys.readouterr().out == "ok\nboom\n\n"
     gitlab.assert_only_allowed_writes()
@@ -255,6 +256,67 @@ def test_the_same_command_after_a_lost_answer_writes_once(checkout, project, mes
     assert len(gitlab_notes[1]) == 2
     ids = [request_id for verb, _fields, request_id in mesh.calls if verb == "comment"]
     assert len(set(ids)) == 2 and all(ids)
+
+
+def test_a_later_refusal_does_not_forget_a_lost_answer(
+    checkout, project, mesh, monkeypatch
+) -> None:
+    opened = ["open", "--target", "main", "--title", "Add x"]
+    mesh.lose = 1
+    assert agent_cli.main(opened) == 1
+    real = node_env.run_job
+
+    def revoked(*_args: Any, **_more: Any) -> Any:
+        raise ForgeRefusal("access_off", "acme access is off for this device.")
+
+    monkeypatch.setattr(node_env, "run_job", revoked)
+    assert agent_cli.main(opened) == 1
+    monkeypatch.setattr(node_env, "run_job", real)
+    assert agent_cli.main(opened) == 0
+    assert len(project.requests) == 1
+
+
+def test_open_takes_the_branch_only_from_a_checkout_of_that_repository(
+    checkout, gitlab, project, capsys
+) -> None:
+    gitlab.add_project("acme/other")
+    opened = ["open", "--target", "main", "--title", "X"]
+    assert agent_cli.main([*opened, "--repo", "acme/other"]) == 1
+    assert "with --source" in capsys.readouterr().err
+    assert gitlab.requests == []
+    assert agent_cli.main([*opened, "--repo", "acme/other", "--source", "feature/x"]) == 0
+    assert agent_cli.main([*opened, "--repo", "Acme/App"]) == 0
+    git("commit", "-q", "-m", "x")
+    git("checkout", "-q", "--detach")
+    assert agent_cli.main(opened) == 1
+    assert "with --source" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_text_from_the_forge_cannot_hide_other_text(exact) -> None:
+    for start in ("\x1b]", "\x1b]0;t", "\x1bP", "\x1b_", "\x1b[", "\x1b[31", "\x9d", "\x1b"):
+        for end in ("", "\x07", "\x1b\\"):
+            shown = agent_cli._printable(f"one {start}two\nthree{end}\nfour", exact=exact)
+            # A cut-off colour takes the one letter that ends it, as on any terminal.
+            assert [word in shown for word in ("wo", "\nthree", "\nfour")] == [True] * 3
+            assert all(ch.isprintable() or ch == "\n" for ch in shown)
+
+
+def test_what_a_reader_cannot_see_is_written_out() -> None:
+    show = agent_cli._printable
+    for ch in "\u202e\u2066\u200b\u200d\ufeff\u2028\u00ad\u3164\ufe0f\U000e0041":
+        assert show(f"a{ch}b") == f"a{json.dumps(ch)[1:-1]}b"
+    assert show("\x1b[1;31mred\x1b[0m\r\n\tcaf\u00e9\u00a0\u65e5\n") == (
+        "red\n\tcaf\u00e9\u00a0\u65e5\n"
+    )
+    assert show("-a\r\n+a\n", exact=True) == "-a\\r\n+a\n"
+
+
+def test_the_json_results_stay_json(checkout, gitlab, project, capsys) -> None:
+    gitlab.add_request(project, title="a\u202eb\U000e0041\x1b]\r")
+    assert agent_cli.main(["request", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "\u202e" not in out and json.loads(out)["title"] == "a\u202eb\U000e0041\x1b]\r"
 
 
 def test_nothing_on_this_device_holds_the_credential(checkout, project, tmp_path, mesh) -> None:
@@ -309,6 +371,7 @@ def test_an_owner_lost_under_a_write_leaves_the_result_unknown(
 
     monkeypatch.setattr(node_env, "run_job", REAL_RUN_JOB)
     monkeypatch.setattr(node_env, "ask", ask)
+    monkeypatch.setattr(node_env, "CANCEL_BUDGET_S", 0.1)
     for _ in range(2):
         assert agent_cli.main(words) == 1
         said = capsys.readouterr().err

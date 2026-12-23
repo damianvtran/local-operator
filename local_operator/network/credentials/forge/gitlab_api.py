@@ -8,7 +8,8 @@ or retries a pipeline, or changes a request's state, so no caller can reach one.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -110,29 +111,51 @@ class Gitlab:
 
     def __init__(self, http: ForgeHttp, worker: ForgeWorker, repo: str) -> None:
         self.worker = worker
-        self.http = self._http = http
-        wanted = canonical_repo(worker, repo)
-        self.project = _record(http.get("projects", wanted))
+        self.http = http
+        wanted = self.path = canonical_repo(worker, repo)
+        self.project = _record(self._on_project(http.get))
         reported = self.project.get("path_with_namespace")
         if not isinstance(reported, str):
             raise _unreadable()
         # Case may differ (GitLab ignores it in paths); anything else means the project
         # moved, possibly out of this worker's group.
         if canonical_repo(worker, reported).casefold() != wanted.casefold():
-            raise ForgeRefusal(
-                "wrong_org", f"{wanted} is not the project's current path. Nothing was sent."
-            )
+            raise self._moved()
         self.path = reported
+
+    def _moved(self) -> ForgeRefusal:
+        return ForgeRefusal(
+            "wrong_org",
+            f"{self.path} has moved on {self.worker.host}. Point the remote at its new path.",
+        )
+
+    def _on_project(self, call: Callable[..., Any], *segments: str | int, **options: Any) -> Any:
+        """``call`` on something inside this project.
+
+        For a project that was renamed or transferred GitLab answers a read on the old path
+        with a redirect and a write with 405. It may have left this worker's group, so neither
+        is followed.
+        """
+        try:
+            return call("projects", self.path, *segments, **options)
+        except StatusRefusal as refusal:
+            if 300 <= refusal.status < 400 or refusal.status == 405:
+                raise self._moved() from None
+            raise
 
     # -- facts -----------------------------------------------------------------
 
     def everything(self, *segments: str | int, **query: Any) -> list[dict[str, Any]]:
+        return self._every(partial(self._on_project, self.http.page), *segments, **query)
+
+    @staticmethod
+    def _every(
+        call: Callable[..., Any], *segments: str | int, **query: Any
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         page: int | None = 1
         for _ in range(_COMPLETE_PAGES):
-            batch, page = self._http.page(
-                "projects", self.path, *segments, page=page or 1, per_page=_FULL_PAGE, **query
-            )
+            batch, page = call(*segments, page=page or 1, per_page=_FULL_PAGE, **query)
             rows += [_record(row) for row in batch]
             if page is None:
                 return rows
@@ -150,24 +173,70 @@ class Gitlab:
             raise _unreadable()
         return tuple(str(name) for name in names)
 
+    def branch(self, name: str) -> dict[str, Any] | None:
+        """Exactly this branch; ``None`` when the project has none."""
+        try:
+            found = _record(self._on_project(self.http.get, "repository", "branches", name))
+        except StatusRefusal as refusal:
+            if refusal.status == 404:
+                return None
+            raise
+        return found if found.get("name") == name else None
+
+    def is_protected(self, name: str) -> bool:
+        """GitLab's own answer for one branch, wildcards and group rules included.
+
+        A branch that does not exist yet has none; there the patterns decide alone.
+        """
+        found = self.branch(name)
+        if found is None:
+            return False
+        if not isinstance(found.get("protected"), bool):
+            raise _unreadable()
+        return bool(found["protected"])
+
+    def branch_tip(self, name: str) -> facts.BranchTip | None:
+        """The newest commit of exactly this branch, and who committed it."""
+        found = self.branch(name)
+        if found is None:
+            return None
+        commit = _record(found.get("commit"))
+        parts = [commit.get(key) for key in ("id", "committer_name", "committer_email")]
+        if not all(isinstance(part, str) and part for part in parts):
+            raise _unreadable()
+        return facts.BranchTip(*(str(part) for part in parts))
+
     def open_requests(self, branch: str) -> list[dict[str, Any]]:
-        """Open requests whose source is ``branch`` of THIS project (not of a fork)."""
+        """Open requests whose source is ``branch`` of THIS project (not of a fork).
+
+        Those into another project (a fork's into its parent) are listed there, so they are
+        asked for separately: the bot sees only those of projects it can read.
+        """
+        ours = self.project.get("id")
+        if not isinstance(ours, int):
+            raise _unreadable()
+        wanted = {"state": "opened", "source_branch": branch}
+        rows = self.everything("merge_requests", **wanted)
+        rows += [
+            row
+            for row in self._every(
+                self.http.page, "merge_requests", scope="all", source_project_id=ours, **wanted
+            )
+            if row.get("target_project_id") != ours
+        ]
         return [
             row
-            for row in self.everything("merge_requests", state="opened", source_branch=branch)
-            if row.get("source_branch") == branch
-            and row.get("source_project_id") == self.project.get("id")
+            for row in rows
+            if row.get("source_branch") == branch and row.get("source_project_id") == ours
         ]
 
     def token_facts(self) -> dict[str, Any]:
-        return _record(self._http.get("personal_access_tokens", "self"))
+        return _record(self.http.get("personal_access_tokens", "self"))
 
     def bot_access(self) -> int:
         """The bot's level on this project, inherited membership included; 0 if none."""
         try:
-            member = _record(
-                self._http.get("projects", self.path, "members", "all", self.worker.bot_id)
-            )
+            member = _record(self._on_project(self.http.get, "members", "all", self.worker.bot_id))
         except StatusRefusal as refusal:
             if refusal.status == 404:
                 return 0
@@ -175,36 +244,25 @@ class Gitlab:
         level = member.get("access_level")
         return level if isinstance(level, int) and member.get("state") == "active" else 0
 
-    def has_branch(self, branch: str) -> bool:
-        """Whether the project has exactly this branch."""
-        try:
-            found = self._http.get("projects", self.path, "repository", "branches", branch)
-        except StatusRefusal as refusal:
-            if refusal.status == 404:
-                return False
-            raise
-        return _record(found).get("name") == branch
-
     # -- reads -----------------------------------------------------------------
 
     def request(self, number: int) -> dict[str, Any]:
-        return _record(self._http.get("projects", self.path, "merge_requests", number))
+        return _record(self._on_project(self.http.get, "merge_requests", number))
 
     def page(self, *segments: str | int, page: int, per_page: int) -> tuple[list[Any], int | None]:
-        return self._http.page("projects", self.path, *segments, page=page, per_page=per_page)
+        return self._on_project(self.http.page, *segments, page=page, per_page=per_page)
 
     def job(self, job_id: int) -> dict[str, Any]:
-        return _record(self._http.get("projects", self.path, "jobs", job_id))
+        return _record(self._on_project(self.http.get, "jobs", job_id))
 
     def job_log(self, job_id: int, offset: int | None) -> dict[str, Any]:
-        return self._http.text_window("projects", self.path, "jobs", job_id, "trace", offset=offset)
+        return self._on_project(self.http.text_window, "jobs", job_id, "trace", offset=offset)
 
     # -- finding a write whose answer was lost -----------------------------------
 
     def newest_request(self) -> int:
-        rows, _ = self._http.page(
-            "projects",
-            self.path,
+        rows, _ = self._on_project(
+            self.http.page,
             "merge_requests",
             page=1,
             per_page=1,
@@ -221,8 +279,13 @@ class Gitlab:
         return [row for row in rows if int(row.get("iid") or 0) > mark]
 
     def newest_note(self, number: int) -> int:
-        rows, _ = self._http.page(
-            *self._notes(number), page=1, per_page=1, order_by="created_at", sort="desc"
+        rows, _ = self._on_project(
+            self.http.page,
+            *self._notes(number),
+            page=1,
+            per_page=1,
+            order_by="created_at",
+            sort="desc",
         )
         return int(_record(rows[0])["id"]) if rows else 0
 
@@ -231,7 +294,8 @@ class Gitlab:
         found: list[dict[str, Any]] = []
         page: int | None = 1
         while page is not None:
-            rows, page = self._http.page(
+            rows, page = self._on_project(
+                self.http.page,
                 *self._notes(number),
                 page=page,
                 per_page=_FULL_PAGE,
@@ -246,17 +310,18 @@ class Gitlab:
 
     def replies_since(self, mark: int, number: int, discussion: str) -> list[dict[str, Any]]:
         thread = _record(
-            self._http.get(
-                "projects", self.path, "merge_requests", number, "discussions", discussion
-            )
+            self._on_project(self.http.get, "merge_requests", number, "discussions", discussion)
         )
         notes = [_record(note) for note in thread.get("notes") or []]
         return [note for note in notes if int(note.get("id") or 0) > mark]
 
     def _notes(self, number: int) -> tuple[str | int, ...]:
-        return ("projects", self.path, "merge_requests", number, "notes")
+        return ("merge_requests", number, "notes")
 
     # -- the four writes ---------------------------------------------------------
+
+    def _write(self, method: str, *segments: str | int, body: dict[str, Any]) -> dict[str, Any]:
+        return self._on_project(partial(self.http.write, method), *segments, body=body)
 
     def create_request(
         self, *, title: str, description: str, source: str, target: str
@@ -269,29 +334,20 @@ class Gitlab:
         }
         if self.worker.assignee_id:
             body["assignee_ids"] = [int(self.worker.assignee_id)]
-        return self._http.write("POST", "projects", self.path, "merge_requests", body=body)
+        return self._write("POST", "merge_requests", body=body)
 
     def update_request(self, number: int, changes: dict[str, str]) -> dict[str, Any]:
         """Title and description only, whatever a caller passes."""
         body = {key: changes[key] for key in ("title", "description") if key in changes}
-        return self._http.write("PUT", "projects", self.path, "merge_requests", number, body=body)
+        return self._write("PUT", "merge_requests", number, body=body)
 
     def create_note(self, number: int, text: str) -> dict[str, Any]:
         """A plain comment, not a thread: an open thread can block the request's merge."""
-        return self._http.write("POST", *self._notes(number), body={"body": text})
+        return self._write("POST", *self._notes(number), body={"body": text})
 
     def create_reply(self, number: int, discussion: str, text: str) -> dict[str, Any]:
-        return self._http.write(
-            "POST",
-            "projects",
-            self.path,
-            "merge_requests",
-            number,
-            "discussions",
-            discussion,
-            "notes",
-            body={"body": text},
-        )
+        thread = ("merge_requests", number, "discussions", discussion, "notes")
+        return self._write("POST", *thread, body={"body": text})
 
 
 # -- what the push rules ask -----------------------------------------------------
@@ -300,20 +356,31 @@ class Gitlab:
 class GitlabFacts:
     """``facts.ForgeFacts`` for GitLab: read fresh, and complete or refused."""
 
-    def repository(self, worker: ForgeWorker, repo: str, *, root: Path) -> facts.RepoFacts:
+    def repository(
+        self, worker: ForgeWorker, repo: str, *, root: Path, branches: Sequence[str] = ()
+    ) -> facts.RepoFacts:
+        """``branches`` are about to be pushed: those that exist are looked up by name too, in
+        case a rule covers one without its pattern being in the list."""
         project = Gitlab(connect(worker, root=root), worker, repo)
+        named = tuple(name for name in branches if project.is_protected(name))
         return facts.RepoFacts(
             canonical_path=project.path,
             default_branch=project.default_branch(),
-            protected=project.protected_patterns(),
+            protected=(*project.protected_patterns(), *named),
         )
 
     def open_requests(
         self, worker: ForgeWorker, repo: str, branch: str, *, root: Path
     ) -> list[facts.RequestFacts]:
+        project = Gitlab(connect(worker, root=root), worker, repo)
+        ours = project.project.get("id")
         return [
-            facts.RequestFacts(by_bot=user_id(row) == worker.bot_id, auto_merge=is_auto_merge(row))
-            for row in Gitlab(connect(worker, root=root), worker, repo).open_requests(branch)
+            facts.RequestFacts(
+                # One into another project was not opened by these verbs, so it proves nothing.
+                by_bot=user_id(row) == worker.bot_id and row.get("target_project_id") == ours,
+                auto_merge=is_auto_merge(row),
+            )
+            for row in project.open_requests(branch)
         ]
 
     def identity(self, worker: ForgeWorker, *, root: Path) -> facts.BotIdentity:

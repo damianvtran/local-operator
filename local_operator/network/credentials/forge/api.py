@@ -4,13 +4,14 @@ Runs on the owner device only. Nothing here accepts a URL: a caller passes path
 SEGMENTS, each encoded on its own, so a project path or a branch name can never add a
 path level, a query or a host. The method is fixed by the adapter's own functions.
 
-The credential is read at the call, travels in one request header, and is scrubbed from
-anything a forge sends back in an error.
+The credential is read at the call, travels in one request header, and is blanked out of
+everything a forge sends back.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -44,7 +45,11 @@ class UnconfirmedWrite(ForgeRefusal):
 
     Kept apart from every other refusal because only this one makes a blind retry
     dangerous (``requests.ReplayStore`` looks for the write before sending again).
+    ``outcome`` tells the borrower and the audit row that this is not a "no".
     """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(code, message, outcome="unknown")
 
 
 class StatusRefusal(ForgeRefusal):
@@ -65,12 +70,11 @@ def one_line(text: str, limit: int = _DETAIL_CHARS) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def _detail(body: bytes, token: str) -> str:
+def _detail(body: bytes) -> str:
     """The forge's own reason, when it gave one that is safe to repeat.
 
     Only the documented ``message``/``error`` members are read; an HTML page or a proxy
-    banner says nothing. A body that contains the credential is dropped whole: cutting
-    the value out would still show where it stood.
+    banner says nothing.
     """
     try:
         decoded = json.loads(body)
@@ -80,9 +84,21 @@ def _detail(body: bytes, token: str) -> str:
         return ""
     said = decoded.get("message") or decoded.get("error") or ""
     text = said if isinstance(said, str) else json.dumps(said, ensure_ascii=False)
-    if token and token in text:
-        return ""
     return one_line(text)
+
+
+def _without(secret: bytes, chunks: Iterator[bytes]) -> Iterator[bytes]:
+    """``chunks`` with ``secret`` blanked out, also where it lies across two of them.
+
+    The length stays the same, so an offset into a log still means what it meant.
+    """
+    held = b""
+    for chunk in chunks:
+        data = (held + chunk).replace(secret, b"*" * len(secret))
+        cut = max(0, len(data) - len(secret) + 1)
+        held = data[cut:]
+        yield data[:cut]
+    yield held
 
 
 def _status_refusal(status: int, detail: str) -> StatusRefusal:
@@ -105,8 +121,9 @@ def _status_refusal(status: int, detail: str) -> StatusRefusal:
 class ForgeHttp:
     """HTTPS to one host as one worker.
 
-    ``before_write`` is the switch re-read. It runs here, after the credential is read
-    and the connection object built, so that nothing but the send follows it.
+    ``before_write`` is the switch re-read. It runs before the connection is made, and again
+    once it is ready: finding the host, connecting and TLS can take a minute, and the switch
+    may go off meanwhile. Only the send follows the second one.
     ``transport`` exists for tests; production always gets httpx's verifying default.
     """
 
@@ -152,9 +169,16 @@ class ForgeHttp:
         writing = method != "GET"
         failed = UnconfirmedWrite if writing else ForgeRefusal
         token = self._read_token()
+        secret = token.encode()
         # identity: a compressed reply could expand far past the caps below.
         headers = {**self._headers(token), "Accept-Encoding": "identity"}
         deadline = time.monotonic() + CALL_DEADLINE_S
+
+        def ready(event: str, _info: object) -> None:
+            # httpcore reports this between the finished TLS handshake and the first byte of
+            # the request; what is raised here stops the request.
+            if event.endswith(".send_request_headers.started"):
+                self._before_write()
 
         def chunks(response: httpx.Response) -> Iterator[bytes]:
             if response.headers.get("content-encoding", "identity") != "identity":
@@ -171,15 +195,15 @@ class ForgeHttp:
                 request = client.build_request(method, url, headers=headers, json=body)
                 if writing:
                     self._before_write()
+                    request.extensions["trace"] = ready
                 response = client.send(request, stream=True)
                 try:
                     status = response.status_code
                     if 200 <= status < 300:
-                        return consume(chunks(response)), response.headers
-                    refusal = _status_refusal(
-                        status, _detail(_first(chunks(response), 64 * 1024), token)
-                    )
-                    if writing and status >= 500:
+                        return consume(_without(secret, chunks(response))), response.headers
+                    said = _first(_without(secret, chunks(response)), 64 * 1024)
+                    refusal = _status_refusal(status, _detail(said))
+                    if writing and (status >= 500 or status == 408):
                         # A gateway timeout can follow a write the forge did make.
                         raise UnconfirmedWrite(refusal.code, refusal.message)
                     raise refusal
@@ -217,11 +241,16 @@ class ForgeHttp:
         )
         if not isinstance(rows, list):
             raise _refuse("the forge's answer could not be read")
-        following = str(headers.get("x-next-page") or "")
+        following = str(headers.get("x-next-page") or "").strip()
         # Without the header a full page has to be read as "there may be more".
         if "x-next-page" not in headers and len(rows) >= per_page:
             following = str(page + 1)
-        return rows, int(following) if following.isdecimal() else None
+        if not following:
+            return rows, None
+        if not re.fullmatch(r"[0-9]{1,9}", following) or int(following) <= page:
+            # Taking this for the last page would pass off part of a list as all of it.
+            raise _refuse("the forge's answer could not be read")
+        return rows, int(following)
 
     def write(self, method: str, *segments: str | int, body: Mapping[str, Any]) -> dict[str, Any]:
         """POST or PUT one fixed body; the switch is read again just before it leaves."""

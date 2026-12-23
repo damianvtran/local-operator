@@ -14,6 +14,7 @@ from typing import Any, Iterator
 
 import pytest
 
+from local_operator.network import audit
 from local_operator.network.credentials.forge import dispatch, gate, gitlab_api
 from local_operator.secrets import access
 from tests.fixtures.fake_gitlab import (
@@ -145,7 +146,14 @@ def test_a_lost_forge_answer_can_be_retried_through_the_wire(
     node: Node, gitlab: FakeGitlab
 ) -> None:
     fields = {"repo": REPO, "number": 1, "body": "Done"}
+    rows: list[Any] = []
+    node.server.audit = SimpleNamespace(record=rows.append)
     gitlab.drop_after_write = 1
-    assert node.run("comment", fields)["code"] == "forge_error"
+    lost = node.run("comment", fields)
+    assert (lost["code"], lost["params"]) == ("forge_error", {"outcome": "unknown"})
     assert node.run("comment", fields)["note"]
     assert len(gitlab.writes) == 1
+    assert node.run("comment", {**fields, "body": "/merge"})["code"] == "quick_action"
+    # The owner's log does not call a comment that is there "refused".
+    assert [row.outcome for row in rows] == ["unknown", "ok", "refused"]
+    assert {row.outcome for row in rows} <= set(audit.OUTCOMES)

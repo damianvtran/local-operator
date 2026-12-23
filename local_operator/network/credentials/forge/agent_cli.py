@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -81,15 +82,17 @@ def write_once(key: str, verb: str, fields: Mapping[str, Any]) -> dict[str, Any]
     path = _pending_file(key, verb, dict(fields))
     kept = _read_state(path)
     age = time.time() - float(kept.get("at") or 0)
-    if not kept.get("request_id") or not 0 <= age < _PENDING_S:
+    fresh = not kept.get("request_id") or not 0 <= age < _PENDING_S
+    if fresh:
         kept = {"request_id": node_env.new_request_id(), "at": time.time()}
         _write_state(path, kept)
     try:
         result = run_verb(key, verb, fields, request_id=str(kept["request_id"]))
     except ForgeRefusal as refusal:
-        # These can hide a write that did happen; anything else means "not written".
+        # These can hide a write that did happen; anything else means "not written" by THIS try.
+        # One before it, under the same id, may still have been.
         unknown = refusal.params.get("outcome") == "unknown"
-        if not unknown and refusal.code not in ("mac_offline", "forge_error"):
+        if fresh and not unknown and refusal.code not in ("mac_offline", "forge_error"):
             path.unlink(missing_ok=True)
         raise
     path.unlink(missing_ok=True)
@@ -142,7 +145,7 @@ def locate(repo: str | None, device: str | None = None) -> tuple[dict[str, Any],
             raise ForgeRefusal("forge_error", _t(copy.reason_no_repository()))
     found = [
         worker
-        for worker in node_env.known_workers()
+        for worker in node_env.known_workers(every=True)
         if _covers(worker, host or str(worker.get("host")), path)
     ]
     where = f"{host}/{path}" if host else path
@@ -256,10 +259,31 @@ def _push(args: list[str]) -> int:
 # -- requests -------------------------------------------------------------------------------
 
 
-def _printable(text: str) -> str:
-    """Without terminal control sequences: logs and comments are other people's text."""
-    text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)", "", text)
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+#: Colours and cursor moves. They carry digits only, so no words go with them. A title or a link
+#: (``ESC ]``) does carry words, so it stays, and just its control characters are shown.
+_TERMINAL_CODE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+#: Characters that show nothing although Python counts them as printable.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U000e0100-\U000e01ef]"
+)
+
+
+def _printable(text: str, *, exact: bool = False) -> str:
+    """Other people's text, safe for a terminal and with nothing in it hidden.
+
+    A character that would move the cursor, change the reading order or show nothing is written
+    as its escape (``\\u202e``). Terminal codes and carriage returns are noise in a log and are
+    left out, unless ``exact``: in a diff they are part of what changed.
+    """
+    if not exact:
+        text = _TERMINAL_CODE.sub("", text).replace("\r", "")
+
+    def seen(ch: str) -> str:
+        shown = ch in "\n\t" or ch.isprintable() or unicodedata.category(ch) == "Zs"
+        return ch if shown and not _BLANK.match(ch) else json.dumps(ch)[1:-1]
+
+    return "".join(map(seen, text))
 
 
 def _show(value: Any) -> None:
@@ -276,7 +300,7 @@ def _show_page(verb: str, result: dict[str, Any]) -> None:
         for item in items:
             print(f"--- {_printable(str(item.get('old_path')))}")
             print(f"+++ {_printable(str(item.get('new_path')))}")
-            print(_printable(str(item.get("diff") or "")))
+            print(_printable(str(item.get("diff") or ""), exact=True))
             if item.get("diff_cut"):
                 _note(_t(copy.note_diff_cut(path=_printable(str(item.get("new_path"))))))
     else:
@@ -352,6 +376,20 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _current_branch(host: str, repo: str) -> str:
+    """This checkout's branch, if it is a checkout of ``repo``: any other has nothing to say."""
+    here, path = split_remote(_origin())
+    branch = _git("symbolic-ref", "--short", "HEAD")
+    if not branch or (here, path.casefold()) != (host, repo.casefold()):
+        raise ForgeRefusal(
+            "forge_error",
+            # i18n: ignore the refusal's own sentence is translated; this detail stays English
+            f"This folder is not on a branch of {repo}. Name the branch with --source. "
+            "Nothing was sent.",
+        )
+    return branch
+
+
 def _request(argv: list[str]) -> int:
     given = {
         key: value for key, value in vars(_parser().parse_args(argv)).items() if value is not None
@@ -359,9 +397,9 @@ def _request(argv: list[str]) -> int:
     verb = given.pop("verb").replace("-", "_")
     for name in [name for name in given if name.endswith("_file")]:
         given[name.removesuffix("_file")] = _from_file(given.pop(name))
-    if verb == "open" and "source" not in given:
-        given["source"] = _git("symbolic-ref", "--short", "HEAD")
     view, repo = locate(given.pop("repo", None), given.pop("device", None))
+    if verb == "open" and "source" not in given:
+        given["source"] = _current_branch(str(view["host"]), repo)
     fields = {**given, "repo": repo}
     key = str(view["key"])
     if verb in ("open", "comment", "reply"):

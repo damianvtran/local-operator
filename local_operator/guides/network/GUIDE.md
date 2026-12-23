@@ -1263,7 +1263,8 @@ Store the credential on the same device with `lop secret set ACME_BOT_TOKEN`. On
 is an access token of the bot account with the `api` scope, and the bot needs the Developer
 role in the group. A mistake in any entry stops all workers, and `share` says what to fix.
 The secret a worker names is never copied, offered or shared, not even by an explicit
-`secret:` share.
+`secret:` share. While the worker settings cannot be read, no secret is newly
+shared; copies made before stay.
 
 **Turn it on and off.** Every worker starts off. All of these run on the device that holds
 the credential:
@@ -1279,6 +1280,19 @@ the credential:
    commands: `lop network approvals approve <id>`, which a person answers with the operator
    key, and the same `share` with `--approval <id>`, which then turns the bot on.
 
+The other device uses the bot only if the lending device may prompt sessions there.
+
+**Where git goes.** On the borrowing device, git reaches a covered owner only through the
+bot, also while the lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
+`git@HOST:OWNER/REPO`. An https address with a user name, or with the host in other
+letters, is refused with the address to use. Not caught, so they use that device's own
+login: ssh with a user other than `git`, ssh with the host in other letters, and an owner
+in unusual mixed case. A Python kernel that is already running learns of a new bot when it
+restarts.
+
+If the lending device's relay is killed outright (SIGKILL), a git command it had started
+runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
+
 **What a session does with it.** Plain `git clone`, `fetch`, `commit` and `push` work in the
 bot's repositories and are done as the bot. `forge-agent --help` lists the rest: `open`,
 `comment`, `reply`, `edit` and `ready` for merge requests, and reading diffs, discussions,
@@ -1289,7 +1303,9 @@ and `push` directly after the command, as in `forge-agent push --device studio`.
 does not ask and always uses the same one of them.
 
 **When it refuses.** Every refusal starts with its code in brackets, and nothing was changed
-on the forge unless the text says it may have been.
+on the forge unless the text says it may have been. That happens when the answer to a write
+was lost: the text links to the request, and running the same command again first looks for the
+earlier write, so nothing is posted twice.
 
 | Code | Why | What to do |
 | --- | --- | --- |
@@ -1302,7 +1318,7 @@ on the forge unless the text says it may have been.
 | `no_delete` | The push would delete a branch. | Delete it on the owner device. |
 | `no_force` | The push would drop commits the branch already has. | Fetch, merge or rebase onto it, and push again. |
 | `author_not_bot` | A new commit has somebody else as author or committer. | `git commit --amend --reset-author`, for each such commit, then push. |
-| `branch_not_ours` | Somebody else made the branch. | Push to a branch of your own. |
+| `branch_not_ours` | Somebody else made the branch. | Push to a branch of your own, and open the request from it. |
 | `auto_merge_on` | The open request merges by itself, so a change could merge it. | Have a person turn auto-merge off first. |
 | `quick_action` | A line of the text starts like a command, such as `/merge`. | Put a word before the slash. |
 | `not_ours` | The request was not opened by the bot. | Comment on it instead; only its author changes it. |

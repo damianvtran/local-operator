@@ -782,11 +782,9 @@ class SyncState:
         makes every reader of the mark withhold it, and turns a copy made before the worker
         was configured into a wipe.
         """
-        from local_operator.network.credentials.forge.workers import (
-            is_worker_secret_key,
-        )
+        from local_operator.network.credentials.forge.workers import worker_secret_state
 
-        if is_worker_secret_key(key, self.root):
+        if worker_secret_state(key, self.root):
             return MARK_LOCAL_ONLY
         row = self.marks.get(key)
         return str(row.get("mark") or "") if isinstance(row, dict) else ""
@@ -1579,6 +1577,8 @@ class SyncEngine:
         # A lost delivery ACK does not end the owner's duty to wipe a copy it
         # sent. Use the same conservative union as member removal, without ever
         # letting a dispatch count as an ACK or bypass the serveability guard.
+        from local_operator.network.credentials.forge.workers import worker_secret_state
+
         wipes: list[dict[str, Any]] = []
         for row in state.open_copies(device_id):
             key = str(row["key"])
@@ -1594,7 +1594,12 @@ class SyncEngine:
                     and copies_by_class(str(entry.kind))
                     and entry.is_holder(device_id)
                     and state.mark_for(key) != MARK_LOCAL_ONLY
-                    and self._read_value(key, entry) is not None
+                    # Settings too damaged to say which secrets are a worker's stop new
+                    # copies (``_read_value`` is empty then), but end none that are out.
+                    and (
+                        worker_secret_state(key, self._root) is None
+                        or self._read_value(key, entry) is not None
+                    )
                 ):
                     continue
             expected = state.prepare_ending(device_id, key)

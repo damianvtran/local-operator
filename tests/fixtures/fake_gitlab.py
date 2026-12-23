@@ -17,6 +17,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -73,7 +74,11 @@ class Project:
     default_branch: str = "main"
     archived: bool = False
     branches: set[str] = field(default_factory=lambda: {"main", "feature/x"})
+    #: ``branch -> (commit, committer name, committer email)`` where it is not the bot's.
+    tips: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     protected: list[str] = field(default_factory=lambda: ["main", "release/*"])
+    #: Branches GitLab calls protected although no pattern in its list says so.
+    flagged: set[str] = field(default_factory=set)
     members: dict[int, int] = field(default_factory=lambda: {BOT_ID: 30})
     requests: dict[int, dict[str, Any]] = field(default_factory=dict)
     notes: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
@@ -156,6 +161,7 @@ class FakeGitlab:
             "source_branch": "feature/x",
             "target_branch": "main",
             "source_project_id": project.id,
+            "target_project_id": project.id,
             "author": _user(author),
             "merge_when_pipeline_succeeds": False,
             "detailed_merge_status": "mergeable",
@@ -249,18 +255,38 @@ class FakeGitlab:
             return 200, self.account, {}
         if path == ["personal_access_tokens", "self"]:
             return 200, self.token_info, {}
-        if len(path) < 2 or path[0] != "projects":
-            return missing
-        named = [p for key, p in self.projects.items() if key.casefold() == path[1].casefold()]
-        if not named:
-            return missing
-        project, rest = named[0], path[2:]
 
         def page(rows: list[Any]) -> tuple[int, Any, dict[str, str]]:
             number, size = int(query.get("page", 1)), int(query.get("per_page", 20))
             window = rows[(number - 1) * size : number * size]
             more = str(number + 1) if number * size < len(rows) else ""
             return 200, window, {"X-Next-Page": more}
+
+        if path == ["merge_requests"]:
+            # Every project's; without ``scope`` GitLab lists only the caller's own.
+            everything = [row for p in self.projects.values() for row in p.requests.values()]
+            return page(
+                [
+                    row
+                    for row in everything
+                    if (query.get("scope") == "all" or row["author"]["id"] == BOT_ID)
+                    and str(row["source_project_id"]) == query["source_project_id"]
+                    and row["source_branch"] == query["source_branch"]
+                    and row["state"] == query["state"]
+                ]
+            )
+        if len(path) < 2 or path[0] != "projects":
+            return missing
+        named = [(k, p) for k, p in self.projects.items() if k.casefold() == path[1].casefold()]
+        if not named:
+            return missing
+        (key, project), rest = named[0], path[2:]
+        if key != project.path:  # renamed or transferred: ``find_project!`` in GitLab's API
+            if method != "GET":
+                said = "405 Non GET methods are not allowed for moved projects"
+                return 405, {"message": said}, {}
+            there = "/".join(["https://gitlab.example/api/v4/projects", str(project.id), *rest])
+            return 301, {"message": "This resource has been moved"}, {"Location": there}
 
         if not rest:
             return (
@@ -277,7 +303,14 @@ class FakeGitlab:
             level = project.members.get(int(rest[2]))
             return (200, {"state": "active", "access_level": level}, {}) if level else missing
         if rest[:2] == ["repository", "branches"]:
-            return (200, {"name": rest[2]}, {}) if rest[2] in project.branches else missing
+            name = rest[2]
+            if name not in project.branches:
+                return missing
+            bot = ("a" * 40, self.account["name"], self.account["commit_email"])
+            sha, person, email = project.tips.get(name, bot)
+            held = name in project.flagged or any(fnmatch(name, p) for p in project.protected)
+            commit = {"id": sha, "committer_name": person, "committer_email": email}
+            return 200, {"name": name, "protected": held, "commit": commit}, {}
         if rest == ["protected_branches"]:
             return page([{"name": name} for name in project.protected])
         if rest[0] == "pipelines" and rest[2:] == ["jobs"]:

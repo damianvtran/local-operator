@@ -32,16 +32,21 @@ from local_operator.network.sync import SYNC_CHUNK_BYTES
 logger = logging.getLogger(__name__)
 
 THREADS_PER_WORKER = 2
-MAX_QUEUED = 16
-#: Finished jobs kept per worker: those that hold a file until it is read, and the rest. Counted
+MAX_QUEUED = 64
+#: One device may not use up what the others need, so these count per device, over all workers.
+MAX_WAITING_PER_DEVICE = 8
+MAX_UPLOADS_PER_DEVICE = 4
+#: A borrower polls every second, and goes on for half a minute when the link drops. A job nobody
+#: has asked about for this long is ended: its borrower was stopped and could not say so.
+ABANDONED_S = 60.0
+#: Finished jobs kept per device: those that hold a file until it is read, and the rest. Counted
 #: apart, so that many small answers cannot push out a pack somebody is still downloading.
-MAX_DOWNLOADS = 16
+MAX_DOWNLOADS = 8
 MAX_ANSWERS = 256
 FINISHED_TTL_S = 600.0
 JOB_DEADLINE_S = 1800.0
 #: An upload ends when no byte arrives for this long. It holds disk, never a thread.
 UPLOAD_IDLE_S = 60.0
-MAX_UPLOADS_PER_DEVICE = 4
 #: TERM lets git remove its lock and temporary files; the whole cut-off has two seconds.
 KILL_GRACE_S = 0.5
 KILL_WAIT_S = 1.8
@@ -49,6 +54,13 @@ CLOSE_WAIT_S = 1.0
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 _STDERR_TAIL_BYTES = 16 * 1024
 _IDLE_THREAD_S = 30.0
+
+#: Memory and file size for a command that reads a borrower's objects. The second line behind
+#: ``packscan``. ``-d`` counts heap and private mappings on Linux, not mapped packs; macOS does
+#: not enforce it, and there ``GIT_ALLOC_LIMIT`` (``gitexec``) is what holds.
+UNTRUSTED_MEMORY_BYTES = 2 * 1024**3
+_UNTRUSTED_FILE_BLOCKS = 2 * 1024 * 1024  # of 512 bytes
+_LIMITED = 'ulimit -d "$0" 2>/dev/null; ulimit -f "$1" 2>/dev/null; shift; exec "$@"'
 
 
 def forge_root(root: Path) -> Path:
@@ -124,10 +136,15 @@ class ForgeJob:
 
     def check(self) -> None:
         """Stop here if the job was ended or ran out of time."""
+        self._end_if_abandoned()
         if self._killed is not None:
             raise self._killed
         if self._deadline and time.monotonic() > self._deadline:
             raise ForgeRefusal("forge_error", "the operation took too long and was stopped")
+
+    def _end_if_abandoned(self) -> None:
+        if time.monotonic() - self.touched > ABANDONED_S and not self.settled:
+            self._kill(ForgeRefusal("forge_error", "the operation was given up by its device"))
 
     def allow(self, seconds: float) -> None:
         """Time to find out what a command that ran out of it has done. Never revives a kill."""
@@ -147,13 +164,24 @@ class ForgeJob:
         stdin: bytes | Path | None = None,
         stdout: Path | None = None,
         timeout: float = JOB_DEADLINE_S,
+        limited: bool = False,
     ) -> Completed:
         """Run one command in its own process group and wait for it.
 
         Input and output go through files in the job's folder: no pipe can fill up and block,
-        and output of any size stays out of the relay's memory.
+        and output of any size stays out of the relay's memory. ``limited`` caps the command's
+        own memory and the files it writes.
+
+        A relay that is killed outright (SIGKILL) cannot end the command. It then runs on until
+        it is done or its network limits stop it: a parent-death signal would reach git, but not
+        the transport process below it, which is the one that talks to the forge.
         """
         self.check()
+        if limited and os.name != "nt":
+            # Set by a shell that then becomes the command: a ``preexec_fn`` is not safe here,
+            # because the relay has other threads.
+            sizes = (str(UNTRUSTED_MEMORY_BYTES // 1024), str(_UNTRUSTED_FILE_BLOCKS))
+            argv = ["/bin/sh", "-c", _LIMITED, *sizes, *argv]
         self._files += 1
         base = self.dir / f"run-{self._files}"
         out_path = stdout or base.with_suffix(".out")
@@ -213,6 +241,7 @@ class ForgeJob:
                     self._proc = None
                     self._cond.notify_all()
                     return code
+            self._end_if_abandoned()
             now = time.monotonic()
             if force_at is None and (self._killed is not None or now > until):
                 if self._killed is None:
@@ -247,7 +276,6 @@ class ForgeJob:
             raise ForgeRefusal(
                 "too_large", f"this push is over the {limit // (1024 * 1024)} MiB limit"
             )
-        self._jobs.admit_upload(self)
         raise UploadPending(size)
 
     def serve(self, path: Path) -> int:
@@ -264,7 +292,7 @@ class ForgeJob:
             self._kill_event.set()
             if self._proc is not None and self._proc.returncode is None:
                 _signal_group(self._proc.pid, force=False)
-            if self.state == "receiving":  # no thread is there to finish it
+            if self.state in ("waiting", "receiving"):  # no thread is there to finish it
                 self.state = "failed"
                 self.touched = time.monotonic()
                 self._discard()
@@ -306,7 +334,7 @@ class ForgeJob:
         with self._cond:
             view: dict[str, Any] = {
                 "job": self.id,
-                "state": "running" if self.state == "receiving" else self.state,
+                "state": "running" if self.state in ("waiting", "receiving") else self.state,
                 "receiving": self.state == "receiving",
                 "received": self._received,
             }
@@ -354,11 +382,17 @@ class ForgeJob:
                 self.state = "failed"
                 self._discard()
                 return
-            self._upload = self.dir / "upload"
-            self._upload.write_bytes(b"")
-            self._upload_size, self._received, self._fed = size, 0, time.monotonic()
-            self._deadline = 0.0
-            self.state = "receiving"
+            self._upload_size, self._deadline = size, 0.0
+            self.state = "waiting"
+        self._jobs.admit_upload(self)
+
+    def _open_upload(self) -> None:
+        with self._cond:
+            if self.state == "waiting":
+                self._upload = self.dir / "upload"
+                self._upload.write_bytes(b"")
+                self._fed = time.monotonic()
+                self.state = "receiving"
 
     def _discard(self) -> None:
         with self._cond:  # the job's thread and a cancel can both get here
@@ -383,6 +417,7 @@ def _signal_group(pid: int, *, force: bool) -> None:
 class _Lane:
     def __init__(self) -> None:
         self.queue: collections.deque[ForgeJob] = collections.deque()
+        self.running: list[ForgeJob] = []
         self.threads = 0
         self.idle = 0
 
@@ -424,6 +459,14 @@ class ForgeJobs:
                     and job._killed is None
                 ):
                     return {"job": job.id}
+            waiting = sum(
+                job.device_id == device_id and job.state in ("queued", "waiting")
+                for job in self._jobs.values()
+            )
+            if waiting >= MAX_WAITING_PER_DEVICE:
+                raise ForgeRefusal(
+                    "forge_error", "too many operations of this device are waiting; try again soon"
+                )
             lane = self._lanes.setdefault(worker.name, _Lane())
             if len(lane.queue) >= MAX_QUEUED:
                 raise ForgeRefusal(
@@ -445,7 +488,10 @@ class ForgeJobs:
         self._cond.notify_all()
 
     def poll(self, job_id: str, device_id: str) -> dict[str, Any]:
-        return self._find(job_id, device_id)._view()
+        job = self._find(job_id, device_id)
+        if job.state == "waiting":
+            self.admit_upload(job)
+        return job._view()
 
     def chunk_put(self, job_id: str, device_id: str, offset: int, data: bytes) -> dict[str, Any]:
         job = self._find(job_id, device_id)
@@ -460,16 +506,19 @@ class ForgeJobs:
         return {"received": received}
 
     def admit_upload(self, job: ForgeJob) -> None:
-        """Refuse one more unfinished upload than a device may have. Each can hold a full pack."""
+        """Let ``job`` receive its upload, unless its device has as many as it may have.
+
+        Each holds up to a full pack on disk. One more waits, and is asked again at each poll.
+        """
         with self._cond:
-            waiting = sum(
-                other.device_id == job.device_id and other.state == "receiving"
+            open_now = sum(
+                other.device_id == job.device_id
+                and other._upload is not None
+                and other.state not in ("done", "failed")
                 for other in self._jobs.values()
             )
-        if waiting >= MAX_UPLOADS_PER_DEVICE:
-            raise ForgeRefusal(
-                "forge_error", "this device has too many unfinished uploads; let one finish first"
-            )
+            if open_now < MAX_UPLOADS_PER_DEVICE:
+                job._open_upload()
 
     def chunk_get(self, job_id: str, device_id: str, offset: int, limit: int) -> dict[str, Any]:
         job = self._find(job_id, device_id)
@@ -563,11 +612,15 @@ class ForgeJobs:
             return job
 
     def _sweep(self) -> None:
-        """End stalled uploads and drop finished jobs nobody came back for. Holds the lock."""
+        """End stalled uploads and abandoned jobs, and drop finished jobs nobody came back for.
+
+        Holds the lock."""
         now = time.monotonic()
         for job in self._jobs.values():
             if job.state == "receiving" and now - job._fed > UPLOAD_IDLE_S:
                 job._kill(ForgeRefusal("forge_error", "the upload stopped part-way"))
+            elif job.state in ("queued", "waiting"):  # a running one looks for itself
+                job._end_if_abandoned()
         finished = sorted(
             (job for job in self._jobs.values() if job.state in ("done", "failed")),
             key=lambda job: job.touched,
@@ -576,11 +629,19 @@ class ForgeJobs:
         kept: collections.Counter[tuple[str, bool]] = collections.Counter()
         for job in finished:
             holds = job._download is not None
-            kept[job.worker_name, holds] += 1
+            kept[job.device_id, holds] += 1
             limit = MAX_DOWNLOADS if holds else MAX_ANSWERS
-            if now - job.touched > FINISHED_TTL_S or kept[job.worker_name, holds] > limit:
+            if now - job.touched > FINISHED_TTL_S or kept[job.device_id, holds] > limit:
                 del self._jobs[job.id]
                 job._discard()
+
+    def _next(self, lane: _Lane) -> ForgeJob:
+        """The oldest waiting job, of a device with nothing running here if there is one."""
+        busy = {job.device_id for job in lane.running}
+        job = next((job for job in lane.queue if job.device_id not in busy), lane.queue[0])
+        lane.queue.remove(job)
+        lane.running.append(job)
+        return job
 
     def _work(self, lane: _Lane) -> None:
         while True:
@@ -599,10 +660,14 @@ class ForgeJobs:
                         lane.threads -= 1
                         self._cond.notify_all()
                         return
-                    job = lane.queue.popleft()
+                    job = self._next(lane)
                 finally:
                     lane.idle -= 1
-            job._execute()
+            try:
+                job._execute()
+            finally:
+                with self._cond:
+                    lane.running.remove(job)
 
 
 def _is_offset(value: Any) -> bool:

@@ -740,15 +740,6 @@ class PlacementDocument:
         entry.doc_rev += 1
         return entry
 
-    def _is_own_worker(self, key: str) -> bool:
-        from local_operator.network.credentials.forge.errors import ForgeConfigError
-        from local_operator.network.credentials.forge.workers import worker_for_key
-
-        try:
-            return worker_for_key(key, self.root) is not None
-        except ForgeConfigError:
-            return True
-
     def merge(
         self, incoming: dict[str, Any], *, from_device: str, self_device: str = ""
     ) -> list[str]:
@@ -775,6 +766,8 @@ class PlacementDocument:
         * a lower-or-equal ``doc_rev`` for a key we already have is dropped, so a
           replayed frame cannot revert a newer revoke.
         """
+        from local_operator.network.credentials.types import is_forge_key
+
         changed: list[str] = []
         if not from_device or (self_device and from_device == self_device):
             return changed
@@ -808,17 +801,14 @@ class PlacementDocument:
             # owner is only ever written here, by the local owner's own verb.
             if self_device and candidate.owner_device == self_device:
                 continue
-            local = self.entries.get(candidate.key)
+            candidate.lent = is_forge_key(candidate.key)
+            local = self.entries.get(candidate.slot)
             if local is not None and local.owner_device != candidate.owner_device:
-                continue
-            # A worker configured HERE is this device's before its first share writes a row.
-            # Adopting a peer's claim to it would refuse that share as ``not_owner``.
-            if self_device and self._is_own_worker(candidate.key):
                 continue
             if local is not None and candidate.doc_rev <= local.doc_rev:
                 continue
-            self.entries[candidate.key] = candidate
-            changed.append(candidate.key)
+            self.entries[candidate.slot] = candidate
+            changed.append(candidate.slot)
         if changed:
             self.epoch = max(self.epoch, peer_int(incoming.get("epoch")))
         return changed
@@ -832,7 +822,10 @@ class PlacementDocument:
             "epoch": self.epoch,
             "written_by": self.written_by,
             "written_at": time.time(),
-            "credentials": [row.to_json() for _, row in sorted(self.entries.items())],
+            "credentials": [
+                {**row.to_json(), "lent": True} if row.lent else row.to_json()
+                for _, row in sorted(self.entries.items())
+            ],
         }
         _assert_no_material(payload)
         return payload
@@ -862,6 +855,8 @@ class PlacementDocument:
         and the caller's refusal sentence then names the owner as unknown rather
         than serving a credential on a guess.
         """
+        from local_operator.network.credentials.types import is_forge_key
+
         root = _config_root(root)
         path = placement_path(network_id, root)
         document = cls(network_id, root=root, written_by=self_device)
@@ -881,7 +876,8 @@ class PlacementDocument:
             if not isinstance(row, dict) or not row.get("key"):
                 continue
             entry = CredentialPlacementEntry.from_json(row)
-            document.entries[entry.key] = entry
+            entry.lent = row.get("lent") is True and is_forge_key(entry.key)
+            document.entries[entry.slot] = entry
         return document
 
     @classmethod

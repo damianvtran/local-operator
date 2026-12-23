@@ -5,16 +5,21 @@ Every test calls the raw handlers: nothing of ``forge-agent`` stands in front of
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
+import socketserver
+import ssl
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
 
 import pytest
 
+from local_operator.network import wire
 from local_operator.network.credentials.forge import api, gitlab_api, requests
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 from local_operator.network.credentials.forge.workers import ForgeWorker
@@ -49,6 +54,7 @@ class Owner:
         self.root = root
         self.on = True
         self.rechecks = 0
+        self.at_recheck: Any = lambda: None
         self._ids = 0
 
     def call(
@@ -65,6 +71,7 @@ class Owner:
 
         def recheck() -> None:
             self.rechecks += 1
+            self.at_recheck()
             if not self.on:
                 raise ForgeRefusal("access_off", "acme access is off for this device.")
 
@@ -99,6 +106,11 @@ def project(gitlab: FakeGitlab) -> Project:
 @pytest.fixture
 def owner(tmp_path: Path) -> Owner:
     return Owner(tmp_path)
+
+
+def _project_answer(project: Project) -> tuple[int, dict[str, str], bytes]:
+    names = {"id": project.id, "path_with_namespace": project.path}
+    return 200, {}, json.dumps({**names, "default_branch": "main", "archived": False}).encode()
 
 
 def refused(code: str, call: Any, *args: Any, **fields: Any) -> ForgeRefusal:
@@ -166,6 +178,26 @@ def test_the_project_path_and_branch_stay_one_encoded_segment(owner, gitlab, pro
     paths = [seen.path for seen in gitlab.requests]
     assert "/api/v4/projects/acme%2Fteam%2Fapp" in paths
     assert "/api/v4/projects/acme%2Fteam%2Fapp/repository/branches/feature%2Fx" in paths
+
+
+@pytest.mark.parametrize("theirs_is_open", [False, True])
+def test_open_refuses_a_branch_that_is_not_the_bots(theirs_is_open, owner, gitlab, project) -> None:
+    if theirs_is_open:
+        gitlab.add_request(project, author=HUMAN_ID)
+    person = "person@acme.example"
+    # The bot's name with another address is somebody else.
+    for tip in (("b" * 40, "A Person", person), ("b" * 40, "Acme Bot", person)):
+        project.tips["feature/x"] = tip
+        refused("branch_not_ours", owner.call, "open", **OPEN)
+    # Nor does an open request of the bot's prove anything here: that is the push rule's.
+    gitlab.add_request(project)
+    refused("branch_not_ours", owner.call, "open", **OPEN)
+    project.tips["feature/x"] = ("b" * 40, "Acme Bot", "")
+    refused("forge_error", owner.call, "open", **OPEN)
+    assert gitlab.writes == []
+    # The target may be anybody's.
+    project.tips = {"main": ("b" * 40, "A Person", person)}
+    owner.call("open", **OPEN)
 
 
 @pytest.mark.parametrize("missing", ["source", "target"])
@@ -314,12 +346,32 @@ def test_another_organization_is_refused_with_nothing_sent(repo, owner, gitlab, 
 
 
 def test_a_project_that_moved_is_refused(owner, gitlab, project) -> None:
-    # GitLab keeps answering on the old path after a rename or a transfer.
-    project.path = "globex/app"
-    refused("wrong_org", owner.call, "comment", number=1, body="b")
-    project.path = "acme/renamed"
-    refused("wrong_org", owner.call, "comment", number=1, body="b")
+    number = gitlab.add_request(project)
+    for path in ("globex/app", "acme/renamed"):
+        project.path = path
+        for verb in ("check", "comment"):
+            fields = {"number": number, "body": "b"} if verb == "comment" else {}
+            before = len(gitlab.requests)
+            message = refused("wrong_org", owner.call, verb, **fields).message
+            assert REPO in message and "new path" in message
+            assert len(gitlab.requests) == before + 1  # the redirect was not followed
+    # An answer under another name, without a redirect, is no better.
+    body = json.dumps({"id": 1, "path_with_namespace": "globex/app"}).encode()
+    gitlab.canned = [(200, {}, body)]
+    refused("wrong_org", owner.call, "check")
     assert gitlab.writes == []
+
+
+def test_a_project_that_moves_during_the_call_is_refused(owner, gitlab, project) -> None:
+    number = gitlab.add_request(project)
+
+    def move() -> None:
+        project.path = "globex/app"
+
+    owner.at_recheck = move
+    lost = refused("wrong_org", owner.call, "comment", number=number, body="b")
+    assert "outcome" not in lost.params
+    assert project.notes[number] == []
 
 
 def test_case_differences_reach_the_same_project(owner, gitlab, project) -> None:
@@ -470,6 +522,30 @@ def test_a_request_set_to_merge_itself_is_left_alone(verb, fields, owner, gitlab
 # -- the switch -------------------------------------------------------------------------------
 
 
+def test_a_stored_command_is_not_set_off(owner, gitlab, project) -> None:
+    number = gitlab.add_request(project, title="Draft: ours", description="Why\n/approve")
+    for verb, fields in (("ready", {}), ("edit", {"title": "t"})):
+        refused("quick_action", owner.call, verb, number=number, **fields)
+    assert gitlab.writes == []
+    owner.call("edit", number=number, description="Why")
+    owner.call("ready", number=number)
+
+
+def test_the_draft_mark_counts_towards_the_title(owner, gitlab, project) -> None:
+    number = gitlab.add_request(project, title="Draft: ours")
+    long = "x" * 249
+    assert (
+        "at most 248 "
+        in refused("forge_error", owner.call, "open", **{**OPEN, "title": long}, draft=True).message
+    )
+    refused("forge_error", owner.call, "edit", number=number, title=long)
+    assert gitlab.writes == []
+    owner.call("edit", number=number, title=long[1:])
+    owner.call("open", **{**OPEN, "title": "x" * 255})
+    owner.call("open", **{**OPEN, "title": "Draft: " + long[1:]}, draft=True)
+    assert [len(seen.body["title"]) for seen in gitlab.writes] == [255, 255, 255]
+
+
 def test_the_switch_is_read_again_just_before_each_write(owner, gitlab, project) -> None:
     number = gitlab.add_request(project, title="Draft: ours")
     thread = gitlab.add_note(project, number, "Why?")
@@ -519,12 +595,66 @@ def test_a_lost_answer_and_a_retry_make_one_write(owner, gitlab, project, tmp_pa
     for verb, fields in _creating(gitlab, project):
         before = len(gitlab.writes)
         gitlab.drop_after_write = 1
-        refused("forge_error", owner.call, verb, request_id=f"{verb}-request", **fields)
+        lost = refused("forge_error", owner.call, verb, request_id=f"{verb}-request", **fields)
+        assert lost.params == {"outcome": "unknown"}
+        assert (
+            "may have been posted" in lost.message and "same command again is safe" in lost.message
+        )
+        number = f"/{fields['number']}" if "number" in fields else ""
+        assert f"https://gitlab.example/{REPO}/-/merge_requests{number}. " in lost.message
         found = Owner(tmp_path).call(verb, request_id=f"{verb}-request", **fields)
         assert len(gitlab.writes) == before + 1
         newest = max(note["id"] for notes in project.notes.values() for note in notes)
         assert found.get("note", newest) == newest
         assert found["number"] == (2 if verb == "open" else 1)
+
+
+@pytest.mark.parametrize("status", [500, 502, 504, 408])
+def test_a_gateway_that_gave_up_leaves_the_write_unknown(status, owner, gitlab, project) -> None:
+    number = gitlab.add_request(project, title="Draft: ours")
+    for verb, fields, done in (
+        ("comment", {"body": "b"}, "posted"),
+        ("edit", {"title": "t"}, "saved"),
+        ("ready", {}, "saved"),
+    ):
+
+        def fail() -> None:
+            gitlab.canned = [(status, {}, b"")]
+
+        owner.at_recheck = fail
+        lost = refused("forge_error", owner.call, verb, number=number, **fields)
+        assert lost.params == {"outcome": "unknown"} and f"been {done}: " in lost.message
+        gitlab.canned, owner.at_recheck = [], lambda: None
+
+
+def test_a_retry_that_cannot_look_is_still_unknown(owner, gitlab, project) -> None:
+    number = gitlab.add_request(project)
+    comment = {"request_id": "one-request", "number": number, "body": "Hello"}
+    gitlab.drop_after_write = 1
+    refused("forge_error", owner.call, "comment", **comment)
+    gitlab.canned = [_project_answer(project), (503, {}, b"")]
+    lost = refused("forge_error", owner.call, "comment", **comment)
+    assert lost.params == {"outcome": "unknown"}
+    assert owner.call("comment", **comment)["note"]
+    assert len(gitlab.writes) == 1
+
+
+def test_a_result_that_cannot_be_recorded_is_still_given(
+    owner, gitlab, project, monkeypatch
+) -> None:
+    number = gitlab.add_request(project)
+    save, comment = requests.ReplayStore._save, {"number": number, "body": "Hello"}
+
+    def full(self: Any, path: Path, record: dict[str, Any]) -> None:
+        if record["state"] == "done":
+            raise OSError("no space left")
+        save(self, path, record)
+
+    monkeypatch.setattr(requests.ReplayStore, "_save", full)
+    first = owner.call("comment", request_id="one-request", **comment)
+    monkeypatch.setattr(requests.ReplayStore, "_save", save)
+    assert owner.call("comment", request_id="one-request", **comment) == first
+    assert len(gitlab.writes) == 1
 
 
 def test_a_lost_answer_is_not_resent_until_the_forge_has_settled(
@@ -536,7 +666,9 @@ def test_a_lost_answer_is_not_resent_until_the_forge_has_settled(
     gitlab.drop_after_write = 1
     refused("forge_error", owner.call, "comment", **comment)
     project.notes[number].clear()  # the forge gave up on it after all
-    refused("forge_error", owner.call, "comment", **comment)
+    lost = refused("forge_error", owner.call, "comment", **comment)
+    assert "two minutes" in lost.message and lost.params == {"outcome": "unknown"}
+    assert f"/-/merge_requests/{number}. " in lost.message
     assert len(gitlab.writes) == 1
     later = time.time() + requests.SETTLE_S + 1
     monkeypatch.setattr(requests.time, "time", lambda: later)
@@ -615,7 +747,7 @@ def test_one_device_cannot_push_out_anothers_records(
 
 def test_a_redirect_is_not_followed(owner, gitlab, project) -> None:
     gitlab.canned = [(302, {"Location": f"http://127.0.0.1:{gitlab.port}/steal"}, b"")]
-    refused("forge_error", owner.call, "check")
+    refused("wrong_org", owner.call, "check")
     assert len(gitlab.requests) == 1
 
 
@@ -628,6 +760,33 @@ def test_forge_errors_become_one_short_safe_line(owner, gitlab, project) -> None
     assert TOKEN not in str(refused("forge_error", owner.call, "check"))
     gitlab.canned = [(502, {}, b"<html>internal-proxy-7</html>")]
     assert "internal-proxy" not in str(refused("forge_error", owner.call, "check"))
+
+
+def test_an_unreadable_next_page_is_not_the_last_one(gitlab, project, tmp_path) -> None:
+    for header in ("two", "-1", "1", "1.5"):
+        gitlab.canned = [_project_answer(project), (200, {"X-Next-Page": header}, b"[]")]
+        with pytest.raises(ForgeRefusal):
+            gitlab_api.GitlabFacts().repository(WORKER, REPO, root=tmp_path)
+
+
+def test_no_single_item_outgrows_a_mesh_record(owner, gitlab, project) -> None:
+    number = gitlab.add_request(project, author=HUMAN_ID)
+    huge = "\U0001f600" * 2_000_000
+    project.commits = [{"id": "c1", "title": huge, "author_name": huge, "author_email": huge}]
+    project.pipelines = [{"id": 1, "ref": huge, "status": {"deep": huge}}]
+    project.diffs = [{"old_path": huge, "new_path": huge, "diff": huge}]
+    gitlab.add_note(project, number, "x")
+    note = project.notes[number][0]
+    note.update(body=huge, position={"new_path": huge}, author={"username": huge})
+    project.requests[number].update(title=huge, description=huge, web_url=huge)
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(api, "MAX_JSON_BYTES", 2**30)
+    try:
+        for verb in ("request", "commits", "pipelines", "diff", "discussions"):
+            size = len(json.dumps(owner.call(verb, number=number)))
+            assert size < wire.MAX_RECORD_BYTES // 4, verb
+    finally:
+        monkey.undo()
 
 
 def test_a_huge_answer_is_cut_off(owner, gitlab, project, monkeypatch) -> None:
@@ -669,12 +828,12 @@ def test_a_large_diff_is_cut_and_says_so(owner, gitlab, project, monkeypatch) ->
     assert len(item["diff"]) == 1000 and item["diff_cut"] is True
 
 
-def test_production_checks_the_forges_certificate(owner, monkeypatch, tmp_path) -> None:
-    """A real TLS server with a certificate nobody signed gets no request at all."""
-    import datetime
-    import socketserver
-    import ssl
+@contextmanager
+def _tls_server(folder: Path, on_connect: Any = lambda: None) -> Iterator[tuple[str, list[bytes]]]:
+    """A server for ``localhost`` that signs for itself; yields its address and what it was sent.
 
+    ``on_connect`` runs once TCP is up and before the TLS handshake is answered.
+    """
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -692,9 +851,11 @@ def test_production_checks_the_forges_certificate(owner, monkeypatch, tmp_path) 
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
         .sign(key, hashes.SHA256())
     )
-    pem = tmp_path / "server.pem"
+    pem = folder / "server.pem"
     pem.write_bytes(
         key.private_bytes(
             serialization.Encoding.PEM,
@@ -709,23 +870,63 @@ def test_production_checks_the_forges_certificate(owner, monkeypatch, tmp_path) 
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
+            on_connect()
             try:
-                received.append(context.wrap_socket(self.request, server_side=True).recv(4096))
+                with context.wrap_socket(self.request, server_side=True) as stream:
+                    received.append(stream.recv(4096))
+                    if received[-1]:
+                        while b"}" not in received[-1]:  # the body may come on its own
+                            received[-1] += stream.recv(4096)
+                        stream.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
             except OSError:
-                pass  # the client hung up on the certificate, which is the point
+                pass  # the client hung up
 
-    monkeypatch.setattr(access, "retrieve_secret", lambda name, root=None: TOKEN.encode())
+    # Closing the server waits for its handlers, so ``received`` is complete afterwards.
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         try:
-            host = f"localhost:{server.server_address[1]}"
-            local = ForgeWorker(**{**vars(WORKER), "host": host})
-            refused("forge_error", owner.call, "check", worker=local)
+            yield f"localhost:{server.server_address[1]}", received
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_production_checks_the_forges_certificate(owner, monkeypatch, tmp_path) -> None:
+    """A real TLS server with a certificate nobody signed gets no request at all."""
+    monkeypatch.setattr(access, "retrieve_secret", lambda name, root=None: TOKEN.encode())
+    with _tls_server(tmp_path) as (host, received):
+        local = ForgeWorker(**{**vars(WORKER), "host": host})
+        refused("forge_error", owner.call, "check", worker=local)
     assert b"".join(received) == b""
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_a_cut_during_the_handshake_stops_the_write(cut, monkeypatch, tmp_path) -> None:
+    """The switch goes off after TCP is up; TLS then finishes, and nothing follows it."""
+    switch, asked = {"on": True}, []
+
+    def recheck() -> None:
+        asked.append(switch["on"])
+        if not switch["on"]:
+            raise ForgeRefusal("access_off", "acme access is off for this device.")
+
+    with _tls_server(tmp_path, lambda: switch.update(on=not cut)) as (host, received):
+        monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "server.pem"))
+        http = api.ForgeHttp(
+            ForgeWorker(**{**vars(WORKER), "host": host}),
+            prefix="/api/v4",
+            headers=lambda token: {"PRIVATE-TOKEN": token},
+            read_token=lambda: TOKEN,
+            before_write=recheck,
+        )
+        if cut:
+            stopped = refused("access_off", http.write, "POST", "x", body={"body": "b"})
+            assert "outcome" not in stopped.params
+        else:
+            assert http.write("POST", "x", body={"body": "b"}) == {}
+    assert asked == [True, not cut]
+    assert (b"".join(received) == b"") is cut
 
 
 # -- the credential -------------------------------------------------------------------------------
@@ -753,6 +954,24 @@ def test_the_credential_appears_only_in_the_forges_auth_header(
         assert not any(marker in text for text in said)
 
 
+def test_a_forge_that_repeats_the_credential_is_not_quoted(
+    owner, gitlab, project, monkeypatch
+) -> None:
+    number = gitlab.add_request(project, author=HUMAN_ID, description=f"use {TOKEN}")
+    log = b"x" * 700 + TOKEN.encode() + b"y" * 700
+    project.jobs, project.logs = [{"id": 9, "name": TOKEN}], {9: log}
+    assert owner.call("request", number=number)["description"] == "use " + "*" * len(TOKEN)
+    assert TOKEN not in repr(owner.call("job_log", job=9))
+    # Read in pieces that cut it in two, the pieces do not give it away either.
+    monkeypatch.setattr(api, "REPLY_TEXT_BYTES", 701 + len(TOKEN) // 2)
+    parts = [owner.call("job_log", job=9, offset=at)["text"] for at in (0, api.REPLY_TEXT_BYTES)]
+    assert "".join(parts) == "x" * 700 + "*" * len(TOKEN) + "y" * 700
+    # However the bytes arrive.
+    for size in (1, 3, len(TOKEN), 64):
+        chunks = iter([log[at : at + size] for at in range(0, len(log), size)])
+        assert b"".join(api._without(TOKEN.encode(), chunks)) == "".join(parts).encode()
+
+
 # -- what the push rules read --------------------------------------------------------------------
 
 
@@ -771,6 +990,33 @@ def test_facts_for_the_push_rules(gitlab, project, tmp_path) -> None:
     assert facts.open_requests(WORKER, REPO, "feature/other", root=tmp_path) == []
     who = facts.identity(WORKER, root=tmp_path)
     assert (who.name, who.email) == ("Acme Bot", "acme-bot@gitlab.example")
+
+
+def test_a_branch_the_forge_calls_protected_is_protected(gitlab, project, tmp_path) -> None:
+    def protected(*branches: str) -> tuple[str, ...]:
+        source = gitlab_api.GitlabFacts()
+        return source.repository(WORKER, REPO, root=tmp_path, branches=branches).protected
+
+    project.protected = ["main"]
+    assert protected("feature/x", "feature/new") == ("main",)
+    project.flagged = {"feature/x"}
+    assert protected("feature/x", "feature/new") == ("main", "feature/x")
+    # Without that answer nothing is pushed.
+    for answer in ((500, {}, b""), (403, {}, b"{}"), (200, {}, b'{"name": "feature/x"}')):
+        gitlab.canned = [_project_answer(project), answer]
+        with pytest.raises(ForgeRefusal):
+            protected("feature/x")
+    assert gitlab.canned == []
+
+
+def test_a_request_into_another_project_can_hold_a_push(gitlab, project, tmp_path) -> None:
+    parent = gitlab.add_project("elsewhere/app")
+    into = {"source_project_id": project.id, "merge_when_pipeline_succeeds": True}
+    gitlab.add_request(parent, author=HUMAN_ID, **into)
+    gitlab.add_request(parent, **{**into, "merge_when_pipeline_succeeds": False})
+    rows = gitlab_api.GitlabFacts().open_requests(WORKER, REPO, "feature/x", root=tmp_path)
+    # The bot's own one there does not make the branch the bot's here.
+    assert sorted((row.by_bot, row.auto_merge) for row in rows) == [(False, False), (False, True)]
 
 
 def test_facts_are_complete_or_refused(gitlab, project, tmp_path) -> None:

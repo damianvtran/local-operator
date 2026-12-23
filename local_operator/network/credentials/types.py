@@ -245,6 +245,21 @@ def forge_name_from_key(key: str) -> str:
     return key[len(FORGE_KEY_PREFIX) :]
 
 
+def lent_forge_key(key: str, owner_device: str) -> str:
+    """Where a borrower keeps ANOTHER device's row for ``key``.
+
+    Worker names are chosen on each lending device, so two devices can use the same one. By
+    name alone the first to send a row would shut the other out.
+    """
+    return f"{key}@{owner_device}"
+
+
+def split_lent_forge_key(key: str) -> tuple[str, str]:
+    """``(key as its owner knows it, owner device)``; the device is ``""`` for an own key."""
+    own, _, device = key.partition("@")
+    return own, device
+
+
 def is_device_scoped_key(key: str) -> bool:
     """Whether ``key`` can only be shared with a whole device, never with one session.
 
@@ -1101,6 +1116,14 @@ class CredentialPlacementEntry:
     holders: list[Holder] = dataclasses.field(default_factory=list)
     declared_at: float = 0.0
     doc_rev: int = 1
+    #: A forge row that came from the device it belongs to (:func:`lent_forge_key`). Local to
+    #: this device's file, so it is in neither ``to_json`` nor the digest both ends compare.
+    lent: bool = False
+
+    @property
+    def slot(self) -> str:
+        """The key this row is kept under in a placement document."""
+        return lent_forge_key(self.key, self.owner_device) if self.lent else self.key
 
     def holder(self, device: str) -> Holder | None:
         for row in self.holders:

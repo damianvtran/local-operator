@@ -4,6 +4,10 @@ Holds no credential and enforces nothing. It gives a session's shell the git set
 send one owner's repositories to :mod:`remote_helper`, the bot's name and email for commits in
 those repositories, and it carries one operation at a time to the owner device.
 
+A lending device decides which repositories come to it, what a fetch from them contains and whose
+name commits carry. So only a device that may PROMPT sessions here is listened to
+(:func:`may_lend`): it can direct the work on this device already.
+
 Two small public files are kept per worker (its public view, its commit identity). They are not
 a permission: the owner re-reads the switch for every frame, whatever is written here.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
@@ -26,10 +31,16 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.network.credentials.forge.errors import REFUSAL_CODES, ForgeRefusal
+from local_operator.network.credentials.forge.workers import (
+    _is_within,
+    load_workers,
+    normal_host,
+)
 from local_operator.network.credentials.types import (
     FORGE_KINDS,
     forge_name_from_key,
     is_forge_key,
+    split_lent_forge_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,10 +56,10 @@ REFRESH_AFTER_S = 24 * 3600.0
 RETRY_AFTER_S = 120.0
 #: How long an operation that already started keeps trying through a dropped link.
 RECONNECT_S = 30.0
+CANCEL_BUDGET_S = 5.0
 
 #: A worker's name, as ``workers`` accepts it.
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
 _OWNER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 
 #: The device whose bot ``forge-agent push`` was told to use, for the remote helper git starts.
@@ -140,7 +151,12 @@ def forward(client: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
     ):
         return ForgeRefusal("forge_error", "the request is malformed").to_detail()
     owner = client.owner_of(key) if client is not None else ""
-    if client is None or not owner or owner == client.self_device:
+    if (
+        client is None
+        or not owner
+        or owner == client.self_device
+        or not may_lend(client.placement.root, client.network_id, owner)
+    ):
         return ForgeRefusal("access_off", "no device lends this bot to this one").to_detail()
     label = client.owner_label(key)
     reply = client._ask_owner_directly(
@@ -151,7 +167,7 @@ def forward(client: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
             "kind": kind,
             "network_id": client.network_id,
             "from_device": client.self_device,
-            "key": key,
+            "key": split_lent_forge_key(key)[0],
         },
     )
     detail = reply.get("detail") if isinstance(reply, dict) else None
@@ -199,8 +215,8 @@ def run_job(
 
     Every frame here may be sent twice. The request id makes a repeated start return the first
     job, and chunks name their offset, so a reply lost on the way costs a retry and nothing more.
-    When the owner goes silent after a verb that ``writes`` was under way, the refusal says that
-    the result is unknown.
+    From the frame that can set off a verb that ``writes`` (the last chunk, or the start when there
+    is no upload), a missing answer means that the result is unknown, never that it was refused.
     """
     from local_operator.network.sync import SYNC_CHUNK_BYTES
 
@@ -212,39 +228,32 @@ def run_job(
             now = time.monotonic()
             left = until - now if until is not None else ASK_TIMEOUT_S
             if left <= 0:
+                state["lost"] = True
                 raise ForgeRefusal("mac_offline", "the owner device took too long to answer")
             try:
                 return ask(key, kind, body, root=root, timeout=min(left, ASK_TIMEOUT_S))
             except ForgeRefusal as exc:
+                state["lost"] = state["lost"] or exc.code == "mac_offline"
                 if exc.code != "mac_offline" or until is not None:
                     raise
                 lost_at = lost_at if lost_at is not None else now
                 # A start that never got through has nothing to save: say so right away.
-                if kind == "forge_start" and "job" not in state or now - lost_at > RECONNECT_S:
+                if kind == "forge_start" or now - lost_at > RECONNECT_S:
                     raise
             time.sleep(1.0)
 
-    state: dict[str, Any] = {}
+    #: ``lost``: a frame went unanswered. ``begun``: the owner has all it needs to do the work.
+    state = {"lost": False, "begun": False}
     job = ""
-    finished = False
+    finished = last = False
     try:
         start = {"verb": verb, "fields": dict(fields), "request_id": request_id or new_request_id()}
+        sent = last = upload is None
         job = str(send("forge_start", **start).get("job") or "")
-        state["job"] = job
-        sent = upload is None
+        state["begun"] = sent
         pause = 0.02
         while True:
-            try:
-                view = send("forge_poll", job=job)
-            except ForgeRefusal as exc:
-                if not writes or not sent:
-                    raise
-                raise ForgeRefusal(
-                    exc.code,
-                    f"{exc.message} The owner device had started, so it is unknown whether this "
-                    "was done.",
-                    **{**exc.params, "outcome": "unknown"},
-                ) from None
+            view = send("forge_poll", job=job)
             if view.get("state") == "failed":
                 finished = True
                 raise _refusal_of(view.get("error"))
@@ -253,12 +262,15 @@ def run_job(
             if not sent and view.get("receiving"):
                 assert upload is not None
                 with open(upload, "rb") as handle:
-                    offset = 0
+                    offset, size = 0, os.fstat(handle.fileno()).st_size
                     while chunk := handle.read(SYNC_CHUNK_BYTES):
+                        if offset + len(chunk) >= size:
+                            last, state["lost"] = True, False
                         data = base64.b64encode(chunk).decode("ascii")
                         send("forge_chunk_put", job=job, offset=offset, data=data)
                         offset += len(chunk)
-                sent, pause = True, 0.02
+                sent = state["begun"] = True
+                pause = 0.02
                 continue
             time.sleep(pause)
             pause = min(pause * 1.5, 1.0)
@@ -278,11 +290,32 @@ def run_job(
         else:
             finished = True
         return result
+    except ForgeRefusal as exc:
+        if not writes or finished or not (state["begun"] or last and state["lost"]):
+            raise
+        raise ForgeRefusal(
+            exc.code,
+            f"{exc.message} The owner device may have started, so it is unknown whether this was "
+            "done.",
+            **{**exc.params, "outcome": "unknown"},
+        ) from None
     finally:
         if job and not finished:
-            # Stops a running job, or frees the finished one's files on the owner.
-            with contextlib.suppress(ForgeRefusal):
-                ask(key, "forge_cancel", {"job": job}, root=root, timeout=5.0)
+            # Stops a running job, or frees the finished one's files on the owner. If it does not
+            # get through, the owner ends the job itself once nobody asks about it.
+            _cancel(key, job, root)
+
+
+def _cancel(key: str, job: str, root: Path | None) -> None:
+    until = time.monotonic() + CANCEL_BUDGET_S
+    while (left := until - time.monotonic()) > 0:
+        try:
+            ask(key, "forge_cancel", {"job": job}, root=root, timeout=left)
+            return
+        except ForgeRefusal as exc:
+            if exc.code != "mac_offline":
+                return
+        time.sleep(0.5)
 
 
 def new_request_id() -> str:
@@ -308,12 +341,36 @@ def _printable(text: Any) -> str:
 # -- which workers this device is lent ---------------------------------------
 
 
-def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dict[str, Any]]:
+def may_lend(root: Path | None, network_id: str, device: str) -> bool:
+    """Whether ``device`` may decide where git goes here: it may already prompt sessions here.
+
+    Read each time from THIS device's own membership record, the one the relay checks a prompt
+    against. Whatever the other device says about its rights does not count.
+    """
+    from local_operator.network.credentials.sync import _network_record
+
+    try:
+        record = _network_record(root, network_id)
+        if record is None or record.trust != "active" or not device:
+            return False
+        member = record.member(device)
+        return member is not None and member.active and member.has("prompt")
+    except Exception:  # noqa: BLE001 — a right that cannot be read is not there
+        logger.debug("forge: the rights of a lending device could not be read", exc_info=True)
+        return False
+
+
+def known_workers(
+    root: Path | None = None, *, refresh: bool = True, every: bool = False
+) -> list[dict[str, Any]]:
     """The public view of every worker another device lends, or used to lend, to this one.
 
     A worker whose switch is off STAYS here once it was seen: its repositories must go on
     being sent to the owner and be answered ``access_off``. Dropping it would hand them back to
     whatever personal login this device has.
+
+    Where several devices cover the same repositories only the one git uses is returned, unless
+    ``every``: ``forge-agent --device`` lets a person name another of them.
     """
     from local_operator.network import identity
     from local_operator.network.credentials.placement import (
@@ -329,23 +386,31 @@ def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dic
     if me is None or placement is None:
         return []
     # The keys were written by other devices, and each one names files here.
-    keys = [
-        key
-        for key in sorted(placement.entries)
-        if is_forge_key(key) and _NAME.fullmatch(forge_name_from_key(key))
-    ]
+    keys = []
+    for key, entry in sorted(placement.entries.items()):
+        own, device = split_lent_forge_key(key)
+        if (
+            entry.lent
+            and _NAME.fullmatch(forge_name_from_key(own))
+            and may_lend(root, placement.network_id, device)
+        ):
+            keys.append(key)
     if not keys:
         return []
     until = time.monotonic() + SETUP_BUDGET_S
-    found = []
+    own = _own_workers(root)
+    views, on = {}, set()
     for key in keys:
-        if placement.owner_of(key) == me.device_id:
-            continue  # sessions on the owner device use its own tools
         view = _read_view(root, key)
-        if refresh and placement.is_holder(key, me.device_id):
-            if view is None or not view.get("identity"):
+        if placement.is_holder(key, me.device_id):
+            on.add(key)
+            if view is None:
+                # The row says where this worker works, so git is sent there from the first
+                # command on, whether or not its device can be asked for the rest now.
+                view = _view_of_row(root, key, placement.entries[key].identity_label)
+            if refresh and (view is None or not view.get("identity")):
                 view = _refresh_view(root, key, until) or view
-            elif _age(view) > REFRESH_AFTER_S:
+            elif refresh and view is not None and _age(view) > REFRESH_AFTER_S:
                 # What is here still works, so a command does not wait for the new copy.
                 threading.Thread(
                     target=_refresh_view,
@@ -353,11 +418,71 @@ def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dic
                     name="forge-view",
                     daemon=True,
                 ).start()
-        if view is not None:
+        if view is not None and not any(_overlap(view, mine) for mine in own):
             entry = placement.entries[key]
             name = _printable(entry.owner_device_name) or entry.owner_device
-            found.append({**view, "key": key, "device_id": entry.owner_device, "device": name})
-    return found
+            views[key] = {**view, "key": key, "device_id": entry.owner_device, "device": name}
+    return list(views.values()) if every else _settle_routes(root, views, on)
+
+
+def _view_of_row(root: Path, key: str, label: str) -> dict[str, Any] | None:
+    """A first view from the placement row, whose label is ``host/owner``. Kept on disk, so
+    that the route stays when the switch goes off before anybody could be asked."""
+    host, _, owner = label.partition("/")
+    view = _checked_view({"host": host, "owner": owner, "at": 0})
+    if view is None:
+        logger.warning("forge: the row of %s does not say where it works", key)
+        return None
+    with contextlib.suppress(OSError):
+        _write(_view_path(root, key), json.dumps(view, sort_keys=True))
+    return view
+
+
+def _own_workers(root: Path) -> list[dict[str, Any]]:
+    """Workers configured here: sessions on their own device use its own tools."""
+    try:
+        return [{"host": one.host, "owner": one.owner} for one in load_workers(root).values()]
+    except ForgeRefusal:
+        return []
+
+
+def _overlap(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    return one["host"] == other["host"] and (
+        _is_within(one["owner"], other["owner"]) or _is_within(other["owner"], one["owner"])
+    )
+
+
+def _settle_routes(root: Path, views: dict[str, Any], on: set[str]) -> list[dict[str, Any]]:
+    """The views that apply when several cover the same repositories: whoever was first stays.
+
+    The choice is written down, so a later device cannot take over a route by its name or by
+    claiming a subgroup of it. A route moves only when its device is gone, may no longer lend,
+    or has switched this device off while another one is on.
+    """
+    path = node_dir(root) / "routes.json"
+    try:
+        before = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        before = []
+    pins = [tuple(row) for row in before if isinstance(row, list)] if before else []
+    order = {pin: at for at, pin in enumerate(pins)}
+
+    def rank(key: str) -> tuple[bool, int, str]:
+        pin = (key, views[key]["host"], views[key]["owner"])
+        return key not in on, order.get(pin, len(order)), key
+
+    chosen: list[dict[str, Any]] = []
+    for key in sorted(views, key=rank):
+        view = views[key]
+        if any(_overlap(view, other) for other in chosen):
+            logger.info("forge: %s is not used, another device already covers its owner", key)
+        else:
+            chosen.append(view)
+    after = [[view["key"], view["host"], view["owner"]] for view in chosen]
+    if after != before:
+        with contextlib.suppress(OSError):
+            _write(path, json.dumps(after))
+    return chosen
 
 
 def _age(view: Mapping[str, Any]) -> float:
@@ -366,8 +491,15 @@ def _age(view: Mapping[str, Any]) -> float:
     return age if age >= 0 else REFRESH_AFTER_S + 1
 
 
+def _file(root: Path, key: str, suffix: str) -> Path:
+    """This worker's file here. The device id is hashed: it is another device's text."""
+    own, device = split_lent_forge_key(key)
+    mark = hashlib.sha256(device.encode()).hexdigest()[:16]
+    return node_dir(root) / f"{forge_name_from_key(own)}-{mark}{suffix}"
+
+
 def _view_path(root: Path, key: str) -> Path:
-    return node_dir(root) / f"{forge_name_from_key(key)}.json"
+    return _file(root, key, ".json")
 
 
 def _read_view(root: Path, key: str) -> dict[str, Any] | None:
@@ -382,11 +514,12 @@ def _checked_view(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     host, owner = raw.get("host"), raw.get("owner")
-    if not (isinstance(host, str) and _HOST.fullmatch(host)):
+    host = normal_host(host) if isinstance(host, str) else ""
+    if not host:
         return None
     if not (isinstance(owner, str) and _OWNER.fullmatch(owner)):
         return None
-    view = dict(raw)
+    view = {**raw, "host": host}
     person = raw.get("identity")
     if not (
         isinstance(person, dict)
@@ -400,20 +533,26 @@ def _checked_view(raw: Any) -> dict[str, Any] | None:
 
 
 def _refresh_view(root: Path, key: str, until: float) -> dict[str, Any] | None:
-    now = time.monotonic()
     slot = (str(root), key)
-    # One caller asks; others go on with what is known. A device that is asleep must not cost
-    # every command the full wait.
-    if now >= until or now < _retry_at.get(slot, 0.0) or not _setup_lock.acquire(blocking=False):
+    # A device that is asleep must not cost every command the full wait.
+    if time.monotonic() < _retry_at.get(slot, 0.0):
+        return None
+    # One caller asks and the others wait for its answer: commits need the bot's name too.
+    if not _setup_lock.acquire(timeout=max(0.0, until - time.monotonic())):
         return None
     try:
+        now = time.monotonic()
+        known = _read_view(root, key) or {}
+        if known.get("identity") and _age(known) <= REFRESH_AFTER_S:
+            return known
+        if now >= until or now < _retry_at.get(slot, 0.0):
+            return None
         reply = ask(key, "forge_describe", root=root, timeout=until - now)
         views = reply.get("workers")
         view = _checked_view(views[0]) if isinstance(views, list) and views else None
         if view is None:
             raise ForgeRefusal("forge_error", "the owner device described no worker")
         view["at"] = time.time()
-        known = _read_view(root, key) or {}
         view["identity"] = known.get("identity")  # kept if the next question goes unanswered
         try:
             left = max(until - time.monotonic(), 0.1)
@@ -466,8 +605,13 @@ def session_env(base: Mapping[str, str], *, root: Path | None = None) -> dict[st
         entries = [entry for view in reversed(workers) for entry in _git_entries(root, view)]
         # Unknown transports are refused inside submodules unless allowed by name.
         entries.append((f"protocol.{TRANSPORT}.allow", "always"))
-        path = os.pathsep.join(part for part in (str(_launchers(root)), base.get("PATH")) if part)
-        return {**append_git_config(base, entries), "PATH": path}
+        env = append_git_config(base, entries)
+        try:
+            launchers = str(_launchers(root))
+        except OSError as exc:  # git then stops at the missing helper; it must not go direct
+            logger.warning("forge: the git helper could not be stored (%s)", type(exc).__name__)
+            return env
+        return {**env, "PATH": os.pathsep.join(p for p in (launchers, base.get("PATH")) if p)}
     except Exception as exc:  # noqa: BLE001 — a command must not fail because of this
         logger.warning("forge: session git settings are unavailable (%s)", type(exc).__name__)
         return {}
@@ -492,23 +636,41 @@ def append_git_config(base: Mapping[str, str], entries: list[tuple[str, str]]) -
     return {**env, "GIT_CONFIG_COUNT": str(len(kept) + len(entries))}
 
 
+def _spellings(view: Mapping[str, Any]) -> list[str]:
+    """The owner in the ways people write it. Git compares it with case, forges do not."""
+    owner = str(view["owner"])
+    low = owner.lower()
+    return list(dict.fromkeys([owner, low, low[:1].upper() + low[1:], low.upper()]))
+
+
 def _prefixes(view: Mapping[str, Any]) -> Iterator[str]:
-    host, owner = view["host"], view["owner"]
-    name = host.partition(":")[0]
-    yield f"https://{host}/{owner}/"
-    yield f"git@{name}:{owner}/"
-    yield f"ssh://git@{name}/{owner}/"
+    host = str(view["host"])
+    name, _, port = host.partition(":")
+    for owner in _spellings(view):
+        yield f"https://{host}/{owner}/"
+        if not port:
+            yield f"https://{host}:443/{owner}/"
+            yield f"http://{host}/{owner}/"
+        for user in ("git@", ""):
+            yield f"{user}{name}:{owner}/"
+            yield f"{user}{name}:/{owner}/"
+            yield f"ssh://{user}{name}/{owner}/"
+            yield f"ssh://{user}{name}:22/{owner}/"
 
 
 def _git_entries(root: Path, view: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
     base = f"url.{TRANSPORT}::https://{view['host']}/{view['owner']}/"
     person = view.get("identity")
-    include = node_dir(root) / f"{forge_name_from_key(view['key'])}.gitconfig"
+    include = _file(root, view["key"], ".gitconfig")
     if person:
-        _write(
-            include,
-            f"[user]\n\tname = {_quoted(person['name'])}\n\temail = {_quoted(person['email'])}\n",
-        )
+        try:
+            _write(
+                include,
+                f"[user]\n\tname = {_quoted(person['name'])}\n"
+                f"\temail = {_quoted(person['email'])}\n",
+            )
+        except OSError as exc:  # the routes below matter more than the name
+            logger.warning("forge: the bot's name could not be stored (%s)", type(exc).__name__)
     for prefix in _prefixes(view):
         yield f"{base}.insteadOf", prefix
         # A person's own ``pushInsteadOf`` for the host would otherwise win for pushes.
@@ -517,6 +679,14 @@ def _git_entries(root: Path, view: Mapping[str, Any]) -> Iterator[tuple[str, str
             # At command scope this beats the repository's own user.email; the same include in
             # a config file does not.
             yield f"includeIf.hasconfig:remote.*.url:{prefix}**.path", str(include)
+    # ``insteadOf`` compares text, so ``https://user@host/`` gets past it, and so does a host in
+    # another case. Git matches these settings by the parts of the URL instead. They make the
+    # connection fail before anything is sent; the first one's text is what git prints.
+    for owner in _spellings(view):
+        block = f"http.https://{view['host']}/{owner}"
+        plain = f"https://{view['host']}/{view['owner']}/"
+        yield f"{block}.sslCAInfo", f"/lop: a lent bot works here, write the address as {plain}"
+        yield f"{block}.pinnedPubkey", "sha256//blocked"
 
 
 def _quoted(value: str) -> str:
@@ -549,11 +719,13 @@ def _launchers(root: Path) -> Path:
 
 def worker_for_url(host: str, path: str, root: Path | None = None) -> dict[str, Any] | None:
     """The known worker whose owner covers ``path`` on ``host``. Reads files only."""
-    found = [
-        view
-        for view in known_workers(root, refresh=False)
-        if view["host"] == host.lower() and path.lower().startswith(f"{view['owner'].lower()}/")
-    ]
+    host = normal_host(host)
     chosen = os.environ.get(DEVICE_ENV)
-    found.sort(key=lambda view: view.get("device_id") != chosen)
-    return found[0] if found else None
+    views = known_workers(root, refresh=False)
+    if chosen:
+        named = known_workers(root, refresh=False, every=True)
+        views = [view for view in named if view["device_id"] == chosen] + views
+    for view in views:
+        if view["host"] == host and path.lower().startswith(f"{view['owner'].lower()}/"):
+            return view
+    return None

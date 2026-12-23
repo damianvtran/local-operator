@@ -16,6 +16,7 @@ from typing import Any
 
 from local_operator.network.credentials.forge import workers
 from local_operator.network.credentials.forge.errors import ForgeRefusal
+from local_operator.network.credentials.forge.packscan import MAX_OBJECT_BYTES
 from local_operator.network.credentials.forge.workers import ForgeWorker
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,13 @@ def git_environment(
         GIT_NO_LAZY_FETCH="1",
     )
     entries = _config(worker, auth=bool(token))
+    if quarantine is not None:
+        entries += [
+            ("pack.threads", "2"),
+            ("pack.windowMemory", "256m"),
+            # Larger objects of the forge are copied as they are, never loaded to compare.
+            ("core.bigFileThreshold", str(MAX_OBJECT_BYTES)),
+        ]
     env["GIT_CONFIG_COUNT"] = str(len(entries))
     for index, (key, value) in enumerate(entries):
         env[f"GIT_CONFIG_KEY_{index}"] = key
@@ -172,6 +180,8 @@ def git_environment(
     if quarantine is not None:
         env["GIT_OBJECT_DIRECTORY"] = str(quarantine)
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(mirror / "objects")
+        # No single allocation above this, on every system: twice the largest object let in.
+        env["GIT_ALLOC_LIMIT"] = str(2 * MAX_OBJECT_BYTES)
     return env
 
 
@@ -210,6 +220,7 @@ class OwnerGit:
             stdin=stdin,
             stdout=stdout,
             timeout=NETWORK_TIMEOUT_S if token else LOCAL_TIMEOUT_S,
+            limited=self.quarantine is not None,
         )
         if done.returncode not in ok:
             stderr = done.stderr.replace(token, "[redacted]") if token else done.stderr

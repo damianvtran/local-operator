@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from local_operator.network.credentials.forge import (
@@ -21,6 +22,7 @@ from local_operator.network.credentials.forge import (
     node_env,
     workers,
 )
+from local_operator.network.credentials.forge.errors import ForgeRefusal
 from local_operator.secrets import access
 from tests.fixtures.fake_gitlab import BOT_ID, HUMAN_ID, TOKEN, running_gitlab
 from tests.unit.network.finite_recovery import restore_finite
@@ -115,6 +117,9 @@ def test_a_borrower_opens_and_comments_until_it_is_cut_off(
             assert opened.returncode == 0, opened.stderr
             assert project.requests[2]["author"]["id"] == BOT_ID
             assert forge_agent("comment", "1", "--repo", REPO, "--body", "Done").returncode == 0
+            gitlab.drop_after_write = 1
+            lost = forge_agent("comment", "1", "--repo", REPO, "--body", "Again")
+            assert lost.returncode == 1 and "It may have been posted" in lost.stderr, lost.stderr
             before = len(gitlab.requests)
             hidden = forge_agent("comment", "1", "--repo", REPO, "--body", "Done\n/merge")
             assert hidden.returncode == 1 and hidden.stderr.startswith("[quick_action] ")
@@ -130,6 +135,9 @@ def test_a_borrower_opens_and_comments_until_it_is_cut_off(
             _pull(mesh)
             back = forge_agent("comment", "1", "--repo", REPO, "--body", "Again")
             assert back.returncode == 0, back.stderr
+            # The one whose answer was lost, found again: the refusal in between forgot nothing.
+            said = [note["body"] for note in project.notes[1]]
+            assert said == ["Done", "Again"]
         finally:
             dispatch.close_jobs(owner)
         gitlab.assert_only_allowed_writes()
@@ -188,6 +196,9 @@ def test_git_fetches_and_pushes_by_the_rules_of_the_fake_gitlab(
             assert _lop_network(*share) == 0
             _pull(mesh)
             session = {**plain, **node_env.session_env(plain, root=node.root)}
+            view = node_env.worker_for_url("gitlab.example", REPO, node.root)
+            assert view is not None
+            key = view["key"]
             work = tmp_path / "work"
             cloned = git("clone", "-q", "https://gitlab.example/acme/app.git", "work", env=session)
             assert cloned.returncode == 0, cloned.stderr
@@ -199,7 +210,34 @@ def test_git_fetches_and_pushes_by_the_rules_of_the_fake_gitlab(
                 made = git(*more, "commit", "-q", "--allow-empty", "-m", "x", cwd=work, env=session)
                 assert made.returncode == 0, made.stderr
 
+            theirs = git("push", "-q", str(bare), "main:theirs", cwd=seed)
+            assert theirs.returncode == 0, theirs.stderr
+            tip = git("rev-parse", "theirs", cwd=bare).stdout.strip()
             commit()
+            # Opening a request from a person's branch must not be the way to push to it.
+            project.branches.add("theirs")
+            project.tips["theirs"] = (tip, "A Person", "person@acme.example")
+            for author in (None, HUMAN_ID):
+                if author:
+                    gitlab.add_request(project, author=author, source_branch="theirs")
+                fields = {"repo": REPO, "source": "theirs", "target": "main", "title": "X"}
+                with pytest.raises(ForgeRefusal) as opened:
+                    node_env.run_job(key, "open", fields, root=node.root)
+                assert opened.value.code == "branch_not_ours"
+                stopped = push("theirs")
+                assert "[branch_not_ours]" in stopped.stderr, stopped.stderr
+            assert git("rev-parse", "theirs", cwd=bare).stdout.strip() == tip
+            project.requests.clear()
+
+            # A new name for a person's commit is the bot's, although that person made its tip.
+            named = git("push", "origin", "origin/main:refs/heads/mine", cwd=work, env=session)
+            assert named.returncode == 0, named.stderr
+            project.branches.add("mine")
+            project.tips["mine"] = project.tips["theirs"]
+            fields = {"repo": REPO, "source": "mine", "target": "main", "title": "X"}
+            assert node_env.run_job(key, "open", fields, root=node.root)["number"] == 1
+            project.requests.clear()
+
             pushed = push("feature/y")
             assert pushed.returncode == 0, pushed.stderr
             line = git("log", "-1", "--format=%an <%ae>, %cn <%ce>", "feature/y", cwd=bare).stdout
@@ -232,6 +270,6 @@ def test_git_fetches_and_pushes_by_the_rules_of_the_fake_gitlab(
             assert tips[0] == tips[1] != ""
         finally:
             dispatch.close_jobs(owner)
-        assert gitlab.requests and gitlab.writes == []
+        assert [seen.body["source_branch"] for seen in gitlab.writes] == ["mine"]
     # The facts read the secret from the owner's own folder, not from the ambient one.
     assert secrets and set(secrets) == {Path(owner.root)}

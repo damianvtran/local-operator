@@ -7,7 +7,9 @@ on the owner device. It has no credential and makes no decision: what it sends i
 from __future__ import annotations
 
 import contextlib
+import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -31,6 +33,7 @@ REFS_PER_FETCH = 200
 #: history with the forge.
 RECENT_COMMITS = 256
 MAX_PACK_BYTES = 256 * 1024 * 1024
+_NOT_IN_REF = re.compile(r"[\x00-\x20\x7f]")
 
 
 class Helper:
@@ -97,8 +100,16 @@ class Helper:
         out = []
         head = ""
         self.remote = {}
-        for line in text.splitlines():
+        # Not ``splitlines``: a branch name may hold what Unicode calls a line end.
+        for line in text.split("\n"):
             value, _, name = line.partition("\t")
+            if _NOT_IN_REF.search(name):
+                # Git would read it as something else, or stop. The others still work.
+                print(
+                    f"lop: skipped a branch with an unusable name: {node_env._printable(name)}",
+                    file=sys.stderr,
+                )  # i18n: ignore git output
+                continue
             if value.startswith("ref: "):
                 if name == "HEAD":
                     head = value[5:]
@@ -187,8 +198,13 @@ class Helper:
         except ForgeRefusal as exc:
             # All or nothing on the owner, so every branch of the batch gets the reason.
             unknown = exc.params.get("outcome") == "unknown"
-            why = "result unknown, run git fetch to see" if unknown else exc.code
             print(f"lop: {refusal_line(exc)}", file=sys.stderr)  # i18n: ignore command prefix
+            if unknown:
+                print(
+                    "lop: result unknown, run git fetch to see", file=sys.stderr
+                )  # i18n: ignore git output
+            # Git's own word for "nobody said": it then prints "remote failure", not "rejected".
+            why = "expecting report" if unknown else exc.code
             self._say(*(f"error {item['ref']} {why}" for item in updates), "")
             return
         for line in result.get("remote") or []:
@@ -260,9 +276,18 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
 
     def stop(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt  # through ``finally``, which tells the owner to stop too
+        # Once: git's own signal often follows the terminal's, and must not cut off the
+        # ``finally`` that tells the owner to stop too.
+        for each in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(each, signal.SIG_IGN)
+        raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, stop)
+    for each in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(each, stop)
+    for stream in (sys.stdin, sys.stdout):
+        # Git speaks bytes. In any locale, a name must come out as it went in.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="surrogateescape", newline="\n")
     activate_resolved_locale()
     try:
         if len(argv) < 2:

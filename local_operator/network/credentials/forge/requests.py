@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -23,7 +24,7 @@ from typing import Any
 
 from local_operator import atomic_files
 from local_operator.network import store as network_store
-from local_operator.network.credentials.forge import facts, gitlab_api
+from local_operator.network.credentials.forge import facts, gitlab_api, mirror
 from local_operator.network.credentials.forge.api import (
     CALL_DEADLINE_S,
     REPLY_TEXT_BYTES,
@@ -37,10 +38,16 @@ from local_operator.network.credentials.forge.quick_action import (
     has_control_character,
 )
 
+logger = logging.getLogger(__name__)
+
 facts.register_facts("gitlab", gitlab_api.GitlabFacts())
 
 MAX_TEXT_CHARS = 100_000
 _NOTE_CHARS = 16_000
+#: The most of a name, a path or a title. With the limits above it keeps any one item of a
+#: list far below what a mesh record holds (8 MiB), whatever the forge has stored.
+_NAME_CHARS = 1000
+_TITLE_CHARS = 255
 _DEFAULT_PER_PAGE = 20
 
 # -- fields ----------------------------------------------------------------------
@@ -120,11 +127,22 @@ def _body(name: str, value: Any) -> str:
 
 def _title(name: str, value: Any) -> str:
     text = _body(name, value)
-    if len(text) > 255 or not text.isprintable():
-        raise _bad(name, "must be one line of at most 255 printable characters")
+    if len(text) > _TITLE_CHARS or not text.isprintable():
+        raise _bad(name, f"must be one line of at most {_TITLE_CHARS} printable characters")
     # A draft marker in front must not hide what the title starts with once it is removed.
     _text(name, gitlab_api.without_draft(text))
     return text
+
+
+def _as_draft(title: str) -> str:
+    """``title`` as GitLab stores it for a draft: the mark is part of the title there."""
+    if gitlab_api.without_draft(title) != title:
+        return title
+    marked = f"Draft: {title}"
+    if len(marked) > _TITLE_CHARS:
+        room = _TITLE_CHARS - len(marked) + len(title)
+        raise _bad("title", f"of a draft must be at most {room} characters")
+    return marked
 
 
 def _flag(name: str, value: Any) -> bool:
@@ -191,15 +209,17 @@ class ReplayStore:
                 if earlier["state"] == "done":
                     return dict(earlier["result"])
                 since = int(earlier["mark"])
-                found = find(since)
+                try:
+                    found = find(since)
+                except ForgeRefusal as refusal:
+                    raise UnconfirmedWrite(refusal.code, refusal.message) from None
                 if found is not None:
                     self._save(path, {**earlier, "state": "done", "result": found})
                     return found
                 if abs(time.time() - float(earlier["at"])) < SETTLE_S:
                     raise UnconfirmedWrite(
                         "forge_error",
-                        "the forge did not confirm this yet. Try the same request again in "
-                        "two minutes; it will not be written twice.",
+                        "the forge does not show this yet; give it two minutes",
                     )
             record = {"digest": digest, "state": "sent", "mark": since, "at": time.time()}
             self._save(path, record)
@@ -214,7 +234,11 @@ class ReplayStore:
                 else:
                     self._save(path, earlier)
                 raise
-            self._save(path, {**record, "state": "done", "result": result})
+            try:
+                self._save(path, {**record, "state": "done", "result": result})
+            except OSError as exc:
+                # It was written, so say so. The record still says ``sent``: a retry looks.
+                logger.warning("forge: a result was not recorded (%s)", type(exc).__name__)
             return result
 
     def _load(self, path: Path) -> dict[str, Any] | None:
@@ -260,67 +284,82 @@ def _digest(parts: list[Any]) -> str:
 # -- what a node is shown ------------------------------------------------------------
 
 
+def _short(value: Any) -> Any:
+    """A name, number or flag of the forge's, cut to a sane length; nothing nested."""
+    if isinstance(value, str) and len(value) > _NAME_CHARS:
+        return value[: _NAME_CHARS - 1] + "…"
+    return value if isinstance(value, str | int | float) else None
+
+
 def _pick(row: Mapping[str, Any], *names: str) -> dict[str, Any]:
-    return {name: row.get(name) for name in names}
+    return {name: _short(row.get(name)) for name in names}
 
 
 def _login(row: Mapping[str, Any]) -> Any:
     author = row.get("author")
-    return author.get("username") if isinstance(author, dict) else None
+    return _short(author.get("username")) if isinstance(author, dict) else None
 
 
-def _clip(item: dict[str, Any], name: str, limit: int) -> dict[str, Any]:
-    text = item.get(name)
-    if isinstance(text, str) and len(text) > limit:
-        item[name] = text[:limit]
-        item[f"{name}_cut"] = True
-    return item
+def _long(row: Mapping[str, Any], name: str, limit: int) -> dict[str, Any]:
+    """A text field, with ``<name>_cut`` beside it when it did not fit."""
+    text = row.get(name)
+    if not isinstance(text, str):
+        return {name: None}
+    return {name: text[:limit], **({f"{name}_cut": True} if len(text) > limit else {})}
 
 
 def _request_view(row: dict[str, Any]) -> dict[str, Any]:
     pipeline = row.get("head_pipeline")
     return {
-        "number": row.get("iid"),
+        "number": _short(row.get("iid")),
         **_pick(row, "title", "state", "draft", "source_branch", "target_branch", "sha"),
         "author": _login(row),
-        "url": row.get("web_url"),
-        "merge_status": row.get("detailed_merge_status"),
-        "auto_merge": row.get("merge_when_pipeline_succeeds"),
+        "url": _short(row.get("web_url")),
+        "merge_status": _short(row.get("detailed_merge_status")),
+        "auto_merge": _short(row.get("merge_when_pipeline_succeeds")),
         "pipeline": _pick(pipeline, "id", "status") if isinstance(pipeline, dict) else None,
-        **_clip(_pick(row, "description"), "description", MAX_TEXT_CHARS),
+        **_long(row, "description", MAX_TEXT_CHARS),
     }
 
 
 def _written(row: dict[str, Any]) -> dict[str, Any]:
-    return {"number": row.get("iid"), "url": row.get("web_url"), **_pick(row, "title", "draft")}
+    return {
+        "number": _short(row.get("iid")),
+        "url": _short(row.get("web_url")),
+        **_pick(row, "title", "draft"),
+    }
 
 
 def _note_view(note: dict[str, Any]) -> dict[str, Any]:
     position = note.get("position")
     view = {
         "author": _login(note),
-        **_pick(note, "id", "created_at", "system", "resolvable", "resolved", "body"),
+        **_pick(note, "id", "created_at", "system", "resolvable", "resolved"),
+        **_long(note, "body", _NOTE_CHARS),
     }
     if isinstance(position, dict):
         view["position"] = _pick(position, "old_path", "old_line", "new_path", "new_line")
-    return _clip(view, "body", _NOTE_CHARS)
+    return view
 
 
 def _thread_view(thread: dict[str, Any]) -> dict[str, Any]:
     notes = [_note_view(note) for note in thread.get("notes") or []]
     kept = _fit(notes)
-    view = {"id": thread.get("id"), "notes": kept}
+    view = {"id": _short(thread.get("id")), "notes": kept}
     if len(kept) < len(notes):
         view["notes_omitted"] = len(notes) - len(kept)
     return view
 
 
 def _diff_view(row: dict[str, Any]) -> dict[str, Any]:
-    view = _pick(row, "old_path", "new_path", "new_file", "renamed_file", "deleted_file", "diff")
+    view = {
+        **_pick(row, "old_path", "new_path", "new_file", "renamed_file", "deleted_file"),
+        **_long(row, "diff", REPLY_TEXT_BYTES // 2),
+    }
     if row.get("too_large") or row.get("collapsed"):
         # The forge itself left the text out; an empty diff must not read as "no change".
         view["diff_cut"] = True
-    return _clip(view, "diff", REPLY_TEXT_BYTES // 2)
+    return view
 
 
 def _commit_view(row: dict[str, Any]) -> dict[str, Any]:
@@ -366,6 +405,12 @@ class _Call:
             find=find,
             send=send,
         )
+
+    def link(self) -> str:
+        """Where a person looks at what this call is about."""
+        requests = f"https://{self.ctx.worker.host}/{self.api.path}/-/merge_requests"
+        number = self.fields.get("number")
+        return f"{requests}/{number}" if number else requests
 
     def own_request(self) -> dict[str, Any]:
         """The request, refused unless the bot wrote it and nothing will merge it.
@@ -415,20 +460,34 @@ def _check(call: _Call) -> dict[str, Any]:
     }
 
 
+def _check_branches(call: _Call) -> None:
+    """Both branches exist, and the source is one the bot may push to.
+
+    The push rules let the bot push where it has an open request. So a request opened from
+    somebody else's branch would hand that branch over, whoever else has one open from it.
+    """
+    api, ctx = call.api, call.ctx
+    source, target = call.fields["source"], call.fields["target"]
+    tip = api.branch_tip(source)
+    for name, there in ((source, tip is not None), (target, api.branch(target) is not None)):
+        if not there:
+            raise ForgeRefusal("forge_error", f"{api.path} has no branch {name}. Nothing was sent.")
+    assert tip is not None
+    ref = f"refs/heads/{source}"
+    facts.require_bot_branch(
+        ref=ref,
+        tip=tip,
+        bot=facts.identity(ctx.worker, ctx.server.root),
+        made=mirror.was_made_by_bot(ctx, api.path, ref, tip.sha),
+    )
+
+
 def _open(call: _Call) -> dict[str, Any]:
     f, api = call.fields, call.api
     source, target = f["source"], f["target"]
     if source == target:
         raise _bad("target", "must differ from source")
-    title = f["title"]
-    if f.get("draft") and gitlab_api.without_draft(title) == title:
-        title = f"Draft: {title}"
-
-    def mark() -> int:
-        for branch in (source, target):
-            if not api.has_branch(branch):
-                raise ForgeRefusal("forge_error", f"{api.path} has no branch {branch}")
-        return api.newest_request()
+    title = _as_draft(f["title"]) if f.get("draft") else f["title"]
 
     def find(since: int) -> dict[str, Any] | None:
         for row in api.requests_since(since, source, target):
@@ -436,15 +495,15 @@ def _open(call: _Call) -> dict[str, Any]:
                 return _written(row)
         return None
 
-    return call.once(
-        mark=mark,
-        find=find,
-        send=lambda: _written(
+    def send() -> dict[str, Any]:
+        _check_branches(call)  # here, so that a later try is checked again
+        return _written(
             api.create_request(
                 title=title, description=f.get("description", ""), source=source, target=target
             )
-        ),
-    )
+        )
+
+    return call.once(mark=api.newest_request, find=find, send=send)
 
 
 def _say(call: _Call) -> dict[str, Any]:
@@ -453,9 +512,9 @@ def _say(call: _Call) -> dict[str, Any]:
     number, body, thread = f["number"], f["body"], f.get("discussion")
 
     def shown(note: dict[str, Any]) -> dict[str, Any]:
-        base = f"https://{call.ctx.worker.host}/{api.path}/-/merge_requests/{number}"
-        url = f"{base}#note_{note['id']}" if note.get("id") else base
-        return {"number": number, "note": note.get("id"), "url": url}
+        base, note_id = call.link(), _short(note.get("id"))
+        url = f"{base}#note_{note_id}" if note_id else base
+        return {"number": number, "note": note_id, "url": url}
 
     def find(since: int) -> dict[str, Any] | None:
         newer = (
@@ -482,10 +541,23 @@ def _same(stored: Any, sent: str) -> bool:
     )
 
 
-def _change(call: _Call, changes: dict[str, str]) -> dict[str, Any]:
+def _change(call: _Call, row: dict[str, Any], changes: dict[str, str]) -> dict[str, Any]:
     """Update the bot's own request. Writing the same values twice changes nothing, so a
-    lost answer needs no search: the retry just writes them again."""
+    lost answer needs no search: the retry just writes them again.
+
+    GitLab reads the STORED description for commands again on any update, as the bot. It
+    removes them when it stores one, so there should be none; one that is there all the same
+    is not set off from here.
+    """
     number = call.fields["number"]
+    stored = row.get("description")
+    if "description" not in changes and isinstance(stored, str) and find_quick_action(stored):
+        raise ForgeRefusal(
+            "quick_action",
+            f"The description of request {number} has a line that would run as a command on "
+            "the forge. Edit the description first. Nothing was changed.",
+            field="description",
+        )
     return _written(call.api.update_request(number, changes))
 
 
@@ -495,17 +567,18 @@ def _edit(call: _Call) -> dict[str, Any]:
         raise _bad("edit", "needs a title or a description")
     row = call.own_request()
     title = changes.get("title")
-    if title and row.get("draft") and gitlab_api.without_draft(title) == title:
+    if title and row.get("draft"):
         # GitLab keeps "draft" in the title, so a plain new title would mark it ready.
-        changes["title"] = f"Draft: {title}"
-    return _change(call, changes)
+        changes["title"] = _as_draft(title)
+    return _change(call, row, changes)
 
 
 def _ready(call: _Call) -> dict[str, Any]:
     row = call.own_request()
     if not row.get("draft"):
         return _written(row)
-    return _change(call, {"title": _title("title", gitlab_api.without_draft(row["title"]))})
+    title = _title("title", gitlab_api.without_draft(str(row.get("title") or "")))
+    return _change(call, row, {"title": title})
 
 
 def _listing(
@@ -633,10 +706,21 @@ def handle(ctx: Any, verb: str, fields: Any) -> dict[str, Any]:
     def before_write() -> None:
         ctx.job.check()  # raises once the job was cancelled or cut off
         ctx.recheck()
+        # From here on the answer counts, also when the job is ended before it comes.
+        ctx.job.settled = True
 
     http = gitlab_api.connect(ctx.worker, root=ctx.server.root, before_write=before_write)
     api = Gitlab(http, ctx.worker, checked["repo"])
-    return spec.run(_Call(ctx, verb, checked, api))
+    call = _Call(ctx, verb, checked, api)
+    try:
+        return spec.run(call)
+    except UnconfirmedWrite as lost:
+        done = "posted" if spec.once else "saved"
+        raise UnconfirmedWrite(
+            lost.code,
+            f"{lost.message}. It may have been {done}: look at {call.link()}. Running the same "
+            "command again is safe; it is not written twice.",
+        ) from None
 
 
 def _handler(verb: str) -> Callable[[Any, dict[str, Any]], dict[str, Any]]:

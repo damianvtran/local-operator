@@ -2,23 +2,40 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import os
+import resource
+import signal
 import subprocess
+import sys
 import time
+import zlib
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from local_operator.network.credentials.forge import (
-    gitexec,
-)
+from local_operator.network.credentials.forge import gitexec
 from local_operator.network.credentials.forge import jobs as jobs_mod
-from local_operator.network.credentials.forge import mirror, push, remote_helper
+from local_operator.network.credentials.forge import (
+    mirror,
+    node_env,
+    packscan,
+    push,
+    remote_helper,
+)
 from local_operator.network.credentials.forge.errors import ForgeRefusal
-from local_operator.network.credentials.forge.facts import BotIdentity, RequestFacts
+from local_operator.network.credentials.forge.facts import (
+    BotIdentity,
+    BranchTip,
+    RequestFacts,
+    require_bot_branch,
+)
 from tests.unit.network import forge_git_rig as rig_mod
 from tests.unit.network.forge_git_rig import (
     BOT,
@@ -639,6 +656,214 @@ def test_a_repository_with_old_malformed_commits_still_works(
     assert rig.on_forge("refs/heads/feat/b") == ""
 
 
+ADA, BY_BOT = "Ada <ada@example.test> 1 +0000", f"{BOT[0]} <{BOT[1]}> 1 +0000"
+SIGNED = "gpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [f"author {ADA}", f"committer {ADA}", f"author {BY_BOT}", f"committer {BY_BOT}"],
+        [f"author {BY_BOT}", f"committer {BY_BOT}", f"author {ADA}", f"committer {ADA}"],
+        [f"author {ADA}", f"committer {BY_BOT}", f"author {BY_BOT}"],
+        [f"author {ADA}", f"committer {ADA}", SIGNED, f"author {BY_BOT}", f"committer {BY_BOT}"],
+        [f"author {BY_BOT}", f"committer {BY_BOT}", f"committer {ADA}"],
+        [f"author {BY_BOT}", f"committer {BY_BOT}", f"tagger {ADA}"],
+        [f"author {BY_BOT}", f"committer {BY_BOT}", "encoding UTF-8", "encoding UTF-8"],
+        [f"committer {BY_BOT}", f"author {BY_BOT}"],
+        [f"author {BY_BOT}", f"committer {BY_BOT}", f" author {ADA}"],
+        [f"author {BY_BOT}"],
+    ],
+)
+def test_a_commit_with_uncertain_authors_is_refused(
+    rig: Rig, work: Path, headers: list[str]
+) -> None:
+    main = rig.on_forge("refs/heads/main")
+    tree = rig.git("rev-parse", "HEAD^{tree}", cwd=work)
+    text = "\n".join([f"tree {tree}", f"parent {main}", *headers, "", "text\n"])
+    sha = _raw_object(rig, work, "commit", text.encode())
+    view = rig.raw_push(work, {FEATURE: sha})
+    assert view["state"] == "failed", view
+    # Some of these are already stopped by git's own strict check.
+    assert view["error"]["code"] in ("author_not_bot", "forge_error"), view
+    assert rig.on_forge(FEATURE) == ""
+
+
+def test_what_was_checked_is_what_git_shows(rig: Rig, work: Path) -> None:
+    """Every kind of commit git writes for the bot passes, and git names only the bot."""
+    main = rig.on_forge("refs/heads/main")
+    tree = rig.git("rev-parse", "HEAD^{tree}", cwd=work)
+    tag = f"object {main}\n type commit\n tag v1\n tagger {ADA}\n \n text"
+    for number, more in enumerate(
+        ([], ["encoding ISO-8859-1"], [SIGNED], [f"mergetag {tag}", f"mergetag {tag}", SIGNED])
+    ):
+        head = [f"tree {tree}", f"parent {main}", f"author {BY_BOT}", f"committer {BY_BOT}"]
+        text = "\n".join([*head, *more, "", f"text {number}\n"])
+        sha = _raw_object(rig, work, "commit", text.encode())
+        ref = f"refs/heads/feat/kind-{number}"
+        view = rig.raw_push(work, {ref: sha})
+        assert view["state"] == "done", view
+        shown = rig.git("log", "-1", "--format=%an|%ae|%cn|%ce", sha, cwd=rig.bare())
+        assert shown == "|".join([*BOT, *BOT])
+        raw = rig.git("cat-file", "commit", sha, cwd=rig.bare()).split("\n\n")[0].split("\n")
+        people = [line for line in raw if line.startswith(("author ", "committer "))]
+        assert people == [f"author {BY_BOT}", f"committer {BY_BOT}"]
+
+
+def test_git_itself_is_asked_who_wrote_the_commits(
+    rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    person = rig.commit(work, "a", HUMAN)
+    monkeypatch.setattr(
+        push,
+        "_people",
+        lambda raw: {role: (BOT[0].encode(), BOT[1].encode()) for role in ("author", "committer")},
+    )
+    _refused(rig.raw_push(work, {FEATURE: person}), "author_not_bot")
+
+
+# -- how large a push may become -----------------------------------------------------
+
+
+def _number(value: int) -> bytes:
+    out = b""
+    while value > 0x7F:
+        out, value = out + bytes([value & 0x7F | 0x80]), value >> 7
+    return out + bytes([value])
+
+
+def _entry(kind: int, size: int, data: bytes, base: bytes = b"") -> bytes:
+    first, rest = size & 15, size >> 4
+    head = bytes([kind << 4 | first | (0x80 if rest else 0)]) + (_number(rest) if rest else b"")
+    return head + base + zlib.compress(data, 9)
+
+
+def _bomb(base_size: int, copies: int, deltas: int = 1) -> bytes:
+    """One blob of zeros, and deltas that each say "that again" ``copies`` times."""
+    blob = b"\0" * base_size
+    name = hashlib.sha1(b"blob %d\0" % base_size + blob).digest()
+    step = 0xFFFFFF if base_size > 0xFFFFFF else base_size
+    copy = bytes([0x80 | 0x70, *step.to_bytes(3, "little")])
+    entries = [_entry(3, base_size, blob)]
+    for number in range(deltas):
+        tail = b"%08d" % number
+        delta = _number(base_size) + _number(step * copies + 8) + copy * copies + b"\x08" + tail
+        entries.append(_entry(7, len(delta), delta, name))
+    body = b"PACK" + (2).to_bytes(4, "big") + len(entries).to_bytes(4, "big") + b"".join(entries)
+    return body + hashlib.sha1(body).digest()
+
+
+def _peak_child_mib(who: int = resource.RUSAGE_CHILDREN) -> float:
+    unit = 1024 if sys.platform != "darwin" else 1024 * 1024
+    return resource.getrusage(who).ru_maxrss / unit
+
+
+@pytest.mark.parametrize("copies", [8, 64, 128])
+def test_a_tiny_pack_cannot_fill_the_owners_memory(rig: Rig, work: Path, copies: int) -> None:
+    sha = rig.commit(work, "a", BOT)
+    pack = _bomb(16 * 1024 * 1024 - 1, copies + 1)
+    assert len(pack) < 20_000
+    # A child counts this process's size until it becomes git.
+    before = max(_peak_child_mib(), _peak_child_mib(resource.RUSAGE_SELF))
+    _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "too_large")
+    assert _peak_child_mib() < before + 32
+
+
+def test_many_small_expansions_are_added_up(
+    rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = rig.commit(work, "a", BOT)
+    monkeypatch.setattr(packscan, "MAX_EXPANDED_BYTES", 64 * 1024 * 1024)
+    pack = _bomb(1024 * 1024, 4, deltas=20)
+    _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "too_large")
+    monkeypatch.setattr(packscan, "MAX_OBJECTS", 20)
+    _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "too_large")
+
+
+def test_git_has_a_memory_limit_of_its_own(
+    rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second line, with the first one switched off."""
+    sha = rig.commit(work, "a", BOT)
+    monkeypatch.setattr(packscan, "check_pack", lambda *args, **kwargs: None)
+    pack = _bomb(16 * 1024 * 1024 - 1, 20)
+    _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
+    if sys.platform == "darwin":
+        return  # macOS does not enforce the next one
+    # And without git's own limit on one allocation, the system's holds.
+    monkeypatch.setattr(gitexec, "MAX_OBJECT_BYTES", 2**40)
+    monkeypatch.setattr(jobs_mod, "UNTRUSTED_MEMORY_BYTES", 256 * 1024 * 1024)
+    _refused(rig.raw_push(work, {FEATURE: sha}, pack=pack), "forge_error")
+
+
+def test_the_pack_reader_agrees_with_git(rig: Rig, work: Path, tmp_path: Path) -> None:
+    """An ordinary pack with deltas of both kinds passes, and damage does not."""
+    sha = ""
+    for number in range(30):
+        (work / "file.txt").write_text("".join(f"line {n * number}\n" for n in range(400)))
+        rig.git("add", "-A", cwd=work)
+        sha = rig.commit(work, f"c{number}", BOT)
+    main = rig.on_forge("refs/heads/main")
+    path = tmp_path / "pack"
+    for args in (["--thin"], ["--delta-base-offset"]):
+        data = subprocess.run(
+            ["git", "pack-objects", "--revs", "--stdout", "-q", *args],
+            cwd=work,
+            env=rig_mod.clean_env(rig.home),
+            input=f"{sha}\n^{main}\n".encode(),
+            capture_output=True,
+            check=True,
+        ).stdout
+        path.write_bytes(data)
+        packscan.check_pack(path, lambda: None)
+        for broken in (data[:40], data[: len(data) // 2], b"PACK" + data[8:], b"x" * 50):
+            path.write_bytes(broken)
+            with pytest.raises(ForgeRefusal):
+                packscan.check_pack(path, lambda: None)
+    assert rig.raw_push(work, {FEATURE: sha})["state"] == "done"
+
+
+def test_the_total_size_of_the_commits_is_limited(
+    rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(push, "MAX_COMMITS_BYTES", 3000)
+    sha = ""
+    for number in range(4):
+        sha = rig.commit(work, "x" * 1000 + str(number), BOT)
+    _refused(rig.raw_push(work, {FEATURE: sha}), "too_large")
+
+
+# -- names that look like another ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "main\u200b",
+        "ma\u00adin",
+        "feat/a\u2028b",
+        "feat/a\u0085b",
+        "feat/\udc80",
+        "feat/\u202ea",
+        "feat/a\u3164",
+        "feat/\u00a0a",
+        "feat/a\ufe0f",
+        "feat/a\x1b",
+    ],
+)
+def test_a_branch_name_must_show_what_it_is(rig: Rig, work: Path, name: str) -> None:
+    sha = rig.commit(work, "a", BOT)
+    _refused(rig.raw_push(work, {f"refs/heads/{name}": sha}), "branches_only")
+
+
+def test_full_width_letters_do_not_get_round_protection(rig: Rig, work: Path) -> None:
+    sha = rig.commit(work, "a", BOT)
+    _refused(rig.raw_push(work, {"refs/heads/\uff4dain": sha}), "protected_branch")
+    # Ordinary names in any language stay allowed, composed or not.
+    for name in ("feat/caf\u00e9", "feat/cafe\u0301", "feat/\u4fee\u590d"):
+        assert rig.raw_push(work, {f"refs/heads/{name}": sha})["state"] == "done"
+
+
 @pytest.mark.parametrize("name", [".git", "..", ".GIT", "a/b", "git~1"])
 def test_a_dangerous_path_on_the_forge_is_not_passed_on(rig: Rig, name: str) -> None:
     bare = rig.bare()
@@ -991,6 +1216,80 @@ def test_git_push_tells_the_person_that_the_result_is_unknown(
     _push_ends(rig, monkeypatch, '$real "$@" >/dev/null 2>&1; touch "$down"; exit 128')
     done = rig.user_git("push", "origin", f"HEAD:{FEATURE}", cwd=work, env=env, ok=False)
     assert "result unknown" in done.stderr and "unknown whether it arrived" in done.stderr
+    assert "[remote failure]" in done.stderr and "rejected" not in done.stderr
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_odd_branch_names_come_through_a_clone(rig: Rig, encoding: str) -> None:
+    main = rig.on_forge("refs/heads/main")
+    odd = ["x\u2028y".encode(), "main\u0085z".encode(), b"caf\xe9", "\u65e5\u672c".encode()]
+    # Written as git packs them: not every disk takes such names for files.
+    rig.git("pack-refs", "--all", cwd=rig.bare())
+    with open(rig.bare() / "packed-refs", "wb") as packed:
+        packed.writelines(
+            b"%s refs/heads/%s\n" % (main.encode(), n) for n in sorted([b"main", *odd])
+        )
+    env = {**rig.session(), "PYTHONIOENCODING": encoding, "PYTHONUTF8": "0"}
+    rig.user_git("clone", "-q", URL, "odd", cwd=rig.base, env=env)
+    listed = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin"],
+        cwd=rig.base / "odd",
+        env=env,
+        capture_output=True,
+        check=True,
+    ).stdout.split(b"\n")
+    assert {name for name in listed if name not in (b"", b"HEAD")} == {b"main", *odd}
+
+
+def test_an_unusable_branch_name_is_skipped_with_a_note(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refs(*_args: Any, download: Path, **_more: Any) -> dict[str, Any]:
+        sha = "1" * 40
+        download.write_text(
+            f"{sha}\trefs/heads/a b\n{sha}\trefs/heads/\x1b[2J\n{sha}\trefs/heads/ok\n"
+        )
+        return {}
+
+    view = {"host": "gitlab.example", "owner": "acme", "key": "k"}
+    monkeypatch.setattr(node_env, "known_workers", lambda root=None, refresh=True: [view])
+    monkeypatch.setattr(node_env, "run_job", refs)
+    sink = io.StringIO()
+    remote_helper.Helper(URL, io.StringIO("list\n\n"), sink).serve()
+    assert sink.getvalue() == f"{'1' * 40} refs/heads/ok\n\n"
+    said = capsys.readouterr().err
+    assert said.count("skipped a branch") == 2 and "\x1b" not in said
+
+
+@pytest.mark.parametrize("again", [0.0, 0.02, 0.2])
+def test_ctrl_c_stops_the_owner_too(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, again: float
+) -> None:
+    env = rig.session()
+    _slow_git(rig, monkeypatch, "fetch")
+    clone = subprocess.Popen(
+        ["git", "clone", "-q", URL, "never"],
+        cwd=rig.base,
+        env=env,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        rig.until(lambda: any(job.verb == "git_fetch" and job._proc for job in _jobs(rig)))
+        # The terminal signals everybody, and git then signals its helper once more.
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(clone.pid, number)
+            time.sleep(again)
+        rig.until(lambda: all(job.state in ("done", "failed") for job in _jobs(rig)), timeout=5.0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(clone.pid, signal.SIGKILL)
+        clone.wait()
+
+
+def _jobs(rig: Rig) -> list[Any]:
+    return list(rig.jobs._jobs.values())
 
 
 # -- branches the bot made on somebody's commit --------------------------------------
@@ -1038,6 +1337,65 @@ def test_a_made_branch_is_forgotten_when_it_disappears(rig: Rig, work: Path) -> 
     rig.finish(rig.start("git_fetch", {"repo": REPO, "wants": [made]}))
     rig.git("update-ref", FEATURE, made, cwd=rig.bare())  # somebody else's, of the same name
     _refused(rig.raw_push(work, {FEATURE: rig.commit(work, "b", BOT)}), "branch_not_ours")
+
+
+def test_a_branch_somebody_made_at_the_same_moment_is_theirs(rig: Rig, work: Path) -> None:
+    person = rig.git("rev-parse", "HEAD", cwd=work)
+
+    def race(job: Any) -> None:
+        rig.git("update-ref", FEATURE, person, cwd=rig.bare())
+
+    rig.before_write = race
+    rig.raw_push(work, {FEATURE: person}, pack=b"")
+    rig.before_write = None
+    _refused(rig.raw_push(work, {FEATURE: rig.commit(work, "b", BOT)}), "branch_not_ours")
+
+
+def test_the_record_of_made_branches_can_be_asked(rig: Rig, work: Path) -> None:
+    ctx = SimpleNamespace(worker=WORKER, server=SimpleNamespace(root=rig.root))
+    person = rig.git("rev-parse", "HEAD", cwd=work)
+    assert not mirror.was_made_by_bot(ctx, REPO, FEATURE, person)
+    _made_from_main(rig, work)
+    assert mirror.was_made_by_bot(ctx, REPO, FEATURE, person)
+    assert not mirror.was_made_by_bot(ctx, REPO, FEATURE, "0" * 40)
+    assert not mirror.was_made_by_bot(ctx, REPO, FEATURE, "")
+    assert not mirror.was_made_by_bot(ctx, REPO, "refs/heads/other", person)
+    assert not mirror.was_made_by_bot(ctx, "acme/gadget", FEATURE, person)
+    rig.facts.bot = BotIdentity("other-bot", "other-bot@example.test")
+    assert not mirror.was_made_by_bot(ctx, REPO, FEATURE, person)
+
+
+def test_a_branch_the_forge_itself_calls_protected_refuses_the_whole_push(
+    rig: Rig, work: Path
+) -> None:
+    before = _forge_refs(rig)
+    sha = rig.commit(work, "a", BOT)
+    rig.facts.protected_by_name = {"feat/guarded"}
+    error = _refused(
+        rig.raw_push(work, {FEATURE: sha, "refs/heads/feat/guarded": sha}), "protected_branch"
+    )
+    assert "feat/guarded" in error["message"]
+    assert _forge_refs(rig) == before
+    # Asked again after the upload: it can become protected meanwhile.
+    rig.facts.protected_by_name = set()
+    rig.facts.asked.clear()
+    assert rig.raw_push(work, {FEATURE: sha})["state"] == "done"
+    assert rig.facts.asked == [("feat/a",), ("feat/a",)]
+
+
+def test_whose_branch_it_is() -> None:
+    bot = BotIdentity(*BOT)
+
+    def ask(tip: BranchTip | None, made: bool = False) -> None:
+        require_bot_branch(ref=FEATURE, tip=tip, bot=bot, made=made)
+
+    ask(None)
+    ask(BranchTip("1" * 40, *BOT))
+    ask(BranchTip("1" * 40, *HUMAN), made=True)
+    for person in (HUMAN, (BOT[0], HUMAN[1]), (HUMAN[0], BOT[1]), ("", "")):
+        with pytest.raises(ForgeRefusal) as refused:
+            ask(BranchTip("1" * 40, *person))
+        assert refused.value.code == "branch_not_ours"
 
 
 def test_only_a_branch_the_bot_made_is_remembered(rig: Rig, work: Path) -> None:
