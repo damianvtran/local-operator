@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "Cet appareil n’a accès à aucun bot pour cette opération. {detail}",
+  "cli.forge.refusal.wrong_org": "Le bot ne peut pas être utilisé avec cette adresse de dépôt. {detail}",
+  "cli.forge.refusal.mac_only": "Cette action n’est possible que sur l’appareil auquel appartient le bot. {detail}",
+  "cli.forge.refusal.mac_offline": "Aucune réponse n’est parvenue de l’appareil auquel appartient le bot. Vos commits sont en sécurité ici, sur cet appareil. {detail}",
+  "cli.forge.refusal.protected_branch": "Le bot n’est pas autorisé à faire un push sur cette branche ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.branches_only": "Seules les branches peuvent être envoyées par push ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.no_delete": "Le bot ne supprime pas de branches. {detail}",
+  "cli.forge.refusal.no_force": "Ce push ferait perdre des commits déjà présents sur la branche ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.author_not_bot": "Chaque nouveau commit doit avoir le bot comme auteur et comme committer ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Cette branche appartient à quelqu’un d’autre ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.auto_merge_on": "La merge request ouverte est réglée sur un merge automatique ; rien n’a donc été modifié. {detail}",
+  "cli.forge.refusal.quick_action": "Le texte contient une ligne que GitLab ou GitHub exécuterait comme une commande ; rien n’a donc été envoyé. {detail}",
+  "cli.forge.refusal.not_ours": "Cette merge request n’a pas été ouverte par le bot ; rien n’a donc été modifié. {detail}",
+  "cli.forge.refusal.too_large": "Une limite est dépassée ; l’opération a donc été arrêtée. {detail}",
+  "cli.forge.refusal.forge_error": "L’opération n’est pas allée à son terme. {detail}"
+}

@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "इस डिवाइस के पास इस काम के लिए किसी बॉट की पहुँच नहीं है। {detail}",
+  "cli.forge.refusal.wrong_org": "रिपॉज़िटरी के इस पते के साथ बॉट का इस्तेमाल नहीं किया जा सकता। {detail}",
+  "cli.forge.refusal.mac_only": "यह सिर्फ़ उसी डिवाइस पर किया जा सकता है जो बॉट का मालिक है। {detail}",
+  "cli.forge.refusal.mac_offline": "बॉट के मालिक डिवाइस से कोई जवाब नहीं आया। आपके commit यहीं, इसी डिवाइस पर सुरक्षित हैं। {detail}",
+  "cli.forge.refusal.protected_branch": "बॉट को इस ब्रांच पर push करने की अनुमति नहीं है, इसलिए कुछ भी push नहीं किया गया। {detail}",
+  "cli.forge.refusal.branches_only": "सिर्फ़ ब्रांच push की जा सकती हैं, इसलिए कुछ भी push नहीं किया गया। {detail}",
+  "cli.forge.refusal.no_delete": "बॉट ब्रांच नहीं हटाता। {detail}",
+  "cli.forge.refusal.no_force": "इस push से ब्रांच पर पहले से मौजूद commit हट जाते, इसलिए कुछ भी push नहीं किया गया। {detail}",
+  "cli.forge.refusal.author_not_bot": "हर नए commit का लेखक और committer बॉट ही होना चाहिए, इसलिए कुछ भी push नहीं किया गया। {detail}",
+  "cli.forge.refusal.branch_not_ours": "यह ब्रांच किसी और की है, इसलिए कुछ भी push नहीं किया गया। {detail}",
+  "cli.forge.refusal.auto_merge_on": "खुला merge request अपने-आप merge होने के लिए सेट है, इसलिए कुछ भी नहीं बदला गया। {detail}",
+  "cli.forge.refusal.quick_action": "टेक्स्ट में एक ऐसी पंक्ति है जिसे GitLab या GitHub कमांड के रूप में चला देगा, इसलिए कुछ भी नहीं भेजा गया। {detail}",
+  "cli.forge.refusal.not_ours": "यह merge request बॉट ने नहीं खोला, इसलिए कुछ भी नहीं बदला गया। {detail}",
+  "cli.forge.refusal.too_large": "यह एक सीमा से ज़्यादा है, इसलिए कार्रवाई रोक दी गई। {detail}",
+  "cli.forge.refusal.forge_error": "कार्रवाई पूरी नहीं हो सकी। {detail}"
+}
