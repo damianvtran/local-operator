@@ -1012,7 +1012,9 @@ class Grant:
         ref_row = ref if isinstance(ref, dict) else {}
         scope_row = scope if isinstance(scope, dict) else {}
         identity = detail.get("identity")
-        return cls(
+        from local_operator.network.credentials.github import may_be_gh_login
+
+        grant = cls(
             access_token=str(detail.get("access_token") or ""),
             kind=str(detail.get("token_kind") or "bearer"),
             # A garbled expiry reads as 0 — already expired — so ``GrantCache`` never
@@ -1045,6 +1047,12 @@ class Grant:
             lent_source=_wire_lent_source(detail.get("lent_source")),
             lent_expires=_wire_lent_expires(detail.get("lent_expires")),
         )
+        if may_be_gh_login(grant):
+            # No offline hold: it ends with its lease unless the owner renews it under
+            # the limited-token rule. Decided here so that a session, a subagent and the
+            # relay all read the same grant.
+            grant.hold_until_ms = 0
+        return grant
 
 
 # ---------------------------------------------------------------------------

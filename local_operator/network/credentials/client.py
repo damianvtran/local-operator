@@ -137,7 +137,8 @@ _UNVERIFIED = "github_token_unverified"
 #: Outcomes that are not an owner answer about permission either, so they neither
 #: serve nor drop a held grant: a local broker fault, a busy owner, a quota rest, and a
 #: GitHub token check that did not finish. That last one refuses the ask it answers; the
-#: leases GitHub already confirmed run to their own end and are not extended by it.
+#: leases GitHub already confirmed run to their own end and are not extended by it, and
+#: any other is dropped (:meth:`GrantCache.drop_unsourced`).
 _TRANSIENT_REFUSALS: frozenset[str] = frozenset(
     {"internal", "rate_limited", "owner_busy", "quota_blocked", "unsupported", _UNVERIFIED}
 )
@@ -209,7 +210,11 @@ def _renewal_from_reply(reply: Any) -> tuple[Grant, Any] | None:
         grant = Grant.from_detail(raw)
     except Exception:  # noqa: BLE001 — a garbled renewal is no renewal
         return None
-    if not grant.access_token:
+    from local_operator.network.credentials.github import may_be_gh_login
+
+    if not grant.access_token or may_be_gh_login(grant):
+        # The second has no hold to extend, and a session that dropped it must not get it
+        # back from a relay that fetched it before the owner was updated.
         return None
     from local_operator.network.credentials.held_policy import Stamp
 
@@ -425,6 +430,18 @@ class GrantCache:
                 self._policy_fences.pop(pair, None)
                 self._reuse.pop(pair, None)
             return dropped
+
+    def drop_unsourced(self, key: str) -> None:
+        """Forget the grants for ``key`` whose owner did not say what it lent.
+
+        Every owner that checks its token names the source (``Grant.lent_source``), so
+        a grant without one came from an earlier version and may be a ``gh`` login.
+        """
+        with self._lock:
+            for pair in [p for p, g in self._grants.items() if p[0] == key and not g.lent_source]:
+                del self._grants[pair]
+                self._policy_fences.pop(pair, None)
+                self._reuse.pop(pair, None)
 
     def find_by_token(self, key: str, bearer: str) -> tuple[str, str] | None:
         """The ``(key, session_id)`` a bearer belongs to, for attributing a failure.
@@ -1985,7 +2002,11 @@ class MeshCredentialClient:
             note_resolution(self.root, key, refusal)
             return refusal
         if refusal.code not in _HOLD_SERVES_REFUSALS:
-            if refusal.code not in _TRANSIENT_REFUSALS:
+            if refusal.code == _UNVERIFIED:
+                # Only an owner under the limited-token rule answers this, and only its
+                # own grants are ones GitHub confirmed.
+                self.grants.drop_unsourced(key)
+            elif refusal.code not in _TRANSIENT_REFUSALS:
                 self.grants.drop(key)
             return refusal
         if refusal.code in _BUSY_REFUSALS and not force_refresh:

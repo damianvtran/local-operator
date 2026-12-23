@@ -140,6 +140,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
+from urllib.parse import unquote_to_bytes
 
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr as _github_tr
@@ -1637,48 +1638,64 @@ def is_token_secret_key(key: str) -> bool:
     )
 
 
+#: GitHub documents ``gho_`` then ``[A-Za-z0-9_]``, 40 characters in all today and up to
+#: 255 later. Not anchored on either side: at this length a chance match does not happen,
+#: so no text around a token can hide it.
+_OAUTH_TOKEN = re.compile(rb"gho_[A-Za-z0-9_]{36}")
+#: A base64 run long enough to hold one (40 bytes are 54 characters).
+_BASE64_RUN = re.compile(rb"[A-Za-z0-9+/_-]{54,}")
+_LINE_WRAP = re.compile(rb"[ \t]*\r?\n[ \t]*")
+_JSON_ESCAPE = re.compile(rb'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))')
+_JSON_SHORT = dict(zip(b'"\\/bfnrt', b'"\\/\b\f\n\r\t'))
+#: Bounds of one scan. A value that is not fully decoded within them is not copied.
+SCAN_MAX_BYTES = 16 * 1024 * 1024
+SCAN_ROUNDS = 8
+
+
 def carries_oauth_token(value: bytes) -> bool:
-    """Whether a GitHub OAuth token (``gho_``) is anywhere inside a stored value.
+    """Whether a GitHub OAuth token (``gho_``) is inside a stored value, or may be.
 
     That is the kind a ``gh`` login holds. Nothing here ever stores one, but a person can
     paste one under any name and a mirrored MCP server can then declare ``ref:<that
-    name>``, so the copy route looks at the value and not only at the row's name. Such a
-    value is often a header, a URL or JSON, so the wrappers those use are undone first:
-    percent-encoding, and the base64 of a ``Basic`` header.
+    name>``, so the copy route looks at the value and not only at the row's name.
+
+    Undone, in any order and nesting: percent-encoding, JSON string escapes, and base64
+    or base64url, line-wrapped or not. That is what URLs, headers and config files use;
+    a value disguised on purpose is out of scope. True as well when a bound stops the
+    scan: what was not read is not vouched for.
     """
-    from urllib.parse import unquote_to_bytes
-
-    for _ in range(3):  # a URL inside a URL is encoded twice
-        if _OAUTH_TOKEN.search(value) or _OAUTH_TOKEN.search(_base64_text(value)):
+    for _ in range(SCAN_ROUNDS):
+        if len(value) > SCAN_MAX_BYTES or _OAUTH_TOKEN.search(value):
             return True
-        decoded = unquote_to_bytes(value)
-        if decoded == value:
-            break
-        value = decoded
-    return False
+        plainer = _JSON_ESCAPE.sub(_json_character, unquote_to_bytes(value))
+        # Base64 only once the text around it is plain, so the two do not multiply.
+        value = plainer if plainer != value else _decoded_base64(value)
+        if not value:
+            return False
+    return True
 
 
-#: Not inside a longer word (``xgho_...``), except after a JSON escape: in ``\ngho_...``
-#: the letter before the token belongs to the escape.
-_OAUTH_TOKEN = re.compile(rb"(?:(?<![A-Za-z0-9_])|(?<=\\[bfnrt]))gho_[A-Za-z0-9]")
-_BASE64_RUN = re.compile(rb"[A-Za-z0-9+/_-]{12,}")
+def _json_character(escape: "re.Match[bytes]") -> bytes:
+    if escape[1]:
+        return chr(int(escape[1], 16)).encode("utf-8", "surrogatepass")
+    return bytes([_JSON_SHORT[escape[2][0]]])
 
 
-def _base64_text(value: bytes) -> bytes:
-    """Every base64 run in ``value`` decoded, NUL-separated.
+def _decoded_base64(text: bytes) -> bytes:
+    """What the base64 runs in ``text`` decode to, or ``b""`` when it has none.
 
-    From each of the four alignments, because a run can start with characters that
-    belong to what surrounds it (a URL path).
+    Every run from each of its four alignments, because the characters before it (a URL
+    path, the end of the previous line) can belong to the same alphabet.
     """
     out: list[bytes] = []
-    for run in _BASE64_RUN.findall(value):
-        run = run.replace(b"-", b"+").replace(b"_", b"/")
+    for run in _BASE64_RUN.findall(_LINE_WRAP.sub(b"", text)):
+        run = run.translate(bytes.maketrans(b"-_", b"+/"))
         for start in range(4):
             part = run[start:]
-            out.append(binascii.a2b_base64(part[: len(part) - len(part) % 4]))
-            if len(part) % 4 > 1:  # the unpadded tail
-                out[-1] += binascii.a2b_base64(part[-(len(part) % 4) :] + b"==")
-    return b"\0".join(out)
+            if len(part) % 4 == 1:  # one character left over holds no byte
+                part = part[:-1]
+            out.append(binascii.a2b_base64(part + b"=" * (-len(part) % 4)))
+    return b"\n".join(out)
 
 
 def _is_canonical_token_key(key: str) -> bool:
@@ -2755,6 +2772,20 @@ def pending_self_revoke_threads() -> list[threading.Thread]:
         alive: list[threading.Thread] = [t for t in _SELF_REVOKE_TIMERS.values() if t.is_alive()]
         alive.extend(t for t in _REVOKE_NOW_THREADS if t.is_alive())
     return alive
+
+
+def may_be_gh_login(grant: Any) -> bool:
+    """Whether ``grant`` is a GitHub token whose owner did not say which kind it lent.
+
+    Owners from before the limited-token rule never set ``lent_source``, for a ``gh``
+    login and a stored token alike. An App's installation token is told apart by its
+    expiry and is limited whoever minted it.
+    """
+    return (
+        grant.credential_ref.kind == GITHUB_KIND
+        and not grant.lent_source
+        and not is_installation_grant(grant)
+    )
 
 
 def is_installation_grant(grant: Any) -> bool:

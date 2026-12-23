@@ -4960,7 +4960,7 @@ def _require_local_credential(key: str, provider: str) -> None:
         if github_mod.is_token_secret_key(key):
             # The copy of the token is held to the lend's rule (``sync.owner_copy``).
             _require_limited_token(lambda: github_mod.check_token_copy(key, _config_dir()))
-        elif sync_mod.secret_is_oauth_token(key, _config_dir()):
+        if sync_mod.secret_is_oauth_token(key, _config_dir()):
             name = secret_name_from_key(key)
             raise MeshRefusal(
                 github_mod.CODE_TOKEN_NOT_LIMITED,

@@ -951,7 +951,9 @@ except the provider-owned `LOP_PROVIDER_*` rows, which are never offered). The
 GitHub token (`secret:GITHUB_TOKEN`) is copied only when it passes the same
 limited-token check as a lend; any other token there is refused by name, and a copy
 of one delivered earlier is removed at the next sync. A GitHub OAuth token (`gho_`,
-the kind a `gh` login holds) is not copied under any name. For push and PRs share
+the kind a `gh` login holds) is not copied under any name when it can be read in the
+secret's value or description: as plain text, percent-encoded, behind JSON escapes, or
+in base64 (a `Basic` header or a Docker config, for example). For push and PRs share
 `github` instead; the copy is for an MCP server that declares
 `ref:GITHUB_TOKEN`. What
 arrives is that device's OWN material, and where it rests depends on the class.

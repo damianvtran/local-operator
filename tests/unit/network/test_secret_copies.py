@@ -28,10 +28,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import secrets
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
+from urllib.parse import quote
 
 import pytest
 
@@ -803,42 +805,110 @@ def test_the_check_per_reconcile_pass_and_per_value(
     assert mesh.api.user_requests[settled:] == [newer.decode()]
 
 
-#: Made up; only the prefix matters.
-_OAUTH = "gho_" + "madeup"
+#: Made up, in the documented shape: the prefix and 36 characters.
+_OAUTH = "gho_" + "madeup" * 6
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+_DOCKER = json.dumps({"auths": {"registry.test": {"auth": _b64(f"user:{_OAUTH}")}}}, indent=2)
 _WRAPPED = {
     name: text.encode()
     for name, text in {
         "plain": _OAUTH,
         "header": f"Bearer {_OAUTH}",
         "name-value": f"SETTING={_OAUTH}",
+        "inside-a-word": f"x{_OAUTH}y_and_more",
         "url": f"https://git.test/r?q={_OAUTH}",
         "url-encoded": f"https://git.test/r?q=x%3A{_OAUTH}",
         "url-encoded-twice": f"next=x%253A{_OAUTH}",
         "json": json.dumps({"value": _OAUTH}),
-        "json-escape": json.dumps(f"first line\n{_OAUTH}"),
-        "basic": "Basic " + base64.b64encode(f"user:{_OAUTH}".encode()).decode(),
+        "json-newline": json.dumps(f"first line\n{_OAUTH}"),
+        "json-u003d": '{"q": "a' + "\\u003d" + _OAUTH + '"}',
+        "json-u0022": '{"q": "' + "\\u0022" + _OAUTH + '"}',
+        "json-in-json": json.dumps(json.dumps({"q": f'"{_OAUTH}"'})),
+        "basic": "Basic " + _b64(f"user:{_OAUTH}"),
+        "basic-in-url": "https://git.test/r?h=" + quote("Basic " + _b64(f"user:{_OAUTH}"), safe=""),
+        "docker": _DOCKER,
+        "docker-base64": _b64(_DOCKER),
+        "docker-base64-in-url": "c=" + quote(_b64(_DOCKER), safe=""),
+        "base64url": base64.urlsafe_b64encode(f"??>>{_OAUTH}".encode()).decode().rstrip("="),
     }.items()
 }
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        b"xgho_madeup",
-        b"my_gho_madeup",
-        b"%78gho_madeup",
-        b"gho_",
-        b"gho-madeup",
-        b"ghp_madeup",
-        b"github_pat_madeup",
-        base64.b64encode(bytes(range(256)) * 8),
-        b"",
-    ],
-)
-def test_a_value_without_an_oauth_token_is_not_taken_for_one(value: bytes) -> None:
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\n    "], ids=["lf", "crlf", "indented"])
+def test_wrapped_base64_hides_no_token_at_any_offset(newline: str) -> None:
     from local_operator.network.credentials import github as github_mod
 
-    assert not github_mod.carries_oauth_token(value)
+    for offset in range(120):
+        text = _b64("." * offset + _OAUTH + "." * 40)
+        lines = newline.join(text[n : n + 76] for n in range(0, len(text), 76))
+        assert github_mod.carries_oauth_token(f"data:{newline}{lines}".encode()), offset
+
+
+def _certificate() -> bytes:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def _ordinary_values() -> dict[str, bytes]:
+    """What people do store, and must still be able to copy."""
+    pem = _certificate()
+    account = {
+        "type": "service_account",
+        "private_key": pem.decode(),
+        "client_x509_cert_url": "https://certs.test/x509/robot%40project.test",
+        "notes": ["C:\\new\\folder", 'a "quoted" word'] * 400,
+    }
+    return {
+        "pem": pem,
+        "pem-chain": pem * 6,
+        "long-key": secrets.token_urlsafe(4096).encode(),
+        "hex-key": secrets.token_hex(4096).encode(),
+        "binary": secrets.token_bytes(65536),
+        "service-account": json.dumps(account).encode(),
+        "service-account-base64": base64.encodebytes(json.dumps(account).encode()),
+        "limited": b"github_pat_" + b"madeup" * 13,
+        "classic": b"ghp_" + b"madeup" * 6,
+        "prefix-only": b"gho_ and gho_short and xgho_",
+        "empty": b"",
+    }
+
+
+def test_ordinary_values_are_not_taken_for_a_token() -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    for name, value in _ordinary_values().items():
+        assert not github_mod.carries_oauth_token(value), name
+
+
+def test_a_scan_that_cannot_finish_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    text = "nothing here " * 8
+    for _ in range(github_mod.SCAN_ROUNDS + 1):
+        text = _b64(text)
+    assert github_mod.carries_oauth_token(text.encode()), "nested past the last round"
+    monkeypatch.setattr(github_mod, "SCAN_MAX_BYTES", 1000)
+    assert github_mod.carries_oauth_token(b"." * 1001)
+
+
+def test_a_token_in_the_description_is_not_copied_either(token_mesh: Any) -> None:
+    mesh = token_mesh
+    key = "secret:MY_NOTE"
+    mesh.store_a.set("MY_NOTE", b"an ordinary value", description=f"was {_OAUTH}")
+    _grant_row(mesh, key)
+    detail = _ask_copy(mesh, key)
+    assert detail["code"] == "github_token_not_limited" and _OAUTH not in str(detail)
 
 
 @pytest.mark.parametrize("value", _WRAPPED.values(), ids=_WRAPPED)

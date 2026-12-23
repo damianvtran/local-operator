@@ -250,6 +250,131 @@ def test_a_share_reaches_the_borrower_and_a_borrow_is_served_over_the_link(
     assert all(link.stray_replies == 0 for link in mesh.b.links.values())
 
 
+def _share_github(mesh: Any) -> None:
+    """The ``github`` row on both devices, as a share leaves it."""
+    from local_operator.network.credentials import github as github_mod
+
+    for root in (mesh.a.root, mesh.b.root):
+        document = placement_mod.PlacementDocument.load(
+            mesh.network_id, root, self_device=mesh.owner
+        )
+        document.declare(
+            github_mod.GITHUB_KEY,
+            owner_device=mesh.owner,
+            owner_device_name="owner",
+            kind=github_mod.GITHUB_KIND,
+            by=mesh.owner,
+        )
+        document.grant(github_mod.GITHUB_KEY, mesh.borrower, scope="device", by=mesh.owner)
+        document.save()
+
+
+@pytest.mark.parametrize("checked_first", [True, False], ids=["failed-check", "owner-just-away"])
+def test_a_gh_login_lent_before_the_owner_was_updated_is_not_held(
+    mesh: Any, monkeypatch: pytest.MonkeyPatch, checked_first: bool
+) -> None:
+    """The borrower's relay runs throughout; the owner is updated, then goes away.
+
+    The old owner is the real one with its grant put back into the earlier wire shape:
+    a ``gh`` login, a full offline hold, and no word on what was lent.
+    """
+    import dataclasses
+
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials import owner as owner_mod
+    from local_operator.network.credentials import renew_push
+    from local_operator.network.credentials.github_source import (
+        GithubSource,
+        LendSource,
+    )
+    from local_operator.secrets import access
+    from tests.unit.network.test_credentials_held_offline import (
+        _restart_owner,
+        _stop_owner,
+    )
+    from tests.unit.network.test_relay_e2e import serve_shaped_relay
+
+    login = "gho_" + "madeup" * 6
+    access.open_store(mesh.a.root, create=True).set("GITHUB_TOKEN", b"github_pat_made-up")
+    _share(mesh)
+    assert _pulled_or_held(mesh, STUB_PROVIDER)
+    _share_github(mesh)
+    broker = owner_mod.MeshCredentialBroker
+    lend = broker._grant_from_owner_token
+
+    async def old_source(_self: Any, root: Any, _minter: Any) -> LendSource:
+        named = github_mod.Designation(repositories=("acme/one",), origin="explicit")
+        return LendSource(github_mod.SOURCE_TOKEN, login, "none", named)
+
+    def old_grant(self: Any, **kwargs: Any) -> Any:
+        return dataclasses.replace(lend(self, **kwargs), lent_source="", lent_expires="")
+
+    with monkeypatch.context() as old:
+        old.setattr(GithubSource, "resolve", old_source)
+        old.setattr(broker, "_grant_from_owner_token", old_grant)
+        client = _borrower_client(mesh)
+        leases = {n: client.request_grant_sync("github", session_id=n) for n in ("one", "two")}
+        for lease in leases.values():
+            assert isinstance(lease, Grant) and lease.access_token == login, lease
+        # What the relay holds for its sessions, fetched from the same owner.
+        relay_client = MeshCredentialClient.for_relay(mesh.b)
+        assert relay_client is not None
+        assert renew_push.renew_key(mesh.b, relay_client, mesh.owner, "github") == "renewed"
+        assert renew_push.held_keys(mesh.b) == ["github"]
+
+    def down(_self: Any, _token: str) -> Any:
+        raise github_mod.GithubApiError("offline", "synthetic")
+
+    monkeypatch.setattr(github_mod.GithubMinter, "authenticated_user", down)
+    _stop_owner(mesh)
+    soon = 5_000 if checked_first else -1
+    first = leases["one"]
+    assert isinstance(first, Grant)
+    first.grant_expires_at_ms = int(time.time() * 1000) + soon
+    if checked_first:
+        updated = _restart_owner(mesh, monkeypatch)
+        try:
+            refused = client.request_grant_sync("github", session_id="one")
+            assert isinstance(refused, BrokerError), "the gh login outlived the failed check"
+            assert refused.code == github_mod.CODE_TOKEN_UNVERIFIED
+            assert client.grants.peek("github", "two") is None
+        finally:
+            updated.stop()
+        assert net_fixtures.wait_for(lambda: not any(k.alive for k in mesh.b.links.values()))
+
+    def ask(asking: MeshCredentialClient, session: str) -> Any:
+        return asking.request_grant_sync(
+            "github", session_id=session, hold_fallback_session_ids=("one",)
+        )
+
+    sessions = ("one", "two", "a-subagent") if checked_first else ("one", "a-subagent")
+    for session in sessions:
+        after = ask(client, session)
+        assert isinstance(after, BrokerError) and after.code == "owner_offline", (session, after)
+
+    # The borrower restarts: nothing it kept on disk brings the login back.
+    mesh.b.stop()
+    for path in mesh.b.root.rglob("*"):
+        if path.is_file():
+            assert login.encode() not in path.read_bytes(), path
+    again = serve_shaped_relay(
+        mesh.b.root,
+        monkeypatch,
+        settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1"),
+        identity=mesh.b.identity,
+        audit=mesh.b.audit,
+    )
+    again.bind()
+    again.bind_control()
+    again.start()
+    try:
+        assert renew_push.held_keys(again) == []
+        after = ask(_borrower_client(mesh), "one")
+        assert isinstance(after, BrokerError), after
+    finally:
+        again.stop()
+
+
 def test_four_waiting_github_borrows_do_not_fail_a_model_borrow(
     mesh: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -272,19 +397,7 @@ def test_four_waiting_github_borrows_do_not_fail_a_model_borrow(
     monkeypatch.setattr(github_mod.GithubMinter, "authenticated_user", silent)
     _share(mesh)
     assert _pulled_or_held(mesh, STUB_PROVIDER)
-    for root in (mesh.a.root, mesh.b.root):
-        document = placement_mod.PlacementDocument.load(
-            mesh.network_id, root, self_device=mesh.owner
-        )
-        document.declare(
-            github_mod.GITHUB_KEY,
-            owner_device=mesh.owner,
-            owner_device_name="owner",
-            kind=github_mod.GITHUB_KIND,
-            by=mesh.owner,
-        )
-        document.grant(github_mod.GITHUB_KEY, mesh.borrower, scope="device", by=mesh.owner)
-        document.save()
+    _share_github(mesh)
     client = _borrower_client(mesh)
     try:
         with ThreadPoolExecutor(max_workers=relay.SLOW_OP_WORKERS) as pool:
@@ -298,7 +411,10 @@ def test_four_waiting_github_borrows_do_not_fail_a_model_borrow(
             grant = client.request_grant_sync(STUB_PROVIDER, session_id="model")
             assert isinstance(grant, Grant), grant
             refusals = [ask.result(15) for ask in waiting]
-        assert {r.code for r in refusals} == {github_mod.CODE_TOKEN_UNVERIFIED}, refusals
+        codes = {r.code for r in refusals if isinstance(r, BrokerError)}
+        assert len(refusals) == relay.SLOW_OP_WORKERS and codes == {
+            github_mod.CODE_TOKEN_UNVERIFIED
+        }, refusals
         assert len(asked) == 1
     finally:
         release.set()

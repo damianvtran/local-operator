@@ -858,7 +858,8 @@ def test_a_slow_check_is_shared_bounded_and_its_late_answer_used(
             assert len(asked) == 1
         finally:
             release.set()
-            source._check_thread.join(3)
+            for thread in list(source._checking):
+                thread.join(3)
         assert _ask(rig)["kind"] == "grant"
         assert len(asked) == 1, "GitHub's late answer was thrown away"
 
@@ -905,3 +906,40 @@ def test_an_unfinished_check_refuses_the_ask_and_leaves_confirmed_leases_alone(
     github_api.user_status = 401
     assert borrow("new").code == github_mod.CODE_TOKEN_UNUSABLE
     assert all(b.client.grants.peek("github", name) is None for name in leases)
+
+
+def test_two_tokens_asked_about_in_turn_share_the_slots(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One check per token however the asks alternate, and a cap on all of them."""
+    from local_operator.network.credentials import github_source
+
+    source = github_source.GithubSource()
+    release = threading.Event()
+    asked: list[str] = []
+
+    def slow(token: str, *, minter: Any = None) -> str:
+        asked.append(token)
+        assert release.wait(5)
+        return "none"
+
+    monkeypatch.setattr(github_mod, "check_limited_token", slow)
+    monkeypatch.setattr(github_source, "CHECK_TIMEOUT_S", 0.02)
+
+    def refused(token: str) -> bool:
+        with pytest.raises(github_mod.GithubTokenError) as caught:
+            source.confirm(token)
+        return caught.value.kind == "unverified"
+
+    try:
+        for _ in range(6):
+            assert refused("upper") and refused("lower")
+        assert sorted(asked) == ["lower", "upper"]
+        for n in range(8):
+            source.invalidate()  # a revoke forgets the answers, never the running calls
+            assert refused(f"other-{n}")
+        assert len(asked) == len(source._checking) == github_source.CHECK_SLOTS
+    finally:
+        release.set()
+        source.close()
+    assert not source._checking

@@ -46,6 +46,9 @@ CHECK_RETRY_S = 5.0
 # An answer that came after its callers had gone serves the next one within this time;
 # otherwise a GitHub that is merely slower than the limit could never confirm a token.
 CHECK_LATE_S = 60.0
+# Checks running at once, whatever the number of tokens (a case variant of the name can
+# hold a different one). Another token is refused until one of them ends.
+CHECK_SLOTS = 4
 
 
 class SourceBusy(TimeoutError):
@@ -64,10 +67,9 @@ class LendSource:
 
 
 class _Check:
-    """One question to GitHub about one token, and its answer. Holds the digest only."""
+    """One question to GitHub about one token, and its answer. Never the token itself."""
 
-    def __init__(self, digest: str, at: float, wall: float) -> None:
-        self.digest = digest
+    def __init__(self, at: float, wall: float) -> None:
         self.at, self.wall = at, wall  # when it was asked, then when it was answered
         #: ``("", expires)``, or ``(refusal kind, "")``.
         self.answer: concurrent.futures.Future[tuple[str, str]] = concurrent.futures.Future()
@@ -156,8 +158,9 @@ class GithubSource:
         self._confirmed: tuple[str, str] | None = None
         self._confirmed_at = 0.0
         self._confirmed_wall = 0.0
-        self._check: _Check | None = None
-        self._check_thread: threading.Thread | None = None
+        #: By token digest, so two tokens asked about in turn do not evict each other.
+        self._checks: dict[str, _Check] = {}
+        self._checking: set[threading.Thread] = set()
         self._clock = time.monotonic
         self._wall_clock = time.time
 
@@ -171,7 +174,8 @@ class GithubSource:
         with self._lock:
             self._epoch += 1
             self._confirmed = None
-            self._check = None
+            # One still running keeps its slot, but nobody waits for its answer.
+            self._checks.clear()
 
     async def resolve(self, root: Path | None, minter: Any) -> LendSource:
         with self._lock:
@@ -263,16 +267,20 @@ class GithubSource:
         with self._lock:
             if self._closed:
                 raise github.token_error("unverified")
-            check = self._check
-            if check is None or check.digest != digest or self._spent(check):
-                check = self._check = _Check(digest, self._clock(), self._wall_clock())
-                self._check_thread = threading.Thread(
+            self._checks = {d: c for d, c in self._checks.items() if not self._spent(c)}
+            check = self._checks.get(digest)
+            if check is None:
+                if len(self._checking) >= CHECK_SLOTS:
+                    raise github.token_error("unverified")
+                check = self._checks[digest] = _Check(self._clock(), self._wall_clock())
+                thread = threading.Thread(
                     target=contextvars.copy_context().run,
                     args=(self._ask_github, check, token, minter),
                     name="mesh-github-check",
                     daemon=True,
                 )
-                self._check_thread.start()
+                thread.start()
+                self._checking.add(thread)
             wait_s = max(0.0, CHECK_TIMEOUT_S - self._age(check))
         try:
             refused, expires = check.answer.result(wait_s)
@@ -295,6 +303,7 @@ class GithubSource:
             answer = ("unverified", "")
         with self._lock:
             check.at, check.wall = self._clock(), self._wall_clock()
+            self._checking.discard(threading.current_thread())
         check.answer.set_result(answer)
 
     def _age(self, check: _Check) -> float:
@@ -331,7 +340,7 @@ class GithubSource:
         self.invalidate()
         with self._lock:
             self._closed = True
-            threads = (self._thread, self._check_thread)
+            threads = (self._thread, *self._checking)
         ends = time.monotonic() + timeout
         for thread in threads:
             if thread is not None:

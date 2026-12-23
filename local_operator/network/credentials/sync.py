@@ -409,26 +409,34 @@ def _copied_token(meta: Mapping[str, Any]) -> bytes:
     return bytes.fromhex(str((meta.get("value") or {}).get("value") or ""))
 
 
-def secret_is_oauth_token(key: str, root: Path | None) -> bool:
-    """Whether ``key``'s stored value is one the copy refuses whatever its name (share verb)."""
-    from local_operator.network.credentials import github as github_mod
+def _carries_oauth_token(meta: Mapping[str, Any]) -> bool:
+    """Whether a GitHub OAuth token is in the secret's value or its description: both travel."""
+    from local_operator.network.credentials.github import carries_oauth_token
 
+    described = str((meta.get("value") or {}).get("description") or "").encode("utf-8", "replace")
+    return carries_oauth_token(_copied_token(meta)) or carries_oauth_token(described)
+
+
+def secret_is_oauth_token(key: str, root: Path | None) -> bool:
+    """Whether ``key``'s stored secret is one the copy refuses whatever its name (share verb)."""
     meta = _read_secret_value(key, root) if is_secret_key(key) else None
-    return meta is not None and github_mod.carries_oauth_token(_copied_token(meta))
+    return meta is not None and _carries_oauth_token(meta)
 
 
 def _token_ruled_out(key: str, meta: Mapping[str, Any], root: Path | None) -> str:
     """Why this secret is known not to be copyable, without a call; ``""`` otherwise.
 
-    :func:`github.copy_ruled_out` for the GitHub token's row; for every other secret,
-    only whether its value is a GitHub OAuth token (what a ``gh`` login holds).
+    For every secret, whether a GitHub OAuth token (what a ``gh`` login holds) is in it;
+    for the GitHub token's row also :func:`github.copy_ruled_out`.
     """
     from local_operator.network.credentials import github as github_mod
 
     if not is_secret_key(key):
         return ""
+    if _carries_oauth_token(meta):
+        return "not_limited"
     if not github_mod.is_token_secret_key(key):
-        return "not_limited" if github_mod.carries_oauth_token(_copied_token(meta)) else ""
+        return ""
     return github_mod.copy_ruled_out(key, _copied_token(meta), root)
 
 
@@ -3039,7 +3047,7 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
                     "no_value",
                     f"this device has no copyable value for {key!r} right now; nothing was copied",
                 )
-            if not github_mod.is_token_secret_key(key) and _token_ruled_out(key, meta, broker.root):
+            if is_secret_key(key) and _carries_oauth_token(meta):
                 return broker._refuse(
                     link,
                     key,
