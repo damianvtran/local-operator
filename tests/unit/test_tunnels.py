@@ -1298,9 +1298,18 @@ def _service_fixture(tmp_path, monkeypatch, connection, console_port, pinned_por
     from local_operator.tunnels import service
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    with closing(socket.socket()) as probe:
-        probe.bind(("127.0.0.1", 0))
-        free = probe.getsockname()[1]
+    # Two bind(0) probes in a row can be handed the same ephemeral port; the
+    # gateway port must differ from the harness port the record pins or
+    # tunnels.config refuses ("A harness cannot proxy back to the tunnel
+    # gateway"). Re-probe until the two differ.
+    for _ in range(10):
+        with closing(socket.socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        if free != pinned_port:
+            break
+    else:  # pragma: no cover - the kernel would have to repeat a port ten times
+        raise AssertionError(f"no free gateway port distinct from {pinned_port}")
     stored = _stored(connection, gateway_port=free)
     stored["record"]["harnesses"][0]["port"] = pinned_port
     config.save(stored)

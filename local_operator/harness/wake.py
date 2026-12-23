@@ -1390,7 +1390,10 @@ class WakeScheduler:
         to its stale active row. So a held id keeps the held row's one-shot SHAPE
         (due-now, no bounds) and takes only the caller's CONTENT (message,
         notify): an edit rewords it in place, still held, and its occurrence is
-        never repeated or discarded. A held id the caller DROPS was cancelled:
+        never repeated or discarded. UNLESS THE CALLER MOVED IT LATER: then the
+        hold goes and the incoming row is an ordinary wake at that time. A stale
+        pre-fire copy cannot look like that: a hold is due from the moment it fired.
+        A held id the caller DROPS was cancelled:
         the hold goes, and the row is reported to ``on_removed`` so the spool and
         any queued delivery it left behind are purged like any other cancel.
         """
@@ -1428,6 +1431,11 @@ class WakeScheduler:
             if held_id not in kept_ids:
                 removed.append(self._held.pop(held_id))
                 self._held_reasons.pop(held_id, None)
+        for row in incoming:
+            held = self._held.get(row.id)
+            if held is not None and row.next_due_at > held.next_due_at:
+                del self._held[row.id]
+                self._held_reasons.pop(row.id, None)
         # Runnable rows are the incoming ones that are NOT held; each held id
         # the caller kept is re-affirmed in place (content from the caller,
         # one-shot shape from the hold), so nothing resets it to a stale
@@ -1483,7 +1491,10 @@ class WakeScheduler:
             for schedule in due:
                 occurrence = schedule.fired_count + 1
                 if schedule.every_ms is None:
-                    planned_total: int | None = 1
+                    # A one-shot that has fired before is the last run of a
+                    # bounded repeat, re-armed without its bounds by a departing
+                    # runtime: its count is known, its total is not ("3/1").
+                    planned_total: int | None = None if schedule.fired_count else 1
                 else:
                     planned_total = schedule.limit
                 record = self._loaded.pop(schedule.id, None)
@@ -1595,6 +1606,40 @@ class WakeScheduler:
             self._held_reasons.clear()
             logger.info("wake scheduler: handed %d pending wake(s) to the successor", handed)
             return handed
+
+    async def release_pending(self) -> int:
+        """Give held handles back to THIS timer: no successor is coming.
+
+        The counterpart of :meth:`handover_pending` for a departure that was
+        ABANDONED (``ServingSessionHandle.end_drain``). A hold is only right while
+        a successor is on its way; a runtime that keeps serving is the only owner
+        left, so a row still held would wait for as long as the process lives
+        (measured 2026-12-22: 12 h, while every later wake in the same session
+        fired on time).
+
+        UNDER THE WRITE LOCK, so it must not be called from a deliver hook: a pump
+        may be mid-delivery when the drain is abandoned, and it assigns
+        ``_schedules`` from its own snapshot when it finishes. Waiting for it also
+        picks up a hold that pump was still about to register.
+
+        Nothing is persisted here. A hold a pump registered was written by that
+        pump; one registered at a turn's end was not, and is only durable once the
+        pump that fires it persists. The rows are due now, so ``_arm`` fires them on
+        the next tick. Returns how many were released.
+        """
+        async with self._write_lock:
+            if self._disposed or not self._held:
+                return 0
+            # ``schedules`` applies the held-row-wins rule, so an id is never live twice.
+            rows = list(self.schedules)
+            released = len(self._held)
+            self._held.clear()
+            self._held_reasons.clear()
+            self._schedules = rows
+            self._arm()
+            self._notify_change()
+            logger.info("wake scheduler: released %d held wake(s) to this runtime", released)
+            return released
 
     def dispose(self) -> None:
         """Cancel the armed timer AND every in-flight tick task. asyncio has
