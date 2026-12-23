@@ -658,5 +658,15 @@
     "role": "--yes refusal; the flags are verbatim",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.subagents_stay": {
+    "role": "first line of the move preview when the conversation started subagents: the move is refused for now. {count} is a number",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders} and --flags verbatim"
+  },
+  "cli.sessions_move_workset.receipt_subagents_stay": {
+    "role": "receipt line after a --keep copy: the subagent conversations were not copied. {count} is a number",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders} and --flags verbatim"
   }
 }

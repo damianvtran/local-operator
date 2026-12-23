@@ -131,40 +131,59 @@ Bounded and deterministic: build a finite candidate set of repositories, then a
 finite candidate set of their worktrees, then keep the ones this session tree
 touched.
 
-1. **Session tree** = the session plus every subagent child session it launched,
-   recursively. Children are separate session directories; the parent's
-   `subagent-lane-<job>.v1.json` / `subagent-stop-<job>.v1.json` receipts carry
-   `child_session_id` (`session/subagent_ledger.py:204`, `:222`, `:373`).
-2. **Path seeds**, per session in the tree:
-   - the recorded cwd (`carry.resolve_cwd(session_dir)`, `carry.py:186`) and every
-     earlier cwd recorded by cwd moves;
-   - **file provenance records** (`<session>/.file-provenance/*.json`, PR #4108,
-     `session/file_provenance.py`) — each record's `file.path`. Evaluation: useful
-     but **not sufficient as the authority**. It is metadata-only and owner-local
-     (good: no bytes, never copied), covers user/assistant text, absolute tool args
-     and `bash` literal paths (QA #4108 rows a1/b1/b3), but excludes the scratchpad
-     and config root, sensitive paths, files > 256 MiB, unresolvable shell
-     expansions, and every session older than #4108. Measured on this node:
-     **11 of 461 sessions** have a `.file-provenance/` directory.
-   - **literal transcript mentions**: for each candidate worktree path from step 3,
-     a substring search of the session's `transcript.jsonl` (and archive forms,
-     read through the existing restore) for that path or its `~/` form. This is the
-     fallback that covers old sessions and `cd`/`git -C` usage provenance cannot see.
+1. **Session tree** = the session plus every subagent it launched, recursively, from
+   the guard's lineage registry (`provenance.read_lineage`, `parent` links only), else
+   each session's `origin.json`. The launch receipts are not enough: the harness writes
+   `subagent-lane-<job>.v1.json` in the CHILD's directory, so a parent has none. A child
+   whose directory is gone still counts for the ledger lookup below.
+2. **Path seeds**, per session in the tree, and what each one proves:
+
+   | Seed | Source | Effect |
+   | --- | --- | --- |
+   | recorded cwd | `recorded_cwd` | the session's own: planned |
+   | `write`/`edit` tool path | transcript, `.file-provenance` | the session's own: planned |
+   | worktree created by the tree | guard ledger, asked by creator (`provenance.worktrees_created_by`), same dev, inode and stamp | the session's own: planned |
+   | folder its own calls ran in | bash/eval arguments: `cd`, `git -C`, a `cwd` argument, a redirection, `git worktree add` (`workset_scan`) | unclear |
+   | created here, but not provably the same folder now | guard ledger, other generation | unclear |
+   | any other path | transcript text, a file it only read, a launch brief | mention |
+
+   A provenance record is NOT a write: most are reads, so each one is matched to the
+   tool call that made it. Transcripts are streamed to their end; a head limit hid the
+   worktrees of a long conversation's later work.
+
+   **Unclear** folders with uncommitted files or commits on no remote get state
+   `unclear`, and the gate refuses `working_set_unclear` until each has an answer
+   (`--take-folder` / `--leave-folder`, `decisions` on the consent frame). Clean ones are
+   listed with the mentions. An answer for any other folder changes nothing.
+
+   **Mentions** are never planned, whatever they hold (review R8/S5). A preview shown on
+   the owner names those with unsaved work and their counts (`mentioned_work`). The wire
+   block carries only `mentioned_unsaved: true`.
+
+   **Unreadable ledger**: folders the session worked in become `unclear` as above, and a
+   mentioned folder with unsaved work is listed `left_behind: ownership_unknown`, so the
+   move needs confirmation. It never reads as "nothing owned".
+
+   **Not copied, but named**: a clean, fully pushed worktree whose change is already in
+   the default branch (`already_merged`: an ancestor with local commits, or an equal
+   patch-id for a squash merge), and rows past `MAX_PLANNED_WORKTREES`
+   (`too_many_worktrees`; folders with unsaved work are kept first).
 3. **Repositories** = `git rev-parse --git-common-dir` of every seed that is inside a
    git work tree. **Worktrees** = `git worktree list --porcelain` of each repository.
-4. **Keep** a worktree when any of: a seed lies inside it; its path (or `~/` form)
-   is literally mentioned in a session-tree transcript; its admin directory
-   `<common>/worktrees/<name>` was created after the session's `created_at.json`
-   **and** is mentioned (creation alone is not attribution — concurrent sessions
-   create worktrees too).
-5. Each kept worktree records `sources: ["cwd" | "provenance" | "mention" |
-   "subagent:<child_id>"]` so the user can see why it is in the set.
+4. **Attribute** each seed to the deepest registered worktree that contains it. A sibling
+   worktree nobody touched is not in the set.
+5. Each worktree records its `sources` (`cwd`, `provenance`, `created`, `recreated`,
+   `ran`, `mention`, `subagent:<child_id>[:ran|:mention]`), which decide the effect above.
 
 **Contention**: a kept worktree that is the cwd of another *live* session outside
 this tree (live per the runtime registry, `session/runtime/registry.py`; cwd via
 `carry.resolve_cwd` of that session's directory) is marked
 `state: "left_behind", reason: "contended", by: [<session ids>]`. Moving it would
 hand a tree another writer is using to a second device.
+
+**Subagents on disk (temporary)**: a move copies one session directory, so a session with
+subagent sessions here is refused `subagents_not_carried` before anything is copied, and
+the preview says so (`mobility._subagents_stay`). `--keep` goes ahead with a note.
 
 ### 3.3 Per-worktree facts (all read-only)
 

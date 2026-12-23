@@ -131,7 +131,6 @@ from local_operator.remote_compute.arguments import add_remote_arguments, wants_
 from local_operator.resume import RESUME_LATEST
 
 if TYPE_CHECKING:
-    import threading
     from collections.abc import Sequence
 
     from local_operator.agents import AgentData, AgentRegistry

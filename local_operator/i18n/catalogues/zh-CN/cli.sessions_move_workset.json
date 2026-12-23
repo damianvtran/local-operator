@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "将此文件夹留在原处，移动时不包含它（可重复使用）",
   "cli.sessions_move_workset.preview_progress": "仍在检查工作文件（{seconds} 秒）…",
   "cli.sessions_move_workset.preview_failed": "预览未完成，因此此对话的工作文件未知。未移动任何内容。",
-  "cli.sessions_move_workset.yes_unclear": "--yes 未确认：此对话曾在{source}上含有未保存工作的文件夹中运行命令，而 lop 无法判断它们是否属于此对话。未移动任何内容。请用 --take-folder 或 --leave-folder 逐一决定。"
+  "cli.sessions_move_workset.yes_unclear": "--yes 未确认：此对话曾在{source}上含有未保存工作的文件夹中运行命令，而 lop 无法判断它们是否属于此对话。未移动任何内容。请用 --take-folder 或 --leave-folder 逐一决定。",
+  "cli.sessions_move_workset.subagents_stay": "{source}上的子智能体对话：{count}。移动会把它们留下，因此目前会被拒绝。一并移动的功能将在后续更新中提供。使用 --keep 时，副本不包含它们。",
+  "cli.sessions_move_workset.receipt_subagents_stay": "留在{source}上且不在此副本中的子智能体对话：{count}。"
 }

@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "इस फ़ोल्डर को वहीं छोड़ें और इसके बिना मूव करें (दोहराया जा सकता है)",
   "cli.sessions_move_workset.preview_progress": "वर्किंग फ़ाइलों की जाँच अभी जारी है ({seconds} से॰)…",
   "cli.sessions_move_workset.preview_failed": "प्रीव्यू पूरा नहीं हुआ, इसलिए इस बातचीत की वर्किंग फ़ाइलें अज्ञात हैं। कुछ भी मूव नहीं हुआ।",
-  "cli.sessions_move_workset.yes_unclear": "--yes ने पुष्टि नहीं की: इस बातचीत ने {source} पर असहेजे काम वाले फ़ोल्डरों में कमांड चलाए और lop नहीं बता सकता कि वे इसी के हैं या नहीं। कुछ भी मूव नहीं हुआ। हर एक के लिए --take-folder या --leave-folder से तय करें।"
+  "cli.sessions_move_workset.yes_unclear": "--yes ने पुष्टि नहीं की: इस बातचीत ने {source} पर असहेजे काम वाले फ़ोल्डरों में कमांड चलाए और lop नहीं बता सकता कि वे इसी के हैं या नहीं। कुछ भी मूव नहीं हुआ। हर एक के लिए --take-folder या --leave-folder से तय करें।",
+  "cli.sessions_move_workset.subagents_stay": "{source} पर उप-एजेंट बातचीत: {count}। मूव करने पर वे पीछे छूट जाएँगी, इसलिए अभी इसे अस्वीकार किया जाता है। उन्हें साथ ले जाने की सुविधा एक अपडेट में आ रही है। --keep के साथ कॉपी उनके बिना बनती है।",
+  "cli.sessions_move_workset.receipt_subagents_stay": "उप-एजेंट बातचीत जो {source} पर ही रहती हैं और इस कॉपी में नहीं हैं: {count}।"
 }

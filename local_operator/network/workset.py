@@ -42,7 +42,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -851,18 +851,6 @@ def collect_seeds(
         cwd = _absolute_seed(recorded, home_path)
         if cwd and os.path.realpath(cwd) != os.path.realpath(directory):
             seeds.append(Seed(cwd, tag or "cwd"))
-        provenance = directory / ".file-provenance"
-        try:
-            records = sorted(provenance.glob("*.json"))
-        except OSError:
-            records = []
-        for record in records[:_MAX_PROVENANCE]:
-            proof = _read_json(record)
-            frozen = proof.get("file") if isinstance(proof, dict) else None
-            path = frozen.get("path") if isinstance(frozen, dict) else None
-            path = _absolute_seed(path, home_path)
-            if path:
-                seeds.append(Seed(path, tag or "provenance"))
         evidence = read_evidence(directory, home=home_path, cwd=cwd)
         if not evidence.complete:
             # The transcript is what says where bash worked. Unread, "nothing unclear"
@@ -870,6 +858,8 @@ def collect_seeds(
             raise WorksetUnknown(
                 "transcript", str(directory), "transcript unreadable", "transcript_unreadable"
             )
+        seeds.extend(Seed(p, tag or "provenance") for p in sorted(evidence.wrote))
+        seeds.extend(_provenance_seeds(directory, tag, evidence.calls, home_path))
         seeds.extend(Seed(p, f"{tag}:ran" if tag else "ran") for p in sorted(evidence.ran))
         fresh = evidence.mentions - mentions_seen
         mentions_seen |= fresh
@@ -878,6 +868,43 @@ def collect_seeds(
         seeds.extend(Seed(p, f"{tag}:mention" if tag else "mention") for p in sorted(fresh))
     created, readable = _created_seeds(root, session_ids)
     return Discovery((*seeds, *created), readable)
+
+
+def _provenance_seeds(
+    directory: Path, tag: str, calls: Mapping[str, str], home: Path
+) -> Iterable[Seed]:
+    """Seeds from one session's ``.file-provenance`` records, by what each one proves.
+
+    A RECORD IS NOT A WRITE (measured 2026-12-23: of 720 tool records in 40 sessions, 639
+    were ``read`` or ``grep``, and a subagent's launch brief leaves one for every path its
+    text names). Taking them all as "the session wrote here" planned repositories it had
+    only read, which review R8/S5 forbids; it went unnoticed because subagents were never
+    found. So: a write or edit owns the folder, a path in text or a read is a mention, and
+    a call made inside another tool (``eval``), which could be either, is ``ran``. A
+    record without a source class predates the field and keeps its old meaning.
+    """
+    from local_operator.network.workset_scan import WRITING_TOOLS
+
+    try:
+        records = sorted((directory / ".file-provenance").glob("*.json"))
+    except OSError:
+        return
+    for record in records[:_MAX_PROVENANCE]:
+        proof = _read_json(record)
+        frozen = proof.get("file") if isinstance(proof, dict) else None
+        path = _absolute_seed(frozen.get("path") if isinstance(frozen, dict) else None, home)
+        if not path:
+            continue
+        kind = ""
+        if proof.get("source_class") in ("user", "assistant"):
+            kind = "mention"
+        elif proof.get("source_class") is not None:
+            tool = calls.get(str(proof.get("call_id") or ""))
+            kind = "ran" if tool is None else ("" if tool in WRITING_TOOLS else "mention")
+        if kind:
+            yield Seed(path, f"{tag}:{kind}" if tag else kind)
+        else:
+            yield Seed(path, tag or "provenance")
 
 
 def _created_seeds(root: Path, session_ids: Iterable[str]) -> tuple[list[Seed], bool]:
@@ -988,6 +1015,8 @@ GIT_FAILURE_CAUSES = (
     "git_missing",
     "timeout",
     "git_error",
+    # Not git's: the conversation's own transcript could not be read to its end.
+    "transcript_unreadable",
 )
 
 
@@ -1010,7 +1039,12 @@ def git_failure_cause(stderr: bytes | str = b"", exc: BaseException | None = Non
 
 
 def _git(
-    cwd: Path | str, *args: str, binary: bool = False, limit: int = 0, required: str = ""
+    cwd: Path | str,
+    *args: str,
+    binary: bool = False,
+    limit: int = 0,
+    required: str = "",
+    stdin: bytes | None = None,
 ) -> Any:
     """Run one read-only git command; ``None`` on failure (absent ref, not a repo).
 
@@ -1039,6 +1073,8 @@ def _git(
         else:
             completed = subprocess.run(
                 command,
+                input=stdin,
+                stdin=subprocess.DEVNULL if stdin is None else None,
                 capture_output=True,
                 env=_git_env(),
                 timeout=_GIT_TIMEOUT_S,
@@ -1225,6 +1261,7 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
     by_repo: dict[Path, tuple[Path, list[Path]]] = {}
     commons: dict[Path, Path] = {}
     members: dict[Path, list[tuple[Path, bool]]] = {}
+    asked = _common_dirs(tops)
     for top, tagged in tops.items():
         passive = mention_only(item.split("\0", 1)[0] for item in tagged)
         if _broken_gitdir_pointer(top):
@@ -1237,13 +1274,11 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
             raise WorksetUnknown(
                 "discover", str(top), "gitdir pointer target is missing", "not_a_repository"
             )
-        common = _git(
-            top,
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-            required="" if passive else "discover",
-        )
+        common = asked[top]
+        if isinstance(common, WorksetUnknown):
+            if passive:
+                continue
+            raise common
         if not isinstance(common, str) or not common:
             if passive:
                 continue
@@ -1282,6 +1317,28 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
                 sources=sources,
             )
     return sorted(found.values(), key=lambda c: str(c.path))
+
+
+def _common_dirs(tops: Iterable[Path]) -> dict[Path, Any]:
+    """Each top's git common dir, or the :class:`WorksetUnknown` that asking raised. The
+    caller decides which failures matter; asking is all that runs side by side here."""
+
+    def ask(top: Path) -> Any:
+        if _broken_gitdir_pointer(top):
+            return None  # the caller classes it from the filesystem
+        try:
+            return _git(
+                top,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                required="discover",
+            )
+        except WorksetUnknown as failure:
+            return failure
+
+    items = list(tops)
+    return dict(zip(items, _in_parallel(ask, items), strict=True))
 
 
 def _deepest_containing(directory: Path, worktrees: list[Path]) -> Path | None:
@@ -1383,13 +1440,13 @@ def classify_exclusions(worktree: Path, entries: Iterable[str], *, home: Path) -
             return []  # absent, over the bound, or binary: the table is text-shaped
         return list(credential_classes(data.decode("utf-8", "replace")))
 
-    out: list[Excluded] = []
+    verdicts: dict[str, Excluded | None] = {}
     for relative in dict.fromkeys(entries):
         absolute = worktree / relative
         shown = home_relative(absolute, home)
         rule = is_sensitive(str(absolute), cwd=str(worktree))
         if rule:
-            out.append(Excluded(shown, "secret_path", rule))
+            verdicts[relative] = Excluded(shown, "secret_path", rule)
             continue
         data: bytes | None = None
         try:
@@ -1402,25 +1459,63 @@ def classify_exclusions(worktree: Path, entries: Iterable[str], *, home: Path) -
         except OSError:
             data = None
         classes = text_classes(data)
-        if not classes:
-            # QA Q4 (#4245): the STAGED copy travels too (the snapshot's index
-            # commit), and it can hold a secret the working file no longer does —
-            # or the working file is gone. Scanned here so the consent screen lists
-            # it withheld; the snapshot then reverts that index entry (``_trees``)
-            # instead of the outgoing-object scan refusing the whole worktree as a
-            # "history" secret with push-or-rewrite advice.
-            staged = _git(
-                worktree,
-                "cat-file",
-                "blob",
-                f":{relative}",
-                binary=True,
-                limit=_CONTENT_SCAN_MAX_BYTES + 1,
-            )
-            classes = text_classes(staged if isinstance(staged, bytes) else None)
+        verdicts[relative] = Excluded(shown, "secret_content", classes[0]) if classes else None
+    # QA Q4 (#4245): the STAGED copy travels too (the snapshot's index commit), and it
+    # can hold a secret the working file no longer does — or the working file is gone.
+    # Scanned here so the consent screen lists it withheld; the snapshot then reverts
+    # that index entry (``_trees``) instead of the outgoing-object scan refusing the
+    # whole worktree as a "history" secret with push-or-rewrite advice. All in two
+    # processes: one per changed file was most of a dirty worktree's preview time.
+    unsettled = [relative for relative, verdict in verdicts.items() if verdict is None]
+    for relative, staged in _index_blobs(worktree, unsettled):
+        classes = text_classes(staged)
         if classes:
-            out.append(Excluded(shown, "secret_content", classes[0]))
-    return out
+            shown = home_relative(worktree / relative, home)
+            verdicts[relative] = Excluded(shown, "secret_content", classes[0])
+    return [verdict for verdict in verdicts.values() if verdict is not None]
+
+
+def _index_blobs(worktree: Path, paths: list[str]) -> Iterable[tuple[str, bytes]]:
+    """``(path, bytes)`` of the staged copy of each of ``paths`` up to the scan bound.
+
+    Sizes first, then only the blobs small enough to scan, so a huge staged file is
+    never read. ``cat-file --batch`` takes one name per line, so a path holding a newline
+    is asked for on its own.
+    """
+    plain = [p for p in paths if "\n" not in p]
+    for path in (p for p in paths if "\n" in p):
+        blob = _git(
+            worktree,
+            "cat-file",
+            "blob",
+            f":{path}",
+            binary=True,
+            limit=_CONTENT_SCAN_MAX_BYTES + 1,
+        )
+        if isinstance(blob, bytes):
+            yield path, blob
+    if not plain:
+        return
+    names = "".join(f":{p}\n" for p in plain).encode("utf-8", "surrogateescape")
+    sizes = _git(worktree, "cat-file", "--batch-check", binary=True, stdin=names)
+    lines = sizes.split(b"\n")[: len(plain)] if isinstance(sizes, bytes) else []
+    wanted: list[tuple[str, bytes]] = []
+    for path, line in zip(plain, lines, strict=False):
+        fields = line.split(b" ")
+        # "<oid> blob <size>"; anything else is "<name> missing" (untracked, deleted).
+        if len(fields) == 3 and fields[1] == b"blob" and int(fields[2]) <= _CONTENT_SCAN_MAX_BYTES:
+            wanted.append((path, fields[0]))
+    if not wanted:
+        return
+    oids = b"".join(oid + b"\n" for _path, oid in wanted)
+    raw = _git(worktree, "cat-file", "--batch", binary=True, stdin=oids)
+    at = 0
+    for path, _oid in wanted if isinstance(raw, bytes) else []:
+        header, _, _ = raw[at:].partition(b"\n")
+        size = int(header.split(b" ")[2])
+        start = at + len(header) + 1
+        yield path, raw[start : start + size]
+        at = start + size + 1  # the newline after the blob
 
 
 def _history_exclusions(worktree: Path, *, home: Path) -> tuple[list[Excluded], bool]:
@@ -1571,22 +1666,51 @@ def _same_bytes(a: Path, b: Path) -> bool:
         return False
 
 
-def _changes(path: Path) -> tuple[list[str], list[str], list[str], bool, bool]:
-    """``(staged, unstaged, untracked, unmerged, truncated)`` of one worktree.
+@dataclass(frozen=True)
+class _Status:
+    """One ``git status``: the changes, and the branch facts the same call reports."""
 
-    Raises :class:`WorksetUnknown` when git cannot say: a failed ``status`` is not clean.
+    staged: list[str]
+    unstaged: list[str]
+    untracked: list[str]
+    unmerged: bool
+    truncated: bool
+    head: str  # "" on an unborn branch
+    branch: str  # "" when detached
+    upstream: str  # "" when unset, or set to a remote branch that is gone
+
+    @property
+    def paths(self) -> list[str]:
+        return list(dict.fromkeys([*self.staged, *self.unstaged, *self.untracked]))
+
+
+def _status(path: Path) -> _Status:
+    """Read one worktree's status; :class:`WorksetUnknown` when git cannot say (a failed
+    ``status`` is not clean).
+
+    ``--branch`` IN THE SAME CALL because a preview's time is process starts, not git's
+    work: on a loaded machine each one took about a second (2026-12-23), and HEAD, the
+    branch and its upstream used to be three more per worktree.
     """
-    status = _git(
+    out = _git(
         path,
         "status",
         "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
         "-z",
         "--untracked-files=all",
         binary=True,
         required="status",
     )
-    raw = status if isinstance(status, bytes) else b""
+    raw = out if isinstance(out, bytes) else b""
     staged, unstaged, untracked, unmerged = _parse_status(raw)
+    facts: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        if not entry.startswith(b"# "):
+            break  # headers come first
+        key, _, value = entry[2:].decode("utf-8", "surrogateescape").partition(" ")
+        facts[key] = value
     # NESTED REGISTERED WORKTREES ARE NOT THIS TREE'S DIRTY STATE. A primary whose
     # ``.worktrees/`` is not gitignored reports each nested worktree as an untracked
     # directory (an embedded repository); snapshotting that would carry it as a gitlink
@@ -1606,19 +1730,45 @@ def _changes(path: Path) -> tuple[list[str], list[str], list[str], bool, bool]:
                 entry.rstrip("/") == prefix or entry.startswith(prefix + "/") for prefix in nested
             )
         ]
-    return staged, unstaged, untracked, unmerged, raw.count(b"\0") > _MAX_STATUS_ENTRIES
+    head = facts.get("branch.oid", "")
+    branch = facts.get("branch.head", "")
+    return _Status(
+        staged=staged,
+        unstaged=unstaged,
+        untracked=untracked,
+        unmerged=unmerged,
+        truncated=raw.count(b"\0") > _MAX_STATUS_ENTRIES,
+        head="" if head == "(initial)" else head,
+        branch="" if branch == "(detached)" else branch,
+        # Git prints ``branch.ab`` only when the upstream ref still exists.
+        upstream=facts.get("branch.upstream", "") if "branch.ab" in facts else "",
+    )
+
+
+def _git_dir(path: Path) -> Path:
+    """The worktree's own git directory, from its ``.git`` entry (no process)."""
+    entry = path / ".git"
+    try:
+        if entry.is_file():
+            with entry.open("rb") as handle:
+                first = handle.read(_GITDIR_POINTER_MAX_BYTES).decode("utf-8", "replace")
+            target = first.splitlines()[0].removeprefix("gitdir:").strip()
+            return Path(target) if os.path.isabs(target) else path / target
+    except (OSError, IndexError):
+        pass
+    return entry
 
 
 def _unsaved_counts(path: Path) -> tuple[int, int]:
     """``(uncommitted files, commits on no remote)``; raises :class:`WorksetUnknown`."""
-    staged, unstaged, untracked, _unmerged, _truncated = _changes(path)
+    status = _status(path)
     unpushed = "0"
-    if _git(path, "rev-parse", "--verify", "-q", "HEAD"):
+    if status.head:
         unpushed = str(
             _git(path, "rev-list", "--count", "HEAD", "--not", "--remotes", required="unpushed")
         )
     return (
-        len(staged) + len(unstaged) + len(untracked),
+        len(status.staged) + len(status.unstaged) + len(status.untracked),
         int(unpushed) if unpushed.isdigit() else 0,
     )
 
@@ -1719,9 +1869,8 @@ def worktree_facts(
         path = Path(candidate)
         primary = Path(primary) if primary is not None else path
         is_primary = path == primary
-    head = _git(path, "rev-parse", "HEAD") or ""
-    branch = _git(path, "symbolic-ref", "-q", "--short", "HEAD") or ""
-    upstream = _git(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}") or ""
+    status = _status(path)
+    head, branch, upstream = status.head, status.branch, status.upstream
     remote = upstream.split("/", 1)[0] if upstream else "origin"
     remote_url = _strip_userinfo(_git(path, "remote", "get-url", remote) or "")
     base_ref = upstream or "origin/HEAD"
@@ -1740,8 +1889,7 @@ def worktree_facts(
         else "0"
     )
     bundle_bytes = int(bundle_raw) if isinstance(bundle_raw, str) and bundle_raw.isdigit() else 0
-    staged, unstaged, untracked, unmerged, truncated = _changes(path)
-    dirty_paths = list(dict.fromkeys([*staged, *unstaged, *untracked]))
+    dirty_paths = status.paths
     dirty_bytes = 0
     for relative in dirty_paths:
         try:
@@ -1749,20 +1897,18 @@ def worktree_facts(
         except OSError:
             pass  # a deletion: nothing to carry but the fact
     excluded = classify_exclusions(path, dirty_paths, home=home)
-    git_dir_raw = _git(path, "rev-parse", "--path-format=absolute", "--git-dir")
-    git_dir = Path(git_dir_raw) if isinstance(git_dir_raw, str) and git_dir_raw else path / ".git"
     reason = ""
     home_text = os.path.normpath(str(home))
     if not os.path.normpath(str(path)).startswith(home_text + os.sep):
         reason = "outside_home"  # §7: home-relative is the only path both devices share
-    elif truncated:
+    elif status.truncated:
         # The parse stopped at the bound, so the counts and the secret scan cover only
         # part of the tree. Never present a partial set as the whole: no move can carry
         # tens of thousands of dirty paths under the cap anyway.
         reason = "over_cap"
-    elif unmerged:
+    elif status.unmerged:
         reason = "unmerged"
-    elif _in_progress_operation(git_dir):
+    elif _in_progress_operation(_git_dir(path)):
         reason = "in_progress_operation"
     elif (path / ".gitmodules").is_file():
         reason = "submodule"
@@ -1786,9 +1932,9 @@ def worktree_facts(
         remote_url=remote_url,
         base=base,
         unpushed_commits=unpushed,
-        staged=len(staged),
-        unstaged=len(unstaged),
-        untracked=len(untracked),
+        staged=len(status.staged),
+        unstaged=len(status.unstaged),
+        untracked=len(status.untracked),
         dirty_bytes=dirty_bytes,
         bundle_bytes=bundle_bytes,
         is_primary=is_primary,
@@ -1853,7 +1999,7 @@ def _contenders(path: Path, live: Iterable[tuple[str, str]]) -> tuple[str, ...]:
     )
 
 
-def _in_parallel(work: Callable[[Candidate], Any], items: list[Candidate]) -> list[Any]:
+def _in_parallel(work: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
     """``work`` over ``items`` in order, a few at a time. The first exception propagates."""
     if len(items) < 2:
         return [work(item) for item in items]

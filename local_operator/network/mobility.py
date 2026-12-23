@@ -406,6 +406,9 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         # The fail-closed arm: the roles tree exists but cannot be read, so the
         # gate cannot say whether a move would drop definitions.
         "session_roles_unreadable",
+        # TEMPORARY: the conversation has subagent sessions on this device and a move
+        # does not carry them yet (``_subagents_stay``).
+        "subagents_not_carried",
         # PR #1756 round 1 (design finding D1), and it exists for the SENTENCE
         # discipline rather than the wire: split off ``unreachable`` so a consumer
         # can tell "a peer stopped answering" (its remedy is time) from "no row
@@ -473,19 +476,23 @@ def _nothing_to_carry_here(root: Path, session_id: str) -> bool:
     if not (Path(root) / "sessions" / session_id).is_dir():
         return True
     try:
+        if len(workset.session_tree(Path(root), session_id)) > 1:
+            return False  # that relay cannot refuse over them (``_subagents_stay``)
         manifest = workset.compute_manifest(
             Path(root),
             session_id,
             # Emptiness does not depend on the destination; its id only feeds the
             # scope digest, which nothing reads on this path.
             to_device="",
+            preview=True,
         )
     except Exception:  # noqa: BLE001 — unknown is not empty (fail closed)
         logger.info("mobility: could not read %s's working set", session_id, exc_info=True)
         return False
     # A cwd gap (unknown cwd, mentioned worktrees) is NOT nothing: those may be the
     # session's real work, and only the gate's confirmation may let them stay.
-    return bool(manifest.empty) and not manifest.cwd_gap
+    # Nor is a mentioned folder with unsaved work: only this build's preview names it.
+    return bool(manifest.empty) and not manifest.cwd_gap and not manifest.mentioned_work
 
 
 def stale_relay_message(root: Path | str | None = None) -> str:
@@ -4953,13 +4960,67 @@ def _workset_block(
             preview=True,
         )
     except workset.WorksetUnknown as failure:
-        return _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
+        unknown = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
+        return _note_subagents(server, session_id, unknown) or unknown
     block: dict[str, Any] = manifest.to_dict()
     details = manifest.local_details()
     if local:
         block.update(details)
     elif details:
         block["mentioned_unsaved"] = True
+    return _note_subagents(server, session_id, block) or block
+
+
+SUBAGENTS_STAY_CODE = "subagents_not_carried"
+
+
+def _subagents_stay(server: "RelayServer", session_id: str) -> dict[str, Any] | None:
+    """The refusal for a session whose subagents a move would leave behind, or ``None``.
+
+    TEMPORARY, AND THE ONLY PLACE THIS IS DECIDED: a move copies one session directory
+    (``sync.py`` leaves the roster out and nothing copies the children), so until it can
+    carry the whole tree, moving a parent would strand its subagents without a word. The
+    change that carries them replaces this function; its callers are the two places a
+    move starts, the preview, and the ``--keep`` note. It runs before anything is copied,
+    journaled or retired.
+    """
+    from local_operator.network import workset
+
+    count = len(workset.session_tree(Path(server.root), session_id)) - 1
+    if count < 1:
+        return None
+    noun = "subagent conversation" if count == 1 else "subagent conversations"
+    return {
+        "result": "refused",
+        "code": SUBAGENTS_STAY_CODE,
+        "message": (
+            f"this conversation has {count} {noun} on this device, and a move would leave "
+            f"{'it' if count == 1 else 'them'} behind, so nothing was moved. Moving "
+            "subagents with their conversation is coming in an update."
+        ),
+        "session_id": session_id,
+        "subagents": count,
+    }
+
+
+def _note_subagents(
+    server: "RelayServer", session_id: str, block: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """``block`` with the subagent count a surface shows; a bare one when there is none."""
+    stay = _subagents_stay(server, session_id)
+    if stay is None:
+        return block
+    if block is None:
+        # A keep copy with no worktrees has no block. ``transferred`` is left out on
+        # purpose: there were no files, so the receipt must not speak about any.
+        block = {
+            "state": "none",
+            "source": {
+                "device_id": server.identity.device_id,
+                "name": str(server._own_label()),  # noqa: SLF001
+            },
+        }
+    block["subagents"] = stay["subagents"]
     return block
 
 
@@ -5003,7 +5064,7 @@ def _workset_keep_gate(
         block = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
         block["transferred"] = False
         block["consent"] = "not_applicable_keep"
-        return None, block
+        return None, _note_subagents(server, session_id, block)
     if manifest.cwd_gap or manifest.cwd_rejected:
         refusal, arrival, _manifest = _workset_gate_full(
             server,
@@ -5018,12 +5079,12 @@ def _workset_keep_gate(
             # Additive: tells the receipt this block describes a COPY (the fork lacks
             # the folders) rather than a move (``workset_text.receipt_lines``).
             arrival["mode"] = "keep"
-        return refusal, arrival
+        return refusal, _note_subagents(server, session_id, arrival)
     if manifest.empty:
-        return None, None
+        return None, _note_subagents(server, session_id, None)
     block = workset.arrival_block(manifest)
     block["consent"] = "not_applicable_keep"
-    return None, block
+    return None, _note_subagents(server, session_id, block)
 
 
 def _workset_unknown_block(
@@ -5129,20 +5190,6 @@ def _workset_refusal(
             f"cannot say what a move to {to_label} would leave behind and nothing was "
             "moved. Fix that repository, or re-run with --without-working-set to move "
             "the conversation and leave every working file on this device."
-        ),
-        "working_set_unclear": (
-            "this conversation ran commands in folders with unsaved work that lop cannot "
-            "say belong to it ("
-            + ", ".join(
-                f"{row.get('path')}: "
-                f"{sum(int(row.get(k) or 0) for k in ('staged', 'unstaged', 'untracked'))} "
-                f"uncommitted, {int(row.get('unpushed_commits') or 0)} unpushed"
-                for row in block.get("worktrees") or []
-                if row.get("state") == "unclear"
-            )
-            + f"), so nothing was moved to {to_label}. For each one, re-run with "
-            "--take-folder <path> or --leave-folder <path>, or leave every folder here "
-            "with --without-working-set."
         ),
         "working_set_over_cap": (
             f"the working files are larger than this device sends in one move "
@@ -5739,6 +5786,7 @@ def _workset_preflight_local(
     # 2026-11-18): the destination answers for its own credentials and toolchains;
     # the flags ride the block the user confirms. Not a digest input (see
     # ``workset_probe``), so a probe that flaps never refuses a confirmed move.
+    unprobed = copy.deepcopy(block)
     asked: dict[str, Any] = {}
     block = _probe_destination(
         server,
@@ -5761,16 +5809,10 @@ def _workset_preflight_local(
         # (the session-only move stays available, security-lead ruling #4245).
         granted = isinstance(probe, dict) and probe.get("import_granted") is True
         if spoken < _ws_mod.WORKSET_TRANSFER_MIN_VERSION or not granted:
-            block = _workset_block(
-                server,
-                session_id,
-                to_device=target_device,
-                to_name=target_name,
-                carries=False,
-                decisions=decisions,
-                local=True,
-            )
-            _note_team_bridge_use(server, session_id, block)
+            # RESTATED, NOT RE-READ: only the carry answer differs, and reading every
+            # repository again doubled the slowest part of a preview.
+            block = {**unprobed, "carries_files": False}
+            block["scope_digest"] = _ws_mod.block_scope_digest(block, to_device=target_device)
             block = _probe_destination(
                 server,
                 block,
@@ -5786,13 +5828,16 @@ def _workset_preflight_local(
     # Unknown cwd with mentioned worktrees (``Manifest.cwd_gap``): nothing is planned,
     # but they may be the session's real work, so the user decides (retest, v0.111.4).
     required = required or bool(block.get("cwd_known") is False and block.get("mentioned"))
-    return {
+    answer: dict[str, Any] = {
         "ok": True,
         "dry_run": True,
         "session_id": session_id,
         "confirmation_required": required,
         "working_set": block,
     }
+    if block.get("subagents"):
+        answer["refusal"] = SUBAGENTS_STAY_CODE  # what the real move would answer
+    return answer
 
 
 def _arrival_active(server: "RelayServer", session_id: str, *, resuming: bool) -> bool:
@@ -6320,6 +6365,9 @@ def _source_prepare(
         workset_stays_reason = "kept_as_confirmed"
     workset_arrival: dict[str, Any] | None = None
     if not keep:
+        subagents = _subagents_stay(server, session_id)
+        if subagents is not None:
+            return subagents
         refused_ws, workset_arrival = _workset_gate(
             server,
             session_id,
@@ -8855,6 +8903,9 @@ def _offload(
                 working_set=refused_keep.get("working_set"),
             )
     else:
+        subagents = _subagents_stay(server, session_id)
+        if subagents is not None:
+            return _move_refusal(session_id, SUBAGENTS_STAY_CODE, str(subagents["message"]))
         refused_ws, offload_workset = _workset_gate(
             server,
             session_id,

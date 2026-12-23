@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "dejar esta carpeta donde está y mover sin ella (repetible)",
   "cli.sessions_move_workset.preview_progress": "Todavía se están comprobando los archivos de trabajo ({seconds} s)…",
   "cli.sessions_move_workset.preview_failed": "La vista previa no terminó, así que se desconocen los archivos de trabajo de esta conversación. No se movió nada.",
-  "cli.sessions_move_workset.yes_unclear": "--yes no confirmó: esta conversación ejecutó comandos en carpetas de {source} con trabajo sin guardar, y lop no puede saber si son suyas. No se movió nada. Decide sobre cada una con --take-folder o --leave-folder."
+  "cli.sessions_move_workset.yes_unclear": "--yes no confirmó: esta conversación ejecutó comandos en carpetas de {source} con trabajo sin guardar, y lop no puede saber si son suyas. No se movió nada. Decide sobre cada una con --take-folder o --leave-folder.",
+  "cli.sessions_move_workset.subagents_stay": "Conversaciones de subagentes en {source}: {count}. Un movimiento las dejaría atrás, así que por ahora se rechaza. Moverlas juntas llegará en una actualización. Con --keep, la copia se hace sin ellas.",
+  "cli.sessions_move_workset.receipt_subagents_stay": "Conversaciones de subagentes que se quedan en {source} y no están en esta copia: {count}."
 }

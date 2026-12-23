@@ -137,6 +137,12 @@ copy of a conversation a peer owns up to date without opening it, and
 `lop sessions move <id> --to local --from-replica` recovers that copy as a new
 session for when the device that held it is gone.
 
+Before anything moves, `--dry-run` lists the git worktrees that go along: the ones the
+conversation or its subagents created or wrote to. If it ran commands in another folder
+that has unsaved work, the move stops and names it, and you answer with
+`--take-folder PATH` or `--leave-folder PATH`. Folders it only mentioned are never sent.
+A conversation that has subagents cannot be moved yet; that is coming in an update.
+
 <p align="center">
   <img src="../../static/ui-mesh-recall.png" alt="The desktop app's Mesh tab with a peer's device panel open on the right — cloud-node-1's memberships, its conversations and an Invite to a network button — the whole tab dimmed behind a scrim, and over it the 'Recall to this device' dialog, whose subtitle reads 'The copy on cloud-node-1 is deleted once this device has it.' above a selected 'Recall to this device' choice and a 'Copy here, leave it there' alternative" width="720">
 </p>

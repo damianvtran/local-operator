@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "یہ فولڈر وہیں چھوڑیں اور اس کے بغیر منتقل کریں (دہرایا جا سکتا ہے)",
   "cli.sessions_move_workset.preview_progress": "ورکنگ فائلوں کی جانچ ابھی جاری ہے ({seconds} سیکنڈ)…",
   "cli.sessions_move_workset.preview_failed": "پیش منظر مکمل نہیں ہوا، اس لیے اس گفتگو کی ورکنگ فائلیں نامعلوم ہیں۔ کچھ بھی منتقل نہیں ہوا۔",
-  "cli.sessions_move_workset.yes_unclear": "--yes نے تصدیق نہیں کی: اس گفتگو نے {source} پر غیر محفوظ کام والے فولڈروں میں کمانڈز چلائیں اور lop نہیں بتا سکتا کہ وہ اسی کے ہیں یا نہیں۔ کچھ بھی منتقل نہیں ہوا۔ ہر ایک کے لیے --take-folder یا --leave-folder سے فیصلہ کریں۔"
+  "cli.sessions_move_workset.yes_unclear": "--yes نے تصدیق نہیں کی: اس گفتگو نے {source} پر غیر محفوظ کام والے فولڈروں میں کمانڈز چلائیں اور lop نہیں بتا سکتا کہ وہ اسی کے ہیں یا نہیں۔ کچھ بھی منتقل نہیں ہوا۔ ہر ایک کے لیے --take-folder یا --leave-folder سے فیصلہ کریں۔",
+  "cli.sessions_move_workset.subagents_stay": "{source} پر ذیلی ایجنٹ گفتگوئیں: {count}۔ منتقلی انہیں پیچھے چھوڑ دے گی، اس لیے فی الحال اسے مسترد کیا جاتا ہے۔ انہیں ساتھ منتقل کرنے کی سہولت ایک اپ ڈیٹ میں آ رہی ہے۔ --keep کے ساتھ کاپی ان کے بغیر بنتی ہے۔",
+  "cli.sessions_move_workset.receipt_subagents_stay": "ذیلی ایجنٹ گفتگوئیں جو {source} پر رہتی ہیں اور اس کاپی میں نہیں ہیں: {count}۔"
 }

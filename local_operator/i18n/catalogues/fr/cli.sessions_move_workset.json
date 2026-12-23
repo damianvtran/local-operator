@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "laisser ce dossier où il est et déplacer sans lui (répétable)",
   "cli.sessions_move_workset.preview_progress": "Vérification des fichiers de travail toujours en cours ({seconds} s)…",
   "cli.sessions_move_workset.preview_failed": "L’aperçu ne s’est pas terminé : les fichiers de travail de cette conversation sont inconnus. Rien n’a été déplacé.",
-  "cli.sessions_move_workset.yes_unclear": "--yes n’a pas confirmé : cette conversation a exécuté des commandes dans des dossiers de {source} qui contiennent du travail non enregistré, et lop ne peut pas savoir s’ils lui appartiennent. Rien n’a été déplacé. Décidez pour chacun avec --take-folder ou --leave-folder."
+  "cli.sessions_move_workset.yes_unclear": "--yes n’a pas confirmé : cette conversation a exécuté des commandes dans des dossiers de {source} qui contiennent du travail non enregistré, et lop ne peut pas savoir s’ils lui appartiennent. Rien n’a été déplacé. Décidez pour chacun avec --take-folder ou --leave-folder.",
+  "cli.sessions_move_workset.subagents_stay": "Conversations de sous-agents sur {source} : {count}. Un déplacement les laisserait sur place, il est donc refusé pour l’instant. Leur déplacement avec la conversation arrivera dans une mise à jour. Avec --keep, la copie se fait sans elles.",
+  "cli.sessions_move_workset.receipt_subagents_stay": "Conversations de sous-agents qui restent sur {source} et ne sont pas dans cette copie : {count}."
 }

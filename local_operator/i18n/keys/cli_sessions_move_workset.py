@@ -496,12 +496,23 @@ def receipt_sent_unknown(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_sent_unknown", {"device": device})
 
 
+def receipt_subagents_stay(*, source: str, count: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.receipt_subagents_stay",
+        {"source": source, "count": count},
+    )
+
+
 def receipt_transferred(*, source: str, count: int | float) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_transferred", {"source": source, "count": count})
 
 
 def receipt_without(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_without", {"device": device})
+
+
+def subagents_stay(*, source: str, count: str) -> Msg:
+    return Msg("cli.sessions_move_workset.subagents_stay", {"source": source, "count": count})
 
 
 def unclear_how() -> Msg:

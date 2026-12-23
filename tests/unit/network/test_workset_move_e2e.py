@@ -621,3 +621,232 @@ def test_without_the_working_set_the_receipt_says_they_stayed_as_asked(
     assert moved["ok"] is True, moved
     assert {r["reason"] for r in moved["working_set"]["worktrees"]} == {"kept_as_confirmed"}
     assert "does not transfer" not in workset_text.reason_text("kept_as_confirmed")
+
+
+# -- a session started from home, whose worktrees only the guard ledger names -----------
+
+
+def _ledger(root: Path, creator: str, *paths: Path) -> None:
+    from local_operator.guardrails import provenance
+
+    assert provenance.write_records(
+        [(str(path.resolve()), "worktree") for path in paths],
+        owners=[creator],
+        creator=creator,
+        command="git worktree add",
+        state_root=root,
+    )
+
+
+def _launched(root: Path, child: str) -> None:
+    from local_operator.guardrails import provenance
+
+    path = provenance.lineage_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"child": child, "origin": "subagent", "parent": SESSION, "opener": None, "at": 1.0}
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(row) + "\n")
+
+
+def _digests(tree: Path) -> dict[str, str]:
+    """sha256 of every tracked and untracked (not ignored) file, by relative path."""
+    import hashlib
+
+    names = git(tree, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+    return {
+        name: hashlib.sha256((tree / name).read_bytes()).hexdigest()
+        for name in names
+        if name and (tree / name).is_file()
+    }
+
+
+def _bundled(root: Path, scratch: Path, origin: Path) -> dict[str, dict[str, str]]:
+    """What the destination HOLDS before it restores: every file blob of every commit in
+    the bundles under ``root``, by commit. Read with a fresh repository, so a bundle that
+    lacks an object fails here instead of looking complete."""
+    scratch.mkdir()
+    git(scratch, "init", "-q")
+    git(scratch, "fetch", "-q", str(origin), "+refs/heads/*:refs/remotes/origin/*")
+    out: dict[str, dict[str, str]] = {}
+    for bundle in sorted(root.rglob("*.bundle")):
+        heads = git(scratch, "bundle", "list-heads", str(bundle)).splitlines()
+        for sha, ref in (line.split(" ", 1) for line in heads):
+            git(scratch, "fetch", "-q", str(bundle), ref)
+            rows = git(scratch, "ls-tree", "-r", "-z", sha).split("\0")
+            out[sha] = {r.split("\t", 1)[1]: r.split()[2] for r in rows if r}
+    return out
+
+
+def _blobs(tree: Path) -> dict[str, str]:
+    return {name: git(tree, "hash-object", "--no-filters", name) for name in _digests(tree)}
+
+
+def test_a_session_from_home_brings_every_worktree_it_and_its_subagents_made(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    rig: Rig,
+    bhome: Path,
+    tmp_path: Path,
+) -> None:
+    """The live failure end to end. Compared twice: at the moment the source session is
+    about to be removed (the destination must already HOLD every byte), and again on the
+    restored files, with the source worktrees still there to compare against."""
+    from local_operator.session import cleanup
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    (rig.feat / ".env.local").unlink()  # withheld by design; covered by its own cell
+    by_child = rig.primary / ".worktrees" / "by-child"
+    clean = rig.primary / ".worktrees" / "clean"
+    for path in (by_child, clean):
+        git(rig.primary, "worktree", "add", "-q", "-b", path.name, str(path), "origin/main")
+    (by_child / "only-here.txt").write_text("committed, never pushed\n", encoding="utf-8")
+    git(by_child, "add", ".")
+    git(by_child, "commit", "-q", "-m", "child work")
+    (by_child / "deep").mkdir()
+    (by_child / "deep" / "blob.bin").write_bytes(bytes(range(256)) * 8)
+    # The subagent finished and its folder was cleaned up; its worktree was not.
+    _launched(server_a.root, "c0c0c0c0c0c0")
+    _ledger(server_a.root, "c0c0c0c0c0c0", by_child)
+    _ledger(server_a.root, SESSION, rig.feat, clean)
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    trees = [rig.feat, by_child, clean]
+    want = {tree.name: (_state(tree), _digests(tree)) for tree in trees}
+
+    held: dict[str, Any] = {}
+    remove = cleanup.remove_session_dir
+
+    def compare_first(directory: Path, *args: Any, **kwargs: Any) -> Any:
+        if Path(directory) == source and "blobs" not in held:
+            held["blobs"] = _bundled(server_b.root, tmp_path / "check", rig.origin)
+        return remove(directory, *args, **kwargs)
+
+    monkeypatch.setattr(cleanup, "remove_session_dir", compare_first)
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    planned = {row["path"] for row in plan["worktrees"] if row["state"] == "planned"}
+    assert planned == {f"~/proj/.worktrees/{tree.name}" for tree in trees}, plan
+
+    moved = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert moved["ok"] is True, moved
+    assert not source.exists()
+    for tree in (rig.feat, by_child):
+        assert _blobs(tree) in held["blobs"].values(), (tree.name, held["blobs"].keys())
+    _wait_restored(bhome, trees)
+    for tree in trees:
+        landed = bhome / "proj" / ".worktrees" / tree.name
+        assert (_state(landed), _digests(landed)) == want[tree.name], tree.name
+        assert (_state(tree), _digests(tree)) == want[tree.name], "the source files changed"
+    assert "child work" in git(
+        bhome / "proj" / ".worktrees" / "by-child", "log", "-1", "--format=%s"
+    )
+
+
+def _wait_restored(bhome: Path, trees: list[Path]) -> None:
+    """The destination restores after ``done`` on its own thread."""
+    import time
+
+    deadline = time.monotonic() + 120
+    landed = [bhome / "proj" / ".worktrees" / tree.name for tree in trees]
+    while time.monotonic() < deadline:
+        if all((p / ".git").exists() and _digests(p) for p in landed):
+            time.sleep(0.5)
+            return
+        time.sleep(0.2)
+
+
+def _with_live_subagent(root: Path) -> Path:
+    child = root / "sessions" / "c1c1c1c1c1c1"
+    child.mkdir(parents=True)
+    (child / "transcript.jsonl").write_text("", encoding="utf-8")
+    _launched(root, child.name)
+    return child
+
+
+def test_a_session_with_subagents_on_disk_is_refused_before_anything_is_copied(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    """TEMPORARY, with ``mobility._subagents_stay``: both directions refuse, whatever the
+    answer about the files, and the preview says the same."""
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    child = _with_live_subagent(server_a.root)
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    before = sorted(p.name for p in source.iterdir())
+
+    preview = _move(server_a, monkeypatch, to=target, dry_run=True)
+    offload = _move(server_a, monkeypatch, to=target, without_working_set=True)
+    recall = _move(server_b, monkeypatch, to="local", without_working_set=True)
+
+    assert preview["refusal"] == "subagents_not_carried"
+    lines = workset_text.summary_lines(preview["working_set"], session=SESSION)
+    assert "Subagent conversations" in lines[0] and ": 1." in lines[0], lines
+    for answer in (offload, recall):
+        assert answer["ok"] is False and answer["changed"] is False, answer
+        assert answer["code"] == "subagents_not_carried"
+        assert "1 subagent conversation " in answer["message"]
+        assert "coming in an update" in answer["message"]
+    assert child.is_dir() and sorted(p.name for p in source.iterdir()) == before
+    assert not (server_b.root / "sessions" / SESSION).exists()
+    assert not list((server_b.root / "network").rglob("*.bundle"))
+
+
+def test_a_keep_copy_of_a_session_with_subagents_goes_ahead_with_a_note(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)  # no worktrees: the note must not depend on one
+    _with_live_subagent(server_a.root)
+
+    kept = _move(server_b, monkeypatch, to="local", keep=True)
+
+    assert kept["ok"] is True, kept
+    assert source.is_dir()
+    text = "\n".join(workset_text.receipt_lines(kept["working_set"], source="A"))
+    assert text.startswith("Subagent conversations that stay on") and text.endswith(": 1."), text
+
+
+def test_an_unclear_folder_stops_the_move_until_each_one_is_answered(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    call = {"id": "c", "name": "bash", "arguments": {"command": f"cd {rig.feat} && make"}}
+    payload = {"kind": "message", "role": "assistant", "tool_calls": [call]}
+    with (source / "transcript.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"id": "r9", "type": "message", "payload": payload}) + "\n")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    shown = "~/proj/.worktrees/feat"
+
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    refused = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert [(r["path"], r["state"]) for r in plan["worktrees"]] == [(shown, "unclear")]
+    assert refused["ok"] is False and refused["code"] == "working_set_unclear", refused
+    assert shown in refused["message"] and source.is_dir()
+
+    take = {shown: "take"}
+    taken = _move(server_a, monkeypatch, to=target, dry_run=True, folder_decisions=take)
+    moved = _move(
+        server_a,
+        monkeypatch,
+        to=target,
+        confirm_working_set=taken["working_set"]["scope_digest"],
+        folder_decisions=take,
+    )
+
+    assert moved["ok"] is True, moved
+    _wait_restored(bhome, [rig.feat])
+    assert "unpushed work" in git(
+        bhome / "proj" / ".worktrees" / "feat", "log", "-1", "--format=%s"
+    )

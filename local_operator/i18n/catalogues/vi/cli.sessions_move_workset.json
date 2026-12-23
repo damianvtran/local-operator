@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "để thư mục này tại chỗ và chuyển mà không có nó (có thể lặp lại)",
   "cli.sessions_move_workset.preview_progress": "Vẫn đang kiểm tra các tệp làm việc ({seconds} giây)…",
   "cli.sessions_move_workset.preview_failed": "Bản xem trước chưa hoàn tất, nên không biết các tệp làm việc của cuộc trò chuyện này. Chưa có gì được chuyển.",
-  "cli.sessions_move_workset.yes_unclear": "--yes không xác nhận: cuộc trò chuyện này đã chạy lệnh trong các thư mục trên {source} có phần việc chưa lưu, và lop không xác định được chúng có thuộc về nó hay không. Chưa có gì được chuyển. Hãy quyết định từng thư mục bằng --take-folder hoặc --leave-folder."
+  "cli.sessions_move_workset.yes_unclear": "--yes không xác nhận: cuộc trò chuyện này đã chạy lệnh trong các thư mục trên {source} có phần việc chưa lưu, và lop không xác định được chúng có thuộc về nó hay không. Chưa có gì được chuyển. Hãy quyết định từng thư mục bằng --take-folder hoặc --leave-folder.",
+  "cli.sessions_move_workset.subagents_stay": "Cuộc trò chuyện của tác nhân con trên {source}: {count}. Việc chuyển sẽ bỏ chúng lại nên tạm thời bị từ chối. Bản cập nhật sắp tới sẽ chuyển được cả chúng. Với --keep, bản sao được tạo mà không có chúng.",
+  "cli.sessions_move_workset.receipt_subagents_stay": "Cuộc trò chuyện của tác nhân con ở lại trên {source} và không có trong bản sao này: {count}."
 }

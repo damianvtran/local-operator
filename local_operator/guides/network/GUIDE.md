@@ -1668,6 +1668,8 @@ lop operator status          # the level achieved (`operator-presence`/`operator
 
 lop sessions move <id> --to <peer> --queue --json   # queued move: runs at the next safe point
 lop sessions move --cancel-queued <id> --json       # cancel before the safe point passes
+lop sessions move <id> --to <peer> --dry-run --json  # what would go, stay or need an answer; moves nothing
+lop sessions move <id> --to <peer> --take-folder PATH --leave-folder PATH  # answer for each unclear folder
 
 # incident
 lop network disconnect [<network>] --json
@@ -1684,6 +1686,15 @@ lop network identity show --json
 lop network identity rotate --json
 lop network uninstall --json        # --purge, whose real scope is below
 ```
+
+A move carries the git worktrees the conversation or its subagents created or wrote to.
+If its commands ran in another folder with unsaved work, the move is refused
+(`working_set_unclear`) and names it: the USER answers `--take-folder` or
+`--leave-folder` for each. A folder it only mentions is never sent; a preview run on the
+device that holds the conversation lists the ones with unsaved work. Merged, clean
+worktrees stay and are named. A conversation with subagent sessions on this device cannot
+move yet (`subagents_not_carried`); `--keep` copies it without them. A preview that fails
+means the working files are unknown, not that there are none.
 
 `serve` runs the relay in the foreground (supervision belongs to launchd or to
 that terminal); `start`/`stop`/`restart` drive the LaunchAgent. The supervised

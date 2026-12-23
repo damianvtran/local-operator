@@ -203,6 +203,14 @@ def _mentioned_lines(block: Mapping[str, Any], *, source: str) -> list[str]:
 def withheld_lines(block: Mapping[str, Any]) -> list[str]:
     """Files the move leaves out because they look like secrets, and how many more."""
     excluded = [item for item in block.get("excluded") or [] if isinstance(item, dict)]
+    # Files missing from a folder that DOES travel come first: the list is cut, and in a
+    # folder that stays here nothing is lost.
+    travels = tuple(
+        str(row.get("path") or "") + "/"
+        for row in block.get("worktrees") or []
+        if isinstance(row, dict) and row.get("state") in ("planned", "unclear")
+    )
+    excluded.sort(key=lambda item: not str(item.get("path") or "").startswith(travels))
     out = []
     for item in excluded[:_LIST_LIMIT]:
         path = str(item.get("path") or "")
@@ -231,6 +239,18 @@ def summary_lines(
     re-run with ``--without-working-set`` (review U12, round 2): a flag is the CLI's
     way forward, and the card has a button for it.
     """
+    subagents = _count(block.get("subagents"))
+    if subagents:
+        # FIRST, and whatever else the block says: the move is refused over these
+        # (``mobility._subagents_stay``), so nothing below it can happen yet.
+        rest = {key: value for key, value in block.items() if key != "subagents"}
+        stay = _ws.subagents_stay(source=source_label(block, "?"), count=str(subagents))
+        return [
+            _t(stay),
+            *summary_lines(
+                rest, session=session, device=device, without_button=without_button, advice=advice
+            ),
+        ]
     state = str(block.get("state") or "")
     label = device_label(block, device)
     keeper = source_label(block, "?")
@@ -474,6 +494,11 @@ def receipt_lines(block: Mapping[str, Any], *, source: str) -> list[str]:
     no prompt was shown, so the receipt is the only place a text-mode user learns
     WHICH worktrees, withheld files and dependency trees stayed. The headline is
     followed by the same row lines the confirmation summary prints."""
+    subagents = _count(block.get("subagents"))
+    if subagents:
+        rest = {key: value for key, value in block.items() if key != "subagents"}
+        note = _ws.receipt_subagents_stay(source=source_label(block, source), count=str(subagents))
+        return [_t(note), *receipt_lines(rest, source=source)]
     if block.get("side") == "source":
         # THE OFFLOAD'S INVITER (the source) reports the destination's answer from
         # the source's side: "went to <dest>", never "arrived here".

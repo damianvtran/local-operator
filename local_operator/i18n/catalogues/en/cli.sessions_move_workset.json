@@ -133,5 +133,7 @@
   "cli.sessions_move_workset.help_leave_folder": "leave this folder where it is and move without it (repeatable)",
   "cli.sessions_move_workset.preview_progress": "Still checking the working files ({seconds} s)…",
   "cli.sessions_move_workset.preview_failed": "The preview did not finish, so this conversation's working files are unknown. Nothing was moved.",
-  "cli.sessions_move_workset.yes_unclear": "--yes did not confirm: this conversation ran commands in folders on {source} that hold unsaved work, and lop cannot tell whether they belong to it. Nothing was moved. Decide about each one with --take-folder or --leave-folder."
+  "cli.sessions_move_workset.yes_unclear": "--yes did not confirm: this conversation ran commands in folders on {source} that hold unsaved work, and lop cannot tell whether they belong to it. Nothing was moved. Decide about each one with --take-folder or --leave-folder.",
+  "cli.sessions_move_workset.subagents_stay": "Subagent conversations on {source}: {count}. A move would leave them behind, so it is refused for now. Moving them together is coming in an update. With --keep, the copy is made without them.",
+  "cli.sessions_move_workset.receipt_subagents_stay": "Subagent conversations that stay on {source} and are not in this copy: {count}."
 }

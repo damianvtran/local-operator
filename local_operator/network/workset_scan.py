@@ -58,9 +58,8 @@ _ADD_VALUE_OPTIONS = frozenset({"-b", "-B", "--reason"})
 #: Argument names that hold a command or program text, and those that name a folder.
 _TEXT_ARGUMENTS = ("command", "code")
 _DIRECTORY_ARGUMENTS = ("cwd", "workdir", "working_dir", "working_directory")
-#: Tools whose ``path`` is a write. Normally provenance already names it; this keeps a
-#: session older than provenance records from reading as "never wrote there".
-_WRITING_TOOLS = frozenset({"write", "edit"})
+#: Tools whose ``path`` is a write.
+WRITING_TOOLS = frozenset({"write", "edit"})
 #: What may follow the home prefix in a mention (same alphabet as before this module).
 _MENTION_TAIL = re.compile(r"[A-Za-z0-9._@+\-/]{1,512}")
 
@@ -70,7 +69,12 @@ class TranscriptEvidence:
     """The absolute paths one transcript names, by how they were named."""
 
     ran: set[str] = field(default_factory=set)
+    #: Files its write/edit tools named: the one thing in a transcript that says the
+    #: session CHANGED something at a path, rather than ran or read there.
+    wrote: set[str] = field(default_factory=set)
     mentions: set[str] = field(default_factory=set)
+    #: Tool-call id -> tool name, so a provenance record can be told read from write.
+    calls: dict[str, str] = field(default_factory=dict)
     #: False when the transcript exists but could not be read to its end. "Nothing
     #: found" and "could not look" must stay different answers (fail closed).
     complete: bool = True
@@ -94,8 +98,9 @@ def read_evidence(session_dir: Path, *, home: Path, cwd: str = "") -> Transcript
         for line in compression.iter_lines(Path(session_dir)):
             _collect_mentions(line, home_text, out.mentions)
             if '"tool_calls"' in line:
-                for name, arguments in _own_calls(line):
-                    _collect_ran(name, arguments, home_text, cwd or home_text, kernel, out.ran)
+                for call_id, name, arguments in _own_calls(line):
+                    out.calls[call_id] = name
+                    _collect_ran(name, arguments, home_text, cwd or home_text, kernel, out)
     except FileNotFoundError:
         pass
     except (compression.ArchiveError, OSError):
@@ -117,8 +122,8 @@ def _collect_mentions(line: str, home: str, into: set[str]) -> None:
             at = line.find(prefix, end)
 
 
-def _own_calls(line: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
-    """``(tool name, arguments)`` for the calls THIS row's assistant message made.
+def _own_calls(line: str) -> Iterator[tuple[str, str, Mapping[str, Any]]]:
+    """``(call id, tool name, arguments)`` for the calls THIS row's assistant message made.
 
     Only the structured ``tool_calls`` member counts. The same JSON quoted inside a
     tool result or a pasted message is text, i.e. at most a mention.
@@ -144,7 +149,7 @@ def _own_calls(line: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
             except ValueError:
                 continue
         if isinstance(arguments, dict):
-            yield str(call.get("name") or ""), arguments
+            yield str(call.get("id") or ""), str(call.get("name") or ""), arguments
 
 
 def _collect_ran(
@@ -153,7 +158,7 @@ def _collect_ran(
     home: str,
     cwd: str,
     kernel: dict[str, str],
-    into: set[str],
+    into: TranscriptEvidence,
 ) -> None:
     here = cwd
     for key in _DIRECTORY_ARGUMENTS:
@@ -161,16 +166,16 @@ def _collect_ran(
         if isinstance(value, str):
             folder = _resolve(value, here, home, {})
             if folder:
-                into.add(folder)
+                into.ran.add(folder)
                 here = folder
-    if tool in _WRITING_TOOLS and isinstance(arguments.get("path"), str):
+    if tool in WRITING_TOOLS and isinstance(arguments.get("path"), str):
         written = _resolve(str(arguments["path"]), here, home, {})
         if written:
-            into.add(os.path.dirname(written))
+            into.wrote.add(written)
     for key in _TEXT_ARGUMENTS:
         text = arguments.get(key)
         if isinstance(text, str):
-            into.update(
+            into.ran.update(
                 folders_in(text, home=home, cwd=here, names=kernel if key == "code" else {})
             )
 
