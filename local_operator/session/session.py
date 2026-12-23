@@ -7821,7 +7821,9 @@ class Session:
         self._publish_session_started: Callable[[], None] | None = None
         #: Publishes this turn's busy admission under the shared relay-restart
         #: fence. Wired by the serving handle; reduced hosts simply have no record.
-        self._publish_turn_admitted: Callable[[], None] | None = None
+        #: Returns an awaitable that resolves once that record is on disk, or
+        #: ``None`` when there is nothing to wait for.
+        self._publish_turn_admitted: Callable[[], Awaitable[None] | None] | None = None
         #: Guards the once-per-lifetime peer-inbox drain inside
         #: ``_run_turn_pipeline``. That drain is deliberately NOT at the top of
         #: the pipeline: it runs once this turn's own messages are durable, so a
@@ -30468,9 +30470,15 @@ class Session:
         await self._await_declared_mcp_ready()
         admission = await restart_fence.acquire_shared(self._config_dir)
         try:
-            publish_admission = getattr(self, "_publish_turn_admitted", None)
+            publish_admission: Callable[[], Awaitable[None] | None] | None = getattr(
+                self, "_publish_turn_admitted", None
+            )
             if callable(publish_admission):
-                publish_admission()
+                # The write itself runs off this loop; the fence is held until
+                # it lands, so awaiting it is what "durable" above rests on.
+                durable = publish_admission()
+                if durable is not None:
+                    await durable
         finally:
             restart_fence.release_shared(admission)
         await self._refresh_context_metadata()

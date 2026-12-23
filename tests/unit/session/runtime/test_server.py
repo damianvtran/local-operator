@@ -37,6 +37,7 @@ from local_operator.session.runtime.types import (
     LEAVING_FOR_BUILD,
     PROTOCOL_VERSION,
 )
+from tests.discovery_record import record_settled
 
 
 class FakeHandle:
@@ -5307,9 +5308,11 @@ async def test_a_queued_ask_claim_is_published_as_queued() -> None:
     try:
         await _wait_record()
         runtime.set_record_pending("ask", queued=True)
+        await record_settled(runtime)
         record = registry.scan()[0][0]
         assert (record.pending, record.pending_queued) == ("ask", True)
         runtime.set_record_pending("ask")
+        await record_settled(runtime)
         record = registry.scan()[0][0]
         assert (record.pending, record.pending_queued) == ("ask", False)
     finally:

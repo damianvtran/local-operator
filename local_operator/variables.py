@@ -349,16 +349,6 @@ _IDENTIFIER_PLACEHOLDER_SPAN = _IDENTIFIER_PLACEHOLDER_LAST - _IDENTIFIER_PLACEH
 _IDENTIFIER_NEUTRAL = "\ufffd"
 
 
-def _is_identifier_control(char: str) -> bool:
-    """Whether ``char`` is one of the span/placeholder code points."""
-    code = ord(char)
-    return (
-        char == IDENTIFIER_SPAN_OPEN
-        or char == IDENTIFIER_SPAN_CLOSE
-        or _IDENTIFIER_PLACEHOLDER_FIRST <= code <= _IDENTIFIER_PLACEHOLDER_LAST
-    )
-
-
 #: Exactly the break set ``str.splitlines`` uses, and therefore the set
 #: ``SpillStore`` numbers lines by. Position tracking MUST agree with it: a
 #: lone ``\r``/form-feed/``\u2028`` counted as content shifts every later
@@ -376,11 +366,20 @@ def _strip_line_ending(part: str) -> tuple[str, str]:
     return part, ""
 
 
+#: Every span/placeholder code point, as one character class: the scan runs in C.
+_IDENTIFIER_CONTROL_RE = re.compile(
+    f"[{IDENTIFIER_SPAN_OPEN}{IDENTIFIER_SPAN_CLOSE}"
+    f"{chr(_IDENTIFIER_PLACEHOLDER_FIRST)}-{chr(_IDENTIFIER_PLACEHOLDER_LAST)}]"
+)
+
+
 def _neutralize_identifier_chars(text: str) -> str:
-    """Replace marker/placeholder code points in user-controlled text with U+FFFD."""
-    if not any(_is_identifier_control(char) for char in text):
-        return text
-    return "".join(_IDENTIFIER_NEUTRAL if _is_identifier_control(char) else char for char in text)
+    """Replace marker/placeholder code points in user-controlled text with U+FFFD.
+
+    Runs over every tool result on the session's loop, so it must not visit the
+    text one Python call per character: a 70 KB result cost 3 ms of loop time.
+    """
+    return _IDENTIFIER_CONTROL_RE.sub(_IDENTIFIER_NEUTRAL, text)
 
 
 def _next_identifier_placeholder(taken: set[str], start: int) -> str | None:

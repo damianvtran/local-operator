@@ -1893,7 +1893,7 @@ class ServingSessionHandle(SessionHandle):
             # The pipeline calls this while its shared restart fence is held and
             # ``_turn_lock`` makes this predicate true, so admission is durable
             # before an exclusive relay restart can re-read the registry.
-            session._publish_turn_admitted = self._publish_busy
+            session._publish_turn_admitted = self._publish_turn_admission
         # gate with a parked interactive gate. Exec opts into that separately.
         #: Why the most recent admitted turn failed, for a headless caller that
         #: has no front end reading the projection. See the drain's handler.
@@ -14243,6 +14243,20 @@ class ServingSessionHandle(SessionHandle):
         except RuntimeError:
             # Loop closed under a disposing session: nothing left to publish.
             return
+
+    def _publish_turn_admission(self) -> Awaitable[None] | None:
+        """Publish busy and hand back WHEN it is on disk, for the fenced admission.
+
+        ``_publish_busy`` only requests the write, and the pipeline may release
+        its shared restart fence only once the busy record is durable: a relay
+        restart that takes the fence next re-reads the registry to decide.
+        """
+        self._publish_busy()
+        settled = getattr(self._registrant, "record_settled", None)
+        pending = settled() if callable(settled) else None
+        if not isinstance(pending, concurrent.futures.Future):
+            return None  # a reduced registrant, or a runtime with no record to write
+        return asyncio.wrap_future(pending)
 
     def _publish_busy(self) -> None:
         """Keep the record's ``busy`` bit in step with the session.

@@ -32,6 +32,7 @@ from local_operator.session.runtime.types import (
     IMAGE_REFS_CAPABILITY,
 )
 from local_operator.tunnels.gateway import MAX_BODY_BYTES
+from tests.discovery_record import record_settled
 
 if TYPE_CHECKING:
     from local_operator.harness.types import ChatRequest, StreamEvent
@@ -416,6 +417,7 @@ async def test_photo_cannot_follow_a_tui_rebind(
             async def rebind_and_scan() -> None:
                 rebind()
                 server._republish_identity()
+                await record_settled(server)
                 await daemon._scan_once()
                 assert entry.record.session_id == other.session_id
 

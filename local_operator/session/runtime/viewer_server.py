@@ -81,7 +81,7 @@ _MAX_LINE_BYTES = 64 * 1024
 #: identical constant — see ``_CLOSE_WAIT_BACKSTOP_S`` in ``server.py``. The two
 #: stay separate rather than importing across the modules because the loops are
 #: independent classes and neither owns the other's timeout.
-_CLOSE_WAIT_BACKSTOP_S = 0.2
+_CLOSE_WAIT_BACKSTOP_S = 30.0
 
 #: ``FOCUS_WINDOW_CAPABILITY`` is listed here so it stays importable from this
 #: module for the callers (and tests) that reach for it beside the endpoint

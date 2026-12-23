@@ -1262,7 +1262,9 @@ def test_opening_a_window_clears_the_previous_failure() -> None:
     from local_operator.session.runtime.server import RuntimeServer
 
     record = SimpleNamespace(updating="", update_failed=PAIR)
-    stub = SimpleNamespace(_record=record, _updating="", _republish=lambda: None, _failed_retries=0)
+    stub = SimpleNamespace(
+        _record=record, _updating="", _republish_now=lambda: None, _failed_retries=0
+    )
 
     RuntimeServer.note_updating(cast("RuntimeServer", stub), PAIR)
 
