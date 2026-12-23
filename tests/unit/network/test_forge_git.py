@@ -14,11 +14,9 @@ import pytest
 
 from local_operator.network.credentials.forge import (
     gitexec,
-    mirror,
-    push,
-    remote_helper,
 )
 from local_operator.network.credentials.forge import jobs as jobs_mod
+from local_operator.network.credentials.forge import mirror, push, remote_helper
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 from local_operator.network.credentials.forge.facts import BotIdentity, RequestFacts
 from tests.unit.network import forge_git_rig as rig_mod
