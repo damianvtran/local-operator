@@ -8288,6 +8288,8 @@ def sessions_move_command(args: argparse.Namespace) -> int:
 
     yes = bool(getattr(args, "yes", False))
     given_digest = str(getattr(args, "confirm_working_set", "") or "")
+    digest = given_digest  # what the person confirmed; a prompt or --yes replaces it
+    withheld: list[str] = []
     if given_digest and in_agent_shell() and not bool(args.keep):
         declined, shown = _sessions_move_agent_digest_declined(
             session_id, to=to, given_digest=given_digest, args=args
@@ -8403,11 +8405,10 @@ def sessions_move_command(args: argparse.Namespace) -> int:
                 if not as_json and declined["reason"] != "explicit_digest_mismatch":
                     print(_sessions_move_declined_text(declined), file=sys.stderr)
             else:
-                # NO PROMPT WILL SHOW THE LIST, so what is withheld is said here, before
-                # anything moves. The receipt names it too, but by then it is too late.
-                if not as_json:
-                    for line in workset_text.withheld_lines(block):
-                        print(line, file=sys.stderr)
+                # NO PROMPT SHOWS THE LIST under --yes, so what is withheld is said with the
+                # outcome, after its first line: "not sent" must not read as a footnote to
+                # a list of files. A preview and the prompt show it before anything moves.
+                withheld = workset_text.withheld_lines(block)
                 result = _sessions_move_bind_plan(_issue(digest, "cli-yes"), block)
         elif not as_json and sys.stdin.isatty() and sys.stdout.isatty():
             if in_agent_shell() and block.get("carries_files"):
@@ -8477,16 +8478,23 @@ def sessions_move_command(args: argparse.Namespace) -> int:
         result = _sessions_move_plan_broken_rows(result)
         print(_sessions_move_plan_broken_text(result, to), file=sys.stderr)
         sys.stderr.flush()
+    if result.get("ok"):
+        for line in withheld:
+            print(line, file=sys.stderr)
     workset_lines = _sessions_move_workset_words(
         dict(result),
         session_id=session_id,
         to=to,
         mistyped=bool(given_digest) and str(result.get("code") or "") == "working_set_changed",
+        confirmed=digest or given_digest,
     )
     if (
         not result.get("ok")
-        and str(result.get("code") or "") in mobility.WORKSET_REFUSAL_CODES
         and workset_lines
+        and (
+            str(result.get("code") or "") in mobility.WORKSET_REFUSAL_CODES
+            or mobility.is_stop_notice(result.get("working_set"))
+        )
     ):
         # ONE VOICE (review U4, round 1): the owner's `message` is its English relay
         # fallback, written from the OWNER's side ("on this device" names the wrong
@@ -8672,6 +8680,10 @@ def _sessions_move_yes_declined(
         # that. Same condition as ``workset.Manifest.cwd_gap``.
         message = _wsh.yes_cwd_unknown(source=workset_text.source_label(block, "?"))
         return _sessions_move_declined("cwd_unknown", message, block, surfaces)
+    if block.get("named_unsaved") and not block.get("worktrees"):
+        # Nothing of its own to send, so "{device} cannot take them" would be false too.
+        message = _wsh.yes_named(source=workset_text.source_label(block, "?"))
+        return _sessions_move_declined("folders_named", message, block, surfaces)
     if not block.get("carries_files"):
         message = _wsh.yes_carry_unavailable(device=device)
         return _sessions_move_declined("carry_unavailable", message, block, surfaces)
@@ -9064,8 +9076,26 @@ def _confirm_working_set(block: dict[str, Any], *, session_id: str, to: str, cod
     return answer.strip().lower() in ("y", "yes")
 
 
+def _sessions_move_was_promised(block: Mapping[str, Any], confirmed: str) -> bool:
+    """Whether ``confirmed`` is the digest of THIS list with the files going along, while
+    the list the owner answered with says they stay (``mobility._workset_gate_full``)."""
+    from local_operator.network import workset
+
+    if not confirmed or block.get("carries_files") is not False:
+        return False
+    peer = block.get("destination")
+    to_device = str(peer.get("device_id") or "") if isinstance(peer, Mapping) else ""
+    sent = {**block, "carries_files": True}
+    return workset.block_scope_digest(sent, to_device=to_device) == confirmed
+
+
 def _sessions_move_workset_words(
-    result: dict[str, Any], *, session_id: str, to: str, mistyped: bool = False
+    result: dict[str, Any],
+    *,
+    session_id: str,
+    to: str,
+    mistyped: bool = False,
+    confirmed: str = "",
 ) -> list[str]:
     """The working-set lines a move's text output adds (receipt or refusal).
 
@@ -9084,16 +9114,24 @@ def _sessions_move_workset_words(
         )
     code = str(result.get("code") or "")
     lines = workset_text.summary_lines(block, session=session_id, device=to)
-    if mistyped:
+    if code == "working_set_changed" and _sessions_move_was_promised(block, confirmed):
+        # FIRST: the person was told these files would go, and they are not going.
+        stopped = _wsh.plan_stopped(
+            device=workset_text.device_label(block, to),
+            source=workset_text.source_label(block, "?"),
+        )
+        lines.insert(0, render_resolved(stopped))
+    elif mistyped:
         lines.insert(0, render_resolved(_wsh.digest_mismatch()))
     if code in ("working_set_unconfirmed", "working_set_changed") and not (
         workset_text.unclear_rows(block)
     ):
         digest = str(block.get("scope_digest") or "")
         keeper = workset_text.source_label(block, "?")
-        if workset_text.cwd_gap(block):
+        if workset_text.cwd_gap(block) or not block.get("worktrees"):
             # UX #4403 U4: "has working files … --confirm-working-set" read as "send
-            # them"; in the gap, confirming LEAVES the mentioned folders, so say so.
+            # them"; in the gap, confirming LEAVES the mentioned folders, so say so. The
+            # same goes for a list that is only folders its commands name.
             line = _wsh.needs_confirmation_cwd_unknown(source=keeper, digest=digest)
         else:
             line = _wsh.needs_confirmation(source=keeper, digest=digest)

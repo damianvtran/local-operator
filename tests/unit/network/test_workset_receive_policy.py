@@ -63,6 +63,9 @@ class _Server:
     def _member_name(self, device: str) -> str:
         return "src"
 
+    def _own_label(self) -> str:
+        return "dst"
+
 
 class _PlanOnly:
     """A source that answers the plan with nothing (the hostile-offer repro's source)."""

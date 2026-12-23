@@ -145,6 +145,7 @@ touched.
    | worktree created by the tree | guard ledger, asked by creator (`provenance.worktrees_created_by`), same dev, inode and stamp | the session's own: planned |
    | folder its own calls ran in | bash/eval arguments: `cd`, `git -C`, a `cwd` argument, a redirection, `git worktree add` (`workset_scan`) | unclear |
    | created here, but not provably the same folder now | guard ledger, other generation | unclear |
+   | folder a command names by path | the text of its own bash/eval calls (`sed -i`, `cp`, a script) | named: never planned, always checked |
    | any other path | transcript text, a file it only read, a launch brief | mention |
 
    A provenance record is NOT a write: most are reads, so each one is matched to the
@@ -154,7 +155,16 @@ touched.
    **Unclear** folders with uncommitted files or commits on no remote get state
    `unclear`, and the gate refuses `working_set_unclear` until each has an answer
    (`--take-folder` / `--leave-folder`, `decisions` on the consent frame). Clean ones are
-   listed with the mentions. An answer for any other folder changes nothing.
+   listed with the mentions. `take` for any other folder
+   changes nothing; `leave` also keeps a planned folder here. An answer is bound to the
+   folder's state (`decided`, a digest input): new commits or files there ask again.
+
+   **Named** folders with unsaved work are listed on every manifest, not only a preview
+   (`named_unsaved`), and need confirmation. No list of commands could say which of them
+   changed something, so none is planned.
+
+   **Only here** (`only_here`): stashes, and commits on local branches checked out nowhere,
+   in the repositories of the set. Named, never carried.
 
    **Mentions** are never planned, whatever they hold (review R8/S5). A preview shown on
    the owner names those with unsaved work and their counts (`mentioned_work`). The wire
@@ -180,6 +190,17 @@ this tree (live per the runtime registry, `session/runtime/registry.py`; cwd via
 `carry.resolve_cwd` of that session's directory) is marked
 `state: "left_behind", reason: "contended", by: [<session ids>]`. Moving it would
 hand a tree another writer is using to a second device.
+
+**One check for the preview and the transfer**: `workset_transfer.scan_content` decides
+both. A loose file it cannot read (binary, over 1 MiB) or that looks like a secret stays
+by name and the rest of its folder travels; the same finding inside an unpushed commit
+keeps the whole folder here. The preview's rows are recorded (`record_promise`), and a
+transfer that cannot send one of them stops the move before anything on the source
+changes (`broken_promises`, `working_set.state: "cannot_send"`).
+
+**The wait**: folder checks and snapshots can outlast the offload's settle window, so it is
+extended while the source is still working (`OFFLOAD_RUNNING_WAIT_S`). If that runs out the
+answer is `still_running`, with the command that shows where the conversation is.
 
 **Subagents on disk (temporary)**: a move copies one session directory, so a session with
 subagent sessions here is refused `subagents_not_carried` before anything is copied, and

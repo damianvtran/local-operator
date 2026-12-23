@@ -56,7 +56,7 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -206,8 +206,10 @@ _MAX_PLANS: Final = 2
 class WorksetTransferRefused(Exception):
     """A transfer step refused with a move refusal code (``changed: False``)."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, notice: dict[str, Any] | None = None) -> None:
         super().__init__(f"{code}: {message}")
+        #: What a surface shows instead of the English sentence (``cannot_send_notice``).
+        self.notice = notice
         self.code = code
         self.message = message
 
@@ -314,7 +316,8 @@ def record_confirmable(
     )
     path = _confirmable_path(root, session_id)
     _private_dir(path.parent)
-    scopes = dict((_read_json(path) or {}).get("scopes") or {})
+    stored = _read_json(path) or {}
+    scopes = dict(stored.get("scopes") or {})
     wanted = [list(row) for row in rows]
     if digest in scopes:
         if scopes[digest] != wanted:
@@ -328,8 +331,88 @@ def record_confirmable(
     scopes[digest] = wanted
     while len(scopes) > _MAX_CONFIRMABLE_SCOPES:
         scopes.pop(next(iter(scopes)))
-    _write_json(path, {"version": JOURNAL_VERSION, "scopes": scopes})
+    warned = {k: v for k, v in dict(stored.get("warned") or {}).items() if k in scopes}
+    _write_json(path, {"version": JOURNAL_VERSION, "scopes": scopes, "warned": warned})
     return True
+
+
+#: ``clone_check`` answers a preview prints as "that device cannot take this repository".
+_WARNED_CHECKS: Final = frozenset({"destination_cannot_clone", "destination_cannot_fetch"})
+
+
+def record_promise(
+    root: Path | str, session_id: str, block: Mapping[str, Any], *, to_device: str
+) -> None:
+    """Remember which folders the preview shown HERE promised to send, and which it named
+    as ones the destination cannot take. The device that showed it holds the move to it
+    (:func:`broken_promises`). Not a digest input: the destination's answer may change
+    between two previews of one scope, so the latest one shown is the one kept."""
+    if not record_confirmable(root, session_id, block, self_device=to_device):
+        return
+    path = _confirmable_path(root, session_id)
+    stored = dict(_read_json(path) or {})
+    warned = dict(stored.get("warned") or {})
+    warned[str(block.get("scope_digest") or "")] = sorted(
+        str(r.get("path") or "")
+        for r in block.get("worktrees") or []
+        if isinstance(r, Mapping) and r.get("clone_check") in _WARNED_CHECKS
+    )
+    _write_json(path, {**stored, "warned": warned})
+
+
+def broken_promises(
+    root: Path | str,
+    session_id: str,
+    digest: str,
+    *,
+    arriving: Collection[str],
+    left: Iterable[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """The folders the confirmed preview said would be sent and this transfer cannot send,
+    each with its reason; empty when it is kept, or when this device showed no preview.
+
+    "SENT" MUST BE TRUE BEFORE THE CONVERSATION GOES. A folder dropped here used to be a
+    line in the receipt, after the source had already handed the conversation over. Both
+    halves call this before ``ready``, whatever the cause (a file the scan refuses, a
+    snapshot that failed, a repository the destination declines), and stop the move.
+    """
+    promised = confirmed_rows(root, session_id, digest)
+    if not promised:
+        return []
+    stored = _read_json(_confirmable_path(root, session_id)) or {}
+    warned = set((stored.get("warned") or {}).get(digest) or [])
+    why = {str(r.get("path") or ""): r for r in left}
+    broken = {path for path, _repo in promised} - warned - set(arriving)
+    return _path_reasons({"path": path, **why.get(path, {})} for path in broken)
+
+
+def _path_reasons(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
+    named = {str(r.get("path") or ""): str(r.get("reason") or "not_transferred") for r in rows}
+    return [{"path": path, "reason": reason} for path, reason in sorted(named.items())]
+
+
+def cannot_send_notice(
+    folders: Iterable[Mapping[str, str]],
+    *,
+    source: Mapping[str, str],
+    destination: Mapping[str, str],
+) -> dict[str, Any]:
+    """The ``working_set`` block of a stopped transfer: which folders, and why. Data, so
+    every surface can say it in the reader's language (``workset_text.summary_lines``)."""
+    return {
+        "state": "cannot_send",
+        "folders": [dict(f) for f in folders],
+        "source": dict(source),
+        "destination": dict(destination),
+    }
+
+
+def _broken_promise_message(broken: Iterable[Mapping[str, str]]) -> str:
+    named = ", ".join(f"{f['path']} ({f['reason']})" for f in broken)
+    return (
+        f"the preview said these folders would be sent, and they cannot be: {named}. Run the "
+        "preview again, or keep one here with --leave-folder PATH"
+    )
 
 
 def confirmed_rows(
@@ -413,10 +496,15 @@ def _journal_mapping(journal: Mapping[str, Any]) -> list[tuple[str, list[str]]]:
 
 
 def _repo_relative(path: str, worktree: Path, home: Path) -> str | None:
-    """A manifest ``excluded`` path (``~/…`` or absolute) as worktree-relative POSIX."""
+    """A manifest ``excluded`` path (``~/…`` or absolute) as worktree-relative POSIX.
+
+    The file's FOLDER is resolved, never the file: a withheld ``.env`` that links to a
+    file elsewhere resolved to a path outside the worktree, so its exclusion was dropped
+    and the transfer then refused the whole folder over it (review B1)."""
     expanded = Path(str(home) + path[1:]) if path.startswith("~/") else Path(path)
     try:
-        rel = os.path.relpath(os.path.realpath(expanded), os.path.realpath(worktree))
+        real = os.path.join(os.path.realpath(expanded.parent), expanded.name)
+        rel = os.path.relpath(real, os.path.realpath(worktree))
     except ValueError:
         return None
     if rel.startswith("..") or os.path.isabs(rel) or rel == ".":
@@ -706,6 +794,44 @@ def serve_plan(server: RelayServer, link: PeerLink, frame: Mapping[str, Any]) ->
         reply_artifacts.append(
             {"n": int(row.get("n") or 0), "digest": artifact.digest, "bytes": artifact.bytes}
         )
+    # WHAT THIS DEVICE FOUND ITSELF breaks the promise whoever asked: every row here was
+    # planned in the confirmed manifest. What the DESTINATION declines is checked only
+    # where the preview was shown, since only that device knows what it warned about.
+    own = [
+        r
+        for r in (*(journal.get("left_behind") or []), *left)
+        if str(r.get("n")) not in raw_decline
+    ]
+    broken = _path_reasons(own) or broken_promises(
+        server.root,
+        session_id,
+        str(journal.get("scope_digest") or ""),
+        arriving=[
+            str(r.get("path") or "")
+            for r in journal.get("worktrees") or []
+            if str(r.get("n")) in artifacts
+        ],
+        left=left,
+    )
+    if broken:
+        journal["artifacts"] = {}
+        _write_json(out / "journal.json", journal)
+        _prune_artifacts(out, keep=())
+        from local_operator.network.mobility import progress_for
+
+        to_device = str(journal.get("to_device") or "")
+        notice = cannot_send_notice(
+            broken,
+            source={"device_id": server.identity.device_id, "name": str(server._own_label())},
+            destination={"device_id": to_device, "name": server._member_name(to_device)},
+        )
+        # An offload's answer comes back as a code and a sentence; this device made the
+        # finding, so it keeps the data for its own receipt.
+        progress_for(server).note_notice(session_id, notice)
+        refused = _refused(
+            "working_set_transfer_failed", _broken_promise_message(broken), session_id
+        )
+        return {**refused, "working_set": notice}
     total = sum(int(a["bytes"]) for a in artifacts.values())
     cap = int(journal.get("cap_bytes") or 0)
     if cap and total > cap:
@@ -1086,7 +1212,9 @@ def _ask(transport: Any, frame: dict[str, Any]) -> dict[str, Any]:
             if refusal.code in ("working_set_over_cap",)
             else "working_set_transfer_failed"
         )
-        raise WorksetTransferRefused(code, refusal.message) from refusal
+        notice = refusal.working_set
+        kept = notice if (notice or {}).get("state") == "cannot_send" else None
+        raise WorksetTransferRefused(code, refusal.message, notice=kept) from refusal
 
 
 def _fetch_artifact(
@@ -1404,6 +1532,25 @@ def destination_transfer(
         str(a.get("n")): a for a in planned.get("artifacts") or [] if isinstance(a, Mapping)
     }
     left = [dict(r) for r in planned.get("left_behind") or [] if isinstance(r, Mapping)]
+    if authority == IMPORT_BY_RECALL:
+        offered_left = [r for r in offer.get("left_behind") or [] if isinstance(r, Mapping)]
+        broken = broken_promises(
+            server.root,
+            session_id,
+            approved_scope,
+            arriving=[str(r.get("path") or "") for r in rows if str(r.get("n")) in artifacts],
+            left=[*offered_left, *left],
+        )
+        if broken:
+            raise WorksetTransferRefused(
+                "working_set_transfer_failed",
+                _broken_promise_message(broken),
+                notice=cannot_send_notice(
+                    broken,
+                    source={"device_id": owner_device, "name": server._member_name(owner_device)},
+                    destination={"device_id": self_device, "name": str(server._own_label())},
+                ),
+            )
     _check_room(server, into, artifacts)
     plans: list[dict[str, Any]] = []
     mapping: list[tuple[str, list[str]]] = []

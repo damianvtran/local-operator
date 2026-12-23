@@ -20,8 +20,8 @@ This one streams every line once, looks for two literal strings before doing any
 else, and parses JSON only for lines that hold a tool call.
 
 This is a reader of ordinary commands, not a shell. A folder reached through something
-it cannot follow (a computed path, a script) is not in ``ran``; it is normally still a
-mention, and the preview reports a mentioned folder's unsaved work too.
+it cannot follow (a computed path, a script) is not in ``ran``. If a command spells its
+path out it is in ``named``, and a move names that folder's unsaved work before it goes.
 """
 
 from __future__ import annotations
@@ -72,6 +72,11 @@ class TranscriptEvidence:
     #: Files its write/edit tools named: the one thing in a transcript that says the
     #: session CHANGED something at a path, rather than ran or read there.
     wrote: set[str] = field(default_factory=set)
+    #: Paths written out in the text of its own commands (``sed -i … ~/x/a``, ``cp``,
+    #: a script). No list of commands could say which of them changed something, so
+    #: they stay as weak as a mention for PLANNING; only their unsaved work is always
+    #: checked and named (``workset.Manifest.named_work``).
+    named: set[str] = field(default_factory=set)
     mentions: set[str] = field(default_factory=set)
     #: Tool-call id -> tool name, so a provenance record can be told read from write.
     calls: dict[str, str] = field(default_factory=dict)
@@ -175,6 +180,7 @@ def _collect_ran(
     for key in _TEXT_ARGUMENTS:
         text = arguments.get(key)
         if isinstance(text, str):
+            _collect_mentions(text, home, into.named)
             into.ran.update(
                 folders_in(text, home=home, cwd=here, names=kernel if key == "code" else {})
             )

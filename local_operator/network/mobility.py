@@ -46,6 +46,7 @@ it is called from a handler for exactly this reason.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -54,7 +55,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict, cast
 
@@ -148,6 +149,14 @@ MOVE_CLIENT_MARGIN_S = 15.0
 REFUSAL_REPORT_TIMEOUT_S = 10.0
 
 
+#: How long an offload that carries files keeps waiting PAST its confirmation window while
+#: this device is visibly still handing the conversation over (``_handoff_running``). Folder
+#: checks, snapshots and the copy all run inside that window, and a dozen folders on a busy
+#: machine took 166 s; the 30 s answer was "this device still holds the conversation", which
+#: stopped being true two minutes later (review M5).
+OFFLOAD_RUNNING_WAIT_S = 900.0
+
+
 def move_bound_s(wait_s: float, *, keep: bool = False) -> float:
     """How long an OFFLOAD — a move this device INVITED a peer to pull — is held.
 
@@ -177,7 +186,7 @@ def move_bound_s(wait_s: float, *, keep: bool = False) -> float:
     return (KEEP_COPY_WAIT_S if keep else OFFLOAD_CONFIRM_WAIT_S) + max(0.0, float(wait_s or 0.0))
 
 
-def move_hold_s(wait_s: float, *, keep: bool = False, to: str = "") -> float:
+def move_hold_s(wait_s: float, *, keep: bool = False, to: str = "", files: bool = False) -> float:
     """How long THIS DEVICE'S RELAY holds a move before it answers. THE SHAPES, ONCE.
 
     Every number a client is handed and every deadline this side waits on is taken
@@ -207,7 +216,10 @@ def move_hold_s(wait_s: float, *, keep: bool = False, to: str = "") -> float:
         # is transcript-sized, so the offload's 30 s window is the wrong term by two
         # orders of magnitude.
         return KEEP_COPY_WAIT_S + max(0.0, float(wait_s or 0.0))
-    return move_bound_s(wait_s, keep=keep)
+    # ``files``: the caller confirmed a working set. Only then can the relay hold longer, and
+    # only while the handoff is running, so an unanswered move still costs the bound above.
+    running = OFFLOAD_RUNNING_WAIT_S if files and not keep else 0.0
+    return move_bound_s(wait_s, keep=keep) + running
 
 
 def move_client_bound_s(wait_s: float, *, keep: bool = False, to: str = "") -> float:
@@ -454,6 +466,40 @@ RELAY_RESTART_MESSAGE = (
 
 def _relay_serves_workset_gate(record: Any) -> bool:
     return WORKSET_MOVE_CAPABILITY in tuple(getattr(record, "capabilities", None) or ())
+
+
+def _peer_predates_worksets(link: Any) -> bool:
+    """Whether the device at the other end of ``link`` is older than this gate, from what it
+    advertised on this very connection. The check on this device's own relay says nothing
+    about the peer: an owner that never heard of folder answers or of the subagent refusal
+    moves a conversation without a word about either (review M2)."""
+    said = getattr(link, "capabilities", None)
+    return isinstance(said, (set, frozenset)) and WORKSET_MOVE_CAPABILITY not in said
+
+
+#: ``working_set.state`` of a refusal whose block IS the reason, not a manifest: a surface
+#: shows ``workset_text.summary_lines`` for it instead of the English ``message``.
+STOP_NOTICE_STATES: frozenset[str] = frozenset(
+    {"subagents_stay", "owner_outdated", "cannot_send", "still_running"}
+)
+
+
+def is_stop_notice(block: Any) -> bool:
+    return isinstance(block, Mapping) and str(block.get("state") or "") in STOP_NOTICE_STATES
+
+
+def _outdated_owner(owner_device: str, owner_name: str) -> "Moved":
+    who = owner_name or owner_device
+    return Moved(
+        "working_set_unsupported",
+        f"{who} runs an older lop that cannot say which work a move would leave there, so "
+        f"nothing was moved; update lop on {who}, then try again",
+        working_set={
+            "state": "owner_outdated",
+            "owner": {"device_id": owner_device, "name": owner_name},
+            "source": {"device_id": owner_device, "name": owner_name},
+        },
+    )
 
 
 def _config_root() -> Path:
@@ -825,6 +871,35 @@ class _Progress:
         self._arrival_active: dict[str, bool] = {}
         self._workset: dict[str, tuple[dict[str, Any], str]] = {}
         self._workset_sent: dict[str, str] = {}
+        self._working: dict[str, int] = {}
+        self._notices: dict[str, dict[str, Any]] = {}
+
+    @contextlib.contextmanager
+    def working(self, session_id: str) -> Iterator[None]:
+        """Marks this device busy on a step of ``session_id``'s handoff that has no journal
+        entry yet: the prepare's folder checks and snapshots come before it is written."""
+        with self._lock:
+            self._working[session_id] = self._working.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                left = self._working.pop(session_id, 1) - 1
+                if left > 0:
+                    self._working[session_id] = left
+
+    def is_working(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._working
+
+    def note_notice(self, session_id: str, notice: dict[str, Any]) -> None:
+        """Keep the data behind a refusal this device made, for its own receipt."""
+        with self._lock:
+            self._notices[session_id] = notice
+
+    def take_notice(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._notices.pop(session_id, None)
 
     def note(self, session_id: str, phase: SessionMovePhase) -> None:
         """Record a phase AND signal its marker.
@@ -2529,8 +2604,9 @@ def _destination_move(
                 network_id=link_network_id,
             )
         except Exception as failure:  # noqa: BLE001 — every failure is the same rollback
+            notice = None
             if isinstance(failure, workset_move.WorksetTransferRefused):
-                ws_code, ws_cause = failure.code, failure.message
+                ws_code, ws_cause, notice = failure.code, failure.message, failure.notice
             else:
                 logger.warning(
                     "mobility: the working-set transfer of %s failed", session_id, exc_info=True
@@ -2548,6 +2624,7 @@ def _destination_move(
                     "and every working file; nothing was moved.",
                     phase_reached="prepared",
                     changed=False,
+                    working_set=notice,
                 ),
                 "",
             )
@@ -4913,7 +4990,7 @@ def _workset_manifest(
         # here" whatever the destination could take. Saying so is also what makes
         # ``--yes`` refuse it (#4380's ``carry_unavailable``) instead of consenting
         # to a carrying plan that would send nothing.
-        stays = (manifest.empty and manifest.cwd_gap) or (
+        stays = (manifest.empty and manifest.needs_answer) or (
             not manifest.planned and manifest.cwd_rejected
         )
         return replace(manifest, carries_files=bool(carries) and not stays)
@@ -5000,6 +5077,15 @@ def _subagents_stay(server: "RelayServer", session_id: str) -> dict[str, Any] | 
         ),
         "session_id": session_id,
         "subagents": count,
+        # Data for the surface, so the sentence is not English in every language.
+        "working_set": {
+            "state": "subagents_stay",
+            "subagents": count,
+            "source": {
+                "device_id": server.identity.device_id,
+                "name": str(server._own_label()),  # noqa: SLF001
+            },
+        },
     }
 
 
@@ -5280,9 +5366,9 @@ def _workset_gate_full(
       e.g. a preflight answered by an older owner path) → the move proceeds WITHOUT
       sending them, exactly as the user agreed; consent to keep files here never
       authorises sending them (operator, 2026-11-18);
-    * ``transfer`` false but consent == the carrying digest (an optimistic offload
-      preflight, then an older destination) → a NARROWING, so it proceeds and the
-      arrival block says ``transferred: false`` per worktree.
+    * ``transfer`` false but consent == the carrying digest (the user saw "they will be
+      sent", then the grant was revoked or the destination is older) → refused
+      ``working_set_changed``: "sent" has to be true before the conversation goes.
 
     The over-cap refusal is live only when the files are actually sent: a cap on bytes
     that stay here would refuse moves for nothing.
@@ -5318,7 +5404,7 @@ def _workset_gate_full(
     # move would strand (coordinator retest, v0.111.4), so consent is required even
     # though nothing is planned. Riding the ordinary refusal is what puts it behind
     # every existing surface's confirmation, ``--yes``'s #4380 rules included.
-    if manifest.empty and not manifest.cwd_gap:
+    if not manifest.needs_answer:
         return None, None, None
     block = manifest.to_dict()
     label = manifest.to_name or to_device
@@ -5341,6 +5427,12 @@ def _workset_gate_full(
     if given["confirm"] != block["scope_digest"]:
         other = replace(manifest, carries_files=not manifest.carries_files)
         if given["confirm"] != workset.scope_digest(other):
+            refusal = _workset_refusal(session_id, "working_set_changed", block, to_label=label)
+            return refusal, None, None
+        if not manifest.carries_files and stays_reason != "kept_as_confirmed":
+            # The preview said these files would be sent, and the destination has now said
+            # why it cannot take them. Sending less than was promised strands work, so ask
+            # again. The default reason is an offload's own first look, before it has asked.
             refusal = _workset_refusal(session_id, "working_set_changed", block, to_label=label)
             return refusal, None, None
         # Same scope, the other carry answer: honour the narrower one (see above).
@@ -5749,6 +5841,8 @@ def _workset_preflight_local(
             raise Moved("already_local", f"{session_id} is already on this device")
         owner_device, owner_name = resolve_remote_owner(server, session_id)
         link = _link_for_move(server, owner_device, owner_name)
+        if _peer_predates_worksets(link):
+            raise _outdated_owner(owner_device, owner_name)
         transport = LinkTransport(server, link, session_id)
         try:
             block = _ask_workset_preflight(
@@ -5828,6 +5922,8 @@ def _workset_preflight_local(
     # Unknown cwd with mentioned worktrees (``Manifest.cwd_gap``): nothing is planned,
     # but they may be the session's real work, so the user decides (retest, v0.111.4).
     required = required or bool(block.get("cwd_known") is False and block.get("mentioned"))
+    # Folders the session's commands name that hold unsaved work (``Manifest.named_work``).
+    required = required or bool(block.get("named_unsaved"))
     answer: dict[str, Any] = {
         "ok": True,
         "dry_run": True,
@@ -5837,7 +5933,27 @@ def _workset_preflight_local(
     }
     if block.get("subagents"):
         answer["refusal"] = SUBAGENTS_STAY_CODE  # what the real move would answer
+    _record_promise(server, session_id, block, to_device=target_device or _device_id(server))
     return answer
+
+
+def _device_id(server: "RelayServer") -> str:
+    return str(server.identity.device_id)
+
+
+def _record_promise(
+    server: "RelayServer", session_id: str, block: Mapping[str, Any] | None, *, to_device: str
+) -> None:
+    """Keep what the list shown here said would be sent, so the transfer can be held to it
+    (``workset_move.broken_promises``)."""
+    from local_operator.network import workset_move
+
+    if not isinstance(block, Mapping):
+        return
+    try:
+        workset_move.record_promise(server.root, session_id, block, to_device=to_device)
+    except (OSError, ValueError, workset_move.WorksetTransferRefused):
+        logger.warning("mobility: could not record %s's preview", session_id, exc_info=True)
 
 
 def _arrival_active(server: "RelayServer", session_id: str, *, resuming: bool) -> bool:
@@ -8453,7 +8569,8 @@ def make_handler(
         if phase == "status":
             return _source_status(server, link, frame)
         if phase == "prepare":
-            return _source_prepare(server, link, frame)
+            with progress_for(server).working(session_id):
+                return _source_prepare(server, link, frame)
         if phase == "ready":
             return _source_commit(server, link, frame)
         if phase == "done":
@@ -8672,6 +8789,11 @@ def _recall(
         link = _link_for_move(server, owner_device, owner_name)
     except Moved as refusal:
         return _move_refusal(session_id, "unreachable", refusal.message)
+    if not keep and _peer_predates_worksets(link):
+        # Whatever the flags say: that owner cannot refuse over subagents either, so
+        # "leave the files" would still strand work nobody was told about.
+        old = _outdated_owner(owner_device, owner_name)
+        return _move_refusal(session_id, old.code, old.message, working_set=old.working_set)
     transport = LinkTransport(server, link, session_id)
     if not keep and not _consent_frame(working_set)["without"]:
         # AN OWNER OLDER THAN THE GATE WOULD MOVE THE CONVERSATION AWAY FROM ITS
@@ -8827,7 +8949,6 @@ def _offload(
     are the ones it can prove.
     """
     from local_operator.network.types import MeshRefusal
-    from local_operator.session.placement import handoff_in_flight
 
     try:
         _validated_session_id(session_id)
@@ -8905,7 +9026,12 @@ def _offload(
     else:
         subagents = _subagents_stay(server, session_id)
         if subagents is not None:
-            return _move_refusal(session_id, SUBAGENTS_STAY_CODE, str(subagents["message"]))
+            return _move_refusal(
+                session_id,
+                SUBAGENTS_STAY_CODE,
+                str(subagents["message"]),
+                working_set=subagents["working_set"],
+            )
         refused_ws, offload_workset = _workset_gate(
             server,
             session_id,
@@ -8914,6 +9040,9 @@ def _offload(
             consent=offload_consent,
         )
         if refused_ws is not None:
+            _record_promise(
+                server, session_id, refused_ws.get("working_set"), to_device=target_device
+            )
             return _move_refusal(
                 session_id,
                 str(refused_ws["code"]),
@@ -8924,6 +9053,24 @@ def _offload(
         link = _link_for_move(server, target_device, target_name)
     except Moved as refusal:
         return _move_refusal(session_id, "unreachable", refusal.message)
+    if offload_consent["decisions"] and _peer_predates_worksets(link):
+        # It would drop the answers from the prepare it sends back, and the user would be
+        # asked the same question again after answering it.
+        who = target_name or target_device
+        return _move_refusal(
+            session_id,
+            "working_set_unsupported",
+            f"{who} runs an older lop that cannot pass on your answers about these folders, "
+            f"so nothing was moved; update lop on {who}, then try again",
+            working_set={
+                "state": "unsupported",
+                "update_device": {
+                    "device_id": target_device,
+                    "name": target_name,
+                    "role": "destination",
+                },
+            },
+        )
     progress = progress_for(server)
     # ONE TOKEN PER ATTEMPT (R4-1): the refusal that ends this wait must be the one
     # THIS invite produced. The token travels with the invite and comes back on the
@@ -9062,7 +9209,14 @@ def _offload(
     new_id = str(accepted.get("new_session_id") or "")
     budget = move_bound_s(wait_s, keep=keep)
     outcome, refusal = _await_own_progress(
-        server, session_id, budget=budget, invited=target_device, attempt=attempt
+        server,
+        session_id,
+        budget=budget,
+        invited=target_device,
+        attempt=attempt,
+        running=(
+            (lambda: _handoff_running(server, session_id)) if offload_consent["confirm"] else None
+        ),
     )
     if outcome == "queued":
         # THIS DEVICE (the source) QUEUED IT (design note §5.4): the pull ran, the
@@ -9174,11 +9328,6 @@ def _offload(
         return cast(SessionMoveResult, result_doc)
     phases = _move_phases(server, session_id)
     reached = phases[-1]["phase"] if phases else None
-    try:
-        entry = handoff_in_flight(server.root, session_id)
-    except Exception:  # noqa: BLE001 — an unreadable journal refuses elsewhere
-        entry = None
-    del entry
     if outcome == "committed":
         # THE COMMIT HAPPENED HERE AND THE HANDOFF DID NOT FINISH (QA round 1, Q1).
         # This device retired its copy on the destination's ``ready`` — the copy was
@@ -9225,6 +9374,8 @@ def _offload(
         # a retry is safe, and only the disk this device holds can answer that.
         code, message = refusal
         refused_workset: dict[str, Any] | None = None
+        if code == "working_set_transfer_failed":
+            refused_workset = progress.take_notice(session_id)
         if code in WORKSET_REFUSAL_CODES:
             # The source prepare's P3 refused (the scope changed during the retire's
             # wait). The refusal crossed two hops as code + sentence only, and this
@@ -9253,19 +9404,55 @@ def _offload(
             phase_reached=reached,
             changed=True,
         )
+    who = target_name or target_device
+    if reached != "committed" and _handoff_running(server, session_id):
+        # NOT "NOTHING HAPPENED": it is happening. The wait ended, the move did not.
+        return _move_refusal(
+            session_id,
+            deadline_code,
+            f"the move of {session_id} to {who} is still running and may finish by itself, so "
+            f"do not start it again. When `lop sessions --peer {who} --all` lists it, it is done",
+            phase_reached=reached,
+            working_set={
+                "state": "still_running",
+                "session_id": session_id,
+                "destination": {"device_id": target_device, "name": target_name},
+            },
+        )
+    # Read now, not assumed: a move can finish between the last look and this sentence.
+    held = (Path(server.root) / "sessions" / session_id).is_dir()
     return _move_refusal(
         session_id,
         deadline_code,
-        f"{target_name or target_device} did not finish taking {session_id} in time. "
+        f"{who} did not finish taking {session_id} in time. "
         + (
             "This device has already committed the handoff, so ask again rather than "
             "retrying from scratch."
             if reached == "committed"
-            else "Nothing was deleted: this device still holds the conversation."
+            else (
+                "Nothing was deleted: this device still holds the conversation."
+                if held
+                else f"This device no longer holds the conversation; look for it on {who}."
+            )
         ),
         phase_reached=reached,
-        changed=bool(reached and reached != "prepared"),
+        changed=bool(reached and reached != "prepared") or not held,
     )
+
+
+def _handoff_running(server: "RelayServer", session_id: str) -> bool:
+    """Whether this device is handing ``session_id`` over right now: its prepare (the
+    folder checks and the snapshots) is executing, or the journal holds an unfinished
+    handoff, which the link that owns it releases when it closes."""
+    from local_operator.session.placement import handoff_in_flight
+
+    if progress_for(server).is_working(session_id):
+        return True
+    try:
+        entry = handoff_in_flight(server.root, session_id)
+    except Exception:  # noqa: BLE001 — an unreadable journal refuses elsewhere
+        return False
+    return isinstance(entry, dict) and str(entry.get("role") or "source") == "source"
 
 
 def _await_own_progress(
@@ -9275,6 +9462,7 @@ def _await_own_progress(
     budget: float,
     invited: str = "",
     attempt: int | None = None,
+    running: Callable[[], bool] | None = None,
 ) -> tuple[str, tuple[str, str] | None]:
     """Wait for this device's own side of an invited move to reach ``done``.
 
@@ -9318,8 +9506,12 @@ def _await_own_progress(
     here, because a handoff that committed has an answer a late refusal must not
     overwrite. Before commit, an expired tokenized wait reports its own named
     refusal, not a purported answer from the invited device.
+
+    ``running`` (a move that sends files): past the budget the wait goes on while it says
+    the handoff is under way, up to ``OFFLOAD_RUNNING_WAIT_S`` more.
     """
     deadline = time.monotonic() + max(0.0, budget)
+    longest = deadline + (OFFLOAD_RUNNING_WAIT_S if running is not None else 0.0)
     progress = progress_for(server)
     committed_at: float | None = None
     while True:
@@ -9343,16 +9535,16 @@ def _await_own_progress(
                 refusal = progress.refusal(session_id, from_device=invited, attempt=attempt)
                 if refusal is not None:
                     return "none", refusal
-                if now >= deadline:
+                if now >= deadline and not (now < longest and running is not None and running()):
                     # The deadline is local evidence, not a refusal from the peer:
                     # neither an unattributed nor a different attempt's outcome
                     # can confirm this wait or decide its refusal code.
                     return ("move_attempt_unconfirmed" if attempt is not None else "none"), None
                 continue
-        # Committed, now or earlier: hold the confirmation window, then answer.
-        if now >= min(deadline, committed_at + OFFLOAD_CONFIRM_WAIT_S):
-            return "committed", None
-        if now >= deadline:
+        # Committed, now or earlier: hold the confirmation window, then answer. A move that
+        # was waited for past its budget commits late, so its window runs from the commit;
+        # measured from the start it would already be over.
+        if now >= min(longest, committed_at + OFFLOAD_CONFIRM_WAIT_S):
             return "committed", None
 
 
@@ -9682,7 +9874,12 @@ def request_move(
     # A RECOVERY (``from_replica``) IS NEITHER SHAPE and passes ``to=""``: it promotes
     # bytes already on this disk with no peer in the loop, so it keeps the confirm-sized
     # term it has always had rather than borrowing a copy's.
-    hold = move_hold_s(wait_s, keep=bool(keep), to="" if from_replica else str(to))
+    hold = move_hold_s(
+        wait_s,
+        keep=bool(keep),
+        to="" if from_replica else str(to),
+        files=bool(confirm_working_set) and not keep and not from_replica,
+    )
     timeout = max(60.0, MOVE_OP_DEADLINE_S + hold + MOVE_CONTROL_SLACK_S)
     reply = relay.control_request(
         record,

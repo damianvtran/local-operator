@@ -392,3 +392,113 @@ def test_an_unreadable_transcript_refuses_instead_of_reading_as_empty(
     with pytest.raises(workset.WorksetUnknown) as failure:
         _manifest(root, rig)
     assert failure.value.cause == "transcript_unreadable"
+
+
+# -- review round 1 (#5714) -------------------------------------------------------------
+
+
+def test_a_subagent_only_origin_json_names_is_found_beside_the_registry(
+    root: Path, rig: Rig
+) -> None:
+    """A subagent that arrived from another device is not in THIS device's launch log, and
+    a readable log used to end the search."""
+    _subagent(root, CHILD)
+    (root / "sessions" / CHILD).mkdir(parents=True)
+    arrived = root / "sessions" / GONE
+    arrived.mkdir(parents=True)
+    (arrived / "origin.json").write_text(
+        json.dumps({"origin": "subagent", "parent": CHILD}), encoding="utf-8"
+    )
+
+    assert set(workset.session_tree(root, SID)) == {SID, CHILD, GONE}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -i s/a/b/ {}/a.txt",
+        "cp /tmp/x {}/",
+        "touch {}/new",
+        "echo x | tee {}/log",
+        "python3 -c \"open('{}/a.txt','w')\"",
+    ],
+)
+def test_a_folder_a_command_names_is_named_without_a_dry_run(
+    root: Path, rig: Rig, command: str
+) -> None:
+    """M3: checked on every read of the manifest, not only for a preview. Still not planned."""
+    path = _add(rig, "touched")
+    _bash(root, SID, command.format(path))
+
+    manifest = _manifest(root, rig)
+
+    assert manifest.named_work == (f"~/{path.relative_to(rig.home)}",)
+    assert manifest.needs_answer and manifest.planned == () and manifest.unclear == ()
+
+
+def test_a_folder_only_text_names_asks_nothing_on_a_real_move(root: Path, rig: Rig) -> None:
+    path = _add(rig, "read")
+    _read_text(root, SID, f"see {path}/a.txt")
+
+    assert not _manifest(root, rig).needs_answer
+    assert _manifest(root, rig, preview=True).mentioned_work
+
+
+@pytest.mark.parametrize("answer", ["take", "leave"])
+def test_an_answer_holds_only_for_the_folder_as_it_was(root: Path, rig: Rig, answer: str) -> None:
+    """M1: the confirmed digest used to survive new commits and files in that folder."""
+    path = _add(rig, "ran")
+    _bash(root, SID, f"cd {path} && make")
+    choice = {f"~/{path.relative_to(rig.home)}": answer}
+    first = _manifest(root, rig, decisions=choice)
+    assert workset.scope_digest(first) == workset.scope_digest(
+        _manifest(root, rig, decisions=choice)
+    )
+
+    (path / "later.txt").write_text("nobody was shown this\n", encoding="utf-8")
+
+    assert workset.scope_digest(first) != workset.scope_digest(
+        _manifest(root, rig, decisions=choice)
+    )
+
+
+def test_only_the_file_that_cannot_be_checked_is_withheld(root: Path, rig: Rig) -> None:
+    """The preview and the transfer share one rule (``scan_content``), so the image and the
+    staged binary stay by name and the edits beside them still travel."""
+    path = _add(rig, "mixed")
+    (path / "shot.png").write_bytes(b"\x89PNG\x00\x00")
+    (path / "staged.bin").write_bytes(b"\x00\x01")
+    git(path, "add", "staged.bin")
+    # Last: on Linux the ledger's stamp is a ctime, which each file added above moves.
+    _created(root, SID, path)
+
+    (row,) = _manifest(root, rig).worktrees
+
+    assert row.state == "planned", row
+    assert {(Path(e.path).name, e.why) for e in row.excluded} == {
+        ("shot.png", "unscannable"),
+        ("staged.bin", "unscannable"),
+    }
+    assert "cannot be checked for secrets" in _text(_manifest(root, rig))
+
+
+def test_files_are_read_for_secrets_only_in_a_folder_that_would_be_sent(
+    root: Path, rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A main checkout with thousands of stray files made one preview take minutes. The
+    list shown after "take" still names what is withheld."""
+    path = _add(rig, "ran")
+    (path / ".env").write_text("NAME=x\n", encoding="utf-8")
+    _bash(root, SID, f"cd {path} && make")
+    shown = f"~/{path.relative_to(rig.home)}"
+    read: list[Path] = []
+    real = workset.classify_exclusions
+    monkeypatch.setattr(
+        workset, "classify_exclusions", lambda p, *a, **k: read.append(p) or real(p, *a, **k)
+    )
+
+    (asked,) = _manifest(root, rig).unclear
+    assert asked.unsaved and read == []
+
+    (taken,) = _manifest(root, rig, decisions={shown: "take"}).planned
+    assert [e.path for e in taken.excluded] == [f"{shown}/.env"] and len(read) == 1

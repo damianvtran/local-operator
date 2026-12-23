@@ -28,6 +28,17 @@ def agent_needs_operator(*, flag: str, command: str, dry_run_command: str) -> Ms
     )
 
 
+def branches_more(*, count: str) -> Msg:
+    return Msg("cli.sessions_move_workset.branches_more", {"count": count})
+
+
+def branches_stay(*, repo: str, source: str, branches: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.branches_stay",
+        {"repo": repo, "source": source, "branches": branches},
+    )
+
+
 def brings_summary(
     *,
     worktrees: int | float,
@@ -39,6 +50,14 @@ def brings_summary(
         "cli.sessions_move_workset.brings_summary",
         {"worktrees": worktrees, "commits": commits, "files": files, "size": size},
     )
+
+
+def cannot_send(*, device: str, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.cannot_send", {"device": device, "source": source})
+
+
+def cannot_send_how(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.cannot_send_how", {"source": source})
 
 
 def cause_dubious_ownership() -> Msg:
@@ -71,6 +90,10 @@ def cause_timeout() -> Msg:
 
 def changed() -> Msg:
     return Msg("cli.sessions_move_workset.changed", {})
+
+
+def check_below() -> Msg:
+    return Msg("cli.sessions_move_workset.check_below", {})
 
 
 def cwd_unknown(*, source: str, paths: str) -> Msg:
@@ -250,8 +273,16 @@ def none_of_its_own() -> Msg:
     return Msg("cli.sessions_move_workset.none_of_its_own", {})
 
 
+def owner_outdated(*, device: str) -> Msg:
+    return Msg("cli.sessions_move_workset.owner_outdated", {"device": device})
+
+
 def plan_not_honoured(*, device: str, source: str) -> Msg:
     return Msg("cli.sessions_move_workset.plan_not_honoured", {"device": device, "source": source})
+
+
+def plan_stopped(*, device: str, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.plan_stopped", {"device": device, "source": source})
 
 
 def prereq_missing_tools(*, device: str, tools: str) -> Msg:
@@ -511,6 +542,17 @@ def receipt_without(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_without", {"device": device})
 
 
+def stashes_stay(*, repo: str, source: str, count: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.stashes_stay",
+        {"repo": repo, "source": source, "count": count},
+    )
+
+
+def still_running(*, device: str, session: str) -> Msg:
+    return Msg("cli.sessions_move_workset.still_running", {"device": device, "session": session})
+
+
 def subagents_stay(*, source: str, count: str) -> Msg:
     return Msg("cli.sessions_move_workset.subagents_stay", {"source": source, "count": count})
 
@@ -581,6 +623,10 @@ def withheld_secret(*, path: str) -> Msg:
     return Msg("cli.sessions_move_workset.withheld_secret", {"path": path})
 
 
+def withheld_unscannable(*, path: str) -> Msg:
+    return Msg("cli.sessions_move_workset.withheld_unscannable", {"path": path})
+
+
 def worktree_left(*, path: str, source: str, reason: str) -> Msg:
     return Msg(
         "cli.sessions_move_workset.worktree_left",
@@ -616,6 +662,10 @@ def yes_carry_unavailable(*, device: str) -> Msg:
 
 def yes_cwd_unknown(*, source: str) -> Msg:
     return Msg("cli.sessions_move_workset.yes_cwd_unknown", {"source": source})
+
+
+def yes_named(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.yes_named", {"source": source})
 
 
 def yes_preflight_failed(*, device: str) -> Msg:

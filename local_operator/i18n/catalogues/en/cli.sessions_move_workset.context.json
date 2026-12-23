@@ -185,7 +185,7 @@
     "note": "no final period; keep 'Git LFS', 'git submodules' as technical terms."
   },
   "cli.sessions_move_workset.reason.history_unscannable": {
-    "role": "lower-case clause explaining why one worktree stays on this device; completes 'stays here: …'",
+    "role": "why a worktree stays: a file in its unpushed commits is binary or too large for the secret check",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "no final period; keep 'Git LFS', 'git submodules' as technical terms."
   },
@@ -605,7 +605,7 @@
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
   "cli.sessions_move_workset.mentioned_unsaved": {
-    "role": "heading above folders the conversation only mentioned but that hold unsaved work",
+    "role": "heading over folders that stay: only mentioned, or named in a command; each has unsaved work or could not be checked",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
@@ -620,7 +620,7 @@
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
   "cli.sessions_move_workset.withheld_more": {
-    "role": "after a list cut at 20: how many more files are withheld; --json is a flag",
+    "role": "after a list cut at 20: how many more files are withheld, for any of the reasons listed; --json is a flag",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
@@ -630,7 +630,7 @@
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
   "cli.sessions_move_workset.none_of_its_own": {
-    "role": "first line when the conversation has no folder of its own but folders listed below have unsaved work",
+    "role": "first line when the conversation has no folder of its own but others may hold unsaved work; check_below follows it only when a list does",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "keep {placeholders}, paths and --flags verbatim"
   },
@@ -668,5 +668,60 @@
     "role": "receipt line after a --keep copy: the subagent conversations were not copied. {count} is a number",
     "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
     "note": "keep {placeholders} and --flags verbatim"
+  },
+  "cli.sessions_move_workset.withheld_unscannable": {
+    "role": "a file that stays because the secret check cannot read it; same list as withheld_secret",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.check_below": {
+    "role": "second line after none_of_its_own, only when a list of folders follows",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.stashes_stay": {
+    "role": "git stashes in a repository of this move; 'stash' is the git term",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.branches_stay": {
+    "role": "local git branches, checked out nowhere, with unpushed commits; {branches} is a comma-separated list",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.branches_more": {
+    "role": "after a branch list cut at 20; --json is a flag",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.plan_stopped": {
+    "role": "FIRST line when a confirmed move stopped because the destination no longer accepts files; the current list follows",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.cannot_send": {
+    "role": "first line of a stopped move; one line per folder with its reason follows",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.cannot_send_how": {
+    "role": "what to do after cannot_send; keep --leave-folder PATH verbatim",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.still_running": {
+    "role": "the wait ended but the move did not; the command between backticks is verbatim",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.owner_outdated": {
+    "role": "{device} is the device that holds the conversation now; no flag helps, only updating it",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
+  },
+  "cli.sessions_move_workset.yes_named": {
+    "role": "--yes refused: only folders that stay are involved; flags verbatim",
+    "tone": "plain, factual, calm; this is a safety confirmation, not an alarm",
+    "note": "keep {placeholders}, paths and --flags verbatim"
   }
 }
