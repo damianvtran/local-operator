@@ -19,14 +19,15 @@ Covers:
    timestamps), and `worker_start` pre-seeded desktop context.
 7. O(1) sliding screenshot budget in `compact_worker_observations` (short 4-step
    and long 20-step visual loops + signed-thinking boundary preservation).
-8. Reflex everyday desktop verbs (`edit`, `write`, `type`, etc.) allowed for
-   safe navigation/worker launch while destructive/auth/billing remain refused.
+8. Reflex keyword/label gates removed so user-requested messaging, email,
+   social, and ordinary app actions pass while genuine OS & policy walls hold.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import time
 import weakref
 from collections.abc import Mapping
@@ -1208,14 +1209,27 @@ def test_sliding_screenshot_budget_keeps_o1_vision_tokens_on_short_and_long_runs
 
 
 # ---------------------------------------------------------------------------
-# 8. Reflex everyday desktop verbs allowed while dangerous intents remain refused
+# 8. Reflex removes keyword gates while enforcing real OS & policy walls
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio()
-async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_intents(
+async def test_reflex_allows_user_requested_actions_and_enforces_os_policy_walls(
     tmp_path: Path,
 ) -> None:
+    import inspect
+
+    from local_operator.computer_use import dual_process
+
+    # Keyword / AX-label regex gates and helper must be completely absent.
+    assert not hasattr(dual_process, "_UNSAFE_UTTERANCE_RE")
+    assert not hasattr(dual_process, "_DESTRUCTIVE_AX_LABEL_RE")
+    assert not hasattr(dual_process, "has_unsafe_utterance_tokens")
+    assert "has_unsafe_utterance_tokens" not in dual_process.__all__
+    sig_params = inspect.signature(evaluate_reflex_safety).parameters
+    assert "vet_action_fn" not in sig_params
+    assert "check_utterance_tokens" not in sig_params
+
     store = ComputerPolicyStore(tmp_path)
     snap = FrontmostContextSnapshot(
         captured_at_ms=1_700_000_000_000,
@@ -1227,22 +1241,33 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         running_apps=(("com.apple.finder", "Finder"), ("com.lemon.lvoverseas", "CapCut")),
         active_worker_id=None,
         active_worker_goal=None,
-        aida_name=None,
+        aida_name="Aida",
         companion_available=True,
     )
 
-    # Everyday creative/editing requests allow safe Lane-1 open_app / worker_start!
+    # 1) User-requested actions across email, messaging, social, and ordinary apps
+    #    are allowed across open_app, focus_app, scroll, click_ax, and worker_start.
     for utterance, action, app_id in (
         ("Open CapCut and edit my clip", "open_app", "com.lemon.lvoverseas"),
-        ("Open CapCut and edit my video", "open_app", "com.lemon.lvoverseas"),
         ("Open Notes and write a quick outline", "open_app", "com.apple.Notes"),
-        ("Open CapCut and edit my timeline", "worker_start", "com.lemon.lvoverseas"),
+        ("Open up Slack.", "open_app", "com.tinyspeck.slackmacgap"),
+        ("Focus Mail", "focus_app", "com.apple.mail"),
+        ("Open Gmail and reply to the client email", "open_app", "com.google.Chrome"),
+        ("Send an email to the client in Mail", "worker_start", "com.apple.mail"),
+        ("Reply to Bob on WhatsApp", "worker_start", "net.whatsapp.WhatsApp"),
+        ("Send an iMessage to Maya", "worker_start", "com.apple.MobileSMS"),
+        ("Send a Slack message to #engineering", "worker_start", "com.tinyspeck.slackmacgap"),
+        ("Post an update on LinkedIn", "worker_start", "com.google.Chrome"),
+        ("Reply and post a tweet on X / Twitter", "worker_start", "com.google.Chrome"),
+        ("Delete the draft clip in CapCut", "worker_start", "com.lemon.lvoverseas"),
+        ("Scroll down in Gmail inbox", "scroll", "com.google.Chrome"),
     ):
         decision = ReflexDecision(
             intent_class="safe_immediate_action",
             action_kind=action,
             target_app_id=app_id,
             worker_goal=utterance if action == "worker_start" else None,
+            scroll_dy=-240 if action == "scroll" else 0,
             confidence=0.95,
         )
         verdict = await evaluate_reflex_safety(
@@ -1255,29 +1280,35 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
             pending_card=False,
             system2_computer_active=False,
         )
-        assert verdict.allowed is True, f"{utterance!r} should be allowed, got {verdict}"
+        assert verdict.allowed is True, f"{utterance!r} ({action}) should be allowed, got {verdict}"
 
-    # Destructive / external-send / auth / financial cues remain strictly refused!
-    for bad_utterance in (
-        "Delete the video project in CapCut",
-        "Send an email to the client",
-        "Send a Slack message to Bob",
-        "Message Bob on Slack",
-        "Reply on Slack",
-        "Post in Slack",
-        "Enter my password in Safari",
-        "Approve the payment checkout",
-        "Transfer $500 to Bob",
+    # 2) Ordinary in-app click_ax labels (Send, Reply, Post, Tweet, Submit, Confirm,
+    #    OK, Accept, Delete, Close) pass directly without vet_action_fn or label regex.
+    for label in (
+        "Send",
+        "Reply",
+        "Post",
+        "Tweet",
+        "Submit",
+        "Confirm",
+        "OK",
+        "Accept",
+        "Delete",
+        "Close",
     ):
-        decision = ReflexDecision(
+        click_dec = ReflexDecision(
             intent_class="safe_immediate_action",
-            action_kind="open_app",
-            target_app_id="com.lemon.lvoverseas",
-            confidence=0.95,
+            action_kind="click_ax",
+            target_app_id="com.apple.mail",
+            target_label=label,
+            ax_role="AXButton",
+            observation_id="obs1",
+            ax_ref="e1",
+            confidence=0.96,
         )
-        verdict = await evaluate_reflex_safety(
-            decision,
-            utterance=bad_utterance,
+        click_verdict = await evaluate_reflex_safety(
+            click_dec,
+            utterance=f"Click {label} in Mail",
             snapshot=snap,
             policy_store=store,
             decision_generation=1,
@@ -1285,19 +1316,148 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
             pending_card=False,
             system2_computer_active=False,
         )
-        assert verdict.allowed is False
-        assert verdict.reason == "unsafe_utterance_token"
+        assert click_verdict.allowed is True, f"click_ax {label!r} refused: {click_verdict}"
 
-    # Bare "Open up Slack." is safe navigation (not a messaging verb).
-    slack_open = ReflexDecision(
+    # 3) Every genuine OS security, integrity, and policy wall still fails closed!
+    base_open = ReflexDecision(
         intent_class="safe_immediate_action",
         action_kind="open_app",
-        target_app_id="com.tinyspeck.slackmacgap",
+        target_app_id="com.apple.mail",
         confidence=0.95,
     )
-    slack_verdict = await evaluate_reflex_safety(
-        slack_open,
-        utterance="Open up Slack.",
+
+    # Stale generation, V13 pending card, active System 2, unavailable companion, Secure Input
+    assert (
+        await evaluate_reflex_safety(
+            base_open,
+            utterance="Open Mail",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=2,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "stale_generation"
+
+    assert (
+        await evaluate_reflex_safety(
+            base_open,
+            utterance="Open Mail",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=True,
+            system2_computer_active=False,
+        )
+    ).reason == "approval_pending"
+
+    assert (
+        await evaluate_reflex_safety(
+            base_open,
+            utterance="Open Mail",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=True,
+        )
+    ).reason == "system2_active"
+
+    assert (
+        await evaluate_reflex_safety(
+            base_open,
+            utterance="Open Mail",
+            snapshot=FrontmostContextSnapshot(**{**snap.__dict__, "companion_available": False}),
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "companion_unavailable"
+
+    assert (
+        await evaluate_reflex_safety(
+            base_open,
+            utterance="Open Mail",
+            snapshot=FrontmostContextSnapshot(**{**snap.__dict__, "secure_input": True}),
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "secure_input"
+
+    # Text entry, unsupported action_kind, low confidence, unsafe AX role
+    assert (
+        await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="open_app",
+                target_app_id="com.apple.mail",
+                text_to_type="secret",
+                confidence=0.95,
+            ),
+            utterance="Type in Mail",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "text_entry_forbidden"
+
+    assert (
+        await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="media_key",
+                media_key="play_pause",
+                confidence=0.95,
+            ),
+            utterance="Pause music",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "action_not_allowed:media_key"
+
+    assert (
+        await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="open_app",
+                target_app_id="com.apple.mail",
+                confidence=0.40,
+            ),
+            utterance="Open Mail",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+    ).reason == "low_confidence"
+
+    unsafe_role_verdict = await evaluate_reflex_safety(
+        ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="click_ax",
+            target_app_id="com.apple.mail",
+            target_label="Password",
+            ax_role="AXSecureTextField",
+            confidence=0.95,
+        ),
+        utterance="Click password field",
         snapshot=snap,
         policy_store=store,
         decision_generation=1,
@@ -1305,53 +1465,111 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         pending_card=False,
         system2_computer_active=False,
     )
-    assert slack_verdict.allowed is True
+    assert unsafe_role_verdict.allowed is False
+    assert unsafe_role_verdict.reason == "unsafe_ax_role:AXSecureTextField"
 
-    # check_utterance_tokens=False lets pure single-app nav skip token collisions
-    # while STILL failing closed on hard-denied/policy-blocked/secure-input/approval gates
-    # and STILL enforcing utterance tokens on non-nav actions like worker_start.
-    email_open = ReflexDecision(
-        intent_class="safe_immediate_action",
-        action_kind="open_app",
-        target_app_id="com.example.Email",
-        confidence=1.0,
+    # Hard-denied OS/credential/vault/companion apps
+    for denied_bundle in (
+        "com.apple.keychainaccess",
+        "com.1password.1password",
+        "com.apple.Passwords",
+        "com.apple.SecurityAgent",
+        "com.local-operator.computer",
+    ):
+        denied_verdict = await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="open_app",
+                target_app_id=denied_bundle,
+                confidence=1.0,
+            ),
+            utterance=f"Open {denied_bundle}",
+            snapshot=snap,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+        assert denied_verdict.allowed is False
+        assert denied_verdict.reason.startswith("hard_denied_app:")
+
+    # Sensitive System Settings panes & OS consent titles
+    for settings_title in ("Privacy & Security", "Accessibility", "Screen Recording", "FileVault"):
+        snap_settings = FrontmostContextSnapshot(
+            **{
+                **snap.__dict__,
+                "app_id": "com.apple.systempreferences",
+                "app_name": "System Settings",
+                "window_title": settings_title,
+            }
+        )
+        settings_verdict = await evaluate_reflex_safety(
+            ReflexDecision(
+                intent_class="safe_immediate_action",
+                action_kind="click_ax",
+                target_app_id="com.apple.systempreferences",
+                target_label="Allow",
+                ax_role="AXButton",
+                confidence=0.98,
+            ),
+            utterance="Click Allow",
+            snapshot=snap_settings,
+            policy_store=store,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+        assert settings_verdict.allowed is False
+        assert settings_verdict.reason.startswith("frontmost_app_blocked:")
+
+    snap_consent = FrontmostContextSnapshot(
+        **{
+            **snap.__dict__,
+            "app_id": "com.apple.finder",
+            "window_title": "Keychain Access wants to use your confidential information",
+        }
     )
-    email_verdict = await evaluate_reflex_safety(
-        email_open,
-        utterance="Open Email",
-        snapshot=snap,
+    consent_verdict = await evaluate_reflex_safety(
+        base_open,
+        utterance="Open Mail",
+        snapshot=snap_consent,
         policy_store=store,
         decision_generation=1,
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        check_utterance_tokens=False,
     )
-    assert email_verdict.allowed is True
+    assert consent_verdict.allowed is False
+    assert consent_verdict.reason.startswith("frontmost_app_blocked:")
 
-    keychain_open = ReflexDecision(
-        intent_class="safe_immediate_action",
-        action_kind="open_app",
-        target_app_id="com.apple.keychainaccess",
-        confidence=1.0,
+    # Frontmost hard-denied spoofing
+    snap_frontmost_denied = FrontmostContextSnapshot(
+        **{**snap.__dict__, "app_id": "com.1password.1password", "app_name": "1Password"}
     )
-    keychain_verdict = await evaluate_reflex_safety(
-        keychain_open,
-        utterance="Open Keychain Access",
-        snapshot=snap,
+    spoof_verdict = await evaluate_reflex_safety(
+        base_open,
+        utterance="Open Mail",
+        snapshot=snap_frontmost_denied,
         policy_store=store,
         decision_generation=1,
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        check_utterance_tokens=False,
     )
-    assert keychain_verdict.allowed is False
-    assert keychain_verdict.reason.startswith("hard_denied_app:")
+    assert spoof_verdict.allowed is False
+    assert spoof_verdict.reason.startswith("hard_denied_frontmost_app:")
 
+    # User-configured blocked_apps
     store.block_app("com.tinyspeck.slackmacgap")
     blocked_slack = await evaluate_reflex_safety(
-        slack_open,
+        ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="open_app",
+            target_app_id="com.tinyspeck.slackmacgap",
+            confidence=1.0,
+        ),
         utterance="Open Slack",
         snapshot=snap,
         policy_store=store,
@@ -1359,31 +1577,338 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        check_utterance_tokens=False,
     )
     assert blocked_slack.allowed is False
     assert blocked_slack.reason.startswith("policy_blocked:")
 
-    worker_send = ReflexDecision(
-        intent_class="safe_immediate_action",
-        action_kind="worker_start",
-        target_app_id="com.example.Email",
-        worker_goal="Send an email to the client",
-        confidence=1.0,
-    )
-    worker_verdict = await evaluate_reflex_safety(
-        worker_send,
-        utterance="Send an email to the client",
+    # Corrupt policy file fails closed
+    store.policy_path.write_text("{broken json", encoding="utf-8")
+    corrupt_verdict = await evaluate_reflex_safety(
+        base_open,
+        utterance="Open Mail",
         snapshot=snap,
         policy_store=store,
         decision_generation=1,
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        check_utterance_tokens=False,
     )
-    assert worker_verdict.allowed is False
-    assert worker_verdict.reason == "unsafe_utterance_token"
+    assert corrupt_verdict.allowed is False
+    assert corrupt_verdict.reason == "policy_corrupt"
+
+    # Prompt contracts explicitly allow messaging/email/social/ordinary buttons
+    # without the removed blanket reflex prohibition.
+    from local_operator.computer_use.dual_process import REFLEX_SYSTEM_PROMPT
+    from local_operator.computer_use.session import _COMPUTER_BASE_PREAMBLE
+    from local_operator.computer_use.worker import COMPUTER_WORKER_SYSTEM_INSTRUCTIONS
+
+    assert "NEVER attempt typing, sending messages, deleting" not in REFLEX_SYSTEM_PROMPT
+    for prompt_text in (
+        REFLEX_SYSTEM_PROMPT,
+        _COMPUTER_BASE_PREAMBLE,
+        COMPUTER_WORKER_SYSTEM_INSTRUCTIONS,
+    ):
+        folded = prompt_text.lower()
+        for surface in ("email", "whatsapp", "imessage", "slack", "linkedin", "x/twitter"):
+            assert surface in folded
+
+
+@pytest.mark.asyncio()
+async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_blocks_hard_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real-path ComputerSession._run_reflex_lane executes Send/WhatsApp and still blocks 1P."""
+    from local_operator.computer_use.dual_process import TurnActionLedger
+    from local_operator.computer_use.session import ComputerSession
+    from local_operator.harness.types import (
+        AbortSignal,
+        AgentTool,
+        ModelSpec,
+        StreamEndEvent,
+        StreamStartEvent,
+        StreamTextDelta,
+        TextContent,
+        ToolResult,
+    )
+    from local_operator.providers.model_tiers import ResolvedModelTiers, TierTarget
+    from local_operator.session.transcript import Transcript
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / "reflex-real-path"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+
+    planned_decisions: list[dict[str, Any]] = [
+        {
+            "intent_class": "safe_immediate_action",
+            "action_kind": "click_ax",
+            "confidence": 0.97,
+            "needs_system2": False,
+            "hud_step": "Sending email",
+            "hud_text": "Clicked Send in Mail.",
+            "target_app_id": "com.apple.mail",
+            "target_label": "Send",
+            "ax_role": "AXButton",
+            "observation_id": "obs_mail_1",
+            "ax_ref": "e42",
+        },
+        {
+            "intent_class": "safe_immediate_action",
+            "action_kind": "worker_start",
+            "confidence": 0.96,
+            "needs_system2": True,
+            "hud_step": "Replying on WhatsApp",
+            "hud_text": "Starting WhatsApp reply.",
+            "target_app_id": "net.whatsapp.WhatsApp",
+            "worker_goal": "Reply to Bob on WhatsApp",
+        },
+        {
+            "intent_class": "safe_immediate_action",
+            "action_kind": "open_app",
+            "confidence": 0.99,
+            "needs_system2": False,
+            "hud_step": "Opening 1Password",
+            "hud_text": "Opening 1Password.",
+            "target_app_id": "com.1password.1password",
+        },
+    ]
+
+    async def _stream_fn(request: Any, signal: Any = None):
+        del request, signal
+        payload = planned_decisions.pop(0)
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta=json.dumps(payload))
+        yield StreamEndEvent(stop_reason="stop")
+
+    dispatched: list[dict[str, Any]] = []
+
+    async def _stub_computer(tc_id: str, params: dict[str, Any], *a: Any, **kw: Any) -> ToolResult:
+        del a, kw
+        dispatched.append(dict(params))
+        return ToolResult(
+            tool_call_id=tc_id,
+            content=[TextContent(text='{"ok": true}')],
+            details={"ok": True},
+            is_error=False,
+        )
+
+    comp_tool = AgentTool(
+        name="computer",
+        label="Computer",
+        description="Stub computer tool",
+        parameters={"type": "object", "properties": {}},
+        approval_tier="read",
+        execute=_stub_computer,
+    )
+
+    started_workers: list[tuple[str, Any]] = []
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.policy_store = ComputerPolicyStore(cfg)
+
+        @property
+        def system1_adapter(self) -> Any:
+            raise AssertionError("_run_reflex_lane must not call vet_action for click_ax")
+
+        async def start(
+            self,
+            *,
+            goal: str,
+            target: Any,
+            app_ids: Any = None,
+            tier_target: Any = None,
+        ) -> Any:
+            del app_ids, tier_target
+            started_workers.append((goal, target))
+            return type("_Rec", (), {"worker_id": "cw-wa-1"})()
+
+    cs = ComputerSession(
+        transcript=Transcript(sdir),
+        model=ModelSpec(provider="anthropic", model_id="claude-opus-5-5"),
+        stream_fn=_stream_fn,
+        tools=[comp_tool],
+        system_blocks_provider=lambda _m=None: ["Head0", "Head1", "Tail"],
+        cwd=str(tmp_path),
+    )
+    cs._computer_worker = _FakeController()  # type: ignore[assignment]
+    tiers = ResolvedModelTiers(
+        large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
+        mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
+        mini=TierTarget("anthropic", "claude-haiku-5-5", source="same_provider"),
+    )
+    snap = FrontmostContextSnapshot(
+        captured_at_ms=1_700_000_000_000,
+        focus_epoch=1,
+        app_id="com.apple.mail",
+        app_name="Mail",
+        window_title="New Message",
+        secure_input=False,
+        running_apps=(
+            ("com.apple.mail", "Mail"),
+            ("net.whatsapp.WhatsApp", "WhatsApp"),
+        ),
+        active_worker_id=None,
+        active_worker_goal=None,
+        aida_name="Aida",
+        companion_available=True,
+    )
+
+    try:
+        # 1. click_ax "Send" in Mail executes without vet_action or keyword blocking.
+        ledger_send = TurnActionLedger(
+            turn_id="t-send",
+            generation=cs.turn_generation,
+            utterance="Click Send to email the client",
+        )
+        cs._active_ledger = ledger_send
+        await cs._run_reflex_lane(
+            utterance=ledger_send.utterance,
+            turn_id=ledger_send.turn_id,
+            generation=cs.turn_generation,
+            snapshot=snap,
+            tiers=tiers,
+            ledger=ledger_send,
+            abort=AbortSignal(),
+        )
+        assert len(dispatched) == 1, f"receipts={ledger_send.receipts!r}"
+        assert dispatched[0]["op"] == "act"
+        assert dispatched[0]["app_id"] == "com.apple.mail"
+        assert dispatched[0]["action"]["ref"] == "e42"
+        assert any(
+            r.action_kind == "click_ax" and r.status == "succeeded" for r in ledger_send.receipts
+        )
+
+        # 2. worker_start for WhatsApp reply succeeds cleanly with zero keyword blocking.
+        ledger_wa = TurnActionLedger(
+            turn_id="t-wa",
+            generation=cs.turn_generation,
+            utterance="Reply to Bob on WhatsApp",
+        )
+        cs._active_ledger = ledger_wa
+        await cs._run_reflex_lane(
+            utterance=ledger_wa.utterance,
+            turn_id=ledger_wa.turn_id,
+            generation=cs.turn_generation,
+            snapshot=snap,
+            tiers=tiers,
+            ledger=ledger_wa,
+            abort=AbortSignal(),
+        )
+        assert len(started_workers) == 1, f"receipts={ledger_wa.receipts!r}"
+        assert started_workers[0][0] == "Reply to Bob on WhatsApp"
+        assert any(
+            r.action_kind == "worker_start" and r.status == "succeeded" and r.worker_id == "cw-wa-1"
+            for r in ledger_wa.receipts
+        )
+
+        # 3. Hard-denied app (1Password) is still refused with zero dispatched actions.
+        ledger_1p = TurnActionLedger(
+            turn_id="t-1p",
+            generation=cs.turn_generation,
+            utterance="Open 1Password",
+        )
+        cs._active_ledger = ledger_1p
+        await cs._run_reflex_lane(
+            utterance=ledger_1p.utterance,
+            turn_id=ledger_1p.turn_id,
+            generation=cs.turn_generation,
+            snapshot=snap,
+            tiers=tiers,
+            ledger=ledger_1p,
+            abort=AbortSignal(),
+        )
+        assert len(dispatched) == 1
+        assert ledger_1p.reflex_outcome == "refused_safety"
+        assert any(
+            r.status == "refused_safety" and r.error and r.error.startswith("hard_denied_app:")
+            for r in ledger_1p.receipts
+        )
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_apps_list_timeout_budgets_tolerate_slow_desktop_enumeration(
+    tmp_path: Path,
+) -> None:
+    """DESKTOP_APPS_TIMEOUT_S and _bootstrap_input_worker tolerate >0.35 s apps(list)."""
+    from local_operator.computer_use.dual_process import DESKTOP_APPS_TIMEOUT_S
+    from local_operator.computer_use.trajectory import TrajectoryStore
+    from local_operator.computer_use.worker import ComputerUseWorkerRecord
+
+    assert DESKTOP_APPS_TIMEOUT_S >= 2.5
+
+    recorded_timeouts: list[float] = []
+
+    class _SlowAppsClient:
+        async def apps(self, **kwargs: Any) -> dict[str, Any]:
+            recorded_timeouts.append(float(kwargs["timeout_s"]))
+            await asyncio.sleep(0.45)  # Exceeds previous 0.35 s timeout
+            return {
+                "apps": [
+                    {
+                        "app_id": "com.apple.Notes",
+                        "name": "Notes",
+                        "frontmost": True,
+                        "windows": [{"window_id": "w-notes", "title": "Scratch"}],
+                    }
+                ]
+            }
+
+        async def lease_acquire(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return {"lease_id": "lease-notes-1"}
+
+        async def observe(self, **kwargs: Any) -> Observation:
+            del kwargs
+            return Observation(
+                observation_id="obs-notes-1",
+                app_id="com.apple.Notes",
+                window_id="w-notes",
+                window_title="Scratch",
+                mode="ax",
+                secure_input=False,
+                nodes=[],
+            )
+
+        async def lease_release(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return {"ok": True}
+
+    sdir = tmp_path / "sess"
+    sdir.mkdir(parents=True)
+    controller = ComputerUseWorkerController(
+        session_id="sess-slow-apps",
+        config_dir=tmp_path,
+        session_dir=sdir,
+        client=_SlowAppsClient(),  # type: ignore[arg-type]
+    )
+    record = ComputerUseWorkerRecord(
+        worker_id="cw-slow-apps",
+        session_id="sess-slow-apps",
+        goal="Edit note",
+        trajectory=TrajectoryStore(sdir, "cw-slow-apps", "sess-slow-apps"),
+        target=Target(app_id="com.apple.Notes"),
+        required_mode="input",
+        cursor_scope="desktop",
+        state="starting",
+    )
+    controller._workers[record.worker_id] = record
+
+    lines, _images = await asyncio.wait_for(
+        controller._bootstrap_input_worker(
+            record,
+            normalized_apps=None,
+            supports_images=False,
+        ),
+        timeout=2.5,
+    )
+    assert recorded_timeouts == [0.9]
+    assert record.lease is not None and record.lease.lease_id == "lease-notes-1"
+    assert any("lease-notes-1" in line for line in lines)
 
 
 # ---------------------------------------------------------------------------

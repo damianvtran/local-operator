@@ -1021,6 +1021,18 @@ class _CaptureAuthority:
             raise HTTPException(409, {"code": "voice_capture_stale"})
 
 
+def _live_fallback_stt_only(capture: _CaptureAuthority) -> AudioPath:
+    """Resolve the pinned STT rung for live Voice Lock fallback paths.
+
+    Preserves an explicit ``speech.provider`` choice (V17). When unset, pins to
+    ``AudioPath.PROVIDER_STT_RADIENT`` because ``/v1/desktop/voice/live`` is
+    already an authenticated Radient Voice Lock Live stream billing Radient OAuth.
+    """
+    if capture.provider is not None:
+        return speech_provider.PINNED_STT[capture.provider]
+    return AudioPath.PROVIDER_STT_RADIENT
+
+
 def _is_voice_lock_fail_open_error(exc: Exception) -> bool:
     """Return True when ``exc`` is a Voice Lock/isolation/upstream error eligible to fail open."""
     if isinstance(exc, VoiceLockRejection):
@@ -1318,8 +1330,11 @@ async def voice_utterance(
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
+        # Pinned live -> Stage A handoffs (require_voiceprint == "true", verified
+        # against _LIVE_FALLBACK_ATTR above) default to Radient STT when
+        # speech.provider is unset because the live stream already bills Radient.
         assert capture is not None
-        if capture.provider is None:
+        if capture.provider is None and require_voiceprint != "true":
             raise _refuse(409, "voice_provider_unset", _wv.provider_unset())
         transcription = await _transcribe(
             file,
@@ -1329,7 +1344,7 @@ async def voice_utterance(
             env_config=env_config,
             store=store,
             voice_lock=capture.policy,
-            only=speech_provider.PINNED_STT[capture.provider],
+            only=_live_fallback_stt_only(capture),
             review_draft=review_draft == "true" and capture.computer,
         )
         pending = await _card_pending(request, session_id)
@@ -1988,7 +2003,7 @@ async def _run_insufficient_audio_fallback(
             )
 
     try:
-        if stream.closed or capture.provider is None:
+        if stream.closed:
             return
         root = Path(config_manager.config_dir)
         request = _socket_request(websocket)
@@ -2015,7 +2030,7 @@ async def _run_insufficient_audio_fallback(
                 env_config=env_config,
                 store=store,
                 voice_lock=VoiceLockConfig(mode="off"),
-                only=speech_provider.PINNED_STT[capture.provider],
+                only=_live_fallback_stt_only(capture),
                 review_draft=False,
             ),
             timeout=_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S,
@@ -2162,7 +2177,6 @@ async def _on_live_event(
                 capture is not None
                 and capture.policy.is_voiceprint
                 and capture.policy.fail_mode == "degraded_passthrough"
-                and capture.provider is not None
                 and len(stream._fallback_tasks) < _LIVE_MAX_CONCURRENT_FALLBACKS
             )
             if not eligible:
@@ -2199,6 +2213,11 @@ async def _on_live_event(
             stream.live_state = event.state
             if event.state == "verifying":
                 stream._gap_pending_reset = False
+            if event.state == "listening" and stream._fallback_tasks:
+                # Suppress premature idle listening flicker while short-utterance
+                # fallback STT is resolving so the pill stays calmly in verifying
+                # until transcript.admitted or insufficient_audio lands.
+                return
             await stream.send(
                 {"type": "status", "state": event.state, "episode_id": event.episode_id}
             )

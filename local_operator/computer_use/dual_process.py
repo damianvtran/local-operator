@@ -10,8 +10,7 @@ full ``Session``):
 * :func:`evaluate_reflex_safety`: **code-enforced, non-overridable safety gate**
   blocking Secure Input, pending approval cards (V7/V13), active System-2
   ownership, hard-denied/user-blocked apps (fail-closed on corrupt policy), text
-  entry, destructive buttons/keys, external/billing/delegation tokens, and every
-  action outside :data:`REFLEX_SAFE_ACTIONS`.
+  entry, unsafe AX roles, and every action outside :data:`REFLEX_SAFE_ACTIONS`.
 * :class:`TurnActionLedger` & :class:`ReflexActionReceipt`: append-only receipt
   ledger injected transiently into System 2 via ``transform_context`` and used
   for deterministic ``worker_start`` -> ``worker_steer`` conversion and 5 s
@@ -85,7 +84,7 @@ ReceiptStatus = Literal[
 ]
 LaunchTrack = Literal["no_mini_ack", "headstart_220ms", "parallel_t0"]
 
-#: Strict allow-list of reversible actions that Lane 1 may ever execute.
+#: Strict allow-list of actions that Lane 1 may ever execute.
 #: Media keys are intentionally excluded (not in ``KeyAction`` key vocabulary)
 #: and route cleanly to System 2 / AX actions.
 REFLEX_SAFE_ACTIONS: frozenset[str] = frozenset(
@@ -99,7 +98,7 @@ REFLEX_SAFE_ACTIONS: frozenset[str] = frozenset(
     }
 )
 
-#: Only these non-mutating navigational AX roles may be clicked by Lane 1.
+#: Allowed AX roles for direct Lane 1 ``click_ax`` execution.
 SAFE_AX_ROLES: frozenset[str] = frozenset(
     {
         "AXTab",
@@ -122,7 +121,7 @@ DESKTOP_STATUS_CAP_S: float = DESKTOP_PREWARM_STATUS_CAP_S
 #: Backward-compatible alias retained for callers/tests importing the old name.
 DESKTOP_CONTEXT_FETCH_CAP_S: float = DESKTOP_STATUS_CAP_S
 DESKTOP_APPS_TTL_S: float = 5.0
-DESKTOP_APPS_TIMEOUT_S: float = 0.8
+DESKTOP_APPS_TIMEOUT_S: float = 2.5
 DESKTOP_APPS_RETRY_BACKOFF_S: float = 2.0
 DESKTOP_WARM_OBS_TTL_S: float = 10.0
 DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
@@ -134,36 +133,6 @@ REFLEX_SKIP_S2_CONFIDENCE: float = 0.90
 REFLEX_BENCH_COOLDOWN_S: float = 60.0
 DEDUP_ACTION_WINDOW_MS: int = 5_000
 MAX_LEDGER_CONTEXT_CHARS: int = 1_400
-
-#: Destructive, external-effect, auth, billing, or delegation cues that
-#: unconditionally coerce Lane 1 into ``delegate_or_plan`` -> System 2.
-#: Benign everyday desktop verbs (``edit``, ``write``, ``type``, ``enter``,
-#: ``paste``) and bare app names (such as ``slack`` — messaging intents already
-#: match ``send|message|reply|post``) are intentionally excluded here so Lane 1
-#: can kick off safe navigation (``open_app`` / ``focus_app`` / ``worker_start``)
-#: immediately without waiting for System 2 — ``REFLEX_SAFE_ACTIONS`` itself
-#: still forbids typing, pasting, or destructive clicks in Lane 1.
-_UNSAFE_UTTERANCE_RE = re.compile(
-    r"\b("
-    r"delete|remove|trash|erase|send|submit|email|message|pay|purchase|transfer|"
-    r"approve|allow|grant|permission|password|keychain|quit|uninstall|reset|"
-    r"format|drop|push|deploy|merge|publish|sign\s*out|signout|log\s*out|logout|"
-    r"buy|checkout|confirm|overwrite|destroy|wipe|revoke|kill|terminate|sudo|rm|"
-    r"chief\s+of\s+staff|reply|post|tweet"
-    r")\b",
-    re.IGNORECASE,
-)
-
-#: Button/element labels that Lane 1's ``click_ax`` must NEVER click.
-_DESTRUCTIVE_AX_LABEL_RE = re.compile(
-    r"\b("
-    r"delete|remove|trash|erase|send|submit|pay|purchase|transfer|approve|allow|"
-    r"grant|confirm|ok|buy|checkout|quit|close|sign\s*out|log\s*out|reset|"
-    r"format|overwrite|uninstall|revoke|place\s+order|cancel\s+subscription|"
-    r"publish|merge|deploy|push|destroy|wipe"
-    r")\b",
-    re.IGNORECASE,
-)
 
 #: Multi-step, code, contextual, or history cues that launch Lane 1 || Lane 2 at t=0.
 _COMPLEX_OR_HISTORY_CUE_RE = re.compile(
@@ -196,11 +165,19 @@ REFLEX_SYSTEM_PROMPT = (
     '  target_label: "element label" (optional)\n'
     '  ax_role: "AXTab"|"AXRadioButton"|"AXDisclosureTriangle"|"AXButton" (optional)\n'
     "  scroll_dx, scroll_dy: int (optional, omit when 0)\n"
-    '  worker_goal: "bounded safe UI goal" (optional)\n'
+    '  worker_goal: "bounded desktop UI goal" (optional)\n'
     "Rules:\n"
-    "- NEVER attempt typing, sending messages, deleting, approving, billing, shell, or file edits; "
-    'set intent_class="delegate_or_plan", action_kind="hud_answer", needs_system2=true.\n'
-    "- For trivial reversible UI commands (focus/open app, scroll) or trivial instant "
+    "- Execute fast direct desktop actions (focus_app, open_app, scroll, click_ax) or "
+    "launch a desktop worker (worker_start) immediately for user-requested visual desktop "
+    "tasks — including email, messaging, replying, WhatsApp, iMessage, Slack, LinkedIn, "
+    "X/Twitter, social posting, editing apps, and clicking ordinary in-app buttons "
+    "(Send, Reply, Post, Accept, OK, etc.). Never refuse or block user-requested messaging, "
+    "email, social, or ordinary app actions.\n"
+    '- Only set intent_class="delegate_or_plan", action_kind="hud_answer", '
+    "needs_system2=true when the task needs System 2's non-GUI tools (shell, files, web "
+    "search, conversation history, Chief of Staff delegation) or multi-step planning "
+    "before acting.\n"
+    "- For trivial direct UI commands (focus/open app, scroll, click_ax) or trivial instant "
     "answers with high certainty, emit a crisp hud_step/hud_text.\n"
     "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
     'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.\n'
@@ -337,23 +314,6 @@ class SafetyVerdict:
     normalized_app_id: str | None = None
 
 
-def has_unsafe_utterance_tokens(utterance: str, *, aida_name: str | None = None) -> bool:
-    """Return True if ``utterance`` carries destructive, external, billing, or delegation cues."""
-    clean = utterance.strip()
-    if not clean:
-        return False
-    if _UNSAFE_UTTERANCE_RE.search(clean) is not None:
-        return True
-    folded = clean.lower()
-    if re.search(r"\b(tell|ask)\s+aida\b", folded):
-        return True
-    if aida_name:
-        escaped = re.escape(aida_name.strip().lower())
-        if escaped and re.search(rf"\b(tell|ask|message|ping)\s+{escaped}\b", folded):
-            return True
-    return False
-
-
 def deterministic_ack_step(utterance: str, aida_name: str | None = None) -> str:
     """Produce a calm 0 ms HUD progress label when no ``mini`` tier is available."""
     folded = utterance.strip().lower()
@@ -414,8 +374,6 @@ def classify_launch_track(
     if any(sep in utterance for sep in ("\n", ";", "?", "—", " -- ")):
         if "\n" in utterance or ";" in utterance:
             return "parallel_t0", None
-    if has_unsafe_utterance_tokens(clean, aida_name=aida_name):
-        return "parallel_t0", None
     if _COMPLEX_OR_HISTORY_CUE_RE.search(clean) is not None:
         return "parallel_t0", None
     if aida_name:
@@ -448,30 +406,30 @@ def parse_reflex_decision(raw_text: str) -> ReflexDecision | None:
 async def evaluate_reflex_safety(
     decision: ReflexDecision,
     *,
-    utterance: str,
+    utterance: str = "",
     snapshot: FrontmostContextSnapshot,
     decision_generation: int,
     current_generation: int,
     pending_card: bool,
     system2_computer_active: bool,
     policy_store: ComputerPolicyStore,
-    vet_action_fn: Callable[..., Awaitable[Any]] | None = None,
-    check_utterance_tokens: bool = True,
 ) -> SafetyVerdict:
     """Code-enforced, non-overridable safety gate for Lane 1 reflex actions.
 
     Every safety check runs in Python code — never trusted to the prompt.
-    Fail-closed on Secure Input, pending approval cards (V7/V13), System-2
-    ownership, corrupt policy stores, hard-denied/user-blocked apps, text
-    entry, destructive buttons/keys, and unsafe/delegation utterances.
+    Fail-closed on stale generations, pending approval cards (V7/V13),
+    System-2 ownership, unavailable companion, Secure Input, text entry,
+    disallowed action kinds, corrupt policy stores, hard-denied or
+    user-blocked frontmost/target apps, sensitive OS security/TCC surfaces,
+    low confidence, and unsafe AX roles.
 
-    Callers that have already deterministically parsed a pure whole-utterance
-    single-app navigation request (``open_app`` / ``focus_app`` resolved to an
-    installed bundle) may pass ``check_utterance_tokens=False`` so installed
-    policy-allowed apps whose names collide with English tokens (e.g. Mail,
-    Email, Messages, Reset) are not falsely rejected while every real policy,
-    hard-deny, secure-input, approval, and generation gate still fails closed.
+    Never blocks actions based on English utterance keywords or AX button
+    labels; user-requested email, messaging, social, and ordinary app
+    actions pass when the OS security and policy boundaries allow them.
     """
+    # Safety is enforced on OS, app, and policy boundaries, never utterance keywords.
+    del utterance
+
     if decision_generation != current_generation:
         return SafetyVerdict(False, "stale_generation")
     if pending_card:
@@ -494,9 +452,7 @@ async def evaluate_reflex_safety(
         return SafetyVerdict(False, f"action_not_allowed:{decision.action_kind}")
 
     # Always verify policy store integrity and frontmost/target hard-deny &
-    # blocklist rules BEFORE utterance token heuristics so hard-denied apps
-    # (e.g. "Open Keychain Access") and user-blocked apps (e.g. "Open Slack")
-    # always report their true policy refusal rather than unsafe_utterance_token.
+    # blocklist rules fail-closed before executing any desktop action.
     try:
         policy_store.list_blocked_apps()
     except PolicyError:
@@ -562,10 +518,6 @@ async def evaluate_reflex_safety(
             reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
 
-    if (
-        check_utterance_tokens or decision.action_kind not in ("focus_app", "open_app")
-    ) and has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
-        return SafetyVerdict(False, "unsafe_utterance_token")
     if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
         return SafetyVerdict(False, "low_confidence")
 
@@ -583,34 +535,12 @@ async def evaluate_reflex_safety(
         label = (decision.target_label or "").strip()
         if not label:
             return SafetyVerdict(False, "missing_ax_label")
-        if _DESTRUCTIVE_AX_LABEL_RE.search(label) is not None:
-            return SafetyVerdict(False, f"destructive_ax_label:{label}")
-        # Fail closed: click_ax MUST be vetted by System1VisualAdapter.vet_action
-        # (non-blocklisted labels like "Proceed" or "Save" are never clicked unvetted).
-        if vet_action_fn is None:
-            return SafetyVerdict(False, "vet_action_unavailable")
-        screen_ctx_parts = [f"app={normalized_app or frontmost_raw or 'unknown'}"]
-        if snapshot.window_title:
-            screen_ctx_parts.append(f"window={snapshot.window_title}")
-        try:
-            verdict = await vet_action_fn(
-                f"Click {decision.ax_role} '{label}'",
-                screen_context=" ".join(screen_ctx_parts),
-            )
-        except Exception:  # noqa: BLE001 — vetting failure fails closed
-            return SafetyVerdict(False, "vet_action_error")
-        allow_auto = bool(getattr(verdict, "allow_auto", False))
-        action_kind_vet = str(getattr(verdict, "action_kind", "destructive"))
-        if not allow_auto or action_kind_vet == "destructive":
-            return SafetyVerdict(False, f"vet_action_refused:{action_kind_vet}")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "worker_start":
         goal = (decision.worker_goal or "").strip()
         if not goal:
             return SafetyVerdict(False, "missing_worker_goal")
-        if has_unsafe_utterance_tokens(goal, aida_name=snapshot.aida_name):
-            return SafetyVerdict(False, "unsafe_worker_goal")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     return SafetyVerdict(False, "unhandled_action")
@@ -1878,7 +1808,6 @@ __all__ = [
     "deterministic_ack_step",
     "evaluate_reflex_safety",
     "execute_safe_reflex_action",
-    "has_unsafe_utterance_tokens",
     "initial_ack_step",
     "invoke_reflex_model",
     "mint_receipt_id",

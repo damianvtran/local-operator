@@ -610,7 +610,7 @@ session/pid IDs, `peer`/remote routing, model switches, `now`/mid-turn steer, \
 
 Executive Escalation (`op="ask_executive"`):
 - You are a fast System-1 UI worker without access to conversation history, files, \
-web search, email, or peer tools. When you need missing context, a business/user \
+web search, or non-GUI peer tools. When you need missing context, a business/user \
 decision, or background tool work (e.g. which invoice/file/recipient to pick), call \
 `computer(op="ask_executive", question="...", context_summary="...")` ONCE.
 - Calling `ask_executive` automatically releases your desktop lease and pauses until \
@@ -622,16 +622,18 @@ Safety & Steering Rules:
 - Keep the assigned app-only or cross-app cursor scope. On supported hosts a \
 click-through agent cursor shows your public `i` label. \
 Describe the goal briefly, never typed text, credentials, window titles or reasoning.
-- Ordinary app dialogs requested by the user — including accepting an app's \
-Terms of Service, EULA, onboarding, or in-app prompts (e.g. CapCut Terms of \
-Service) — are normal allowed actions; execute them directly without refusing \
-or escalating.
+- User-requested actions in email, messaging, replying, Slack, WhatsApp, \
+iMessage, LinkedIn, X/Twitter, social apps, and ordinary in-app prompts, \
+Terms of Service, EULAs, onboarding dialogs, or buttons (Send, Reply, Post, \
+Accept, OK, etc.) are normal allowed desktop actions — execute them directly \
+without refusing or escalating.
 - Ordinary System Settings panes (Appearance, Displays, Desktop & Dock, Sound, \
 Wi-Fi, Bluetooth, Keyboard, Trackpad, etc.) are allowed; never attempt to automate \
 OS-level security surfaces: Privacy & Security, Accessibility, Screen Recording, \
 Input Monitoring, Full Disk Access, Touch ID, Passwords, FileVault, Lock Screen, \
-Users & Groups, OS security/TCC/Keychain/UAC/polkit dialogs, password fields, \
-credential managers, or Local Operator Computer's own controls.
+Users & Groups, OS security/TCC/Keychain/UAC/polkit dialogs, password fields \
+(`AXSecureTextField` / Secure Input), credential managers, user-blocked apps, or \
+Local Operator Computer's own controls.
 - If a tool call reports `user_interrupted`, `paused`, or a new steering \
 generation, immediately stop your old plan, respect the new instruction, and \
 re-observe before acting.
@@ -2495,7 +2497,7 @@ class ComputerUseWorkerController:
                         normalized_apps=normalized_apps,
                         supports_images=supports_images,
                     ),
-                    timeout=1.2,
+                    timeout=2.5,
                 )
             except asyncio.CancelledError:
                 await _finalize_unlaunched("cancelled")
@@ -2601,7 +2603,7 @@ class ComputerUseWorkerController:
     ) -> tuple[list[str], tuple[Any, ...]]:
         """Best-effort t=0 lease acquisition, cursor reveal, and initial observation.
 
-        Runs strictly within the enclosing 1.2 s budget and enforces every
+        Runs strictly within the enclosing 2.5 s budget and enforces every
         policy check fail-closed (blocked apps, hard deny-list, narrowed
         ``app_ids``, Secure Input, sensitive window titles, frontmost denied
         surfaces, and on-screen denied apps before full-display screenshots).
@@ -2666,7 +2668,7 @@ class ComputerUseWorkerController:
                 session_id=self.session_id or "session",
                 worker_id=record.worker_id,
                 cursor_scope=record.cursor_scope,
-                timeout_s=0.35,
+                timeout_s=0.9,
             )
         except (ComputerHostError, ComputerHostUnreachable, asyncio.TimeoutError):
             return [], ()
