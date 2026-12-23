@@ -15,12 +15,15 @@ from local_operator.wakes import install
 
 def main(argv: list[str] | None = None) -> int:
     store = Path((sys.argv[1:] if argv is None else argv)[0])
-    # The supervisor's own log: it is where someone looks when wakes stop.
-    logging.basicConfig(
-        filename=install.log_path(store),
-        level=logging.WARNING,
-        format="%(asctime)s - %(levelname)s - %(message)s",
-    )
+    try:
+        # The supervisor's own log: it is where someone looks when wakes stop.
+        logging.basicConfig(
+            filename=install.log_path(store),
+            level=logging.WARNING,
+            format="%(asctime)s - %(levelname)s - %(message)s",
+        )
+    except OSError:
+        pass  # loading the supervisor matters more than saying so
     return install.finish_reload(store)
 
 

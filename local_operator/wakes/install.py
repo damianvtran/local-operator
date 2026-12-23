@@ -514,10 +514,20 @@ def supervisor_state(config_dir: Path) -> SupervisorState:
             detail=render_resolved(wire_wakes_supervisor.shared_unit_mismatch()),
         )
     result = _launchctl("print", f"{_domain()}/{LABEL}")
-    if result.returncode != 0:
+    if result.returncode == launchd.JOB_ABSENT_EXIT:
         # Not loaded at all. This is the only honest "no" launchctl gives by
         # exit code; a loaded-but-dead job also returns 0 (module docstring).
         return SupervisorState(loaded=False, running=False, detail="not loaded")
+    if result.returncode != 0:
+        # Any other error says nothing about the job. Read as "not loaded", it made
+        # the installer boot out a supervisor that may be running.
+        why = (result.stderr or "").strip() or f"exit {result.returncode}"
+        return SupervisorState(
+            loaded=False,
+            running=False,
+            verifiable=False,
+            detail=f"launchctl could not read the supervisor's state: {why}",
+        )
     running, pid, detail = _parse_supervisor_state(result.stdout)
     return SupervisorState(loaded=True, running=running, pid=pid, detail=detail)
 
@@ -772,6 +782,10 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
             )
         if current == wanted and addressable:
             state = supervisor_state(config_dir)
+            if not state.verifiable:
+                # The write+reload below would boot out whatever is running. The
+                # next save asks again.
+                return InstallOutcome(installed=False, reason=state.detail)
             if state.running:
                 return InstallOutcome(installed=True, reason="already installed")
             if state.loaded:
@@ -1258,11 +1272,10 @@ def _start_reload_guard(store: Path) -> None:
     because the job is not registered. A process that is already running covers
     both. One that cannot start is logged and the reload goes ahead, as before.
     """
+    from local_operator.interpreter import python_argv
     from local_operator.proc import spawn_detached
 
-    # cwd is the store: ``-m`` imports from the working directory first, and a
-    # session's own may be a checkout of this project.
-    argv = [sys.executable, "-m", "local_operator.wakes.finish_reload", str(store)]
+    argv = python_argv("-m", "local_operator.wakes.finish_reload", str(store))
     if not spawn_detached(argv, cwd=str(store)):
         logger.warning("wake supervisor: could not start the reload guard; reloading without it")
 
@@ -1274,10 +1287,9 @@ def finish_reload(store: Path) -> int:
     so it waits for that process to finish or die, and it looks once after
     :data:`RELOAD_SETTLE_S`, which is all a reload that worked costs.
 
-    ONLY EVER ``bootstrap``, never ``bootout``. A probe launchd did not answer reads
-    as "not loaded", and a ``bootout`` on that evidence would stop a healthy
-    supervisor whose plist has not changed, which ends the sessions it woke.
-    ``bootstrap`` on a loaded label only fails. Retries stop after
+    ONLY EVER ``bootstrap``, never ``bootout``: that could stop a healthy supervisor
+    whose plist has not changed, which ends the sessions it woke. A probe launchd did
+    not answer proves nothing either way and is asked again. Retries stop after
     :data:`SELF_HEAL_INTERVAL_S`; the next wake save or login then loads it.
     """
     try:
@@ -1298,27 +1310,31 @@ def finish_reload(store: Path) -> int:
                 if _uninstalled_marker(store).exists() or not path.exists():
                     return 0
                 state = supervisor_state(store)
-                if state.loaded or not state.verifiable:
+                if state.loaded:
                     if tried:
                         logger.warning("wake supervisor: loaded again")
                     return 0
-                if not tried:
-                    logger.warning(
-                        "wake supervisor: a reload was interrupted or refused and left "
-                        "no supervisor loaded; loading it again"
-                    )
-                tried = True
-                result = _launchctl("bootstrap", _domain(), str(path))
-                if result.returncode == 0:
-                    pause = RELOAD_RETRY_S[0]  # confirmed by the next look
+                if not state.verifiable:
+                    why = state.detail
                 else:
-                    why = result.stderr.strip() or str(result.returncode)
+                    if not tried:
+                        logger.warning(
+                            "wake supervisor: a reload was interrupted or refused and "
+                            "left no supervisor loaded; loading it again"
+                        )
+                    tried = True
+                    result = _launchctl("bootstrap", _domain(), str(path))
+                    if result.returncode == 0:
+                        pause = RELOAD_RETRY_S[0]  # confirmed by the next look
+                    else:
+                        why = result.stderr.strip() or str(result.returncode)
         except Exception as exc:  # noqa: BLE001 — every failure here is retried
             why = str(exc) or type(exc).__name__
         if time.monotonic() >= deadline:
             logger.error(
-                "wake supervisor: still not loaded (%s); scheduled wakes will not fire "
-                "for closed sessions until one is saved or `lop wake install` is run",
+                "wake supervisor: could not confirm it is loaded (%s); if it is not, "
+                "scheduled wakes will not fire for closed sessions until one is saved "
+                "or `lop wake install` is run",
                 why or "launchd accepted it but does not list it",
             )
             return 1
