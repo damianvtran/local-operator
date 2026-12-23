@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "cli.services_heavy",
-  "history_sha256": "af3a867f67485bc18645008454a914cb5224fcd387bbb13eea61b0fe12f7a37b",
+  "history_sha256": "b5766f72178b8c0c2e581939aa25f43c706025d83efc6278eec006fedfdac29d",
   "entries": [
     {
       "locale": "zh-CN",
@@ -295,6 +295,34 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for PR #5683 at 14a694d8bf2: 16 new keys (first, first_*, waiter*) translated by direct LLM reasoning (no MT). 'job', 'slot' and 'queue' follow this namespace's existing renderings. The other 25 values are byte-identical to the last passed target (sha256 c1297aa98b926257a37458abbb0a05fcd33e0d3f6b08e98b7677f1685abf0f05). The en source changed, so zh-CN must not ship cli.services_heavy until an independent i18n auditor appends a passed receipt against this source hash. No native audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "7184321f7ea6a8cca98a98dfc9901e6a0f6167f5e4311446d07f793153fc0946",
+      "context_sha256": "51fcae11626425407dc72719cb1d8757083baf79b882ccd712144297d4c04842",
+      "target_sha256": "c571f45dce29ffa420e6ccbb896cf4fcd6c4f532bc8c4af3c6c4e1973c330fa8",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent, session 5e4e9f670c17; did not author the en source",
+        "session": "5e4e9f670c17",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 6ea945f62bc3; did not author the en source or the translation (session 5e4e9f670c17) and wrote no locale value",
+        "session": "6ea945f62bc3",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5683 @ 271eceee714: 16 new keys: order, {most} limit, never-interrupted and '未排到最前' refusals exact; 任务 as neighbours, full-width punctuation, no added spaces. 25 other keys unchanged."
     }
   ]
 }
