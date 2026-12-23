@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import local_operator
 from local_operator.i18n import catalogues
 from local_operator.i18n.messages import RenderedMessage
 from local_operator.network.credentials.forge import refusal_text
@@ -34,3 +35,9 @@ def test_another_language_says_the_meaning_and_keeps_the_message(
     )
     line = refusal_text.refusal_line(ForgeRefusal("no_force", "feat/a has commits"))
     assert line == "[no_force] Refus. feat/a has commits"
+
+
+def test_the_guide_says_what_to_do_for_every_code() -> None:
+    guide = Path(local_operator.__file__).parent / "guides" / "network" / "GUIDE.md"
+    rows = re.findall(r"^\| `(\w+)` \| [^|]+ \| [^|]+ \|$", guide.read_text("utf-8"), re.M)
+    assert sorted(rows) == sorted(REFUSAL_CODES)

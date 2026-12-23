@@ -1188,7 +1188,8 @@ STREAM_LIFECYCLE_EVENTS: frozenset[str] = frozenset(
     {"session_stream_opened", "session_stream_closed"}
 )
 
-OUTCOMES = ("ok", "refused", "failed", "partial")
+#: ``unknown``: it was sent on and no answer came back, so it may or may not have happened.
+OUTCOMES = ("ok", "refused", "failed", "partial", "unknown")
 #: Who an event's actor IS, as far as this log can say. A CLOSED set, because an
 #: unlisted value is rewritten to "unknown" on the way in — the field is for reading,
 #: and a free-form one would make every consumer guess.

@@ -1765,6 +1765,30 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         1,
     ),
     (
+        "local_operator/network/credentials/forge/agent_cli.py::write_once",
+        "<path>.unlink",
+        # The path is `_pending_file(...)`: a sha256 of the request, plus `.json`, under the fixed
+        # folder network/forge-node/pending. No text of the request reaches the name, and
+        # unlink removes one file, never a folder.
+        "Drops <config>/network/forge-node/pending/<sha256>.json, the request id of a write, once "
+        "the owner has answered it (both exits: refused, and done).",
+        2,
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore.once",
+        "<path>.unlink",
+        # Named by a hash like the pending file above, in the store's own folder under network/.
+        "Drops the record of one forge write that certainly was not sent, so that the same request "
+        "can be tried again. The name is a hash; no session data is under that folder.",
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore._prune",
+        "<path>.unlink",
+        # A glob over the same folder, which only `_save` writes to.
+        "Keeps the newest records of forge writes for one device and drops older ones, all "
+        "*.json files directly in the store's own folder.",
+    ),
+    (
         "local_operator/network/credentials/forge/node_env.py::_write",
         "os.replace",
         "Puts a finished temporary FILE over its target under <config>/network/forge-node. "
