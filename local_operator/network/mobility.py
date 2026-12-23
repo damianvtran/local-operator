@@ -421,6 +421,9 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
         "working_set_over_cap",  # the payload is over ``workset.DEFAULT_CAP_BYTES``
         "working_set_unsupported",  # the owner predates the gate; --without-working-set
         "working_set_unknown",  # the git state could not be read: fail closed
+        # The session's own calls ran in a folder with unsaved work that nothing says is
+        # its own: a person takes or leaves each one before anything moves.
+        "working_set_unclear",
         # This device's relay predates the gate (``WORKSET_MOVE_CAPABILITY``), so a
         # dry run or a consent sent to it would run as a real, ungated move.
         "relay_restart_required",
@@ -432,8 +435,10 @@ MOVE_REFUSAL_CODES: frozenset[str] = frozenset(
     }
 )
 
-#: Spelled once; ``wire.LINK_CAPABILITIES`` carries it (review R1, round 1).
-WORKSET_MOVE_CAPABILITY = "session-move-workset-v1"  # == wire.SESSION_MOVE_WORKSET_V1
+#: Spelled once; ``wire.LINK_CAPABILITIES`` carries it (review R1, round 1). V2, not V1:
+#: a relay left running across this update still answers "no working files" for folders
+#: only bash or a subagent worked in, so it must be restarted before it may move one.
+WORKSET_MOVE_CAPABILITY = "session-move-workset-v2"  # == wire.SESSION_MOVE_WORKSET_V2
 
 #: The ``relay_restart_required`` sentence, spelled once for ``request_move`` and the
 #: TUI's pre-leave check (``stale_relay_message``) so the two cannot disagree.
@@ -510,6 +515,7 @@ WORKSET_REFUSAL_CODES: frozenset[str] = frozenset(
         "working_set_over_cap",
         "working_set_unsupported",
         "working_set_unknown",
+        "working_set_unclear",
     }
 )
 
@@ -4793,7 +4799,8 @@ def _session_roles_refusal(
 
 
 def _consent_frame(working_set: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The wire form of the user's consent: ``{surface, version, confirm, without}``.
+    """The wire form of the user's consent:
+    ``{surface, version, confirm, without, decisions}``.
 
     ONE SPELLING for every hop (request → relay → invite → prepare → queue record →
     resume invite), so a hop that forwards it cannot drop a field the gate reads.
@@ -4801,7 +4808,9 @@ def _consent_frame(working_set: Mapping[str, Any] | None) -> dict[str, Any]:
     working set behind" consent (``--without-working-set``). ``surface`` is the
     consenting surface's token from :data:`CONSENT_SURFACES` (anything else becomes
     ``""``): CLAIMED by the requester and forwarded as given, never verified, so it
-    attributes the audit row and proves nothing about who consented.
+    attributes the audit row and proves nothing about who consented. ``decisions`` maps
+    a folder to ``take`` or ``leave`` (``workset.DECISIONS``) and only ever settles an
+    ``unclear`` row. A hop too old to know it drops it, and the owner then asks again.
     """
     from local_operator.network.workset import WORKSET_TRANSFER_VERSION
 
@@ -4820,6 +4829,20 @@ def _consent_frame(working_set: Mapping[str, Any] | None) -> dict[str, Any]:
         "version": WORKSET_TRANSFER_VERSION,
         "confirm": confirm or None,
         "without": bool(raw.get("without") or False),
+        "decisions": _decisions(raw.get("decisions")),
+    }
+
+
+def _decisions(raw: Any) -> dict[str, str]:
+    """The well-formed ``take``/``leave`` answers in ``raw``; peer input, so bounded."""
+    from local_operator.network.workset import DECISIONS
+
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        str(path): str(answer)
+        for path, answer in list(raw.items())[:256]
+        if isinstance(path, str) and 0 < len(path) <= 1024 and answer in DECISIONS
     }
 
 
@@ -4845,6 +4868,8 @@ def _workset_manifest(
     to_device: str,
     to_name: str = "",
     carries: bool = False,
+    decisions: Mapping[str, str] | None = None,
+    preview: bool = False,
 ) -> Any:
     """The owner's manifest for ``session_id`` → ``to_device``.
 
@@ -4873,6 +4898,8 @@ def _workset_manifest(
             cwd_rejected=tuple(rejected),
             from_device=server.identity.device_id,
             from_name=str(server._own_label()),  # noqa: SLF001
+            decisions=decisions,
+            preview=preview,
         )
         # A CWD GAP WITH NOTHING PLANNED CARRIES NOTHING (``Manifest.cwd_gap``): the
         # mentioned worktrees are never planned, so the honest plan is "they stay
@@ -4904,18 +4931,36 @@ def _workset_block(
     to_device: str,
     to_name: str = "",
     carries: bool = False,
+    decisions: Mapping[str, str] | None = None,
+    local: bool = False,
 ) -> dict[str, Any]:
     """The manifest as a wire block for a preflight or a refusal: the §3.4 block, or
-    the ``state: "unknown"`` block when it cannot be read (never an empty "all clear")."""
+    the ``state: "unknown"`` block when it cannot be read (never an empty "all clear").
+
+    ``local`` is True only for a preview shown on THIS device. It adds what a folder the
+    session merely mentions holds; a preview for another device says only that some
+    mentioned folder has unsaved work, never which or how much."""
     from local_operator.network import workset
 
     try:
         manifest = _workset_manifest(
-            server, session_id, to_device=to_device, to_name=to_name, carries=carries
+            server,
+            session_id,
+            to_device=to_device,
+            to_name=to_name,
+            carries=carries,
+            decisions=decisions,
+            preview=True,
         )
     except workset.WorksetUnknown as failure:
         return _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
-    return manifest.to_dict()
+    block: dict[str, Any] = manifest.to_dict()
+    details = manifest.local_details()
+    if local:
+        block.update(details)
+    elif details:
+        block["mentioned_unsaved"] = True
+    return block
 
 
 def _workset_keep_gate(
@@ -5059,6 +5104,17 @@ def _workset_refusal(
                 "--without-working-set (an older lop that cannot do either must be updated)."
             )
         ),
+        "working_set_unclear": (
+            "this conversation ran commands in folders that hold unsaved work, and lop "
+            "cannot tell whether they are its own: "
+            + ", ".join(
+                str(row.get("path") or "")
+                for row in block.get("worktrees") or []
+                if row.get("state") == "unclear"
+            )
+            + f". Nothing was moved to {to_label}. The user decides about each one: "
+            "--take-folder <path> sends it, --leave-folder <path> leaves it here"
+        ),
         "working_set_changed": (
             "the working files changed since they were confirmed (a worktree, a withheld "
             f"file or the destination differs), so nothing was moved to {to_label}; review "
@@ -5073,6 +5129,20 @@ def _workset_refusal(
             f"cannot say what a move to {to_label} would leave behind and nothing was "
             "moved. Fix that repository, or re-run with --without-working-set to move "
             "the conversation and leave every working file on this device."
+        ),
+        "working_set_unclear": (
+            "this conversation ran commands in folders with unsaved work that lop cannot "
+            "say belong to it ("
+            + ", ".join(
+                f"{row.get('path')}: "
+                f"{sum(int(row.get(k) or 0) for k in ('staged', 'unstaged', 'untracked'))} "
+                f"uncommitted, {int(row.get('unpushed_commits') or 0)} unpushed"
+                for row in block.get("worktrees") or []
+                if row.get("state") == "unclear"
+            )
+            + f"), so nothing was moved to {to_label}. For each one, re-run with "
+            "--take-folder <path> or --leave-folder <path>, or leave every folder here "
+            "with --without-working-set."
         ),
         "working_set_over_cap": (
             f"the working files are larger than this device sends in one move "
@@ -5177,7 +5247,12 @@ def _workset_gate_full(
     given = _consent_frame(consent)
     try:
         manifest = _workset_manifest(
-            server, session_id, to_device=to_device, to_name=to_name, carries=transfer
+            server,
+            session_id,
+            to_device=to_device,
+            to_name=to_name,
+            carries=transfer,
+            decisions=given["decisions"],
         )
     except workset.WorksetUnknown as failure:
         unknown = _workset_unknown_block(server, failure, to_device=to_device, to_name=to_name)
@@ -5208,6 +5283,11 @@ def _workset_gate_full(
         )
         arrival["consent"] = "without"
         return None, arrival, None
+    if manifest.unclear:
+        # BEFORE THE DIGEST: a digest says the list was read, not what to do with a
+        # folder nobody has decided about.
+        refusal = _workset_refusal(session_id, "working_set_unclear", block, to_label=label)
+        return refusal, None, None
     if not given["confirm"]:
         refusal = _workset_refusal(session_id, "working_set_unconfirmed", block, to_label=label)
         return refusal, None, None
@@ -5290,6 +5370,7 @@ def _source_workset_preflight(
         to_device=link.device_id,
         carries=_peer_workset_version(frame.get("working_set"))
         >= workset.WORKSET_TRANSFER_MIN_VERSION,
+        decisions=_consent_frame(frame.get("working_set"))["decisions"],
     )
     _note_team_bridge_use(server, session_id, block)
     _audit(
@@ -5501,6 +5582,7 @@ def _ask_workset_preflight(
     owner_name: str,
     *,
     record: bool = True,
+    decisions: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Ask a REMOTE owner for its manifest; the recall's preflight (design §10).
 
@@ -5522,7 +5604,10 @@ def _ask_workset_preflight(
                 "phase": "workset_preflight",
                 "session_id": session_id,
                 # This device's protocol, so the owner can say whether files travel.
-                "working_set": {"version": workset.WORKSET_TRANSFER_VERSION},
+                "working_set": {
+                    "version": workset.WORKSET_TRANSFER_VERSION,
+                    "decisions": dict(decisions or {}),
+                },
             }
         )
     except Moved as refusal:
@@ -5596,7 +5681,13 @@ def _record_recall_scope(
         logger.warning("mobility: could not record %s's preflight", session_id, exc_info=True)
 
 
-def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str) -> dict[str, Any]:
+def _workset_preflight_local(
+    server: "RelayServer",
+    session_id: str,
+    *,
+    to: str,
+    decisions: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """The ``--dry-run`` answer: ``{ok, dry_run, session_id, working_set}``, nothing moved.
 
     Offload (``--to <peer>``): this device owns the session, so the manifest is
@@ -5613,7 +5704,9 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
         link = _link_for_move(server, owner_device, owner_name)
         transport = LinkTransport(server, link, session_id)
         try:
-            block = _ask_workset_preflight(transport, session_id, owner_device, owner_name)
+            block = _ask_workset_preflight(
+                transport, session_id, owner_device, owner_name, decisions=decisions
+            )
         except Moved as refusal:
             if refusal.code != "working_set_unsupported" or refusal.working_set is None:
                 raise
@@ -5633,7 +5726,13 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
         # moves the session WITHOUT the files and the receipt says so — never the
         # reverse.
         block = _workset_block(
-            server, session_id, to_device=target_device, to_name=target_name, carries=True
+            server,
+            session_id,
+            to_device=target_device,
+            to_name=target_name,
+            carries=True,
+            decisions=decisions,
+            local=True,
         )
         _note_team_bridge_use(server, session_id, block)
     # DESTINATION REACHABILITY, BEFORE THE CONFIRMATION (live Mac -> node2 move,
@@ -5663,7 +5762,13 @@ def _workset_preflight_local(server: "RelayServer", session_id: str, *, to: str)
         granted = isinstance(probe, dict) and probe.get("import_granted") is True
         if spoken < _ws_mod.WORKSET_TRANSFER_MIN_VERSION or not granted:
             block = _workset_block(
-                server, session_id, to_device=target_device, to_name=target_name, carries=False
+                server,
+                session_id,
+                to_device=target_device,
+                to_name=target_name,
+                carries=False,
+                decisions=decisions,
+                local=True,
             )
             _note_team_bridge_use(server, session_id, block)
             block = _probe_destination(
@@ -8382,7 +8487,9 @@ def local_move_handler(server: "RelayServer") -> Any:
         consent = raw_consent if isinstance(raw_consent, dict) else None
         if bool(frame.get("dry_run") or False):
             try:
-                return _workset_preflight_local(server, session_id, to=to)
+                return _workset_preflight_local(
+                    server, session_id, to=to, decisions=_consent_frame(consent)["decisions"]
+                )
             except Moved as refusal:
                 return _move_refusal(session_id, refusal.code or "unreachable", refusal.message)
         try:
@@ -9399,6 +9506,7 @@ def request_move(
     without_working_set: bool = False,
     dry_run: bool = False,
     consent_surface: str = "",
+    folder_decisions: Mapping[str, str] | None = None,
 ) -> SessionMoveResult | SessionMoveRefusal | MoveDryRun:
     """Move (or with ``keep``, copy) ``session_id`` to the device named by ``to``.
 
@@ -9432,6 +9540,8 @@ def request_move(
     working set is non-empty is refused ``working_set_unconfirmed`` (with the manifest)
     unless it carries ``confirm_working_set`` — the ``working_set.scope_digest`` the
     user was shown — or the explicit ``without_working_set`` "leave it behind".
+    ``folder_decisions`` maps each folder reported ``unclear`` to ``take`` or ``leave``;
+    without an answer for every one the move is refused ``working_set_unclear``.
     v1 has NO opt-in for history secrets (security ruling, 2026-11-18): a worktree
     whose unpushed history holds secret-shaped material is listed as withheld.
     """
@@ -9553,6 +9663,7 @@ def request_move(
             {
                 "confirm": confirm_working_set,
                 "without": bool(without_working_set),
+                "decisions": dict(folder_decisions or {}),
                 # Attribution for the owner's consent audit row (CONSENT_SURFACES).
                 "surface": consent_surface,
             }

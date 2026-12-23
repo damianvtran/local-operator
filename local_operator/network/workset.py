@@ -41,7 +41,8 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,9 @@ DEFAULT_RESTORE_ROOTS: tuple[str, ...] = ("~",)
 
 #: The states a worktree row may carry (§3.4). PR A computes only the first and last;
 #: the transfer half adds the middle three.
-WORKTREE_STATES = ("planned", "carried", "restored", "pending_restore", "left_behind")
+#: ``unclear``: the session's own calls ran here, it has unsaved work, and nothing says
+#: whose it is. The gate refuses the move until a person takes or leaves each one.
+WORKTREE_STATES = ("planned", "carried", "restored", "pending_restore", "left_behind", "unclear")
 
 #: Why a worktree is ``left_behind`` (§3.4 plus the 2026-11-18 rulings). Machine codes
 #: only; every surface renders the sentence from its own catalogue (design §12).
@@ -112,14 +115,33 @@ LEFT_BEHIND_REASONS = (
     # lacks the free space the restore needs.
     "unsafe_path",
     "insufficient_space",
+    # Decided before the move, so the preview can name every folder that stays.
+    "left_by_choice",  # an ``unclear`` folder the person chose to leave
+    "already_merged",  # clean, pushed, and its change is in the default branch
+    "too_many_worktrees",  # past the destination's row limit (``MAX_PLANNED_WORKTREES``)
+    "ownership_unknown",  # only mentioned, has unsaved work, and the ledger is unreadable
 )
+
+#: A person's answers for ``unclear`` folders, by the path the preview printed.
+DECISIONS = ("take", "leave")
+
+#: The most worktrees one move plans. Equal to the destination's ``MAX_OFFER_ROWS``
+#: (``workset_move.py``), which declines later rows by name AFTER the move has started.
+#: Applying it here, unsaved work first, puts that answer in the preview instead.
+MAX_PLANNED_WORKTREES = 64
 
 #: Bounds. Each is a ceiling far above anything observed, so it only stops a
 #: pathological input from stalling a relay thread; none is a tuning knob.
-_MAX_TREE_SESSIONS = 256  # sessions in one subagent tree
-_MAX_MENTIONS = 4000  # distinct path mentions read from transcripts
+_MAX_PROVENANCE = 4000  # file-provenance records read per session
 _MAX_MENTIONED = 20  # mention-only worktrees listed on a block (display bound only)
-_MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024  # per transcript read for mentions
+#: Worktrees read at once. Each is ~12 short git processes that mostly wait, so a few
+#: together cut a large preview's wall time; more only adds load to a busy machine.
+_GIT_WORKERS = 6
+#: Wall-clock budget for the unsaved-work check of MENTIONED folders. It is advice about
+#: folders the move never touches, so it may not hold a preview up; a folder it did not
+#: reach is reported as not checked, never as clean.
+_MENTION_CHECK_S = 20.0
+_MAX_LANDED_PATHS = 200  # files in a branch's diff before the merged check gives up
 _MAX_STATUS_ENTRIES = 50_000  # porcelain entries per worktree
 _CONTENT_SCAN_MAX_BYTES = 1024 * 1024  # §8.1: text files <= 1 MiB are content-scanned
 _HISTORY_DIFF_MAX_BYTES = 16 * 1024 * 1024  # outgoing-history patch text scanned for secrets
@@ -141,7 +163,11 @@ class Seed:
     """A path that says the session tree worked somewhere, and why we think so."""
 
     path: str
-    source: str  # "cwd" | "provenance" | "mention"; a child's: "subagent:<id>[:mention]"
+    #: ``cwd`` | ``provenance`` | ``created`` (the guard ledger, current generation) |
+    #: ``recreated`` (a ledger row for a folder that is no longer provably the same one) |
+    #: ``ran`` (the session's own tool calls) | ``mention``. A child's cwd/provenance is
+    #: ``subagent:<id>``; its ``ran``/``mention`` keep their kind as a suffix.
+    source: str
 
 
 def mention_only(sources: Iterable[str]) -> bool:
@@ -157,7 +183,27 @@ def mention_only(sources: Iterable[str]) -> bool:
     counted, never a digest input.
     """
     items = tuple(sources)
-    return bool(items) and all(s == "mention" or s.endswith(":mention") for s in items)
+    return bool(items) and all(_source_kind(s) == "mention" for s in items)
+
+
+def _source_kind(source: str) -> str:
+    return source.rsplit(":", 1)[-1]
+
+
+def ownership_unclear(sources: Iterable[str]) -> bool:
+    """Whether the session WORKED here but nothing says the folder is its own.
+
+    WHY (live moves, 2026-12-23): a session that runs from the home folder edits its
+    worktrees through bash, which leaves neither a cwd nor a provenance record, so the
+    folder used to fall through to ``mentioned`` and its uncommitted files stayed behind
+    without a word. Its own calls are too weak to SEND a repository on (it may have run
+    one command in somebody else's checkout) and too strong to ignore, so a person
+    decides (state ``unclear``).
+    """
+    items = tuple(sources)
+    return not mention_only(items) and all(
+        _source_kind(s) in ("ran", "recreated", "mention") for s in items
+    )
 
 
 @dataclass(frozen=True)
@@ -251,10 +297,25 @@ class WorktreeFacts:
         return self.staged + self.unstaged + self.untracked
 
     @property
+    def unsaved(self) -> bool:
+        """Work that exists only on this device: uncommitted files or unpushed commits."""
+        return bool(self.dirty_files or self.unpushed_commits)
+
+    @property
     def bytes(self) -> int:
         return self.dirty_bytes + self.bundle_bytes
 
     def to_dict(self) -> dict[str, Any]:
+        if self.reason == "ownership_unknown":
+            # Known only from a MENTION, so its facts stay on this device (the counts are
+            # shown by ``Manifest.local_details``); the block names the folder and why.
+            return {
+                "path": self.path,
+                "repo": self.repo,
+                "state": self.state,
+                "reason": self.reason,
+                "sources": list(self.sources),
+            }
         out: dict[str, Any] = {
             "path": self.path,
             "repo": self.repo,
@@ -290,6 +351,17 @@ class WorktreeFacts:
 
 
 @dataclass(frozen=True)
+class MentionedWork:
+    """What a folder the transcript only MENTIONS holds. Never leaves this device."""
+
+    path: str
+    dirty_files: int = 0
+    unpushed_commits: int = 0
+    #: False: git could not answer, or not in time. Reported as unknown, never as clean.
+    checked: bool = True
+
+
+@dataclass(frozen=True)
 class Manifest:
     """The ``working_set`` block (§3.4) and the inputs of its scope digest (§3.5)."""
 
@@ -322,6 +394,10 @@ class Manifest:
     #: Machine reason when ``cwd_known`` is false: ``not_recorded`` or ``rejected``.
     #: Rejected records are disclosed through metadata-only left-behind rows.
     cwd_unknown_reason: str = ""
+    #: ``mentioned`` folders with unsaved work, or that could not be checked. Filled only
+    #: for a preview, and OWNER-LOCAL: ``to_dict`` is what crosses the mesh and omits it,
+    #: because these are facts about repositories the session merely read about.
+    mentioned_work: tuple[MentionedWork, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -351,6 +427,22 @@ class Manifest:
     @property
     def planned(self) -> tuple[WorktreeFacts, ...]:
         return tuple(w for w in self.worktrees if w.state == "planned")
+
+    @property
+    def unclear(self) -> tuple[WorktreeFacts, ...]:
+        """Folders a person must take or leave before this move may run."""
+        return tuple(w for w in self.worktrees if w.state == "unclear")
+
+    def local_details(self) -> dict[str, Any]:
+        """The block members only THIS device's own preview may show (``mentioned_work``,
+        and the counts ``WorktreeFacts.to_dict`` withholds). Never put this on the wire."""
+        work = [asdict(item) for item in self.mentioned_work]
+        work.extend(
+            asdict(MentionedWork(w.path, w.dirty_files, w.unpushed_commits))
+            for w in self.worktrees
+            if w.reason == "ownership_unknown"
+        )
+        return {"mentioned_work": work} if work else {}
 
     @property
     def excluded(self) -> tuple[Excluded, ...]:
@@ -630,59 +722,72 @@ def _read_json(path: Path) -> Any:
 
 
 def session_tree(root: Path, session_id: str) -> list[str]:
-    """The session plus every subagent child it launched, recursively, in BFS order.
-
-    Children are separate session directories; the parent's lane/stop receipts
-    (``subagent-lane-<job>.v1.json`` / ``subagent-stop-<job>.v1.json``,
-    ``session/subagent_ledger.py``) name each ``child_session_id``. A child whose
-    directory is absent on this device (already moved, deleted) is skipped — it has
-    no working set to report here.
-    """
+    """The session plus every subagent under it that has a directory on this device."""
     sessions = Path(root) / "sessions"
-    seen: list[str] = [session_id]
-    queue = [session_id]
-    while queue and len(seen) < _MAX_TREE_SESSIONS:
-        current = queue.pop(0)
-        directory = sessions / current
-        if not directory.is_dir():
-            continue
-        try:
-            names = sorted(os.listdir(directory))
-        except OSError:
-            continue
-        for name in names:
-            if not (name.startswith("subagent-lane-") or name.startswith("subagent-stop-")):
-                continue
-            receipt = _read_json(directory / name)
-            child = str(receipt.get("child_session_id") or "") if isinstance(receipt, dict) else ""
-            if child and child not in seen and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child):
-                if (sessions / child).is_dir():
-                    seen.append(child)
-                    queue.append(child)
-    return seen
+    return [
+        sid for sid in tree_ids(root, session_id) if sid == session_id or (sessions / sid).is_dir()
+    ]
 
 
-def _transcript_texts(session_dir: Path) -> Iterable[str]:
-    """The head of the session's transcript, in whichever form it is stored.
+def tree_ids(root: Path, session_id: str) -> list[str]:
+    """The session plus every subagent it launched, recursively, in BFS order.
 
-    Read through ``compression.read_head`` — the archive-aware resolver — so a
-    compressed session (``.zst``/``.gz``) seeds mentions like a plain one instead of
-    reading as "no transcript" (``test_transcript_reads_are_archive_aware``). It
-    decodes only the first ``_MAX_TRANSCRIPT_BYTES`` and never materialises a plain
-    copy, so this stays a read-only probe. An archive this build cannot decode is
-    skipped: a mention is a fallback seed (cwd and provenance are the primary ones),
-    so a missing one narrows the working set rather than failing the move.
+    Includes children whose own directory is gone: a finished subagent is cleaned up
+    long before the worktree it created, and the ledger still names it as the creator.
+
+    THE LINK IS READ FROM THE CHILD'S SIDE (live moves, 2026-12-23). This used to look
+    for ``subagent-lane-*`` receipts in the PARENT's directory, but the harness writes
+    them in the child's, so every real session read as having no subagents and none of
+    their folders was ever considered. The guard's lineage registry names each child's
+    parent in one file. When it cannot be read, each session's ``origin.json`` says the
+    same thing at the cost of one read per session. Receipts naming a child are still
+    honoured. ``opener`` links are not followed: an opened session is separate work.
     """
-    # Lazy, like the other network-side readers (carry.py, file_index.py): the
-    # compression module pulls session/runtime helpers this module does not need.
-    from local_operator.session import compression
+    from local_operator.guardrails.provenance import read_lineage
 
+    children: dict[str, list[str]] = {}
     try:
-        head = compression.read_head(session_dir, _MAX_TRANSCRIPT_BYTES)
-    except (compression.ArchiveError, OSError):
-        return
-    if head:
-        yield head.decode("utf-8", "replace")
+        for child, row in read_lineage(root, strict=True).items():
+            parent = row.get("parent")
+            if isinstance(parent, str) and parent:
+                children.setdefault(parent, []).append(child)
+    except (OSError, ValueError):
+        from local_operator.guardrails.evidence import _children_index
+
+        logger.warning("workset: lineage registry unreadable; reading origin.json", exc_info=True)
+        children = {k: list(v) for k, v in _children_index(Path(root) / "sessions").items()}
+    seen = {session_id: None}  # insertion-ordered set: BFS order, no quadratic lookups
+    queue = [session_id]
+    for current in queue:
+        for child in (*children.get(current, ()), *_receipt_children(Path(root), current)):
+            if child not in seen and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child):
+                seen[child] = None
+                queue.append(child)
+    return list(seen)
+
+
+def _receipt_children(root: Path, session_id: str) -> list[str]:
+    directory = root / "sessions" / session_id
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if name.startswith(("subagent-lane-", "subagent-stop-")):
+            receipt = _read_json(directory / name)
+            child = receipt.get("child_session_id") if isinstance(receipt, dict) else ""
+            if isinstance(child, str) and child:
+                out.append(child)
+    return out
+
+
+@dataclass(frozen=True)
+class Discovery:
+    """Every seed for a session tree, and whether the creation ledger could be read."""
+
+    seeds: tuple[Seed, ...]
+    ledger_readable: bool = True
 
 
 def candidate_seeds(
@@ -693,17 +798,36 @@ def candidate_seeds(
     home: Path | None = None,
     rejected: list[str] | None = None,
 ) -> list[Seed]:
-    """Path seeds for every session in the tree (§3.2 step 2).
+    """:func:`collect_seeds` without the ledger verdict."""
+    return list(
+        collect_seeds(root, session_ids, cwd_hint=cwd_hint, home=home, rejected=rejected).seeds
+    )
 
-    Three sources, in authority order: the recorded cwd (``cwd_hint`` for the root
-    session — the owner's ``_source_session_cwd``, which reads the wake index and the
-    runtime record before the marker — else :func:`recorded_cwd`, the same resolver,
-    which is also what every subagent child's own cwd comes from); file-provenance
-    records (``.file-provenance/*.json`` ``file.path``, PR #4108; metadata only); and
-    literal absolute / ``~/`` path mentions in the transcript, which covers sessions
-    older than provenance and ``cd``/``git -C`` usage it cannot see. The session
-    directory itself is never a seed (it is under the config root, not a worktree).
+
+def collect_seeds(
+    root: Path,
+    session_ids: list[str],
+    *,
+    cwd_hint: str | None = None,
+    home: Path | None = None,
+    rejected: list[str] | None = None,
+) -> Discovery:
+    """Path seeds for every session in the tree (§3.2 step 2), in authority order.
+
+    1. The recorded cwd: ``cwd_hint`` for the root session (the owner's
+       ``_source_session_cwd``), else :func:`recorded_cwd`, for every subagent too.
+    2. File-provenance records (``.file-provenance/*.json`` ``file.path``; metadata only).
+    3. Worktrees the guard's creation ledger says this tree made. Asked BY CREATOR, so it
+       needs neither a cwd nor a transcript, and a finished subagent's still count.
+    4. Folders the tree's own tool calls ran in (``workset_scan``). Evidence of work, not
+       of ownership (:func:`ownership_unclear`).
+    5. Any other path in the transcript: a mention, listed and never planned.
+
+    ``session_ids`` may name subagents whose directory is gone; they only feed (3). The
+    session directory itself is never a seed.
     """
+    from local_operator.network.workset_scan import read_evidence
+
     home_path = Path(home) if home is not None else Path.home()
     sessions = Path(root) / "sessions"
     seeds: list[Seed] = []
@@ -711,6 +835,8 @@ def candidate_seeds(
     for index, sid in enumerate(session_ids):
         tag = "" if index == 0 else f"subagent:{sid}"
         directory = sessions / sid
+        if index and not directory.is_dir():
+            continue
         # ONE RESOLVER FOR THE ROOT AND EVERY CHILD (``recorded_cwd``): a subagent's
         # own cwd lives in the same places its parent's does, and the bare marker
         # read it used to get missed an exec/TUI child's ``cwd.json`` entirely.
@@ -730,27 +856,42 @@ def candidate_seeds(
             records = sorted(provenance.glob("*.json"))
         except OSError:
             records = []
-        for record in records[:_MAX_MENTIONS]:
+        for record in records[:_MAX_PROVENANCE]:
             proof = _read_json(record)
             frozen = proof.get("file") if isinstance(proof, dict) else None
             path = frozen.get("path") if isinstance(frozen, dict) else None
             path = _absolute_seed(path, home_path)
             if path:
                 seeds.append(Seed(path, tag or "provenance"))
-        for text in _transcript_texts(directory):
-            for match in _PATH_MENTION.finditer(text):
-                raw = match.group(1).rstrip(".,;:)\"'`/\\")
-                if raw.startswith("~"):
-                    raw = str(home_path) + raw[1:]
-                if raw in mentions_seen or not raw.startswith(str(home_path) + os.sep):
-                    continue
-                mentions_seen.add(raw)
-                # A child's mention keeps its kind (``subagent:<id>:mention``) so
-                # ``mention_only`` can tell it from the child's own cwd.
-                seeds.append(Seed(raw, f"{tag}:mention" if tag else "mention"))
-                if len(mentions_seen) >= _MAX_MENTIONS:
-                    break
-    return seeds
+        evidence = read_evidence(directory, home=home_path, cwd=cwd)
+        if not evidence.complete:
+            # The transcript is what says where bash worked. Unread, "nothing unclear"
+            # would be a guess, so the move is refused like an unreadable repository.
+            raise WorksetUnknown(
+                "transcript", str(directory), "transcript unreadable", "transcript_unreadable"
+            )
+        seeds.extend(Seed(p, f"{tag}:ran" if tag else "ran") for p in sorted(evidence.ran))
+        fresh = evidence.mentions - mentions_seen
+        mentions_seen |= fresh
+        # A child's mention keeps its kind (``subagent:<id>:mention``) so ``mention_only``
+        # can tell it from the child's own cwd.
+        seeds.extend(Seed(p, f"{tag}:mention" if tag else "mention") for p in sorted(fresh))
+    created, readable = _created_seeds(root, session_ids)
+    return Discovery((*seeds, *created), readable)
+
+
+def _created_seeds(root: Path, session_ids: Iterable[str]) -> tuple[list[Seed], bool]:
+    """Seeds from the guard's creation ledger, and whether it could be read at all."""
+    import sqlite3
+
+    from local_operator.guardrails.provenance import worktrees_created_by
+
+    try:
+        rows = worktrees_created_by(session_ids, state_root=root)
+    except (OSError, sqlite3.Error):
+        logger.warning("workset: the creation ledger could not be read", exc_info=True)
+        return [], False
+    return [Seed(path, "created" if current else "recreated") for path, current in rows], True
 
 
 def recorded_cwd(
@@ -1430,6 +1571,128 @@ def _same_bytes(a: Path, b: Path) -> bool:
         return False
 
 
+def _changes(path: Path) -> tuple[list[str], list[str], list[str], bool, bool]:
+    """``(staged, unstaged, untracked, unmerged, truncated)`` of one worktree.
+
+    Raises :class:`WorksetUnknown` when git cannot say: a failed ``status`` is not clean.
+    """
+    status = _git(
+        path,
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        binary=True,
+        required="status",
+    )
+    raw = status if isinstance(status, bytes) else b""
+    staged, unstaged, untracked, unmerged = _parse_status(raw)
+    # NESTED REGISTERED WORKTREES ARE NOT THIS TREE'S DIRTY STATE. A primary whose
+    # ``.worktrees/`` is not gitignored reports each nested worktree as an untracked
+    # directory (an embedded repository); snapshotting that would carry it as a gitlink
+    # and double-count it. Each nested worktree is its own manifest row (or not part
+    # of this session at all), so it is dropped from this tree's set. Git reports an
+    # embedded repository with a trailing slash, so a tree without one skips the listing.
+    if any(entry.endswith("/") for entry in untracked):
+        nested = [
+            os.path.relpath(other, path)
+            for other in _worktree_list_quiet(path)
+            if other != path and str(other).startswith(str(path).rstrip(os.sep) + os.sep)
+        ]
+        untracked = [
+            entry
+            for entry in untracked
+            if not any(
+                entry.rstrip("/") == prefix or entry.startswith(prefix + "/") for prefix in nested
+            )
+        ]
+    return staged, unstaged, untracked, unmerged, raw.count(b"\0") > _MAX_STATUS_ENTRIES
+
+
+def _unsaved_counts(path: Path) -> tuple[int, int]:
+    """``(uncommitted files, commits on no remote)``; raises :class:`WorksetUnknown`."""
+    staged, unstaged, untracked, _unmerged, _truncated = _changes(path)
+    unpushed = "0"
+    if _git(path, "rev-parse", "--verify", "-q", "HEAD"):
+        unpushed = str(
+            _git(path, "rev-list", "--count", "HEAD", "--not", "--remotes", required="unpushed")
+        )
+    return (
+        len(staged) + len(unstaged) + len(untracked),
+        int(unpushed) if unpushed.isdigit() else 0,
+    )
+
+
+def _already_landed(facts: WorktreeFacts) -> bool:
+    """Whether a CLEAN, fully pushed worktree's change is already in the default branch.
+
+    True needs proof; every doubt answers False, which only costs the destination one
+    checkout. Two proofs, because forges merge two ways:
+
+    - the tip is an ancestor of ``origin/HEAD`` AND its reflog shows a commit made here.
+      Ancestry alone is also true of a worktree created a minute ago, which the session
+      is about to use and must find on the other side;
+    - squash: some commit since the fork point has the same patch-id as the whole branch.
+      Binary changes have no comparable text patch, so a branch with one is not judged.
+    """
+    path = facts.abs_path
+    trunk = next(
+        (
+            r
+            for r in ("origin/HEAD", "origin/main", "origin/master")
+            if _git(path, "rev-parse", "--verify", "-q", r)
+        ),
+        "",
+    )
+    fork = _git(path, "merge-base", "HEAD", trunk) if trunk and facts.head else ""
+    if not fork:
+        return False
+    if fork == facts.head:
+        reflog = _git(path, "log", "-g", "--format=%gs", "HEAD") or ""
+        return any(
+            line.startswith(("commit", "cherry-pick", "rebase (pick)"))
+            for line in reflog.splitlines()
+        )
+    stat = _git(path, "diff", "--numstat", "--no-renames", "-z", fork, "HEAD") or ""
+    rows = [row.split("\t", 2) for row in stat.split("\0") if row]
+    if not rows or len(rows) > _MAX_LANDED_PATHS or any(r[0] == "-" or len(r) != 3 for r in rows):
+        return False
+    plain = ("--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
+    mine = _patch_ids(path, "diff", *plain, fork, "HEAD")
+    files = [f":(top,literal){r[2]}" for r in rows]
+    theirs = _patch_ids(
+        path,
+        "log",
+        "-p",
+        "--first-parent",
+        "--format=commit %H",
+        *plain,
+        f"{fork}..{trunk}",
+        "--",
+        *files,
+    )
+    return bool(mine) and mine <= theirs
+
+
+def _patch_ids(path: str, *command: str) -> set[str]:
+    """The patch-ids of a git diff/log's output; empty on any failure."""
+    patch = _git(path, *command, binary=True, limit=_HISTORY_DIFF_MAX_BYTES)
+    if not isinstance(patch, bytes) or not patch or len(patch) >= _HISTORY_DIFF_MAX_BYTES:
+        return set()
+    try:
+        done = subprocess.run(
+            ["git", "-C", path, "patch-id", "--stable"],
+            input=patch,
+            capture_output=True,
+            env=_git_env(),
+            timeout=_GIT_TIMEOUT_S,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {line.split()[0] for line in done.stdout.decode("ascii", "replace").splitlines() if line}
+
+
 def worktree_facts(
     candidate: Candidate | Path,
     *,
@@ -1477,36 +1740,7 @@ def worktree_facts(
         else "0"
     )
     bundle_bytes = int(bundle_raw) if isinstance(bundle_raw, str) and bundle_raw.isdigit() else 0
-    status = _git(
-        path,
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--untracked-files=all",
-        binary=True,
-        required="status",
-    )
-    staged, unstaged, untracked, unmerged = _parse_status(
-        status if isinstance(status, bytes) else b""
-    )
-    # NESTED REGISTERED WORKTREES ARE NOT THIS TREE'S DIRTY STATE. A primary whose
-    # ``.worktrees/`` is not gitignored reports each nested worktree as an untracked
-    # directory (an embedded repository); snapshotting that would carry it as a gitlink
-    # and double-count it. Each nested worktree is its own manifest row (or not part
-    # of this session at all), so it is dropped from this tree's set.
-    nested = [
-        os.path.relpath(other, path)
-        for other in _worktree_list_quiet(path)
-        if other != path and str(other).startswith(str(path).rstrip(os.sep) + os.sep)
-    ]
-    if nested:
-        untracked = [
-            entry
-            for entry in untracked
-            if not any(
-                entry.rstrip("/") == prefix or entry.startswith(prefix + "/") for prefix in nested
-            )
-        ]
+    staged, unstaged, untracked, unmerged, truncated = _changes(path)
     dirty_paths = list(dict.fromkeys([*staged, *unstaged, *untracked]))
     dirty_bytes = 0
     for relative in dirty_paths:
@@ -1521,7 +1755,7 @@ def worktree_facts(
     home_text = os.path.normpath(str(home))
     if not os.path.normpath(str(path)).startswith(home_text + os.sep):
         reason = "outside_home"  # §7: home-relative is the only path both devices share
-    elif isinstance(status, bytes) and status.count(b"\0") > _MAX_STATUS_ENTRIES:
+    elif truncated:
         # The parse stopped at the bound, so the counts and the secret scan cover only
         # part of the tree. Never present a partial set as the whole: no move can carry
         # tens of thousands of dirty paths under the cap anyway.
@@ -1606,6 +1840,55 @@ def _live_cwds(root: Path, exclude: set[str]) -> list[tuple[str, str]]:
     return out
 
 
+def _contenders(path: Path, live: Iterable[tuple[str, str]]) -> tuple[str, ...]:
+    """Live sessions outside the moving tree whose cwd is inside ``path``."""
+    real = os.path.realpath(path)
+    prefix = real.rstrip(os.sep) + os.sep
+    return tuple(
+        sorted(
+            sid
+            for sid, cwd in live
+            if os.path.realpath(cwd) == real or os.path.realpath(cwd).startswith(prefix)
+        )
+    )
+
+
+def _in_parallel(work: Callable[[Candidate], Any], items: list[Candidate]) -> list[Any]:
+    """``work`` over ``items`` in order, a few at a time. The first exception propagates."""
+    if len(items) < 2:
+        return [work(item) for item in items]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(_GIT_WORKERS, thread_name_prefix="workset-git") as pool:
+        return list(pool.map(work, items))
+
+
+def decision_key(path: str, home: Path) -> str:
+    """A path the person typed, in the spelling the preview printed (``~/...``)."""
+    text = os.path.expanduser(path) if path.startswith("~") else path
+    if path == "~" or path.startswith("~/"):
+        text = str(home) + path[1:]
+    return home_relative(text, home)
+
+
+def _mentioned_work(candidates: list[Candidate], home: Path) -> tuple[MentionedWork, ...]:
+    """Which MENTIONED folders hold unsaved work. Never raises and never runs long: it
+    is a warning about folders the move does not touch (:data:`_MENTION_CHECK_S`)."""
+    deadline = time.monotonic() + _MENTION_CHECK_S
+
+    def look(candidate: Candidate) -> MentionedWork | None:
+        shown = home_relative(candidate.path, home)
+        if time.monotonic() > deadline:
+            return MentionedWork(shown, checked=False)
+        try:
+            dirty, unpushed = _unsaved_counts(candidate.path)
+        except WorksetUnknown:
+            return MentionedWork(shown, checked=False)
+        return MentionedWork(shown, dirty, unpushed) if dirty or unpushed else None
+
+    return tuple(item for item in _in_parallel(look, candidates) if item is not None)
+
+
 def compute_manifest(
     root: Path,
     session_id: str,
@@ -1618,6 +1901,8 @@ def compute_manifest(
     cwd_rejected: tuple[str, ...] = (),
     from_device: str = "",
     from_name: str = "",
+    decisions: Mapping[str, str] | None = None,
+    preview: bool = False,
 ) -> Manifest:
     """The owner's read-only manifest for moving ``session_id`` to ``to_device``.
 
@@ -1625,11 +1910,17 @@ def compute_manifest(
     prepare's link peer, or the id the owner resolved for an offload) — it is a digest
     input. Called at preflight (runtime still serving) and again at prepare after the
     retire (P3), so it must be cheap and deterministic for an unchanged tree.
+
+    ``decisions`` maps a folder (as printed) to one of :data:`DECISIONS`. It only ever
+    settles an ``unclear`` row: naming any other folder changes nothing, so a caller
+    cannot use it to pull in a repository the session merely read about. ``preview``
+    adds the owner-local unsaved-work check of mentioned folders.
     """
     home_path = Path(home) if home is not None else Path.home()
-    tree = session_tree(Path(root), session_id)
+    tree = tree_ids(Path(root), session_id)
     rejected = list(cwd_rejected)
-    seeds = candidate_seeds(Path(root), tree, cwd_hint=cwd_hint, home=home_path, rejected=rejected)
+    found = collect_seeds(Path(root), tree, cwd_hint=cwd_hint, home=home_path, rejected=rejected)
+    seeds = found.seeds
     # Whether the ROOT session's cwd was known: its seed is the only one tagged
     # plain "cwd" (a child's is ``subagent:<id>``). A cwd that resolved but is not in
     # a repository is still KNOWN — the session worked there, so its mentions really
@@ -1644,18 +1935,49 @@ def compute_manifest(
     cwd_known = any(
         seed.source == "cwd" and _usable_local_dir(seed.path, home_path) for seed in seeds
     )
-    candidates = discover_worktrees(seeds)
-    # Mention-only worktrees are LISTED, never planned (``mention_only``): no facts
-    # are read for them (no ``git status`` of a tree the session never ran in, so
-    # one that is unreadable cannot refuse the move), they are not counted and not
-    # digest inputs, and they never reach the destination's probe.
-    mentioned = tuple(
-        sorted(home_relative(c.path, home_path) for c in candidates if mention_only(c.sources))[
-            :_MAX_MENTIONED
-        ]
-    )
-    candidates = [c for c in candidates if not mention_only(c.sources)]
+    everything = discover_worktrees(seeds)
+    passive = [c for c in everything if mention_only(c.sources)]
+    candidates = [c for c in everything if not mention_only(c.sources)]
     live = _live_cwds(Path(root), set(tree))
+    choices = {decision_key(k, home_path): v for k, v in (decisions or {}).items()}
+
+    def judge(candidate: Candidate) -> WorktreeFacts:
+        fact = worktree_facts(candidate, home=home_path)
+        unclear = ownership_unclear(candidate.sources)
+        if unclear and not fact.unsaved:
+            return fact  # sorted into ``mentioned`` below: nothing would be lost
+        contenders = _contenders(candidate.path, live)
+        if contenders and fact.state == "planned":
+            # Another live session's cwd is in this tree: handing it to a second device
+            # would give a tree another writer is using to two machines.
+            return replace(fact, state="left_behind", reason="contended", contended_by=contenders)
+        if fact.state != "planned":
+            return fact
+        if unclear:
+            choice = choices.get(fact.path, "")
+            if choice == "take":
+                return fact
+            if choice == "leave":
+                return replace(fact, state="left_behind", reason="left_by_choice")
+            return replace(fact, state="unclear")
+        if "cwd" not in candidate.sources and not fact.unsaved and _already_landed(fact):
+            # A manager session owns dozens of these. The work is on the remote's default
+            # branch, so a checkout there would only cost the destination time and disk.
+            # Never the session's own cwd: it needs somewhere to run.
+            return replace(fact, state="left_behind", reason="already_merged")
+        return fact
+
+    judged = _in_parallel(judge, candidates)
+    harmless = [
+        c
+        for c, fact in zip(candidates, judged, strict=True)
+        if ownership_unclear(c.sources) and not fact.unsaved
+    ]
+    judged = [
+        fact
+        for c, fact in zip(candidates, judged, strict=True)
+        if not (ownership_unclear(c.sources) and not fact.unsaved)
+    ]
     # Rejected cwd metadata cannot enter discovery or transfer: no absolute path,
     # repository, git facts or recorded bytes survive. The existing left-behind
     # disposition supplies truthful translated disclosure AND binds the consent
@@ -1673,22 +1995,40 @@ def compute_manifest(
         for reason in sorted(set(rejected))
         if reason in {"outside_home", "unsafe_path"}
     ]
-    for candidate in candidates:
-        fact = worktree_facts(candidate, home=home_path)
-        real = os.path.realpath(candidate.path)
-        contenders = tuple(
-            sorted(
-                sid
-                for sid, cwd in live
-                if os.path.realpath(cwd) == real
-                or os.path.realpath(cwd).startswith(real.rstrip(os.sep) + os.sep)
+    facts.extend(_within_row_limit(judged))
+    # Mention-only worktrees are LISTED, never planned (``mention_only``): they are not
+    # counted, not digest inputs, and never reach the destination's probe. What unsaved
+    # work they hold is read for this device's own preview only.
+    work: tuple[MentionedWork, ...] = ()
+    if passive and (preview or not found.ledger_readable):
+        work = _mentioned_work(passive, home_path)
+    if not found.ledger_readable:
+        # AN UNREADABLE LEDGER IS NOT "NOTHING OWNED". Any of these folders may be one
+        # the session created, so unsaved work in them needs a confirmation. They still
+        # cannot be taken: the only thing naming them is text.
+        by_path = {home_relative(c.path, home_path): c for c in passive}
+        facts.extend(
+            WorktreeFacts(
+                path=item.path,
+                repo=home_relative(by_path[item.path].primary, home_path),
+                abs_path=str(by_path[item.path].path),
+                abs_repo=str(by_path[item.path].primary),
+                unpushed_commits=item.unpushed_commits,
+                unstaged=item.dirty_files,
+                sources=by_path[item.path].sources,
+                state="left_behind",
+                reason="ownership_unknown",
             )
+            for item in work
         )
-        if contenders and fact.state == "planned":
-            # Another live session's cwd is in this tree: handing it to a second device
-            # would give a tree another writer is using to two machines.
-            fact = replace(fact, state="left_behind", reason="contended", contended_by=contenders)
-        facts.append(fact)
+        passive = [
+            c for c in passive if home_relative(c.path, home_path) not in {w.path for w in work}
+        ]
+        work = ()
+    # Folders with unsaved work first: the list is cut for display and must not cut those.
+    urgent = [item.path for item in work]
+    rest = sorted(home_relative(c.path, home_path) for c in (*passive, *harmless))
+    mentioned = tuple(dict.fromkeys((*urgent, *rest)))[:_MAX_MENTIONED]
     return Manifest(
         to_device=to_device,
         to_name=to_name,
@@ -1697,9 +2037,28 @@ def compute_manifest(
         from_device=from_device,
         from_name=from_name,
         mentioned=mentioned,
+        mentioned_work=work,
         cwd_known=cwd_known,
         cwd_unknown_reason="" if cwd_known else ("rejected" if rejected else "not_recorded"),
     )
+
+
+def _within_row_limit(facts: list[WorktreeFacts]) -> list[WorktreeFacts]:
+    """``facts`` with planned rows past :data:`MAX_PLANNED_WORKTREES` left behind by name.
+
+    The session's own cwd and unsaved work are kept first, so only a tree with nothing
+    unsaved is dropped until there are more than the limit WITH unsaved work, and then
+    the preview says which.
+    """
+    planned = [f for f in facts if f.state == "planned"]
+    if len(planned) <= MAX_PLANNED_WORKTREES:
+        return facts
+    planned.sort(key=lambda f: ("cwd" not in f.sources, not f.unsaved, f.path))
+    dropped = {f.path for f in planned[MAX_PLANNED_WORKTREES:]}
+    return [
+        replace(f, state="left_behind", reason="too_many_worktrees") if f.path in dropped else f
+        for f in facts
+    ]
 
 
 def arrival_block(manifest: Manifest, reason: str = "not_transferred") -> dict[str, Any]:
@@ -1721,7 +2080,9 @@ def arrival_block(manifest: Manifest, reason: str = "not_transferred") -> dict[s
     block["state"] = "left_behind"
     block["transferred"] = False
     for row in block["worktrees"]:
-        if row.get("state") == "planned":
+        # An ``unclear`` row reaches here only through ``--without-working-set`` or a keep
+        # copy, both of which leave every folder where it is.
+        if row.get("state") in ("planned", "unclear"):
             row["state"] = "left_behind"
             row["reason"] = reason if reason in LEFT_BEHIND_REASONS else "not_transferred"
     return block

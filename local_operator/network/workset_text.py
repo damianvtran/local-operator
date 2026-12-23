@@ -55,6 +55,10 @@ _REASONS = {
     "too_many_worktrees": _ws.reason_too_many_worktrees,
     "clone_parent_refused": _ws.reason_clone_parent_refused,
     "kept_as_confirmed": _ws.reason_kept_as_confirmed,
+    # Decided by the owner before the move (``workset.compute_manifest``).
+    "left_by_choice": _ws.reason_left_by_choice,
+    "already_merged": _ws.reason_already_merged,
+    "ownership_unknown": _ws.reason_ownership_unknown,
 }
 
 #: Engine reason codes that share one sentence: the user-facing distinction is "the
@@ -140,6 +144,76 @@ def source_label(block: Mapping[str, Any], fallback: str = "") -> str:
     return str(source.get("name") or source.get("device_id") or fallback)
 
 
+def _count(value: Any) -> int:
+    return int(value) if isinstance(value, int | float) else 0
+
+
+def _counted(path: str, files: int, commits: int) -> str:
+    """``<path>  (uncommitted files: N, commits on no remote: M)``."""
+    counts = _t(_ws.unsaved_counts(files=str(files), commits=str(commits)))
+    return f"{clean(path)}  ({counts})"
+
+
+def _row_unsaved(row: Mapping[str, Any]) -> tuple[int, int]:
+    files = sum(_count(row.get(k)) for k in ("staged", "unstaged", "untracked"))
+    return files, _count(row.get("unpushed_commits"))
+
+
+def unclear_rows(block: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The rows a person must take or leave (``workset.Manifest.unclear``)."""
+    return [
+        row
+        for row in block.get("worktrees") or []
+        if isinstance(row, dict) and row.get("state") == "unclear"
+    ]
+
+
+def _unclear_lines(block: Mapping[str, Any], *, source: str) -> list[str]:
+    rows = unclear_rows(block)
+    if not rows:
+        return []
+    # NEVER CUT: the move waits for an answer about every one of these.
+    named = ["    " + _counted(str(row.get("path") or ""), *_row_unsaved(row)) for row in rows]
+    return ["  " + _t(_ws.unclear_lead(source=source)), *named, "  " + _t(_ws.unclear_how())]
+
+
+def _mentioned_lines(block: Mapping[str, Any], *, source: str) -> list[str]:
+    """Folders the conversation only mentions: those with unsaved work first, by name."""
+    work = [item for item in block.get("mentioned_work") or [] if isinstance(item, dict)]
+    out: list[str] = []
+    if work:
+        out.append("  " + _t(_ws.mentioned_unsaved(source=source)))
+        for item in work:
+            path = str(item.get("path") or "")
+            if item.get("checked") is False:
+                out.append("    " + _t(_ws.mentioned_unchecked(path=path)))
+            else:
+                counts = _count(item.get("dirty_files")), _count(item.get("unpushed_commits"))
+                out.append("    " + _counted(path, *counts))
+    elif block.get("mentioned_unsaved") is True:
+        # Shown on ANOTHER device: the owner says that there is some, not which.
+        out.append("  " + _t(_ws.mentioned_unsaved_elsewhere(source=source)))
+    told = {str(item.get("path") or "") for item in work}
+    rest = [path for path in _mentioned(block) if path not in told]
+    if rest:
+        out.append("  " + _t(_ws.mentioned(paths=", ".join(rest[:_LIST_LIMIT]))))
+    return out
+
+
+def withheld_lines(block: Mapping[str, Any]) -> list[str]:
+    """Files the move leaves out because they look like secrets, and how many more."""
+    excluded = [item for item in block.get("excluded") or [] if isinstance(item, dict)]
+    out = []
+    for item in excluded[:_LIST_LIMIT]:
+        path = str(item.get("path") or "")
+        history = str(item.get("why") or "").startswith("history_")
+        line = _ws.withheld_history(path=path) if history else _ws.withheld_secret(path=path)
+        out.append("  " + _t(line))
+    if len(excluded) > _LIST_LIMIT:
+        out.append("  " + _t(_ws.withheld_more(count=str(len(excluded) - _LIST_LIMIT))))
+    return out
+
+
 def summary_lines(
     block: Mapping[str, Any],
     *,
@@ -160,6 +234,9 @@ def summary_lines(
     state = str(block.get("state") or "")
     label = device_label(block, device)
     keeper = source_label(block, "?")
+    if state == "unknown" and _member(block, "failure").get("cause") == "transcript_unreadable":
+        # Not a repository problem, so no ``git status`` advice.
+        return [_t(_ws.unknown_transcript(source=keeper))]
     if state == "unknown":
         failure = _member(block, "failure")
         repo = str(failure.get("repo") or "?")
@@ -195,9 +272,11 @@ def summary_lines(
             lines.append(_t(_ws.cwd_unknown_advice(source=keeper, device=label)))
         return lines
     if not worktrees:
-        lines = [_t(_ws.none())]
-        if mentioned:
-            lines.append("  " + _t(_ws.mentioned(paths=", ".join(mentioned[:_LIST_LIMIT]))))
+        # NEVER "NO WORKING FILES" OVER A FOLDER WITH UNSAVED WORK (live moves,
+        # 2026-12-23): that sentence is what let a person move away from it.
+        unsaved = bool(block.get("mentioned_work")) or block.get("mentioned_unsaved") is True
+        lines = [_t(_ws.none_of_its_own() if unsaved else _ws.none())]
+        lines.extend(_mentioned_lines(block, source=keeper))
         return lines
     sends = bool(block.get("carries_files"))
     totals = _member(block, "totals")
@@ -238,6 +317,8 @@ def summary_lines(
     probed: set[str] = set()
     for row in worktrees:
         path = str(row.get("path") or "")
+        if row.get("state") == "unclear":
+            continue  # listed together, with what to do about them, by _unclear_lines
         if row.get("state") == "left_behind":
             lines.append(
                 "    "
@@ -249,6 +330,10 @@ def summary_lines(
                     )
                 )
             )
+            files, commits = _row_unsaved(row)
+            if files or commits:
+                counts = _ws.unsaved_counts(files=str(files), commits=str(commits))
+                lines.append("      " + _t(counts))
             continue
         lines.append(
             "    "
@@ -268,18 +353,8 @@ def summary_lines(
             continue
         probed.add(remote)
         lines.extend("      " + text for text in probe_row_lines(row, device=label))
-    excluded = [item for item in block.get("excluded") or [] if isinstance(item, dict)]
-    for item in excluded[:_LIST_LIMIT]:
-        why = str(item.get("why") or "")
-        path = str(item.get("path") or "")
-        lines.append(
-            "  "
-            + _t(
-                _ws.withheld_history(path=path)
-                if why.startswith("history_")
-                else _ws.withheld_secret(path=path)
-            )
-        )
+    lines.extend(_unclear_lines(block, source=keeper))
+    lines.extend(withheld_lines(block))
     left = [item for item in block.get("left_behind") or [] if isinstance(item, dict)]
     for item in left[:_LIST_LIMIT]:
         recipe = _member(item, "recipe")
@@ -289,8 +364,7 @@ def summary_lines(
                 "  " + _t(_ws.leaves_behind(path=str(item.get("path") or ""), command=command))
             )
     lines.extend("  " + text for text in probe_block_lines(block, device=label))
-    if mentioned:
-        lines.append("  " + _t(_ws.mentioned(paths=", ".join(mentioned[:_LIST_LIMIT]))))
+    lines.extend(_mentioned_lines(block, source=keeper))
     if not advice:
         # ``advice=False``: the CLI's agent-shell refusal (UX U2, #4380) lists what
         # WOULD be sent for the agent to relay, but "Only continue if…" invites a
