@@ -138,17 +138,18 @@ MAX_LEDGER_CONTEXT_CHARS: int = 1_400
 #: Destructive, external-effect, auth, billing, or delegation cues that
 #: unconditionally coerce Lane 1 into ``delegate_or_plan`` -> System 2.
 #: Benign everyday desktop verbs (``edit``, ``write``, ``type``, ``enter``,
-#: ``paste``) are intentionally allowed here so Lane 1 can kick off safe
-#: navigation (``open_app`` / ``focus_app`` / ``worker_start``) immediately
-#: without waiting for System 2 — ``REFLEX_SAFE_ACTIONS`` itself still
-#: forbids typing, pasting, or destructive clicks in Lane 1.
+#: ``paste``) and bare app names (such as ``slack`` — messaging intents already
+#: match ``send|message|reply|post``) are intentionally excluded here so Lane 1
+#: can kick off safe navigation (``open_app`` / ``focus_app`` / ``worker_start``)
+#: immediately without waiting for System 2 — ``REFLEX_SAFE_ACTIONS`` itself
+#: still forbids typing, pasting, or destructive clicks in Lane 1.
 _UNSAFE_UTTERANCE_RE = re.compile(
     r"\b("
     r"delete|remove|trash|erase|send|submit|email|message|pay|purchase|transfer|"
     r"approve|allow|grant|permission|password|keychain|quit|uninstall|reset|"
     r"format|drop|push|deploy|merge|publish|sign\s*out|signout|log\s*out|logout|"
     r"buy|checkout|confirm|overwrite|destroy|wipe|revoke|kill|terminate|sudo|rm|"
-    r"chief\s+of\s+staff|reply|post|tweet|slack"
+    r"chief\s+of\s+staff|reply|post|tweet"
     r")\b",
     re.IGNORECASE,
 )
@@ -455,6 +456,7 @@ async def evaluate_reflex_safety(
     system2_computer_active: bool,
     policy_store: ComputerPolicyStore,
     vet_action_fn: Callable[..., Awaitable[Any]] | None = None,
+    check_utterance_tokens: bool = True,
 ) -> SafetyVerdict:
     """Code-enforced, non-overridable safety gate for Lane 1 reflex actions.
 
@@ -462,6 +464,13 @@ async def evaluate_reflex_safety(
     Fail-closed on Secure Input, pending approval cards (V7/V13), System-2
     ownership, corrupt policy stores, hard-denied/user-blocked apps, text
     entry, destructive buttons/keys, and unsafe/delegation utterances.
+
+    Callers that have already deterministically parsed a pure whole-utterance
+    single-app navigation request (``open_app`` / ``focus_app`` resolved to an
+    installed bundle) may pass ``check_utterance_tokens=False`` so installed
+    policy-allowed apps whose names collide with English tokens (e.g. Mail,
+    Email, Messages, Reset) are not falsely rejected while every real policy,
+    hard-deny, secure-input, approval, and generation gate still fails closed.
     """
     if decision_generation != current_generation:
         return SafetyVerdict(False, "stale_generation")
@@ -553,7 +562,9 @@ async def evaluate_reflex_safety(
             reason_code = getattr(getattr(verdict, "error_code", None), "value", "policy_denied")
             return SafetyVerdict(False, f"policy_blocked:{reason_code}:{normalized_app}")
 
-    if has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
+    if (
+        check_utterance_tokens or decision.action_kind not in ("focus_app", "open_app")
+    ) and has_unsafe_utterance_tokens(utterance, aida_name=snapshot.aida_name):
         return SafetyVerdict(False, "unsafe_utterance_token")
     if decision.confidence < REFLEX_MIN_ACTION_CONFIDENCE:
         return SafetyVerdict(False, "low_confidence")
