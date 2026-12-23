@@ -15001,7 +15001,8 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
                 if isinstance(row, dict):
                     lines.append(
                         f"  {row.get('kind') or 'row'} {row.get('name')!r}: a different version "
-                        f"there was replaced; it is kept there as backup {row.get('backup_id')}"
+                        "there was replaced; it is kept there as backup "
+                        f"{row.get('backup_id') or '(no id given)'}"
                     )
             # The operator's custom instructions report on their own line: their
             # outcome never fails the push (a node's own instructions are a state, not

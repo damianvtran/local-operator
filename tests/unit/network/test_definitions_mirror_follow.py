@@ -557,9 +557,9 @@ def test_equal_text_heals_the_record_and_writes_no_row(
 
     before = written()
     assert before
-    bundle = definitions.local_bundle(head)
+    # The claim is needed although nothing is replaced: it decides the NEXT update.
+    bundle = {**definitions.local_bundle(head), definitions.AUTHORITY_KEY: OP_KEY}
 
-    # No claim: nothing is replaced, so nothing has to be allowed.
     summary = definitions.apply_bundle(node, bundle, origin_device=HEAD)
 
     assert [row["name"] for row in summary["unchanged"]] == [NAME]
@@ -569,6 +569,60 @@ def test_equal_text_heals_the_record_and_writes_no_row(
     # The next edit at home is an ordinary update again.
     _write(head, kind, "three")
     assert mesh.push()["superseded"] == [] and _text(node, kind) == "three"
+
+
+def _row_on(root: Path, kind: str) -> dict[str, Any]:
+    read = definitions._read_teams if kind == "team" else definitions._read_agents  # noqa: SLF001
+    [row] = [row for row in read(root) if row["name"] == NAME]
+    return row
+
+
+@pytest.mark.parametrize("claim", ["", OP_KEY])
+@pytest.mark.parametrize("how", ["edited", "made-again"])
+def test_sending_the_same_text_first_does_not_make_a_local_row_replaceable(
+    kind: str, pair: tuple[Path, Path, _Mesh], how: str, claim: str
+) -> None:
+    """The other device already holds this row's exact text, sends it, then sends new
+    text. Only the operator's device may correct the record, and only for the same row."""
+    _head, node, _mesh = pair
+    if how == "made-again":
+        _delete(node, kind)
+    _write(node, kind, "written here")
+    before = _entry(node, kind)
+    same = _row_on(node, kind)
+    newer = {**same, ("instructions" if kind == "team" else "system_prompt"): "newer"}
+
+    def send(row: dict[str, Any]) -> dict[str, Any]:
+        bundle: dict[str, Any] = {
+            "kind": definitions.BUNDLE_KIND,
+            "version": definitions.BUNDLE_VERSION,
+            f"{kind}s": [row],
+        }
+        if claim:
+            bundle[definitions.AUTHORITY_KEY] = claim
+        return definitions.apply_bundle(node, bundle, origin_device=HEAD)
+
+    healed = bool(claim) and how == "edited"
+    assert [row["name"] for row in send(same)["unchanged"]] == [NAME]
+    assert (_entry(node, kind) == before) is not healed
+    answer = send(newer)
+    if healed:
+        assert _text(node, kind) == "newer"
+        return
+    assert answer["updated"] == [] and len(answer["conflicts"]) == 1
+    assert _text(node, kind) == "written here"
+
+
+def test_an_untouched_mirror_follows_an_older_sender_as_before(
+    kind: str, pair: tuple[Path, Path, _Mesh]
+) -> None:
+    head, node, mesh = pair
+    mesh.old_sender = True
+    for text in ("two", "three"):
+        _write(head, kind, text)
+        assert mesh.push()["ok"] and _text(node, kind) == text
+        assert mesh.push()["ok"]
+    assert _backups(node) == []
 
 
 def test_state_says_a_version_was_replaced_and_how_to_get_it_back(
@@ -673,9 +727,9 @@ def test_a_stuck_row_is_said_once_and_recorded_once(
     [item] = _inbox(head)
     assert item["title"] == f"cloud-node can't use your latest {kind} {NAME}"
     assert item["body_md"] == (
-        "New sessions on cloud-node that use it can't start until this is fixed.\n\n"
-        f"- **{NAME}** ({kind}): cloud-node has its own version. To use yours, run "
-        f"`lop {kind}s delete --name {NAME}` on cloud-node. That deletes its version."
+        "New sessions on `cloud-node` that use it can't start until this is fixed.\n\n"
+        f"- `{NAME}` ({kind}): `cloud-node` has its own version. To use yours, run "
+        f"`lop {kind}s delete --name {NAME}` on `cloud-node`. That deletes its version."
     )
     assert item["revision"] == 1 and _inbox(node) == []
 
@@ -696,7 +750,70 @@ def test_a_stuck_row_is_said_once_and_recorded_once(
     _write(head, kind, "the operator's, newer")
     for _ in range(3):
         assert not mesh.push()["ok"]
+    assert _inbox(head, "unread") == [] and len(_stuck_notices(caplog)) == 2
+    _an_hour_later(head)
+    for _ in range(3):
+        assert not _Mesh(head, node).push()["ok"]
     assert len(_inbox(head, "unread")) == 1 and len(_stuck_notices(caplog)) == 2
+
+
+def _an_hour_later(root: Path) -> None:
+    index = definitions.read_index(root)
+    index[definitions.REFUSALS_TOLD_KEY][NODE] -= definitions.NEW_ITEM_INTERVAL_S
+    definitions.write_index(root, index)
+
+
+def test_a_reason_that_keeps_changing_updates_one_item(
+    tmp_path: Path, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    head, node = tmp_path / "head", tmp_path / "node"
+    _write(head, kind, "the operator's")
+    _write(node, kind, "the node's own")
+    caplog.set_level(logging.WARNING, logger=definitions.logger.name)
+    mesh = _Mesh(head, node)
+    codes = iter(["new-word", "newer-word", "newest-word", definitions.CONFLICT_BACKUP_FAILED])
+
+    def reworded(detail: dict[str, Any]) -> None:
+        detail["conflicts"] = [{"kind": kind, "name": NAME, "code": next(codes)}]
+
+    mesh.rewrite = reworded
+    for _ in range(3):
+        mesh.push()
+    # Words this build does not know are one and the same to it.
+    [item] = _inbox(head)
+    assert item["revision"] == 1 and len(_stuck_notices(caplog)) == 1
+    mesh.push()
+    [updated] = _inbox(head)
+    assert updated["id"] == item["id"] and "couldn't save it" in updated["body_md"]
+
+
+def test_names_are_shown_as_they_are_spelled(kind: str) -> None:
+    from local_operator.network import definitions_inbox
+
+    row = {"kind": kind, "name": "[a](https://x.test) `b`", "code": definitions.CONFLICT_OWN}
+    _title, body = definitions_inbox.notice([row], peer_label="**box**\n# one")
+    assert "New sessions on `**box** # one` that" in body
+    assert f"- `` [a](https://x.test) `b` `` ({kind}):" in body
+    assert f"`` lop {kind}s delete --name '[a](https://x.test) `b`' ``" in body
+
+
+def test_a_backup_id_from_a_peer_is_bounded_like_the_rest(
+    kind: str, pair: tuple[Path, Path, _Mesh]
+) -> None:
+    head, _node, mesh = pair
+
+    def loud(detail: dict[str, Any]) -> None:
+        detail["superseded"] = [
+            {"kind": kind, "name": NAME, "backup_id": "20260101-ab\x1b[2J\n" + "x" * 5000},
+            {"kind": kind, "name": "never-sent", "backup_id": "1"},
+        ]
+
+    mesh.rewrite = loud
+    _write(head, kind, "two")
+    [kept] = mesh.push()["superseded"]
+    assert kept["name"] == NAME and kept["backup_id"].startswith("20260101-ab")
+    assert kept["backup_id"].isprintable()
+    assert len(kept["backup_id"]) <= definitions.MAX_PEER_TEXT_CHARS
 
 
 def test_rows_stuck_in_one_pass_share_one_item(tmp_path: Path, kind: str) -> None:
@@ -712,9 +829,14 @@ def test_rows_stuck_in_one_pass_share_one_item(tmp_path: Path, kind: str) -> Non
     assert item["title"] == f"cloud-node can't use your latest 3 {kind}s"
     assert all(f"--name {name}`" in item["body_md"] for name in names)
 
-    # A row that gets stuck later is news of its own; the first item is left as it was.
+    # A row that gets stuck later is news of its own, but not within the hour; the first
+    # item is left as it was, and the state command lists the row at once.
     _write(head, kind, "the operator's", "late")
     _write(node, kind, "the node's own", "late")
+    mesh.push()
+    assert len(_inbox(head)) == 1
+    assert f"{kind}:late" in definitions.read_index(head)[definitions.PEER_REFUSALS_KEY][NODE]
+    _an_hour_later(head)
     mesh.push()
     assert sorted(row["title"] for row in _inbox(head, "unread")) == [
         f"cloud-node can't use your latest 3 {kind}s",

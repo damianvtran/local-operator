@@ -2699,7 +2699,7 @@ def test_a_stuck_team_is_told_once_and_the_named_fix_lets_the_create_run(
     assert [tick() for _ in range(3)] == ["conflict"] * 3
     [item] = inbox(server_a)
     assert item["title"] == "device-b can't use your latest team writers"
-    assert "`lop teams delete --name writers` on device-b" in item["body_md"]
+    assert "`lop teams delete --name writers` on `device-b`" in item["body_md"]
     assert inbox(server_b) == []
     with pytest.raises(types.MeshRefusal, match="lop teams delete --name writers"):
         create()
@@ -2716,6 +2716,74 @@ def test_a_stuck_team_is_told_once_and_the_named_fix_lets_the_create_run(
     row = TeamRegistry(server_b.root).get_team_by_name("writers")
     assert row is not None and row.instructions == "the operator's, made again"
     assert inbox(server_a) == []
+
+
+@pytest.mark.parametrize("how", ["edited", "made-again"])
+def test_the_same_text_over_a_link_leaves_a_local_team_to_this_device(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    """The sender already holds this team's exact text: it sends that, then new text."""
+    from local_operator.network import definitions, mirror_authority
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    server_a, server_b, _host, _port = devices
+    _dialable_devices(devices, monkeypatch, role="admin")
+    monkeypatch.setattr(
+        mirror_authority,
+        "_resolve",
+        lambda root: mirror_authority.Authority(key_id="k_op", signs=root == server_a.root),
+    )
+    mirror_authority.reset_cache()
+    dialer = _fresh_relay(server_a)
+    link, reason = dialer._ensure_link_with_reason(  # noqa: SLF001 — the production dial path
+        server_b.identity.device_id
+    )
+    assert link is not None, reason
+
+    def send(row: dict[str, Any]) -> dict[str, Any]:
+        reply = link.request(
+            {
+                "op": "net_definitions",
+                "req": dialer._next_relay_req(),  # noqa: SLF001
+                "locality": "remote",
+                "phase": "apply",
+                "bundle": {
+                    "kind": definitions.BUNDLE_KIND,
+                    "version": definitions.BUNDLE_VERSION,
+                    "teams": [row],
+                },
+            },
+            timeout=30.0,
+        )
+        assert isinstance(reply, dict) and reply.get("op") != "error", reply
+        return reply["detail"]
+
+    def held() -> dict[str, Any]:
+        [row] = definitions._read_teams(server_b.root)  # noqa: SLF001
+        return row
+
+    try:
+        TeamRegistry(server_a.root).create_team(
+            TeamEditFields(name="writers", manager="manager", instructions="one")
+        )
+        [first] = definitions._read_teams(server_a.root)  # noqa: SLF001
+        assert len(send(first)["installed"]) == 1
+        teams = TeamRegistry(server_b.root)
+        here = TeamEditFields(name="writers", manager="manager", instructions="written here")
+        if how == "edited":
+            teams.update_team(held()["id"], here)
+        else:
+            teams.delete_team(held()["id"])
+            teams.create_team(here)
+
+        assert len(send(held())["unchanged"]) == 1
+        answer = send({**held(), "instructions": "newer"})
+        assert answer["updated"] == [] and len(answer["conflicts"]) == 1, answer
+        assert held()["instructions"] == "written here"
+    finally:
+        link.close("test done")
 
 
 def _live_link(

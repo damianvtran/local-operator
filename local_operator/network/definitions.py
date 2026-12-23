@@ -118,8 +118,10 @@ is **the author owns the row, and a mirror follows its origin**:
   would only put a text on the node that the origin replaces on its return. So a hub
   item the origin itself does not take is not updated here automatically either; a
   pull somebody asks for on this device still works, until the origin's next change.
-* **A stale record heals.** When the text here already equals the origin's, only the
-  record is corrected.
+* **A stale record heals.** When the text here already equals the one the operator's
+  device sends, only the record is corrected. From any other sender, or for a row made
+  again here, equal text changes nothing: correcting the record would call this
+  device's text the sender's, and the sender's next update would replace it unkept.
 * **A mirror follows its own origin only.** A row installed from device A is
   updated by A and by nobody else; a row from device B for the same name is a
   conflict, because adopting it would silently transfer authorship of a name the
@@ -346,10 +348,29 @@ CONFLICT_BACKUP_FAILED = "backup_failed"
 REFUSED_WRITE_FAILED = "write_failed"
 REFUSED_SHAPE = "looks_like_a_secret"
 
+#: The codes this build has words for. Any other is kept as "no code", so a peer's
+#: choice of word is never a new refusal by itself.
+KNOWN_CODES = frozenset(
+    {
+        CONFLICT_OWN,
+        CONFLICT_OTHER_ORIGIN,
+        CONFLICT_EDITED,
+        CONFLICT_BACKUP_FAILED,
+        REFUSED_WRITE_FAILED,
+        REFUSED_SHAPE,
+    }
+)
+
 #: Bounds on what a peer's answer may put into this device's record, log and inbox.
 #: Only names that were offered are kept at all; these cap the rest.
 MAX_ANSWERED_ROWS = 100
 MAX_PEER_TEXT_CHARS = 300
+
+#: When each peer last caused a NEW Notifications item here, and how long the next one
+#: waits. Rows that get stuck meanwhile are recorded at once and told after it; an item
+#: already there may still be updated.
+REFUSALS_TOLD_KEY = "refusals_told_at"
+NEW_ITEM_INTERVAL_S = 3600.0
 
 #: Bounds, all of them the ones the product already applies locally where one
 #: exists: a definition rides in front of a session's prompt on every turn, so an
@@ -2076,6 +2097,12 @@ def _judge_local_row(
         # (somebody typed the same change in, or the hub delivered it to both). The
         # record is corrected so the next edit at home is an ordinary update. No
         # file is written and nothing is backed up, because nothing is replaced.
+        #
+        # ONLY UNDER THE TWO RULES A REPLACEMENT NEEDS (below), because this decides the
+        # next one: a corrected record says "nobody changed this here", and the next
+        # update then replaces the text without keeping it.
+        if not (same_row and mirror_authority.accepts_from(root, claim)[0]):
+            return {"outcome": "unchanged"}, ""
         entry = {**recorded, "id": local_id, "digest": incoming, "at": time.time()}
         entry.pop("held", None)
         _index_rows_mut(index, f"{kind}s")[name] = entry
@@ -2989,7 +3016,7 @@ def push_to_peer(
         "installed": summary.get("installed") or [],
         "updated": summary.get("updated") or [],
         "unchanged": summary.get("unchanged") or [],
-        "superseded": summary.get("superseded") or [],
+        "superseded": _answered_rows(summary.get("superseded"), outbound),
         "conflicts": conflicts,
         "refused": refused,
         "withheld": bundle.get("withheld") or [],
@@ -3029,10 +3056,11 @@ def note_refusals(
 
     WHY: a refused row was retried for weeks with nobody told. The record is what
     ``lop network definitions state`` lists; the log line and the Notifications item
-    are written when a row is first refused or its ``code`` changes, and again only
-    after the row was accepted in between. On disk, so a relay restart does not repeat
-    them. The CODE decides, never the reason: a reason can be worded differently on
-    every retry (an older peer quotes a temporary file name).
+    are written when a row is first refused, and again only after the row was accepted
+    in between. A changed ``code`` is logged and updates the item already there. On
+    disk, so a relay restart does not repeat them. The CODE decides, never the reason: a
+    reason can be worded differently on every retry (an older peer quotes a temporary
+    file name). One peer causes at most one new item per :data:`NEW_ITEM_INTERVAL_S`.
 
     ``rows`` is a FULL push's answer, so a row missing from it is no longer refused.
     """
@@ -3057,14 +3085,19 @@ def note_refusals(
             peers = dict(peers_in) if isinstance(peers_in, Mapping) else {}
             before = peers.get(device_id)
             before = before if isinstance(before, Mapping) else {}
+            told_in = index.get(REFUSALS_TOLD_KEY)
+            told = dict(told_in) if isinstance(told_in, Mapping) else {}
             fresh = []
+            reworded: set[str] = set()
             for key, entry in now.items():
                 old = before.get(key)
+                item = str(old.get("item") or "") if isinstance(old, Mapping) else ""
                 if isinstance(old, Mapping) and old.get("code") == entry["code"]:
-                    now[key] = {**entry, "at": old.get("at"), "item": str(old.get("item") or "")}
+                    now[key] = {**entry, "at": old.get("at"), "item": item}
                 else:
-                    now[key] = {**entry, "at": time.time(), "item": ""}
+                    now[key] = {**entry, "at": time.time(), "item": item}
                     fresh.append(entry)
+                    reworded.add(item)
             if now != before:
                 if now:
                     peers[device_id] = now
@@ -3081,9 +3114,15 @@ def note_refusals(
     for item in {str(old.get("item") or "") for old in before.values() if isinstance(old, Mapping)}:
         if item and item not in standing:
             definitions_inbox.clear(root, item)
+    for item in sorted(reworded - {""}):
+        rows_of = {key: entry for key, entry in now.items() if entry["item"] == item}
+        definitions_inbox.tell(root, device_id, peer_label=peer_label, rows=rows_of, item=item)
     # Not only ``fresh``: a row whose item could not be written yet is tried again.
     untold = {key: entry for key, entry in now.items() if not entry["item"]}
-    if not untold:
+    last = told.get(device_id)
+    waited = time.time() - last if isinstance(last, (int, float)) else NEW_ITEM_INTERVAL_S
+    # A negative wait is a clock that moved back, which must not silence this for good.
+    if not untold or 0 <= waited < NEW_ITEM_INTERVAL_S:
         return
     item = definitions_inbox.tell(root, device_id, peer_label=peer_label, rows=untold)
     if not item:
@@ -3095,6 +3134,7 @@ def note_refusals(
             for key, entry in untold.items():
                 if rows_in.get(key, {}).get("at") == entry["at"]:
                     rows_in[key]["item"] = item
+            index[REFUSALS_TOLD_KEY] = {**told, device_id: time.time()}
             write_index(root, index)
     except OSError:
         logger.debug("definitions: could not note the inbox item", exc_info=True)
@@ -3121,9 +3161,11 @@ def _answered_rows(rows: Any, sent: Mapping[str, Any]) -> list[dict[str, Any]]:
         if (kind, name) in offered and (kind, name) not in kept:
             texts = {
                 key: _peer_text(row[key])
-                for key in ("reason", "code", "local_id", "origin")
+                for key in ("reason", "code", "local_id", "origin", "backup_id")
                 if row.get(key)
             }
+            if texts.get("code") not in KNOWN_CODES:
+                texts.pop("code", None)
             kept[(kind, name)] = {"kind": kind, "name": name, **texts}
     return [kept[key] for key in sorted(kept)][:MAX_ANSWERED_ROWS]
 
