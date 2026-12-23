@@ -18,6 +18,7 @@ import pytest
 
 from local_operator.network import mobility, move_queue, sync, tree_move
 from local_operator.network.projection import read_tombstones
+from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
 from local_operator.session.placement import (
     HANDOFF_PHASE_HANDING_OFF,
     read_handoff_journal,
@@ -74,15 +75,19 @@ def _roster(parent: Path, children: list[Path | str]) -> None:
 
 
 def _tree(server: Any) -> dict[str, Path]:
-    """Parent + 2 children (one with a 3 MB scratchpad) + a nested grandchild + a gone child."""
+    """Parent, 2 children (one with a 3 MB scratchpad), a grandchild, a child with no transcript."""
     parent = _owned_session(server)
     kid_a = _owned_session(server, KID_A)
     kid_b = _owned_session(server, KID_B)
     grandkid = _owned_session(server, GRANDKID)
+    for kid, owner in ((kid_a, SESSION), (kid_b, SESSION), (grandkid, KID_A)):
+        mark_session_origin(kid, ORIGIN_SUBAGENT, parent=owner)
     (kid_b / "scratchpad").mkdir()
     (kid_b / "scratchpad" / "big.bin").write_bytes(b"x" * (3 * 1024 * 1024))
     sessions = server.root / "sessions"
-    _roster(parent, [kid_a, kid_b, sessions / GONE])
+    (sessions / GONE).mkdir()  # its folder is there, its transcript is not
+    mark_session_origin(sessions / GONE, ORIGIN_SUBAGENT, parent=SESSION)
+    _roster(parent, [kid_a, kid_b, sessions / GONE, sessions / "ffff00000006"])
     _roster(kid_a, [grandkid])  # nested: the child's own roster names the grandchild
     return {"parent": parent, KID_A: kid_a, KID_B: kid_b, GRANDKID: grandkid}
 
@@ -132,32 +137,23 @@ def _commit(server: Any, link: Any, digests: dict[str, str], **extra: Any) -> di
 # ---------------------------------------------------------------------- enumerate
 
 
-def test_the_receipt_walk_alone_misses_real_children_and_the_roster_finds_them(
-    pair: Devices,
-) -> None:
-    """Real lane receipts live in the CHILD's dir and name the child itself."""
-    from local_operator.network import workset
-
+def test_the_childs_own_records_decide_the_tree_not_receipts_or_rosters(pair: Devices) -> None:
+    """Real lane receipts live in the CHILD's dir, and a deleted child keeps its roster row."""
     server_a = pair[0]
-    nodes = _tree(server_a)
-    nodes[KID_A].joinpath("subagent-lane-j1.v1.json").write_text(
-        json.dumps({"child_session_id": KID_A}), "utf-8"
-    )
-    assert workset.session_tree(server_a.root, SESSION) == [SESSION]
-    assert tree_move.enumerate_members(server_a.root, SESSION) == [
-        SESSION,
-        KID_A,
-        KID_B,
-        GONE,
-        GRANDKID,
-    ]
+    _tree(server_a)
+    tree = tree_move.read_tree(server_a.root, SESSION)
+    # The fourth roster row's folder was deleted long ago: ordinary, so ignored.
+    assert tree.members == [SESSION, KID_A, KID_B, GONE, GRANDKID]
+    assert tree.unlisted == [] == tree.unproven
 
 
 def test_a_roster_path_with_syntax_is_never_a_member(pair: Devices) -> None:
     server_a = pair[0]
     parent = _owned_session(server_a)
+    _owned_session(server_a, "ok_id-1")
     _roster(parent, ["/x/../..", "/x/a b", "/x/ok_id-1"])
-    assert tree_move.enumerate_members(server_a.root, SESSION) == [SESSION, "ok_id-1"]
+    tree = tree_move.read_tree(server_a.root, SESSION)
+    assert tree.members == [SESSION] and tree.unproven == ["ok_id-1"]
 
 
 # ---------------------------------------------------------------------- prepare
@@ -227,7 +223,7 @@ def test_paths_that_cannot_carry_children_refuse_before_anything_moves(
     )
     _link, answer = _prepare(pair, monkeypatch, tree=tree, **extra)
     assert answer["result"] == "refused" and answer["code"] == code, answer
-    assert "3 subagents" in answer["message"]
+    assert "4 subagents" in answer["message"]
     assert retired == []  # nothing quiesced
     assert read_handoff_journal(server_a.root) == {}
     assert all(path.is_dir() for path in nodes.values())

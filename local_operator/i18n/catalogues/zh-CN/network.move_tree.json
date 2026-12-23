@@ -1,0 +1,21 @@
+{
+  "network.move_tree.travelled": "{count, plural, other {#个子智能体}}已随此对话移到{device}。",
+  "network.move_tree.left_id_exists": "{count, plural, other {#个子智能体}}留在{device}上，因为目标设备上已有相同ID的会话：{sessions}。",
+  "network.move_tree.left_missing_transcript": "{count, plural, other {#个子智能体}}留在{device}上，因为会话记录缺失或无法读取：{sessions}。",
+  "network.move_tree.left_too_large": "{count, plural, other {#个子智能体}}留在{device}上，因为其大小超出了移动时每个子智能体{limit}的上限：{sessions}。",
+  "network.move_tree.left_not_owned": "{count, plural, other {#个子智能体}}留在{device}上，因为该设备不是其所有者，或其另一次移动正在进行：{sessions}。",
+  "network.move_tree.member_running": "子智能体{session}仍在运行（{cause}），因此未做任何更改。请等待其运行结束，或使用--queue将移动加入队列。",
+  "network.move_tree.member_busy": "在复制移动数据期间，子智能体{session}被打开，因此没有移动任何内容。请等它空闲后再重试。",
+  "network.move_tree.member_changed": "在复制移动数据期间，子智能体{session}发生了变化，因此没有移动任何内容。请重试。",
+  "network.move_tree.member_digest": "目标设备上子智能体{session}的副本与此设备提供的内容不一致，因此没有移动任何内容，此对话及其子智能体仍在此设备上。",
+  "network.move_tree.unknown_member": "目标设备报告了子智能体{session}，但此次移动并未提供它，因此没有移动任何内容。",
+  "network.move_tree.refused_destination_too_old": "{device}上的lop版本过旧，无法接收此对话的{count, plural, other {#个子智能体}}，因此没有移动任何内容。请在{device}上更新lop，然后重新移动。",
+  "network.move_tree.refused_keep_unsupported": "此对话有{count, plural, other {#个子智能体}}，而复制（--keep）目前还不能包含子智能体，因此没有复制任何内容。请去掉--keep再移动。",
+  "network.move_tree.refused_recall_unsupported": "此对话有{count, plural, other {#个子智能体}}，而将对话取回此处（--to local）目前还不能包含子智能体，因此没有移动任何内容。请改为在{device}上运行移动命令，并用--to指定当前这台设备。",
+  "network.move_tree.missing_map": "目标设备没有为其复制的所有子智能体都报告哈希值，因此没有移动任何内容，此对话及其子智能体仍在此设备上。",
+  "network.move_tree.will_travel": "{count, plural, other {#个子智能体}}将随此对话移到{device}。",
+  "network.move_tree.not_adopted": "{count, plural, other {#个子智能体}}已到达{device}，但无法在那里打开；经过验证的副本保留在该设备的暂存文件夹（staging）中：{sessions}。",
+  "network.move_tree.member_too_large": "子智能体{session}超出了移动时每个子智能体{limit}的上限",
+  "network.move_tree.answer_too_large": "此对话的{count, plural, other {#个子智能体}}的记录数据共{size}，超出了单次移动可发送的{limit}，因此没有移动任何内容。请删除不再需要的已完成子智能体，然后重新移动。",
+  "network.move_tree.replica_conversation_only": "此操作仅恢复对话本身。对话原有的子智能体（如果有）不包含在内。"
+}

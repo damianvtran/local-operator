@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -19,7 +19,10 @@ from local_operator.network import mobility, sync, tree_move, wire
 from local_operator.network.projection import read_tombstones
 from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin, session_origin
 from local_operator.session.placement import read_handoff_journal
-from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR, read_roster_sidecar
+from local_operator.session.roster_sidecar import (
+    SUBAGENT_ROSTER_SIDECAR,
+    read_roster_sidecar,
+)
 from tests.unit.network.test_mobility import (  # noqa: F401 — `devices` is a fixture
     SESSION,
     Devices,
@@ -114,7 +117,7 @@ def test_the_whole_tree_moves_and_hub_can_resume_it(
     sessions = server_b.root / "sessions"
     roster = read_roster_sidecar(sessions / SESSION / SUBAGENT_ROSTER_SIDECAR)
     assert roster is not None
-    comms = SubagentComms(object())
+    comms = SubagentComms(cast(Any, object()))
     comms.restore(roster["records"])
     for index, child in enumerate(KIDS):
         assert comms.session_dir_of(f"j{index}") == sessions / child

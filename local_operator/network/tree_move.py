@@ -55,6 +55,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Mapping, Sequence
 
@@ -71,6 +72,10 @@ TREE_MOVE_CAPABILITY: Final = "session-move-tree-v1"
 MEMBERS_KEY: Final = "members"
 LEFT_KEY: Final = "subagents_left"
 ROSTER_KEY: Final = "subagent_roster"
+#: Prepare-answer / ``ready.json`` key: travelling children no roster lists (ids).
+UNLISTED_KEY: Final = "subagents_unlisted"
+#: Receipt and ``done``-frame key: ``{"carried", "left", "unlisted"}``.
+BLOCK_KEY: Final = "subagents"
 DIGESTS_KEY: Final = "member_digests"
 JOURNAL_MEMBERS_KEY: Final = "members"
 #: Journal key, set when the parent advances to handing-off: the children the
@@ -101,10 +106,22 @@ REASON_RUNNING: Final = "running"  # a subagent turn is in flight (busy / --queu
 REASON_DESTINATION_TOO_OLD: Final = "destination_too_old"  # no TREE_MOVE_CAPABILITY
 REASON_KEEP_UNSUPPORTED: Final = "keep_unsupported"  # --keep (PR2)
 REASON_RECALL_UNSUPPORTED: Final = "recall_unsupported"  # --to local (PR2)
+#: Who belongs to the tree cannot be decided (see :func:`read_tree`).
+REASON_ROSTER_UNREADABLE: Final = "roster_unreadable"
+REASON_RECORDS_UNREADABLE: Final = "records_unreadable"
+REASON_PARENT_CONFLICT: Final = "parent_conflict"
+#: A child that stays: the roster lists it, but no record of its own names a parent.
+REASON_UNPROVEN: Final = "unproven"
 
 #: Child stays behind, move proceeds.
 LEFT_REASONS: Final = frozenset(
-    {REASON_ID_EXISTS, REASON_MISSING_TRANSCRIPT, REASON_TOO_LARGE, REASON_NOT_OWNED}
+    {
+        REASON_ID_EXISTS,
+        REASON_MISSING_TRANSCRIPT,
+        REASON_TOO_LARGE,
+        REASON_NOT_OWNED,
+        REASON_UNPROVEN,
+    }
 )
 #: Whole move refused, nothing changed anywhere.
 REFUSAL_REASONS: Final = frozenset(
@@ -113,6 +130,9 @@ REFUSAL_REASONS: Final = frozenset(
         REASON_DESTINATION_TOO_OLD,
         REASON_KEEP_UNSUPPORTED,
         REASON_RECALL_UNSUPPORTED,
+        REASON_ROSTER_UNREADABLE,
+        REASON_RECORDS_UNREADABLE,
+        REASON_PARENT_CONFLICT,
     }
 )
 REASONS: Final = LEFT_REASONS | REFUSAL_REASONS
@@ -133,52 +153,167 @@ _CHILD_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")
 # --------------------------------------------------------------------------- source
 
 
-def enumerate_members(root: Path, session_id: str) -> list[str]:
-    """The tree in BFS order, parent first: ``[session_id, child, grandchild, …]``.
+class TreeRefused(Exception):
+    """The tree cannot be decided safely, so the whole move refuses before any change."""
 
-    Union of ``workset.session_tree`` (read-only; lane/stop receipts) and every
-    roster's ``records[].session_dir`` basename, walked recursively. The roster
-    half is required: real lane/stop receipts live in the CHILD's directory and
-    name the child itself, so the receipt walk alone returns ``[parent]`` on real
-    data. Ids are validated with the move's own ``_validated_session_id`` rule;
-    a roster entry naming an absent directory is still listed (it is reported as
-    :data:`REASON_MISSING_TRANSCRIPT`, never dropped silently).
+    def __init__(self, code: str, sentence: str) -> None:
+        super().__init__(sentence)
+        self.code = code
+        self.sentence = sentence
+
+
+@dataclass(frozen=True)
+class Tree:
+    """``members`` is parent-first BFS; the other two are what the receipt must name."""
+
+    members: list[str]
+    #: Proven children their parent's roster does not list: they travel, and are named.
+    unlisted: list[str]
+    #: Rostered folders with no record of any parent: no proof, so they stay.
+    unproven: list[str]
+
+
+def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str, str]]:
+    """``child -> every parent its OWN records name``, damaged markers, and the disowned.
+
+    DISOWNED (``child -> registry parent``): the registry saw it start as a subagent, but
+    its marker now says it is a conversation of its own (a subagent once moved by itself
+    arrives as one). It is not taken along, and the receipt says so.
+
+    BOTH sources, always: the guard registry (``provenance.read_lineage``) and the
+    child's ``origin.json``. A child that arrived from another device has no registry
+    row here (rows are never written from wire data), and a marker can be lost to a
+    failed best-effort write, so either alone would orphan real children. Read fresh
+    on every call: this decides what is DELETED, so a TTL cache is not good enough.
     """
-    from local_operator.network import workset
+    from local_operator.guardrails import provenance
+    from local_operator.resume import ORIGIN_SUBAGENT
 
+    try:
+        registry = provenance.read_lineage(root, strict=True)
+    except Exception as unreadable:  # noqa: BLE001 - unreadable must never read as empty
+        raise TreeRefused(
+            REASON_RECORDS_UNREADABLE, _t_refusal("records_unreadable")
+        ) from unreadable
+    parents: dict[str, set[str]] = {}
+    damaged: set[str] = set()
+    disowned: dict[str, str] = {}
+    try:
+        folders = list(os.scandir(Path(root) / "sessions"))
+    except FileNotFoundError:
+        folders = []  # no store yet, so no children
+    except OSError as unreadable:
+        raise TreeRefused(
+            REASON_RECORDS_UNREADABLE, _t_refusal("records_unreadable")
+        ) from unreadable
+    for entry in folders:
+        if not _CHILD_ID.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
+            continue
+        named: set[str] = set()
+        row = registry.get(entry.name)
+        if row and row.get("origin") == ORIGIN_SUBAGENT and row.get("parent"):
+            named.add(str(row["parent"]))
+        origin = provenance.read_origin(Path(root), entry.name, strict=True)
+        if origin is None:
+            damaged.add(entry.name)
+        elif origin.get("origin") == ORIGIN_SUBAGENT and origin.get("parent"):
+            named.add(str(origin["parent"]))
+        elif origin and origin.get("origin") != ORIGIN_SUBAGENT and named:
+            disowned[entry.name] = named.pop()
+        if named:
+            parents[entry.name] = named
+    return parents, damaged, disowned
+
+
+def read_tree(root: Path, session_id: str) -> Tree:
+    """Decide the tree from each child's OWN records; raise :class:`TreeRefused` if unsafe.
+
+    A roster or receipt never ADDS a session: both live in the parent's folder, so
+    trusting them would let one conversation carry off (and delete) another's.
+    Rosters are still read, because they can prove something is wrong.
+    """
+    parents, damaged, disowned = _proven_parents(Path(root))
+    children: dict[str, list[str]] = {}
+    for child, named in sorted(parents.items()):
+        for parent in named:
+            children.setdefault(parent, []).append(child)
     sessions = Path(root) / "sessions"
-    members: list[str] = [session_id]
-    queue = [session_id]
-    while queue:  # terminates: an id is queued once. NO cap: a cap would orphan silently.
-        current = queue.pop(0)
-        found: list[str] = []
-        try:
-            # Read-only; returns [current, …receipt-named descendants present here].
-            found.extend(workset.session_tree(Path(root), current)[1:])
-        except Exception:  # noqa: BLE001 — the roster half still answers
-            logger.debug("tree move: receipt walk failed for %s", current, exc_info=True)
-        found.extend(_roster_child_ids(sessions / current))
-        for child in found:
-            if child not in members:
-                members.append(child)
-                queue.append(child)
-    return members
+    members = [session_id]
+    seen = {session_id}
+    rostered: dict[str, None] = {}  # every id any roster in the tree lists, in order
+    for current in members:  # grows while walked: BFS, each id once, no cap
+        direct = [c for c in children.get(current, []) if c not in seen]
+        for child in direct:
+            # Two parents named, or a marker the destination could not check.
+            if len(parents[child]) > 1 or child in damaged:
+                raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
+        # A roster far shorter than the disk is normal, so a difference is reported,
+        # never treated as damage.
+        rostered.update(dict.fromkeys(_roster_child_ids(sessions / current) or ()))
+        members.extend(direct)
+        seen.update(direct)
+    # Judged over the WHOLE tree, once it is known: the root's roster also lists nested
+    # subagents, whose own records rightly name the lead that started them.
+    unproven = []
+    for child in rostered:
+        if child in seen or not (sessions / child).is_dir():
+            continue  # a member, or the ordinary row of a deleted subagent
+        if child in parents:
+            raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
+        unproven.append(child)
+    unproven.extend(
+        sorted(c for c, parent in disowned.items() if parent in seen and c not in rostered)
+    )
+    unlisted = [child for child in members[1:] if child not in rostered]
+    return Tree(members, unlisted, unproven)
+
+
+def enumerate_members(root: Path, session_id: str) -> list[str]:
+    """``read_tree(...).members``: ``[session_id, child, grandchild, ...]``."""
+    return read_tree(root, session_id).members
 
 
 def _read_roster(directory: Path) -> dict[str, Any] | None:
+    """The roster, or ``None`` when there is no file. Damaged or unreadable RAISES.
+
+    "Unreadable" once read as "no subagents", which moved the parent and orphaned
+    every child without a word. The shape test is ``read_roster_sidecar``'s own, so a
+    roster the session could not restore from is never passed off as a good one.
+    """
+    from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_VERSION
+
+    path = directory / _ROSTER_NAME
     try:
-        raw = json.loads((directory / _ROSTER_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
-    return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError) as damaged:
+        raise _roster_refusal(directory) from damaged
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != SUBAGENT_ROSTER_VERSION
+        or not isinstance(raw.get("jobs"), list)
+        or not isinstance(raw.get("records"), list)
+        or any(
+            not isinstance(row, dict) or not isinstance(row.get("attempt_aliases") or [], list)
+            for row in raw["records"]
+        )
+    ):
+        raise _roster_refusal(directory)
+    return raw
 
 
-def _roster_child_ids(directory: Path) -> list[str]:
-    """Children named by ``directory``'s roster records (basename of ``session_dir``)."""
+def _roster_refusal(directory: Path) -> TreeRefused:
+    return TreeRefused(REASON_ROSTER_UNREADABLE, _t_refusal("roster_unreadable", directory.name))
+
+
+def _roster_child_ids(directory: Path) -> list[str] | None:
+    """Children ``directory``'s roster lists (basename of ``session_dir``); ``None`` = no roster."""
     roster = _read_roster(directory)
-    records = roster.get("records") if roster else None
+    if roster is None:
+        return None
     out: list[str] = []
-    for record in records if isinstance(records, list) else []:
+    for record in roster["records"]:
         raw = record.get("session_dir") if isinstance(record, dict) else None
         if not isinstance(raw, str) or not raw:
             continue
@@ -273,7 +408,11 @@ def writer_present(root: Path, session_id: str) -> bool:
     from local_operator.mobile.attach_client import find_runtime_record
     from local_operator.network import mobility
 
-    for child in enumerate_members(Path(root), session_id)[1:]:
+    try:
+        children = enumerate_members(Path(root), session_id)[1:]
+    except TreeRefused:
+        return False  # not a turn to wait for: the prepare refuses and says why
+    for child in children:
         if not (Path(root) / "sessions" / child).is_dir():
             continue
         try:
@@ -303,6 +442,7 @@ def prepare_children(
     out: dict[str, dict[str, str]] = {}
     for child in children:
         directory = Path(root) / "sessions" / child
+        _repair_marker(Path(root), child)
         if not sync_mod.restore_transcript(directory):
             left.append({"session_id": child, "reason": REASON_MISSING_TRANSCRIPT})
             continue
@@ -313,6 +453,46 @@ def prepare_children(
             continue
         out[child] = {"plan_id": _plan_id(Path(root), child)}
     return out
+
+
+def _repair_marker(root: Path, child: str) -> None:
+    """Give a child known only to THIS device's registry its ``origin.json`` back.
+
+    The registry does not travel, so without the marker the destination cannot check the
+    child's parent (it rolls the move back) and a later move from there would lose it.
+    Written from this device's own record, never from anything a peer sent.
+    """
+    from local_operator.guardrails import provenance
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+
+    if provenance.read_origin(root, child, strict=True) == {}:
+        parent = str((provenance.read_lineage(root, strict=True).get(child) or {}).get("parent"))
+        mark_session_origin(root / "sessions" / child, ORIGIN_SUBAGENT, parent=parent)
+
+
+def _check_staged_parent(staging: Path, child: str, tree: set[str]) -> None:
+    """The staged child's OWN marker must name a parent inside the offered tree.
+
+    The destination's half of the membership rule: a source that offers an unrelated
+    conversation as a "subagent" (damaged, buggy or hostile) must not land it here.
+    """
+    from local_operator.guardrails import provenance
+    from local_operator.network import mobility
+    from local_operator.resume import ORIGIN_SUBAGENT
+
+    try:
+        with os.fdopen(provenance.open_regular_nofollow(staging / "origin.json"), "rb") as handle:
+            origin = json.loads(handle.read(65536))
+    except (OSError, ValueError):
+        origin = None
+    if (
+        not isinstance(origin, dict)
+        or origin.get("origin") != ORIGIN_SUBAGENT
+        or str(origin.get("parent") or "") not in tree
+    ):
+        raise mobility._peer_error(  # noqa: SLF001
+            REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child)
+        )
 
 
 def _plan_id(root: Path, session_id: str) -> str:
@@ -332,6 +512,7 @@ def source_rows(
     parent_plan_id: str,
     journal_members: Mapping[str, Mapping[str, str]],
     left: list[dict[str, str]],
+    unlisted: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The prepare answer's tree keys (see the module docstring)."""
     from local_operator.network import move_team
@@ -352,6 +533,7 @@ def source_rows(
     return {
         MEMBERS_KEY: rows,
         LEFT_KEY: list(left),
+        UNLISTED_KEY: [child for child in unlisted if child in journal_members],
         ROSTER_KEY: source_roster(root / "sessions" / session_id, list(journal_members)),
     }
 
@@ -404,7 +586,10 @@ def source_roster(parent_dir: Path, travelling: list[str]) -> dict[str, Any] | N
         j
         for j in roster.get("jobs") or []
         if isinstance(j, dict)
-        and (str(j.get("id") or "") in job_ids or str(j.get("logical_id") or "") in keep)
+        and (
+            str(j.get("id") or "") in job_ids
+            or os.path.basename(str(j.get("logical_id") or "").rstrip("/\\")) in keep
+        )
     ]
     return {**roster, "records": records, "jobs": jobs}
 
@@ -540,6 +725,44 @@ def write_member_entries(root: Path, session_id: str, entry: Mapping[str, Any]) 
         )
 
 
+def claim_members(root: Path, entry: Mapping[str, Any]) -> tuple[list[Any], str]:
+    """Take every carried child's writer lease; ``(claims, "")`` or ``([], child)``.
+
+    THE FENCE THAT CLOSES THE COMMIT WINDOW. The journal entry
+    (:func:`write_member_entries`, written first) stops an opener that has not yet
+    asked the hand-off guard. One that already passed it still has to take this same
+    exclusive lease before it may write: either it won, and the claim here fails and
+    the move rolls back, or this side won and the opener is refused. Checking the lease
+    without taking it only narrows that race. After the claims, each plan id is read
+    again, because a writer may have come and gone since the digest check.
+    """
+    from local_operator.mobile.attach_client import find_runtime_record
+    from local_operator.session_lease import acquire_session_lease
+
+    offered = entry.get(JOURNAL_MEMBERS_KEY) or {}
+    claims: list[Any] = []
+    for child in [str(c) for c in entry.get(CARRIED_KEY) or []]:
+        directory = Path(root) / "sessions" / child
+        try:
+            # ``acquire`` creates a missing folder; a child that vanished must refuse.
+            if not directory.is_dir() or find_runtime_record(Path(root), child)[0] is not None:
+                raise RuntimeError("opened or removed since the digest check")
+            claims.append(acquire_session_lease(directory))
+            if _plan_id(Path(root), child) != str(offered[child].get("plan_id") or ""):
+                raise RuntimeError("changed since the digest check")
+        except Exception:  # noqa: BLE001 - anything but a clean claim keeps the source
+            logger.info("tree move: could not claim %s for the commit", child, exc_info=True)
+            release_members(claims)
+            return [], child
+    return claims, ""
+
+
+def release_members(claims: Sequence[Any]) -> None:
+    """Drop the commit's claims (a no-op for a folder that was handed away)."""
+    for claim in claims:
+        claim.release()
+
+
 def clear_member_entries(root: Path, entry: Mapping[str, Any]) -> None:
     """Roll back: drop every child's handing-off entry (nothing was removed)."""
     from local_operator.session.placement import clear_handoff_entry
@@ -556,7 +779,11 @@ def resolve_member_entry(root: Path, child: str, entry: Mapping[str, Any]) -> di
     back, directory still here) → clear the child's entry; nothing was removed.
     """
     from local_operator.network import mobility
-    from local_operator.session.placement import clear_handoff_entry, handoff_in_flight
+    from local_operator.session.placement import (
+        clear_handoff_entry,
+        handoff_in_flight,
+        write_handoff_entry,
+    )
 
     parent = str(entry.get(TREE_ROOT_KEY) or "")
     if not parent:
@@ -580,6 +807,9 @@ def resolve_member_entry(root: Path, child: str, entry: Mapping[str, Any]) -> di
                 device_name=str(entry.get("to_name") or ""),
                 network_id=str(entry.get("network_id") or ""),
             )
+            # ``_complete_handoff`` cleared the entry with its rollback; without it no
+            # later reconcile would ever remove the leftover folder.
+            write_handoff_entry(root, child, dict(entry))
         return result
     clear_handoff_entry(root, child)
     return {"session_id": child, "action": "rolled_back", "phase": "prepared"}
@@ -616,7 +846,9 @@ def _t_refusal(key: str, child: str = "", **extra: Any) -> str:
     from local_operator.i18n.keys import network_move_tree as keys
     from local_operator.i18n.text import tr
 
-    return tr("network.move_tree")(getattr(keys, key)(session=child, **extra))
+    return tr("network.move_tree")(
+        getattr(keys, key)(**({"session": child} if child else {}), **extra)
+    )
 
 
 def refusal_sentence(reason: str, *, count: int, device: str) -> str:
@@ -631,8 +863,19 @@ def refusal_sentence(reason: str, *, count: int, device: str) -> str:
     )
 
 
+def changed_sentence() -> str:
+    from local_operator.i18n.keys import network_move_tree as keys
+    from local_operator.i18n.text import tr
+
+    return tr("network.move_tree")(keys.tree_changed())
+
+
+def opened_sentence(child: str) -> str:
+    return _t_refusal("member_busy", child)
+
+
 def running_sentence(child: str, cause: str) -> str:
-    return _t_refusal("member_running", child, cause=cause)
+    return _t_refusal("member_running", child, cause=cause.strip().rstrip("."))
 
 
 def left_lines(rows: Sequence[Mapping[str, Any]], *, device: str) -> list[str]:
@@ -649,16 +892,12 @@ def left_lines(rows: Sequence[Mapping[str, Any]], *, device: str) -> list[str]:
         ids = [str(row.get("session_id") or "") for row in rows if row.get("reason") == reason]
         if not ids:
             continue
-        extra = (
-            {"limit": f"{SUBAGENT_MOVE_MAX_BYTES // (1024 * 1024)} MiB"}
-            if reason == REASON_TOO_LARGE
-            else {}
-        )
+        extra: dict[str, Any] = {} if reason == REASON_NOT_OWNED else {"device": device}
+        if reason == REASON_TOO_LARGE:
+            extra["limit"] = f"{SUBAGENT_MOVE_MAX_BYTES // (1024 * 1024)} MiB"
         out.append(
             tr("network.move_tree")(
-                getattr(keys, f"left_{reason}")(
-                    count=len(ids), sessions=", ".join(ids), device=device, **extra
-                )
+                getattr(keys, f"left_{reason}")(count=len(ids), sessions=", ".join(ids), **extra)
             )
         )
     return out
@@ -678,6 +917,19 @@ def merged_left(
     return out + [dict(row) for row in declined]
 
 
+def _unlisted_line(count: int) -> str:
+    from local_operator.i18n.keys import network_move_tree as keys
+    from local_operator.i18n.text import tr
+
+    return tr("network.move_tree")(keys.unlisted(count=count))
+
+
+def carried_unlisted(raw: Any, carried: Sequence[str]) -> list[str]:
+    """The peer's unlisted ids, kept only where they name a child that really travelled."""
+    known = set(carried)
+    return [c for c in raw if isinstance(c, str) and c in known] if isinstance(raw, list) else []
+
+
 def receipt_notice(
     landed: Sequence[str],
     staged: Sequence[str],
@@ -685,6 +937,7 @@ def receipt_notice(
     *,
     to: str,
     source: str,
+    unlisted: Sequence[str] = (),
 ) -> str:
     """The receipt's :data:`NOTICE_CARRY_KEY` text: every member is accounted for.
 
@@ -697,14 +950,55 @@ def receipt_notice(
     lines = (
         [tr("network.move_tree")(keys.travelled(count=len(landed), device=to))] if landed else []
     )
+    if unlisted:
+        lines.append(_unlisted_line(len(unlisted)))
     stuck = [child for child in staged if child not in landed]
     if stuck:
         lines.append(
             tr("network.move_tree")(
-                keys.not_adopted(count=len(stuck), sessions=", ".join(stuck), device=to)
+                keys.not_adopted(
+                    count=len(stuck), sessions=", ".join(stuck), device=to, source=source
+                )
             )
         )
     return "\n".join(lines + left_lines(left, device=source))
+
+
+def planned(
+    travelling: Sequence[str],
+    left: Sequence[Mapping[str, str]],
+    unlisted: Sequence[str],
+    *,
+    to: str,
+    source: str,
+) -> tuple[list[str], dict[str, Any]]:
+    """What a move WILL do with the subagents: ``(lines, block)``.
+
+    One builder for the preview and the ``--queue`` answer, so neither can leave out a
+    child the other names. Unlisted children are counted in the text and listed in the
+    block: a long-lived conversation can have far more of them than fit a sentence.
+    """
+    going = carried_unlisted(list(unlisted), travelling)
+    lines = [_will_travel_line(len(travelling), device=to)] if travelling else []
+    if going:
+        lines.append(_unlisted_line(len(going)))
+    return lines + left_lines(left, device=source), {
+        "carried": list(travelling),
+        "left": [dict(row) for row in left],
+        "unlisted": going,
+    }
+
+
+def checked_block(raw: Any) -> dict[str, Any] | None:
+    """A peer's :data:`BLOCK_KEY` from the ``done`` frame, shape-checked; ``None`` if absent."""
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("carried"), list):
+        return None
+    carried = [c for c in raw["carried"] if isinstance(c, str) and _CHILD_ID.fullmatch(c)]
+    return {
+        "carried": carried,
+        "left": merged_left(raw.get("left"), []),
+        "unlisted": carried_unlisted(raw.get("unlisted"), carried),
+    }
 
 
 def recovery_notice() -> str:
@@ -722,17 +1016,26 @@ def preview_block(server: "RelayServer", session_id: str, *, to: str) -> dict[st
     the quiesce. A child whose id already exists on the destination can only be
     named by the destination, so the receipt (not the preview) reports that case.
     """
-    members = enumerate_members(Path(server.root), session_id)
-    if len(members) < 2:
+    try:
+        tree = read_tree(Path(server.root), session_id)
+    except TreeRefused as refused:
+        # The preview says what the move itself would answer.
+        return {
+            "refused": refused.code,
+            "carried": [],
+            "left": [],
+            "unlisted": [],
+            "lines": [refused.sentence],
+        }
+    travelling, left = check_members(server, session_id, tree.members)
+    left += [{"session_id": child, "reason": REASON_UNPROVEN} for child in tree.unproven]
+    if not travelling and not left:
         return None
-    travelling, left = check_members(server, session_id, members)
-    source = str(server._own_label())  # noqa: SLF001
-    return {
-        "travelling": travelling,
-        "left": left,
-        "lines": ([_will_travel_line(len(travelling), device=to)] if travelling else [])
-        + left_lines(left, device=source),
-    }
+    lines, block = planned(
+        travelling, left, tree.unlisted, to=to, source=str(server._own_label())  # noqa: SLF001
+    )
+    # ``travelling`` is the name this block shipped with inside this branch's preview.
+    return {**block, "travelling": travelling, "lines": lines}
 
 
 def _will_travel_line(count: int, *, device: str) -> str:
@@ -912,6 +1215,9 @@ def stage_members(
     staged: dict[str, str] = {}
     left: list[dict[str, str]] = []
     attempted: list[str] = []
+    # Children that stay count too: a grandchild travels when only its parent is declined.
+    tree = {session_id, *(str(row["session_id"]) for row in children)}
+    tree.update(row["session_id"] for row in merged_left(prepared.get(LEFT_KEY), []))
     try:
         for row in children:
             child_id = str(row["session_id"])
@@ -933,6 +1239,7 @@ def stage_members(
                 write_cursor=False,
                 purpose="move",
             )
+            _check_staged_parent(staging, child_id, tree)
             binding = move_team.check_arrival(root, staging, row.get("team"))
             # Digest BEFORE the stamp and ready marker, like the parent: both names
             # are outside the digest, so the value is stable across both moments.
@@ -1140,14 +1447,25 @@ def filter_roster(
         return None
     out = dict(roster)
     out["records"] = kept_records
-    out["jobs"] = [
-        job for job in jobs if isinstance(job, Mapping) and str(job.get("id")) in job_ids
-    ]
+    kept_jobs: list[dict[str, Any]] = []
+    for job in jobs:
+        if not isinstance(job, Mapping) or str(job.get("id")) not in job_ids:
+            continue
+        row = dict(job)
+        # ``logical_id`` is the child's folder as an absolute path, and it is how a
+        # resume finds the attempt it continues (``bind_logical_identity`` compares it
+        # with the live folder). Left as the source's path, a resumed child became a
+        # second job and ``wait`` on the old id kept returning the old result.
+        folder = str(row.get("logical_id") or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if folder in wanted:
+            row["logical_id"] = str(Path(sessions_root) / folder)
+        kept_jobs.append(row)
+    out["jobs"] = kept_jobs
     return out
 
 
 def write_roster(staging: Path, roster: Mapping[str, Any] | None) -> None:
-    """Write (or remove) the filtered roster in the parent's STAGING directory.
+    """Write (or empty) the filtered roster in the parent's STAGING directory.
 
     Into staging, before the parent's single ``os.replace``, so the parent never
     appears with a roster naming children that are not here. The roster is outside
@@ -1156,12 +1474,18 @@ def write_roster(staging: Path, roster: Mapping[str, Any] | None) -> None:
     digest the source committed on or the re-hash ``_verify_staging`` runs.
     """
     from local_operator.atomic_files import atomic_write_text
-    from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
+    from local_operator.session.roster_sidecar import (
+        SUBAGENT_ROSTER_SIDECAR,
+        SUBAGENT_ROSTER_VERSION,
+    )
 
     path = Path(staging) / SUBAGENT_ROSTER_SIDECAR
     if roster is None:
-        path.unlink(missing_ok=True)
-        return
+        if not path.exists():
+            return
+        # Every child it listed failed to land: an EMPTY roster says so. Rewriting
+        # rather than deleting keeps this module free of any removal of its own.
+        roster = {"version": SUBAGENT_ROSTER_VERSION, "jobs": [], "records": []}
     atomic_write_text(path, json.dumps(roster, sort_keys=True))
 
 
@@ -1225,3 +1549,18 @@ def roll_back_members(server: "RelayServer", staged: Mapping[str, Any]) -> None:
         if not staging.exists():
             continue
         mobility._roll_back_destination(server, child_id, staging)  # noqa: SLF001
+
+
+def sweep_staged_members(server: "RelayServer", parent_staging: Path) -> None:
+    """Drop the child copies a parent's ``ready.json`` lists, once the owner kept them all."""
+    from local_operator.network import mobility
+    from local_operator.network.types import MeshRefusal
+
+    try:
+        ready = json.loads((Path(parent_staging) / "ready.json").read_text(encoding="utf-8"))
+        members = ready.get(JOURNAL_MEMBERS_KEY) or {}
+        ids = [mobility._validated_session_id(child) for child in members]  # noqa: SLF001
+    except (OSError, ValueError, AttributeError, TypeError, MeshRefusal):
+        logger.warning("tree move: %s lists no readable members; nothing swept", parent_staging)
+        return
+    roll_back_members(server, dict.fromkeys(ids))

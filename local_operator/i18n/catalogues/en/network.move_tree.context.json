@@ -77,7 +77,7 @@
   "network.move_tree.not_adopted": {
     "role": "Peer session move receipt or refusal",
     "tone": "Plain and explicit",
-    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+    "note": "{sessions} are opaque session ids; {device} and {source} are device names; keep network/staging, lop and `lop network restart` verbatim."
   },
   "network.move_tree.member_too_large": {
     "role": "Peer session move receipt or refusal",
@@ -90,6 +90,36 @@
     "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
   },
   "network.move_tree.replica_conversation_only": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.left_unproven": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.unlisted": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Calm and plain; this is normal, not a warning",
+    "note": "Follows a line saying how many subagents move, or moved. \"Subagent list\" is the list the user sees in the conversation. \"Id\" is the session id."
+  },
+  "network.move_tree.roster_unreadable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.records_unreadable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.parent_conflict": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.tree_changed": {
     "role": "Peer session move receipt or refusal",
     "tone": "Plain and explicit",
     "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."

@@ -45,8 +45,10 @@ Scenarios:
 ``queue``   a child launched by the real ``task`` tool is inside a bash call: refused without
             ``--queue``; with it the move waits, the job is recorded completed, and a child
             that stays is named in the queue receipt.
-``lost-rollback``   B fails after staging every member and any rollback it sends is dropped:
-            A unlocks with no relay restart, and B removes its copies.
+``lost-rollback``   B fails after staging every member. ``lost once``: its first rollback
+            message is dropped (REQUIRED to have been sent). ``nothing sent``: B's relay is
+            killed before it sends any. A unlocks with no relay restart; B's copies go.
+``second-hop``   a tree that arrived on B moves again: back to A, and on to a third device C.
 ``role``    KNOWN-DEPENDENCY (reported, never sets the exit code): parent bound to a
             real team, children to a real role (``lop exec --team`` / ``--profile``);
             move, stop every session process, edit the role on A through the desktop
@@ -194,19 +196,27 @@ UNLOCK_WAIT = 90
 #: sends is lost. ``write_roster`` is the last tree step before ``ready.json``. The frame is
 #: dropped at the transport, so it is lost however the product decides to send it.
 LOST_ROLLBACK_SHIM = """
-import sys
+import os, signal, sys
 from local_operator.network import mobility as _mob, tree_move as _tree
 def _say(text):
     print("RIG-LOST " + text, file=sys.stderr, flush=True)
+_dropped = []
 def _write_roster(staging, roster):
     _say("failed staging=" + ",".join(sorted(p.name for p in staging.parent.iterdir())))
+    if VARIANT == "unsent":
+        os.kill(os.getpid(), signal.SIGKILL)
     raise OSError("rig: injected failure between staging and ready")
 _real_ask = _mob.LinkTransport.ask
 def _ask(self, frame, **kwargs):
-    if frame.get("phase") == "rollback":
+    if frame.get("phase") != "rollback":
+        return _real_ask(self, frame, **kwargs)
+    if not _dropped:
+        _dropped.append(1)
         _say("dropped rollback")
         raise _mob.Moved("unreachable", "rig: the rollback was lost")
-    return _real_ask(self, frame, **kwargs)
+    answer = _real_ask(self, frame, **kwargs)
+    _say("delivered rollback")
+    return answer
 _tree.write_roster, _mob.LinkTransport.ask = _write_roster, _ask
 _say("armed")
 """
@@ -304,6 +314,7 @@ class Device:
         self.relay_port = _free_loopback_port()
         self.relay_proc: subprocess.Popen[bytes] | None = None
         self.device_id = ""
+        self.network_id = ""
         #: Staging folders an EARLIER scenario left; reported there, not blamed on the next.
         self.old_residue: set[str] = set()
         # Built from nothing, never from os.environ: an agent shell exports the
@@ -385,7 +396,10 @@ class Device:
         self.relay_proc = self.spawn("relay", argv)
 
         def answering() -> bool:
-            require(self.relay_proc.poll() is None, f"[{self.name}] relay exited")
+            require(
+                self.relay_proc is not None and self.relay_proc.poll() is None,
+                f"[{self.name}] relay exited",
+            )
             status = self.lop("network", "status", "--json", ok=False)
             try:
                 return bool(json.loads(status.stdout).get("relay_answering"))
@@ -407,12 +421,17 @@ class Device:
 NODE_RIGHTS = ("broker_credential", "list", "move", "prompt", "steer", "view")
 
 
-def pair(a: Device, b: Device) -> str:
+def pair(a: Device, b: Device) -> None:
     """Real ceremony: init on A, invite, automated join on B, A confirms the code."""
     net = json.loads(a.lop("network", "init", "treelab", "--no-start", "--json").stdout)
     a.device_id = net["device_id"]
-    network_id = str(net.get("network_id") or net.get("network") or "treelab")
+    a.network_id = str(net.get("network_id") or net.get("network") or "treelab")
     a.start_relay()
+    add_device(a, b)
+
+
+def add_device(a: Device, b: Device) -> None:
+    """Invite ``b`` into A's network, confirm the code, and give it exactly NODE_RIGHTS."""
     # ``drive`` like a real node; its row on A is then narrowed/widened to exactly
     # NODE_RIGHTS below. (A forward move needs no right on B, so B grants nothing.)
     invite = json.loads(
@@ -429,7 +448,7 @@ def pair(a: Device, b: Device) -> str:
             f"127.0.0.1:{a.relay_port}",
             "--automated",
             "--name",
-            "device-b",
+            f"device-{b.name.lower()}",
             "--json",
         ],
     )
@@ -455,29 +474,38 @@ def pair(a: Device, b: Device) -> str:
     finally:
         _reap(join)
     b.device_id = json.loads(b.lop("network", "identity", "show", "--json").stdout)["device_id"]
+    b.network_id = a.network_id
     b.start_relay()
+    grant_node_rights(a, b)
+    until("the inviter sees the new peer", lambda: sees(a, b))
+    print(f"MESH paired: {a.name}={a.device_id} {b.name}={b.device_id} network={a.network_id}")
+
+
+def sees(dev: Device, peer: Device) -> bool:
+    return peer.device_id in dev.lop("network", "peers", "--json", ok=False).stdout
+
+
+def grant_node_rights(a: Device, b: Device) -> None:
+    """Set ``b``'s row on ``a`` to exactly NODE_RIGHTS: what a pull FROM ``a`` needs."""
     # Every pull frame is authorised on the SOURCE against the destination's member
     # row, so B's row on A is set to EXACTLY the rights a real node holds there. If
     # the tree move needs anything else, the move refuses and that is a finding.
     row = json.loads(
-        a.lop("network", "member", "grant", network_id, b.device_id, *NODE_RIGHTS, "--json").stdout
+        a.lop(
+            "network", "member", "grant", a.network_id, b.device_id, *NODE_RIGHTS, "--json"
+        ).stdout
     )
     extra = sorted(set(row.get("capabilities") or []) - set(NODE_RIGHTS))
     if extra:
         row = json.loads(
-            a.lop("network", "member", "revoke", network_id, b.device_id, *extra, "--json").stdout
+            a.lop("network", "member", "revoke", a.network_id, b.device_id, *extra, "--json").stdout
         )
     held = sorted(row.get("capabilities") or [])
-    require(held == sorted(NODE_RIGHTS), f"B's row on A is {held}, wanted {sorted(NODE_RIGHTS)}")
-    print(f"B's rights on A: {held} (revoked from drive: {extra})")
-
-    def linked() -> bool:
-        peers = a.lop("network", "peers", "--json", ok=False).stdout
-        return b.device_id in peers
-
-    until("A sees B as a peer", linked)
-    print(f"MESH paired: A={a.device_id} B={b.device_id} network={network_id}")
-    return network_id
+    require(
+        held == sorted(NODE_RIGHTS),
+        f"{b.name}'s row on {a.name} is {held}, wanted {sorted(NODE_RIGHTS)}",
+    )
+    print(f"{b.name}'s rights on {a.name}: {held} (revoked: {extra})")
 
 
 # ----------------------------------------------------------------------------- seeding
@@ -1029,6 +1057,16 @@ def scenario_move(a: Device, b: Device, args: argparse.Namespace) -> None:
         "seeded tree does not restore through comms on A (rig bug)",
     )
 
+    # The shape a naive parent check would refuse: the ROOT's roster lists the grandchild,
+    # whose own record names its lead.
+    nested, lead = tree["children"]["nested"]["id"], tree["children"]["lead"]["id"]
+    listed = {Path(r["session_dir"]).name for r in roster_of(a, tree["parent"])["records"]}
+    named = json.loads((a.sessions / nested / "origin.json").read_text())["parent"]
+    print(
+        f"  root roster lists nested={nested in listed}; its own record names lead={named == lead}"
+    )
+    require(nested in listed and named == lead, "the nested child is not seeded as real ones are")
+
     preview = move(a, b, tree["parent"], "--dry-run")
     summarize("preview (--dry-run)", preview)
     require(preview.get("ok"), f"preview refused: {preview.get('code')}: {preview.get('message')}")
@@ -1063,6 +1101,19 @@ def scenario_move(a: Device, b: Device, args: argparse.Namespace) -> None:
     )
     require(not hub_b["peek"]["error"], f"hub peek on B failed: {hub_b['peek']['error']}")
     hub_resume_on(b, tree, "nested")
+
+
+def each_half(halves: dict[str, Callable[[], None]]) -> None:
+    """Run independent halves of a case; one failing never hides the other's result."""
+    failures = []
+    for name, half in halves.items():
+        try:
+            half()
+            print(f"  {name}: PASS")
+        except RigError as err:
+            print(f"  {name}: FAIL {err}")
+            failures.append(f"{name}: {str(err).splitlines()[0]}")
+    require(not failures, "; ".join(failures))
 
 
 def compare_tree(tree: dict[str, Any], before: dict[str, Any], after: dict[str, Any]) -> None:
@@ -1228,15 +1279,12 @@ def imposter_without_parent(a: Device, b: Device) -> None:
 
 def scenario_imposter(a: Device, b: Device, args: argparse.Namespace) -> None:
     """The roster names a session that is not provably this parent's child."""
-    failures = []
-    for half in (imposter_of_another_parent, imposter_without_parent):
-        try:
-            half(a, b)
-            print(f"  {half.__name__}: PASS")
-        except RigError as err:
-            print(f"  {half.__name__}: FAIL {err}")
-            failures.append(f"{half.__name__}: {str(err).splitlines()[0]}")
-    require(not failures, "; ".join(failures))
+    each_half(
+        {
+            "another parent's child": lambda: imposter_of_another_parent(a, b),
+            "no parent record": lambda: imposter_without_parent(a, b),
+        }
+    )
 
 
 def scenario_damaged_roster(a: Device, b: Device, args: argparse.Namespace) -> None:
@@ -1377,11 +1425,30 @@ def scenario_queue(a: Device, b: Device, args: argparse.Namespace) -> None:
     require(not answered(a, child, token), "the turn ended before the refusal: rig too slow")
     require(not present(b, [parent, child]), "B gained a member during the refusal")
 
-    queued = move(a, b, parent, "--yes", "--no-engage-on-arrival", "--queue")
-    summarize("receipt (--queue)", queued)
-    require(queued.get("ok"), f"--queue refused: {queued.get('code')}: {queued.get('message')}")
+    child_named = child in json.dumps(refused)
+    print(f"  the refusal names the running child: {child_named}")
+    preview = move(a, b, parent, "--dry-run")
+    left = [r.get("session_id") for r in (preview.get("subagents") or {}).get("left") or []]
+    print(f"  preview subagents.left={left}")
+    require(left == [stays], f"the preview's subagents.left is {left}, wanted [{stays}]")
+    # Text mode: the person at the terminal has to read who stays BEFORE the tree goes.
+    queued = a.lop(
+        "sessions",
+        "move",
+        parent,
+        "--to",
+        b.device_id,
+        "--no-engage-on-arrival",
+        "--queue",
+        "--confirm-working-set",
+        preview["working_set"]["scope_digest"],
+        ok=False,
+    )
     still_here = present(a, [parent, child]) == [parent, child]
-    named_first = stays in json.dumps(queued)
+    said = queued.stdout + queued.stderr
+    print("  --queue says:\n" + textwrap.indent(said.strip()[:1200], "    | "))
+    require(queued.returncode == 0, f"--queue refused (exit {queued.returncode})")
+    named_first = stays in said
     print(f"  at the queue receipt: tree still on A={still_here}, names {stays}={named_first}")
     require(still_here, "the tree left A before the child's turn ended")
     until(
@@ -1408,29 +1475,31 @@ print(json.dumps({s: bool(handoff_in_flight(root, s)) for s in json.loads(sys.ar
 """
 
 
-def scenario_lost_rollback(a: Device, b: Device, args: argparse.Namespace) -> None:
-    """B fails with the whole tree staged and A never hears the rollback."""
-    tree = seed_wide_tree(a, "lr", 2, 2)
+def lost_rollback(a: Device, b: Device, variant: str) -> None:
+    """``once``: B's first rollback message is lost. ``unsent``: B dies before sending any."""
+    tree = seed_wide_tree(a, f"l{variant[0]}", 2, 2)
     before = digests(a, tree["members"])
-    b.start_relay(LOST_ROLLBACK_SHIM)
-    relay_pid = a.relay_proc.pid if a.relay_proc else 0
+    b.start_relay(f"VARIANT = {variant!r}\n" + LOST_ROLLBACK_SHIM)
+    log_path = b.root / "relay.log"
+    skip = len(log_path.read_text(errors="replace").splitlines()) if log_path.is_file() else 0
+    relay = a.relay_proc
+    require(relay is not None, "A has no relay (rig bug)")
+
+    def shim_log() -> list[str]:
+        lines = log_path.read_text(errors="replace").splitlines()
+        # The relay log is appended to, so an earlier variant's lines are skipped.
+        return [ln for ln in lines[min(skip, len(lines)) :] if "RIG-LOST" in ln]
+
     try:
         receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
-        summarize("receipt (failed after staging, rollback dropped)", receipt)
-
-        def shim_log() -> list[str]:
-            lines = (b.root / "relay.log").read_text(errors="replace").splitlines()
-            return [ln for ln in lines if "RIG-LOST" in ln]
-
-        log = shim_log()
-        print("  " + "\n  ".join(log))
-        fired = [ln for ln in log if "RIG-LOST failed" in ln]
+        summarize("receipt (failed after staging)", receipt)
+        fired = [ln for ln in shim_log() if "RIG-LOST failed" in ln]
         require(fired, "the fault between staging and ready never fired")
         missing = [s for s in tree["members"] if s not in fired[-1]]
         require(not missing, f"the fault fired before {missing} was staged")
 
-        # B's relay must stay up here: closing the link is what makes A release a move
-        # today, so restarting B first would hide exactly the bug this case looks for.
+        # ``once`` keeps B's relay up: closing the link also makes A release a move, so a
+        # restart here would hide the bug. ``unsent`` leaves B down until A has unlocked.
         def unlocked() -> bool:
             return not any(a.py(HANDOFF, json.dumps(tree["members"])).values())
 
@@ -1438,21 +1507,94 @@ def scenario_lost_rollback(a: Device, b: Device, args: argparse.Namespace) -> No
         with contextlib.suppress(RigError):
             until("A unlocks", unlocked, timeout=UNLOCK_WAIT)
         free, took = unlocked(), time.monotonic() - started
-        residue, landed = staging_residue(b), present(b, tree["members"])
-        print(f"  after {took:.0f}s: A unlocked={free} B staging={residue} B sessions={landed}")
         dropped = sum("RIG-LOST dropped" in ln for ln in shim_log())
-        print(f"  rollback messages dropped: {dropped}")
+        delivered = sum("RIG-LOST delivered" in ln for ln in shim_log())
+        if variant == "unsent":
+            require(b.relay_proc is not None and b.relay_proc.poll() is not None, "B is alive")
+            print(f"  B's relay died with staging={staging_residue(b)}; restarting it")
+            b.start_relay()
+            with contextlib.suppress(RigError):
+                until("B sweeps", lambda: not staging_residue(b), timeout=UNLOCK_WAIT)
+        residue, landed = staging_residue(b), present(b, tree["members"])
+        print(
+            f"  A unlocked={free} after {took:.1f}s; rollback messages dropped={dropped} "
+            f"delivered={delivered}; B staging={residue} B sessions={landed}"
+        )
+        if variant == "once":
+            # Without this the case proves nothing about a LOST message.
+            require(dropped >= 1, "B never sent a rollback, so none was lost")
+        else:
+            require(not dropped and not delivered, "B sent a rollback before it died")
         after = digests(a, tree["members"])
         same = all(after[s] and after[s]["raw"] == before[s]["raw"] for s in tree["members"])
         require(not receipt.get("ok"), "the move reported success")
         require(same, "A changed after the failed move")
         require(free, f"A is still locked {UNLOCK_WAIT}s after the failed move")
         require(not residue and not landed, f"B kept copies: staging={residue} {landed}")
-        require(bool(a.relay_proc) and a.relay_proc.pid == relay_pid, "A's relay was restarted")
-        require(a.relay_proc is not None and a.relay_proc.poll() is None, "A's relay died")
+        require(a.relay_proc is relay and relay.poll() is None, "A's relay died or was restarted")
         open_by_id(a, tree["parent"])
     finally:
         b.start_relay()
+
+
+def scenario_lost_rollback(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """B fails with the whole tree staged and A does not hear about it."""
+    each_half(
+        {
+            "lost once": lambda: lost_rollback(a, b, "once"),
+            "nothing sent": lambda: lost_rollback(a, b, "unsent"),
+        }
+    )
+
+
+def hop(src: Device, dst: Device, tree: dict[str, Any]) -> None:
+    """One forward move issued on ``src``: every member lands, equal, and leaves ``src``."""
+    before = digests(src, tree["members"])
+    receipt = move(src, dst, tree["parent"], "--yes", "--no-engage-on-arrival")
+    summarize(f"receipt {src.name} -> {dst.name}", receipt)
+    require(
+        receipt.get("ok"),
+        f"{src.name} -> {dst.name} FAILED: {receipt.get('code')}: {receipt.get('message')}",
+    )
+    require(not present(src, tree["members"]), f"{src.name} still holds a member")
+    compare_tree(tree, before, digests(dst, tree["members"]))
+    require(not staging_residue(dst), f"{dst.name} staging residue: {staging_residue(dst)}")
+
+
+def use_after_hops(dev: Device, tree: dict[str, Any], child: str) -> None:
+    hub = hub_on(dev, tree, child)
+    print(f"  hub on {dev.name}: {len(hub['list'])} rows, peek {child}: {hub['peek']}")
+    require(not hub["peek"]["error"], f"hub peek failed: {hub['peek']['error']}")
+    stale = [d for d in hub["session_dirs"] if not str(d).startswith(str(dev.sessions))]
+    require(not stale, f"roster still points at another device: {stale}")
+    hub_resume_on(dev, tree, child)
+
+
+def scenario_second_hop(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """A tree that arrived is a tree that can leave: back to A, and on to a third device."""
+
+    def back() -> None:
+        tree = seed_tree(a, "hb", 1)
+        hop(a, b, tree)
+        hop(b, a, tree)
+        use_after_hops(a, tree, "nested")
+
+    def onward() -> None:
+        c = Device(a.root.parent, "C", a.env[OWNER_ENV])
+        try:
+            add_device(a, c)
+            until("B sees C", lambda: sees(b, c))
+            grant_node_rights(b, c)
+            # A short roster, so the unlisted children's OWN records must survive hop one.
+            tree = seed_wide_tree(a, "hc", 4, 2)
+            hop(a, b, tree)
+            hop(b, c, tree)
+            use_after_hops(c, tree, "c00")
+        finally:
+            c.stop_relay()
+
+    grant_node_rights(b, a)
+    each_half({"A-B-A": back, "A-B-C": onward})
 
 
 def scenario_fault(a: Device, b: Device, args: argparse.Namespace) -> None:
@@ -1507,7 +1649,10 @@ def scenario_running(a: Device, b: Device, args: argparse.Namespace) -> None:
         # holder with no runtime record, which is what this helper process is.
         code, said = receipt.get("code"), str(receipt.get("message"))
         require(code in ("busy", "viewed_elsewhere"), f"unexpected refusal code {code!r}")
-        require(child in said and "running" in said, f"refusal does not name the child: {said}")
+        require(
+            child in said and "could not be paused" in said,
+            f"refusal does not name the child: {said}",
+        )
         require(digest_table(tree, before, digests(a, tree["members"]), "A"), "A changed")
         require(not present(b, tree["members"]), "B gained member dirs")
     finally:
@@ -1684,6 +1829,7 @@ SCENARIOS = {
     "live-hub": scenario_live_hub,
     "queue": scenario_queue,
     "lost-rollback": scenario_lost_rollback,
+    "second-hop": scenario_second_hop,
     "fault": scenario_fault,
     "running": scenario_running,
     "old": scenario_old,
@@ -1692,7 +1838,7 @@ SCENARIOS = {
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--only", default=",".join(SCENARIOS))
     parser.add_argument("--big-mb", type=int, default=50)
     parser.add_argument("--keep-scratch", action="store_true")

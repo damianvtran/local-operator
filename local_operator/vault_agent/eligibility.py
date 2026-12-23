@@ -814,6 +814,18 @@ class Observation:
     tenant_name: str | None = None
 
 
+def is_failed_first_check(cache: Mapping[str, Any] | None) -> bool:
+    """The whole record is "a status check failed": what an outage leaves with no device.
+
+    A later good check doesn't rewrite it without a device, so it can stay for good.
+    """
+    return (
+        cache is not None
+        and cache.keys() == {"schema", "last_error_at"}
+        and type(cache["last_error_at"]) in (int, float)
+    )
+
+
 def is_unbound_closed_cache(cache: Mapping[str, Any] | None) -> bool:
     """Only this legacy first-run shape can be refreshed without a device."""
     return bool(

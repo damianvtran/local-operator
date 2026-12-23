@@ -27,17 +27,21 @@ def left_missing_transcript(*, count: int | float, device: str, sessions: str) -
     )
 
 
-def left_not_owned(*, count: int | float, device: str, sessions: str) -> Msg:
-    return Msg(
-        "network.move_tree.left_not_owned",
-        {"count": count, "device": device, "sessions": sessions},
-    )
+def left_not_owned(*, count: int | float, sessions: str) -> Msg:
+    return Msg("network.move_tree.left_not_owned", {"count": count, "sessions": sessions})
 
 
 def left_too_large(*, count: int | float, device: str, limit: str, sessions: str) -> Msg:
     return Msg(
         "network.move_tree.left_too_large",
         {"count": count, "device": device, "limit": limit, "sessions": sessions},
+    )
+
+
+def left_unproven(*, count: int | float, device: str, sessions: str) -> Msg:
+    return Msg(
+        "network.move_tree.left_unproven",
+        {"count": count, "device": device, "sessions": sessions},
     )
 
 
@@ -65,11 +69,19 @@ def missing_map() -> Msg:
     return Msg("network.move_tree.missing_map", {})
 
 
-def not_adopted(*, count: int | float, device: str, sessions: str) -> Msg:
+def not_adopted(*, count: int | float, device: str, source: str, sessions: str) -> Msg:
     return Msg(
         "network.move_tree.not_adopted",
-        {"count": count, "device": device, "sessions": sessions},
+        {"count": count, "device": device, "source": source, "sessions": sessions},
     )
+
+
+def parent_conflict(*, session: str) -> Msg:
+    return Msg("network.move_tree.parent_conflict", {"session": session})
+
+
+def records_unreadable() -> Msg:
+    return Msg("network.move_tree.records_unreadable", {})
 
 
 def refused_destination_too_old(*, device: str, count: int | float) -> Msg:
@@ -88,12 +100,24 @@ def replica_conversation_only() -> Msg:
     return Msg("network.move_tree.replica_conversation_only", {})
 
 
+def roster_unreadable(*, session: str) -> Msg:
+    return Msg("network.move_tree.roster_unreadable", {"session": session})
+
+
 def travelled(*, count: int | float, device: str) -> Msg:
     return Msg("network.move_tree.travelled", {"count": count, "device": device})
 
 
+def tree_changed() -> Msg:
+    return Msg("network.move_tree.tree_changed", {})
+
+
 def unknown_member(*, session: str) -> Msg:
     return Msg("network.move_tree.unknown_member", {"session": session})
+
+
+def unlisted(*, count: int | float) -> Msg:
+    return Msg("network.move_tree.unlisted", {"count": count})
 
 
 def will_travel(*, count: int | float, device: str) -> Msg:
