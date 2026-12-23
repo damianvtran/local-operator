@@ -986,6 +986,19 @@ _W3_3_KUBECTL_METADATA = [
     ),
     "kubectl get secret db -o jsonpath='{.metadata.labels[*]}' | sed 's/a/b/'",
     "kubectl get secret db -o jsonpath='{.metadata.labels..data}' | sed 's/a/b/'",
+    # A key-listing idiom is allowed for KEY names only: printing the bound value
+    # variable, printing a variable outside the range, or binding one name twice
+    # stays blocked as secret-bearing.
+    (
+        "kubectl get secret db -o go-template="
+        "'{{range $k, $v := .data}}{{$v}}{{\"\\n\"}}{{end}}' | sed 's/a/b/'"
+    ),
+    (
+        "kubectl get secret db -o go-template="
+        "'{{range $k, $k := .data}}{{$k}}{{\"\\n\"}}{{end}}' | sed 's/a/b/'"
+    ),
+    "kubectl get secret db -o go-template='{{range $k := .data}}{{end}}{{$k}}' | sed 's/a/b/'",
+    "kubectl get secret db -o go-template='{{$k := .data}}{{$k}}' | sed 's/a/b/'",
 ]
 
 
@@ -1047,6 +1060,16 @@ def test_w3_bypass_vectors_blocked(command: str) -> None:
         (
             "kubectl get secret db -o go-template="
             "'{{printf \"%s %s\" .metadata.namespace .metadata.uid}}' | sed 's/a/b/'"
+        ),
+        # Key-name-only Go-template iteration over `.data` — the go-template
+        # spelling of the prescribed `-o jsonpath='{.data}' | jq 'keys'` route.
+        (
+            "kubectl get secret db -o go-template="
+            "'{{range $k, $_ := .data}}{{$k}}{{\"\\n\"}}{{end}}' | grep -i firebase | head -20"
+        ),
+        (
+            "kubectl get secret db -o go-template="
+            "'{{range $k := .data}}{{$k}}{{\"\\n\"}}{{end}}' | grep -i QA | head -20"
         ),
         "kubectl get secret db -o custom-columns=NS:.metadata.namespace,UID:{.metadata.uid}",
     ],
