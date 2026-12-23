@@ -47,7 +47,8 @@ Scenarios:
             that stays is named in the queue receipt.
 ``lost-rollback``   B fails after staging every member. ``lost once``: its first rollback
             message is dropped (REQUIRED to have been sent). ``nothing sent``: B's relay is
-            killed before it sends any. A unlocks with no relay restart; B's copies go.
+            killed before it sends any; its leftovers must go by the 7-day sweep, and a
+            retry over them must work. A unlocks with no relay restart in both.
 ``second-hop``   a tree that arrived on B moves again: back to A, and on to a third device C.
 ``role``    KNOWN-DEPENDENCY (reported, never sets the exit code): parent bound to a
             real team, children to a real role (``lop exec --team`` / ``--profile``);
@@ -421,11 +422,11 @@ class Device:
 NODE_RIGHTS = ("broker_credential", "list", "move", "prompt", "steer", "view")
 
 
-def pair(a: Device, b: Device) -> None:
+def pair(a: Device, b: Device, name: str = "treelab") -> None:
     """Real ceremony: init on A, invite, automated join on B, A confirms the code."""
-    net = json.loads(a.lop("network", "init", "treelab", "--no-start", "--json").stdout)
+    net = json.loads(a.lop("network", "init", name, "--no-start", "--json").stdout)
     a.device_id = net["device_id"]
-    a.network_id = str(net.get("network_id") or net.get("network") or "treelab")
+    a.network_id = str(net.get("network_id") or net.get("network") or name)
     a.start_relay()
     add_device(a, b)
 
@@ -435,7 +436,16 @@ def add_device(a: Device, b: Device) -> None:
     # ``drive`` like a real node; its row on A is then narrowed/widened to exactly
     # NODE_RIGHTS below. (A forward move needs no right on B, so B grants nothing.)
     invite = json.loads(
-        a.lop("network", "invite", "--role", "drive", "--no-credential-offers", "--json").stdout
+        a.lop(
+            "network",
+            "invite",
+            "--network",
+            a.network_id,
+            "--role",
+            "drive",
+            "--no-credential-offers",
+            "--json",
+        ).stdout
     )
     join = b.spawn(
         "join",
@@ -1479,66 +1489,93 @@ def lost_rollback(a: Device, b: Device, variant: str) -> None:
     """``once``: B's first rollback message is lost. ``unsent``: B dies before sending any."""
     tree = seed_wide_tree(a, f"l{variant[0]}", 2, 2)
     before = digests(a, tree["members"])
-    b.start_relay(f"VARIANT = {variant!r}\n" + LOST_ROLLBACK_SHIM)
     log_path = b.root / "relay.log"
-    skip = len(log_path.read_text(errors="replace").splitlines()) if log_path.is_file() else 0
+    # The relay log is appended to: read only what this variant writes.
+    skip = len(log_path.read_text(errors="replace")) if log_path.is_file() else 0
+    b.start_relay(f"VARIANT = {variant!r}\n" + LOST_ROLLBACK_SHIM)
     relay = a.relay_proc
     require(relay is not None, "A has no relay (rig bug)")
 
     def shim_log() -> list[str]:
-        lines = log_path.read_text(errors="replace").splitlines()
-        # The relay log is appended to, so an earlier variant's lines are skipped.
-        return [ln for ln in lines[min(skip, len(lines)) :] if "RIG-LOST" in ln]
+        text = log_path.read_text(errors="replace")[skip:]
+        return [ln for ln in text.splitlines() if "RIG-LOST" in ln]
+
+    def unlocked() -> bool:
+        return not any(a.py(HANDOFF, json.dumps(tree["members"])).values())
 
     try:
+        asked = time.monotonic()
         receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
-        summarize("receipt (failed after staging)", receipt)
+        summarize(f"receipt after {time.monotonic() - asked:.0f}s", receipt)
         fired = [ln for ln in shim_log() if "RIG-LOST failed" in ln]
         require(fired, "the fault between staging and ready never fired")
         missing = [s for s in tree["members"] if s not in fired[-1]]
         require(not missing, f"the fault fired before {missing} was staged")
-
-        # ``once`` keeps B's relay up: closing the link also makes A release a move, so a
-        # restart here would hide the bug. ``unsent`` leaves B down until A has unlocked.
-        def unlocked() -> bool:
-            return not any(a.py(HANDOFF, json.dumps(tree["members"])).values())
-
+        # B is NOT restarted before this: for ``once`` that would close the link, which
+        # unlocks A by itself; for ``unsent`` A has to unlock while B is still down.
         started = time.monotonic()
         with contextlib.suppress(RigError):
             until("A unlocks", unlocked, timeout=UNLOCK_WAIT)
         free, took = unlocked(), time.monotonic() - started
         dropped = sum("RIG-LOST dropped" in ln for ln in shim_log())
         delivered = sum("RIG-LOST delivered" in ln for ln in shim_log())
-        if variant == "unsent":
-            require(b.relay_proc is not None and b.relay_proc.poll() is not None, "B is alive")
-            print(f"  B's relay died with staging={staging_residue(b)}; restarting it")
-            b.start_relay()
-            with contextlib.suppress(RigError):
-                until("B sweeps", lambda: not staging_residue(b), timeout=UNLOCK_WAIT)
-        residue, landed = staging_residue(b), present(b, tree["members"])
         print(
-            f"  A unlocked={free} after {took:.1f}s; rollback messages dropped={dropped} "
-            f"delivered={delivered}; B staging={residue} B sessions={landed}"
+            f"  A unlocked={free} {took:.1f}s after the receipt; "
+            f"rollback messages dropped={dropped} delivered={delivered}"
         )
-        if variant == "once":
-            # Without this the case proves nothing about a LOST message.
-            require(dropped >= 1, "B never sent a rollback, so none was lost")
-        else:
-            require(not dropped and not delivered, "B sent a rollback before it died")
         after = digests(a, tree["members"])
         same = all(after[s] and after[s]["raw"] == before[s]["raw"] for s in tree["members"])
         require(not receipt.get("ok"), "the move reported success")
         require(same, "A changed after the failed move")
         require(free, f"A is still locked {UNLOCK_WAIT}s after the failed move")
-        require(not residue and not landed, f"B kept copies: staging={residue} {landed}")
         require(a.relay_proc is relay and relay.poll() is None, "A's relay died or was restarted")
-        open_by_id(a, tree["parent"])
+        require(not present(b, tree["members"]), "B opened a copy of an unfinished move")
+        if variant == "once":
+            require(dropped >= 1, "B never sent a rollback, so none was lost")
+            require(not staging_residue(b), f"B kept copies: {staging_residue(b)}")
+            open_by_id(a, tree["parent"])
+        else:
+            require(not dropped and not delivered, "B sent a rollback before it died")
+            require(b.relay_proc is not None and b.relay_proc.poll() is not None, "B did not die")
+            crash_leftovers(a, b, tree, before)
     finally:
         b.start_relay()
 
 
+def crash_leftovers(a: Device, b: Device, tree: dict[str, Any], before: dict[str, Any]) -> None:
+    """What B's killed relay left in staging: abandoned, and then retried.
+
+    Nothing removes it at once, and that is the product's rule for any copy without a
+    journal entry: ``mobility.sweep_staging`` drops it at 7 days. So the leftovers are
+    aged past that and B restarted; then put back as they were and the move retried.
+    """
+    staging, stash = b.config / "network" / "staging", b.root / "stash"
+    print(f"  B died with staging={staging_residue(b)}")
+    shutil.copytree(staging, stash)
+    old = time.time() - 8 * 86400
+    for path in [*staging.rglob("*"), *staging.iterdir()]:
+        os.utime(path, (old, old))
+    b.start_relay()
+    with contextlib.suppress(RigError):
+        until("B sweeps the aged copies", lambda: not staging_residue(b), timeout=15)
+    kept = staging_residue(b)
+    print(f"  8 days on, after B's restart: staging={kept}")
+    b.stop_relay()
+    shutil.rmtree(staging)
+    stash.rename(staging)
+    b.start_relay()
+    until("A sees B again", lambda: sees(a, b))
+    retry = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
+    summarize("retry over the leftovers", retry)
+    require(retry.get("ok"), f"RETRY FAILED: {retry.get('code')}: {retry.get('message')}")
+    compare_tree(tree, before, digests(b, tree["members"]))
+    require(not present(a, tree["members"]), "A still holds a member after the retry")
+    require(not staging_residue(b), f"the retry left {staging_residue(b)} in staging")
+    require(not kept, f"abandoned copies are never swept: {kept}")
+
+
 def scenario_lost_rollback(a: Device, b: Device, args: argparse.Namespace) -> None:
-    """B fails with the whole tree staged and A does not hear about it."""
+    """B fails with the whole tree staged and A does not hear the rollback."""
     each_half(
         {
             "lost once": lambda: lost_rollback(a, b, "once"),
@@ -1582,9 +1619,9 @@ def scenario_second_hop(a: Device, b: Device, args: argparse.Namespace) -> None:
     def onward() -> None:
         c = Device(a.root.parent, "C", a.env[OWNER_ENV])
         try:
-            add_device(a, c)
-            until("B sees C", lambda: sees(b, c))
-            grant_node_rights(b, c)
+            # B hosts this pairing: rights are held per device, and only an admin of the
+            # network may grant them, so A cannot let C take sessions from B.
+            pair(b, c, "hoplab")
             # A short roster, so the unlisted children's OWN records must survive hop one.
             tree = seed_wide_tree(a, "hc", 4, 2)
             hop(a, b, tree)
@@ -1593,7 +1630,6 @@ def scenario_second_hop(a: Device, b: Device, args: argparse.Namespace) -> None:
         finally:
             c.stop_relay()
 
-    grant_node_rights(b, a)
     each_half({"A-B-A": back, "A-B-C": onward})
 
 
