@@ -35,7 +35,7 @@ Scenarios:
             and a ledger receipt in the parent dir), moved for real; digests compared.
 ``short-roster``   68 direct children, 3 in the roster: all move with equal digests, the
             other 65 are ids in the JSON ``subagents.unlisted`` and ONE count line in the
-            text preview and receipt; one of them opens by id through a real runtime on B.
+            text preview and receipt; one of them opens by id (``lop exec --resume``) on B.
 ``imposter``   the roster names another session: one whose records name a different parent
             (refused, nothing changes, named), one with no parent record (stays, named).
 ``damaged-roster``   an unparseable roster: refused, nothing changes.
@@ -50,6 +50,15 @@ Scenarios:
             killed before it sends any; its leftovers must go by the 7-day sweep, and a
             retry over them must work. A unlocks with no relay restart in both.
 ``second-hop``   a tree that arrived on B moves again: back to A, and on to a third device C.
+``nested-resumed``   the root resumes a grandchild (real ``hub`` tool) after its lead
+            settled, then the tree moves.
+``lead-gone``   ``lop sessions cleanup`` removes the settled lead; the nested child still
+            moves, whether or not the root's roster lists it.
+``round-trip``   such a tree goes A -> B -> A and every remaining member opens by id; also
+            with a lead that stayed on A because B already had a session with its id.
+``torn-registry``   one broken line in the lineage registry: a tree is refused before
+            anything changes, naming the file and line; deleting that line lets the same
+            move through. A childless session moves while the line is still there.
 ``role``    KNOWN-DEPENDENCY (reported, never sets the exit code): parent bound to a
             real team, children to a real role (``lop exec --team`` / ``--profile``);
             move, stop every session process, edit the role on A through the desktop
@@ -637,7 +646,7 @@ print(json.dumps({"roster": str(path), "records": len(back["records"])}))
 """
 
 
-def seed_tree(dev: Device, tag: str, big_mb: int) -> dict[str, Any]:
+def seed_tree(dev: Device, tag: str, big_mb: int, nested_in_roster: bool = True) -> dict[str, Any]:
     parent = exec_session(dev, f"[{tag}] parent: coordinate the work")
     ids = {k: exec_session(dev, f"[{tag}] {k} child") for k in ("big", "lead", "nested", "plain")}
     jobs = {k: f"job-{tag}-{k}" for k in ids}
@@ -670,6 +679,7 @@ def seed_tree(dev: Device, tag: str, big_mb: int) -> dict[str, Any]:
             "big_mb": 0,
             "launched_by": ids["lead"],
             "parent_job": jobs["lead"],
+            "in_roster": nested_in_roster,
         },
         {
             "key": "plain",
@@ -1208,22 +1218,16 @@ def answered(dev: Device, sid: str, text: str) -> bool:
 
 
 def open_by_id(dev: Device, sid: str) -> None:
-    """Open ``sid`` by its session id and get an answer from the runtime it starts."""
+    """Open ``sid`` with ``lop exec --resume`` and get an answer from a real turn.
+
+    Not the desktop message route: that one lists conversations only and answers 404 for
+    any subagent's id, moved or not.
+    """
     text = f"rig open {uuid4().hex[:8]}"
-    with desktop_server(dev) as (port, token):
-        status, body = http(
-            port,
-            token,
-            f"/v1/desktop/sessions/{sid}/messages",
-            {"request_id": str(uuid4()), "text": text},
-        )
-        require(status == 200, f"{sid} does not open on {dev.name}: HTTP {status} {body}")
-        until(f"{sid} answers on {dev.name}", lambda: answered(dev, sid, text))
-        rows = json.loads(dev.lop("sessions", "--json", ok=False).stdout or "[]")
-        rows = rows.get("sessions", []) if isinstance(rows, dict) else rows
-        live = [r for r in rows if r.get("session_id") == sid and r.get("pid")]
-    print(f"  {sid} opened by id on {dev.name}: answered, runtime pid={live and live[0]['pid']}")
-    require(live, f"{sid} answered but no runtime is registered for it")
+    run = dev.lop("exec", "--resume", sid, text, ok=False)
+    require(run.returncode == 0, f"{sid} does not open on {dev.name}: {_tail(run.stderr)}")
+    require(answered(dev, sid, text), f"{sid} opened on {dev.name} but did not answer")
+    print(f"  {sid} opened by id on {dev.name} and answered")
 
 
 def one_count_line(label: str, text: str, count: int) -> None:
@@ -1633,6 +1637,145 @@ def scenario_second_hop(a: Device, b: Device, args: argparse.Namespace) -> None:
     each_half({"A-B-A": back, "A-B-C": onward})
 
 
+def scenario_nested_resumed(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """The root itself resumes a grandchild whose lead has settled; then the tree moves."""
+    tree = seed_tree(a, "nr", 1)
+    nested, token = tree["children"]["nested"], f"RESUMED-{uuid4().hex[:8]}"
+    ask = {"op": "resume", "to": [nested["job_id"]], "message": f"go on [[rig-say:{token}]]"}
+    prompt = scripted(("hub", ask), ("wait", {"job_id": nested["job_id"], "wait_ms": 60_000}))
+    run = a.lop(
+        "exec", "--yolo", "--resume", tree["parent"], prompt, extra_env=scripted_env(a), ok=False
+    )
+    require(run.returncode == 0, f"the root did not run: {_tail(run.stderr)}")
+    require(answered(a, nested["id"], token), "the nested child did not run again (rig bug)")
+    marker = json.loads((a.sessions / nested["id"] / "origin.json").read_text())
+    names = {tree["parent"]: "root", tree["children"]["lead"]["id"]: "lead"}
+    print(f"  after the resume its origin.json names the {names.get(marker.get('parent'))}")
+    hop(a, b, tree)
+    open_by_id(b, nested["id"])
+
+
+def without_lead(tree: dict[str, Any]) -> dict[str, Any]:
+    lead = tree["children"]["lead"]["id"]
+    return {
+        **tree,
+        "members": [s for s in tree["members"] if s != lead],
+        "children": {k: c for k, c in tree["children"].items() if k != "lead"},
+    }
+
+
+def lead_gone(dev: Device, tag: str, *, nested_in_roster: bool) -> dict[str, Any]:
+    """A tree whose settled lead was removed by the REAL retention pass."""
+    tree = seed_tree(dev, tag, 1, nested_in_roster)
+    lead, rest = tree["children"]["lead"]["id"], without_lead(tree)
+    old = time.time() - 3 * 86400
+    for path in [*(dev.sessions / lead).rglob("*"), dev.sessions / lead]:
+        os.utime(path, (old, old))
+    ran = dev.lop("sessions", "cleanup", "--yes", "--delegated-max-age-hours", "2", ok=False)
+    kept = present(dev, rest["members"])
+    print(
+        f"  retention pass exit={ran.returncode}: lead removed={not present(dev, [lead])}, "
+        f"others kept={len(kept)}/{len(rest['members'])}"
+    )
+    require(
+        not present(dev, [lead]) and kept == rest["members"],
+        f"retention did not remove exactly the lead (rig bug): {_tail(ran.stdout + ran.stderr)}",
+    )
+    return rest
+
+
+def scenario_lead_gone(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """The nested child outlives its lead, which retention has removed."""
+
+    def go(tag: str, listed: bool) -> None:
+        tree = lead_gone(a, tag, nested_in_roster=listed)
+        hop(a, b, tree)
+        open_by_id(b, tree["children"]["nested"]["id"])
+
+    each_half(
+        {
+            "nested in the root's roster": lambda: go("gl", True),
+            "nested not in it": lambda: go("gu", False),
+        }
+    )
+
+
+def scenario_round_trip(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """A tree that lost its lead goes A -> B -> A and every remaining subagent is back."""
+
+    def there_and_back(tree: dict[str, Any]) -> None:
+        hop(a, b, tree)
+        hop(b, a, tree)
+        for sid in tree["members"]:
+            open_by_id(a, sid)
+
+    def id_taken() -> None:
+        tree = seed_tree(a, "rt", 1)
+        lead = tree["children"]["lead"]["id"]
+        # An unrelated conversation on B already has the lead's id, so the lead stays on A.
+        # On the way back, the nested child's record then names THAT session on B.
+        (b.sessions / exec_session(b, "[rt] unrelated")).rename(b.sessions / lead)
+        on_a, on_b = digests(a, [lead])[lead], digests(b, [lead])[lead]
+        there_and_back(without_lead(tree))
+        same_a = (digests(a, [lead])[lead] or {}).get("raw") == on_a["raw"]
+        same_b = (digests(b, [lead])[lead] or {}).get("raw") == on_b["raw"]
+        print(f"  the lead on A unchanged={same_a}; B's own session unchanged={same_b}")
+        require(same_a and same_b, "a session that should have stayed was changed or moved")
+
+    each_half(
+        {
+            "lead removed, nested listed": lambda: there_and_back(
+                lead_gone(a, "rl", nested_in_roster=True)
+            ),
+            "lead removed, nested unlisted": lambda: there_and_back(
+                lead_gone(a, "ru", nested_in_roster=False)
+            ),
+            "lead's id taken on B": id_taken,
+        }
+    )
+
+
+def scenario_torn_registry(a: Device, b: Device, args: argparse.Namespace) -> None:
+    """One broken line in A's lineage registry: unsafe for a tree, harmless without one."""
+    tree, single = seed_wide_tree(a, "tr", 2, 2), exec_session(a, "[tr] no subagents")
+    before = digests(a, tree["members"])
+    registry = a.config / "guardrails" / "lineage.jsonl"
+    require(registry.is_file(), f"no lineage registry at {registry} (rig bug)")
+    # Mid-file, so its number is neither the first line's nor the row count.
+    lines = registry.read_bytes().splitlines(keepends=True)
+    torn, at = b'{"child": "torn\n', len(lines) // 2
+    registry.write_bytes(b"".join([*lines[:at], torn, *lines[at:]]))
+    number = at + 1
+
+    def childless() -> None:
+        hop(a, b, {"parent": single, "children": {}, "members": [single]})
+        open_by_id(b, single)
+
+    def with_subagents() -> None:
+        receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
+        summarize("receipt (with subagents)", receipt)
+        refused_untouched(a, b, tree["members"], before, receipt)
+        said = str(receipt.get("message"))
+        # The path itself holds digits, so it is cut out before looking for the number.
+        has_path = str(registry) in said
+        has_line = re.search(rf"\b{number}\b", said.replace(str(registry), "")) is not None
+        print(f"  the refusal names the registry={has_path} and line {number}={has_line}")
+        # Its advice, followed to the letter whether or not it was given: back up the
+        # file, delete that one line, ask for the same move again.
+        shutil.copy2(registry, registry.with_suffix(".jsonl.bak"))
+        now = registry.read_bytes().splitlines(keepends=True)
+        require(now[number - 1] == torn, f"line {number} is no longer the broken one")
+        registry.write_bytes(b"".join(now[: number - 1] + now[number:]))
+        hop(a, b, tree)
+        print("  after deleting that line the same move succeeded")
+        require(has_path and has_line, "the refusal does not say which file and line to repair")
+
+    try:
+        each_half({"childless": childless, "with subagents": with_subagents})
+    finally:
+        registry.write_bytes(registry.read_bytes().replace(torn, b""))
+
+
 def scenario_fault(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_tree(a, "ft", args.big_mb)
     before = digests(a, tree["members"])
@@ -1866,6 +2009,10 @@ SCENARIOS = {
     "queue": scenario_queue,
     "lost-rollback": scenario_lost_rollback,
     "second-hop": scenario_second_hop,
+    "nested-resumed": scenario_nested_resumed,
+    "lead-gone": scenario_lead_gone,
+    "round-trip": scenario_round_trip,
+    "torn-registry": scenario_torn_registry,
     "fault": scenario_fault,
     "running": scenario_running,
     "old": scenario_old,
