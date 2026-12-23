@@ -3107,31 +3107,22 @@ _RO_TOOL_OPTION_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_RO_GIT_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
+# Closed allowlist of benign GIT_* env vars (exact key -> allowed value) when
+# kernel confinement is inactive. Every other GIT_* variable (GIT_CONFIG_*,
+# GIT_TRACE*, GIT_EXTERNAL_DIFF, GIT_PAGER, GIT_EDITOR, GIT_EXEC_PATH,
+# GIT_SSH*, GIT_ASKPASS, GIT_DIR, GIT_WORK_TREE, etc.) plus non-GIT_ helpers
+# below is rejected in audithook_only mode.
+_RO_GIT_ALLOWED_ENV_EXACT: dict[str, str] = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_PAGER": "1",
+}
+_RO_GIT_NON_PREFIX_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset(
     {
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG",
-        "GIT_EXEC_PATH",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "GIT_PAGER",
         "PAGER",
-        "GIT_EDITOR",
         "EDITOR",
         "VISUAL",
-        "GIT_SEQUENCE_EDITOR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
+        "SSH_ASKPASS",
     }
 )
 
@@ -3788,6 +3779,12 @@ def _make_readonly_audit_hook(
             for k_str, v_str in items:
                 ku = k_str.upper()
                 if ku in ("HOME", "USERPROFILE") and v_str:
+                    if not os.path.isabs(v_str):
+                        _deny(
+                            f"read-only eval: git {k_str!r} must be an absolute path "
+                            "without kernel sandbox",
+                            v_str,
+                        )
                     if _is_within_ro_root(
                         v_str,
                         base_cwd=proc_cwd,
@@ -3800,6 +3797,12 @@ def _make_readonly_audit_hook(
                             v_str,
                         )
                 elif ku == "XDG_CONFIG_HOME" and v_str:
+                    if not os.path.isabs(v_str):
+                        _deny(
+                            "read-only eval: git 'XDG_CONFIG_HOME' must be an absolute path "
+                            "without kernel sandbox",
+                            v_str,
+                        )
                     if _is_within_ro_root(
                         v_str,
                         base_cwd=proc_cwd,
@@ -3821,26 +3824,39 @@ def _make_readonly_audit_hook(
                                 v_str,
                             )
 
-        if raw_env is not None:
-            explicit_items = _iter_env_items(raw_env)
-            for k_str, v_str in explicit_items:
-                ku = k_str.upper()
-                if ku in _RO_GIT_FORBIDDEN_ENV_KEYS or ku.startswith("GIT_CONFIG_"):
-                    if v_str != "" or ku in ("GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE"):
-                        _deny(f"read-only eval: forbidden git environment variable {k_str!r}")
-            _check_git_config_dirs(explicit_items)
-        ambient_items = _iter_env_items(os.environ)
-        for k_str, v_str in ambient_items:
-            ku = k_str.upper()
-            if ku in _RO_GIT_FORBIDDEN_ENV_KEYS or ku.startswith("GIT_CONFIG_"):
+        def _is_forbidden_git_env(ku: str, v_str: str, *, ambient: bool) -> bool:
+            if ku.startswith("GIT_"):
+                if _RO_GIT_ALLOWED_ENV_EXACT.get(ku) == v_str:
+                    return False
                 if (
-                    ku in _RO_GIT_BENIGN_AMBIENT_KEYS
+                    ambient
+                    and ku in _RO_GIT_BENIGN_AMBIENT_KEYS
                     and benign_ambient_git_env.get(ku) == v_str
                     and v_str in _RO_GIT_BENIGN_AMBIENT_VALUES
                 ):
-                    continue
-                if v_str != "" or ku in ("GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE"):
+                    return False
+                return True
+            if ku in _RO_GIT_NON_PREFIX_FORBIDDEN_ENV_KEYS:
+                if (
+                    ambient
+                    and ku in _RO_GIT_BENIGN_AMBIENT_KEYS
+                    and benign_ambient_git_env.get(ku) == v_str
+                    and v_str in _RO_GIT_BENIGN_AMBIENT_VALUES
+                ):
+                    return False
+                return v_str != ""
+            return False
+
+        if raw_env is not None:
+            explicit_items = _iter_env_items(raw_env)
+            for k_str, v_str in explicit_items:
+                if _is_forbidden_git_env(k_str.upper(), v_str, ambient=False):
                     _deny(f"read-only eval: forbidden git environment variable {k_str!r}")
+            _check_git_config_dirs(explicit_items)
+        ambient_items = _iter_env_items(os.environ)
+        for k_str, v_str in ambient_items:
+            if _is_forbidden_git_env(k_str.upper(), v_str, ambient=True):
+                _deny(f"read-only eval: forbidden git environment variable {k_str!r}")
         _check_git_config_dirs(ambient_items)
 
     def _validate_git_argv(argv: list[str], proc_cwd: str | None, raw_env: Any) -> None:
@@ -3949,7 +3965,7 @@ def _make_readonly_audit_hook(
             for i, arg in enumerate(rest):
                 if arg in ("-o", "--output"):
                     if i + 1 >= len(rest) or not _is_within_ro_root(
-                        rest[i + 1], base_cwd=proc_cwd, allow_devnull=True
+                        rest[i + 1], base_cwd=cur_dir, allow_devnull=True
                     ):
                         _deny(
                             f"read-only eval: git {sub} output outside RO_SCRATCH_DIR",
@@ -3957,7 +3973,7 @@ def _make_readonly_audit_hook(
                         )
                 elif arg.startswith("--output="):
                     out_path = arg.split("=", 1)[1]
-                    if not _is_within_ro_root(out_path, base_cwd=proc_cwd, allow_devnull=True):
+                    if not _is_within_ro_root(out_path, base_cwd=cur_dir, allow_devnull=True):
                         _deny(f"read-only eval: git {sub} output outside RO_SCRATCH_DIR", out_path)
                 elif arg == "--ext-diff":
                     _deny("read-only eval: git --ext-diff is not permitted without kernel sandbox")
@@ -5351,15 +5367,15 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
     else:
         _READONLY_SANDBOX_MODE = "audithook_only"
     if not kernel_enforced:
-        # Strip inherited interactive pager/editor/git-hook and tool-option env
-        # vars before user code runs so ambient laptop settings (e.g.
-        # NON_INTERACTIVE_ENV PAGER=cat / GIT_EDITOR=false) do not break
+        # Strip inherited interactive pager/editor, non-allowlisted GIT_*, and
+        # tool-option env vars before user code runs so ambient laptop settings
+        # (e.g. NON_INTERACTIVE_ENV PAGER=cat / GIT_EDITOR=false) do not break
         # read-only inspection while any in-cell override is blocked by Layer 3.
-        for key in list(os.environ):
+        for key, val in list(os.environ.items()):
             ku = key.upper()
             if (
-                ku in _RO_GIT_FORBIDDEN_ENV_KEYS
-                or ku.startswith("GIT_CONFIG_")
+                (ku.startswith("GIT_") and _RO_GIT_ALLOWED_ENV_EXACT.get(ku) != val)
+                or ku in _RO_GIT_NON_PREFIX_FORBIDDEN_ENV_KEYS
                 or ku in _RO_TOOL_OPTION_ENV_KEYS
             ):
                 os.environ.pop(key, None)

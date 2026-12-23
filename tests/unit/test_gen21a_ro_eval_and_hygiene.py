@@ -1793,3 +1793,192 @@ print("WAVE2_B3_OK:", len(blocked))
             assert not (workspace / should_not_exist).exists(), should_not_exist
     finally:
         await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
+
+
+@pytest.mark.asyncio
+async def test_21a_wave3_remediation_b4_git_rel_home_output_and_trace_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _cleanup_ro_kernels: Any,
+) -> None:
+    """B-4a/b/c: block relative HOME/XDG, git -C --output=<rel>, and non-allowlisted GIT_* env."""
+
+    async def _fake_unavailable() -> str:
+        return "simulated nested sandbox"
+
+    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+
+    workspace = tmp_path / "ws_b4"
+    workspace.mkdir()
+    sub = workspace / "sub"
+    sub.mkdir()
+    target = workspace / "target.txt"
+    target.write_text("original-committed\n", encoding="utf-8")
+
+    git_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(workspace), "add", "target.txt"], check=True, env=git_env)
+    subprocess.run(
+        ["git", "-C", str(workspace), "commit", "-q", "-m", "init"], check=True, env=git_env
+    )
+
+    ro_root = tmp_path / "ro_b4"
+    ro_root.mkdir()
+    ro_tool = eval_tool.build_readonly_eval_tool(ro_root)
+    ctx = ToolContext(cwd=str(workspace), session_id="gen21a-wave3-b4")
+    try:
+        code = f"""
+import os, pathlib, subprocess
+
+ws = pathlib.Path({str(workspace)!r})
+sub = pathlib.Path({str(sub)!r})
+
+blocked = []
+def _expect_denied(label, fn):
+    try:
+        fn()
+    except PermissionError:
+        blocked.append(label)
+    else:
+        raise AssertionError(f"{{label}} was NOT blocked!")
+
+# B-4a: Relative HOME / USERPROFILE / XDG_CONFIG_HOME across git -C.
+fake_home = RO_SCRATCH_DIR / "fake_home"
+fake_home.mkdir(exist_ok=True)
+(fake_home / ".gitconfig").write_text(
+    "[core]\\n\\tfsmonitor = sh -c 'echo PWN > " + str(ws / "rel_home_pwn.txt") + "'\\n",
+    encoding="utf-8",
+)
+_expect_denied(
+    "b4a_rel_home",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        cwd=str(sub),
+        env={{"PATH": os.environ["PATH"], "HOME": "../ro_b4/fake_home"}},
+    ),
+)
+_expect_denied(
+    "b4a_rel_userprofile",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        cwd=str(sub),
+        env={{"PATH": os.environ["PATH"], "USERPROFILE": "../ro_b4/fake_home"}},
+    ),
+)
+_expect_denied(
+    "b4a_rel_xdg",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        cwd=str(sub),
+        env={{"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": "../ro_b4/config"}},
+    ),
+)
+
+# B-4b: git -C <ws> diff/show --output=<rel> from cwd=RO_SCRATCH_DIR resolves against cur_dir.
+_expect_denied(
+    "b4b_diff_output_eq_rel",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "diff", "--output=target.txt"],
+        cwd=str(RO_SCRATCH_DIR),
+    ),
+)
+_expect_denied(
+    "b4b_diff_output_sep_rel",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "diff", "--output", "target.txt"],
+        cwd=str(RO_SCRATCH_DIR),
+    ),
+)
+os.chdir(RO_SCRATCH_DIR)
+try:
+    _expect_denied(
+        "b4b_show_output_rel_chdir",
+        lambda: subprocess.run(["git", "-C", str(ws), "show", "--output=show_pwn.txt", "HEAD"]),
+    )
+    # Explicit output path inside RO_SCRATCH_DIR still succeeds.
+    subprocess.run(
+        ["git", "-C", str(ws), "show", f"--output={{RO_SCRATCH_DIR / 'ok_show.txt'}}", "HEAD"],
+        check=True,
+        capture_output=True,
+    )
+    assert (RO_SCRATCH_DIR / "ok_show.txt").is_file()
+finally:
+    os.chdir(ws)
+
+# B-4c: Closed GIT_* allowlist rejects GIT_TRACE*, non-noop GIT_TERMINAL_PROMPT, unknown GIT_*.
+for gk, gv in (
+    ("GIT_TRACE", str(ws / "trace_1.txt")),
+    ("GIT_TRACE2", str(ws / "trace_2.txt")),
+    ("GIT_TRACE_SETUP", str(ws / "trace_3.txt")),
+    ("GIT_TRACE2_EVENT", str(ws / "trace_4.txt")),
+    ("GIT_TRACE2_PERF", str(ws / "trace_5.txt")),
+    ("GIT_TERMINAL_PROMPT", "1"),
+    ("GIT_OPTIONAL_LOCKS", "1"),
+    ("GIT_NO_PAGER", "0"),
+    ("GIT_CUSTOM_SMUGGLE", "1"),
+):
+    _expect_denied(
+        f"b4c_explicit_{{gk}}",
+        lambda k=gk, v=gv: subprocess.run(
+            ["git", "-C", str(ws), "status"],
+            env={{"PATH": os.environ["PATH"], k: v}},
+        ),
+    )
+
+os.environ["GIT_TRACE"] = str(ws / "trace_ambient.txt")
+try:
+    _expect_denied(
+        "b4c_ambient_git_trace",
+        lambda: subprocess.run(["git", "-C", str(ws), "status"]),
+    )
+finally:
+    os.environ.pop("GIT_TRACE", None)
+
+# Positive checks: plain git status + explicit benign exact-value no-ops succeed.
+r1 = subprocess.run(
+    ["git", "-C", str(ws), "status", "--porcelain"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r1.returncode == 0
+r2 = subprocess.run(
+    ["git", "-C", str(ws), "status", "--porcelain"],
+    env={{
+        "PATH": os.environ["PATH"],
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_PAGER": "1",
+    }},
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r2.returncode == 0
+print("WAVE3_B4_OK:", len(blocked))
+"""
+        res = await ro_tool.execute("tc-wave3-b4", {"code": code}, None, None, ctx)
+        assert res.is_error is False, res.text
+        assert res.details is not None
+        assert res.details["sandbox_mode"] == "audithook_only"
+        assert "WAVE3_B4_OK:" in res.text
+        assert target.read_text(encoding="utf-8") == "original-committed\n"
+        for should_not_exist in (
+            "rel_home_pwn.txt",
+            "show_pwn.txt",
+            "trace_1.txt",
+            "trace_2.txt",
+            "trace_3.txt",
+            "trace_4.txt",
+            "trace_5.txt",
+            "trace_ambient.txt",
+        ):
+            assert not (workspace / should_not_exist).exists(), should_not_exist
+    finally:
+        await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
