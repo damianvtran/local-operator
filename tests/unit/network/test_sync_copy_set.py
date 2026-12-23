@@ -328,11 +328,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session sync/move.",
     ),
     "local_operator/team_bridge/rename_audit.py": (
-        1,
-        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
-        "config-level audit under <config>/team_bridge/, not a session-directory "
-        "entry. It records this host's owner-acting attempts and must not travel "
-        "as session data; session copying does not copy the owner's account audit.",
+        2,
+        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') and "
+        "``MEMBER_AUDIT_FILENAME`` ('conversation_members.jsonl', room add/remove) are "
+        "the owner's config-level audits under <config>/team_bridge/, not "
+        "session-directory entries. They record this host's owner-acting attempts and "
+        "must not travel as session data; session copying does not copy the owner's "
+        "account audit.",
     ),
     "local_operator/network/nat64.py": (
         1,

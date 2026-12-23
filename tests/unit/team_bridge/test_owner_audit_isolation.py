@@ -186,6 +186,9 @@ OP_ARGS: dict[str, dict[str, Any]] = {
     "channel_post": {"channel_id": CID, "body": "hello"},
     "channel_history": {"channel_id": CID, "limit": 5},
     "channel_members": {"channel_id": CID},
+    # One absent teammate to add, one present member to remove: both reach a write.
+    "channel_member_add": {"channel_id": CID, "account_id": "acc_b"},
+    "channel_member_remove": {"channel_id": CID, "account_id": "acc_c"},
     "react": {"channel_id": CID, "message_id": ROOT, "emoji": "👍"},
     "channel_thread": {"channel_id": CID, "thread_root_id": ROOT},
     "directory": {"limit": 5},
@@ -195,16 +198,25 @@ OP_ARGS: dict[str, dict[str, Any]] = {
 }
 
 
+#: The operator's latest typed row for each owner-acting op the driver runs.
+_LATEST_OWNER_ROW = {
+    "rename": f"rename {CID} to {OP_ARGS['channel_rename']['name']}",
+    "add": f"add acc_b to {CID}",
+    "remove": f"remove acc_c from {CID}",
+}
+
+
 def _rename_witness(required_text: str) -> owner_turn.OwnerTurnWitness:
     """Bind the driver to the latest operator row, never bless arbitrary args."""
 
+    latest = _LATEST_OWNER_ROW.get(required_text.split(" ", 1)[0], "")
     verdict = owner_turn.decide(
         owner_host=True,
         is_subagent=False,
         operator_opened=True,
         owner_rows=[
             ("owner_previous", f"rename {CID} to superseded-name"),
-            ("owner_latest", f"rename {CID} to {OP_ARGS['channel_rename']['name']}"),
+            ("owner_latest", latest),
         ],
         untrusted_input=False,
         last_trigger_typed=True,
@@ -274,9 +286,26 @@ def _hub_answer(request: httpx.Request) -> httpx.Response:
         result = {
             **room,
             "members": [
-                {"kind": "human", "account_id": "acc_1", "role": "owner", "state": "active"}
+                {"kind": "human", "account_id": "acc_1", "role": "owner", "state": "active"},
+                {"kind": "human", "account_id": "acc_c", "role": "member", "state": "active"},
             ],
         }
+    elif path == f"/v1/messaging/conversations/{CID}/members" and request.method == "POST":
+        # The owner's add: one exact member, no actor endpoint, tenant in the body.
+        assert json.loads(request.content) == {
+            "members": [{"account_id": "acc_b", "kind": "human"}],
+            "tenant_id": TENANT,
+        }
+        result = {
+            **room,
+            "members": [
+                {"kind": "human", "account_id": "acc_1", "role": "owner", "state": "active"},
+                {"kind": "human", "account_id": "acc_b", "role": "member", "state": "invited"},
+            ],
+        }
+    elif path == f"/v1/messaging/conversations/{CID}/members/acc_c":
+        assert request.method == "DELETE"
+        result = {**room, "members": []}
     elif path.endswith("/conversations") and request.method == "GET":
         result = {"conversations": [], "has_more": False}
     elif path.endswith("/conversations"):
@@ -365,6 +394,8 @@ async def test_no_bridge_tool_op_reaches_the_owner_audit(tmp_path: Path) -> None
         "shared_conversations",
         "shared_history",
         "channel_rename",
+        "channel_member_add",
+        "channel_member_remove",
     }
     for op, args in OP_ARGS.items():
         # New ops must complete, not merely avoid the audit by failing before

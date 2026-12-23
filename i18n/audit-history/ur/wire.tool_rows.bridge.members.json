@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "wire.tool_rows.bridge.members",
+  "history_sha256": "6110da80bf8c54531e49985bdcd8368c9471ea9feeb27a163f803ff0966770ea",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "wire.tool_rows.bridge.members",
+      "source_sha256": "9e82b55caa3dfc79531158762600d7615715cfebe79a2ac329973844dbdbf9d8",
+      "translator": {
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-23",
+        "fallback_used": false,
+        "agent": "i18n-translator",
+        "session": "8daa1aa9046e",
+        "job": "9c9a4e3af9f7"
+      },
+      "auditor": {
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-23",
+        "fallback_used": false,
+        "agent": "i18n-auditor",
+        "session": "1c0b233f81f1",
+        "job": "253943a7ea13",
+        "result": "passed",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Independent text audit, terminal, 0 findings. Umbrella conversation wording matches the roster namespace; add/remove/no-op states preserved. No ICU arguments, placeholders or manual bidi controls. Text-only, not native rendering proof."
+    }
+  ]
+}

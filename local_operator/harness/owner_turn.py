@@ -33,7 +33,8 @@ tool receives only that callable through ``ToolContext.owner_turn_witness``.
 It fails CLOSED: any missing fact is a refusal.
 
 THE BINDING. Provenance proves WHO spoke, not WHAT they asked. ``required_text``
-is the exact command ``rename <bcv_id> to <new name>``. A whole operator row must
+is the exact command ``rename <bcv_id> to <new name>`` (or, for room membership,
+``add <member id> to <bcv_id>`` / ``remove <member id> from <bcv_id>``). A whole operator row must
 match it (case-insensitive command words, whitespace-normalized, with an
 optional leading ``please``); the target id and name keep their exact case.
 This deliberately narrow grammar is not a semantic guess: a name
@@ -614,6 +615,18 @@ def _plain_transfer(text: str, snapshot: TransferSnapshot) -> bool:
 
 
 _COMMAND = re.compile(rf"(?i:(?:please )?rename) ({_CONV_ID}) (?i:to) (.+)")
+# Room membership (bridge ``channel_member_add`` / ``channel_member_remove``).
+# The member slot takes ONLY an exact id the tool call itself carries: an
+# agent's endpoint id (``bep_``) or a person's account id (``acc_`` or the
+# account service's canonical UUID). A display name or an email never parses,
+# so "add Ben to bcv_..." cannot authorize adding whichever account a model
+# guessed is Ben; the refusal teaches the operator the exact line instead.
+_MEMBER_ID = (
+    r"bep_[0-9a-z]{1,64}|acc_[A-Za-z0-9_-]{1,64}"
+    r"|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
+_MEMBER_ADD = re.compile(rf"(?i:(?:please )?add) ({_MEMBER_ID}) (?i:to) ({_CONV_ID})")
+_MEMBER_REMOVE = re.compile(rf"(?i:(?:please )?remove) ({_MEMBER_ID}) (?i:from) ({_CONV_ID})")
 _CROSSING_REQUEST_NEW = re.compile(
     rf"(?i:(?:please )?crossing request) ({_EMAIL}) ([^|]+?)"
     rf"(?: \| (?i:topic:) ([^|]+?))?"
@@ -657,6 +670,10 @@ def _command(text: str) -> tuple[str, ...] | None:
         return None
     if (match := _COMMAND.fullmatch(normalized)) is not None:
         return ("channel_rename", match[1], match[2])
+    if (match := _MEMBER_ADD.fullmatch(normalized)) is not None:
+        return ("channel_member_add", match[1], match[2])
+    if (match := _MEMBER_REMOVE.fullmatch(normalized)) is not None:
+        return ("channel_member_remove", match[1], match[2])
     if (match := _CROSSING_REQUEST_NEW.fullmatch(normalized)) is not None:
         return (
             "crossing_request_new",
