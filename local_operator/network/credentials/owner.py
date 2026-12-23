@@ -741,7 +741,13 @@ class MeshCredentialBroker:
         #    against the entry's own provider below, which is the one served.)
         if is_device_bound_provider(provider) or is_device_bound_provider(key):
             return self._refuse(
-                link, key, provider, by, "device_bound", device_bound_refusal(provider)
+                link,
+                key,
+                provider,
+                by,
+                "device_bound",
+                device_bound_refusal(provider),
+                for_session=for_session,
             )
 
         # 1. The half of authorisation the transport does not know about. The
@@ -759,6 +765,7 @@ class MeshCredentialBroker:
                 "not_owner",
                 f"{self.self_device_name or self.self_device} does not hold {provider!r}; "
                 "ask the device that signed in to it",
+                for_session=for_session,
             )
         # The OWNER'S word for which login this key is. Resolving the frame's
         # ``provider`` instead let a holder of one key name another of the owner's
@@ -766,7 +773,13 @@ class MeshCredentialBroker:
         provider = entry.provider or provider
         if is_device_bound_provider(provider):
             return self._refuse(
-                link, key, provider, by, "device_bound", device_bound_refusal(provider)
+                link,
+                key,
+                provider,
+                by,
+                "device_bound",
+                device_bound_refusal(provider),
+                for_session=for_session,
             )
         # Durable owner reductions are authority even when a crash leaves the
         # peer-merged holder projection stale. Provider-wide refusal precedes
@@ -778,12 +791,20 @@ class MeshCredentialBroker:
         try:
             consent.check_borrow(self.network_id, self.self_device, by, key, root=self.root)
         except MeshRefusal as exc:
-            return self._refuse(link, key, provider, by, exc.code, str(exc))
+            return self._refuse(
+                link, key, provider, by, exc.code, str(exc), for_session=for_session
+            )
         from local_operator.network.credentials.sync import MARK_LOCAL_ONLY, SyncState
 
         if SyncState.load(self.network_id, self.root).mark_for(key) == MARK_LOCAL_ONLY:
             return self._refuse(
-                link, key, provider, by, "local_only", "local-only access is not borrowed"
+                link,
+                key,
+                provider,
+                by,
+                "local_only",
+                "local-only access is not borrowed",
+                for_session=for_session,
             )
         if not entry.is_holder(by):
             return self._refuse(
@@ -794,6 +815,7 @@ class MeshCredentialBroker:
                 "not_a_holder",
                 f"{self.self_device_name or self.self_device} does not share {provider!r} "
                 f"with {by!r}",
+                for_session=for_session,
             )
 
         # 2. Forced refreshes are refused for anyone but an admin of THIS network.
@@ -809,6 +831,7 @@ class MeshCredentialBroker:
                 by,
                 "not_authorised",
                 "a forced credential refresh may only be asked for by an admin device",
+                for_session=for_session,
             )
 
         # 2b. GITHUB IS DEVICE-SCOPED BY CONSTRUCTION (design F3). A row that says
@@ -824,6 +847,7 @@ class MeshCredentialBroker:
                 by,
                 github_app.CODE_DEVICE_SCOPE,
                 "this device lends GitHub to the DEVICE, not to a session; nothing was lent",
+                for_session=for_session,
             )
 
         # 2c. A holder DERIVED from a signed approval (``reconcile``) is account-scoped,
@@ -846,6 +870,7 @@ class MeshCredentialBroker:
                     scope_code or reconcile_mod.CODE_UNKNOWN,
                     "the approval for this device does not cover a login that is signed in "
                     f"on {self.self_device_name or self.self_device}; nothing was lent",
+                    for_session=for_session,
                 )
 
         #     The same exclusion for an ACCOUNT-SCOPED DENIAL, on every holder kind
@@ -926,7 +951,15 @@ class MeshCredentialBroker:
         except (FutureTimeoutError, TimeoutError) as exc:
             denied = self._github_timeout_denial(key, by)
             if denied is not None:
-                return self._refuse(link, key, provider, by, denied.code, denied.message)
+                return self._refuse(
+                    link,
+                    key,
+                    provider,
+                    by,
+                    denied.code,
+                    denied.message,
+                    for_session=for_session,
+                )
             # A resolution budget is not a request-count limiter. Diagnose only
             # callable names: never log arguments or credential-bearing reprs.
             logger.warning(
@@ -941,9 +974,12 @@ class MeshCredentialBroker:
                 "owner_busy" if github_app.is_github_key(key) else "rate_limited",
                 "this device could not finish checking the login in time; retry shortly",
                 retry_after_ms=30_000,
+                for_session=for_session,
             )
         except MeshRefusal as exc:
-            return self._refuse(link, key, provider, by, exc.code, str(exc))
+            return self._refuse(
+                link, key, provider, by, exc.code, str(exc), for_session=for_session
+            )
         except _BrokerLoopClosed:
             # THE RELAY SHUT DOWN BETWEEN THE DISPATCH AND THE SUBMIT. This is not
             # a broker bug: answer with the same by-name ``unavailable`` the other
@@ -955,9 +991,12 @@ class MeshCredentialBroker:
                 by,
                 "unavailable",
                 "this relay is shutting down, so no credential was refreshed or lent",
+                for_session=for_session,
             )
         except Exception as exc:  # noqa: BLE001 — a broker bug must answer, not close the link
-            return self._refuse(link, key, provider, by, "internal", exc.__class__.__name__)
+            return self._refuse(
+                link, key, provider, by, "internal", exc.__class__.__name__, for_session=for_session
+            )
         if isinstance(outcome, BrokerError):
             return self._refuse(
                 link,
@@ -970,6 +1009,7 @@ class MeshCredentialBroker:
                 # The arm marker must survive the re-shaping into the wire reply, or
                 # the borrower falls back to the 0-remainder rule (#3108 m1).
                 reason=outcome.reason,
+                for_session=for_session,
             )
         grant: Grant = outcome
         # Recheck the actual requester after the asynchronous/coalesced result;
@@ -979,7 +1019,9 @@ class MeshCredentialBroker:
                 self.network_id, self.self_device, by, key, grant.identity, self.root
             )
         except MeshRefusal as exc:
-            return self._refuse(link, key, provider, by, exc.code, str(exc))
+            return self._refuse(
+                link, key, provider, by, exc.code, str(exc), for_session=for_session
+            )
         grant.latency_ms = int((time.monotonic() - started) * 1000)
         ref = grant.credential_ref
         # This is an observation of the already-consented outcome, never another
@@ -3781,8 +3823,14 @@ class MeshCredentialBroker:
         *,
         retry_after_ms: int = 0,
         reason: str = "",
+        for_session: str = "",
     ) -> dict[str, Any]:
-        """One refusal, audited on the owner and shaped as §3.2's failure reply."""
+        """One refusal, audited on the owner and shaped as §3.2's failure reply.
+
+        ``for_session`` is optional audit attribution. Callers outside ``grant()``
+        leave it empty, preserving their existing audit rows (``AuditEvent`` omits
+        an empty ``session_id``).
+        """
         error = BrokerError(
             code=code,
             key=key,
@@ -3815,6 +3863,7 @@ class MeshCredentialBroker:
             "credential.grant_refused",
             actor=self.self_device,
             subject=by,
+            session_id=for_session,
             detail=detail,
         )
         error.message = message or f"{provider!r} was refused ({code})"
