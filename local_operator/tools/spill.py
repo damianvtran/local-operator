@@ -426,7 +426,12 @@ class SpillStore:
         files use unique same-directory temps so concurrent writers of the
         same content digest cannot rename one another's staging file away or
         interleave a sidecar.
+
+        A digest already in the store is marked recent FIRST. Until its new
+        sidecar lands it still carries the old one, and an old recency invites
+        another process to evict the pair halfway through this rewrite.
         """
+        self._touch(digest)
         _atomic_write_bytes(self._content_path(digest), data)
         encoded_meta = json.dumps(
             {
@@ -557,44 +562,80 @@ class SpillStore:
 
     # -- bookkeeping -------------------------------------------------------
 
-    def _entries(self) -> list[tuple[str, int, float, str]]:
-        """``(digest, bytes, recency, session_id)`` for every readable entry.
+    def _entries(self) -> list[tuple[str, int, float]]:
+        """``(digest, bytes, recency)`` for every readable entry, from names and stats.
 
         Recency is the sidecar mtime, which :meth:`_touch` bumps on read, so
         the ordering is genuinely least-recently-USED and not merely oldest-
-        written. Unreadable or orphaned files are reported with a recency of
-        0.0 so eviction sweeps them first.
+        written. Orphaned content is reported with a recency of 0.0 so eviction
+        sweeps it first (:meth:`_unpaired_recency` says what counts as one).
+
+        NO SIDECAR IS OPENED. This runs on every write, and a store at its
+        ceiling (its normal state) holds thousands of entries: parsing each
+        one's JSON to learn its owner cost seconds on a busy disk while nothing
+        but the grace window ever asks for it (:meth:`_evict` reads the owner of
+        the few entries where the answer matters).
         """
-        entries: list[tuple[str, int, float, str]] = []
+        contents: dict[str, os.stat_result] = {}
+        touched: dict[str, float] = {}
         try:
-            names = list(self.root.iterdir())
+            with os.scandir(self.root) as listing:
+                for item in listing:
+                    digest, suffix = os.path.splitext(item.name)
+                    try:
+                        if suffix == ".txt":
+                            contents[digest] = item.stat()
+                        elif suffix == ".json":
+                            touched[digest] = item.stat().st_mtime
+                    except OSError:
+                        continue
         except OSError:
-            return entries
-        for path in names:
-            if path.suffix != ".txt":
-                continue
-            digest = path.stem
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            meta_path = self._meta_path(digest)
-            try:
-                recency = meta_path.stat().st_mtime
-            except OSError:
-                # Content with no sidecar: a crash between the two writes, or
-                # a swept sidecar. Unreadable by stat(), so it is pure waste
-                # and must go first.
-                entries.append((digest, size, 0.0, ""))
-                continue
-            meta = self._load_meta(digest)
-            entries.append((digest, size, recency, meta.session_id if meta else ""))
-        return entries
+            return []
+        return [
+            (
+                digest,
+                info.st_size,
+                (
+                    touched[digest]
+                    if digest in touched
+                    else self._unpaired_recency(digest, info.st_mtime)
+                ),
+            )
+            for digest, info in contents.items()
+        ]
+
+    def _unpaired_recency(self, digest: str, written: float) -> float:
+        """Recency for content whose sidecar the listing did not show.
+
+        Usually ANOTHER PROCESS is installing it: content is renamed in before
+        its sidecar, and the write lock is per process. Calling that an orphan
+        evicted it first, so its writer handed out a handle that opened nothing.
+        So the sidecar is asked for once more, and content younger than the
+        grace window ranks by its own age while its sidecar is still to come.
+        Only older content (a crash between the two writes, or a swept sidecar)
+        is an orphan: unreadable by :meth:`stat`, so pure waste that goes first.
+        """
+        try:
+            return self._meta_path(digest).stat().st_mtime
+        except OSError:
+            pass
+        return written if time.time() - written < SPILL_SESSION_GRACE_MS / 1000.0 else 0.0
+
+    def _renewed(self, digest: str, recency: float) -> bool:
+        """Whether an entry was written, completed or read since it was listed.
+
+        A sweep of a large store takes long enough for another process to do any
+        of those to an entry already chosen as the oldest.
+        """
+        try:
+            return self._meta_path(digest).stat().st_mtime != recency
+        except OSError:
+            return False  # still unpaired, or already gone: nothing newer to spare
 
     def total_bytes(self) -> int:
         """Bytes of stored content (sidecars excluded — they are ~200 B each
         and counting them would make the ceiling depend on entry count)."""
-        return sum(size for _digest, size, _recency, _session in self._entries())
+        return sum(size for _digest, size, _recency in self._entries())
 
     def entry_count(self) -> int:
         return len(self._entries())
@@ -631,19 +672,20 @@ class SpillStore:
         """
         limit = _total_limit_bytes()
         entries = self._entries()
-        total = sum(size for _digest, size, _recency, _session in entries)
+        total = sum(size for _digest, size, _recency in entries)
         if total <= limit:
             return 0
 
         now_seconds = time.time()
         grace_seconds = SPILL_SESSION_GRACE_MS / 1000.0
 
-        def protected(digest: str, recency: float, owner: str) -> bool:
-            if digest == keep:
-                return True
-            if not session_id or owner != session_id:
+        def protected(digest: str, recency: float) -> bool:
+            # Age first: only an entry inside the window can be protected, so
+            # only those cost a sidecar read (an unreadable one has no owner).
+            if not session_id or (now_seconds - recency) >= grace_seconds:
                 return False
-            return (now_seconds - recency) < grace_seconds
+            meta = self._load_meta(digest)
+            return meta is not None and meta.session_id == session_id
 
         evicted = 0
         for allow_protected in (False, True):
@@ -651,15 +693,22 @@ class SpillStore:
                 break
             candidates = [
                 (recency, digest, size)
-                for digest, size, recency, owner in entries
+                for digest, size, recency in entries
                 # ``keep`` is excluded from BOTH passes: the entry this write
                 # just created must survive its own eviction sweep.
-                if digest != keep and (allow_protected or not protected(digest, recency, owner))
+                if digest != keep
             ]
             candidates.sort()  # oldest recency first
-            for _recency, digest, size in candidates:
+            for recency, digest, size in candidates:
                 if total <= limit:
                     break
+                # Asked here, not while listing: the oldest entries usually free
+                # enough before the walk reaches the window at all.
+                # The second pass skips both questions: the ceiling must hold.
+                if not allow_protected and (
+                    self._renewed(digest, recency) or protected(digest, recency)
+                ):
+                    continue
                 self._remove(digest)
                 total -= size
                 evicted += 1
@@ -674,7 +723,7 @@ class SpillStore:
     def _prune_all_locked(self) -> int:
         """Delete every entry. Returns the count removed (tests, teardown)."""
         removed = 0
-        for digest, _size, _recency, _session in self._entries():
+        for digest, _size, _recency in self._entries():
             self._remove(digest)
             removed += 1
         return removed

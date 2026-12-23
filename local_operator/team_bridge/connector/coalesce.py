@@ -92,6 +92,21 @@ _HOLD_GRACE_S = 30.0
 #: flushes early rather than growing an unbounded ``message_ids:`` line.
 MAX_COALESCED_MESSAGES = 20
 
+#: Longest wait between two attempts to hand one owed card over. The delay doubles
+#: up to this and then STAYS here: a card is retried every five minutes for as
+#: long as its reservation is pending. Nothing is dropped at the cap.
+RETRY_BACKOFF_MAX_S = 300.0
+
+#: First wait after a recipient did not answer. ``flush_due`` awaits one hand-off
+#: at a time inside the connector's only loop, and an unanswered one was measured
+#: blocking it for about 32 s, so this starts near that cost rather than at the
+#: 3 s window (which would leave the loop almost permanently blocked).
+UNRESPONSIVE_BACKOFF_S = 30.0
+
+#: An attempt that failed after at least this long is treated as an unanswered
+#: one whatever its error said: the harm to other recipients is the blocked time.
+_SLOW_ATTEMPT_S = 5.0
+
 #: Bound on the "last wake" memory. A scheduling aid, not state worth growth.
 _LAST_WAKE_CAP = 1024
 
@@ -115,6 +130,19 @@ class _Group:
     session_id: str
     due_at: float
     items: list[_Pending] = field(default_factory=list)
+    #: Consecutive failed hand-offs, and the instant before which none is tried.
+    #: Separate from ``due_at`` because a new mention pulls ``due_at`` forward and
+    #: must not cancel the wait.
+    failures: int = 0
+    not_before: float = 0.0
+
+
+@dataclass
+class _Unresponsive:
+    """A recipient session whose last hand-off blocked without an answer."""
+
+    failures: int
+    not_before: float
 
 
 #: (config dir, endpoint, conversation, thread root or "", destination session).
@@ -229,6 +257,9 @@ class WakeCoalescer:
         self.window_s = max(0.0, float(window_s))
         self._groups: dict[GroupKey, _Group] = {}
         self._last_wake: dict[GroupKey, float] = {}
+        #: (config dir, session) -> its backoff. In memory only: a restart retries
+        #: once from the start of the schedule, under the same card id.
+        self._unresponsive: dict[tuple[str, str], _Unresponsive] = {}
 
     # -- scope ---------------------------------------------------------------
 
@@ -309,7 +340,39 @@ class WakeCoalescer:
         group.items.sort(key=lambda item: item.metadata.conversation_seq)
         if len(group.items) >= MAX_COALESCED_MESSAGES:
             group.due_at = min(group.due_at, now)
-        _persist_hold(owner, ref_key, config_dir, retry_at=group.due_at + _HOLD_GRACE_S)
+        _persist_hold(owner, ref_key, config_dir, retry_at=self._ready_at(group) + _HOLD_GRACE_S)
+
+    # -- backoff -------------------------------------------------------------
+
+    @staticmethod
+    def _recipient(group: _Group) -> tuple[str, str]:
+        return (str(group.config_dir), group.session_id)
+
+    def _ready_at(self, group: _Group) -> float:
+        """When this group may next be tried: its due time, never inside a backoff.
+
+        The recipient's own backoff counts too. A session that is not answering
+        usually has cards from several conversations, and trying each one would
+        block the loop once per conversation.
+        """
+
+        slow = self._unresponsive.get(self._recipient(group))
+        return max(group.due_at, group.not_before, slow.not_before if slow else 0.0)
+
+    def _back_off(self, group: _Group, *, now: float, unanswered: bool) -> None:
+        """Schedule the next attempt of a failed group (doubling, capped)."""
+
+        group.failures += 1
+        base = max(self.window_s, 1.0)
+        group.not_before = now + _backoff_s(base, group.failures)
+        if not unanswered:
+            return
+        key = self._recipient(group)
+        slow = self._unresponsive.get(key)
+        failures = 1 if slow is None else slow.failures + 1
+        self._unresponsive[key] = _Unresponsive(
+            failures=failures, not_before=now + _backoff_s(UNRESPONSIVE_BACKOFF_S, failures)
+        )
 
     # -- timing --------------------------------------------------------------
 
@@ -319,7 +382,7 @@ class WakeCoalescer:
         if not self._groups:
             return None
         now = time.time() if now is None else now
-        return max(0.0, min(group.due_at for group in self._groups.values()) - now)
+        return max(0.0, min(self._ready_at(group) for group in self._groups.values()) - now)
 
     def pending_keys(self) -> list[GroupKey]:
         return list(self._groups)
@@ -342,11 +405,24 @@ class WakeCoalescer:
         time that rate-limits the next group. A failed hand-off keeps the group
         buffered for the next pass AND persists its holds, so neither an
         in-process retry nor a restart loses it.
+
+        SENDS ARE SERIAL, for every recipient: one ``await deliver`` at a time,
+        and the connector's loop waits for the whole pass. So one session that
+        does not answer delays everybody else's cards. Three rules bound that
+        without making the hand-offs concurrent: a failed attempt backs off
+        (:meth:`_back_off`), groups for sessions that ARE answering go first, and
+        once an attempt has blocked in this pass no session already known to be
+        unresponsive is tried until the next pass.
         """
 
         now = time.time() if now is None else now
         outcomes: list[dict[str, Any]] = []
-        for key in list(self._groups):
+        blocked = False
+        pass_started = time.monotonic()
+        # Stable sort: insertion order still decides among healthy recipients.
+        for key in sorted(
+            self._groups, key=lambda k: self._recipient(self._groups[k]) in self._unresponsive
+        ):
             group = self._groups[key]
             # Only THIS iteration's connector identity: an owner snapshot is
             # a value (equal across config roots), so the root is checked too.
@@ -354,7 +430,9 @@ class WakeCoalescer:
                 continue
             if config_dir is not None and Path(group.config_dir) != Path(config_dir):
                 continue
-            if group.due_at > now or not group.items:
+            if self._ready_at(group) > now or not group.items:
+                continue
+            if blocked and self._recipient(group) in self._unresponsive:
                 continue
             # RE-CHECK AT FLUSH (the replay rule, applied to the buffer): a
             # group can outlive the state it was enqueued under — a hand-off
@@ -393,6 +471,9 @@ class WakeCoalescer:
                 # A "delivered" write here would claim a wake this process did
                 # not make (the very thing the verdict says it did not).
                 del self._groups[key]
+                # Its session took the body (or the row is done with), so nothing
+                # says it is still unresponsive.
+                self._unresponsive.pop(self._recipient(group), None)
                 logger.info(
                     "bridge: coalesced group settled before its flush code=card_already_posted"
                 )
@@ -415,7 +496,15 @@ class WakeCoalescer:
             # normal burst is still exactly one card.
             delivered_items: list[_Pending] = []
             failed_items: list[_Pending] = []
+            unanswered = False
             for part in _handoff_partitions(group):
+                if unanswered:
+                    # Same recipient, and it just failed to answer: this part
+                    # would block the loop again for the same reason.
+                    failed_items.extend(part)
+                    outcomes.append({"action": "hold", "messages": len(part)})
+                    continue
+                started = time.monotonic()
                 metadata = merge_metadata([item.metadata for item in part])
                 try:
                     detail = await deliver(
@@ -424,8 +513,14 @@ class WakeCoalescer:
                         session_id=group.session_id,
                         config_dir=group.config_dir,
                     )
-                except Exception:  # noqa: BLE001 — closed code, never content
+                except Exception as failure:  # noqa: BLE001 — closed code, never content
                     logger.warning("bridge: coalesced wake failed code=delivery_failed")
+                    spent = time.monotonic() - started
+                    unanswered = (
+                        getattr(failure, "code", None) == "card_unconfirmed"
+                        or spent >= _SLOW_ATTEMPT_S
+                    )
+                    blocked = blocked or unanswered
                     failed_items.extend(part)
                     outcomes.append({"action": "hold", "messages": len(part)})
                     continue
@@ -454,13 +549,18 @@ class WakeCoalescer:
                 )
             if delivered_items:
                 _settle(replace(group, items=delivered_items), now=now)
+                self._unresponsive.pop(self._recipient(group), None)
                 self._last_wake[key] = now
                 if len(self._last_wake) > _LAST_WAKE_CAP:
                     self._last_wake.clear()
             if failed_items:
                 group.items = failed_items
-                group.due_at = now + max(self.window_s, 1.0)
-                _persist_holds(group, retry_at=group.due_at + _HOLD_GRACE_S)
+                # From the END of the pass so far: ``now`` was read before the
+                # attempt, and a wait shorter than the attempt would already be over.
+                self._back_off(
+                    group, now=now + (time.monotonic() - pass_started), unanswered=unanswered
+                )
+                _persist_holds(group, retry_at=self._ready_at(group) + _HOLD_GRACE_S)
                 continue
             del self._groups[key]
         return outcomes
@@ -471,7 +571,16 @@ class WakeCoalescer:
         for group in self._groups.values():
             if config_dir is not None and Path(group.config_dir) != Path(config_dir):
                 continue
-            _persist_holds(group, retry_at=group.due_at + _HOLD_GRACE_S)
+            # Never in the past: a group passed over because its recipient is
+            # unresponsive is still owned by this process, not by the re-drive.
+            ready = max(self._ready_at(group), time.time())
+            _persist_holds(group, retry_at=ready + _HOLD_GRACE_S)
+
+
+def _backoff_s(base: float, failures: int) -> float:
+    """``base`` doubled per consecutive failure, never above the cap."""
+
+    return min(RETRY_BACKOFF_MAX_S, base * 2.0 ** min(failures - 1, 16))
 
 
 class _Scope:
@@ -594,7 +703,14 @@ def _handoff_partitions(group: _Group) -> list[list[_Pending]]:
     for item in group.items:
         key = bindings.get((item.metadata.conversation_id, item.metadata.message_id))
         parts.setdefault(key, []).append(item)
-    return list(parts.values())
+    # A backed-off group keeps collecting messages, so its NEW members can exceed
+    # what one card may name. Bound members never can: their card is already fixed.
+    fresh = parts.pop("", [])
+    chunks = [
+        fresh[start : start + MAX_COALESCED_MESSAGES]
+        for start in range(0, len(fresh), MAX_COALESCED_MESSAGES)
+    ]
+    return [*parts.values(), *chunks]
 
 
 def _persist_hold(owner: Any, ref_key: str, config_dir: Path, *, retry_at: float) -> None:

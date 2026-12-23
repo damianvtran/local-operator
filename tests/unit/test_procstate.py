@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,32 @@ def test_sysctl_and_ps_give_identical_samples_for_live_and_zombie_pids() -> None
 
 
 @darwin_only
+def test_the_kernel_record_gives_an_exact_start_and_leaves_the_token_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordering a start against a file needs the microseconds ``ps`` cannot print."""
+    import subprocess
+    import time
+
+    before = time.time_ns() // 1000
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    after = time.time_ns() // 1000
+    try:
+        exact = procstate.process_sample(child.pid)
+        assert exact is not None and exact.started_us is not None
+        assert before <= exact.started_us <= after
+        assert exact.birth == procstate._lstart_token(exact.started_us // 1_000_000)
+
+        monkeypatch.setattr(procstate, "_sysctl_samples", lambda _pids: None)
+        rounded = procstate.process_sample(child.pid)
+        assert rounded is not None and rounded.started_us is None
+        assert rounded == exact, "the exact start is not part of a process's identity"
+    finally:
+        child.kill()
+        child.wait()
+
+
+@darwin_only
 def test_the_macos_probe_answers_without_spawning(monkeypatch: pytest.MonkeyPatch) -> None:
     with unreaped_child() as corpse:
         monkeypatch.setattr(procstate, "subprocess", _NoSpawn())
@@ -203,3 +230,41 @@ def test_start_epochs_of_a_fresh_process_is_now():
     finally:
         child.kill()
         child.wait()
+
+
+@darwin_only
+def test_native_local_lstart_is_the_text_ps_prints() -> None:
+    """The bash group ledger stores ``ps``'s own LOCAL-time text and compares it byte
+    for byte, so the in-process reading must equal it for any process, zombies too."""
+    with unreaped_child() as corpse:
+        for pid in (os.getpid(), os.getppid(), 1, corpse):
+            printed = subprocess.run(
+                ["ps", "-o", "lstart=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "LC_ALL": "C"},
+            ).stdout.strip()
+            assert printed and procstate.native_local_lstart(pid) == printed
+    assert procstate.native_local_lstart(2_147_483_600) == "", "gone is an answer, not doubt"
+
+
+@darwin_only
+def test_native_parent_and_command_matches_ps_or_declines() -> None:
+    plain = ["/bin/sh", "-c", "read x; exit", "two  spaces", "", "--flag=a b"]
+    escaped = ["/bin/sh", "-c", "read x; exit", "caf\u00e9"]
+    for argv, answered in ((plain, True), (escaped, False)):
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE)
+        try:
+            printed = subprocess.run(
+                ["ps", "-ww", "-o", "ppid=,command=", "-p", str(child.pid)],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            ppid, _, command = printed.partition(" ")
+            native = procstate.native_parent_and_command(child.pid)
+            assert native == ((int(ppid), command.strip()) if answered else None)
+        finally:
+            child.communicate(b"")
+    # launchd belongs to root, whose arguments the kernel shows only to root.
+    if os.getuid() != 0:
+        assert procstate.native_parent_and_command(1) is None

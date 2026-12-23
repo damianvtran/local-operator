@@ -1894,7 +1894,8 @@ def test_economic_and_tool_read_constants_exported_across_compaction_surface():
         "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MIN_FRAMES": 50,
         "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 35_000,
         "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 8.0,
-        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 14.0,
+        "STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS": 10.0,
+        "STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS": 45_000,
         "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
         "STALE_TOOL_READ_IMAGES_KEEP": 8,
     }
@@ -2162,7 +2163,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
         is None
     )
     # A thin pure-GUI history with matching low wire growth still flushes cleanly
-    # (85,000 wire - 60,000 freed = 25,000 surviving * 25 / 60,000 = 10.42 <= 14.0).
+    # (80,000 wire - 60,000 freed = 20,000 surviving * 25 / 60,000 = 8.33 <= 10.0).
     assert (
         stale_flush_reason(
             at_min,
@@ -2170,18 +2171,18 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=85_000,
+            measured_conversation_tokens=80_000,
         )
         == "stale_frames_economic"
     )
 
-    # Gen 16 / Gen 19A: OpenAI vision calibration (750 tok/img vs 1,200 Anthropic) on
+    # Gen 16 / Gen 19A / Gen 20D: OpenAI vision calibration (750 tok/img vs 1,200 Anthropic) on
     # both direct OpenAI and OpenRouter openai/* routes:
     # (a) Heavy surviving history (82 stale frames = 61,500 freed vs 105,000 wire
-    #     -> 43,500 surviving * 25 / 61,500 = 17.68 turns > 14.0) defers!
+    #     -> 43,500 surviving * 25 / 61,500 = 17.68 turns > 10.0) defers!
     # (b) At 50 stale frames (freed=37,500 >= 35,000): 65,000 wire growth (27,500
-    #     surviving -> 18.33 turns > 14.0) defers, whereas 55,000 wire growth
-    #     (17,500 surviving -> 11.67 turns <= 14.0) flushes cleanly!
+    #     surviving -> 18.33 turns > 10.0) defers, whereas 50,000 wire growth
+    #     (12,500 surviving -> 8.33 turns <= 10.0) flushes cleanly!
     for openai_model in (
         types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol"),
         types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol"),
@@ -2218,7 +2219,7 @@ def test_stale_flush_economic_breakeven_fires_and_respects_boundaries(caplog):
                 max_request_images=200,
                 model=openai_model,
                 cache_read_to_write_ratio=0.04,
-                measured_conversation_tokens=55_000,
+                measured_conversation_tokens=50_000,
             )
             == "stale_frames_economic"
         )

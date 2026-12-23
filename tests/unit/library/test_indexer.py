@@ -179,6 +179,59 @@ def test_a_roster_only_change_indexes_the_new_child(tmp_path, monkeypatch) -> No
     assert indexer.index_state(root)["revision"] != before["revision"]
 
 
+def test_a_subagent_journal_is_not_indexed_as_its_own_session(tmp_path, monkeypatch) -> None:
+    """The watcher reports a child's appends too; its files belong to its parent."""
+    root = config_root(monkeypatch, tmp_path)
+    parent = session(root, SESSION, write_rows("p1", 1.0, written(root, "parent.txt")))
+    child_dir = session(root, CHILD, write_rows("c1", 2.0, written(root, "child.txt")))
+    (child_dir / "origin.json").write_text(json.dumps({"origin": "subagent"}))
+    worker = indexer.LibraryIndexer(root)
+    worker.store.ensure_schema()
+    assert indexer._acquire_writer(root)
+    assert worker.process_dirty([SESSION, CHILD]) == 1
+    assert set(worker.store.sessions()) == {SESSION}
+
+    (parent / "subagent-roster.v1.json").write_text(json.dumps(_roster([child_dir])))
+    assert worker.process_dirty([SESSION, CHILD]) == 1
+    assert names(root) == {"parent.txt", "child.txt"}
+    assert set(worker.store.sessions()) == {SESSION}
+
+
+def test_the_worker_rests_in_proportion_to_the_cpu_it_used(tmp_path, monkeypatch) -> None:
+    """Bounds the indexer's share of the GIL without dropping any of its work."""
+    root = config_root(monkeypatch, tmp_path)
+    worker = indexer.LibraryIndexer(root)
+    cpu = 0.0
+    costs = {"a": 0.02, "b": 0.0, "c": 5.0}
+    scanned: list[str] = []
+    rests: list[float] = []
+
+    def scan(session_id: str) -> bool:
+        nonlocal cpu
+        cpu += costs[session_id]
+        scanned.append(session_id)
+        return True
+
+    monkeypatch.setattr(worker, "scan_session", scan)
+    monkeypatch.setattr(indexer.time, "thread_time", lambda: cpu)
+
+    def rest(timeout: float) -> bool:
+        rests.append(timeout)
+        return False
+
+    monkeypatch.setattr(worker._stop, "wait", rest)
+
+    # A synchronous caller waits for the result, so it is never paced.
+    assert worker.process_dirty(["a", "b", "c"]) == 3
+    assert rests == []
+
+    monkeypatch.setattr(worker, "_thread", threading.current_thread())
+    scanned.clear()
+    assert worker.process_dirty(["a", "b", "c"]) == 3
+    assert scanned == ["a", "b", "c"]
+    assert rests == pytest.approx([0.02 * indexer.REST_RATIO, 0.0, indexer.REST_MAX_S])
+
+
 def test_removing_a_session_drops_its_assets(tmp_path, monkeypatch) -> None:
     root = config_root(monkeypatch, tmp_path)
     keep = written(root, "keep.txt")

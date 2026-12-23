@@ -58,6 +58,7 @@ import os
 import re
 import shutil
 import stat as stat_mode
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -320,9 +321,14 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Back-compat name for the bash-specific budget. Same value: there is one
-#: per-result budget, and a second knob would let the two drift.
-BASH_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
+#: Inline output budget for command-execution tools (``bash`` and ``eval``).
+#: Kept at 4 KiB (half of :data:`TOOL_OUTPUT_LIMIT_CHARS`) to curb multi-turn
+#: stdout replay bloat while remaining 100% lossless via ``spill://`` handles.
+#: ``read``, ``grep``, ``glob``, ``overview``, ``jobs``, and MCP keep 8 KiB.
+EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
+
+#: Back-compat name for the bash-specific budget.
+BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
 
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200
@@ -2981,6 +2987,79 @@ def _non_wsl_bash_on_path() -> str | None:
                 if os.path.isfile(direct) and not _is_legacy_wsl_bash(direct):
                     return direct
     return None
+
+
+#: Carry the script to a Windows shell; see :func:`bash_launch`.
+BASH_SCRIPT_ENV = "LOP_BASH_SCRIPT"
+BASH_START_ENV = "LOP_BASH_START"
+#: The whole ``-c`` text a Windows shell gets. It holds no quote and no
+#: backslash because runtimes disagree on both: with ``MSYS=noglob`` the argument
+#: ends at an inner quote, and bash ran the harmless rest and exited 0. So the
+#: line that needs quotes travels in the environment too. The ``?`` stops a shell
+#: the variables did not reach (a wrapper into WSL, say) with an error, where an
+#: empty ``eval`` would report success.
+_BASH_BOOTSTRAP = f"eval ${{{BASH_START_ENV}?the command did not reach this shell}}"
+#: ``${...}`` expands before ``eval`` runs, so both variables are unset before
+#: the script's first command. The expansion above is unquoted, so this text may
+#: hold only single blanks (``eval`` joins the words again) and no ``*``, ``?`` or
+#: ``[``, which a file in the working directory could match.
+_BASH_START = (
+    f'unset {BASH_START_ENV}; eval "unset {BASH_SCRIPT_ENV};'
+    f'${{{BASH_SCRIPT_ENV}-echo the command did not reach this shell >&2;exit 127}}"'
+)
+#: Interpreters ``bash.shell`` may name that do not read sh syntax. Any other
+#: name counts as sh-like: the setting is documented as a bash, and renamed or
+#: wrapped ones (``bash5.exe``, ``mybash.cmd``) cannot be listed. A wrong guess
+#: is loud, too: a non-sh shell rejects the bootstrap and runs nothing, whereas
+#: plain ``-c`` can hand a bash a different script from the one Guard rated.
+_NOT_SH_SHELLS = frozenset({"cmd", "powershell", "pwsh", "fish", "nu", "csh", "tcsh"})
+#: Windows' limit on one environment entry (``NAME=value``) and on a command
+#: line: 32,767 UTF-16 units, terminator included.
+_WINDOWS_STRING_MAX = 32_767
+
+
+class CommandTooLongError(ValueError):
+    """Windows cannot start a command this long. ``str()`` is the user's message."""
+
+
+def bash_launch(shell: str, command: str) -> tuple[list[str], dict[str, str]]:
+    r"""``(argv, env)`` that make ``shell`` run exactly ``command``.
+
+    Use it wherever model or user text goes to ``bash -c``, and add ``env`` to
+    the child's environment AFTER any filtering: the argv alone runs nothing.
+    On POSIX this is ``[shell, "-c", command]`` and no additions.
+
+    Windows gives a program one command LINE, which each runtime splits its own
+    way: Git's bash turns ``\\`` into ``\`` and globs a script with no blank in
+    it, Cygwin treats text starting with a drive specially, busybox does
+    neither. No quoting suits all of them, and the file name does not say which
+    one it is. So the line carries only a constant and the script goes in the
+    environment, which nothing re-parses.
+
+    The legacy WSL launcher passes neither on intact, so :func:`execute_bash`
+    feeds it over stdin instead of calling this.
+
+    :raises CommandTooLongError: when Windows could not start it.
+    """
+    argv: list[str] = [shell, "-c", command]
+    if not is_windows():
+        return argv, {}
+    env: dict[str, str] = {}
+    longest = subprocess.list2cmdline(argv)
+    # Leading letters only, so ``pwsh-preview`` and ``powershell7`` match too.
+    stem = re.match(r"[a-z]*", ntpath.basename(shell).lower())
+    if stem is None or stem.group() not in _NOT_SH_SHELLS:
+        argv = [shell, "-c", _BASH_BOOTSTRAP]
+        env = {BASH_START_ENV: _BASH_START, BASH_SCRIPT_ENV: command}
+        longest = f"{BASH_SCRIPT_ENV}={command}"
+    length = len(longest.encode("utf-16-le", "surrogatepass")) // 2
+    if length >= _WINDOWS_STRING_MAX:
+        raise CommandTooLongError(
+            f"This command is too long for Windows to start: about {length:,} characters, "
+            f"and the limit is {_WINDOWS_STRING_MAX:,}. Nothing was run.\n"
+            "Put it in a file and run that file instead."
+        )
+    return argv, env
 
 
 def resolve_bash_shell(configured: str | None) -> str:
@@ -6381,7 +6460,16 @@ async def _execute_bash(
                 extra_keys.extend(str(name) for name in github_env)
             env.update(_wsl_env_injection(env, extra_keys=extra_keys))
     cwd = _safe_cwd(context)
-    shell_argv = [shell, "-s"] if wsl_stdin_transport else [shell, "-c", params.command]
+    script_env: dict[str, str] = {}
+    if wsl_stdin_transport:
+        shell_argv = [shell, "-s"]
+    else:
+        try:
+            shell_argv, script_env = bash_launch(shell, params.command)
+        except CommandTooLongError as exc:
+            return _error(
+                tool_call_id, "bash", str(exc), details={FAULT_KEY: FAULT_INVALID_ARGUMENTS}
+            )
     if confinement is not None:
         cwd_denial = confinement.cwd_denial(cwd)
         if cwd_denial is not None:
@@ -6820,7 +6908,10 @@ async def _execute_bash(
                 )
         if receipt is not None:
             service = scoped_bash.Lease(receipt)
-        process = scoped if scoped is not None else await _spawn(shell_argv, env)
+        # ``script_env`` joins here, not in ``env``: the policy above must not
+        # filter it, and nothing else that reads ``env`` (the git cleanup after a
+        # kill) should carry the script. It is empty wherever scopes exist.
+        process = scoped if scoped is not None else await _spawn(shell_argv, {**env, **script_env})
     except BaseException as exc:
         if service is not None:
             service.close()
@@ -7396,13 +7487,13 @@ async def _execute_bash(
         """
         partial = _bash_output_summary(
             _redact_tool_text(
-                b"".join(_tail_chunks(stdout_chunks, TOOL_OUTPUT_LIMIT_CHARS)).decode(
+                b"".join(_tail_chunks(stdout_chunks, EXEC_OUTPUT_LIMIT_CHARS)).decode(
                     "utf-8", errors="replace"
                 ),
                 context,
             ),
             _redact_tool_text(
-                b"".join(_tail_chunks(stderr_chunks, TOOL_OUTPUT_LIMIT_CHARS)).decode(
+                b"".join(_tail_chunks(stderr_chunks, EXEC_OUTPUT_LIMIT_CHARS)).decode(
                     "utf-8", errors="replace"
                 ),
                 context,
@@ -7648,7 +7739,7 @@ async def _execute_bash(
                 _bash_oversized_streams,
                 out,
                 err,
-                TOOL_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER),
+                EXEC_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER),
                 code != 0 or timed_out_bg,
                 context,
                 not (stdout_chunks.omitted_bytes or stderr_chunks.omitted_bytes),
@@ -8085,7 +8176,7 @@ async def _execute_bash(
     return_code = process.returncode if process.returncode is not None else -1
 
     # Both streams may end up carrying a marker, so reserve room for two.
-    budget = TOOL_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER)
+    budget = EXEC_OUTPUT_LIMIT_CHARS - 2 * len(BASH_TRUNCATION_MARKER)
     spill_details: dict[str, Any] | None = None
     if len(stdout_raw) + len(stderr_raw) > budget:
         stdout, stderr, footer, spill_details = await asyncio.to_thread(
@@ -8329,8 +8420,12 @@ async def _execute_bash(
 def _bash_partial_summary(stdout_chunks: _BashOutput, stderr_chunks: _BashOutput) -> str:
     """Both streams' partial text under the abort receipt's framing."""
     return _bash_output_summary(
-        truncate_output(_collapse_cr_progress_lines(stdout_chunks.decode())),
-        truncate_output(_collapse_cr_progress_lines(stderr_chunks.decode())),
+        truncate_output(
+            _collapse_cr_progress_lines(stdout_chunks.decode()), EXEC_OUTPUT_LIMIT_CHARS
+        ),
+        truncate_output(
+            _collapse_cr_progress_lines(stderr_chunks.decode()), EXEC_OUTPUT_LIMIT_CHARS
+        ),
     )
 
 
@@ -8440,6 +8535,51 @@ def sync_bash_tool_background_schema(tool: AgentTool, *, allow_background: bool)
     if stripped is tool.parameters:
         return tool
     return tool.model_copy(update={"parameters": stripped})
+
+
+def bash_memory_guard_enabled() -> bool:
+    """Return whether ``bash.memory.enabled`` is enabled in current config."""
+    enabled = memory_guard.BASH_MEMORY_ENABLED_DEFAULT
+    try:
+        config = ConfigManager(config_dir())
+        raw = config.get_nested_value(memory_guard.BASH_MEMORY_ENABLED_PATH, enabled)
+        if isinstance(raw, bool):
+            enabled = raw
+    except Exception:  # noqa: BLE001 — broken config falls back to default
+        pass
+    return enabled
+
+
+def without_bash_headless_params(
+    tool: AgentTool,
+    *,
+    strip_deliver: bool = False,
+    strip_memory_mb: bool = False,
+) -> AgentTool:
+    """Return ``tool`` with headless-only unneeded ``bash`` parameters removed.
+
+    Never mutates ``BashParams`` or interactive tool schemas; execution-time
+    validation still accepts both fields if passed programmatically.
+    """
+    if tool.name != "bash" or not (strip_deliver or strip_memory_mb):
+        return tool
+    parameters = tool.parameters
+    props = parameters.get("properties")
+    if not isinstance(props, dict):
+        return tool
+    hidden: set[str] = set()
+    if strip_deliver and "deliver" in props:
+        hidden.add("deliver")
+    if strip_memory_mb and "memory_mb" in props:
+        hidden.add("memory_mb")
+    if not hidden:
+        return tool
+    updated = dict(parameters)
+    updated["properties"] = {key: value for key, value in props.items() if key not in hidden}
+    required = parameters.get("required")
+    if isinstance(required, list) and hidden.intersection(required):
+        updated["required"] = [name for name in required if name not in hidden]
+    return tool.model_copy(update={"parameters": updated})
 
 
 def build_bash_tool(context: ToolContext | None = None) -> AgentTool:
@@ -27522,10 +27662,10 @@ _BROWSER_BACKENDS = ("ui", "extension", "cmux")
 #: whose approval they are about (see `_validate_browser_backend`).
 _ACCESS_ACTIONS = ("request_access", "await_access", "cancel_access")
 
-#: Page text is model input, so it rides the same ceiling as command output
+#: Page text is model input, so it rides the shared tool output ceiling
 #: rather than a bespoke one — a single-page app whose body is megabytes would
 #: otherwise spend the whole context window in one tool call.
-BROWSER_TEXT_LIMIT_CHARS = BASH_OUTPUT_LIMIT_CHARS
+BROWSER_TEXT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
 
 #: How long a navigation gets to prove it actually happened, and how often we
 #: ask. Each poll is two cmux round trips (~0.3 s measured on macOS), so the

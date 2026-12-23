@@ -12092,13 +12092,30 @@ class RelayServer:
         rather than from a cache, because the answer is about a pid that may have
         died a heartbeat ago and a stale yes is the one that kills the wrong
         process.
+
+        SO THE STATE DECIDES, NOT THE FILE ORDER. A killed runtime's record stays
+        on disk until some sweep, beside its successor's, and the scan that sweeps
+        it still returns it once. The first match could therefore be a dead owner:
+        a stop would then call the running session "already gone" and mark its
+        wakes stopped, and a dial would be refused. For a peer's request the
+        authoriser's own scan (``local_session_ids``) normally sweeps that record
+        first, which is luck this lookup must not depend on.
+
+        A ``wedged`` record IS returned, after any live one. Its process exists and
+        has only stopped reporting: answering "not running" would leave a peer no
+        way to stop it. The stop ladder proves identity before it signals, and a
+        dial that gets no welcome is refused, so a silent owner costs a refusal.
         """
         from local_operator.session.runtime import registry
 
-        for record, _state in registry.scan(self.root):
-            if record.session_id == session_id:
+        silent: Any = None
+        for record, state in registry.scan(self.root):
+            if state == "stale" or record.session_id != session_id:
+                continue
+            if state == "live":
                 return record
-        return None
+            silent = silent or record
+        return silent
 
     def _dial_owned(
         self,

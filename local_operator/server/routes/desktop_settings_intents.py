@@ -275,17 +275,19 @@ async def submit_settings_intent(session_id: str, body: SettingsIntentRequest, r
     to neither ``base`` nor the pick means someone else changed it.
     """
     applier = ensure_applier(request.app)
-    peer = not applier.store.local(session_id)
+    local, existing, seen = await applier.admission(session_id, body.request_id)
+    peer = not local
     if peer:
         await _admit_peer_session(applier, session_id, body.kind)
-    existing = (await applier.snapshot(session_id)).get(session_id, {})
+        existing = (await applier.snapshot(session_id)).get(session_id, {})
+        seen = await applier.seen_request(session_id, body.request_id)
     replay = existing.get(body.kind)
     if replay is None or replay["request_id"] != body.request_id:
         # Review m3: a request_id this session already accepted whose slot a
         # NEWER pick has since replaced must not be re-recorded — an HTTP-level
         # retry of the old POST would otherwise take a new generation and
         # re-apply the stale value over the user's latest choice.
-        if await applier.seen_request(session_id, body.request_id):
+        if seen:
             raise _generation_moved()
     if replay and replay["request_id"] == body.request_id:
         # Replay precedes catalogue/target validation: a cached row can disappear

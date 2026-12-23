@@ -87,6 +87,45 @@ def test_same_pid_sessions_remain_distinct_until_fixture_cleanup(
     assert all(path.exists() for path in paths)
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_same_pid_publishers_keep_distinct_records_through_later_writes(
+    registry: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background: bool
+) -> None:
+    """A live owner writes through ``RecordPublisher``, never ``registry.publish``.
+
+    ``background=True`` is how a session runtime builds its publisher: the later
+    write comes from the publisher's own thread. If either write misses the
+    fixture's key, every owner sharing this PID overwrites one ``43210.json``.
+    """
+    rekey_session_registry(monkeypatch)
+    publishers = [
+        registry.RecordPublisher(
+            IdleSession(43210, session_id=sid), tmp_path, defer_publish=True, background=background
+        )
+        for sid in ("first", "second")
+    ]
+    directory = tmp_path / registry.RUN_DIRNAME
+    expected = {f"43210-{sid}.json" for sid in ("first", "second")}
+    try:
+        for publisher in publishers:
+            publisher.publish()
+        assert {path.name for path in directory.glob("*.json")} == expected
+        for publisher in publishers:
+            publisher.heartbeat()
+            publisher.settled().result(10)
+        assert {path.name for path in directory.glob("*.json")} == expected
+        for publisher in publishers:
+            saved = json.loads(
+                (directory / f"43210-{publisher.record.session_id}.json").read_text()
+            )
+            assert saved == publisher.record.to_json()
+    finally:
+        for publisher in publishers:
+            publisher.close()
+    # Closing one owner must not erase another's record.
+    assert {path.name for path in directory.glob("*.json")} == expected
+
+
 def test_delegation_preserves_arguments_results_and_errors(
     registry: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -95,8 +134,8 @@ def test_delegation_preserves_arguments_results_and_errors(
     calls: list[tuple[Any, ...]] = []
     error = ValueError("synthetic delegation error")
 
-    def publish(record: Any, root: Path | None = None, dirname: str = registry.RUN_DIRNAME) -> Path:
-        calls.append(("publish", record, root, dirname))
+    def write_record(pid: int, payload: dict[str, Any], root: Path | None, dirname: str) -> Path:
+        calls.append(("write", pid, payload["pid"], root, dirname))
         if dirname == "run/error":
             raise error
         return sentinel
@@ -107,12 +146,15 @@ def test_delegation_preserves_arguments_results_and_errors(
             raise error
         return sentinel
 
-    monkeypatch.setattr(registry, "publish", publish)
+    monkeypatch.setattr(registry, "_write_record", write_record)
     monkeypatch.setattr(registry, "unpublish", unpublish)
     rekey_session_registry(monkeypatch)
     assert registry.publish(record, tmp_path, dirname="custom") is sentinel
     assert registry.unpublish(43210, None, dirname="custom") is sentinel
-    assert calls == [("publish", record, tmp_path, "custom"), ("unpublish", 43210, None, "custom")]
+    assert calls == [
+        ("write", 43210, 43210, tmp_path, "custom"),
+        ("unpublish", 43210, None, "custom"),
+    ]
     with pytest.raises(ValueError) as published:
         registry.publish(record, None, dirname="run/error")
     assert published.value is error
@@ -120,6 +162,6 @@ def test_delegation_preserves_arguments_results_and_errors(
         registry.unpublish(43210, tmp_path, dirname="run/error")
     assert unpublished.value is error
     assert calls[-2:] == [
-        ("publish", record, None, "run/error"),
+        ("write", 43210, 43210, None, "run/error"),
         ("unpublish", 43210, tmp_path, "run/error"),
     ]

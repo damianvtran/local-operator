@@ -14,6 +14,8 @@ SECURITY & INTEROP CONTRACT (Spec §1.3 #1, §4.3, §5.1, §5.4):
   Ed25519 public key, and 16-byte fresh ``lop_nonce16``.
 * Redeems the OAuth authorization code directly at Google or tenant-pinned
   Microsoft (strictly forbidding ``common``, ``organizations``, ``consumers``).
+  Radient supplies only Google's installed-app client secret, before sign-in; it
+  never receives the code or PKCE verifier, and the id_token only sealed.
 * Seals ``{id_token, pk32, label, claimed_bridge_hint, beacon_seq, beacon_digest,
   lop_nonce16, profile_id}`` to the certified ``enrol-recipient`` P-256 key via
   RFC 9180 HPKE, signs outer ``enrol_submit`` with Ed25519, verifies the
@@ -45,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from local_operator.agent_shell import in_agent_shell
 from local_operator.providers.oauth.pkce import create_pkce_pair
 from local_operator.secrets.errors import SecretExists
 from local_operator.vault_agent import crypto, eligibility, keys, trust, wire
@@ -58,7 +61,8 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 
-#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06; zero secrets).
+#: Production native desktop OAuth 2.0 public client IDs (B-2, 2026-12-06; zero secrets
+#: in this source: see ``_fetch_google_client_secret``).
 #: Google: ``Radient Vault CLI Enrol (lop)``, Desktop app, GCP project ``778402241192``
 #: (distinct from web login and approval clients).
 DEFAULT_GOOGLE_CLIENT_ID = (
@@ -67,6 +71,19 @@ DEFAULT_GOOGLE_CLIENT_ID = (
 #: Microsoft Entra: ``Radient Vault CLI Enrol (lop)``, multitenant public native desktop
 #: app with zero client secrets (distinct from ``ce6f7818-fa68-4063-ae88-5c4888bc4f9f``).
 DEFAULT_MICROSOFT_CLIENT_ID = "3e145baf-714f-40bd-af80-1b537331d7e0"
+
+#: RFC 6749 §5.2 token-endpoint error codes: the only text from a failed exchange that
+#: is ever repeated to the user. Anything else in the response could echo the request.
+_TOKEN_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
 
 FORBIDDEN_MICROSOFT_TENANTS = frozenset({"common", "organizations", "consumers"})
 MICROSOFT_TENANT_GUID_RE = re.compile(
@@ -420,7 +437,12 @@ def is_headless_environment(
     environ = os.environ if env is None else env
     plat = sys.platform if platform_name is None else platform_name
 
-    if str(environ.get("CI", "")).strip().lower() in ("1", "true", "yes"):
+    # The agent ``bash`` tool sets ``CI=1`` on every command to keep CLIs non-interactive,
+    # so under its marker CI says nothing about this machine. The other checks still apply,
+    # and the device still has to be activated in Console whoever started the command.
+    if str(environ.get("CI", "")).strip().lower() in ("1", "true", "yes") and not in_agent_shell(
+        environ
+    ):
         return True
     browser_var = environ.get("BROWSER")
     if browser_var is not None and browser_var.strip().lower() in (
@@ -705,30 +727,79 @@ class _LoopbackOAuthServer:
             self._thread = None
 
 
+def _fetch_google_client_secret(client: VaultClient, *, client_id: str) -> str:
+    """Google's installed-app client secret, from Radient, for this process's memory only.
+
+    Google refuses a Desktop client's code exchange without it, even with PKCE. It is not
+    an authority (a code still needs the PKCE verifier, and the nonce binds the token to
+    this device's key), but it is kept out of the source, errors, logs and disk. The
+    client id stays pinned here: an answer for another client is refused, so the server
+    cannot redirect the sign-in.
+    """
+
+    from local_operator.clients._http import APIError
+
+    remedy = "Try again later."
+    try:
+        served_id, secret = client.agent_enrol_google_config()
+    except APIError as exc:
+        if exc.status_code == 404:
+            reason = "Radient does not offer Google sign-in for Vault devices yet."
+        elif exc.status_code == 401:
+            reason = "Radient did not accept your sign-in."
+            remedy = "Run `lop login radient`, then try again."
+        elif exc.status_code == 200:
+            reason = "Radient returned Google sign-in settings that lop cannot use."
+        else:
+            reason = "Could not get the Google sign-in settings from Radient."
+    else:
+        if hmac.compare_digest(served_id.encode("utf-8"), client_id.encode("utf-8")):
+            return secret
+        reason = "Radient returned Google sign-in settings that lop cannot use."
+    raise EnrolError("enrol_config_unavailable", f"{reason} No browser was opened. {remedy}")
+
+
+def _token_error_code(resp: Any) -> str | None:
+    """The RFC 6749 §5.2 ``error`` code of a failed exchange, or ``None`` if not one."""
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, str) and error in _TOKEN_ERROR_CODES else None
+
+
 def _exchange_code_for_id_token(
     *,
     profile: ProviderProfile,
     code: str,
     redirect_uri: str,
     code_verifier: str,
+    client_secret: str | None = None,
     http_request: Callable[..., Any] | None = None,
 ) -> str:
     """Redeem RFC 7636 PKCE authorization code directly at the OIDC provider token endpoint."""
 
     import requests
 
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": profile.client_id,
+        "code_verifier": code_verifier,
+    }
+    # Google only: Entra rejects a secret from a public native client.
+    if profile.provider == "google" and client_secret is not None:
+        form["client_secret"] = client_secret
+
     req_fn = http_request or requests.request
     try:
         resp = req_fn(
             "POST",
             profile.token_url,
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "client_id": profile.client_id,
-                "code_verifier": code_verifier,
-            },
+            data=form,
             headers={"Accept": "application/json"},
             allow_redirects=False,
             timeout=30.0,
@@ -746,9 +817,11 @@ def _exchange_code_for_id_token(
             f"{profile.provider} OIDC token endpoint returned an unexpected redirect.",
         )
     if status != 200:
+        error = _token_error_code(resp)
+        detail = f"HTTP {status}, {error}" if error else f"HTTP {status}"
         raise EnrolError(
             "token_exchange_failed",
-            f"{profile.provider} OIDC token exchange failed (HTTP {status}).",
+            f"{profile.provider} OIDC token exchange failed ({detail}).",
         )
     try:
         payload = resp.json()
@@ -845,6 +918,11 @@ def enroll_device(
         )
     enrol_cert = bootstrap.cert_for("enrol-recipient")
 
+    # Before the browser: without it Google refuses the exchange after a completed sign-in.
+    client_secret: str | None = None
+    if provider_profile.provider == "google":
+        client_secret = _fetch_google_client_secret(client, client_id=provider_profile.client_id)
+
     # 2. Mint fresh Ed25519 keypair + 16-byte device nonce; derive ch_id & OIDC nonce.
     seed = bytes(seed_override) if seed_override is not None else os.urandom(32)
     if len(seed) != 32:
@@ -907,6 +985,7 @@ def enroll_device(
         code=auth_code,
         redirect_uri=redirect_uri,
         code_verifier=verifier,
+        client_secret=client_secret,
         http_request=oidc_http_request,
     )
     _inspect_id_token_claims(id_token, expected_nonce=oidc_nonce, profile=provider_profile)

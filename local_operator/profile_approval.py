@@ -708,8 +708,12 @@ def _notify_live(root: Path, p: ProfileProposal) -> None:
         from local_operator.mobile.peer_client import send_peer_message
         from local_operator.session.runtime.registry import scan
 
-        for record, _ in scan(root):
-            if record.session_id != p.session_id:
+        for record, state in scan(root):
+            # A killed runtime's record can sort before its successor's, and only
+            # the first match is tried: a dead one would use up this nudge and the
+            # running session would not hear of the result until it next reads its
+            # inbox.
+            if state == "stale" or record.session_id != p.session_id:
                 continue
             try:
                 await send_peer_message(

@@ -2748,7 +2748,7 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     # caller already holds, ending in ``<session_id>.json`` — a FILE, never a
     # directory, and never inside ``sessions/`` (the index deliberately lives
     # outside the session directory so a cross-session read is O(sessions with
-    # asks); see ``asks/store.py``'s module docstring). ``read_index``'s unlink
+    # asks); see ``asks/store.py``'s module docstring). ``_scan_index``'s unlink
     # is the TTL sweep of exactly those stale entry FILES.
     (
         "local_operator/asks/store.py::write_entry",
@@ -2766,7 +2766,7 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "asks/<session_id>.json FILE (the one cleanup calls beside the rmtree)",
     ),
     (
-        "local_operator/asks/store.py::read_index",
+        "local_operator/asks/store.py::_scan_index",
         "<path>.unlink",
         "stale asks/<session_id>.json FILE, swept from the same directory scan",
     ),

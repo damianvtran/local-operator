@@ -12160,3 +12160,49 @@ async def test_desktop_session_reader_keeps_older_urgent_notify_on_head_page(tmp
         await pool.close()
     ids = [row["id"] for row in (*page.rows, *page.off_page)]
     assert urgent_sid in ids, ids
+
+
+@pytest.mark.asyncio
+async def test_send_and_new_chat_checks_leave_the_event_loop_free(tmp_path, monkeypatch):
+    """The Guard seal read on every send, and the registry walks on every new chat."""
+    from fastapi import FastAPI
+
+    from local_operator import agents, teams
+    from local_operator.server.routes import desktop_sessions as routes
+    from local_operator.server.utils import desktop_profiles
+    from tests.unit.server.loop_probe import LoopProbe
+
+    credential = "seal-probe"
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", credential)
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    app.include_router(routes.router)
+    sid = await pool.create(str(tmp_path))
+
+    probe = LoopProbe()
+    monkeypatch.setattr(
+        "local_operator.guard.session_scope.is_session_sealed",
+        probe.wrap("seal", lambda *_: True),
+    )
+    for name, cls in (("agents", agents.AgentRegistry), ("teams", teams.TeamRegistry)):
+        monkeypatch.setattr(cls, "__init__", probe.wrap(name, cls.__init__))
+    monkeypatch.setattr(desktop_profiles, "validate_target", lambda *_: "ok")
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {credential}"},
+    ) as client:
+        sent = await client.post(
+            f"/v1/desktop/sessions/{sid}/messages",
+            json={"request_id": str(uuid.uuid4()), "text": "hello"},
+        )
+    # Still refused, and still before anything is admitted.
+    assert sent.status_code == 409, sent.text
+    assert sent.json()["detail"]["code"] == "session_guard_sealed"
+    await pool.mint_draft(str(tmp_path), target={"kind": "agent", "name": "any"})
+    assert probe.names() == {"seal", "agents", "teams"}
+    assert probe.blocked == []
+    await pool.close()

@@ -256,3 +256,29 @@ async def test_the_store_row_leg_works_for_a_callable_env_keys_row(
     """
     store_provider_key("ANTHROPIC_API_KEY", "stored", base=tmp_path / "config")
     assert await store.has_persisted_credential("anthropic") is False
+
+
+@pytest.mark.asyncio
+async def test_the_store_row_is_read_off_the_event_loop(
+    store: AuthStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The leg can wait seconds on the secret broker; the loop must not wait with it."""
+    from local_operator.providers import registry
+    from tests.unit.server.loop_probe import LoopProbe
+
+    probe = LoopProbe()
+    monkeypatch.setattr(
+        registry,
+        "provider_secret_value",
+        probe.wrap("provider_secret_value", lambda name, *, base=None: "stored"),
+    )
+    assert await store.get_persisted_api_key("openai-key") == "stored"
+    assert probe.names() == {"provider_secret_value"}
+    assert probe.blocked == []
+
+    def broken(name: str, *, base: Any = None) -> str:
+        raise OSError("broker gone")
+
+    # Still a probe: a failure on the worker thread is "no credential", not an error.
+    monkeypatch.setattr(registry, "provider_secret_value", broken)
+    assert await store.get_persisted_api_key("openai-key") is None

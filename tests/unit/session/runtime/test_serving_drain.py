@@ -18,7 +18,11 @@ covers the boot).
 from __future__ import annotations
 
 import asyncio
+import base64
+import struct
+import threading
 import time
+import zlib
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,10 +32,11 @@ import pytest
 
 from local_operator.buildwatch import UpdateLock
 from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE, AsyncJob
-from local_operator.harness.types import ImageContent
+from local_operator.harness.types import AudioContent, DocumentContent, ImageContent
 from local_operator.harness.wake import WakeSchedule, WakeScheduler
 from local_operator.mobile.command_reservation import CommandReservations
 from local_operator.mobile.types import SessionProjection
+from local_operator.session.attachments import AttachmentStore
 from local_operator.session.errors import RuntimeRetiring
 from local_operator.session.runtime.inbox import (
     INBOX_NAME,
@@ -108,6 +113,7 @@ class DrainHost:
     # (design round 4, D10).
     _retiring_refusal = ServingSessionHandle._retiring_refusal
     _spool_for_successor = ServingSessionHandle._spool_for_successor
+    _stage_refs_for_successor = ServingSessionHandle._stage_refs_for_successor
     # The undo the steer door runs when the session refuses a queued message:
     # bound so a refused steer takes its own exception rather than an
     # AttributeError from this partial double.
@@ -325,7 +331,7 @@ def test_the_refusal_describes_the_departure_the_handle_latched(tmp_path: Path) 
     # IT ASKS FOR THE RE-SEND AND NAMES THE DESTINATION, which is the pair of
     # facts this arm can establish (UX round 1, U5). What it must NOT do is
     # claim the message is on its way: this accessor serves the arms where the
-    # spool FAILED (an unwritable inbox) or was impossible (an attachment), and
+    # spool FAILED (an unwritable inbox) or was impossible (a recording), and
     # the previous wording — "a newer build is starting here to carry on" — read
     # as carriage while the user's message had been dropped (QA round 1, Q-2).
     assert "send it again" in str(build), "the next act has to be named: " + str(build)
@@ -948,17 +954,50 @@ async def test_the_spooled_row_reaches_the_next_boot_drain(tmp_path: Path) -> No
 # — admitted, spooled, or refused — is the method's own.
 
 
+def _png() -> bytes:
+    """A real 1x1 PNG, because the replay checks the stored bytes' magic."""
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+        + chunk(b"IEND", b"")
+    )
+
+
 def _attachment() -> list[ImageContent]:
     """One already-bounded attachment, which is the shape that reaches ``prompt``.
 
-    A WIRE paste (``{"data_b64": ...}``) is decoded by the imaging pipeline on
-    the way in, and an entry the sniffer does not recognise is DROPPED there —
-    so a wire fixture would have to carry a real encoded image to reach this
-    branch at all, while what the branch decides on is the blocks that arrive.
     The composer's own paste path and every in-process caller hand over
     ``ImageContent``, which ``serving._already_bounded`` passes straight through.
     """
+    return [
+        ImageContent(
+            data=base64.b64encode(_png()).decode("ascii"),
+            mime_type="image/png",
+            path="/tmp/shot.png",
+        )
+    ]
+
+
+def _unusable_image() -> list[ImageContent]:
+    """A block whose bytes are no image, which the successor's replay would refuse."""
     return [ImageContent(data="AAAA", mime_type="image/png")]
+
+
+def _document() -> dict[str, str]:
+    """The wire's file reference, over bytes the upload already put in the store."""
+    stored = AttachmentStore().put_bytes(b"%PDF-1.4\nthe report\n", "application/pdf")
+    assert stored is not None
+    return {"digest": stored.digest, "name": "report.pdf", "path": "/tmp/report.pdf"}
+
+
+_WAV = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 28).decode("ascii")
 
 
 class PromptHost(DrainHost):
@@ -1033,10 +1072,14 @@ class PromptSession(FakeSession):
     def running_subagents(self) -> int:
         return 0
 
-    async def prompt(self, text: str, images: Any = None, **kwargs: Any) -> None:
+    # ``documents`` is spelled out because admission probes for it: a session that
+    # cannot carry a document refuses one before the drain is even consulted.
+    async def prompt(
+        self, text: str, images: Any = None, documents: Any = None, **kwargs: Any
+    ) -> None:
         self.prompt_calls.append(text)
 
-    def steer(self, text: str, images: Any = None, **kwargs: Any) -> None:
+    def steer(self, text: str, images: Any = None, documents: Any = None, **kwargs: Any) -> None:
         self.steered.append(text)
 
     def subscribe(self, handler: Any) -> Any:  # noqa: ANN401
@@ -1135,29 +1178,227 @@ async def test_a_spooled_prompt_leaves_the_drain_free_to_exit(tmp_path: Path) ->
     assert host._prompt_queue == deque(), "the spool queued a turn locally"
 
 
-@pytest.mark.asyncio
-async def test_a_prompt_with_an_attachment_is_refused_rather_than_spooled(
-    tmp_path: Path,
-) -> None:
-    """The one message the vehicle cannot carry, refused instead of silently shorn.
+# ATTACHMENTS RIDE THE ROW AS STORE REFERENCES. These cells replace
+# ``test_a_prompt_with_an_attachment_is_refused_rather_than_spooled``, which pinned
+# the refusal from when a row could only hold text. The rule it protected still
+# holds — never answer "queued" for a message that would arrive without its file —
+# and the cells below pin both sides of it.
+#
+# THREE DOORS, one rule: a prompt during a drain, and a prompt or a steer inside the
+# update window. (A steer during a plain drain joins the live turn instead.)
+_DOORS = [("drain", "prompt"), ("updating", "prompt"), ("updating", "steer")]
 
-    An inbox row is text. Spooling an image-carrying prompt would answer with a
-    receipt for a message that arrives without its attachment — the user's file
-    lost while they were told it was queued. The refusal returns the draft, and
-    the viewer's composer claim is true there because the text IS still theirs.
-    """
-    host, session = _prompt_host(tmp_path)
-    assert host.begin_drain("runtime-retired", "declined 3x") is True
 
+def _leaving_host(tmp_path: Path, window: str) -> tuple[PromptHost, PromptSession]:
+    """A host whose next message belongs to the successor, through ``window``."""
+    host, session = _prompt_host(tmp_path, busy=window == "drain")
+    if window == "drain":
+        assert host.begin_drain("runtime-retired", "declined 3x") is True
+    else:
+        assert host.begin_retire("runtime-retired") is True
+        host._updating = "0.59.9 → 0.59.11@ead71b673a9a"
+    return host, session
+
+
+async def _refused(host: PromptHost, session: PromptSession, door: str, **fields: Any) -> None:
+    """The refusal, plus what makes it honest: nothing queued, nothing started."""
     with pytest.raises(RuntimeRetiring) as caught:
-        await host.prompt(
-            "what is wrong here?",
-            images=_attachment(),
-            command_id="p" * 8,
-        )
-
+        await getattr(host, door)("what is wrong here?", command_id="p" * 8, **fields)
     assert RuntimeRetiring.REFUSED in str(caught.value), str(caught.value)
-    assert peek_inbox(session.transcript.directory) == [], "the attachment was shed, not queued"
+    assert peek_inbox(session.transcript.directory) == [], "a partial message was queued"
+    assert session.prompt_calls == [] and session.steered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("window", "door"), _DOORS)
+async def test_an_image_is_queued_for_the_successor(tmp_path: Path, window: str, door: str) -> None:
+    """The operator's report: a screenshot must not turn "queued" into a refusal."""
+    host, session = _leaving_host(tmp_path, window)
+
+    receipt = await getattr(host, door)(
+        "what is wrong here?", images=_attachment(), command_id="p" * 8
+    )
+
+    assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+    assert session.prompt_calls == [] and session.steered == [], "it ran on the leaving build"
+    (row,) = peek_inbox(session.transcript.directory)
+    assert (row.text, row.source, row.command_id) == ("what is wrong here?", SOURCE_USER, "p" * 8)
+    (ref,) = row.image_refs
+    assert ref["mime_type"] == "image/png" and ref["origin_path"] == "/tmp/shot.png", ref
+    assert AttachmentStore().get_bytes(ref["digest"]) == (_png(), "image/png")
+    assert row.file_refs == ()
+
+
+@pytest.mark.asyncio
+async def test_an_image_already_in_the_store_is_queued_by_its_digest(tmp_path: Path) -> None:
+    """The desktop sends a digest and no bytes; there is nothing to store again."""
+    stored = AttachmentStore().put_bytes(_png(), "image/png")
+    assert stored is not None
+    host, session = _leaving_host(tmp_path, "drain")
+
+    receipt = await host.prompt("look", images=[{"digest": stored.digest}], command_id="p" * 8)
+
+    assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+    (row,) = peek_inbox(session.transcript.directory)
+    assert [ref["digest"] for ref in row.image_refs] == [stored.digest]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("window", "door"), _DOORS)
+async def test_a_document_is_queued_for_the_successor(
+    tmp_path: Path, window: str, door: str
+) -> None:
+    host, session = _leaving_host(tmp_path, window)
+    document = _document()
+
+    receipt = await getattr(host, door)("summarise it", files=[document], command_id="p" * 8)
+
+    assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+    assert session.prompt_calls == [] and session.steered == [], "it ran on the leaving build"
+    (row,) = peek_inbox(session.transcript.directory)
+    assert row.file_refs == (document,), row.file_refs
+    assert row.image_refs == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["decoded", "wire", "undecodable"])
+@pytest.mark.parametrize(("window", "door"), _DOORS)
+async def test_a_recording_is_refused_rather_than_queued_as_its_text(
+    tmp_path: Path, window: str, door: str, shape: str
+) -> None:
+    """A row has no field for audio, so the words alone would be a different message."""
+    audio: list[Any] = {
+        "decoded": [AudioContent(data=_WAV, mime_type="audio/wav")],
+        "wire": [{"data_b64": _WAV, "mime_type": "audio/wav"}],
+        # Dropped by the decoder, so only what the caller SUBMITTED shows the loss.
+        "undecodable": [{"data_b64": "AAAA", "mime_type": "audio/wav"}],
+    }[shape]
+    host, session = _leaving_host(tmp_path, window)
+    await _refused(host, session, door, audio=audio)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["no image bytes", "undecodable", "store write"])
+@pytest.mark.parametrize(("window", "door"), _DOORS)
+async def test_an_image_the_successor_could_not_open_is_refused_and_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: str, door: str, fault: str
+) -> None:
+    """The replay DROPS a whole message whose image ref is bad, so none is queued.
+
+    The retry under the same id is the other half: a refusal that kept the
+    reservation would answer "already admitted" for a message nobody holds.
+    """
+    host, session = _leaving_host(tmp_path, window)
+    images: list[Any] = _unusable_image()
+    if fault == "undecodable":
+        images = [{"data_b64": "AAAA", "mime_type": "image/png"}]
+    with monkeypatch.context() as patch:
+        if fault == "store write":
+            images = _attachment()
+            patch.setattr(AttachmentStore, "put", lambda *_a, **_k: None)
+        await _refused(host, session, door, images=images)
+
+    receipt = await getattr(host, door)("again", images=_attachment(), command_id="p" * 8)
+
+    assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+    assert [row.text for row in peek_inbox(session.transcript.directory)] == ["again"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "exit committed"])
+async def test_a_message_caught_mid_staging_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """Storing the image suspends, so what happens during it must not strand the id."""
+    host, session = _leaving_host(tmp_path, "drain")
+    started, release = threading.Event(), threading.Event()
+    put = AttachmentStore.put
+
+    def slow_put(self: AttachmentStore, data_b64: str, mime_type: str) -> Any:
+        started.set()
+        assert release.wait(10)
+        return put(self, data_b64, mime_type)
+
+    monkeypatch.setattr(AttachmentStore, "put", slow_put)
+    sending = asyncio.ensure_future(
+        host.prompt("look", images=_attachment(), command_id="p" * 8),
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        if ending == "cancelled":
+            sending.cancel()
+        else:
+            host._busy = False
+            assert host.begin_retire("runtime-retired") is True
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError if ending == "cancelled" else RuntimeRetiring):
+        await asyncio.wait_for(sending, 10)
+
+    assert peek_inbox(session.transcript.directory) == []
+    assert host._command_reservations.reserve("p" * 8, kind="prompt"), "the id was stranded"
+
+
+@pytest.mark.asyncio
+async def test_staging_a_message_with_no_attachments_never_suspends(tmp_path: Path) -> None:
+    """The prelude's ordering depends on it: see ``server.image_blocks_in_thread``."""
+    host, _session = _leaving_host(tmp_path, "drain")
+    staging = host._stage_refs_for_successor([], [])
+    with pytest.raises(StopIteration) as done:
+        staging.send(None)
+    assert done.value.value == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_a_queued_image_reaches_the_successors_model_exactly_once(tmp_path: Path) -> None:
+    """The whole chain: spooled by a draining runtime, replayed by the next one.
+
+    Real sessions on both sides of one directory, because the property is about the
+    REQUEST the successor sends — a ref the replay cannot open looks fine in the row.
+    """
+    from local_operator.session.runtime.process import _drain_inbox_into
+    from tests.unit.session.runtime.test_prompt_admission_race import _idle
+
+    directory = tmp_path / "sess"
+    document = _document()
+    leaving = build_session(directory, ScriptedStream([]))
+    old = ServingSessionHandle(leaving, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        assert old.begin_drain(LEAVING_FOR_BUILD, "0.106.5 -> 0.106.6") is True
+        receipt = await old.prompt(
+            "what is wrong here?",
+            images=[{"data_b64": base64.b64encode(_png()).decode("ascii")}],
+            files=[document],
+            command_id="shot-1",
+        )
+        assert receipt == SPOOL_RECEIPT_PROMPT, receipt
+    finally:
+        await old.dispose()
+
+    stream = ScriptedStream([text_turn(f"reply {i}") for i in range(4)])
+    session = build_session(directory, stream)
+    new = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        for _boot in range(2):
+            await asyncio.wait_for(_drain_inbox_into(new), 30)
+            await asyncio.wait_for(_idle(session, new), 30)
+        assert peek_inbox(directory) == []
+        rows = [m for m in session.history() if "what is wrong here?" in getattr(m, "text", "")]
+        assert len(rows) == 1, rows
+        # Every request, because text-only side calls (titling) share the stream: one
+        # image across them all is also what proves one turn.
+        sent = [
+            block
+            for request in stream.requests
+            for message in request.messages
+            for block in (message.content if isinstance(message.content, list) else [])
+        ]
+        images = [block for block in sent if isinstance(block, ImageContent)]
+        assert [base64.b64decode(block.data)[:8] for block in images] == [_png()[:8]], images
+        names = [block.filename for block in sent if isinstance(block, DocumentContent)]
+        assert names == ["report.pdf"], sent
+    finally:
+        await new.dispose()
 
 
 @pytest.mark.asyncio
@@ -1198,7 +1439,7 @@ async def test_a_build_refusal_names_the_new_build_and_asks_for_the_resend(tmp_p
     with pytest.raises(RuntimeRetiring) as caught:
         await host.prompt(
             "with an attachment",
-            images=_attachment(),
+            images=_unusable_image(),
             command_id="p" * 8,
         )
 

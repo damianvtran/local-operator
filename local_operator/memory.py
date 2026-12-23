@@ -2039,12 +2039,19 @@ def _nested_unbounded_repeat(pattern: str) -> bool:
 #: authorised sibling. Shared by every read that hides a replaced fact
 #: (``search`` and ``tagged``) so two readers cannot develop two definitions of
 #: "replaced"; the outer table must be aliased ``c``.
+#:
+#: The unary ``+`` on scope/owner is a planner constraint, not a semantic one: it
+#: keeps those terms as filters but bars them from choosing an index. The store is
+#: never ANALYZEd, so SQLite scored two equalities on ``ops_owner`` above one on
+#: ``ops_entity`` and, for EVERY candidate row, walked the owner's whole journal
+#: twice (nested) instead of the one entity's few ops. On a 50,902-op store that
+#: was 130-500 ms of CPU per search against 5-23 ms this way.
 _NOT_REPLACED_SQL = (
     "NOT EXISTS (SELECT 1 FROM ops p "
     "JOIN causal_edges e ON e.parent=p.op_id JOIN ops child ON child.op_id=e.op_id "
     "WHERE p.entity_id=c.entity_id AND child.entity_id<>c.entity_id "
-    "AND p.scope=c.scope AND p.owner=c.owner "
-    "AND child.scope=c.scope AND child.owner=c.owner)"
+    "AND +p.scope=c.scope AND +p.owner=c.owner "
+    "AND +child.scope=c.scope AND +child.owner=c.owner)"
 )
 
 
@@ -4895,8 +4902,15 @@ class MemoryStore:
             # SQLite FTS5 ``bm25()`` is negative (more negative = better match), so
             # scaling candidate rows by 0.72 softly demotes them without letting weak
             # stated hits starve strong candidates out of the bounded rerank pool.
+            if suggest:
+                # One snapshot for the ranking read and the per-term reads below, which
+                # are joined on ``recall.rowid``. Another session's revision re-inserts
+                # its row under a new rowid, so without this a write landing in between
+                # would drop, or misattribute, a hit. A WAL reader blocks no writer.
+                db.execute("BEGIN")
             rows = db.execute(
-                "SELECT c.entity_id,c.scope,c.op_id,c.fact,bm25(recall,0,4.0,2.0,1.0) "
+                "SELECT c.entity_id,c.scope,c.op_id,c.fact,bm25(recall,0,4.0,2.0,1.0),"
+                "recall.rowid "
                 "FROM recall JOIN current c ON c.entity_id=recall.entity_id "
                 f"WHERE recall MATCH ? AND {where} AND {_NOT_REPLACED_SQL} "
                 "AND (json_extract(c.fact,'$.expires_at') IS NULL "
@@ -4972,34 +4986,28 @@ class MemoryStore:
             # budget once, or they crowd out a distinct matching fact (measured:
             # 2 entries / 1 fact, the third relevant fact never rendered).
             seen: set[str] = set()
-            # Document frequency is indexed, not an O(bank) Python pass. Ask FTS
-            # itself for per-term matches so porter stemming cannot disagree.
-            authorized_count = (
-                db.execute(f"SELECT count(*) FROM current WHERE {where}", values).fetchone()[0]
-                if suggest
-                else 0
-            )
+            # The suggestion tail runs before EVERY model call, so its work must be
+            # per TERM, never per (row, term): asking FTS "does this row match this
+            # term" row by row walked each term's whole posting list up to 50 x 24
+            # times. One statement per term answers it for the whole pool. FTS stays
+            # the judge, so porter stemming cannot disagree with the ranking query.
+            term_rows = self._term_rows(db, terms, [row[5] for row in rows]) if suggest else {}
+            rare: dict[str, bool] = {}
             for _score, _created_at, _entity_id, row, fact in ranked:
                 if suggest:
-                    hits = []
-                    specific = False
-                    for term in terms:
-                        hit = db.execute(
-                            "SELECT 1 FROM recall WHERE entity_id=? AND recall MATCH ?",
-                            (row[0], '"' + term + '"'),
-                        ).fetchone()
-                        if hit:
-                            hits.append(term)
-                            freq = db.execute(
-                                "SELECT count(*) FROM recall JOIN current c "
-                                "ON c.entity_id=recall.entity_id WHERE recall MATCH ? "
-                                f"AND {where}",
-                                ['"' + term + '"', *values],
-                            ).fetchone()[0]
-                            specific |= len(term) >= 4 and freq <= max(2, authorized_count * 0.01)
+                    hits = [term for term in terms if row[5] in term_rows[term]]
                     coverage = len(hits) / len(terms)
-                    if not ((len(hits) >= 2 and coverage >= 0.4) or (specific and coverage >= 0.5)):
-                        continue
+                    if not (len(hits) >= 2 and coverage >= 0.4):
+                        # Two hits with half the terms already passed above, so rarity
+                        # can only decide a row with ONE hit. Reading it any earlier
+                        # would buy a frequency count that no admission consults.
+                        if not hits or coverage < 0.5:
+                            continue
+                        term = hits[0]
+                        if term not in rare:
+                            rare[term] = len(term) >= 4 and self._is_rare(db, term, where, values)
+                        if not rare[term]:
+                            continue
                     key = _suggestion_key(fact)
                     if key in seen:
                         continue
@@ -5042,6 +5050,44 @@ class MemoryStore:
                 if len(result) >= min(limit, 3 if suggest else limit):
                     break
             return result
+
+    @staticmethod
+    def _term_rows(
+        db: sqlite3.Connection, terms: list[str], rowids: list[int]
+    ) -> dict[str, set[int]]:
+        """Which of ``rowids`` (``recall`` rows) each term matches, one statement per term.
+
+        ``+rowid`` keeps the list a filter over the term's postings. Without it FTS5
+        takes the list as a rowid lookup and restarts the MATCH once per candidate,
+        which is the per-row cost this exists to remove.
+        """
+        marks = ",".join("?" for _ in rowids)
+        return {
+            term: {
+                found[0]
+                for found in db.execute(
+                    f"SELECT rowid FROM recall WHERE recall MATCH ? AND +rowid IN ({marks})",
+                    ['"' + term + '"', *rowids],
+                )
+            }
+            for term in (terms if rowids else ())
+        }
+
+    @staticmethod
+    def _is_rare(db: sqlite3.Connection, term: str, where: str, values: list[str]) -> bool:
+        """Whether ``term`` is in at most max(2, 1%) of the memories this identity may read.
+
+        The count stops one past the limit: only the comparison matters, and a common
+        term would otherwise read every matching row to learn it is common.
+        """
+        authorized = db.execute(f"SELECT count(*) FROM current WHERE {where}", values).fetchone()[0]
+        most = max(2, authorized * 0.01)
+        found = db.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM recall JOIN current c "
+            f"ON c.entity_id=recall.entity_id WHERE recall MATCH ? AND {where} LIMIT ?)",
+            ['"' + term + '"', *values, int(most) + 1],
+        ).fetchone()[0]
+        return found <= most
 
     #: Recall-telemetry dedup window. Several reads of one fact inside one turn are
     #: one recall: a turn that searches, then shows, then re-searches the same fact

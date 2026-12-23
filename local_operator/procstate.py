@@ -37,12 +37,13 @@ written twice before and got the zombie case right in only one of the two.
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -571,6 +572,12 @@ class ProcessSample:
     #: does not mean "exited" -- see ``owned_process_group._exited``.
     threads: int | None = None
 
+    #: macOS kernel record only: the start in microseconds since the epoch, for
+    #: ordering a start against a file's mtime. ``birth`` cannot do that: it is
+    #: rounded down to the second. ``None`` where only ``ps`` answered. Never an
+    #: identity, so it takes no part in comparing samples.
+    started_us: int | None = field(default=None, compare=False)
+
     def is_birth(self, scheme: str | None, token: str | None) -> bool | None:
         """Whether THIS sample's process is the one that produced ``token``.
 
@@ -728,9 +735,12 @@ _KINFO_PROC_SIZE = 648
 _KINFO_STARTTIME_OFFSET = 0
 _KINFO_STAT_OFFSET = 36
 _KINFO_PID_OFFSET = 40
+#: ``kp_eproc.e_ppid`` (int32), in the second half of the struct.
+_KINFO_PPID_OFFSET = 560
 #: ``SZOMB`` in ``sys/proc.h``: "awaiting collection by parent".
 _SZOMB = 5
 _CTL_KERN, _KERN_PROC, _KERN_PROC_PID = 1, 14, 1
+_KERN_PROCARGS2 = 49
 _LSTART_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _LSTART_MONTHS = (
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -754,6 +764,85 @@ def _lstart_token(start_seconds: int) -> str:
         f"{_LSTART_DAYS[t.tm_wday]} {_LSTART_MONTHS[t.tm_mon - 1]} {t.tm_mday} "
         f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} {t.tm_year}"
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _sysctl_functions() -> tuple[Any, Any] | None:
+    """libc's ``(sysctl, sysctlbyname)``, or ``None`` where they cannot be loaded.
+
+    ``ctypes`` is imported here because this module is on the CLI startup path.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        by_mib, by_name = libc.sysctl, libc.sysctlbyname
+    except Exception:  # noqa: BLE001 — no ctypes/libc: the caller asks the program
+        return None
+    size = ctypes.POINTER(ctypes.c_size_t)
+    tail = [ctypes.c_void_p, size, ctypes.c_void_p, ctypes.c_size_t]
+    by_mib.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, *tail]
+    by_name.argtypes = [ctypes.c_char_p, *tail]
+    by_mib.restype = by_name.restype = ctypes.c_int
+    return by_mib, by_name
+
+
+def _sysctl_read(key: str | tuple[int, ...], capacity: int | None = None) -> bytes | None:
+    """One macOS ``sysctl`` value as raw bytes; ``None`` when the kernel refuses it.
+
+    WHY NOT RUN ``sysctl``/``ps``/``vm_stat``: they are thin printers over this call,
+    and starting ANY program costs about 260 ms on the operator's Mac (2026-12-22),
+    so three of them made every bash command 0.8 s slower. Without ``capacity`` the
+    kernel is asked for the size first, for values whose length varies.
+    """
+    functions = _sysctl_functions()
+    if functions is None:
+        return None
+    import ctypes
+
+    if isinstance(key, str):
+        call, name = functions[1], (key.encode("ascii"),)
+    else:
+        call, name = functions[0], ((ctypes.c_int * len(key))(*key), len(key))
+    size = ctypes.c_size_t(0)
+    if capacity is None:
+        if call(*name, None, ctypes.byref(size), None, 0) != 0:
+            return None
+        capacity = size.value
+    buffer = ctypes.create_string_buffer(max(1, capacity))
+    size.value = capacity
+    if call(*name, buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    return buffer.raw[: size.value]
+
+
+def sysctl_uints(name: str) -> tuple[int, ...] | None:
+    """A macOS ``sysctl`` holding one unsigned number, as a 1-tuple, or a struct's
+    leading 64-bit fields. ``None`` when it does not exist or has another shape.
+    """
+    raw = _sysctl_read(name, 256)
+    if raw is None:
+        return None
+    if len(raw) == 4:
+        return (int.from_bytes(raw, sys.byteorder),)
+    if not raw or len(raw) % 8:
+        return None
+    return tuple(int.from_bytes(raw[at : at + 8], sys.byteorder) for at in range(0, len(raw), 8))
+
+
+def _kinfo_proc(pid: int) -> bytes | None:
+    """``struct kinfo_proc`` for ``pid``: ``b""`` when there is no such process,
+    ``None`` when the answer cannot be trusted (see ``_KINFO_PROC_SIZE``).
+    """
+    import struct
+
+    raw = _sysctl_read((_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid), _KINFO_PROC_SIZE)
+    if not raw:
+        return raw
+    if len(raw) != _KINFO_PROC_SIZE:
+        return None
+    (echoed,) = struct.unpack_from("=i", raw, _KINFO_PID_OFFSET)
+    return raw if echoed == pid else None
 
 
 def _sysctl_samples(pids: Sequence[int]) -> dict[int, ProcessSample] | None:
@@ -786,45 +875,91 @@ def _sysctl_samples(pids: Sequence[int]) -> dict[int, ProcessSample] | None:
     size or echoed pid does not match the layout above) and sends the caller to
     the ``ps`` probe, so doubt degrades to the old cost, never to a guess.
     """
-    try:
-        import ctypes
-        import struct
+    import struct
 
-        libc = ctypes.CDLL(None, use_errno=True)
-        sysctl = libc.sysctl
-    except Exception:  # noqa: BLE001 — no ctypes/libc: let `ps` answer
-        return None
-    sysctl.argtypes = [
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.c_uint,
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-    ]
-    sysctl.restype = ctypes.c_int
     samples: dict[int, ProcessSample] = {}
-    buffer = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
     for pid in pids:
-        mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
-        size = ctypes.c_size_t(_KINFO_PROC_SIZE)
-        if sysctl(mib, 4, buffer, ctypes.byref(size), None, 0) != 0:
+        raw = _kinfo_proc(pid)
+        if raw is None:
             return None
-        if size.value == 0:
+        if not raw:
             # No such process: absent, exactly as `ps` omits a pid it cannot find.
             continue
-        raw = buffer.raw
-        if size.value != _KINFO_PROC_SIZE:
-            return None
-        (echoed,) = struct.unpack_from("=i", raw, _KINFO_PID_OFFSET)
-        if echoed != pid:
-            return None
         (start_seconds,) = struct.unpack_from("=q", raw, _KINFO_STARTTIME_OFFSET)
         samples[pid] = ProcessSample(
             zombie=raw[_KINFO_STAT_OFFSET] == _SZOMB,
             birth=_lstart_token(start_seconds),
+            # ``tv_usec`` (int32) follows ``tv_sec`` in the same ``timeval``.
+            started_us=start_seconds * 1_000_000
+            + struct.unpack_from("=i", raw, _KINFO_STARTTIME_OFFSET + 8)[0],
         )
     return samples
+
+
+def native_local_lstart(pid: int) -> str | None:
+    """``LC_ALL=C ps -o lstart= -p <pid>`` (stripped) on macOS, without the ``ps``.
+
+    A second rendering of the same ``p_starttime`` because the bash tool's group
+    ledger stores what ``ps`` prints in LOCAL time with its day padding intact
+    (``Tue Dec  1 ...``), and its sweep compares that text byte for byte.
+
+    ``""`` is an answer, no such process. ``None`` means "not answered here" (not
+    macOS, or a layout this module does not know); the caller then asks ``ps``.
+    """
+    if _PLATFORM != "darwin":
+        return None
+    raw = _kinfo_proc(pid)
+    if not raw:
+        return None if raw is None else ""
+    import struct
+    import time
+
+    (start_seconds,) = struct.unpack_from("=q", raw, _KINFO_STARTTIME_OFFSET)
+    # A new `ps` reads the machine's zone as it is now; this process may have cached
+    # the one it started in.
+    time.tzset()
+    t = time.localtime(start_seconds)
+    return (
+        f"{_LSTART_DAYS[t.tm_wday]} {_LSTART_MONTHS[t.tm_mon - 1]} {t.tm_mday:2d} "
+        f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d} {t.tm_year}"
+    )
+
+
+def native_parent_and_command(pid: int) -> tuple[int, str] | None:
+    """``(ppid, command)`` as ``ps -o ppid=,command=`` prints them, on macOS.
+
+    ``None`` means "ask ``ps``", and it covers every case where the text could differ:
+    another account's process (the kernel gives its arguments only to root, which
+    ``ps`` is), a zombie, a process that has gone, and any argument that is not plain
+    printable ASCII, which ``ps`` escapes.
+    """
+    if _PLATFORM != "darwin":
+        return None
+    raw = _kinfo_proc(pid)
+    if not raw or raw[_KINFO_STAT_OFFSET] == _SZOMB:
+        return None
+    import struct
+
+    (ppid,) = struct.unpack_from("=i", raw, _KINFO_PPID_OFFSET)
+    # argc, the executable's path, NUL padding, then argc NUL-terminated arguments
+    # (the environment follows, and is never decoded here).
+    block = _sysctl_read((_CTL_KERN, _KERN_PROCARGS2, pid))
+    if block is None or len(block) < 4:
+        return None
+    (argc,) = struct.unpack_from("=i", block, 0)
+    path_end = block.find(b"\0", 4)
+    if argc <= 0 or path_end < 0:
+        return None
+    start = path_end
+    while start < len(block) and block[start] == 0:
+        start += 1
+    arguments = block[start:].split(b"\0", argc)
+    if len(arguments) <= argc:
+        return None
+    command = b" ".join(arguments[:argc])
+    if any(byte < 0x20 or byte > 0x7E for byte in command):
+        return None
+    return ppid, command.decode("ascii").strip()
 
 
 def process_samples(pids: Iterable[int]) -> dict[int, ProcessSample]:

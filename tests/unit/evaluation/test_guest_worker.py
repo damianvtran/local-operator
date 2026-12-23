@@ -7169,9 +7169,9 @@ class TestMatchedEvaluationHooks:
         [
             (
                 "integrity",
-                16,
+                10,
                 "integrity-gate-request-budget",
-                "Artifact integrity repair request budget reached (15 of 16 requests used)",
+                "Artifact integrity repair request budget reached (9 of 10 requests used)",
                 "integrity_gate_budget_hit",
                 "integrity_gate_requests",
             ),
@@ -7276,8 +7276,7 @@ class TestMatchedEvaluationHooks:
                 ]
             if call_num["n"] == 2:
                 draft = (
-                    "I didn't scroll through the compiled PDF to look at the figure, "
-                    "so check that it rendered as expected."
+                    "I left the import dialog open without confirming the import."
                     if gate_kind == "skipped_verification"
                     else "Primary task complete."
                 )
@@ -7352,7 +7351,7 @@ class TestMatchedEvaluationHooks:
     @pytest.mark.parametrize(
         ("gate_kind", "expected_limit", "hit_key"),
         [
-            ("integrity", 16, "integrity_gate_budget_hit"),
+            ("integrity", 10, "integrity_gate_budget_hit"),
             ("visual", 6, "visual_gate_budget_hit"),
             ("skipped_verification", 5, "skipped_verification_budget_hit"),
         ],
@@ -7435,8 +7434,7 @@ class TestMatchedEvaluationHooks:
                 ]
             if call_num["n"] == 2:
                 draft = (
-                    "I didn't scroll through the compiled PDF to look at the figure, "
-                    "so check that it rendered as expected."
+                    "I left the import dialog open without confirming the import."
                     if gate_kind == "skipped_verification"
                     else "Primary task complete."
                 )

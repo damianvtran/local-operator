@@ -36,6 +36,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.harness.types import ImageContent
 from local_operator.session.errors import RuntimeRetiring, admission_error
 from local_operator.session.goal_judge import goal_continuation_prompt
 from local_operator.session.runtime.inbox import SPOOL_RECEIPT_PROMPT
@@ -53,7 +54,7 @@ from local_operator.tui.app import (
     _retiring_notice_text,
 )
 from local_operator.tui.events import UserMessageStart
-from local_operator.tui.widgets.editor import Editor
+from local_operator.tui.widgets.editor import Attachment, Editor
 from local_operator.tui.widgets.transcript import (
     QUEUED_ROW_TEXT,
     QUEUED_ROW_TEXT_OLDER,
@@ -884,6 +885,42 @@ async def test_esc_takes_a_queued_prompt_back_out_of_the_spool() -> None:
         assert [n._text for n in _notices(app)] == [QUEUED_PROMPT_TAKEN_BACK_NOTICE], [
             n._text for n in _notices(app)
         ]
+
+
+@pytest.mark.asyncio
+async def test_esc_takes_a_queued_prompts_image_back_with_its_words() -> None:
+    """A draining runtime queues images too, so the recall must hand them back.
+
+    The spool row is gone once the recall lands, which makes the composer the only
+    copy: a marker returned without its image would resend as a message that points
+    at a picture nobody has.
+    """
+    image = ImageContent(data="AAAA", mime_type="image/png")
+    session = _queued_session()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(100, 24)) as pilot:
+        editor = await _boot(pilot, app)
+        editor.text = "what is wrong in [Image #1]"
+        editor.adopt_attachments({1: Attachment(image, "[Image #1]")})
+        await _send_queued(pilot, editor, editor.text, session)
+        sent = [block.data for block in session.prompt_images[-1]]
+        assert sent == [image.data], "premise: the image was sent"
+        _spool_row(app, session.queued_ids[-1], "what is wrong in [Image #1]")
+
+        await pilot.press("escape")
+        for _ in range(50):
+            await pilot.pause()
+            await asyncio.sleep(0.01)
+            if editor.text:
+                break
+
+        assert editor.text == "what is wrong in [Image #1]", editor.text
+        held = [
+            entry.image.data
+            for entry in editor.attachments().values()
+            if isinstance(entry, Attachment)
+        ]
+        assert held == [image.data], "the recall kept the marker and dropped the image"
 
 
 @pytest.mark.asyncio

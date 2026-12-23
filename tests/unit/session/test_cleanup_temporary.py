@@ -454,6 +454,41 @@ def test_the_tick_skips_a_fresh_pass_and_an_empty_store(root: Path) -> None:
     assert cleanup._temporary_tick(root, provider, actor="t") is None
 
 
+def test_an_unmarked_store_is_walked_once_until_a_mark_moves_the_stamp(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every session process ticks each minute; the walk stats every directory."""
+    provider = lambda: OFF  # noqa: E731
+    _session(root, A, idle_s=time.time() - NOW + WINDOW_S + 60, mark_age_s=None)
+    walks: list[int] = []
+    real = cleanup._marked_temporary_dirs
+
+    def counting(sessions_dir: Path) -> list[Path]:
+        walks.append(1)
+        return real(sessions_dir)
+
+    monkeypatch.setattr(cleanup, "_marked_temporary_dirs", counting)
+    # A leftover state file from an old pass must not defeat it: its stamp is
+    # stale for ever, because an empty pass writes nothing.
+    state = root / "sessions" / temp.STATE_NAME
+    state.write_text('{"v": 1, "evaluated_at": 1.0, "sessions": {}}')
+    for _ in range(5):
+        cleanup._temporary_tick(root, provider, actor="t")
+    assert len(walks) == 1
+    # The backstop, for a mark that arrived without moving the stamp.
+    stamp, looked = cleanup._TEMPORARY_EMPTY[str(root / "sessions")]
+    cleanup._TEMPORARY_EMPTY[str(root / "sessions")] = (
+        stamp,
+        looked - cleanup.TEMPORARY_RECHECK_S - 1,
+    )
+    cleanup._temporary_tick(root, provider, actor="t")
+    assert len(walks) == 2
+    # A real mark is seen on the very next tick.
+    assert temp.write_mark(root, A, True, by="cli", now=time.time() - WINDOW_S - 60).ok
+    result = cleanup._temporary_tick(root, provider, actor="t")
+    assert result is not None and result.expired == [A]
+
+
 def test_start_is_idempotent(tmp_path: Path) -> None:
     class Manager:
         def get_nested_value(self, _path: object, default: object) -> object:

@@ -111,6 +111,7 @@ from local_operator.server.models.desktop_team_bridge_owner_audit import (
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes import vault_onboarding
 from local_operator.server.routes.desktop_sessions import reply
+from local_operator.server.utils.executors import run_interactive
 from local_operator.team_bridge.emoji_names import (
     ACCEPTED_FORMS_HINT,
     normalize_reaction_emoji,
@@ -5503,7 +5504,10 @@ async def list_requests(
         )
     )
     items = page.get("items") or []
-    asks = approvals.bridge_asks_by_message(config_dir)
+    # OFF THE LOOP, like every local read below: the index scan walks one file per
+    # session with asks and the intent ledger is SQLite. On the loop this froze
+    # the whole server while other threads were in the same index.
+    asks = await run_interactive(request.app, approvals.bridge_asks_by_message, config_dir)
     listed = {
         str((item.get("message") or {}).get("id") or "")
         for item in items
@@ -5513,7 +5517,9 @@ async def list_requests(
         ask.status in ("open", "timed_out") and message_id not in listed
         for message_id, ask in asks.items()
     )
-    if stranded or approvals.has_batch_leftovers(config_dir, context.owner):
+    if stranded or await run_interactive(
+        request.app, approvals.has_batch_leftovers, config_dir, context.owner
+    ):
         ledger = await _conversation_reply(
             wire.decisions(
                 tenant_id=context.tenant_id, role="made", limit=100, access=context.access
@@ -5522,13 +5528,12 @@ async def list_requests(
         if await approvals.reconcile_with_ledger(
             config_dir, context.owner, ledger.get("items") or []
         ):
-            asks = approvals.bridge_asks_by_message(config_dir)
-    rows = approvals.request_rows(
-        items,
-        asks,
-        tenant_id=context.tenant_id,
-        unsent=approvals.unsent_decisions(config_dir, context.owner, asks),
+            asks = await run_interactive(request.app, approvals.bridge_asks_by_message, config_dir)
+    unsent = await run_interactive(
+        request.app, approvals.unsent_decisions, config_dir, context.owner, asks
     )
+    # Pure projection of what was just read; nothing here touches disk.
+    rows = approvals.request_rows(items, asks, tenant_id=context.tenant_id, unsent=unsent)
     return reply(
         {
             "tenant_id": context.tenant_id,
@@ -5582,7 +5587,9 @@ async def authorize_decision(
     body, selection = await _selection_body(request, ApprovalsAuthorizeIn)
     _wire, context = await _decide_context(config_manager, body.expected_account_id)
     config_dir = Path(config_manager.config_dir)
-    conflicts = approvals.conflicting_selection(config_dir, context.owner, selection)
+    conflicts = await run_interactive(
+        request.app, approvals.conflicting_selection, config_dir, context.owner, selection
+    )
     if conflicts:
         _raise_decide("earlier_decision_unconfirmed", {"items": conflicts})
     return reply(
@@ -5630,8 +5637,12 @@ async def decide_requests(
     # One word per ask (design (c)): a selection naming the other word than an
     # unconfirmed batch is refused WHOLE — before any intent write and with
     # zero hub calls — whether or not the caller went through ``…/authorize``.
-    conflicts = approvals.conflicting_selection(
-        Path(config_manager.config_dir), context.owner, selection
+    conflicts = await run_interactive(
+        request.app,
+        approvals.conflicting_selection,
+        Path(config_manager.config_dir),
+        context.owner,
+        selection,
     )
     if conflicts:
         _raise_decide("earlier_decision_unconfirmed", {"items": conflicts})
@@ -5736,11 +5747,14 @@ async def decide_request_from_card(
     # lower-cased, and a word outside the closed set must never be recorded.
     if word not in HUMAN_DECISION_WORDS:
         raise ValueError(_CARD_REFUSALS["not_a_decision_word"])
-    ask = approvals.bridge_asks_by_message(config_dir).get(message_id)
+    # ``to_thread`` rather than the interactive lane: this door is handed a
+    # config dir, not the request, so it has no ``app.state.executors`` to name.
+    asks = await asyncio.to_thread(approvals.bridge_asks_by_message, config_dir)
+    ask = asks.get(message_id)
     if ask is None or ask.ask_id != ask_id:
         return None
     try:
-        owner = Store(config_dir).active_owner_readonly()
+        owner = await asyncio.to_thread(Store(config_dir).active_owner_readonly)
     except StoreRefused:
         owner = None
     if owner is None:
@@ -5753,7 +5767,9 @@ async def decide_request_from_card(
         if getattr(context, "read_only", False):
             raise ValueError(_CARD_REFUSALS["feature_off"])
         selection = [approvals.Selection(message_id, word)]
-        if approvals.conflicting_selection(config_dir, context.owner, selection):
+        if await asyncio.to_thread(
+            approvals.conflicting_selection, config_dir, context.owner, selection
+        ):
             raise ValueError(_CARD_REFUSALS["earlier_decision_unconfirmed"])
         outcome = await approvals.decide_selection(
             wire,

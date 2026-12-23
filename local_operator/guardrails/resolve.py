@@ -34,13 +34,13 @@ scrutiny (opaque, empty, unknown cwd), never less.
 from __future__ import annotations
 
 import dataclasses
-import fnmatch
+import functools
 import itertools
 import re
 import shutil
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -363,6 +363,9 @@ class _WholeBody:
 #: inside backticks, which is read from the backtick body with bash's ``\``
 #: escapes undone (the text a nested walk of that body sees).
 _PsubSpan = tuple[str, int, int]
+#: What each ``$((`` of ONE text was read as, by its offset (see
+#: :func:`_psub_word_piece`): ``(index_after, status, spans)``.
+_PsubRead = dict[int, tuple[int, str, list[_PsubSpan]]]
 
 
 @dataclass
@@ -388,7 +391,7 @@ def _psub_backtick_end(text: str, j: int) -> int:
 
 
 def _psub_paren_group_end(
-    text: str, j: int, found: list[_PsubSpan] | None = None
+    text: str, j: int, found: list[_PsubSpan], read: _PsubRead
 ) -> tuple[int, str]:
     """Skip a non-command ``(…)`` group (extglob, array value, arithmetic) at ``text[j] == '('``.
 
@@ -400,7 +403,7 @@ def _psub_paren_group_end(
     while j < n:
         ch = text[j]
         if ch in "'\"`$\\":
-            k, status = _psub_word_piece(text, j, found)
+            k, status = _psub_word_piece(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status
             j = k
@@ -415,18 +418,22 @@ def _psub_paren_group_end(
     return n, _PSUB_OPEN
 
 
-def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) -> tuple[int, str]:
+def _psub_word_piece(text: str, j: int, found: list[_PsubSpan], read: _PsubRead) -> tuple[int, str]:
     """Skip one quoted/escaped/expansion piece of a word at ``text[j]``.
 
     ``text[j]`` is one of ``' " ` $ \\``. Returns ``(index_after, status)``.
     Command substitutions recurse into :func:`_psub_scan` so a ``case`` or
     nested process substitution inside them is read by the same rules.
 
-    ``found`` (when given) collects the redirect bodies read inside the
+    ``found`` collects the redirect bodies read inside the
     piece's substitutions, at any depth (PR #5070 round 2, R2-1): the shared
     lexer cuts a nested ``$(…)``/backtick/``<(…)`` text at ``;``, ``|`` or
     newline inside a redirect body, so the nested walk level only ever sees
     the cut body; the whole one has to come from the level that read it.
+
+    ``read`` remembers each ``$((``, which can be read twice. Both readings meet
+    every ``$((`` nested in it, so without this each level doubled the work: 24
+    unclosed ones took over 20 s.
     """
     n = len(text)
     ch = text[j]
@@ -439,7 +446,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         end = _psub_backtick_end(text, j + 1)
         if end == -1:
             return n, _PSUB_OPEN
-        if found is not None and ("<(" in text[j:end] or ">(" in text[j:end]):
+        if "<(" in text[j:end] or ">(" in text[j:end]:
             # Bash undoes ``\\``, ``\```` and ``\$`` in a backtick body before
             # running it; read that text, which is what its nested walk sees.
             inner = re.sub(r"\\([\\`$])", r"\1", text[j + 1 : end - 1])
@@ -456,7 +463,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
                 if c == "$" and text[k + 1 : k + 2] not in ("(", "{", "["):
                     k += 1
                     continue
-                k, status = _psub_word_piece(text, k, found)
+                k, status = _psub_word_piece(text, k, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
@@ -473,16 +480,18 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         # >(BODY))`` written without the space). A paren count cannot tell the
         # two apart (a ``case`` pattern's ``)`` skews it), so the text is also
         # read as commands; when that reading is whole, it is the one used.
-        end, status, spans = _psub_scan(text, j + 2, closing=True)
-        if status == _PSUB_OK:
-            if found is not None:
-                found.extend(spans)
-            return end, status
-        return _psub_paren_group_end(text, j + 1, found)
+        if j not in read:
+            end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+            if status != _PSUB_OK:
+                spans = []
+                end, status = _psub_paren_group_end(text, j + 1, spans, read)
+            read[j] = end, status, spans
+        end, status, spans = read[j]
+        found.extend(spans)
+        return end, status
     if nxt == "(":
-        end, status, spans = _psub_scan(text, j + 2, closing=True)
-        if found is not None:
-            found.extend(spans)
+        end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+        found.extend(spans)
         return end, status
     if nxt == "{":
         # Not ``_match_brace``: a ``}`` inside a nested ``$(…)`` or backtick
@@ -492,7 +501,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
         while k < n:
             c = text[k]
             if c in "'\"`\\" or (c == "$" and text[k + 1 : k + 2] in ("(", "{", "[", "'")):
-                k, status = _psub_word_piece(text, k, found)
+                k, status = _psub_word_piece(text, k, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
@@ -511,7 +520,7 @@ def _psub_word_piece(text: str, j: int, found: list[_PsubSpan] | None = None) ->
 
 
 def _psub_word_end(
-    text: str, j: int, found: list[_PsubSpan] | None, *, redirect: bool = False
+    text: str, j: int, found: list[_PsubSpan], read: _PsubRead, *, redirect: bool = False
 ) -> tuple[int, str]:
     """Index just past the shell word at ``text[j]``, and a status.
 
@@ -530,26 +539,25 @@ def _psub_word_end(
         if ch in "<>":
             if text[j + 1 : j + 2] != "(":
                 break
-            end, status, spans = _psub_scan(text, j + 2, closing=True)
-            if found is not None:
-                if redirect:
-                    # Unreadable (-1): the caller fails closed on the text
-                    # from this opener onward.
-                    found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
-                found.extend(spans)
+            end, status, spans = _psub_scan(text, j + 2, closing=True, read=read)
+            if redirect:
+                # Unreadable (-1): the caller fails closed on the text
+                # from this opener onward.
+                found.append((text, j + 2, end - 1 if status == _PSUB_OK else -1))
+            found.extend(spans)
             if status != _PSUB_OK:
                 return n, status
             j = end
             continue
         if ch == "(":
             if j > start and text[j - 1] in "?*+@!=":
-                j, status = _psub_paren_group_end(text, j, found)
+                j, status = _psub_paren_group_end(text, j, found, read)
                 if status != _PSUB_OK:
                     return n, status
                 continue
             break
         if ch in "'\"`$\\":
-            j, status = _psub_word_piece(text, j, found)
+            j, status = _psub_word_piece(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status
             continue
@@ -557,7 +565,9 @@ def _psub_word_end(
     return j, _PSUB_OK
 
 
-def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_PsubSpan]]:
+def _psub_scan(
+    text: str, i: int, *, closing: bool, read: _PsubRead | None = None
+) -> tuple[int, str, list[_PsubSpan]]:
     """Read a shell command list from ``text[i]``, bash-style enough to find its end.
 
     ``closing=True``: ``text[i]`` is just past ``<(``/``>(``/``$(``; returns
@@ -574,7 +584,10 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
     Heredoc bodies are skipped as data, ``#`` comments run to the newline, and
     ``case`` arms are tracked so an unparenthesised pattern's ``)`` does not
     end the body (bash parses the ``case`` grammar, not a paren count).
+
+    ``read`` is shared by every scan of the same ``text`` that this one starts.
     """
+    read = {} if read is None else read
     n = len(text)
     depth = 0  # subshell parens opened inside this list
     #: Open ``case`` frames: [paren depth, phase]; phase is "subject", "in",
@@ -671,7 +684,7 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
             # An operand process substitution (or the start of a word): its
             # own body is read whole but not reported (out of this fix's
             # scope); redirect bodies nested inside it are.
-            end, status = _psub_word_end(text, j, found)
+            end, status = _psub_word_end(text, j, found, read)
             if status != _PSUB_OK:
                 return n, status, found
             j = end
@@ -690,13 +703,13 @@ def _psub_scan(text: str, i: int, *, closing: bool) -> tuple[int, str, list[_Psu
             j += len(op)
             while j < n and text[j] in " \t":
                 j += 1
-            end, status = _psub_word_end(text, j, found, redirect=True)
+            end, status = _psub_word_end(text, j, found, read, redirect=True)
             if status != _PSUB_OK:
                 return n, status, found
             j = end
             continue
         # A plain word.
-        end, status = _psub_word_end(text, j, found)
+        end, status = _psub_word_end(text, j, found, read)
         if status != _PSUB_OK:
             return n, status, found
         if end == j:
@@ -1047,6 +1060,10 @@ def scan(
 # ---------------------------------------------------------------------------
 
 _DOLLAR_RE = re.compile(r"\$\{([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$([@*#?$!\-0-9])")
+#: ``${…`` holding an operator that may assign or replace. Read once per
+#: ``}``-free stretch from its FIRST ``${``, which covers every later one: a
+#: plain ``\$\{[^}]*[:+?=-]`` rereads the stretch from each unclosed ``${``.
+_PARAM_OPERATOR_RE = re.compile(r"(?:\A|\})(?>[^}]*?\$\{)[^}:+?=-]*+[:+?=-]")
 _BRACE_DEFAULT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(:?[-=])(.*)$")
 
 
@@ -1372,10 +1389,15 @@ def expand_one(
     pattern_parts: list[str] = []
     globbed = False
     literal_seen = False
+    # Lengths of ``text_parts``/``pattern_parts``, kept up to date rather than
+    # summed again at every ``$NAME`` of a word made of many.
+    text_len = pattern_len = counted = 0
     for index, part in enumerate(parts):
         ref = _param_ref(part.text, env) if part.kind in ("pbare", "pdq") else None
-        text_at = sum(map(len, text_parts)) if ref is not None else 0
-        pattern_at = sum(map(len, pattern_parts)) if ref is not None else 0
+        text_len += sum(map(len, text_parts[counted:]))
+        pattern_len += sum(map(len, pattern_parts[counted:]))
+        counted = len(text_parts)
+        text_at, pattern_at = text_len, pattern_len
         if part.kind in ("sub", "proc"):
             body = part.text.strip()
             out.substitutions.append(part.text)
@@ -1418,9 +1440,9 @@ def expand_one(
                     (
                         ref,
                         text_at,
-                        sum(map(len, text_parts)),
+                        text_at + len(text_parts[-1]),
                         pattern_at,
-                        sum(map(len, pattern_parts)),
+                        pattern_at + len(pattern_parts[-1]),
                         part.kind == "pdq",
                     )
                 )
@@ -1517,10 +1539,29 @@ def expand(word: _RawWord, env: Mapping[str, str], home: str) -> Expanded:
 
 #: ``((…))`` / ``$((…))`` bodies, and the names an arithmetic body assigns:
 #: ``N=1``, ``N+=1`` (any compound op), ``N++``, ``--N``.
-_ARITH_RE = re.compile(r"\(\((.*?)\)\)", re.S)
+#: The name is read from the START of its word, once: a search that may also
+#: start at each later letter of a long word is quadratic in the word.
 _ARITH_ASSIGN_RE = re.compile(
-    r"([A-Za-z_]\w*)\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)"
+    r"(?<!\w)(?:(?![A-Za-z_])\w)*+([A-Za-z_]\w*+)\s*+(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
+    r"|(?:\+\+|--)\s*+([A-Za-z_]\w*+)"
 )
+
+
+def _arith_bodies(text: str) -> list[str]:
+    """Every ``((…))`` body, left to right (``\\(\\((.*?)\\)\\)`` without the retries).
+
+    Once no ``))`` follows, no later ``((`` closes either, so the scan stops
+    instead of reading to the end again from each one.
+    """
+    bodies: list[str] = []
+    start = text.find("((")
+    while start != -1:
+        end = text.find("))", start + 2)
+        if end == -1:
+            break
+        bodies.append(text[start + 2 : end])
+        start = text.find("((", end + 2)
+    return bodies
 
 
 def _arith_assigned(text: str) -> set[str]:
@@ -2260,6 +2301,216 @@ def _is_bounded_temp(text: str, *, temp: bool, opaque: bool, empty: Sequence[str
     return (not tail or tail.startswith("/")) and ".." not in text.split("/")
 
 
+_MKTEMP_CRITICAL_ROOTS = frozenset(
+    {
+        "/System",
+        "/Users",
+        "/Applications",
+        "/Library",
+        "/usr",
+        "/etc",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/private/etc",
+        "/private/var",
+        "/root",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/opt",
+        "/lib",
+        "/lib64",
+    }
+)
+_MKTEMP_PROTECTED_SUBTREES = (
+    "/System",
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/lib",
+    "/lib64",
+    "/root",
+)
+_MKTEMP_CREDENTIAL_DIRNAMES = (".ssh", ".aws", ".gnupg")
+
+
+def _mktemp_norm_cmp(path: str, *, fold: bool) -> str:
+    norm = path.rstrip("/") or "/"
+    return norm.casefold() if fold else norm
+
+
+def _mktemp_same_or_under(path: str, root: str, *, fold: bool) -> bool:
+    p = _mktemp_norm_cmp(path, fold=fold)
+    r = _mktemp_norm_cmp(root, fold=fold)
+    if r == "/":
+        return True
+    return p == r or p.startswith(r + "/")
+
+
+def _is_safe_non_scratch_mktemp_parent(
+    parent: str,
+    state: _State,
+    linked: Collection[str],
+) -> bool:
+    """Fail-closed gate permitting same-directory single-file ``mktemp`` pinning.
+
+    Why: POSIX atomic replacement (``tmp=$(mktemp "$dir/.tmp.XXXXXX"); ...; mv "$tmp" "$dir/file"``)
+    must create the temp file in the destination directory for same-filesystem ``rename(2)``.
+    Without pinning ``parent``, ``"$tmp"`` collapses to bare ``OPAQUE_MARK``, which resolves
+    against ``$HOME`` when ``cwd == $HOME`` and triggers a false ``CRITICAL`` block. This gate
+    pins ONLY verified non-symlink user/project directories outside ``$HOME`` itself, its
+    ancestors, ``.local-operator`` state roots, credential dirs, ``.git``, OS critical
+    roots/subtrees, and installed ``lop`` generations.
+    """
+    if (
+        not parent
+        or not os.path.isabs(parent)
+        or ".." in parent.split("/")
+        or "\x00" in parent
+        or "\n" in parent
+        or "\r" in parent
+        or OPAQUE_MARK in parent
+        or CREDENTIAL_MARK in parent
+    ):
+        return False
+
+    fold = os.name == "nt" or sys.platform == "darwin" or hostpath.active()
+    parent_norm = parent.rstrip("/") or "/"
+    if parent in state.credential_paths or any(
+        _mktemp_same_or_under(parent_norm, cp, fold=fold) for cp in state.credential_paths if cp
+    ):
+        return False
+
+    try:
+        if not os.path.isdir(parent_norm) or os.path.realpath(parent_norm) != parent_norm:
+            return False
+    except OSError:
+        return False
+
+    if any(_mktemp_same_or_under(parent_norm, p, fold=fold) for p in linked if p):
+        return False
+
+    if hostpath.is_root(parent_norm) or hostpath.is_unmapped(parent_norm):
+        return False
+
+    raw_homes: set[str] = set()
+    for candidate in (state.home, state.env.get("HOME")):
+        if candidate:
+            raw_homes.add(candidate)
+    try:
+        expanded_home = os.path.expanduser("~")
+    except Exception:
+        expanded_home = ""
+    if expanded_home and expanded_home != "~" and os.path.isabs(expanded_home):
+        raw_homes.add(expanded_home)
+
+    real_homes: set[str] = set()
+    for home in raw_homes:
+        try:
+            real_home = os.path.realpath(home).rstrip("/") or "/"
+        except OSError:
+            real_home = home.rstrip("/") or "/"
+        if _mktemp_same_or_under(real_home, parent_norm, fold=fold) or _mktemp_same_or_under(
+            home, parent_norm, fold=fold
+        ):
+            return False
+        real_homes.add(real_home)
+
+    if any(
+        (part.casefold() if fold else part) == ".local-operator" for part in parent_norm.split("/")
+    ):
+        return False
+
+    # Imported lazily to avoid circular imports with classify/paths/update.
+    from local_operator.paths import config_dir
+    from local_operator.update import generations_dir, stable_root
+
+    state_roots_raw: list[str] = [str(config_dir())]
+    override_cfg = state.env.get("LOCAL_OPERATOR_CONFIG_DIR")
+    if override_cfg:
+        state_roots_raw.append(override_cfg)
+    for rh in real_homes:
+        state_roots_raw.append(os.path.join(rh, ".local-operator"))
+
+    for sr_raw in state_roots_raw:
+        if not sr_raw:
+            continue
+        sr_in = hostpath.internal(sr_raw)
+        try:
+            sr_real = os.path.realpath(sr_in)
+        except OSError:
+            sr_real = sr_in
+        for sr in (sr_in, sr_real):
+            if _mktemp_same_or_under(parent_norm, sr, fold=fold) or _mktemp_same_or_under(
+                sr, parent_norm, fold=fold
+            ):
+                return False
+
+    for rh in real_homes:
+        for cname in _MKTEMP_CREDENTIAL_DIRNAMES:
+            cdir_in = os.path.join(rh, cname)
+            try:
+                cdir_real = os.path.realpath(cdir_in)
+            except OSError:
+                cdir_real = cdir_in
+            for cdir in (cdir_in, cdir_real):
+                if _mktemp_same_or_under(parent_norm, cdir, fold=fold) or _mktemp_same_or_under(
+                    cdir, parent_norm, fold=fold
+                ):
+                    return False
+
+    if any(part.casefold() == ".git" for part in parent_norm.split("/")):
+        return False
+
+    parent_cmp = _mktemp_norm_cmp(parent_norm, fold=fold)
+    host_sys_roots = hostpath.system_roots()
+    critical_exact = {_mktemp_norm_cmp(r, fold=fold) for r in _MKTEMP_CRITICAL_ROOTS} | {
+        _mktemp_norm_cmp(r, fold=fold) for r in host_sys_roots
+    }
+    if parent_cmp in critical_exact:
+        return False
+
+    # Protect Windows system subtrees (C:\Windows\System32, C:\Program Files\...,
+    # C:\ProgramData\...) while keeping /<drive>/Users exact-only (mirroring POSIX
+    # /Users so C:\Users\alice\Desktop remains eligible while C:\Users is blocked).
+    windows_protected_subtrees = tuple(
+        r
+        for r in host_sys_roots
+        if not re.fullmatch(r"/[a-z]/users", _mktemp_norm_cmp(r, fold=True))
+    )
+    if any(
+        _mktemp_same_or_under(parent_norm, sub, fold=fold)
+        for sub in (*_MKTEMP_PROTECTED_SUBTREES, *windows_protected_subtrees)
+    ):
+        return False
+
+    for inst_raw in (str(stable_root()), str(generations_dir())):
+        if not inst_raw:
+            continue
+        inst_in = hostpath.internal(inst_raw)
+        try:
+            inst_real = os.path.realpath(inst_in)
+        except OSError:
+            inst_real = inst_in
+        for inst in (inst_in, inst_real):
+            if _mktemp_same_or_under(parent_norm, inst, fold=fold) or _mktemp_same_or_under(
+                inst, parent_norm, fold=fold
+            ):
+                return False
+
+    return True
+
+
 def _is_scratch_bounded_temp(
     text: str,
     *,
@@ -2269,13 +2520,14 @@ def _is_scratch_bounded_temp(
     empty: Sequence[str],
 ) -> bool:
     """True only when ``text`` is a walker-proved single-file ``mktemp`` path
-    anchored under an absolute verified scratchpad parent (``<parent>/OPAQUE_MARK``)."""
+    anchored under an absolute verified scratchpad or safe non-scratch parent
+    (``<parent>/OPAQUE_MARK``) with no trailing path components."""
     if not (temp and opaque and opaque_contained and text.startswith("/") and not empty):
         return False
     if text.count(OPAQUE_MARK) != 1 or ".." in text.split("/"):
         return False
     tail = text.partition(OPAQUE_MARK)[2]
-    return not tail or tail.startswith("/")
+    return not tail
 
 
 def _safe_temp_anchor(state: _State) -> str | None:
@@ -2568,6 +2820,20 @@ class Resolution:
     globstar: bool = False
     #: Literal shutil.rmtree operands; audit candidates, not executable code.
     python_removals: list[str] = field(default_factory=list)
+    _wrote: bool = field(default=False, init=False, repr=False, compare=False)
+    _touched_read: int = field(default=0, init=False, repr=False, compare=False)
+
+    def wrote(self) -> bool:
+        """Whether any :attr:`touched` entry so far is more than a ``"touch"``.
+
+        Asked before every segment, so only the entries added since the last
+        time are read (the list only grows): rereading all of them made a long
+        ``a; a; a; …`` quadratic.
+        """
+        if not self._wrote:
+            self._wrote = any(t.op != "touch" for t in self.touched[self._touched_read :])
+            self._touched_read = len(self.touched)
+        return self._wrote
 
 
 #: Interpreters whose first positional word is a script FILE they run.
@@ -2760,7 +3026,7 @@ _CHFLAGS_UNLOCK = frozenset(
 #: chmod value flags (GNU ``--reference=F`` is glued; BSD has none).
 _CHMOD_VALUE_FLAGS: frozenset[str] = frozenset()
 #: A symbolic chmod clause that grants write: ``u+w``, ``+w``, ``a=rwX``, ``go+rw``.
-_CHMOD_GRANTS_WRITE_RE = re.compile(r"^[ugoa]*[+=][rwxXst]*w[rwxXst]*$")
+_CHMOD_GRANTS_WRITE_RE = re.compile(r"^[ugoa]*[+=][rxXst]*w[rwxXst]*$")
 
 
 def _chmod_grants_write(mode: str) -> bool:
@@ -3442,6 +3708,26 @@ def _substitution_subscript_depth(text: str) -> int:
     return depth
 
 
+def _drop_unopened_closers(text: str, pairs: Mapping[str, str]) -> tuple[str, int]:
+    """``text`` without the trailing closers that outnumber their openers, and how many.
+
+    ``pairs`` maps a closer to its opener. Each is counted once and kept up to
+    date: counting the whole text again per closer made a run of them quadratic.
+    """
+    if text[-1:] not in pairs:
+        return text, 0
+    extra = {closer: text.count(closer) - text.count(opener) for closer, opener in pairs.items()}
+    end = len(text)
+    dropped = 0
+    while end and extra.get(text[end - 1], 0) > 0:
+        extra[text[end - 1]] -= 1
+        dropped += 1
+        end -= 1
+        while end and text[end - 1].isspace():
+            end -= 1
+    return text[:end], dropped
+
+
 def _strip_grouping(text: str) -> str:
     """Drop subshell/group delimiters the splitter leaves on a segment's edges.
 
@@ -3452,11 +3738,7 @@ def _strip_grouping(text: str) -> str:
     text = _peel_subshell_keyword(text.strip())
     while text[:1] in ("(", "{") and text[:2] != "((":
         text = text[1:].lstrip()
-    while text[-1:] in (")", "}") and (
-        text.count(text[-1]) > text.count("(" if text[-1] == ")" else "{")
-    ):
-        text = text[:-1].rstrip()
-    return text
+    return _drop_unopened_closers(text, {")": "(", "}": "{"})[0]
 
 
 def _tilde_value(value: str, home: str) -> str:
@@ -3489,6 +3771,15 @@ _DELETE_WORD_RE = re.compile(
     r"(?<![\w.-])(rm|grm|rmdir|unlink|shred|truncate|rsync|mv|find|rmtree|unlinkSync|"
     r"remove|removedirs|rimraf)(?![\w-])"
 )
+
+
+@functools.lru_cache(maxsize=2)
+def _names_delete(text: str) -> bool:
+    """Whether ``text`` names a deleter. Kept for the last texts asked about:
+    every shell of a pipeline asks it of the whole pipeline."""
+    return _DELETE_WORD_RE.search(text) is not None
+
+
 #: Deleters :data:`_DELETE_WORD_RE` does not name but the classifier ranks
 #: HIGH or CRITICAL: the GNU ``g``-prefixed names and ``git … clean``.
 _PSUB_EXTRA_DELETE_RE = re.compile(
@@ -4476,14 +4767,37 @@ def _sed_quiet(args: list[Expanded]) -> bool:
     return False
 
 
+class _Pipeline:
+    """One pipeline's stages (raw text), and what its shells ask about them.
+
+    Shared by all of them: each shell asks about every stage before it, so what
+    one has read is not read again. Otherwise ``x|sh|sh|…`` is quadratic.
+    """
+
+    def __init__(self, stages: Sequence[str] = ()) -> None:
+        self.stages = stages
+        self.text = " | ".join(stages)
+        self._read = 0
+        self._first_fetch: int | None = None
+
+    def fetches_before(self, stage: int) -> bool:
+        """Whether a stage before number ``stage`` runs a network fetch (R3-4)."""
+        while self._first_fetch is None and self._read < min(stage, len(self.stages)):
+            if _NETWORK_FETCH_RE.fullmatch(_stage_program(self.stages[self._read]) or ""):
+                self._first_fetch = self._read
+            self._read += 1
+        return self._first_fetch is not None and self._first_fetch < stage
+
+
 @dataclass
 class _Feed:
     """What reaches a pipeline stage's stdin from the stages before it."""
 
     #: Heredoc/herestring bodies bound to upstream stages (R3-1).
     bodies: list[str] = field(default_factory=list)
-    #: The upstream stages' raw text, nearest last (R3-4).
-    stages: list[str] = field(default_factory=list)
+    #: The pipeline this stage is in, and its number there (R3-4).
+    pipeline: _Pipeline = field(default_factory=_Pipeline)
+    stage: int = 0
     #: R5 fallback: earlier bodies in the command line not provably sunk.
     earlier: list[_Produced] = field(default_factory=list)
 
@@ -4513,15 +4827,41 @@ class _Produced:
 #: closer pipes onward, like a ``{ …; }`` group (R5-2).
 _COMPOUND_OPENERS = ("if", "for", "while", "until", "case", "select")
 _COMPOUND_CLOSERS = ("fi", "done", "esac")
-_TRAILING_REDIRECT_RE = re.compile(r"(?:\s+\d*(?:>>|>&|<&|>|<)\s*\S*|\s+&>>?\s*\S*)+\s*$")
+#: One whitespace-delimited token that starts with a redirect operator. ``bare``
+#: is set when the operator is the whole token, so its target is the next one.
+_REDIRECT_TOKEN_RE = re.compile(r"(?P<bare>(?:\d*(?:>>|>&|<&|>|<)|&>>?)\Z)|\d*[<>]|&>")
 
 
 _UNSEEN_SCRIPT_REASON = "shell reads a script from stdin or a file (not resolved)"
 
 
 def _strip_trailing_redirects(text: str) -> str:
-    """``} 2>&1`` → ``}`` (R5-1): a redirect after a closer is still a closer."""
-    return _TRAILING_REDIRECT_RE.sub("", text.strip())
+    """``} 2>&1`` → ``}`` (R5-1): a redirect after a closer is still a closer.
+
+    Read token by token from the END, not with one ``(redirect)+$`` pattern:
+    that restarts at every blank of a run and retries both readings of every
+    ``>`` (its own token, or the target of the one before), so 8000 blanks took
+    seconds and about 40 of `` >`` took minutes. The rating is synchronous.
+    """
+    text = text.strip()
+    if ">" not in text and "<" not in text:
+        return text
+    tokens = list(re.finditer(r"\S+", text))
+    cut = len(tokens)
+    # Whether the tokens after this one (``after``), and after the next one
+    # (``after_next``), are nothing but redirects.
+    after, after_next = True, False
+    for k in range(len(tokens) - 1, 0, -1):
+        redirect = _REDIRECT_TOKEN_RE.match(tokens[k].group())
+        here = redirect is not None and (
+            after or (redirect.group("bare") is not None and after_next)
+        )
+        if here:
+            cut = k
+        elif not after:
+            break  # neither neighbour is all redirects: nothing earlier can be
+        after, after_next = here, after
+    return text[: tokens[cut - 1].end()]
 
 
 def _group_opens(text: str) -> int:
@@ -4582,9 +4922,8 @@ def _compound_closes(text: str, *, case_pattern: bool) -> int:
     m = _REDIRECT_PSUB_RE.search(text)
     tail = (text if m is None else text[: m.start()]).strip()
     closes = 0
-    while not case_pattern and tail.endswith(")") and tail.count(")") > tail.count("("):
-        closes += 1
-        tail = tail[:-1].rstrip()
+    if not case_pattern:
+        tail, closes = _drop_unopened_closers(tail, {")": "("})
     return closes + _group_closes(tail)
 
 
@@ -4599,7 +4938,9 @@ def _cwd_key(snap: _Snapshot) -> tuple[object, ...]:
 #: so an ``echo cd`` over-blocking is the safe direction.
 _BODY_MOVES_RE = re.compile(
     r"(?<![\w./~$-])(?:cd|pushd|popd)(?![\w./-])"
-    r"|(?<![\w./~$-])set(?:\s+\S+)*?\s+(?:[-+][A-Za-z]*P|[-+]o\b|\$)"
+    # From the first ``set`` only: its words run on to the end of the text, so
+    # they hold every later one's. Tried from each, many of them are quadratic.
+    r"|\A(?>(?s:.*?)(?<![\w./~$-])set(?=\s))(?:\s++\S++)*?\s++(?:[-+][A-Za-z]*P|[-+]o\b|\$)"
 )
 _LOOP_OPENERS = ("for", "while", "until", "select")
 #: Words that may sit in front of a loop keyword or ``done`` in command
@@ -4660,12 +5001,7 @@ def _for_body_moves_outside_subshells(pieces: Sequence[tuple[str, bool, str]], i
             head = head[1:].lstrip()
         if paren + opens == 0 and _BODY_MOVES_RE.search(text):
             return True
-        tail = head
-        closes = 0
-        while tail.endswith(")") and tail.count(")") > tail.count("("):
-            closes += 1
-            tail = tail[:-1].rstrip()
-        paren += opens - closes
+        paren += opens - _drop_unopened_closers(head, {")": "("})[1]
         if paren < 0:
             return True
         if depth <= 0:
@@ -4730,9 +5066,44 @@ def _redirects_stdout_to_file(segment: str) -> bool:
     return False
 
 
+_QUOTE_RE = re.compile(r"['\"]")
+_DOUBLE_QUOTED_RE = re.compile(r"\"(?:\\.|[^\"\\])*+")
+
+
+def _replace_quoted(text: str, blank: Callable[[str], str]) -> str:
+    """``text`` with each closed ``'…'``/``"…"`` span replaced by ``blank(span)``.
+
+    The same spans as substituting ``'[^']*'|"(?:\\\\.|[^"\\\\])*"``, in one pass. An
+    unclosed ``"`` stays as it is, and so does every ``\\"`` it reads over: a scan
+    from one of those would stop at the same place, so none is started.
+    """
+    out: list[str] = []
+    copied = at = unclosed_to = 0
+    while (quote := _QUOTE_RE.search(text, at)) is not None:
+        start = quote.start()
+        at = start + 1
+        if quote.group() == "'":
+            end = text.find("'", at)
+            if end == -1:
+                continue
+        elif start < unclosed_to:
+            continue
+        else:
+            body = _DOUBLE_QUOTED_RE.match(text, start)
+            end = body.end() if body is not None else len(text)
+            if text[end : end + 1] != '"':
+                unclosed_to = end
+                continue
+        at = end + 1
+        out += (text[copied:start], blank(text[start:at]))
+        copied = at
+    out.append(text[copied:])
+    return "".join(out)
+
+
 def _strip_quoted(text: str) -> str:
     """Blank quoted spans so a ``>`` inside a string is not read as a redirect."""
-    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", text)
+    return _replace_quoted(text, lambda _span: " ")
 
 
 #: R7-2: an interpreter body that itself shells out (``os.system`` in a
@@ -5016,7 +5387,7 @@ def _memo_canon(value: object) -> object:
 
 def _blank_quoted(text: str) -> str:
     """``text`` with quoted spans blanked, same length (offsets stay valid)."""
-    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: " " * len(m.group()), text)
+    return _replace_quoted(text, lambda span: " " * len(span))
 
 
 def _definition_start(text: str) -> tuple[str, tuple[str, str]] | None:
@@ -5272,7 +5643,9 @@ def _case_arm_pieces(
 _LITERAL_CASE_WORD = re.compile(
     r"[A-Za-z0-9_./:+-]+|'[A-Za-z0-9_./:+*? -]*'|\"[A-Za-z0-9_./:+*? -]*\""
 )
-_LITERAL_CASE_HEADER = re.compile(r"(?:^|(?<=[\s(]))case[ \t]+(.+?)[ \t]+in$")
+#: Each run of blanks is taken whole (``++``, and never from its middle): the
+#: subject is a word or a quoted string, so a blank is never part of its edge.
+_LITERAL_CASE_HEADER = re.compile(r"(?:^|(?<=[\s(]))case[ \t]++(.+?)(?<![ \t])[ \t]++in$")
 _CASE_LIST_CONTROL = re.compile(
     r"^(?:[({]\s*|(?:!|time|-p)\s+)*"
     r"(?:if|for|while|until|select|then|do|else|elif|fi|done|return|exit|break|continue|exec)"
@@ -5285,7 +5658,12 @@ _CASE_ARGV_UNMODELED = frozenset(
     "source . alias trap enable readonly read mapfile readarray getopts return exit break continue "
     "exec let".split()
 )
-_CASE_ARGV_STATE_SYNTAX = re.compile(r"\w(?:\[[^]]*\])?=\(|\(\(|\$\[|\$\{[^}]*:?=")
+#: A subscript's ``]`` is looked for from the ``]`` side and a ``${…=`` from the
+#: first ``${`` of a ``}``-free stretch: an unclosed ``a[`` or ``${`` is common
+#: in text cut at ``;``, and reading on from every one of them is quadratic.
+_CASE_ARGV_STATE_SYNTAX = re.compile(
+    r"\w=\(|\(\(|\$\[|(?:\A|\])(?>[^]]*?\w\[)[^]]*+\]=\(|(?:\A|\})(?>[^}]*?\$\{)[^}=]*+="
+)
 _CASE_ARGV_SPECIAL_PARAM = re.compile(r"\$\{?[0-9@*#?!-]")
 
 
@@ -6275,6 +6653,8 @@ class _Walker:
         # word in that position is never run. Anywhere else (``( true;
         # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
         pattern_position = _case_pattern_positions(pieces)
+        # The pipeline ``pieces[start : end + 1]`` the walk is in.
+        start, end, stages = 0, -1, _Pipeline()
         for index, (text, _flag, op) in enumerate(pieces):
             if op == _CASE_ARGV_PROOF:
                 if self.case_argv_selected is not None:
@@ -6340,11 +6720,7 @@ class _Walker:
                 groups.append(self._save())
                 self.subshell_depth += 1
                 stripped = stripped[1:].lstrip()
-            closes = 0
-            tail = stripped
-            while tail.endswith(")") and tail.count(")") > tail.count("("):
-                closes += 1
-                tail = tail[:-1].rstrip()
+            closes = _drop_unopened_closers(stripped, {")": "("})[1]
             # S2-1 (PR #5070 round 2): the state each open compound command
             # started in, so the piece closing it walks a trailing redirect
             # process substitution where bash runs it (``_segment``). Its own
@@ -6363,18 +6739,22 @@ class _Walker:
             heredocs = owned_bodies[index]
             # The whole pipeline's text, so a pipe-fed shell can ask whether
             # anything upstream names a delete (S2-2).
-            start = index
-            while start > 0 and piped_in[start]:
-                start -= 1
-            end = index
-            while end + 1 < len(pieces) and piped_in[end + 1]:
-                end += 1
-            pipeline = " | ".join(p[0] for p in pieces[start : end + 1])
+            # Built once per pipeline: joining it again at each of its stages is
+            # quadratic in a long one.
+            if index > end:
+                start = index
+                while start > 0 and piped_in[start]:
+                    start -= 1
+                end = index
+                while end + 1 < len(pieces) and piped_in[end + 1]:
+                    end += 1
+                stages = _Pipeline([p[0] for p in pieces[start : end + 1]])
             if not piped:
                 upstream_bodies = []
             feed = _Feed(
                 bodies=list(upstream_bodies),
-                stages=[p[0] for p in pieces[start:index]],
+                pipeline=stages,
+                stage=index - start,
                 earlier=[item for item in produced_so_far if not item.provably_sunk()],
             )
             # Read by ``_for`` when this piece opens a ``for`` (review round 2 m1).
@@ -6387,7 +6767,7 @@ class _Walker:
                     depth,
                     heredocs,
                     stdin_piped=piped,
-                    pipeline=pipeline,
+                    pipeline=stages.text,
                     feed=feed,
                     case_position=pattern_position[index],
                 )
@@ -6398,7 +6778,7 @@ class _Walker:
                     depth,
                     heredocs,
                     stdin_piped=piped,
-                    pipeline=pipeline,
+                    pipeline=stages.text,
                     feed=feed,
                     case_position=pattern_position[index],
                 )
@@ -6931,7 +7311,7 @@ class _Walker:
         # ``(( L=1 ))`` and ``$(( L++ ))`` assign (review R1, PR #4147). Done
         # before this segment's own words expand, so a same-word read of the
         # name is unknowable too.
-        for body in _ARITH_RE.findall(text):
+        for body in _arith_bodies(text):
             for var in _arith_assigned(body):
                 self._invalidate(var)
         raw_words, redirects = scan(text)
@@ -6953,7 +7333,7 @@ class _Walker:
         # inside otherwise harmless words. We do not model their shell lvalues.
         # Bash's legacy $[...] form has the same assignment side effects as
         # $((...)); neither may leave a fresh-directory proof on a stale value.
-        if "((" in text or "$[" in text or re.search(r"\$\{[^}]*[:+?=-]", text):
+        if "((" in text or "$[" in text or _PARAM_OPERATOR_RE.search(text):
             self._forget_fresh_directories()
         st = self.state
         words: list[Expanded] = []
@@ -6979,7 +7359,7 @@ class _Walker:
         self._walk_redirect_process_substitutions(redirects, depth, open_snap)
         prior_targets = len(self.result.targets)
         prior_named = bool(self.named)
-        prior_writes = any(t.op != "touch" for t in self.result.touched)
+        prior_writes = self.result.wrote()
         segment_redirects: list[tuple[str, Target]] = []
         herestrings: list[str] = []
         for op, raw in redirects:
@@ -7376,7 +7756,7 @@ class _Walker:
                 # R9-1: an opaque word's text omits its substitution; the
                 # substitution's own text (a heredoc'd script) is what eval runs.
                 haystack = " ".join([inner, *(b for w in args for b in w.substitutions)])
-                if _DELETE_WORD_RE.search(haystack):
+                if _names_delete(haystack):
                     self.result.opaque_reasons.append("eval of an unresolvable command")
                     self._private_script_target(inner)
                 return
@@ -7694,14 +8074,16 @@ class _Walker:
         return self._trusted_system_program(program)
 
     def _fresh_scratch_file_assignment(self, raw: _RawWord, word: Expanded) -> None:
-        """Pin the verified scratchpad parent of single-file ``tmp=$(mktemp …)``.
+        """Pin the verified parent of single-file ``tmp=$(mktemp …)``.
 
         Supports ``mktemp <template>``, ``mktemp -p <dir> [template]``, and
         ``mktemp --tmpdir=<dir> [template]`` (plus ``/usr/bin/mktemp``) ONLY
         when the parent resolves literally inside ``self.verified_scratchpad``
-        with identical fail-closed symlink/``..``/root-owned-binary checks as
-        :meth:`_fresh_directory_assignment`. Deliberately excludes ``-d`` and
-        ``-u`` (directory freshness stays strictly governed by
+        OR passes the fail-closed :func:`_is_safe_non_scratch_mktemp_parent`
+        gate for POSIX same-directory atomic replacement, with identical
+        fail-closed symlink/``..``/root-owned-binary checks as
+        :meth:`_fresh_directory_assignment`. Deliberately excludes ``-d``,
+        ``-u``, and ``-t`` (directory freshness stays strictly governed by
         :meth:`_fresh_directory_assignment`).
         """
         if (
@@ -7761,27 +8143,51 @@ class _Walker:
         else:
             return
 
-        scratch = self.verified_scratchpad
         if (
-            not scratch
-            or (
-                self.scratch_parent
-                and self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") != self.scratch_parent
-            )
-            or not parent
+            not parent
             or not os.path.isabs(parent)
             or ".." in parent.split("/")
             or ".." in leaf.split("/")
-            or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6,}", leaf)
-            or not os.path.isdir(parent)
-            or os.path.realpath(parent) != parent
-            or not os.path.isdir(scratch)
-            or os.path.realpath(scratch) != scratch
-            or not (parent == scratch or parent.startswith(scratch.rstrip("/") + "/"))
-            or any(parent == p or parent.startswith(p.rstrip("/") + "/") for p in self.linked)
+            or "/" in leaf
+            or leaf.startswith("-")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6}", leaf)
         ):
             return
-        word.text = raw.parts[0].text + parent + "/" + OPAQUE_MARK
+        parent_clean = parent.rstrip("/") or "/"
+        if any(
+            parent_clean == p.rstrip("/") or parent_clean.startswith(p.rstrip("/") + "/")
+            for p in self.linked
+        ):
+            return
+        try:
+            if not os.path.isdir(parent_clean) or os.path.realpath(parent_clean) != parent_clean:
+                return
+        except OSError:
+            return
+
+        scratch = self.verified_scratchpad
+        in_verified_scratchpad = False
+        if scratch and (
+            not self.scratch_parent
+            or self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") == self.scratch_parent
+        ):
+            try:
+                in_verified_scratchpad = (
+                    os.path.isdir(scratch)
+                    and os.path.realpath(scratch) == scratch
+                    and (
+                        parent_clean == scratch
+                        or parent_clean.startswith(scratch.rstrip("/") + "/")
+                    )
+                )
+            except OSError:
+                in_verified_scratchpad = False
+
+        if not in_verified_scratchpad and not _is_safe_non_scratch_mktemp_parent(
+            parent_clean, self.state, self.linked
+        ):
+            return
+        word.text = raw.parts[0].text + parent_clean + "/" + OPAQUE_MARK
         word.opaque = True
         word.opaque_contained = True
         word.temp = True
@@ -7877,7 +8283,7 @@ class _Walker:
             or self.state.env.get("LOCAL_OPERATOR_SCRATCHPAD") != scratch
             or not os.path.isabs(parent)
             or ".." in template.split("/")
-            or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6,}", leaf)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]*X{6}", leaf)
             or not os.path.isdir(parent)
             or os.path.realpath(parent) != parent
             or not os.path.isdir(scratch)
@@ -8298,7 +8704,7 @@ class _Walker:
     ) -> None:
         """Record a shell running text this command does not contain — if it matters."""
         haystack = pipeline if stdin_piped else segment
-        if _DELETE_WORD_RE.search(haystack):
+        if _names_delete(haystack):
             self.result.opaque_reasons.append(_UNSEEN_SCRIPT_REASON)
         else:
             self._fetched_script(stdin_piped, feed)
@@ -8309,9 +8715,7 @@ class _Walker:
         if (
             stdin_piped
             and feed is not None
-            and any(
-                _NETWORK_FETCH_RE.fullmatch(_stage_program(stage) or "") for stage in feed.stages
-            )
+            and feed.pipeline.fetches_before(feed.stage)
             and _UNSEEN_SCRIPT_REASON not in self.result.opaque_reasons
         ):
             self.result.opaque_reasons.append(_UNSEEN_SCRIPT_REASON)
@@ -10690,7 +11094,7 @@ class _Walker:
           walked paths;
         * no heredoc/herestring feeds the pipe and no word is opaque.
         """
-        if feed is None or not feed.stages or feed.bodies:
+        if feed is None or feed.stage == 0 or feed.bodies:
             return False
         if any(op.startswith("<") for op, _ in redirects):
             return False
@@ -10709,7 +11113,7 @@ class _Walker:
         # A grouped stage (``(printf …; find …) | xargs -0 rm``) runs other
         # commands whose output reaches rm too (review SEC-R3-B1): only a bare
         # ``find`` stage is find's list.
-        stage = feed.stages[-1].strip()
+        stage = feed.pipeline.stages[feed.stage - 1].strip()
         if _strip_grouping(stage) != stage:
             return False
         raw_words, stage_redirects = scan(stage)
@@ -11380,7 +11784,7 @@ _SQLITE_PRAGMA_BARE = _SQLITE_PRAGMA_ARG | frozenset(
     }
 )
 _SQLITE_PRAGMA_RE = re.compile(
-    r"^pragma\s+(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*(\(\s*[\w\"'.]+\s*\))?\s*$"
+    r"^pragma\s+(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)\s*+(\(\s*[\w\"'.]+\s*\))?\s*$"
 )
 _SQL_WORD_RE = re.compile(r"[a-z_][a-z0-9_]*")
 
@@ -12737,7 +13141,7 @@ def _names_evidence(word: str) -> bool:
     folded = word.casefold()
     for name in _EVIDENCE_NAMES:
         for candidate in (name, name + "-wal", name + "-shm", name + "-journal"):
-            if fnmatch.fnmatchcase(folded, candidate) or fnmatch.fnmatchcase(candidate, folded):
+            if hostpath.name_matches(folded, candidate) or hostpath.name_matches(candidate, folded):
                 return True
     return False
 

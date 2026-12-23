@@ -2175,6 +2175,7 @@ async def _deliver_card(
     is gone; both legs run under the one bound id.
     """
 
+    from local_operator.mobile.peer_send import DeliveryFailed
     from local_operator.team_bridge.store import Store
 
     from .wake import CARD_HANDOFF, CardHandoff
@@ -2214,7 +2215,13 @@ async def _deliver_card(
         # re-uses the id. Its typed answer then replaces the routed attempt's.
         if metadata.routed:
             try:
-                detail = await _deliver_routed(owner, metadata, session_id, config_dir)
+                detail = await _deliver_routed(
+                    owner,
+                    metadata,
+                    session_id,
+                    config_dir,
+                    replay=bound is not None and bound[1],
+                )
             except RoutedSessionGone:
                 # The target died or went wedged between the decision and the wake.
                 # Nothing was delivered: give the row(s) back to the designated
@@ -2229,6 +2236,10 @@ async def _deliver_card(
             detail = await _deliver_card_to(
                 owner, metadata, session_id, config_dir, live_only=False
             )
+    except DeliveryFailed:
+        if bound is not None and not bound[1]:
+            logger.info("bridge: card first send code=failed")
+        raise
     finally:
         CARD_HANDOFF.reset(token)
     if handoff is not None and bound is not None:
@@ -2408,11 +2419,16 @@ def _card_handoff_settled(
 ) -> None:
     """Decide what a hand-off's TYPED answer proves; raise to keep it owed.
 
-    First send (``replay`` False): today's semantics, unchanged — delivered,
-    mailbox and unconfirmed all settle the card (a failed one already raised).
+    ONE RULE FOR A FIRST SEND AND A REPLAY. A first send used to settle on
+    ``unconfirmed`` too, on the theory that a resend risked a second card. That
+    lost the wake whenever a session was too slow to answer: 16 of 34 cards
+    marked posted in one afternoon (2026-12-22) never reached the transcript.
+    The id is bound to the rows BEFORE the first dispatch, so the retry re-sends
+    the same id and the receiver's duplicate gate answers it; ``replay`` now only
+    names which attempt the log line is about. A failed send already raised.
 
-    Replay under a bound id — only the receiver's own answer counts, never a
-    transcript body or any other local inference:
+    Only the receiver's own answer counts, never a transcript body or any other
+    local inference:
 
     * ``mailbox`` — the receiver answered DUPLICATE+COMMITTED (or its row was
       found by id on disk): the earlier hand-off landed, so the caller may mark
@@ -2444,28 +2460,64 @@ def _card_handoff_settled(
     from local_operator.team_bridge.store import StoreRefused
 
     outcome = handoff.outcome
-    if not replay or outcome is None:
-        return
     state = getattr(outcome, "state", None)
+    if not replay:
+        # The first send's outcome was never recorded, which is why lost cards
+        # looked exactly like delivered ones. A closed word, never an id or text.
+        known = (DELIVERY_DELIVERED, DELIVERY_MAILBOX, DELIVERY_UNCONFIRMED)
+        word = "untyped" if outcome is None else state if state in known else "unknown"
+        logger.info("bridge: card first send code=%s", word)
+    if outcome is None:
+        return
     if state == DELIVERY_MAILBOX:
-        logger.info("bridge: card replay deduplicated code=card_already_delivered")
+        if replay:
+            logger.info("bridge: card replay deduplicated code=card_already_delivered")
         return
     if state == DELIVERY_DELIVERED:
         return
     if state == DELIVERY_UNCONFIRMED:
-        logger.warning("bridge: card replay held code=card_unconfirmed")
+        logger.warning(
+            "bridge: card %s held code=card_unconfirmed", "replay" if replay else "first send"
+        )
         raise StoreRefused("card_unconfirmed")
     # Any other state is drift: unknown is never delivered.
     raise StoreRefused("card_unconfirmed")
 
 
 async def _deliver_routed(
-    owner: Any, metadata: ConversationCardMetadata, session_id: str, config_dir: Path
+    owner: Any,
+    metadata: ConversationCardMetadata,
+    session_id: str,
+    config_dir: Path,
+    *,
+    replay: bool = False,
 ) -> str:
+    if replay and _route_handed_back(owner, metadata, session_id, config_dir):
+        # The sweep gave these rows back to the designated session while the card
+        # was waiting to be retried. The routed session can no longer read them,
+        # so a card there would be marked posted and wake nobody useful.
+        raise RoutedSessionGone(session_id)
     detail = await _deliver_card_to(owner, metadata, session_id, config_dir, live_only=True)
-    # Charged on a wake that actually went out, not on a decision.
-    ROUTED_BUDGET.charge(session_id)
+    # Charged on a wake that actually went out, not on a decision, and once per
+    # card: a retry of an unconfirmed one is the same wake under the same id.
+    if not replay:
+        ROUTED_BUDGET.charge(session_id)
     return detail
+
+
+def _route_handed_back(
+    owner: Any, metadata: ConversationCardMetadata, session_id: str, config_dir: Path
+) -> bool:
+    """True when none of the card's rows is routed to ``session_id`` any more."""
+
+    from local_operator.team_bridge.store import Store
+
+    store = Store(config_dir)
+    for message_id in metadata.coalesced_message_ids or (metadata.message_id,):
+        row = store.body_reservation(owner, metadata.conversation_id, message_id)
+        if row is None or row.get("routed_session") == session_id:
+            return False
+    return True
 
 
 async def _fall_back_to_designated(

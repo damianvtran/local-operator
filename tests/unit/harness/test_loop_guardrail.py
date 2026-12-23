@@ -682,3 +682,26 @@ async def test_ephemeral_sandbox_deletes_skips_review_judge_but_keeps_critical_a
     )
     assert res_guard.is_error and exec_guard == [] and judge_guard == []
     assert "guard-credential" in _text(res_guard)
+
+
+@pytest.mark.asyncio
+async def test_the_operator_brief_never_reads_the_registry_on_the_loop(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It opens the lineage registry, ``origin.json`` files and ask stores on
+    EVERY shell call; on a saturated disk that stalled the whole session."""
+    import threading
+
+    from local_operator.guardrails import provenance
+
+    readers: list[threading.Thread] = []
+    real = provenance.operator_brief
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        readers.append(threading.current_thread())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(provenance, "operator_brief", recording)
+    _, executed = await _run(home, "echo hello")
+    assert executed, "an ordinary command still runs"
+    assert readers and threading.current_thread() not in readers

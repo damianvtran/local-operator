@@ -248,7 +248,7 @@ async def test_cold_delivery_engages_the_designated_cos_headlessly_and_it_replie
     # The discovery record the booted child would publish; only after a spawn.
     record = SimpleNamespace(control_port=0, control_key="k", session_id=COS, leaving="")
 
-    def _find(_config_dir: Path, session_id: str, *, check_zombie: bool = True):
+    def _find(_config_dir: Path, session_id: str, **_probe: Any):
         assert session_id == COS
         return (record, 4242) if spawns else (None, None)
 

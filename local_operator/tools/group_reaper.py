@@ -115,6 +115,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from local_operator import procstate
 from local_operator.session.retention import _process_alive
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,18 @@ def _owner_start_token(pid: int) -> str | None:
     return token or None
 
 
+def _own_start_token(pid: int) -> str | None:
+    """:func:`_owner_start_token` for this process or a child it just started.
+
+    Same text, read from the kernel on macOS: the ``ps`` it replaces ran after every
+    bash command and cost ~260 ms each on the operator's Mac. Only the tokens this
+    process RECORDS come from here. The sweeps, which decide from another process's
+    token whether to kill a group, still ask ``ps``.
+    """
+    token = procstate.native_local_lstart(pid) if pid > 0 else None
+    return _owner_start_token(pid) if token is None else token or None
+
+
 #: Memoized start token for THIS process. The owner's own start token is
 #: immutable for the life of the process, so the ``ps -o lstart=`` fork it costs
 #: need only be paid once rather than on every register/unregister/kill of the
@@ -328,7 +341,7 @@ def _self_start_token(pid: int) -> str | None:
         return _owner_start_token(pid)
     global _SELF_START_TOKEN
     if _SELF_START_TOKEN is None:
-        _SELF_START_TOKEN = _owner_start_token(pid)
+        _SELF_START_TOKEN = _own_start_token(pid)
     return _SELF_START_TOKEN
 
 
@@ -442,7 +455,7 @@ def register_group(
     # The leader pid IS the pgid for a group created by start_new_session; its
     # start token is the pgid-reuse defence recorded at the one moment we know
     # the group is genuinely ours.
-    grp_leader_start = _owner_start_token(pgid)
+    grp_leader_start = _own_start_token(pgid)
     entry = {
         "pgid": pgid,
         # Stage-4 rename of the ledger identity keys to ``runtime_pid`` /

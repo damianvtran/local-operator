@@ -123,6 +123,13 @@ _CONSTRUCTING_POLL_S = 0.01
 #: Nothing asserts on this value — it is a poll-frequency heuristic, not a
 #: correctness bound.
 _CONSTRUCTING_WINDOW_S = 3.0
+
+#: How often the dense grid may look at the WHOLE run directory. In between it
+#: reads only the owner's own record path, which is where the record it is
+#: waiting for appears; the scan is the backstop for a record under any other
+#: path, and costs far more than the grid's period once the host is loaded.
+_FULL_SCAN_INTERVAL_S = 1.0
+
 #: How many runtimes one engage may spawn before it stops trying. Only the
 #: FIRST spawn is ordinary; the rest are respawns after a candidate proved to
 #: have died during construction. Three is enough to ride out a transient
@@ -1693,6 +1700,8 @@ async def engage_runtime(
     # moment nothing is known to be constructing, so a respawned candidate
     # gets its own fresh dense window rather than inheriting a spent one.
     constructing_since: float | None = None
+    # When a pass last read the whole run directory (``_FULL_SCAN_INTERVAL_S``).
+    scanned_at = float("-inf")
     # Deferred materialisation is exactly the speculative case: a warm engage
     # must not create a session directory for a draft the user may abandon.
     # A wake engage is NOT speculative — the session already exists on disk.
@@ -1751,8 +1760,19 @@ async def engage_runtime(
             and time.monotonic() - constructing_since < _CONSTRUCTING_WINDOW_S
         )
         check_zombie = not dense_regime
+        # The coarse passes always scan; the dense grid does so at its own, slower
+        # cadence. A dead candidate is noticed either way: that is ``poll()`` and
+        # ``_lease_holder`` below, not this read.
+        pass_started = time.monotonic()
+        full_scan = not dense_regime or pass_started - scanned_at >= _FULL_SCAN_INTERVAL_S
+        if full_scan:
+            scanned_at = pass_started
         record, _owner = await asyncio.to_thread(
-            find_runtime_record, config_dir, session_id, check_zombie=check_zombie
+            find_runtime_record,
+            config_dir,
+            session_id,
+            check_zombie=check_zombie,
+            full_scan=full_scan,
         )
         if record is not None:
             try:
@@ -2077,6 +2097,9 @@ def _poll_delay(backoff: float, constructing_for_s: float | None) -> tuple[float
     present               0.48 ms      14.02 ms     32.13 ms
     ====================  ===========  ===========  ===========
 
+    (Those rows are the FULL SCAN. The grid now takes it at most once per
+    ``_FULL_SCAN_INTERVAL_S`` and otherwise reads the owner's own record path.)
+
     So the expensive column needs an owner marker, and the cheap row is the
     ordinary ``/new`` dense window — a freshly minted session has no owner, so
     it never reaches ``scan()`` at all and the 339 µs figure holds.
@@ -2084,14 +2107,11 @@ def _poll_delay(backoff: float, constructing_for_s: float | None) -> tuple[float
     The requirement that no record exists retires the WORST case (a marker
     plus a dialable record is now always coarse), but one reachable overlap
     remains and is stated here rather than glossed: a marker present with no
-    usable record yet — the genuine pre-publish window — can pay ~14 ms per
-    poll against a 10 ms interval. That is accepted rather than floored,
-    because it is SELF-LIMITING: the scans run sequentially on a ``to_thread``
-    worker, so a scan slower than its interval simply yields fewer scans
-    instead of a growing backlog, and the loop degrades toward the coarse
-    grid's own frequency. A minimum-interval floor would not help — the cost
-    is in the scan, not in the sleep — and the window is bounded by
-    ``_CONSTRUCTING_WINDOW_S`` regardless.
+    usable record yet — the genuine pre-publish window — used to pay that scan
+    on every poll. It was once accepted as self-limiting, but on a loaded host
+    with 29 records the scan's median was 119.6 ms, so the grid ran at a tenth
+    of its rate and spent the spawning machine's CPU and GIL on records it was
+    not waiting for. Hence the direct read between scans.
     """
     if constructing_for_s is not None and constructing_for_s < _CONSTRUCTING_WINDOW_S:
         # Hold the backoff where it is: if the dense window expires, the

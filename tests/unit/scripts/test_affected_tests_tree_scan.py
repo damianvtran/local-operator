@@ -814,7 +814,11 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: install trees built by Machine(tmp_path) (self.root/stable/bin under tmp_path), and
 #: tests/unit/hub_sync/test_skill_windows_junctions.py:64 walks `inside` under the test's
 #: tmp_path/profile. None of these scans product code.
-_UNSEEN_WALKS = 502
+#: 502 -> 503 after #5653 (32698a13a84, 2026-12-22):
+#: tests/unit/vault_agent/test_v21_enroll_and_cli.py:380 walks `config_dir.rglob("*")`
+#: under the test's `tmp_path` to confirm the client secret is never written to disk;
+#: it never scans product code.
+_UNSEEN_WALKS = 503
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

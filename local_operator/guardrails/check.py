@@ -34,7 +34,6 @@ as the outcome of its call, and its first words are the stable marker
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import json
 import logging
 import re
@@ -552,7 +551,9 @@ def _cleared_text(verdict: Verdict) -> str:
     return (
         f". Diagnostic only: {len(low_paths)} other resolved worktree "
         f"path{'' if len(low_paths) == 1 else 's'} ranked LOW in every row ({shown}); "
-        "these rankings do not authorize any part of the original call"
+        "this does not authorize any part of the original call. Submitting a separate "
+        "literal call that names only those LOW paths is a new action, not a reroute; "
+        "Guard checks it afresh"
     )
 
 
@@ -602,13 +603,39 @@ def _sqlite_hint(verdict: Verdict) -> str:
     )
 
 
+#: Appended ONLY when a blocked ``mv`` involves an opaque or unresolved path
+#: so the model retries with literal source/destination paths instead of
+#: repeating the same shell-variable expansion failure.
+UNRESOLVED_MOVE_HINT = (
+    "If replacing a file from a shell variable or temp path, retry using literal "
+    "source and destination paths (or copy directly with `cp <literal-src> <literal-dst>`) "
+    "rather than moving an unresolved variable."
+)
+
+
+def _unresolved_move_hint(verdict: Verdict) -> str:
+    flagged = verdict.flagged_targets or verdict.targets
+    if not flagged or all(t.target.program == "sqlite3" for t in flagged):
+        return ""
+    has_unresolved_mv = any(
+        t.target.op == "move"
+        and (
+            (t.target.move_relation is not None and not t.target.move_relation.resolved)
+            or (t.target.move_relation is None and t.target.opaque)
+        )
+        for t in flagged
+    )
+    return f" {UNRESOLVED_MOVE_HINT}" if has_unresolved_mv else ""
+
+
 def _critical_text(verdict: Verdict) -> str:
+    hint = _sqlite_hint(verdict) or _unresolved_move_hint(verdict)
     return (
         f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE} (critical): this command would delete, move "
         f"or overwrite {_targets_text(verdict)}. Nothing was run. This is not retryable by "
         "rewording, and no approval lifts it from inside the session. If a narrower path was "
         "intended, target it directly (for example a path inside your own scratchpad); "
-        f"otherwise ask the operator.{_sqlite_hint(verdict)} {REFUSAL_SCOPE}"
+        f"otherwise ask the operator.{hint} {REFUSAL_SCOPE}"
     )
 
 
@@ -1349,6 +1376,14 @@ def _no_ledger_fact(
     return "ledger: no row for this session"
 
 
+#: ``evidence=e1, e2``: the list ends at the next ``word=``, at ``operator`` or
+#: at the end of the line. Read one word at a time: asking "does it end here?" at
+#: every blank reread the run each time, and 1,000 blanks took 3 s.
+_EVIDENCE_IDS_RE = re.compile(
+    r"evidence\s*+=\s*+([\w,]++(?:\s++(?!\w++=|operator)[\w,]++)*+)(?=\s*+(?:$|\w++=|operator))"
+)
+
+
 @dataclass
 class DeleteCase:
     """Provenance, evidence, ledger, and operator facts for a flagged delete.
@@ -1542,7 +1577,7 @@ class DeleteCase:
         first = (answer or "").strip().splitlines()[0] if (answer or "").strip() else ""
         evidence_ids = [
             e
-            for m in re.finditer(r"evidence\s*=\s*([\w,\s]+?)(?=\s+\w+=|\s*$|\s+operator)", first)
+            for m in _EVIDENCE_IDS_RE.finditer(first)
             for e in re.split(r"[,\s]+", m.group(1))
             if e
         ]
@@ -3413,7 +3448,11 @@ def _build_delete_review_facts(
                 except OSError:
                     dst_is_regular_file = False
                 if dst_is_regular_file:
-                    src_desc = rel.source_path or ranked.target.path or "$(mktemp)"
+                    src_desc = rel.source_path or (
+                        f"{ranked.target.path}/$(mktemp)"
+                        if ranked.target.temp and ranked.target.path
+                        else ranked.target.path or "$(mktemp)"
+                    )
                     atomic_fact = (
                         "Atomic in-place replacement: session-owned scratchpad/temp file "
                         f"{src_desc} -> existing file {rel.landed_path} "
@@ -3653,7 +3692,7 @@ async def _decide_delete(
             no_verdict=no_verdict,
             paths=bool(verdict.flagged_targets),
             worktree=worktree_flagged(verdict),
-            hint=_sqlite_hint(verdict),
+            hint=_sqlite_hint(verdict) or _unresolved_move_hint(verdict),
         ),
         rule=DANGEROUS_DELETE_RULE,
         risk=risk_name,
@@ -4373,7 +4412,7 @@ _DESKTOP_SIGN_ROUTES = re.compile(
 _GUARD_ENGINE = re.compile(
     r"(?i)\b(GuardConsentHost|OptionalConsent|accept_signed|signed_grant|"
     r"guard\.(consent|optional_consent|consent_op|install_key)\b|"
-    r"guard\s+import\s+[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
+    r"guard\s+import\s[\w\s,()]*\b(consent|optional_consent|consent_op|install_key)\b)"
 )
 #: A shell running an interpreter on inline code: ``python -c``, ``python -``,
 #: a heredoc, or a pipe into python. A bare ``grep``/``rg``/``pytest`` is not.
@@ -4384,7 +4423,7 @@ _INLINE_PYTHON = re.compile(
 #: ``python -c CODE`` (and ``uv run … -c``): the code is the ARGUMENT, so stdin
 #: is data. Text BEFORE such an invocation (``rg GuardConsentHost src | python3
 #: -c 'print(len(sys.stdin.read()))'``) is not code it runs (L2a review NIT-R2-1).
-_PYTHON_DASH_C = re.compile(r"(?i)^\|\s*(python[\d.]*|uv\s+run|ipython)\b[^\n|;&]*?\s-[a-z]*c\b")
+_PYTHON_DASH_C = re.compile(r"(?i)^\|\s*(python\d*+|uv\s+run|ipython)\b[^\n|;&]*?\s-[a-z]*c\b")
 #: A ``-c`` argument that can turn its input back into CODE (L2b security round
 #: 2, S-8): ``exec(sys.stdin.read())``, ``exec(input())``,
 #: ``runpy.run_path("/dev/stdin")``, or a shell it hands the input to. With one
@@ -4418,10 +4457,17 @@ def _runs_engine_inline(text: str) -> bool:
     return False
 
 
-#: A path token directly under a ``guard`` directory (key-file globs).
-_GUARD_DIR_TOKEN = re.compile(r"(?i)([^\s'\"`;|&()<>]*?)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)")
-#: ``cd`` into a ``guard`` directory (then a bare ``install.key``).
-_CD_GUARD = re.compile(r"(?i)\b(cd|pushd|chdir)\b[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)")
+#: A path token directly under a ``guard`` directory (key-file globs). What
+#: precedes ``guard`` in its word is read back from the match: with a leading
+#: ``[^\\s…]*?`` every letter of a long word (a base64 blob) started a new scan.
+_GUARD_DIR_TOKEN = re.compile(r"(?i)\bguard[\\/]+([^\s\\/'\"`;|&()<>]+)")
+_WORD_BREAK = re.compile(r"[\s'\"`;|&()<>]")
+#: ``cd`` into a ``guard`` directory (then a bare ``install.key``). Tried from
+#: the first ``cd`` of a command only, which covers any later one in it.
+_CD_GUARD = re.compile(
+    r"(?i)(?:\A|[\n;&|])(?>[^\n;&|]*?\b(?:cd|pushd|chdir)\b)"
+    r"[^\n;&|]*\bguard[\\/'\"]?(\s|;|&|\||\)|$)"
+)
 #: Adjacent string pieces a model might concatenate a path from.
 _STRING_CONCAT = re.compile(r"""['"]\s*\+\s*['"]""")
 _STRING_JOIN = re.compile(r"""['"]\s*,\s*['"]""")
@@ -4480,7 +4526,7 @@ def _names_key_file(token: str) -> bool:
     # ``install.key.*.tmp`` after a ``cd`` globs only to the temp, so a sample
     # temp name stands in for the ``<hex>`` the writer picks.
     pattern = token.lower()
-    return any(fnmatch.fnmatchcase(name, pattern) for name in (KEY_FILE_NAME, _KEY_TEMP_SAMPLE))
+    return any(hostpath.name_matches(name, pattern) for name in (KEY_FILE_NAME, _KEY_TEMP_SAMPLE))
 
 
 #: The fallback key file's name (``guard.install_key.KEY_FILENAME``), kept
@@ -4493,15 +4539,17 @@ _KEY_TEMP_SAMPLE = "install.key.0a1b2c3d.tmp"
 def _key_file_hit(text: str, *, executing: bool) -> bool:
     if _GUARD_KEY_FILE.search(text):
         return True
+    read = 0
     for match in _GUARD_DIR_TOKEN.finditer(text):
-        prefix, token = match.group(1), match.group(2)
+        prefix, token = _WORD_BREAK.split(text[read : match.start()])[-1], match.group(1)
+        read = match.end()
         if not _names_key_file(token):
             continue
         # A glob that also matches source files (``guard/*``) is the key only
         # under lop's CONFIG dir (``.local-operator``, hyphen), not the source
         # package (``local_operator/guard/*``), so ``grep x local_operator/guard/*``
         # stays allowed.
-        if not fnmatch.fnmatchcase("consent.py", token.lower()) or "local-operator" in (
+        if not hostpath.name_matches("consent.py", token.lower()) or "local-operator" in (
             prefix.lower()
         ):
             return True
@@ -4604,8 +4652,9 @@ _DESKTOP_CLICK_GUARD_ROLES: frozenset[str] = frozenset(
         "tree-item",
     }
 )
-_DESKTOP_UI_TREE_LINE_RE = re.compile(
-    r"^\[([^\]]+)\]\s+(.+?)\s+@\s+\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)\s+\[(\d+)[×x](\d+)\]$"
+#: What follows the ``@`` of a UI tree line: ``(x,y) [WxH]``.
+_DESKTOP_UI_TREE_PLACE_RE = re.compile(
+    r"\s+\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)\s+\[(\d+)[×x](\d+)\]"
 )
 _SHORT_CONFIRMATION_TURN_CHARS = 200
 
@@ -4714,26 +4763,41 @@ def _decode_ui_tree_label(label_body: str) -> str:
     return " ".join(parts)
 
 
+def _parse_ui_tree_line(line: str) -> tuple[str, str, tuple[float, ...]] | None:
+    """``[role] label @ (x,y) [WxH]`` as ``(role, label, (x, y, W, H))``.
+
+    Split at the LAST ``@``: a label may hold one, a place cannot. The label is an
+    app's own text, and one pattern for the whole line tried every way to share
+    its blanks between the label and the gaps: 2,000 of them took 2 s.
+    """
+    head, _, place = line.rpartition("@")
+    role, _, rest = head.partition("]")
+    label = rest.strip()
+    spot = _DESKTOP_UI_TREE_PLACE_RE.fullmatch(place)
+    # A role in brackets, then a label with a blank on each side of it.
+    if spot is None or role[:1] != "[" or not role[1:] or not label:
+        return None
+    if not (rest[0].isspace() and rest[-1].isspace()):
+        return None
+    return role[1:], label, tuple(float(n) for n in spot.groups())
+
+
 def _hit_test_desktop_ui_tree_text(tree_text: str, x: float, y: float) -> str | None:
     """Hit-test ``(x, y)`` against clickable nodes in a formatted ``desktop_ui_tree`` output."""
     best_area: float | None = None
     best_label: str | None = None
     for line in tree_text.splitlines():
-        match = _DESKTOP_UI_TREE_LINE_RE.match(line.strip())
-        if match is None:
+        node = _parse_ui_tree_line(line.strip())
+        if node is None:
             continue
-        role = match.group(1).strip().lower()
-        if role not in _DESKTOP_CLICK_GUARD_ROLES:
+        role, label_body, (cx, cy, width, height) = node
+        if role.strip().lower() not in _DESKTOP_CLICK_GUARD_ROLES:
             continue
-        cx = float(match.group(3))
-        cy = float(match.group(4))
-        width = float(match.group(5))
-        height = float(match.group(6))
         half_w = width / 2.0 + 1.0
         half_h = height / 2.0 + 1.0
         if not (cx - half_w <= x <= cx + half_w and cy - half_h <= y <= cy + half_h):
             continue
-        label = _decode_ui_tree_label(match.group(2))
+        label = _decode_ui_tree_label(label_body)
         if not label:
             continue
         area = width * height

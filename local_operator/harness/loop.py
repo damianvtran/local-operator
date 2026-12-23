@@ -1963,6 +1963,64 @@ def _commit_guard_creations(pending: Any, tool_context: Any) -> None:
         logger.debug("guardrail creation record failed", exc_info=True)
 
 
+#: Keeps fallback settle waiters alive on hosts without ``spawn_background``.
+_GUARD_CREATION_SETTLE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _defer_guard_creations(pending: Any, tool_context: Any, result: Any) -> bool:
+    """Commit a background bash call's planned creations once its job settles.
+
+    ``background=True`` returns a job id before the detached process starts, so
+    the ordinary commit immediately after ``tool.execute`` finds no directory
+    yet and the ledger silently loses the creator's ownership.  Wait for the
+    job manager's settled event instead; cancelled or failed jobs still record
+    only directories that exist when they settle.
+    """
+    try:
+        details = getattr(result, "details", None)
+        if not isinstance(details, Mapping):
+            return False
+        job_id = details.get("job_id")
+        if not details.get("backgrounded") or not isinstance(job_id, str):
+            return False
+        jobs = getattr(tool_context, "jobs", None)
+        settled_event = getattr(jobs, "settled_event", None)
+        if not callable(settled_event):
+            return False
+        event = settled_event(job_id)
+        if not isinstance(event, asyncio.Event):
+            return False
+        if event.is_set():
+            _commit_guard_creations(pending, tool_context)
+            return True
+
+        async def _commit_when_settled() -> None:
+            try:
+                await event.wait()
+            except Exception:  # noqa: BLE001 — optional wait must not break the tool
+                logger.debug("background creation waiter failed", exc_info=True)
+                return
+            _commit_guard_creations(pending, tool_context)
+
+        spawn = getattr(tool_context, "spawn_background", None)
+        if callable(spawn):
+            coro = _commit_when_settled()
+            try:
+                spawn(coro)
+            except Exception:  # noqa: BLE001 — keep the ledger best-effort
+                coro.close()
+                logger.debug("background creation waiter unavailable", exc_info=True)
+                return False
+            return True
+        task = asyncio.create_task(_commit_when_settled())
+        _GUARD_CREATION_SETTLE_TASKS.add(task)
+        task.add_done_callback(_GUARD_CREATION_SETTLE_TASKS.discard)
+        return True
+    except Exception:  # noqa: BLE001 — optional settlement must never fail the tool
+        logger.debug("background creation deferral unavailable", exc_info=True)
+        return False
+
+
 def _plan_guard_removals(item: _PlannedCall) -> tuple[Observation, ...]:
     try:
         from local_operator.guardrails.removals import snapshot
@@ -8855,7 +8913,10 @@ class AgentLoop:
                 # Recorded whatever the exit status: ``mkdir -p a b`` can create
                 # ``a`` and then fail on ``b``. Only directories that exist NOW
                 # and did not before the call are written (``provenance``).
-                _commit_guard_creations(pending_creations, execution_context)
+                # A background job returns before its command runs, so its
+                # snapshot is committed when the job actually settles.
+                if not _defer_guard_creations(pending_creations, execution_context, result):
+                    _commit_guard_creations(pending_creations, execution_context)
             if guard is not None:
                 result = _annotate_guarded_result(result, guard)
             result = self._capture_one_turn_secret(
@@ -10027,8 +10088,12 @@ class AgentLoop:
                 # answers); peer/bridge/hub rows are counted, never quoted. The
                 # intent and command may POINT at an ask id; the store decides.
                 command = item.args.get("command") if isinstance(item.args, Mapping) else ""
-                operator = operator_brief(
-                    context.messages,
+                # OFF THE LOOP: the lineage registry, ``origin.json`` files and ask
+                # stores behind it are disk reads, on every shell call. The list
+                # is copied here because the loop owns (and grows) the original.
+                operator = await asyncio.to_thread(
+                    operator_brief,
+                    list(context.messages),
                     session_id=session_id,
                     ancestors=tuple(getattr(tool_context, "ancestor_session_ids", ()) or ()),
                     cited=(item.intent or "", command if isinstance(command, str) else ""),

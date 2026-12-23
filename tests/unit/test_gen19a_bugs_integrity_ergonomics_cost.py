@@ -647,8 +647,8 @@ async def test_1b_atomic_scratchpad_temp_replace_at_home_and_negative_security(
 
 
 def test_1c_budget_wrapup_grace_and_uncommitted_scratchpad_check(tmp_path: Path) -> None:
-    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 16
-    assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 24
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 10
+    assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 14
 
     # Enforced budget: +2 grace works once, refuses second call.
     b_enforced = ScopedRequestBudget(6, scope="artifact-integrity-gate", enforced=True)
@@ -798,12 +798,12 @@ async def test_1c_session_save_commit_grace_rescues_penultimate_error(
             )
         if step == 2:
             return _text_turn("Wrote report.csv.")
-        # Inside Step 2.25 (cap=16 -> tool_cap=14): run 13 normal bash steps
-        # (steps 3..15) then 1 failing step at request 14 (step 16) -> 0 tool
+        # Inside Step 2.25 (cap=10 -> tool_cap=8): run 7 normal bash steps
+        # (steps 3..9) then 1 failing step at request 8 (step 10) -> 0 tool
         # requests left -> grace fires!
-        if 3 <= step <= 15:
+        if 3 <= step <= 9:
             return _tool_turn("bash", {"command": "noop"}, call_id=f"n-{step}")
-        if step == 16:
+        if step == 10:
             # Backdate target by 3s so scratchpad repaired file is strictly >1s newer.
             t_old = time.time_ns() - 3_000_000_000
             os.utime(target, ns=(t_old, t_old))
@@ -1235,7 +1235,7 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
             max_frames=180,
             max_request_images=200,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=101_000,  # 35k surviving -> 13.26 turns <= 14.0
+            measured_conversation_tokens=91_000,  # 25k surviving -> 9.47 turns <= 10.0
         )
         == "stale_frames_economic"
     )
@@ -1249,7 +1249,7 @@ def test_1f_openrouter_tariff_economic_flush_eval_images_and_invalid_arg_pruning
             max_request_images=200,
             model=sol_model,
             cache_read_to_write_ratio=0.04,
-            measured_conversation_tokens=69_000,  # 24k surviving -> 13.33 turns <= 14.0
+            measured_conversation_tokens=62_000,  # 17k surviving -> 9.44 turns <= 10.0
         )
         == "stale_frames_economic"
     )

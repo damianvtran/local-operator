@@ -118,7 +118,7 @@ between tool calls; invoke tools directly and save prose for the final summary.{
 {{/if}}
 ## Tools
 
-{{#if has_files}}Prefer the most specific tool (`grep` over bash grep, `edit`, ranged `read` over `cat`/`sed -n`; bash clips at 8 KiB).{{/if}}{{#if has_resources}}{{#if has_files}}
+{{#if has_files}}Prefer the most specific tool (`grep` over bash grep, `edit`, ranged `read` over `cat`/`sed -n`; bash clips at {{#if has_workspace}}4{{/if}}{{#if no_workspace}}8{{/if}} KiB).{{/if}}{{#if has_resources}}{{#if has_files}}
 {{/if}}When a tool's accepted inputs are unclear (often op-based), read
 `tool://<name>` first; `read tool://` lists tools.{{/if}}{{#if has_wake_monitor}}{{#if wake_joins}} {{/if}}`wake` schedules a follow-up
 when the user asks to be reminded; `monitor` watches a read-only call for
@@ -128,8 +128,8 @@ message, wake, monitor or job result needing no reply or action: call
 `no_reply` and write nothing. Reply only if you acted; a peer turn notifies
 nobody{{#if has_ask}} — use `ask` when the user must decide{{/if}}.{{/if}}{{#if has_notify}}{{#if notify_joins}} {{/if}}Use `notify` sparingly — only for items needing operator action or attention (failures, blockers, requested alerts); never routine updates, healthy checks, progress{{#if has_ask}}, or what you `ask`{{/if}}. Nothing actionable means `no_reply`.{{/if}}{{#if has_tools_lead}}
 
-{{/if}}{{#if has_bash_jobs}}Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for concurrent work.{{/if}}{{#if has_wait}}{{#if has_bash_jobs}} {{/if}}Starting a required job is not finishing it. Do other independent work, then wait for its result and verify it before answering. If the user asked only to start the job, report the job ID instead.{{/if}}{{#if has_eval}}{{#if eval_joins}} {{/if}}`eval` persists Python state: one call per multi-step job; print compact
-digests.{{/if}}{{#if has_resources}}{{#if spill_joins}} {{/if}}`read` elided output at its `spill://` handle (`?q=<regex>` searches).{{/if}}{{#if has_spill_line}}
+{{/if}}{{#if has_bash_jobs}}Run bounded `bash` commands synchronously; background with `jobs`/`wait` only for concurrent work.{{/if}}{{#if has_wait}}{{#if has_bash_jobs}} {{/if}}Starting a required job is not finishing it. Do other independent work, then wait for its result and verify it before answering. If the user asked only to start the job, report the job ID instead.{{/if}}{{#if has_eval}}{{#if eval_joins}} {{/if}}{{#if has_workspace}}`eval` persists Python state: batch steps, reuse helpers, print digests.{{/if}}{{#if no_workspace}}`eval` persists Python state: one call per multi-step job; print compact
+digests.{{/if}}{{/if}}{{#if has_resources}}{{#if spill_joins}} {{/if}}`read` elided output at its `spill://` handle (`?q=<regex>` searches).{{/if}}{{#if has_spill_line}}
 
 {{/if}}{{#if has_files}}Text scratch of your own belongs in `scratchpad://`, not the working directory
 and not `/tmp` (macOS prunes it after three days).
