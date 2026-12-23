@@ -55,7 +55,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Mapping, Sequence
 
@@ -74,6 +74,9 @@ LEFT_KEY: Final = "subagents_left"
 ROSTER_KEY: Final = "subagent_roster"
 #: Prepare-answer / ``ready.json`` key: travelling children no roster lists (ids).
 UNLISTED_KEY: Final = "subagents_unlisted"
+#: Member row: :attr:`Tree.lineage` for that child. In ``mesh.json``'s origin: the parent its
+#: marker names, then only the ancestors that arrived with it (:func:`_arrived_ancestors`).
+LINEAGE_KEY: Final = "lineage"
 #: Receipt and ``done``-frame key: ``{"carried", "left", "unlisted"}``.
 BLOCK_KEY: Final = "subagents"
 DIGESTS_KEY: Final = "member_digests"
@@ -171,6 +174,9 @@ class Tree:
     unlisted: list[str]
     #: Rostered folders with no record of any parent: no proof, so they stay.
     unproven: list[str]
+    #: ``child -> [its marker's parent, ..., the root]``; may pass through a lead whose
+    #: folder is gone, which is a link in the chain and never a member.
+    lineage: Mapping[str, list[str]] = field(default_factory=dict)
 
 
 def _unopenable(path: Path) -> TreeRefused:
@@ -198,95 +204,167 @@ def _registry_refusal(path: Path) -> TreeRefused:
     return _unopenable(path)
 
 
-def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str, str]]:
-    """``child -> every parent its OWN records name``, damaged markers, and the disowned.
+@dataclass(frozen=True)
+class _Records:
+    """What this device's own records say, for every session (see :func:`_read_records`)."""
 
-    DISOWNED (``child -> registry parent``): the registry saw it start as a subagent, but
-    its marker now says it is a conversation of its own (a subagent once moved by itself
-    arrives as one). It is not taken along, and the receipt says so.
+    #: ``id -> parents its own records name``. Includes ids whose folder is gone.
+    named: Mapping[str, set[str]]
+    #: ``child -> the parent its origin.json names``.
+    marker: Mapping[str, str]
+    folders: set[str]
+    damaged: set[str]
+    #: ``id -> registry parent`` of a subagent whose marker now says it is a conversation
+    #: of its own (one moved by itself arrives as one). It is not taken along.
+    disowned: Mapping[str, str]
+    #: The refusal for a registry that could not be read whole; ``named`` has what could.
+    broken: TreeRefused | None
 
-    BOTH sources, always: the guard registry (``provenance.read_lineage``) and the
-    child's ``origin.json``. A child that arrived from another device has no registry
-    row here (rows are never written from wire data), and a marker can be lost to a
-    failed best-effort write, so either alone would orphan real children. Read fresh
-    on every call: this decides what is DELETED, so a TTL cache is not good enough.
+
+def _read_records(root: Path) -> _Records:
+    """Three records, always combined: guard registry, ``origin.json``, arrival stamp.
+
+    A child that arrived from another device has no registry row here (rows are never
+    written from wire data), so the stamp this device wrote after checking its arrival
+    stands in; a marker can be lost to a failed best-effort write. A lead whose folder
+    retention removed still links its nested subagents to the root, through its registry
+    row or their stamps. Read fresh on every call: this decides what is DELETED, so a TTL
+    cache is not good enough.
     """
     from local_operator.guardrails import provenance
     from local_operator.resume import ORIGIN_SUBAGENT
+    from local_operator.session.placement import read_stamp
 
+    broken: TreeRefused | None = None
     try:
         registry = provenance.read_lineage(root, strict=True)
-    except Exception as unreadable:  # noqa: BLE001 - unreadable must never read as empty
-        raise _registry_refusal(provenance.lineage_path(root)) from unreadable
-    parents: dict[str, set[str]] = {}
-    damaged: set[str] = set()
-    disowned: dict[str, str] = {}
+    except Exception:  # noqa: BLE001 - unreadable must never read as empty
+        broken = _registry_refusal(provenance.lineage_path(root))
+        registry = provenance.read_lineage(root)
     try:
-        folders = list(os.scandir(Path(root) / "sessions"))
+        folders = {
+            entry.name
+            for entry in os.scandir(Path(root) / "sessions")
+            if _CHILD_ID.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+        }
     except FileNotFoundError:
-        folders = []  # no store yet, so no children
+        folders = set()  # no store yet, so no children
     except OSError as unreadable:
         raise _unopenable(Path(root) / "sessions") from unreadable
-    for entry in folders:
-        if not _CHILD_ID.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
-            continue
-        named: set[str] = set()
-        row = registry.get(entry.name)
-        if row and row.get("origin") == ORIGIN_SUBAGENT and row.get("parent"):
-            named.add(str(row["parent"]))
-        origin = provenance.read_origin(Path(root), entry.name, strict=True)
+    named = {
+        child: {str(row["parent"])}
+        for child, row in registry.items()
+        if row.get("origin") == ORIGIN_SUBAGENT and row.get("parent")
+    }
+    marker: dict[str, str] = {}
+    damaged: set[str] = set()
+    disowned: dict[str, str] = {}
+    for child in folders:
+        origin = provenance.read_origin(Path(root), child, strict=True)
         if origin is None:
-            damaged.add(entry.name)
-        elif origin.get("origin") == ORIGIN_SUBAGENT and origin.get("parent"):
-            named.add(str(origin["parent"]))
-        elif origin and origin.get("origin") != ORIGIN_SUBAGENT and named:
-            disowned[entry.name] = named.pop()
-        if named:
-            parents[entry.name] = named
-    return parents, damaged, disowned
+            damaged.add(child)
+            continue
+        if origin and origin.get("origin") != ORIGIN_SUBAGENT:
+            if child in named:
+                disowned[child] = named.pop(child).pop()
+            continue
+        # A backfilled marker says "subagent" without saying whose; the registry may know.
+        parent = str(origin.get("parent") or next(iter(named.get(child, ())), ""))
+        # The stamp: the marker's parent as it arrived, then the ancestors that came along,
+        # nearest first. It speaks for THIS child only: read as facts about a missing lead,
+        # a peer's words could pull that lead's other subagents, which are ours, along too.
+        stamp = read_stamp(Path(root), child)
+        settled, *arrived = (stamp.origin if stamp else {}).get(LINEAGE_KEY) or [""]
+        if parent:
+            marker[child] = parent
+        if arrived:
+            nearest = next((step for step in arrived if step in folders), arrived[-1])
+            named.setdefault(child, set()).add(nearest)
+        if parent and not (arrived and parent == settled):
+            named.setdefault(child, set()).add(parent)
+    return _Records(named, marker, folders, damaged, disowned, broken)
 
 
 def read_tree(root: Path, session_id: str) -> Tree:
     """Decide the tree from each child's OWN records; raise :class:`TreeRefused` if unsafe.
 
+    COLLECT FIRST, THEN JUDGE. A nested subagent the root relaunched names two parents,
+    the lead and the root, and both are right; only a parent that is a real session
+    OUTSIDE the finished tree is a conflict.
+
     A roster or receipt never ADDS a session: both live in the parent's folder, so
     trusting them would let one conversation carry off (and delete) another's.
     Rosters are still read, because they can prove something is wrong.
     """
-    parents, damaged, disowned = _proven_parents(Path(root))
+    from local_operator.network import workset
+
+    records = _read_records(Path(root))
+    named, folders = records.named, records.folders
     children: dict[str, list[str]] = {}
-    for child, named in sorted(parents.items()):
-        for parent in named:
+    for child in sorted(named):
+        for parent in named[child] - {child}:
             children.setdefault(parent, []).append(child)
-    sessions = Path(root) / "sessions"
-    members = [session_id]
-    seen = {session_id}
+    up = {session_id: ""}  # every id in the tree -> the one it was found through
+    order = [session_id]
+    for current in order:  # grows while walked: BFS, each id once, no cap
+        for child in children.get(current, []):
+            if child not in up:
+                up[child] = current
+                order.append(child)
+    members = [session_id] + [c for c in order[1:] if c in folders]
+
+    def outside(child: str) -> bool:
+        """Does ``child`` name a real session outside the tree, directly or via gone leads?"""
+        trail = [p for p in named.get(child, ()) if p != child]
+        for parent in trail:
+            if parent in folders and parent not in up:
+                return True
+            if parent not in up:
+                trail.extend(p for p in named.get(parent, ()) if p not in trail)
+        return False
+
     rostered: dict[str, None] = {}  # every id any roster in the tree lists, in order
-    for current in members:  # grows while walked: BFS, each id once, no cap
-        direct = [c for c in children.get(current, []) if c not in seen]
-        for child in direct:
-            # Two parents named, or a marker the destination could not check.
-            if len(parents[child]) > 1 or child in damaged:
-                raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
-        # A roster far shorter than the disk is normal, so a difference is reported,
-        # never treated as damage.
-        rostered.update(dict.fromkeys(_roster_child_ids(sessions / current) or ()))
-        members.extend(direct)
-        seen.update(direct)
-    # Judged over the WHOLE tree, once it is known: the root's roster also lists nested
-    # subagents, whose own records rightly name the lead that started them.
-    unproven = []
+    for member in members:
+        rostered.update(dict.fromkeys(_roster_child_ids(Path(root) / "sessions" / member) or ()))
+    # A conversation that used to be a subagent of this tree, and its own subagents.
+    left_the_tree = sorted(c for c, parent in records.disowned.items() if parent in up)
+    if records.broken and (
+        len(up) > 1
+        or rostered
+        or left_the_tree
+        or len(workset.session_tree(Path(root), session_id)) > 1
+    ):
+        # With no sign of a subagent anywhere, a damaged line says nothing about this one.
+        raise records.broken
+    unproven = list(left_the_tree)
+    for child in left_the_tree:
+        left_the_tree.extend(c for c in children.get(child, ()) if c not in left_the_tree)
+    for child in members[1:]:
+        # A damaged marker is one the destination could not check either.
+        if child in records.damaged or outside(child):
+            raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
     for child in rostered:
-        if child in seen or not (sessions / child).is_dir():
+        if child in up or child not in folders or child in unproven:
             continue  # a member, or the ordinary row of a deleted subagent
-        if child in parents:
+        if child not in left_the_tree and outside(child):
             raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
         unproven.append(child)
-    unproven.extend(
-        sorted(c for c, parent in disowned.items() if parent in seen and c not in rostered)
+
+    def lineage(child: str) -> list[str]:
+        above = records.marker.get(child) or up[child]
+        chain = [] if above in up else [above]
+        above = above if above in up else up[child]
+        while above:
+            chain.append(above)
+            above = up[above]
+        return chain
+
+    return Tree(
+        members,
+        [child for child in members[1:] if child not in rostered],
+        unproven,
+        {child: lineage(child) for child in members[1:]},
     )
-    unlisted = [child for child in members[1:] if child not in rostered]
-    return Tree(members, unlisted, unproven)
 
 
 def enumerate_members(root: Path, session_id: str) -> list[str]:
@@ -486,34 +564,58 @@ def _repair_marker(root: Path, child: str) -> None:
     from local_operator.guardrails import provenance
     from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
 
-    if provenance.read_origin(root, child, strict=True) == {}:
-        parent = str((provenance.read_lineage(root, strict=True).get(child) or {}).get("parent"))
-        mark_session_origin(root / "sessions" / child, ORIGIN_SUBAGENT, parent=parent)
+    origin = provenance.read_origin(root, child, strict=True)
+    row = provenance.read_lineage(root, strict=True).get(child) or {}
+    # A backfilled marker says "subagent" without saying whose.
+    if origin is not None and not origin.get("parent") and row.get("parent"):
+        mark_session_origin(root / "sessions" / child, ORIGIN_SUBAGENT, parent=str(row["parent"]))
 
 
-def _check_staged_parent(staging: Path, child: str, tree: set[str]) -> None:
-    """The staged child's OWN marker must name a parent inside the offered tree.
+def _arrived_ancestors(
+    root: Path, staging: Path, row: Mapping[str, Any], session_id: str, carried: set[str]
+) -> list[str] | None:
+    """The destination's half of the membership rule: whose child is this HERE?
 
-    The destination's half of the membership rule: a source that offers an unrelated
-    conversation as a "subagent" (damaged, buggy or hostile) must not land it here.
+    The staged child's OWN marker must start the source's declared chain, and the chain
+    must end at the moving conversation; anything else (damaged, buggy or hostile) raises
+    and the whole move rolls back. A step that did not arrive is a lead that is gone or
+    stayed behind. It may not be a session on this device, or a peer could attach a child
+    to an unrelated conversation, unless this device's own records already put that
+    session under one that is arriving. ``None`` declines the child for that reason: it
+    stays on the source and is named. Otherwise the ancestors that arrived, nearest first.
     """
     from local_operator.guardrails import provenance
     from local_operator.network import mobility
     from local_operator.resume import ORIGIN_SUBAGENT
 
+    child = str(row["session_id"])
     try:
         with os.fdopen(provenance.open_regular_nofollow(staging / "origin.json"), "rb") as handle:
             origin = json.loads(handle.read(65536))
     except (OSError, ValueError):
         origin = None
+    chain = row.get(LINEAGE_KEY)
     if (
         not isinstance(origin, dict)
         or origin.get("origin") != ORIGIN_SUBAGENT
-        or str(origin.get("parent") or "") not in tree
+        or not isinstance(chain, list)
+        or not all(isinstance(step, str) and _CHILD_ID.fullmatch(step) for step in chain)
+        or chain[:1] != [origin.get("parent")]
+        or chain[-1] != session_id
     ):
         raise mobility._peer_error(  # noqa: SLF001
             REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child)
         )
+    arriving = carried | {session_id}
+    for step in chain:
+        if step not in arriving and _id_exists(root, step):
+            records = _read_records(root)
+            trail = [step]
+            for known in trail:
+                trail.extend(p for p in records.named.get(known, ()) if p not in trail)
+            if records.broken or arriving.isdisjoint(trail):
+                return None
+    return [step for step in chain if step in arriving]
 
 
 def _plan_id(root: Path, session_id: str) -> str:
@@ -533,7 +635,7 @@ def source_rows(
     parent_plan_id: str,
     journal_members: Mapping[str, Mapping[str, str]],
     left: list[dict[str, str]],
-    unlisted: Sequence[str] = (),
+    tree: Tree,
 ) -> dict[str, Any]:
     """The prepare answer's tree keys (see the module docstring)."""
     from local_operator.network import move_team
@@ -545,6 +647,7 @@ def source_rows(
         except move_team.TeamIdentityRefused:
             team = None
         row = {"session_id": child, "plan_id": str(facts.get("plan_id") or ""), "team": team}
+        row[LINEAGE_KEY] = tree.lineage.get(child)
         # A child normally shares the root's registry and has no roster of its own; one
         # opened standalone may. The copy set excludes it, so it rides the row or is lost.
         own_roster = source_roster(root / "sessions" / child, list(journal_members))
@@ -554,7 +657,7 @@ def source_rows(
     return {
         MEMBERS_KEY: rows,
         LEFT_KEY: list(left),
-        UNLISTED_KEY: [child for child in unlisted if child in journal_members],
+        UNLISTED_KEY: [child for child in tree.unlisted if child in journal_members],
         ROSTER_KEY: source_roster(root / "sessions" / session_id, list(journal_members)),
     }
 
@@ -1236,9 +1339,8 @@ def stage_members(
     staged: dict[str, str] = {}
     left: list[dict[str, str]] = []
     attempted: list[str] = []
-    # Children that stay count too: a grandchild travels when only its parent is declined.
-    tree = {session_id, *(str(row["session_id"]) for row in children)}
-    tree.update(row["session_id"] for row in merged_left(prepared.get(LEFT_KEY), []))
+    carried = {str(row["session_id"]) for row in children}
+    carried = {child for child in carried if not _id_exists(root, child)}
     try:
         for row in children:
             child_id = str(row["session_id"])
@@ -1260,7 +1362,12 @@ def stage_members(
                 write_cursor=False,
                 purpose="move",
             )
-            _check_staged_parent(staging, child_id, tree)
+            arrived = _arrived_ancestors(root, staging, row, session_id, carried)
+            if arrived is None:
+                roll_back_members(server, {child_id: ""})
+                carried.discard(child_id)
+                left.append({"session_id": child_id, "reason": REASON_UNPROVEN})
+                continue
             binding = move_team.check_arrival(root, staging, row.get("team"))
             # Digest BEFORE the stamp and ready marker, like the parent: both names
             # are outside the digest, so the value is stable across both moments.
@@ -1278,7 +1385,10 @@ def stage_members(
                         "kind": "moved",
                         "source_device": owner_device,
                         "source_session_id": child_id,
-                        "parent_session_id": session_id,
+                        # This device's own finding, which ``_read_records`` reads back:
+                        # the registry does not travel, so the next move needs it.
+                        "parent_session_id": arrived[0],
+                        LINEAGE_KEY: [row[LINEAGE_KEY][0], *arrived],
                         "moved_at": time.time(),
                         **({move_team.KEY: binding} if binding is not None else {}),
                     },

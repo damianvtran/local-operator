@@ -104,9 +104,9 @@ def test_a_short_roster_moves_every_child_and_counts_the_unlisted_ones(
         _child(server_a, kid)
     _write_roster(parent, list(kids[:3]))
     scans: list[str] = []
-    real = tree_move._proven_parents  # noqa: SLF001
+    real = tree_move._read_records  # noqa: SLF001
     monkeypatch.setattr(
-        tree_move, "_proven_parents", lambda root: scans.append(str(root)) or real(root)
+        tree_move, "_read_records", lambda root: scans.append(str(root)) or real(root)
     )
     records: list[int] = []
     encode = tree_move.answer_refusal
@@ -224,6 +224,7 @@ def test_another_parents_child_in_the_roster_refuses_by_name(
     server_a, server_b = pair[0], pair[1]
     parent = _tree(server_a)
     other = _owned_session(server_a, STRANGER)
+    _owned_session(server_a, "eeee00000005")  # a real conversation outside this tree
     mark_session_origin(other, ORIGIN_SUBAGENT, parent="eeee00000005")
     _write_roster(parent, [*KIDS, STRANGER])
     result = _offload(pair, monkeypatch)
@@ -246,7 +247,8 @@ def test_both_records_are_combined_and_a_disagreement_refuses(
     mark_session_origin(_sessions(server_a) / STRANGER, ORIGIN_FORK)
     tree = tree_move.read_tree(root, SESSION)
     assert STRANGER not in tree.members and tree.unproven == [STRANGER]
-    # The two name different parents.
+    # The two name different parents, and one is a real conversation outside the tree.
+    _owned_session(server_a, "eeee00000005")
     mark_session_origin(_sessions(server_a) / KIDS[1], ORIGIN_SUBAGENT, parent="eeee00000005")
     with pytest.raises(tree_move.TreeRefused) as refused:
         tree_move.read_tree(root, SESSION)
@@ -293,7 +295,9 @@ def test_the_destination_rolls_back_a_child_whose_marker_names_nobody_here(
 
     def lying(root: Any, sid: str) -> tree_move.Tree:
         tree = honest(root, sid)
-        return tree_move.Tree([*tree.members, STRANGER], [], [])
+        return tree_move.Tree(
+            [*tree.members, STRANGER], [], [], {**tree.lineage, STRANGER: [SESSION]}
+        )
 
     monkeypatch.setattr(tree_move, "read_tree", lying)
     monkeypatch.setattr(tree_move, "_repair_marker", lambda root, child: None)

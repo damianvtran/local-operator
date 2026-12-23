@@ -132,7 +132,8 @@ def _setup(pair_: Devices, monkeypatch: pytest.MonkeyPatch, *, scratch: int = BI
 
 def _members(ids: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
     return [{"session_id": PARENT, "plan_id": ""}] + [
-        {"session_id": cid, "plan_id": f"plan-{cid}", "team": None} for cid in ids
+        {"session_id": cid, "plan_id": f"plan-{cid}", "team": None, "lineage": [PARENT]}
+        for cid in ids
     ]
 
 
