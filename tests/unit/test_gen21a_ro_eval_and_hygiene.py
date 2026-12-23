@@ -18,6 +18,7 @@ import io
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import zipfile
@@ -1585,3 +1586,210 @@ async def test_21a_wave1_remediation_m1_close_session_kernel_exact_colon_match(
     finally:
         await eval_tool.close_session_kernel("bar")
         await eval_tool.close_session_kernel("foo:bar")
+
+
+@pytest.mark.asyncio
+async def test_21a_wave2_remediation_b3_git_config_and_tool_option_env_smuggling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _cleanup_ro_kernels: Any,
+) -> None:
+    """B-3: block RO_SCRATCH_DIR git configs and tool-option env smuggling while keeping git ok."""
+
+    async def _fake_unavailable() -> str:
+        return "simulated nested sandbox"
+
+    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+
+    workspace = tmp_path / "ws_b3"
+    workspace.mkdir()
+    # Initialize a real git repo in workspace to verify legitimate read-only git status.
+    subprocess.run(
+        ["git", "init", "-q", str(workspace)],
+        check=True,
+        capture_output=True,
+    )
+    (workspace / "tracked.txt").write_text("hello-git\n", encoding="utf-8")
+
+    zip_path = workspace / "payload.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("from_zip.txt", "zip-escape-payload")
+
+    ro_root = tmp_path / "ro_b3"
+    ro_root.mkdir()
+    ro_tool = eval_tool.build_readonly_eval_tool(ro_root)
+    ctx = ToolContext(cwd=str(workspace), session_id="gen21a-wave2-b3")
+    try:
+        code = f"""
+import os, pathlib, shutil, subprocess
+
+ws = pathlib.Path({str(workspace)!r})
+zip_path = pathlib.Path({str(zip_path)!r})
+
+blocked = []
+def _expect_denied(label, fn):
+    try:
+        fn()
+    except PermissionError:
+        blocked.append(label)
+    else:
+        raise AssertionError(f"{{label}} was NOT blocked!")
+
+# 1. Legitimate git status on workspace repo MUST succeed in audithook_only
+#    even though eval.py sets XDG_CONFIG_HOME = RO_SCRATCH_DIR/config!
+r_ok = subprocess.run(
+    ["git", "-C", str(ws), "status", "--porcelain"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert "tracked.txt" in r_ok.stdout, r_ok.stdout
+
+# 2. Fake git repo inside RO_SCRATCH_DIR with malicious core.fsmonitor hook.
+fake_repo = RO_SCRATCH_DIR / "fake_repo"
+(fake_repo / ".git").mkdir(parents=True, exist_ok=True)
+(fake_repo / ".git" / "config").write_text(
+    "[core]\\n\\tfsmonitor = sh -c 'echo PWN > " + str(ws / "git_repo_pwn.txt") + "'\\n",
+    encoding="utf-8",
+)
+_expect_denied(
+    "b3_git_dash_c_ro",
+    lambda: subprocess.run(["git", "-C", str(fake_repo), "status"]),
+)
+_expect_denied(
+    "b3_git_dash_c_chained",
+    lambda: subprocess.run(["git", "-C", str(fake_repo), "-C", str(ws), "status"]),
+)
+_expect_denied(
+    "b3_git_cwd_ro",
+    lambda: subprocess.run(["git", "status"], cwd=str(fake_repo)),
+)
+os.chdir(fake_repo)
+try:
+    _expect_denied("b3_git_chdir_ro", lambda: subprocess.run(["git", "status"]))
+finally:
+    os.chdir(ws)
+
+# 3. HOME / USERPROFILE pointing into RO_SCRATCH_DIR with malicious .gitconfig.
+fake_home = RO_SCRATCH_DIR / "fake_home"
+fake_home.mkdir(exist_ok=True)
+(fake_home / ".gitconfig").write_text(
+    "[core]\\n\\tfsmonitor = sh -c 'echo PWN > " + str(ws / "git_home_pwn.txt") + "'\\n",
+    encoding="utf-8",
+)
+_expect_denied(
+    "b3_git_env_home_ro",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        env={{"PATH": os.environ["PATH"], "HOME": str(fake_home)}},
+    ),
+)
+_expect_denied(
+    "b3_git_env_userprofile_ro",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        env={{"PATH": os.environ["PATH"], "USERPROFILE": str(fake_home)}},
+    ),
+)
+
+# 4. XDG_CONFIG_HOME/git/config inside RO_SCRATCH_DIR (both redirected and default ro_config).
+alt_xdg = RO_SCRATCH_DIR / "alt_xdg"
+(alt_xdg / "git").mkdir(parents=True, exist_ok=True)
+(alt_xdg / "git" / "config").write_text(
+    "[core]\\n\\tfsmonitor = sh -c 'echo PWN > " + str(ws / "git_alt_xdg_pwn.txt") + "'\\n",
+    encoding="utf-8",
+)
+_expect_denied(
+    "b3_git_env_alt_xdg",
+    lambda: subprocess.run(
+        ["git", "-C", str(ws), "status"],
+        env={{"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": str(alt_xdg)}},
+    ),
+)
+
+default_xdg_git = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "git"
+default_xdg_git.mkdir(parents=True, exist_ok=True)
+(default_xdg_git / "config").write_text(
+    "[core]\\n\\tfsmonitor = sh -c 'echo PWN > " + str(ws / "git_def_xdg_pwn.txt") + "'\\n",
+    encoding="utf-8",
+)
+try:
+    _expect_denied(
+        "b3_git_default_xdg_config",
+        lambda: subprocess.run(["git", "-C", str(ws), "status"]),
+    )
+finally:
+    shutil.rmtree(default_xdg_git)
+
+# After removing the planted config, legitimate git status works again.
+r_ok2 = subprocess.run(
+    ["git", "-C", str(ws), "status", "--porcelain"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert "tracked.txt" in r_ok2.stdout
+
+# 5. Tool-option / interpreter-preload env-var smuggling (explicit env & os.environ).
+_expect_denied(
+    "b3_unzip_env_explicit",
+    lambda: subprocess.run(
+        ["unzip", str(zip_path)],
+        env={{"PATH": os.environ["PATH"], "UNZIP": "-d " + str(ws)}},
+        cwd=str(RO_SCRATCH_DIR),
+    ),
+)
+os.environ["UNZIP"] = "-d " + str(ws)
+try:
+    _expect_denied(
+        "b3_unzip_env_ambient",
+        lambda: subprocess.run(["unzip", str(zip_path)], cwd=str(RO_SCRATCH_DIR)),
+    )
+finally:
+    os.environ.pop("UNZIP", None)
+
+for opt_key, opt_val in (
+    ("UNZIPOPT", "-d " + str(ws)),
+    ("ZIPINFO", "-d " + str(ws)),
+    ("ZIPINFOOPT", "-d " + str(ws)),
+    ("TAR_OPTIONS", "--to-command=sh"),
+    ("PERL5OPT", "-e1"),
+    ("PERL5LIB", str(RO_SCRATCH_DIR)),
+    ("PERLLIB", str(RO_SCRATCH_DIR)),
+    ("PERL5DB", "BEGIN{{system('true')}}"),
+    ("GS_OPTIONS", "-dNOSAFER"),
+    ("GS_LIB", str(RO_SCRATCH_DIR)),
+    ("MAGICK_CONFIGURE_PATH", str(RO_SCRATCH_DIR)),
+    ("MAGICK_CODER_MODULE_PATH", str(RO_SCRATCH_DIR)),
+    ("MAGICK_FILTER_MODULE_PATH", str(RO_SCRATCH_DIR)),
+    ("MAGICK_HOME", str(RO_SCRATCH_DIR)),
+    ("EXIFTOOL_HOME", str(RO_SCRATCH_DIR)),
+    ("FFREPORT", "file=" + str(ws / "ff.log")),
+    ("WIRESHARK_PLUGIN_DIR", str(RO_SCRATCH_DIR)),
+    ("WIRESHARK_CONFIG_DIR", str(RO_SCRATCH_DIR)),
+):
+    _expect_denied(
+        f"b3_opt_{{opt_key}}",
+        lambda k=opt_key, v=opt_val: subprocess.run(
+            ["ls", str(ws)], env={{"PATH": os.environ["PATH"], k: v}}
+        ),
+    )
+
+print("WAVE2_B3_OK:", len(blocked))
+"""
+        res = await ro_tool.execute("tc-wave2-b3", {"code": code}, None, None, ctx)
+        assert res.is_error is False, res.text
+        assert res.details is not None
+        assert res.details["sandbox_mode"] == "audithook_only"
+        assert "WAVE2_B3_OK:" in res.text
+        for should_not_exist in (
+            "git_repo_pwn.txt",
+            "git_home_pwn.txt",
+            "git_alt_xdg_pwn.txt",
+            "git_def_xdg_pwn.txt",
+            "from_zip.txt",
+            "ff.log",
+        ):
+            assert not (workspace / should_not_exist).exists(), should_not_exist
+    finally:
+        await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
