@@ -515,6 +515,39 @@ def test_admission_remembers_a_racing_replace_under_the_identity_it_replaced(
     assert len(reads) == 2
 
 
+@pytest.mark.parametrize("withdrawal", ["view_revoked", "member_removed"])
+def test_the_writer_drops_a_push_once_the_saved_record_stops_granting_view(
+    server: relay.RelayServer, withdrawal: str
+) -> None:
+    """The writer's own check, with no stream retirement to hide behind.
+
+    A member removal, or a revoke saved while the CLI could not reach the relay,
+    changes the record before anything ends the peer's streams. Until something does,
+    the check in ``_write_push`` is all that keeps frames from that peer.
+    """
+    sock = _Socket()
+    link = _link(server, sock)
+    assert link.register_egress("s_x")
+    push = {"op": "net_stream", "action": "push", "stream": "s_x", "frame": {"n": 1}}
+    assert link.send(push)
+    link._drain()
+    assert len(sock.writes) == 1  # positive control: a granted push is written
+
+    with store.mutate(NET, server.root) as record:
+        if withdrawal == "view_revoked":
+            relay.set_member_capabilities(record, device_id=AFFECTED, revoke=["view"])
+        else:
+            state = types.SecretState(network_id=NET, epoch=1, secret=wire.b64u(b"s" * 32))
+            owner = server.identity.device_id
+            relay.remove_member(record, state, device_id=AFFECTED, by=owner, root=server.root)
+        store.save(record, server.root)
+    assert link.send(push)
+    link._drain()
+    assert len(sock.writes) == 1
+    # Dropped by the check: the stream and its transport are both still up.
+    assert "s_x" in link._egress_live and link.alive and sock.shutdowns == 0
+
+
 @pytest.mark.parametrize(
     "reply,code",
     [
