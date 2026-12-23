@@ -10,12 +10,17 @@ everything a forge sends back.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import re
+import socket
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 
@@ -131,13 +136,15 @@ class ForgeHttp:
         self,
         worker: ForgeWorker,
         *,
-        prefix: str,
+        base: str,
         headers: Callable[[str], Mapping[str, str]],
         read_token: Callable[[], str],
         before_write: Callable[[], object],
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._base = f"https://{worker.host}{prefix}"
+        assert base.startswith("https://")
+        self.worker = worker
+        self._base = base
         self._headers = headers
         self._read_token = read_token
         self._before_write = before_write
@@ -162,7 +169,10 @@ class ForgeHttp:
         query: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
         consume: Callable[[Iterator[bytes]], Any],
+        location: bool = False,
     ) -> tuple[Any, Mapping[str, str]]:
+        """One request. ``location`` asks for the target of a redirect INSTEAD of a body;
+        every other caller gets a redirect as a refusal."""
         import httpx
 
         url = self._url(segments, query or {})
@@ -199,7 +209,9 @@ class ForgeHttp:
                 response = client.send(request, stream=True)
                 try:
                     status = response.status_code
-                    if 200 <= status < 300:
+                    if location and status in (302, 307):
+                        return response.headers.get("location", ""), response.headers
+                    if 200 <= status < 300 and not location:
                         return consume(_without(secret, chunks(response))), response.headers
                     said = _first(_without(secret, chunks(response)), 64 * 1024)
                     refusal = _status_refusal(status, _detail(said))
@@ -233,17 +245,24 @@ class ForgeHttp:
         return self._json("GET", segments, query=query)[0]
 
     def page(
-        self, *segments: str | int, page: int, per_page: int, **query: Any
+        self, *segments: str | int, page: int, per_page: int, rows_in: str = "", **query: Any
     ) -> tuple[list[Any], int | None]:
-        """One page of a list and the number of the next page, if there is one."""
+        """One page of a list and the number of the next page, if there is one.
+
+        ``rows_in`` names the member holding the list when the answer is an object.
+        """
         rows, headers = self._json(
             "GET", segments, query={**query, "page": page, "per_page": per_page}
         )
+        if rows_in:
+            rows = rows.get(rows_in) if isinstance(rows, dict) else None
         if not isinstance(rows, list):
             raise _refuse("the forge's answer could not be read")
         following = str(headers.get("x-next-page") or "").strip()
-        # Without the header a full page has to be read as "there may be more".
-        if "x-next-page" not in headers and len(rows) >= per_page:
+        # GitHub names the next page in ``Link`` and may send short pages. Without either
+        # header a full page has to be read as "there may be more".
+        more = re.search(r"\brel\s*=\s*\"?[^\",;]*\bnext\b", str(headers.get("link") or ""))
+        if "x-next-page" not in headers and (more or len(rows) >= per_page):
             following = str(page + 1)
         if not following:
             return rows, None
@@ -259,45 +278,186 @@ class ForgeHttp:
             raise UnconfirmedWrite("forge_error", "the forge's answer could not be read")
         return answer
 
+    def delete(self, *segments: str | int) -> None:
+        """Used for one thing: ending a token the owner made itself."""
+        self._exchange("DELETE", segments, consume=lambda _chunks: None)
+
     def text_window(self, *segments: str | int, offset: int | None) -> dict[str, Any]:
         """Up to ``REPLY_TEXT_BYTES`` of a text file: from ``offset``, or its end.
 
         Read as a stream and kept as a window, so a huge log costs time but not memory.
         """
+        return self._exchange("GET", segments, consume=_window(offset))[0]
 
-        def window(chunks: Iterator[bytes]) -> dict[str, Any]:
-            kept = bytearray()
-            seen = 0
-            whole = True
-            for chunk in chunks:
-                if offset is None:
-                    kept += chunk
-                    if len(kept) > 2 * REPLY_TEXT_BYTES:
-                        del kept[:-REPLY_TEXT_BYTES]
-                elif len(kept) < REPLY_TEXT_BYTES and seen + len(chunk) > offset:
-                    kept += chunk[max(0, offset - seen) :]
-                seen += len(chunk)
-                if seen >= MAX_LOG_BYTES:
-                    whole = False
-                    break
+    def handed_out_text(self, *segments: str | int, offset: int | None) -> dict[str, Any]:
+        """:meth:`text_window` for a file the forge keeps on another host.
+
+        GitHub answers a request for a job's log with a signed address elsewhere. That one
+        address, from the forge's own verified answer, is followed ONCE. It works for anybody
+        who has it, so it is kept out of every message and log.
+        """
+        with _unlogged():
+            target = self._exchange("GET", segments, consume=_nothing, location=True)[0]
+            secret = self._read_token().encode()
+
+            def window(chunks: Iterator[bytes]) -> dict[str, Any]:
+                return _window(offset)(_without(secret, chunks))
+
+            return _fetch_handed_out(target, window, self._transport)
+
+
+def _nothing(_chunks: Iterator[bytes]) -> str:
+    return ""
+
+
+def _window(offset: int | None) -> Callable[[Iterator[bytes]], dict[str, Any]]:
+    def window(chunks: Iterator[bytes]) -> dict[str, Any]:
+        kept = bytearray()
+        seen = 0
+        whole = True
+        for chunk in chunks:
             if offset is None:
-                del kept[: max(0, len(kept) - REPLY_TEXT_BYTES)]
-                start = seen - len(kept)
-            else:
-                del kept[REPLY_TEXT_BYTES:]
-                start = min(offset, seen)
-            end = start + len(kept)
-            return {
-                "text": kept.decode("utf-8", "replace"),
-                "offset": start,
-                "end": end,
-                "size": seen,
-                # False: the log goes on past the most that is read here.
-                "size_is_total": whole,
-                "cut": start > 0 or end < seen or not whole,
-            }
+                kept += chunk
+                if len(kept) > 2 * REPLY_TEXT_BYTES:
+                    del kept[:-REPLY_TEXT_BYTES]
+            elif len(kept) < REPLY_TEXT_BYTES and seen + len(chunk) > offset:
+                kept += chunk[max(0, offset - seen) :]
+            seen += len(chunk)
+            if seen >= MAX_LOG_BYTES:
+                whole = False
+                break
+        if offset is None:
+            del kept[: max(0, len(kept) - REPLY_TEXT_BYTES)]
+            start = seen - len(kept)
+        else:
+            del kept[REPLY_TEXT_BYTES:]
+            start = min(offset, seen)
+        end = start + len(kept)
+        return {
+            "text": kept.decode("utf-8", "replace"),
+            "offset": start,
+            "end": end,
+            "size": seen,
+            # False: the log goes on past the most that is read here.
+            "size_is_total": whole,
+            "cut": start > 0 or end < seen or not whole,
+        }
 
-        return self._exchange("GET", segments, consume=window)[0]
+    return window
+
+
+# -- a file the forge hands out from another host ---------------------------------------------
+
+_quiet = threading.local()
+
+
+class _DropWhileQuiet(logging.Filter):
+    """httpx logs each request's address, and httpcore each answer's headers."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not getattr(_quiet, "on", False)
+
+
+# Installed once and switched per thread: adding and removing filters around each call would
+# race with other threads that log at the same moment.
+_FILTER = _DropWhileQuiet()
+for _name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2"):
+    logging.getLogger(_name).addFilter(_FILTER)
+
+
+@contextmanager
+def _unlogged() -> Iterator[None]:
+    _quiet.on = True
+    try:
+        yield
+    finally:
+        _quiet.on = False
+
+
+def _resolve(host: str) -> list[str]:
+    found = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(str(row[4][0]) for row in found))
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public(address: str) -> bool:
+    """Whether ``address`` is on the public internet, whatever it is wrapped in."""
+    try:
+        ip = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if ip in _NAT64:
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            return _is_public(str(inner))
+        if ip.teredo is not None:
+            return False
+    return ip.is_global and not ip.is_multicast
+
+
+def _fetch_handed_out(
+    target: str, consume: Callable[[Iterator[bytes]], Any], transport: httpx.BaseTransport | None
+) -> Any:
+    """GET ``target`` without any credential, from an address that was checked first.
+
+    The connection goes to the checked ADDRESS, with the name kept for the certificate, so a
+    second lookup cannot point it at the owner's own network in between.
+    """
+    import httpx
+
+    refused = "the forge handed the file out from an address that is not allowed"
+    try:
+        parts = urlsplit(target)
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        raise _refuse(refused) from None
+    if parts.scheme != "https" or not host or port not in (None, 443) or "@" in parts.netloc:
+        raise _refuse(refused)
+    try:
+        addresses = _resolve(host)
+    except (OSError, UnicodeError):
+        raise _refuse("the host of the forge's file was not found") from None
+    if not addresses or not all(_is_public(address) for address in addresses):
+        raise _refuse(refused)
+    deadline = time.monotonic() + CALL_DEADLINE_S
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
+
+    def chunks(response: httpx.Response) -> Iterator[bytes]:
+        if response.headers.get("content-encoding", "identity") != "identity":
+            raise _refuse("the forge sent an encoding that was not asked for")
+        for chunk in response.iter_raw():
+            if time.monotonic() > deadline:
+                raise _refuse("the forge took too long to answer")
+            yield chunk
+
+    # No proxy from the environment: it would look the name up again by itself.
+    with httpx.Client(
+        timeout=READ_TIMEOUT_S, follow_redirects=False, trust_env=False, transport=transport
+    ) as client:
+        for address in addresses[:3]:
+            shown = f"[{address}]" if ":" in address else address
+            try:
+                with client.stream(
+                    "GET",
+                    f"https://{shown}{path}",
+                    headers={"Host": host, "Accept-Encoding": "identity"},
+                    extensions={"sni_hostname": host},
+                ) as response:
+                    if response.status_code != 200:
+                        raise StatusRefusal(
+                            f"the forge's file could not be read (HTTP {response.status_code})",
+                            response.status_code,
+                        )
+                    return consume(chunks(response))
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                continue
+            except (httpx.HTTPError, httpx.InvalidURL):
+                raise _refuse("the forge did not finish answering") from None
+    raise _refuse("the host of the forge's file could not be reached")
 
 
 def _first(chunks: Iterator[bytes], limit: int) -> bytes:

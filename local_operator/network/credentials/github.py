@@ -888,6 +888,21 @@ def source_identity(source: str, *, token: str = "", app: "GithubAppKey | None" 
     return source
 
 
+def _without_worker_owners(candidates: Sequence[str], root: Path | None) -> list[str]:
+    """``candidates`` minus every owner a GitHub bot is configured for on this device.
+
+    One repository is reached one way: through its bot, whose rules the owner checks, or
+    through this lend, which has none. Unreadable bot settings leave nothing.
+    """
+    from local_operator.network.credentials.forge import workers
+
+    owners = workers.github_owners(root)
+    if owners is None:
+        logger.warning("github: the forge workers' settings cannot be read, so nothing is lent")
+        return []
+    return [entry for entry in candidates if entry.partition("/")[0].lower() not in owners]
+
+
 def _apply_exclusions(
     candidates: Sequence[str], excluded: Sequence[str]
 ) -> tuple[tuple[str, ...], int]:
@@ -936,6 +951,7 @@ def designation(
     excluded = excluded_repositories(root)
     explicit = explicit_repositories(root)
     if explicit is not None:
+        explicit = _without_worker_owners(explicit, root)
         kept, removed = _apply_exclusions(explicit, excluded)
         return Designation(
             repositories=kept,
@@ -1020,6 +1036,7 @@ def designation(
                     "error_at": 0,
                 },
             )
+            listed = _without_worker_owners(listed, root)
             kept, removed = _apply_exclusions(listed, excluded)
             return Designation(
                 repositories=kept,
@@ -1031,6 +1048,7 @@ def designation(
                 listed=tuple(listed),
             )
     if ours and cached:
+        cached = _without_worker_owners(cached, root)
         kept, removed = _apply_exclusions(cached, excluded)
         stale = not fresh or bool(allow_fetch and refresh)
         return Designation(

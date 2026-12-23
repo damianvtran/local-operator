@@ -35,8 +35,8 @@ def is_open(server: Any, network_id: str, device_id: str, name: str) -> bool:
 
     Every condition is re-read because an operation can outlast any of them: the holder row,
     a denial a revoke recorded before it reached that row, membership, the right to use lent
-    credentials at all, and the panic latch.
-    Anything unreadable is off.
+    credentials at all, and the panic latch. Anything unreadable is off, and so is a GitHub
+    worker while GitHub workers are off here.
     """
     from local_operator.network.credentials import consent
     from local_operator.network.credentials.placement import PlacementDocument
@@ -71,7 +71,9 @@ def is_open(server: Any, network_id: str, device_id: str, name: str) -> bool:
     except Exception:  # noqa: BLE001 — a switch that cannot be read is off
         logger.debug("forge: the switch for %s could not be read as on", key, exc_info=True)
         return False
-    return True
+    # Last, so that only a device with access can learn of a broken configuration.
+    worker = workers.load_workers(root).get(name)
+    return worker is not None and workers.is_kind_on(worker, root)
 
 
 def require_open(server: Any, network_id: str, device_id: str, worker: ForgeWorker) -> None:

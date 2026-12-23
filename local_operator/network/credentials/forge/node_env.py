@@ -188,6 +188,14 @@ def forward(client: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
                 "forge_error", f"{label} runs a version that cannot do this. Update it first."
             ).to_detail()
     if not isinstance(detail, dict):
+        entry = client.entry(key)
+        if entry is not None and not entry.is_holder(client.self_device):
+            # This device already knows of the revoke, so waking the owner would not help.
+            return ForgeRefusal(
+                "access_off",
+                f"access is off for this device. Turn it on in Mesh on {label}.",
+                owner=label,
+            ).to_detail()
         return ForgeRefusal(
             "mac_offline",
             f"{label} is not reachable. Your commits are safe here; try again when it is back.",

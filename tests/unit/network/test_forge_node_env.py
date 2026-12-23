@@ -195,6 +195,9 @@ class _Client:
     def owner_label(self, key: str) -> str:
         return "the-mac"
 
+    def entry(self, key: str) -> Any:
+        return None
+
     def _ask_owner_directly(self, owner: str, frame: dict[str, Any]) -> Any:
         self.sent.append((owner, frame))
         return None
