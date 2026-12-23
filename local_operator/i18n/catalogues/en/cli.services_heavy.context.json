@@ -123,5 +123,85 @@
     "role": "lop CLI warning",
     "tone": "terse, operator-facing, preserves safety and command distinctions",
     "note": "Printed when starting the command inside its systemd scope timed out and it is unknown whether the command had begun. It MUST keep all three facts: the command may have partly run, it was stopped and NOT run a second time, and the operator should check for side effects before retrying (never an unconditional 'run it again'). 'stopped:' and 'systemd' stay literal; {reason} is a technical identifier such as scope-start-unconfirmed, untranslated."
+  },
+  "cli.services_heavy.first": {
+    "role": "lop CLI option help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for `run --first REASON`. {most} is a small whole number formatted by code and appears twice."
+  },
+  "cli.services_heavy.first_verb": {
+    "role": "lop CLI command help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for `lop services heavy first JOB REASON`. {most} is a small whole number."
+  },
+  "cli.services_heavy.first_target": {
+    "role": "lop CLI argument help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for the JOB argument. The command in backticks is literal."
+  },
+  "cli.services_heavy.first_reason": {
+    "role": "lop CLI argument help",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Help for the required REASON argument."
+  },
+  "cli.services_heavy.first_blank": {
+    "role": "lop CLI usage error",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "argparse prints it after the option or argument name; nothing was queued or moved."
+  },
+  "cli.services_heavy.first_moved": {
+    "role": "lop CLI result",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{job} names a job, e.g. 'pid 123 pnpm build', literal."
+  },
+  "cli.services_heavy.first_already": {
+    "role": "lop CLI result",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{job} names a job, e.g. 'pid 123 pnpm build', literal."
+  },
+  "cli.services_heavy.first_full": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{most} is a small whole number. {jobs} lists each job with its reason in parentheses, separated by semicolons; literal. Keep the final full stop: `first_waits` can follow on the same line."
+  },
+  "cli.services_heavy.first_several": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{target} is what the operator typed. {jobs} lists 'id pid command' entries separated by semicolons; literal."
+  },
+  "cli.services_heavy.first_old": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{job} names a job, e.g. 'pid 123 pnpm build', literal."
+  },
+  "cli.services_heavy.first_none": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "{target} is what the operator typed. The command in backticks is literal."
+  },
+  "cli.services_heavy.first_busy": {
+    "role": "lop CLI refusal",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "The queue's own lock or directory was unavailable; retrying later may work. Keep the final full stop: `first_waits` can follow on the same line."
+  },
+  "cli.services_heavy.first_waits": {
+    "role": "lop CLI note",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "A full sentence appended after a 'not put first: …' line when `run --first` was refused; the job is still in line."
+  },
+  "cli.services_heavy.waiter": {
+    "role": "lop CLI status row",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "One indented row per waiting job, under the holder rows. {place} is its position, {job} names it, {id} is a short hexadecimal id, {age} and {left} are compact durations such as 3m05s. Keep the two leading spaces."
+  },
+  "cli.services_heavy.waiter_no_limit": {
+    "role": "lop CLI status row",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "The same row for a job whose wait limit is unknown. Keep the two leading spaces."
+  },
+  "cli.services_heavy.waiter_first": {
+    "role": "lop CLI status row",
+    "tone": "terse, operator-facing, preserves safety and command distinctions",
+    "note": "Indented under a waiting job that was put ahead of the others. {reason} is what the operator typed; {by} is a session id or 'terminal'. Keep the four leading spaces."
   }
 }

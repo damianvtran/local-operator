@@ -23,5 +23,21 @@
   "cli.services_heavy.not_runtime_max": "{value} {low} से {high} तक सेकंड की पूर्ण संख्या नहीं है",
   "cli.services_heavy.runtime_exceeded": "stopped: रन ने अपनी {limit} सेकंड की रनटाइम सीमा पार कर ली (एग्ज़िट कोड {code}); इसे --runtime-max SECONDS से बढ़ाएँ, या जिस run_bounded.py को यह रैप करता है उस पर --timeout से",
   "cli.services_heavy.teardown_unproven": "teardown unproven: SIGKILL के {wait} सेकंड बाद भी रन का कुछ हिस्सा मौजूद था; स्लॉट फिर भी छोड़ दिया गया है (एग्ज़िट कोड {code})",
-  "cli.services_heavy.start_unconfirmed": "stopped: systemd scope के शुरू होने की पुष्टि नहीं हो सकी ({reason}); हो सकता है कमांड आंशिक रूप से चल चुकी हो, उसे रोक दिया गया और दोबारा नहीं चलाया गया; दोबारा कोशिश से पहले साइड इफ़ेक्ट जाँचें"
+  "cli.services_heavy.start_unconfirmed": "stopped: systemd scope के शुरू होने की पुष्टि नहीं हो सकी ({reason}); हो सकता है कमांड आंशिक रूप से चल चुकी हो, उसे रोक दिया गया और दोबारा नहीं चलाया गया; दोबारा कोशिश से पहले साइड इफ़ेक्ट जाँचें",
+  "cli.services_heavy.first": "केवल प्रोडक्शन में सुधार या इंसिडेंट के लिए: इस काम को प्रतीक्षा कर रहे सामान्य कामों से आगे रखें। कारण बताना ज़रूरी है; status उसे दिखाता है और वह ऑडिट लॉग में रखा जाता है। चल रहे काम को कभी बीच में नहीं रोका जाता। अधिकतम {most} काम सबसे आगे प्रतीक्षा कर सकते हैं, और उनमें से {most} के लगातार शुरू होने के बाद अगली बारी उस सामान्य काम की होती है जो सबसे लंबे समय से प्रतीक्षा कर रहा हो",
+  "cli.services_heavy.first_verb": "केवल प्रोडक्शन में सुधार या इंसिडेंट के लिए: पहले से प्रतीक्षा कर रहे किसी काम को प्रतीक्षा कर रहे सामान्य कामों से आगे रखें। चल रहे काम को कभी बीच में नहीं रोका जाता। अधिकतम {most} काम सबसे आगे प्रतीक्षा कर सकते हैं",
+  "cli.services_heavy.first_target": "प्रतीक्षा कर रहे काम का pid या id, जैसा `lop services heavy status` दिखाता है",
+  "cli.services_heavy.first_reason": "यह काम अपनी बारी की प्रतीक्षा क्यों नहीं कर सकता; status यह कारण दिखाता है और इसे ऑडिट लॉग में रखा जाता है",
+  "cli.services_heavy.first_blank": "कारण खाली है; कोई काम केवल बताए गए कारण पर ही सबसे आगे जाता है",
+  "cli.services_heavy.first_moved": "प्रतीक्षा कर रहे सामान्य कामों से आगे रखा गया: {job}। चल रहे कामों को बीच में नहीं रोका जाता",
+  "cli.services_heavy.first_already": "पहले ही सबसे आगे रखा जा चुका है: {job}",
+  "cli.services_heavy.first_full": "सबसे आगे नहीं रखा गया: {most} काम पहले से सबसे आगे हैं, और इससे ज़्यादा की अनुमति नहीं है: {jobs}।",
+  "cli.services_heavy.first_several": "सबसे आगे नहीं रखा गया: {target} के कई काम प्रतीक्षा में हैं। किसी एक को उसके id से बताएँ: {jobs}",
+  "cli.services_heavy.first_old": "सबसे आगे नहीं रखा गया: {job} को lop के पुराने संस्करण ने कतार में लगाया था, जिसके कामों को आगे-पीछे नहीं किया जा सकता",
+  "cli.services_heavy.first_none": "सबसे आगे नहीं रखा गया: प्रतीक्षा कर रहा कोई काम {target} से मेल नहीं खाता। `lop services heavy status` प्रतीक्षा कर रहे कामों की सूची दिखाता है",
+  "cli.services_heavy.first_busy": "सबसे आगे नहीं रखा गया: प्रतीक्षा की कतार अभी बदली नहीं जा सकी।",
+  "cli.services_heavy.first_waits": "यह काम आने के क्रम में प्रतीक्षा करता है।",
+  "cli.services_heavy.waiter": "  कतार में नंबर {place}: {job}, id {id}, {age} से प्रतीक्षा में, {left} बाद प्रतीक्षा छोड़ देगा",
+  "cli.services_heavy.waiter_no_limit": "  कतार में नंबर {place}: {job}, id {id}, {age} से प्रतीक्षा में",
+  "cli.services_heavy.waiter_first": "    सबसे आगे रखा गया: {reason} ({by} द्वारा)"
 }

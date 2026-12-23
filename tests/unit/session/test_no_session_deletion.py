@@ -1874,11 +1874,24 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/heavy_lease.py::Ticket.close",
         "<path>.unlink",
-        "The path is the ticket `join_line` built, and names are never reused; unlink "
-        "refuses directories",
+        "The path is the ticket `join_line` built, or the name `_put_first` gave it, found "
+        "by its pid and random part in the same directory; names are never reused, and "
+        "unlink refuses directories",
     ),
     (
-        "local_operator/heavy_lease.py::waiting_line",
+        "local_operator/heavy_lease.py::_put_first",
+        "os.rename",
+        "Renames a waiting job's ticket FILE within <config>/run/heavy-jobs/queue/, from a "
+        "listed name that fully matches `_TICKET_NAME` to the same name with an earlier "
+        "time; neither can hold a slash or a session id",
+    ),
+    (
+        "local_operator/heavy_lease.py::_note_start",
+        "<path>.unlink",
+        "The fixed file <config>/run/heavy-jobs/queue/first-starts; unlink refuses directories",
+    ),
+    (
+        "local_operator/heavy_lease.py::_look",
         "<path>.unlink",
         "Only a listed name that fully matches `_TICKET_NAME` and whose lock is free: no "
         "session or transcript file has that form, a name cannot hold a slash, a symlink "

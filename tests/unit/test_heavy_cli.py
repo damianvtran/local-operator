@@ -559,3 +559,107 @@ def test_status_renders_a_late_start_row(env: dict[str, str]) -> None:
     assert "late-start pid=4242 label=make start_by=1970-01-01T00:00:01Z late_s=3.5" in out + err
     rows = heavy_audit.tail(heavy_lease.lease_dir(), 50)
     assert rows[-1]["start_by"] == 1.0
+
+
+# -- the line, across processes -------------------------------------------------
+
+
+class Line:
+    """Real ``heavy run`` processes that each append their name when they start."""
+
+    def __init__(self, env: dict[str, str], tmp_path: Path) -> None:
+        self.env, self.order = env, tmp_path / "order"
+        self.directory = heavy_lease.lease_dir()
+        self.procs: dict[str, subprocess.Popen[str]] = {}
+
+    def join(self, name: str, *options: str) -> subprocess.Popen[str]:
+        """Start one and return once it is in line, so arrival order is known."""
+        waiting = len(heavy_lease.waiting_line(self.directory))
+        script = f"open({str(self.order)!r}, 'a').write({name!r} + chr(10))"
+        proc = _lop(
+            self.env, "run", "--timeout", "120", *options, "--", sys.executable, "-c", script
+        )
+        self.procs[name] = proc
+        _wait_for(lambda: len(heavy_lease.waiting_line(self.directory)) == waiting + 1, 60)
+        return proc
+
+    def started(self) -> list[str]:
+        return self.order.read_text().split() if self.order.exists() else []
+
+
+@pytest.fixture
+def line(env: dict[str, str], tmp_path: Path):  # type: ignore[no-untyped-def]
+    made = Line(env, tmp_path)
+    yield made
+    for proc in made.procs.values():
+        _reap(proc)
+
+
+def test_separate_runs_start_in_arrival_order_past_a_killed_one(
+    line: Line, env: dict[str, str], tmp_path: Path
+) -> None:
+    """Five waiters race for one slot; before the line, any of them could win it."""
+    log = tmp_path / "holder"
+    holder = _hold(env, log, 120)
+    try:
+        for name in ("a", "b", "c", "d", "e"):
+            line.join(name)
+        for name in ("a", "c"):  # the head of the line, and one in the middle
+            os.killpg(line.procs[name].pid, signal.SIGKILL)
+            line.procs[name].wait(timeout=10)
+        assert line.started() == []
+        log.with_name(log.name + ".release").touch()
+        for name in ("b", "d", "e"):
+            _, err = line.procs[name].communicate(timeout=60)
+            assert line.procs[name].returncode == 0, err
+    finally:
+        _reap(holder)
+    assert line.started() == ["b", "d", "e"]
+    assert heavy_lease.waiting_line(line.directory) == []
+
+
+def test_run_first_and_a_moved_job_start_before_earlier_waiters(
+    line: Line, env: dict[str, str], tmp_path: Path
+) -> None:
+    log = tmp_path / "holder"
+    holder = _hold(env, log, 120)
+    try:
+        for name in ("a", "b", "c"):
+            line.join(name)
+        line.join("urgent", "--first", "prod is down")
+        _wait_for(lambda: heavy_lease.waiting_line(line.directory)[0].first)
+        move = _lop(env, "first", str(line.procs["c"].pid), "same incident")
+        out, err = move.communicate(timeout=60)
+        assert move.returncode == 0, out + err
+        full = _lop(env, "first", str(line.procs["b"].pid), "me too")
+        out, err = full.communicate(timeout=60)
+        assert full.returncode == heavy_cli.EXIT_TIMED_OUT, out + err
+        assert "prod is down" in out and "same incident" in out
+        assert f"{heavy_lease.FIRST_MAX} jobs are already first" in out
+
+        shown = io.StringIO()
+        assert heavy_cli.status_command(out=shown) == 0
+        text = shown.getvalue()
+        assert "put first: prod is down (by " in text and "put first: same incident" in text
+        assert text.count("gives up in ") == 4
+        assert "prod is down" in heavy_lease.status_line(line.directory, 1)
+        assert holder.poll() is None and line.started() == []
+
+        log.with_name(log.name + ".release").touch()
+        for name in ("c", "urgent", "a", "b"):
+            _, err = line.procs[name].communicate(timeout=60)
+            assert line.procs[name].returncode == 0, err
+    finally:
+        _reap(holder)
+    assert line.started() == ["c", "urgent", "a", "b"]
+    rows = [e for e in heavy_audit.tail(line.directory, 50) if e["event"] == "first"]
+    assert [e["reason"] for e in rows] == ["prod is down", "same incident"]
+
+
+@pytest.mark.parametrize("args", [("run", "--first", " ", "--", "true"), ("first", "1", "")])
+def test_going_first_needs_a_reason(env: dict[str, str], args: tuple[str, ...]) -> None:
+    proc = _lop(env, *args)
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 2
+    assert "the reason is blank" in err
+    assert heavy_audit.tail(heavy_lease.lease_dir(), 5) == []
