@@ -7840,9 +7840,12 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         label="Team Bridge",
         description=(
             # Name/label already identify this as Bridge; the wire budget buys
-            # the rename gate, not a second heading for the same tool.
-            "directory; dm direct/relay (not 'forward this'); channel_post rooms; "
-            "send/reply bmsg_ answers only; shared_* owner-shared; "
+            # the rename gate, not a second heading for the same tool. Only the
+            # ops whose NAME misleads get a clause: directory, channel_post and
+            # shared_* say what they are in the op enum, and tool://bridge
+            # documents them (cut to pay for the channel_member_* ops).
+            "dm direct/relay (not 'forward this'); "
+            "send/reply bmsg_ answers only; "
             "channel_rename, channel_member_* owner-typed. "
             "No approve/deny. Reply where received. "
             # "teammates use bridge" was dropped (PR #4239, to pay for the
