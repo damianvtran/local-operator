@@ -1,0 +1,62 @@
+"""Parse ``lop services heavy …`` without building the whole ``lop`` parser.
+
+WHY ONE COMMAND GETS A SHORT CUT. Every other quick command exits; this one stays
+resident while it queues and while its payload runs, often for hours and twenty at
+a time, so whatever its start-up loads is held that long. The full parser (every
+command's help, plus the modules those registrations import) is about 15 MB of it.
+
+WHY THE BEHAVIOUR CANNOT DRIFT. The heavy verbs are registered by the SAME
+function the full parser calls, and this parser only ever answers "parsed". Help,
+a usage error, a missing verb or any flag before ``services`` makes it decline
+without printing, and the caller builds the full parser, which then produces the
+text and the exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from local_operator.i18n.cli_failures import LocalizedArgumentParser
+
+_PATH = ("services", "heavy")
+
+
+class _Declined(Exception):
+    """This command line needs the full parser."""
+
+
+class _SilentParser(LocalizedArgumentParser):
+    """Raises wherever argparse would print or exit; children inherit the type."""
+
+    def error(self, message: str) -> Any:
+        raise _Declined
+
+    def exit(self, status: int = 0, message: str | None = None) -> Any:
+        raise _Declined
+
+    def print_help(self, file: Any = None) -> None:
+        raise _Declined
+
+
+def parse_heavy(
+    argv: Sequence[str],
+    common_parser: Callable[[str | None], argparse.ArgumentParser],
+    add_heavy: Callable[[Any, argparse.ArgumentParser, str | None], None],
+) -> tuple[LocalizedArgumentParser, argparse.Namespace] | None:
+    """The parsed heavy command, or ``None`` when the full parser must answer."""
+    if tuple(argv[:2]) != _PATH:
+        return None
+    from local_operator.i18n.cli_help import help_locale as resolve_help_locale
+
+    help_locale = resolve_help_locale()
+    common = common_parser(help_locale)
+    parser = _SilentParser(parents=[common])
+    services = parser.add_subparsers(dest="subcommand").add_parser(_PATH[0], parents=[common])
+    add_heavy(services.add_subparsers(dest="services_command"), common, help_locale)
+    try:
+        args = parser.parse_args(argv)
+    except _Declined:
+        return None
+    return (parser, args) if args.heavy_command else None

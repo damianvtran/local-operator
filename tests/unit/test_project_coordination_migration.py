@@ -294,3 +294,50 @@ def test_the_startup_seam_applies_the_migration_once(tmp_path: Path) -> None:
     after_first = _bytes_by_id(tmp_path)
     run_startup_migrations(tmp_path)
     assert _bytes_by_id(tmp_path) == after_first
+
+
+def test_the_startup_gate_agrees_with_the_plan_row_by_row(tmp_path: Path) -> None:
+    """``rekind_due`` stands in front of the migration, so a row it wrongly calls
+    finished would never be re-kinded. Each fixture row, alone in a store, must be
+    due exactly when the validated plan demotes it."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    source = tmp_path / "source"
+    _fixture_store(source)
+    seen = set()
+    for path in sorted((source / "projects").glob("*.json")):
+        root = tmp_path / path.stem
+        _write_row(root, json.loads(path.read_text()))
+        write_state(root, {"session_id": COS})
+        plan = migrate_coordination_links(root, dry_run=True)
+        demotes = any(entry["decision"] == "demote" for entry in plan)
+        assert rekind_due(root) is demotes, path.read_text()
+        seen.add(demotes)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize(
+    ("changes", "due"),
+    [
+        ({"schema": "1"}, True),
+        ({"owner": 7}, True),
+        ({"updates": ["junk"]}, True),
+        ({"updates": [{"by": COS, "text": "a"}, {"by": None, "text": "b"}]}, True),
+        ({"sessions": [WORKER]}, False),
+        ({"schema": None}, False),
+    ],
+)
+def test_the_startup_gate_opens_when_a_row_is_unusual(
+    tmp_path: Path, changes: dict[str, object], due: bool
+) -> None:
+    """Unsure means "run the migration": only it may judge an odd row."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    assert rekind_due(tmp_path) is False  # no store yet
+    row = _row("0a0000000001", "odd", sessions=[COS, WORKER]) | changes
+    _write_row(tmp_path, {k: v for k, v in row.items() if v is not None or k == "owner"})
+    (tmp_path / "projects" / "torn.json").write_text('{"schema": 1, "sessions": ["' + COS)
+    assert rekind_due(tmp_path) is due
