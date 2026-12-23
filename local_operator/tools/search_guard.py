@@ -399,7 +399,9 @@ class _FrameStack(list[str]):
         return frame
 
 
-def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
+def lex(
+    command: str, *, keep_empty_case_terminators: bool = False, split_substitutions: bool = True
+) -> Lexed:
     """THE shell-line scanner shared by every bash guard (search, sleep, delete).
 
     One scanner on purpose. The guardrail review found, round after round,
@@ -418,7 +420,9 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
       `````, plain ``(`` inside a substitution.
     - Operators ``; | & newline`` split segments unless a QUOTE frame is on the
       stack. Splitting inside an unquoted ``$(…)`` is kept on purpose: the
-      search guard has always looked at a ``grep`` behind ``$(cd x; …``.
+      search guard has always looked at a ``grep`` behind ``$(cd x; …``. A caller
+      that reads each substitution as a command line of its own passes
+      ``split_substitutions=False`` and gets it whole.
     - ``#`` starts a comment (to the newline) only with an EMPTY stack, at the
       start of a word (input start, or after unescaped whitespace or one of
       ``; & | (``).
@@ -715,7 +719,7 @@ def lex(command: str, *, keep_empty_case_terminators: bool = False) -> Lexed:
             word_start = False
             i += 1
             continue
-        if ch in ";|&\n" and not quoted():
+        if ch in ";|&\n" and not quoted() and (split_substitutions or not stack.subs):
             # Collapse runs (``&&``, ``||``) and note a single ``|`` pipe.
             j = i
             while j < n and command[j] == ch:

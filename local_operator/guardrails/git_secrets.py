@@ -45,15 +45,20 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from local_operator import redaction_shapes
-from local_operator.guardrails import git_launcher, hostpath, native_shell
+from local_operator.guardrails import git_launcher, hostpath
 from local_operator.guardrails.hostpath import os
-from local_operator.guardrails.repository_reach import git_reach, leaves_host
-from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote, lex
-from local_operator.tools.search_guard import _peel, _shell_c_inner, _words
+from local_operator.guardrails.nested_shell import NestedScripts, bare_command
+from local_operator.guardrails.repository_reach import (
+    git_reach,
+    is_git_dir,
+    leaves_host,
+)
+from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote
+from local_operator.tools.search_guard import _peel, _words
 
 #: Built-in guardrail rule identifier surfaced in refusal messages and logs.
 PRE_PUSH_SECRET_LEAK_RULE = "pre-push-secret-leak"
@@ -122,9 +127,6 @@ _HIGH_PRECISION_SHAPES: tuple[redaction_shapes.Shape, ...] = tuple(
     for shape in redaction_shapes.CREDENTIAL_SHAPES
     if shape.label in HIGH_PRECISION_CREDENTIAL_SHAPES
 )
-
-#: Shell prefix keywords / grouping tokens stripped before peeling a segment.
-_PREFIX_TOKENS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "("})
 
 #: Global ``git`` options that consume the next argument token as their value.
 _GIT_GLOBAL_VALUE_FLAGS = frozenset(
@@ -597,20 +599,6 @@ def _resolve_path(raw: str, base_cwd: str, home: str | None) -> str | None:
     return os.path.normpath(os.path.join(base_cwd, cleaned))
 
 
-def _strip_leading_prefixes(segment: str) -> str:
-    text = segment.strip()
-    while text:
-        if text[0] in ("(", "{", "!"):
-            text = text[1:].lstrip()
-            continue
-        words = _words(text)
-        if words and _unquote(words[0]) in _PREFIX_TOKENS:
-            text = text[len(words[0]) :].lstrip()
-            continue
-        break
-    return text
-
-
 def _is_git_program(program: str) -> bool:
     return os.path.basename(program).lower() in ("git", "git.exe")
 
@@ -631,69 +619,168 @@ def _matching_init_dir(target_dir: str, init_dirs: set[str]) -> str | None:
     return best
 
 
-def _extract_git_actions(
+@dataclass
+class _Adds:
+    """What ``git add`` calls run in one directory stage."""
+
+    all: bool = False
+    dot: bool = False
+    update: bool = False
+    force: bool = False
+    paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Earlier:
+    """What the parts of a command read so far did, for the commit after them.
+
+    One for the whole command, shared by every shell in it: a commit takes what the
+    index holds, whichever shell ran the ``git add``. What belongs to one shell, its
+    directory above all, stays in :func:`_read_git_actions`.
+    """
+
+    #: The folder the command starts in.
+    start: str
+    #: Read every ``cd`` as lasting, see :func:`_extract_git_actions`.
+    keeps_cd: bool = False
+    #: Per action found: it and all before it ran in ``start``, so its folder is no guess.
+    sure: list[bool] = field(default_factory=list)
+    #: Where the script read last ended up.
+    cwd: str = ""
+    #: ``git init [dir]`` targets, whose ``.git`` may not exist on disk yet.
+    init_dirs: set[str] = field(default_factory=set)
+    #: By index (:meth:`index_of`), then by the directory ``git add`` ran in.
+    adds: dict[str, dict[str, _Adds]] = field(default_factory=dict)
+    _indexes: dict[str, str] = field(default_factory=dict)
+    _staged: dict[tuple[str, str], _Adds] = field(default_factory=dict)
+    _strayed: bool = False
+
+    def found_in(self, folder: str) -> None:
+        """Note that a commit or push was found in ``folder``."""
+        self.sure.append(folder == self.start and not self._strayed)
+
+    def init(self, folder: str) -> None:
+        self._strayed = self._strayed or folder != self.start
+        self.init_dirs.add(folder)
+        self._indexes.clear()
+
+    def init_root(self, folder: str) -> str | None:
+        """The new repository ``folder`` is in, unless one of its own is nearer."""
+        root = _matching_init_dir(folder, self.init_dirs)
+        if root is None:
+            return None
+        marker = os.path.join(root, ".git")
+        return root if self.index_of(folder, None) in (marker, os.path.realpath(marker)) else None
+
+    def index_of(self, folder: str, git_dir: str | None) -> str:
+        """The repository whose index git uses in ``folder``, found as git finds it."""
+        if git_dir is not None:
+            named = os.path.normpath(git_dir)
+            return os.path.realpath(named) if os.path.exists(named) else named
+        # Every folder passed is remembered: a command naming many folders below
+        # one another would otherwise climb the same ones again for each.
+        passed: list[str] = []
+        start = at = os.path.normpath(folder)
+        while at not in self._indexes:
+            passed.append(at)
+            marker, parent = os.path.join(at, ".git"), os.path.dirname(at)
+            if os.path.isfile(marker) or is_git_dir(marker):
+                self._indexes[at] = os.path.realpath(marker)
+            elif at in self.init_dirs:
+                self._indexes[at] = marker
+            elif parent == at:
+                self._indexes[at] = ""
+            else:
+                at = parent
+        found = self._indexes[at]
+        self._indexes.update(dict.fromkeys(passed, found))
+        return found or start  # no repository yet: only the same folder is the same
+
+    def add(self, index: str, folder: str) -> _Adds:
+        """Where to note what one more ``git add`` run in ``folder`` stages."""
+        self._strayed = self._strayed or folder != self.start
+        self._staged.clear()
+        return self.adds.setdefault(index, {}).setdefault(folder, _Adds())
+
+    def staged(self, index: str, folder: str) -> _Adds:
+        """Everything staged in ``index``, as a commit run in ``folder`` would name it."""
+        known = self._staged.get((index, folder))
+        if known is not None:
+            return known
+        found = self._staged[index, folder] = _Adds()
+        for ran_in, adds in self.adds.get(index, {}).items():
+            found.all = found.all or adds.all
+            found.update = found.update or adds.update
+            found.force = found.force or adds.force
+            if ran_in == folder:
+                found.dot = found.dot or adds.dot
+                found.paths += adds.paths
+                continue
+            found.paths += [ran_in] if adds.dot else []
+            # A ``:`` starts git's own notation, which is no path.
+            found.paths += [
+                path if path.startswith(":") else os.path.join(ran_in, path) for path in adds.paths
+            ]
+        return found
+
+
+def _extract_git_actions(command: str, cwd: str, home: str | None) -> list[_GitAction]:
+    """Extract all ``git commit`` / ``git push`` actions with their resolved repo dirs.
+
+    An action outside the starting folder is listed for a second place when another
+    reading puts it there. A ``cd`` in a condition may be skipped and one to a missing
+    folder fails, so the text alone does not say where a command runs after them. The
+    second reading takes every ``cd`` to last, even one in a subshell. Following child
+    shells can then add a place to scan, but not take one away.
+    """
+    start = os.path.normpath(cwd)
+    earlier = _Earlier(start)
+    actions = _read_git_actions(command, start, home, earlier)
+    if all(earlier.sure):
+        return actions
+    others = _read_git_actions(command, start, home, _Earlier(start, keeps_cd=True))
+    return actions + [
+        other
+        for n, other in enumerate(others)
+        if n >= len(actions) or not (earlier.sure[n] or other == actions[n])
+    ]
+
+
+def _read_git_actions(
     command: str,
     cwd: str,
     home: str | None,
+    earlier: _Earlier,
     *,
     depth: int = 0,
-    _init_dirs: set[str] | None = None,
+    substituted: bool = False,
 ) -> list[_GitAction]:
-    """Extract all ``git commit`` / ``git push`` actions with their resolved repo dirs."""
+    """One reading of a script. ``substituted`` marks the inside of ``$(…)``."""
+    cur_dir = os.path.normpath(cwd)
+    earlier.cwd = cur_dir
     if depth > _MAX_PEEL_DEPTH:
         return []
     actions: list[_GitAction] = []
-    cur_dir = os.path.normpath(cwd)
-    # Track ``git init [dir]`` targets in the same compound command so subsequent
-    # ``commit`` / ``push`` actions know ``.git`` does not exist on disk yet.
-    pending_init_dirs: set[str] = set(_init_dirs) if _init_dirs else set()
-    # Track preceding ``git add`` in the SAME compound command keyed by
-    # ``(work_tree or repo_dir, git_dir)`` so both ``cd repo && git add ... &&
-    # git commit`` and ``git --git-dir=G --work-tree=W add ... && ... commit``
-    # correlate cleanly.
-    pending_add_all: dict[tuple[str, str | None], bool] = {}
-    pending_add_dot: dict[tuple[str, str | None], bool] = {}
-    pending_add_update: dict[tuple[str, str | None], bool] = {}
-    pending_add_force: dict[tuple[str, str | None], bool] = {}
-    pending_add_paths: dict[tuple[str, str | None], list[str]] = {}
-
-    lexed = lex(command)
-    for raw_seg, _piped, _sep in lexed.segments:
-        seg = _strip_leading_prefixes(raw_seg)
+    nested = NestedScripts(command, depth)
+    for index, piece in enumerate(nested.pieces):
+        if not earlier.keeps_cd:
+            cur_dir = nested.starts_in(index, cur_dir)
+        for body in nested.substitutions(index):
+            actions += _read_git_actions(
+                body, cur_dir, home, earlier, depth=depth + 1, substituted=True
+            )
+            if earlier.keeps_cd:
+                cur_dir = earlier.cwd
+        seg = bare_command(piece)
         if not seg:
             continue
-
-        inner = _shell_c_inner(seg, depth=depth)
-        if inner is not None:
-            actions.extend(
-                _extract_git_actions(
-                    _unquote(inner),
-                    cur_dir,
-                    home,
-                    depth=depth + 1,
-                    _init_dirs=pending_init_dirs,
-                )
-            )
-            continue
-
         program, rest = _peel(seg)
         if not program:
             continue
 
-        native = native_shell.shell_name(hostpath.program_name(program))
-        if native is not None:
-            run = native_shell.command_text(native, [_unquote(t) for t in _words(rest)])
-            script = native_shell.translate(
-                run.text or "", powershell=native != "cmd", cwd=cur_dir, start_in=run.start_in
-            ).script
-            actions.extend(
-                _extract_git_actions(
-                    script, cur_dir, home, depth=depth + 1, _init_dirs=pending_init_dirs
-                )
-            )
-            continue
-
         if program in ("cd", "pushd"):
+            if earlier.keeps_cd and substituted and index == 0:
+                continue  # ``out=$(cd new; git init …)``: right here if there is no ``new``
             tokens = _words(rest)
             target_tok: str | None = None
             for tok in tokens:
@@ -714,6 +801,9 @@ def _extract_git_actions(
             continue
 
         if not _is_git_program(program):
+            # A ``cd`` in ``eval`` lasts, but may not run: what follows is read from here.
+            for script in nested.scripts(index, cur_dir):
+                actions += _read_git_actions(script, cur_dir, home, earlier, depth=depth + 1)
             continue
 
         tokens = [_unquote(t) for t in _words(rest)]
@@ -768,7 +858,7 @@ def _extract_git_actions(
             continue
         subcmd = tokens[idx]
         sub_args = tokens[idx + 1 :]
-        pending_key = (work_tree or repo_dir, git_dir)
+        folder = work_tree or repo_dir
 
         if subcmd == "init":
             is_bare = False
@@ -816,53 +906,37 @@ def _extract_git_actions(
                     else (work_tree or repo_dir)
                 )
                 if init_target is not None:
-                    pending_init_dirs.add(os.path.normpath(init_target))
+                    earlier.init(os.path.normpath(init_target))
             continue
 
         if subcmd == "add":
-            add_all = False
-            add_dot = False
-            add_update = False
-            add_force = False
-            add_paths: list[str] = []
+            staged = earlier.add(earlier.index_of(repo_dir, git_dir), folder)
             after_dd = False
             for arg in sub_args:
                 if after_dd:
-                    add_paths.append(arg)
+                    staged.paths.append(arg)
                     continue
                 if arg == "--":
                     after_dd = True
                     continue
                 if arg in ("-A", "--all"):
-                    add_all = True
+                    # Even with a path, which names the wrong place when the folder
+                    # here is a guess (an unread or skipped ``cd``).
+                    staged.all = True
                 elif arg in ("-u", "--update"):
-                    add_update = True
+                    staged.update = True
                 elif arg in ("-f", "--force"):
-                    add_force = True
+                    staged.force = True
                 elif arg.startswith("-"):
                     if not arg.startswith("--"):
                         short = arg[1:]
-                        if "A" in short:
-                            add_all = True
-                        if "u" in short:
-                            add_update = True
-                        if "f" in short:
-                            add_force = True
+                        staged.all = staged.all or "A" in short
+                        staged.update = staged.update or "u" in short
+                        staged.force = staged.force or "f" in short
+                elif arg in (".", "./"):
+                    staged.dot = True
                 else:
-                    if arg in (".", "./"):
-                        add_dot = True
-                    else:
-                        add_paths.append(arg)
-            if add_all:
-                pending_add_all[pending_key] = True
-            if add_dot:
-                pending_add_dot[pending_key] = True
-            if add_update:
-                pending_add_update[pending_key] = True
-            if add_force:
-                pending_add_force[pending_key] = True
-            if add_paths:
-                pending_add_paths.setdefault(pending_key, []).extend(add_paths)
+                    staged.paths.append(arg)
             continue
 
         if subcmd == "commit":
@@ -903,7 +977,9 @@ def _extract_git_actions(
                     continue
                 commit_paths.append(arg)
                 j += 1
-            matched_init = _matching_init_dir(work_tree or repo_dir, pending_init_dirs)
+            matched_init = earlier.init_root(folder)
+            earlier.found_in(folder)
+            staged = earlier.staged(earlier.index_of(repo_dir, git_dir), folder)
             actions.append(
                 _GitAction(
                     op="commit",
@@ -914,11 +990,11 @@ def _extract_git_actions(
                     init_root=matched_init,
                     commit_all=commit_all,
                     commit_paths=tuple(commit_paths),
-                    staged_by_earlier_add_all=pending_add_all.get(pending_key, False),
-                    staged_by_earlier_add_dot=pending_add_dot.get(pending_key, False),
-                    staged_by_earlier_add_update=pending_add_update.get(pending_key, False),
-                    staged_by_earlier_add_force=pending_add_force.get(pending_key, False),
-                    staged_by_earlier_add_paths=tuple(pending_add_paths.get(pending_key, ())),
+                    staged_by_earlier_add_all=staged.all,
+                    staged_by_earlier_add_dot=staged.dot,
+                    staged_by_earlier_add_update=staged.update,
+                    staged_by_earlier_add_force=staged.force,
+                    staged_by_earlier_add_paths=tuple(staged.paths),
                 )
             )
             continue
@@ -951,7 +1027,8 @@ def _extract_git_actions(
                 src = spec.lstrip("+").split(":", 1)[0]
                 if src:
                     push_refs.append(src)
-            matched_init = _matching_init_dir(work_tree or repo_dir, pending_init_dirs)
+            matched_init = earlier.init_root(folder)
+            earlier.found_in(folder)
             actions.append(
                 _GitAction(
                     op="push",
@@ -965,6 +1042,7 @@ def _extract_git_actions(
                 )
             )
 
+    earlier.cwd = cur_dir
     return actions
 
 
@@ -2921,7 +2999,8 @@ def check_git_secret_leak(
     if not actions:
         return None
 
-    for action in actions:
+    # A script can name one commit many times; the same one is scanned once.
+    for action in dict.fromkeys(actions):
         try:
             findings = (
                 _scan_commit_action(action, env)
