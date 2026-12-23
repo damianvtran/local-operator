@@ -173,6 +173,20 @@ SELF_HEAL_INTERVAL_S = 900
 #: most once per interval, so the supervisor reloads at most twice in one.
 PROCESS_TYPE_RESTORE_S = 600
 
+#: The first release whose supervisor tells a plist reload from a real stop
+#: (``supervisor._stop_is_plist_reload``, PR #5631). An older one ends every
+#: session it woke when it is reloaded.
+PLIST_RELOAD_AWARE = (0, 130, 7)
+
+#: How long :func:`finish_reload` lets a reload settle before it looks. An old job
+#: can still resolve after its ``bootout`` until launchd kills it, so an earlier
+#: look would take the job that is going away for the one that should replace it.
+#: launchd's default ``ExitTimeOut`` is 20 s and the live job reports 5 s.
+RELOAD_SETTLE_S = 30.0
+
+#: :func:`finish_reload`'s retry pauses, doubling from the first to the second.
+RELOAD_RETRY_S = (5.0, 60.0)
+
 
 def is_supported() -> bool:
     """Whether this machine has a user supervisor this hook can install into.
@@ -819,6 +833,7 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
         # label, retrying past the measured teardown race, and checking the job
         # is registered — is the whole reason this is not written inline. See
         # :mod:`local_operator.launchd`.
+        _start_reload_guard(config_dir)
         reloaded = launchd.reload_job(label=LABEL, path=path, runner=_launchctl)
         if not reloaded.ok:
             return InstallOutcome(
@@ -1190,8 +1205,13 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
 
     * On the generation layout it sees that ``current`` moved
       (``supervisor._stop_is_build_restart``) and spares them.
-    * One already on ``current`` is this build and recognises the rewrite by the
-      file's bytes having changed since it started
+    * One already on ``current`` has no move to see, and it is not always this
+      build: after a rollback, a session on the newer build saves a wake against
+      the older supervisor. Before :data:`PLIST_RELOAD_AWARE` it reads every reload
+      as a real stop, so an older or unreadable version is not reloaded at all, even
+      when it owns nothing: a wake can start a session after the count.
+    * From that release on it recognises the rewrite by the file's bytes having
+      changed since it started
       (``supervisor._stop_is_plist_reload``). That holds only if it started from
       the STRIPPED file. When an older session wrote that file but its reload
       never took effect, the supervisor still dates from the file with the key:
@@ -1201,18 +1221,24 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
       would sweep. Before this key an update never reloaded it at all.
 
     In the last two cases the reload waits until the supervisor owns nothing, by
-    the census the Linux restart uses; ``None`` (could not count) is not zero.
+    the census the Linux restart uses; ``None`` (could not count) is not zero. Nor
+    is a launchd that did not answer the same as no supervisor running.
     """
     from local_operator import procstate, update
     from local_operator.wakes.owned_runtimes import count_owned
 
-    pid = launchd.job_pid(label=LABEL, path=path, run=_launchctl)
+    job = launchd.observe_job(label=LABEL, path=path, run=_launchctl)
+    pid = job.pid
     if pid is None:
-        return False
+        return job.state is not launchd.JobState.ABSENT
     moved = update.generation_staleness_of_process(pid)
     if moved:
         return False
     if moved is False:
+        running = update.generation_version(update.generation_of_process(pid))
+        version = update.parse_version(running)
+        if version is None or version < PLIST_RELOAD_AWARE:
+            return True
         # The EXACT start, not the birth token's whole second: launchd can restart
         # the job in the same second as the strip, and rounding down would read that
         # supervisor as older than the file. Unknown, or a tie, proves nothing.
@@ -1221,6 +1247,83 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
         if started_us is not None and started_us * 1000 > path.stat().st_mtime_ns:
             return False
     return count_owned(store) != 0
+
+
+def _start_reload_guard(store: Path) -> None:
+    """Start :func:`finish_reload` in a process of its own, before a ``bootout``.
+
+    A reload has a gap in which no supervisor is loaded, and the process making it
+    can die there or give up on a launchd that refuses. Nothing then brings the
+    supervisor back until some session saves a wake, and ``StartInterval`` cannot,
+    because the job is not registered. A process that is already running covers
+    both. One that cannot start is logged and the reload goes ahead, as before.
+    """
+    from local_operator.proc import spawn_detached
+
+    # cwd is the store: ``-m`` imports from the working directory first, and a
+    # session's own may be a checkout of this project.
+    argv = [sys.executable, "-m", "local_operator.wakes.finish_reload", str(store)]
+    if not spawn_detached(argv, cwd=str(store)):
+        logger.warning("wake supervisor: could not start the reload guard; reloading without it")
+
+
+def finish_reload(store: Path) -> int:
+    """Load the supervisor if the reload that started this left none loaded.
+
+    Runs detached (:func:`_start_reload_guard`). It takes the lock the reload holds,
+    so it waits for that process to finish or die, and it looks once after
+    :data:`RELOAD_SETTLE_S`, which is all a reload that worked costs.
+
+    ONLY EVER ``bootstrap``, never ``bootout``. A probe launchd did not answer reads
+    as "not loaded", and a ``bootout`` on that evidence would stop a healthy
+    supervisor whose plist has not changed, which ends the sessions it woke.
+    ``bootstrap`` on a loaded label only fails. Retries stop after
+    :data:`SELF_HEAL_INTERVAL_S`; the next wake save or login then loads it.
+    """
+    try:
+        with _supervisor_lock(store):
+            pass
+    except (OSError, WakeLockBusy, WakeLockUnavailable):
+        pass  # still held: the settle below and the lock in each attempt cover it
+    time.sleep(RELOAD_SETTLE_S)
+    deadline = time.monotonic() + SELF_HEAL_INTERVAL_S
+    pause, longest = RELOAD_RETRY_S
+    tried = False
+    while True:
+        why = ""
+        try:
+            with _supervisor_lock(store):
+                path = plist_path()
+                # Checked under the lock, as removal is: this must not undo one.
+                if _uninstalled_marker(store).exists() or not path.exists():
+                    return 0
+                state = supervisor_state(store)
+                if state.loaded or not state.verifiable:
+                    if tried:
+                        logger.warning("wake supervisor: loaded again")
+                    return 0
+                if not tried:
+                    logger.warning(
+                        "wake supervisor: a reload was interrupted or refused and left "
+                        "no supervisor loaded; loading it again"
+                    )
+                tried = True
+                result = _launchctl("bootstrap", _domain(), str(path))
+                if result.returncode == 0:
+                    pause = RELOAD_RETRY_S[0]  # confirmed by the next look
+                else:
+                    why = result.stderr.strip() or str(result.returncode)
+        except Exception as exc:  # noqa: BLE001 — every failure here is retried
+            why = str(exc) or type(exc).__name__
+        if time.monotonic() >= deadline:
+            logger.error(
+                "wake supervisor: still not loaded (%s); scheduled wakes will not fire "
+                "for closed sessions until one is saved or `lop wake install` is run",
+                why or "launchd accepted it but does not list it",
+            )
+            return 1
+        time.sleep(pause)
+        pause = min(pause * 2, longest)
 
 
 def _refresh_plist_locked(name: str, path: Path, store: Path) -> launchd.PlistRefresh:
@@ -1265,6 +1368,7 @@ def _refresh_plist_locked(name: str, path: Path, store: Path) -> launchd.PlistRe
     # this one has just CHANGED the plist, and launchd restarts a kickstarted
     # job from its in-memory definition — measured, it keeps running the old
     # argv. See :mod:`local_operator.launchd`.
+    _start_reload_guard(store)
     reloaded = launchd.reload_job(label=LABEL, path=path, runner=_launchctl)
     if not reloaded.ok:
         # Names the recovery, because the job is DOWN at this point: see

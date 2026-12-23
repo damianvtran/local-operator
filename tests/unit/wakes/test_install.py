@@ -38,6 +38,7 @@ from typing import cast
 
 import pytest
 
+from local_operator import launchd
 from local_operator.wakes.install import (
     LABEL,
     SELF_HEAL_INTERVAL_S,
@@ -650,6 +651,10 @@ def test_a_wake_persist_restores_a_process_type_an_older_session_stripped(
 _STRIPPED_AT = 1_700_000_000.75
 
 
+def _live(pid: int) -> launchd.JobObservation:
+    return launchd.JobObservation(launchd.JobState.LIVE, pid, "")
+
+
 def _stripped_supervisor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -657,6 +662,7 @@ def _stripped_supervisor(
     moved: bool | None,
     started: float | None,
     owned: list[int | None],
+    version: str = "0.130.7",
 ) -> tuple[Callable[[], bool], Path]:
     """A running supervisor under a plist stripped long ago.
 
@@ -681,7 +687,9 @@ def _stripped_supervisor(
     monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
     monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
     monkeypatch.setattr(mod, "_launchctl", _FakeLaunchctl({"print": (0, _PRINT_RUNNING)}))
-    monkeypatch.setattr(mod.launchd, "job_pid", lambda **_: 4242)
+    monkeypatch.setattr(mod.launchd, "observe_job", lambda **_: _live(4242))
+    monkeypatch.setattr(update, "generation_of_process", lambda _pid: tmp_path / "generation")
+    monkeypatch.setattr(update, "generation_version", lambda _generation: version)
     monkeypatch.setattr(
         mod.launchd,
         "reload_job",
@@ -775,7 +783,7 @@ def test_a_restart_in_the_same_second_as_the_strip_is_ordered_exactly(
                 os.utime(plist)
             if int(time.time()) != second:
                 continue  # a loaded host crossed the second: not the case under test
-            monkeypatch.setattr(mod.launchd, "job_pid", lambda **_: child.pid)
+            monkeypatch.setattr(mod.launchd, "observe_job", lambda **_: _live(child.pid))
             assert persist() is strip_first
             assert owned == ([2] if strip_first else []), "a census decided it, or none did"
             return
@@ -807,6 +815,194 @@ def test_a_held_restore_does_not_repeat_the_census_on_every_save(
     os.utime(mod._restore_held_marker(store), (past, past))
     assert persist()
     assert owned == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
+@pytest.mark.parametrize(
+    ("version", "restored"),
+    [
+        ("0.130.7", True),
+        ("0.131.0", True),
+        ("0.130.6", False),
+        ("0.99.10", False),
+        ("", False),  # a tree that names no version proves nothing
+        ("0.130.7rc1", False),
+    ],
+)
+def test_a_supervisor_that_reads_every_reload_as_a_stop_is_not_reloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, restored: bool
+) -> None:
+    """After a rollback, ``current`` is older than the session saving the wake.
+
+    Before 0.130.7 the supervisor ended every session it woke on any reload. It
+    started from the stripped file here, which is the case a newer one recognises.
+    Nothing is owned either: a wake can start a session after the count.
+    """
+    persist, _ = _stripped_supervisor(
+        tmp_path,
+        monkeypatch,
+        moved=False,
+        started=_STRIPPED_AT + 60,
+        owned=[0],
+        version=version,
+    )
+
+    assert persist() is restored
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
+@pytest.mark.parametrize(("state", "restored"), [("UNKNOWN", False), ("ABSENT", True)])
+def test_a_launchd_that_does_not_answer_is_not_an_absent_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, restored: bool
+) -> None:
+    from local_operator.wakes import install as mod
+
+    persist, _ = _stripped_supervisor(tmp_path, monkeypatch, moved=False, started=None, owned=[])
+    seen = mod.launchd.JobObservation(mod.launchd.JobState[state], None, "")
+    monkeypatch.setattr(mod.launchd, "observe_job", lambda **_: seen)
+
+    assert persist() is restored
+
+
+class _Launchd:
+    """``launchctl`` for one label, with a clock that only sleeping moves."""
+
+    def __init__(self, *, loaded: bool, refusals: int = 0) -> None:
+        self.loaded = loaded
+        self.refusals = refusals
+        self.now = 0.0
+        self.changes: list[str] = []
+        self.on_sleep: Callable[[], None] = lambda: None
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        verb = args[0]
+        if verb == "print":
+            code, out = (0, _PRINT_RUNNING) if self.loaded else (113, "")
+            return subprocess.CompletedProcess(args, code, out, "")
+        self.changes.append(verb)
+        if verb == "bootout":
+            self.loaded = False
+        elif self.refusals:
+            self.refusals -= 1
+            return subprocess.CompletedProcess(args, 5, "", "Bootstrap failed: 5")
+        else:
+            self.loaded = True
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.on_sleep()
+
+
+@pytest.fixture
+def guarded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[_Launchd], Path]:
+    """Point the installer at one fake launchd; answers with the store."""
+    from local_operator import supervisors
+    from local_operator.wakes import install as mod
+
+    def use(fake: _Launchd) -> Path:
+        store = tmp_path / "config"
+        store.mkdir()
+        plist = tmp_path / f"{LABEL}.plist"
+        plist.write_bytes(b"installed")
+        monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.LAUNCHCTL)
+        monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
+        monkeypatch.setattr(mod, "_shared_label_refusal", lambda _store: None)
+        monkeypatch.setattr(mod, "plist_path", lambda: plist)
+        monkeypatch.setattr(mod, "_domain", lambda: "gui/1")
+        monkeypatch.setattr(mod, "_launchctl", fake)
+        monkeypatch.setattr(mod.time, "sleep", fake.sleep)
+        monkeypatch.setattr(mod.time, "monotonic", lambda: fake.now)
+        return store
+
+    return use
+
+
+@pytest.mark.parametrize("refusals", [0, 3])
+def test_a_reload_that_left_nothing_loaded_is_finished(
+    guarded: Callable[[_Launchd], Path], caplog: pytest.LogCaptureFixture, refusals: int
+) -> None:
+    from local_operator.wakes import install as mod
+
+    fake = _Launchd(loaded=False, refusals=refusals)
+    assert mod.finish_reload(guarded(fake)) == 0
+
+    assert fake.loaded
+    assert fake.changes == ["bootstrap"] * (refusals + 1), "it must never boot a job out"
+    messages = [record.getMessage() for record in caplog.records]
+    assert "left no supervisor loaded" in messages[0]
+    assert "loaded again" in messages[-1]
+
+
+def test_the_guard_waits_out_the_job_the_reload_was_replacing(
+    guarded: Callable[[_Launchd], Path],
+) -> None:
+    """A label still resolving just after ``bootout`` is the OLD job, on its way out."""
+    from local_operator.wakes import install as mod
+
+    fake = _Launchd(loaded=True)
+
+    def old_job_ends() -> None:
+        fake.loaded, fake.on_sleep = False, lambda: None
+
+    fake.on_sleep = old_job_ends
+    assert mod.finish_reload(guarded(fake)) == 0
+    assert fake.loaded
+
+
+def test_the_guard_touches_nothing_after_a_good_reload_or_an_uninstall(
+    guarded: Callable[[_Launchd], Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    from local_operator.wakes import install as mod
+
+    fake = _Launchd(loaded=True)
+    store = guarded(fake)
+    assert mod.finish_reload(store) == 0
+
+    fake.loaded = False
+    mod._uninstalled_marker(store).touch()
+    assert mod.finish_reload(store) == 0
+    mod._uninstalled_marker(store).unlink()
+    mod.plist_path().unlink()
+    assert mod.finish_reload(store) == 0
+
+    assert fake.changes == []
+    assert caplog.records == []
+
+
+def test_a_launchd_that_keeps_refusing_is_given_up_on_out_loud(
+    guarded: Callable[[_Launchd], Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    from local_operator.wakes import install as mod
+
+    fake = _Launchd(loaded=False, refusals=10_000)
+    assert mod.finish_reload(guarded(fake)) == 1
+
+    assert fake.now <= mod.RELOAD_SETTLE_S + mod.SELF_HEAL_INTERVAL_S + mod.RELOAD_RETRY_S[1]
+    assert "lop wake install" in caplog.records[-1].getMessage()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
+def test_the_guard_is_running_before_the_supervisor_is_booted_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started afterwards, it would miss a saver killed in the gap it covers."""
+    from local_operator.wakes import install as mod
+
+    persist, store = _stripped_supervisor(
+        tmp_path, monkeypatch, moved=False, started=_STRIPPED_AT + 60, owned=[]
+    )
+    order: list[object] = []
+    monkeypatch.setattr(mod, "_start_reload_guard", order.append)
+
+    def reload_job(*, label: str, path: Path, runner: object) -> object:
+        order.append("reload")
+        return mod.launchd.JobReload(label=label, outcome="reloaded")
+
+    monkeypatch.setattr(mod.launchd, "reload_job", reload_job)
+
+    assert persist()
+    assert order == [store, "reload"], "and a save with nothing to reload starts none"
 
 
 def test_the_plist_carries_the_bounded_self_heal(tmp_path: Path) -> None:

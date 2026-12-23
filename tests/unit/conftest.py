@@ -135,6 +135,18 @@ def _connector_never_reaches_launchd(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_wake_reload_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test that reloads the wakes supervisor must not leave a process behind.
+
+    The guard is a detached process that outlives the test, so an in-process fake
+    ``launchctl`` does not reach it. Tests of it put the real one back.
+    """
+    from local_operator.wakes import install as wakes_install
+
+    monkeypatch.setattr(wakes_install, "_start_reload_guard", lambda _store: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _vpn_never_reaches_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
     """No unit test may reach live launchd or systemd through ``vpn.install``."""
     from local_operator.vpn import install as vpn_install
