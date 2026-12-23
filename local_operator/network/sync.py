@@ -544,8 +544,9 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     "recipient_resolutions.jsonl": (
         "one owner's name-resolution audit log, which lives beside the sessions tree"
     ),
-    # Lists jobs owned by the SOURCE's process; the destination's roster is its
-    # own, and a copied one would name subagents that do not exist here.
+    # Names child sessions this copy does not bring (a replica, ``--keep``, a fork). A
+    # move that DOES bring them sends a filtered roster beside the copy set
+    # (``tree_move.source_roster``), so it stays out of every content digest.
     "subagent-roster.v1.json": "the source process's subagent roster",
     # The desktop fork's auto-tag intent (``session.auto_tag.AUTO_TAG_FILENAME``):
     # the enable bit and the child's ``tags_revision`` in THIS device's tag

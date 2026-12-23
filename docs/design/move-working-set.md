@@ -86,6 +86,7 @@ scratch, session memory, etc." all carry over. Inventory, from the code:
 | Item | Carried today? | After PR A | After PR B | Mechanism |
 |---|---|---|---|---|
 | Transcript (+ compressed archive forms) | yes | yes | yes | `COPY_SET_NAMES` (`sync.py:138`) |
+| Subagent sessions and the parent's roster | no | no | separate change | `network/tree_move.py`: the whole tree in one transaction (`mesh-session-mobility.md` §6.3a). Refused with subagents: `--keep`, a recall, a destination without `session-move-tree-v1` |
 | Scratchpad (`<session>/scratchpad/`) | yes | yes | yes | `COPY_SET_TREES` (`sync.py`, `"scratchpad"`) |
 | Session memory (`memory://` session scope) | yes | yes | yes | `memory-session.jsonl` in `COPY_SET_NAMES` |
 | Todos | yes | yes | yes | `todo_snapshot` custom entries ride the transcript (`session/session.py:727`) |
@@ -654,7 +655,9 @@ waits on the same predicate before latching (`session/runtime/server.py:8760`–
 parent's busy covers the tree. The snapshot (P4) is taken **after** the retire, so
 it cannot capture a half-written file from this tree. What is *not* covered —
 another session editing the same worktree — is handled by the contention rule
-(§3.2). The base-red test pins the "queued move waits for a running subagent" case
+(§3.2). A child opened as its OWN runtime is outside the parent's busy, so the tree
+move checks each child's runtime and lease too, at prepare, at commit and in the queue
+driver (`mesh-session-mobility.md` §6.3a). The base-red test pins the "queued move waits for a running subagent" case
 so a future change to `is_busy` cannot silently drop it.
 
 ### 8.6 Mark, never delete

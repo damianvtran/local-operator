@@ -538,6 +538,8 @@ def test_every_advertised_op_capability_has_a_registered_handler(rig):
         # Diagnostic only: says this build's listener signs its welcome and its dialer
         # requires that proof (mesh-listener-auth). No op, and never gates anything.
         "listener-proof-v1",
+        # A phase shape of the existing ``net_session_move`` op (``tree_move``).
+        wire.SESSION_MOVE_TREE_V1,
     }
     assert set(wire.LINK_CAPABILITIES) == set(handlers) | pure_features
     server = relay.RelayServer(root=rig.root, identity=rig.own)

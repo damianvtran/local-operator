@@ -459,7 +459,7 @@ def test_the_preview_counts_travellers_and_names_every_child_that_stays(
     assert block is not None
     assert block["travelling"] == [KID_A, GRANDKID]
     text = "\n".join(block["lines"])
-    assert "2 subagents moved" in text and "node-b" in text
+    assert "2 subagents will move" in text and "node-b" in text
     assert KID_B in text and "1 MiB" in text  # too large, with the cap named
     assert GONE in text and "transcript is missing" in text
     assert tree_move.preview_block(server_a, KID_B, to="node-b") is None  # childless

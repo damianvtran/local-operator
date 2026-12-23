@@ -165,8 +165,7 @@ SESSION_MOVE_ATTEMPT_V1 = "session-move-attempt-v1"
 #: A destination that can stage a session TREE (parent + settled subagent children)
 #: in one move transaction (``network/tree_move.py``). A source holding a session
 #: with children refuses a peer without it before anything moves; a childless
-#: session ignores it. Not yet in ``LINK_CAPABILITIES``: it is advertised only once
-#: both halves of the tree move land, so no peer is promised a shape it cannot take.
+#: session ignores it.
 SESSION_MOVE_TREE_V1 = "session-move-tree-v1"
 #: The idle-only remote stop (``net_session_stop_idle``; ``relay._op_session_stop_idle``).
 #: WHY A SEPARATE, NEGOTIATED NAME: the legacy ``net_session_stop`` runs the owner's
@@ -186,6 +185,7 @@ LINK_CAPABILITIES: tuple[str, ...] = (
     "mesh-net-v1",
     "session-mobility-v1",
     SESSION_MOVE_ATTEMPT_V1,
+    SESSION_MOVE_TREE_V1,
     "credential-broker-v1",
     # The refresh delegation's advertisement (manager ruling on review R1-4: this
     # is an INTERPRETATION of the signed design's §3.9 "no wire.py change" line,
