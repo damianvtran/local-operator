@@ -849,8 +849,11 @@ def write_member_entries(root: Path, session_id: str, entry: Mapping[str, Any]) 
         )
 
 
-def claim_members(root: Path, entry: Mapping[str, Any]) -> tuple[list[Any], str]:
-    """Take every carried child's writer lease; ``(claims, "")`` or ``([], child)``.
+def claim_members(root: Path, entry: Mapping[str, Any], claims: list[Any]) -> str:
+    """Take every carried child's writer lease; ``""``, or the child that refused.
+
+    Each lease goes into the CALLER's ``claims`` as it is taken, and only the caller's
+    ``finally`` releases them, so no exit from here, an interrupt included, keeps one.
 
     THE FENCE THAT CLOSES THE COMMIT WINDOW. The journal entry
     (:func:`write_member_entries`, written first) stops an opener that has not yet
@@ -864,7 +867,6 @@ def claim_members(root: Path, entry: Mapping[str, Any]) -> tuple[list[Any], str]
     from local_operator.session_lease import acquire_session_lease
 
     offered = entry.get(JOURNAL_MEMBERS_KEY) or {}
-    claims: list[Any] = []
     for child in [str(c) for c in entry.get(CARRIED_KEY) or []]:
         directory = Path(root) / "sessions" / child
         try:
@@ -876,15 +878,21 @@ def claim_members(root: Path, entry: Mapping[str, Any]) -> tuple[list[Any], str]
                 raise RuntimeError("changed since the digest check")
         except Exception:  # noqa: BLE001 - anything but a clean claim keeps the source
             logger.info("tree move: could not claim %s for the commit", child, exc_info=True)
-            release_members(claims)
-            return [], child
-    return claims, ""
+            return child
+    return ""
 
 
 def release_members(claims: Sequence[Any]) -> None:
-    """Drop the commit's claims (a no-op for a folder that was handed away)."""
+    """Drop the commit's claims (a no-op for a folder that was handed away).
+
+    Each on its own: one that fails must not leave the others held for as long as this
+    relay lives, nor replace the answer of a commit that has already been decided.
+    """
     for claim in claims:
-        claim.release()
+        try:
+            claim.release()
+        except Exception:  # noqa: BLE001
+            logger.warning("tree move: could not release %s", claim.session_dir, exc_info=True)
 
 
 def clear_member_entries(root: Path, entry: Mapping[str, Any]) -> None:

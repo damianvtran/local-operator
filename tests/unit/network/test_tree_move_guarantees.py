@@ -628,6 +628,69 @@ def test_a_failed_parent_hand_off_releases_every_child(
     assert not list(_sessions(server_a).glob("*/.execution-lease"))
 
 
+def test_an_interrupt_while_claiming_releases_every_child(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    server_a = pair[0]
+    _tree(server_a)
+    link, answer = _prepare(pair, monkeypatch)
+    ids = [row["session_id"] for row in answer[tree_move.MEMBERS_KEY]]
+    digests = _source_digests(server_a.root, ids)
+    claim, plan_id = tree_move.claim_members, tree_move._plan_id  # noqa: SLF001
+    held: list[int] = []
+
+    def interrupted(root: Path, child: str) -> str:
+        if child == KIDS[1]:
+            held.append(len(list(_sessions(server_a).glob("*/.execution-lease"))))
+            raise KeyboardInterrupt
+        return plan_id(root, child)
+
+    def claiming(*args: Any) -> str:
+        monkeypatch.setattr(tree_move, "_plan_id", interrupted)
+        return claim(*args)
+
+    monkeypatch.setattr(tree_move, "claim_members", claiming)
+    with pytest.raises(KeyboardInterrupt):
+        _commit(server_a, link, digests)
+    assert held == [2]  # the first child's lease, and the interrupted one's own
+    assert not list(_sessions(server_a).glob("*/.execution-lease"))
+    assert all((_sessions(server_a) / sid).is_dir() for sid in ids)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_one_failed_release_neither_holds_the_others_nor_changes_the_answer(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, committed: bool  # noqa: F811
+) -> None:
+    from local_operator.session import cleanup
+    from local_operator.session_lease import SessionLease
+
+    server_a = pair[0]
+    _tree(server_a)
+    link, answer = _prepare(pair, monkeypatch)
+    ids = [row["session_id"] for row in answer[tree_move.MEMBERS_KEY]]
+    release = SessionLease.release
+    asked: list[str] = []
+
+    def first_fails(self: SessionLease) -> None:
+        asked.append(self.session_dir.name)
+        if self.session_dir.name == KIDS[0]:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "damaged pid mirror")
+        release(self)
+
+    monkeypatch.setattr(SessionLease, "release", first_fails)
+    if not committed:
+        monkeypatch.setattr(
+            cleanup,
+            "hand_off_session_dir",
+            lambda *a, **k: cleanup.HandOffOutcome(False, "refused"),
+        )
+    result = _commit(server_a, link, _source_digests(server_a.root, ids))
+    assert result["result"] == ("committed" if committed else "refused"), result
+    assert asked == sorted(KIDS)  # each once, the failing one first
+    left = [path.parent.name for path in _sessions(server_a).glob("*/.execution-lease")]
+    assert left == ([] if committed else [KIDS[0]])
+
+
 def test_the_parents_team_verdict_is_a_ceiling_on_its_children(
     pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:

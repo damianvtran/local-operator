@@ -7487,8 +7487,7 @@ def _source_commit_claimed(
     write_handoff_entry(server.root, session_id, entry)
     if tree_offered:
         tree_move.write_member_entries(Path(server.root), session_id, entry)
-        taken, opened = tree_move.claim_members(Path(server.root), entry)
-        claims.extend(taken)
+        opened = tree_move.claim_members(Path(server.root), entry, claims)
         if opened:
             clear_handoff_entry(server.root, session_id)
             tree_move.clear_member_entries(Path(server.root), entry)
