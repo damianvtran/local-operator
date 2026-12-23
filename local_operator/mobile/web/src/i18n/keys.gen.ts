@@ -2790,6 +2790,14 @@ export type MessageParams = {
   "wire.tool_rows.bridge.verb_settled.shared_history": undefined;
   "wire.tool_rows.bridge.verb_settled.take_up": undefined;
   "wire.tool_rows.bridge.verb_settled.unknown": undefined;
+  "wire.tool_rows.bridge.members.add.failed": undefined;
+  "wire.tool_rows.bridge.members.add.running": undefined;
+  "wire.tool_rows.bridge.members.add.settled": undefined;
+  "wire.tool_rows.bridge.members.add.unchanged": undefined;
+  "wire.tool_rows.bridge.members.remove.failed": undefined;
+  "wire.tool_rows.bridge.members.remove.running": undefined;
+  "wire.tool_rows.bridge.members.remove.settled": undefined;
+  "wire.tool_rows.bridge.members.remove.unchanged": undefined;
   "wire.tool_rows.bridge.roster.verb.failed": undefined;
   "wire.tool_rows.bridge.roster.verb.running": undefined;
   "wire.tool_rows.bridge.roster.verb.settled": undefined;

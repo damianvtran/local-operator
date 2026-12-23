@@ -1,0 +1,42 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, neutral refusal",
+    "note": "A complete phrase after a refused or failed attempt at adding one person or agent to an existing group or channel. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.add.running": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, in progress",
+    "note": "A complete phrase while a request for adding one person or agent to an existing group or channel is pending. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.add.settled": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, completed action",
+    "note": "A complete phrase after successfully adding one person or agent to an existing group or channel. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.add.unchanged": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, neutral",
+    "note": "A complete phrase when nothing changed because the member was already in the room (a no-op, not an error). The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.remove.failed": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, neutral refusal",
+    "note": "A complete phrase after a refused or failed attempt at removing one person or agent from an existing group or channel. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.remove.running": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, in progress",
+    "note": "A complete phrase while a request for removing one person or agent from an existing group or channel is pending. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.remove.settled": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, completed action",
+    "note": "A complete phrase after successfully removing one person or agent from an existing group or channel. The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  },
+  "wire.tool_rows.bridge.members.remove.unchanged": {
+    "role": "Collapsed Team Bridge room-membership tool row (TUI and phone transcript)",
+    "tone": "plain, neutral",
+    "note": "A complete phrase when nothing changed because the member was already not in the room (a no-op, not an error). The room and member are unnamed; no noun or count follows. Keep it short. No ICU arguments."
+  }
+}

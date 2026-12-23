@@ -531,7 +531,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # hint to both wire descriptions and a CITE bullet in tool://bridge notes,
     # offset under the 8 KiB soft cap (all three arms <= 8,089 chars) by
     # tightening take_up/shared_conversations blurbs and wire description.
-    "bridge": 1972,
+    # 1972 -> 1987 (+15, room membership): the op enum gains channel_member_add/
+    # _remove; their blurb rides the rename line (same operator-typed gate), the
+    # flow lives in guide://team-bridge. Designated arm 8,190 chars, under the cap.
+    "bridge": 1987,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds

@@ -912,7 +912,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 op="channel_rename",
                 # Kept to one line: this doc sits at its 8 KiB soft cap. The
                 # full rule (who may ask, the audit file) is guide://team-bridge.
-                blurb="Rename a room AS your owner; operator-typed asks only.",
+                # channel_member_add/_remove share this gate; their flow (exact
+                # ids, no-ops, owner guard) lives in guide://team-bridge.
+                blurb="Rename a room AS owner; operator-typed only. channel_member_* likewise.",
             ),
             ToolDocOp(
                 op="channel_post",
