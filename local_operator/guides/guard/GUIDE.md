@@ -174,7 +174,9 @@ Do not ask for incident confirmation. A request does not turn sharing on.
 
 The host needs independent evidence of a mistaken premise (for example a
 flagged call inside a Python helper that is defined but never invoked), or an
-unambiguous direct member correction about that read. A bare instruction,
+unambiguous direct member correction about that block. A built-in
+dangerous-delete block has no independent premise proof — only a direct member
+correction about that exact block makes it reportable. A bare instruction,
 external claim, successful different operation, timeout, warning, approval
 request, genuine violation or repeated inconvenience is not that proof. A
 selector does not prove eligibility. Do not retry blocked work to get proof.
