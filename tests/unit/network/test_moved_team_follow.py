@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +25,10 @@ from typing import Any, NamedTuple
 import pytest
 
 from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.harness import wake as wake_module
+from local_operator.harness.types import CustomMessage
+from local_operator.harness.wake_types import WakeSchedule
+from local_operator.monitors.spec import MonitorSpec
 from local_operator.network import definitions, identity, move_team, store
 from local_operator.network.move_team import KEY, LOCAL_BINDING_NAME
 from local_operator.network.sync import NEVER_COPIED
@@ -319,6 +324,255 @@ async def test_the_named_step_cures_a_held_session_and_it_follows_from_then_on(
     _prose(devices.source, "lead")
     devices.sync()
     await _assert_works(devices, tmp_path)
+
+
+def _undo(devices: Devices) -> None:
+    _tags(devices.source, "reviewer", "tools:read,grep")
+    devices.sync()
+
+
+def _widen(devices: Devices, *tools: str) -> None:
+    _tags(devices.source, "reviewer", f"tools:{','.join(('read', 'grep', *tools))}")
+    devices.sync()
+
+
+def _times_recorded(devices: Devices, text: str) -> int:
+    """How many delivered rows carry ``text`` (the armed schedule's own row is not one)."""
+    rows = (devices.directory / "transcript.jsonl").read_text("utf-8").splitlines()
+    return sum('"kind":"custom"' in row and text in row for row in rows)
+
+
+def _turns(stream: Any) -> int:
+    """Requests that ran a turn; naming the conversation asks the model separately."""
+    return sum(not request.isolated for request in stream.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["send", "mailbox"])
+@pytest.mark.parametrize("arrived", [True, False], ids=["moved", "created-for-peer"])
+async def test_undoing_the_edit_releases_a_held_session_that_is_still_running(
+    devices: Devices, tmp_path: Path, arrived: bool, route: str
+) -> None:
+    """The next message re-reads the team. It never lets a widening edit through."""
+    await _move(devices) if arrived else _create_for_peer(devices)
+    _widen(devices, "bash")
+    session, stream = _open(devices.here)
+
+    async def deliver() -> None:
+        if route == "send":
+            await _send(session, tmp_path)
+        else:
+            await _mailbox(session, stream, tmp_path)
+
+    async def refused_for(tool: str) -> None:
+        with pytest.raises(AttachmentUnavailable, match=f"gained tool pins: {tool};"):
+            await deliver()
+        assert session.active_team is None and stream.requests == []
+
+    try:
+        await refused_for("bash")
+        await refused_for("bash")
+        # A different widening is compared too, and is still a widening.
+        _widen(devices, "edit")
+        await refused_for("edit")
+
+        _undo(devices)
+        await deliver()
+        assert session.active_team_name == TEAM
+        assert _turns(stream) == 1
+        assert not session.attachment_restore_notice and not session.attachment_refusal_detail
+        assert _binding(devices.directory)["delegation"]["roles"]["reviewer"]["pins"] == [
+            "grep",
+            "read",
+        ]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_team_that_arrives_late_reaches_a_running_session_created_for_a_peer(
+    devices: Devices, tmp_path: Path
+) -> None:
+    """The refusal says to wait for the sync and try again, so trying again must work."""
+    _create_for_peer(devices)
+    team = TeamRegistry(devices.here).get_team_by_name(TEAM)
+    assert team is not None
+    held_back = tmp_path / "held-back"
+    shutil.move(devices.here / "teams" / team.id, held_back)
+    session, _ = _open(devices.here)
+    try:
+        with pytest.raises(AttachmentUnavailable):
+            await _send(session, tmp_path)
+        shutil.move(held_back, devices.here / "teams" / team.id)
+        await _send(session, tmp_path)
+        assert session.active_team_name == TEAM
+    finally:
+        await session.dispose()
+
+
+def _wake(wake_id: str, text: str, *, every_ms: int | None = None, ago_ms: int) -> WakeSchedule:
+    now = int(time.time() * 1000)
+    return WakeSchedule(
+        id=wake_id,
+        message=text,
+        next_due_at=now - ago_ms,
+        every_ms=every_ms,
+        created_at=now - ago_ms,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-process", "restarted"])
+@pytest.mark.parametrize("every_ms", [None, 60_000], ids=["once", "repeating"])
+async def test_a_wake_due_while_held_runs_once_after_the_hold(
+    devices: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    every_ms: int | None,
+    restarted: bool,
+) -> None:
+    from tests.unit.session.test_session import wait_for
+
+    monkeypatch.setattr(wake_module, "SUSPENDED_RECHECK_MS", 30)
+    monkeypatch.setattr(wake_module, "LOAD_GRACE_MS", 30)
+    await _move(devices)
+    _widen(devices, "bash")
+    session, stream = _open(devices.here)
+    text = "check the synthetic build"
+    try:
+        # Five minutes late: a repeating wake has missed several occurrences.
+        await session._wake.update([_wake("w1", text, every_ms=every_ms, ago_ms=300_000)])
+        await asyncio.sleep(0.3)  # Several re-checks.
+        assert stream.requests == [] and _times_recorded(devices, text) == 0
+        assert [row.id for row in session._wake.schedules] == ["w1"]
+        assert session._wake.schedules[0].fired_count == 0
+        if restarted:
+            await session.dispose()
+            session, stream = _open(devices.here)
+            await session.async_init()
+            await asyncio.sleep(0.3)
+            assert stream.requests == [] and _times_recorded(devices, text) == 0
+
+        _undo(devices)
+        # No message is needed: the wake asks again by itself.
+        await wait_for(lambda: _turns(stream) == 1 and not session.is_streaming)
+        await asyncio.sleep(0.3)
+        await session._wake.pump()
+        assert _turns(stream) == 1
+        assert _times_recorded(devices, text) == 1
+        assert session.active_team_name == TEAM
+        assert [row.fired_count for row in session._wake.schedules] == ([1] if every_ms else [])
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_monitor_does_not_check_while_held_and_reports_the_change_once(
+    devices: Devices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.session.test_session import wait_for
+
+    await _move(devices)
+    output, checks = "state one", 0
+
+    async def check(_spec: MonitorSpec) -> Any:
+        nonlocal checks
+        checks += 1
+        return {"text": output}
+
+    def watched() -> tuple[Any, Any]:
+        session, stream = _open(devices.here)
+        monkeypatch.setattr(session._monitors, "_check_runner", check)
+        monkeypatch.setattr(session._monitors, "_classify", None)
+        return session, stream
+
+    later = int(time.time() * 1000)
+    spec = MonitorSpec(id="m1", name="synthetic", tool="bash", arguments={}, every_ms=60_000)
+    session, _ = watched()
+    await session._monitors.update([spec])
+    await session._monitors.pump(later := later + 100_000)
+    await wait_for(lambda: checks == 1 and not session._monitors._inflight)
+    await session.dispose()
+
+    _widen(devices, "bash")
+    output = "state two"
+    session, stream = watched()
+    try:
+        for _ in range(3):
+            assert await session._monitors.pump(later := later + 100_000) == 0
+        assert checks == 1 and stream.requests == []
+
+        _undo(devices)
+        assert await session._monitors.pump(later + 100_000) == 1
+        await wait_for(lambda: _turns(stream) == 1 and not session.is_streaming)
+        assert checks == 2
+        assert "state two" in (devices.directory / "transcript.jsonl").read_text("utf-8")
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_that_cannot_stay_armed_is_kept_for_the_next_turn(
+    devices: Devices, tmp_path: Path
+) -> None:
+    """An answered card or a finished job has no schedule to leave due."""
+    await _move(devices)
+    _widen(devices, "bash")
+    session, stream = _open(devices.here)
+    try:
+        text = "the synthetic job finished"
+        row = CustomMessage(
+            custom_type="monitor_prompt", attribution="user", details={"text": text}
+        )
+        await session._prompt_messages([row], opener="job_result")
+        assert stream.requests == [] and _times_recorded(devices, text) == 1
+        _undo(devices)
+        await _send(session, tmp_path)
+        assert _turns(stream) == 1
+        assert [str(r).count(text) for r in stream.requests if not r.isolated] == [1]
+        assert _times_recorded(devices, text) == 1
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", list(FOLLOWED))
+async def test_a_refused_move_names_the_step_that_unblocks_it(devices: Devices, edit: str) -> None:
+    """A move offers the recorded revision exactly, so say when opening is enough."""
+    await _move(devices)
+    FOLLOWED[edit](devices.source)
+    devices.sync()
+    before = (devices.directory / "mesh.json").read_bytes()
+    try:
+        move_team.source_offer(devices.here, devices.directory, supported=True)
+    except move_team.TeamIdentityRefused as refusal:
+        promised = move_team.OPEN_THEN_MOVE in str(refusal)
+        assert promised is (edit != "role-effort"), str(refusal)
+        assert "re-attach via /team" not in str(refusal) or not promised
+    else:
+        promised = True
+        assert edit in {"team-brief", "narrower-tools"}
+    assert (devices.directory / "mesh.json").read_bytes() == before
+    assert not (devices.directory / LOCAL_BINDING_NAME).exists(), "asking writes nothing"
+    if not promised:
+        return
+
+    await _answer_once(devices.here)
+    offer = move_team.source_offer(devices.here, devices.directory, supported=True)
+    back = devices.source / "sessions" / SID
+    assert move_team.check_arrival(devices.source, back, offer) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", list(WIDENED))
+async def test_a_widening_edit_blocks_the_next_move_without_that_advice(
+    devices: Devices, edit: str
+) -> None:
+    await _move(devices)
+    WIDENED[edit][0](devices.source)
+    devices.sync()
+    with pytest.raises(move_team.TeamIdentityRefused) as refused:
+        move_team.source_offer(devices.here, devices.directory, supported=True)
+    assert move_team.OPEN_THEN_MOVE not in str(refused.value)
 
 
 @pytest.mark.asyncio

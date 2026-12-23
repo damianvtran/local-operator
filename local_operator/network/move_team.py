@@ -1243,6 +1243,20 @@ def is_verified_arrival(directory: Path) -> bool:
     return _verified_arrival(root, directory, _local_binding(directory))
 
 
+def may_follow_edits(directory: Path) -> bool:
+    """Whether this device can prove who put this session's team in force here.
+
+    The same two proofs the re-derivation accepts: a choice made in this session,
+    or an arrival this device compared. A held session without either is not
+    retried while it runs; a bare ``explicit_local`` flag beside a move's stamp
+    says nothing about who set it.
+    """
+    directory = Path(directory)
+    return is_verified_arrival(directory) or _local_instruction_continuation(
+        directory.parent.parent, directory, _local_binding(directory)
+    )
+
+
 def placed_by_peer(directory: Path) -> bool:
     """Whether another device moved this session here or created it here."""
     directory = Path(directory)
@@ -1867,10 +1881,10 @@ def _launch_floor_pins(
       (:func:`_unedited_seed_role`): no ambiguous, shadowed or locally edited
       definition is normalised, even though the shell would be the same.
 
-    The local, non-arrival gate is the caller's: this runs only inside
-    :func:`_rederivation_widening`, which only an ``eligible()`` restore
-    reaches. The exact :func:`_ceiling` (arrivals, moves, replicas) still
-    refuses the pin.
+    Who may re-derive is the caller's gate: this runs only inside
+    :func:`_rederivation_widening`, which only a binding chosen here or a
+    verified arrival (:func:`_verified_arrival`) reaches. The exact
+    :func:`_ceiling` (the arrival check itself, replicas) still refuses the pin.
 
     The re-derived binding then records the LIVE pins (``bash`` included):
     keeping the recorded list would fail the exact comparison on every later
@@ -3641,8 +3655,23 @@ def source_offer(root: Path, directory: Path, *, supported: bool) -> dict[str, A
             return _rebind_marker(name)
     else:
         team = _verify_name(name, prior, _resolve(registry, name))
-    record = _snapshot_at_root(root, team, registry, prior).record()
-    _compare(prior, record, local=True)
+    snapshot = _snapshot_at_root(root, team, registry, prior)
+    record = snapshot.record()
+    try:
+        _compare(prior, record, local=True)
+    except _DefinitionNotLoaded:
+        raise
+    except TeamIdentityRefused as refusal:
+        if not followed and _opening_unblocks_move(root, directory, prior, snapshot):
+            # A move offers exactly the recorded revision; only opening the
+            # session adopts a later one. ``/team`` would work too, but it asks
+            # for a consent this edit does not need.
+            detail = str(refusal).removesuffix("; re-attach via /team")
+            if not detail.startswith(f"{team.name}: "):
+                detail = f"{team.name}: the team was edited"
+            # i18n: ignore technical diagnostic carried verbatim by the relay protocol
+            refusal.args = (f"{detail}; {OPEN_THEN_MOVE}",)
+        raise
     # A local edit may change the revision offered on the next hop, but can
     # never replace the last owner’s authority with a wider current registry.
     offer = {**record, "origin": _mirrored_origin(root, team)}
@@ -3652,6 +3681,39 @@ def source_offer(root: Path, directory: Path, *, supported: bool) -> dict[str, A
         # own checked bind instead of running the team unmanaged (review R6).
         offer[_REBIND_KEY] = True
     return offer
+
+
+#: The step that unblocks a move after an edit that widened nothing.
+OPEN_THEN_MOVE = "open this session once on the device it is on now, then move it"
+
+
+def _opening_unblocks_move(
+    root: Path, directory: Path, prior: Any, snapshot: TeamAuthority
+) -> bool:
+    """Whether opening the session would follow the edit AND leave it movable.
+
+    Advice only: it runs the comparison opening runs and writes nothing. The
+    second half matters because opening can keep recorded limits the current
+    definition no longer matches (an effort, a dropped pin), and such a session
+    still cannot be offered.
+    """
+    from local_operator.agents import AgentRegistry
+
+    recorded = _with_recorded_efforts(_with_recorded_tiers(snapshot, prior), prior)
+    try:
+        followed, _ = _compare_local_restore(
+            root,
+            directory,
+            AgentRegistry(root),
+            prior,
+            recorded,
+            recorded.record(),
+            live=snapshot,
+        )
+        _compare(followed.record(), snapshot.record(), local=True)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _rebind_marker(name: str) -> dict[str, Any]:
@@ -4421,12 +4483,14 @@ def _dump_receipt(receipt: Any) -> dict[str, Any]:
 #   ceiling, the mesh-replica rule and the ``not applied`` receipt, exactly as
 #   on a warm resume -- instead of silently becoming the new authority.
 #
-# A binding without the key (written before it existed, or a mesh arrival,
-# which records the destination's own snapshot) gets no substitution: the live
-# row is compared as-is, i.e. the pre-existing behaviour.
+# A mesh arrival records the pairs of the destination's own snapshot it was
+# compared with (``_check_destination``), so an unopened arrival has them too. A
+# binding without the key (written before it existed) gets no substitution: the
+# live row is compared as-is, i.e. the pre-existing behaviour.
 
 #: Binding key for the per-row ``[tier, effort]`` pairs the snapshot attested.
-#: Local journal only: ``record()`` (what travels on a move) does not carry it.
+#: This device's own journal: ``record()`` (what travels on a move) does not
+#: carry it, and an arrival's pairs are read from this device's definitions.
 MEMBER_TIERS_KEY = "member_tiers"
 
 

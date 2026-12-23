@@ -5747,43 +5747,50 @@ class _AttachmentProfileReadError(OSError):
     """Strict profile resolution could not read a definition, before applying it."""
 
 
-def _refuse_held_arrival(session: Any, *, delivery: bool = False) -> None:
-    """Start no turn in a session that came from another device while its team is held.
+def _held_arrival(session: Any, *, delivery: bool = False) -> bool:
+    """Whether a session that came from another device must start no turn: its team is held.
 
-    The runtime's prompt admission already refuses one, but wakes and peer
-    deliveries open turns without that check. Such a turn would run with neither
-    the team's brief nor its limits (a read-only manager's shell confinement, the
-    roster's delegation ceiling). So a session that ARRIVED with a team refuses
-    every opener, with the same reason and the same one step.
+    A turn started now would run with neither the team's brief nor its limits (a
+    read-only manager's shell confinement, the roster's delegation ceiling). The
+    runtime's prompt admission refuses one, but wakes and peer deliveries open
+    turns without that check, so every opener asks here.
 
-    ``delivery``: a peer's message, refused for a session merely CREATED here for
-    a peer too. Its scheduled wakes still run with the ``<attachment-notice>``:
+    ``delivery``: a peer's message, held for a session merely CREATED here for a
+    peer too. Its scheduled wakes still run with the ``<attachment-notice>``:
     that opening is what files the unattended notice the peer's operator reads.
     Sessions started on this device are untouched, and team follow has its own
     gate and copy. Module-level, like :func:`_team_follow_in_memory`, so the
     dispatch gate can read it off any owner it is bound to.
+
+    A hold is NOT final while the process lives: the definitions are compared
+    again here if they changed, through the same restore that opening the session
+    runs. Undoing the edit (or approving it) therefore releases the session on
+    its next message, and an edit that still widens is refused again.
     """
     if (
         not getattr(session, "_unresolved_team", "")
         or session.active_team is not None
         or getattr(session, "_team_follow_state", None) is not None
     ):
-        return
+        return False
     from local_operator.network.move_team import arrived_with_team, placed_by_peer
 
     directory = getattr(session._transcript, "directory", None)
-    held = placed_by_peer if delivery else arrived_with_team
-    if directory is None or not held(directory):
+    applies = placed_by_peer if delivery else arrived_with_team
+    if directory is None or not applies(directory):
+        return False
+    if not getattr(session, "_is_streaming", False):
+        # Between turns only: a running turn re-resolves at its own next step.
+        session._retry_held_team()
+    return session.active_team is None
+
+
+def _refuse_held_arrival(session: Any, *, delivery: bool = False) -> None:
+    """Raise the hold's reason and its one step when :func:`_held_arrival` holds."""
+    if not _held_arrival(session, delivery=delivery):
         return
-    if session._pending_moved_team is not None:
-        # Its definitions may have landed since: the same proof-only retry the
-        # prompt route makes at idle admission.
-        session._retry_bound_team_for_admission()
-        if session.active_team is not None:
-            return
-    if not delivery and session._unresolved_team_notice is not None:
-        # Nobody is told by the refusal itself when a wake opened the turn.
-        session._queue_team_restore_update(session._unresolved_team_notice)
+    if not delivery:
+        session._note_held_opener()
     from local_operator.session.errors import AttachmentUnavailable
 
     raise AttachmentUnavailable(
@@ -7037,6 +7044,9 @@ class Session:
         #: :meth:`_reresolve_unresolved_attachment`); ``None`` until the first.
         self._attachment_reresolved_at: float | None = None
         self._attachment_reresolve_fingerprint: tuple[int, ...] = ()
+        #: The hold already filed for an opener nobody was watching, so a wake
+        #: that stays due does not file the same notice at every re-check.
+        self._held_notice_filed: TeamRestoreRefusal | None = None
         # The conversation's title. A holder rather than a plain string for
         # the same reason the goal is one: the title arrives on a DETACHED
         # naming task after the host already built its status chrome, and
@@ -8583,6 +8593,7 @@ class Session:
             # of what a cancelled schedule already spooled/queued lives here
             # rather than on the tool's own path — see `_purge_removed_wakes`.
             on_removed=self._purge_removed_wakes,
+            suspended=self._team_suspends_schedules,
         )
         self._wake_deliver_hook: Callable[[DueWake], Awaitable[None]] = self._deliver_wake
         #: The queued-ask engine (design docs/design/ask-nonblocking.md). Built
@@ -8636,6 +8647,7 @@ class Session:
             index_writable=lambda: not self._monitor_index_write_failed,
             classify=monitor_classify,
             announce=self._announce_monitor_notice,
+            suspended=self._team_suspends_schedules,
         )
         #: Stored, not merely consumed: the naming OWNERS (the TUI's naming
         #: workers and the runtime's) reach the fit check through the session
@@ -14153,6 +14165,66 @@ class Session:
                 )
             ) from error
 
+    def placed_team_unresolved(self) -> bool:
+        """Whether a peer placed this session here and its team is not in force.
+
+        The prompt route's question before it refuses: such a session may finish
+        its restore at idle admission (:meth:`_retry_held_team`), whoever sent
+        the message, because the restore compares and never grants.
+        """
+        if (
+            not self._unresolved_team
+            or self.active_team is not None
+            or self._team_follow_state is not None  # Its own recovery, never this one.
+        ):
+            return False
+        from local_operator.network.move_team import placed_by_peer
+
+        directory = getattr(self._transcript, "directory", None)
+        return directory is not None and placed_by_peer(directory)
+
+    def _retry_held_team(self) -> None:
+        """Compare a held team again if its definitions changed since the refusal.
+
+        Both halves carry their own change throttle, so a message sent while
+        nothing changed costs file stats, not a registry scan.
+        """
+        if self._pending_moved_team is not None:
+            # The definition had not arrived when this opened. Its recovery is
+            # stricter: only the exact revision and proof the arrival attested,
+            # so the ordinary restore must not run after it refuses.
+            self._retry_bound_team_for_admission()
+            return
+        from local_operator.network.move_team import may_follow_edits
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is not None and may_follow_edits(directory):
+            self._reresolve_unresolved_attachment()
+
+    def _note_held_opener(self) -> None:
+        """File the unattended notice once per reason: the opener has no reader."""
+        notice = self._unresolved_team_notice
+        if notice is not None and notice != self._held_notice_filed:
+            self._held_notice_filed = notice
+            self._queue_team_restore_update(notice)
+
+    def _team_suspends_schedules(self) -> bool:
+        """The wake and monitor schedulers' gate: keep what is due, due.
+
+        A fire advances its schedule BEFORE the turn it opens is refused, so
+        refusing there lost the reminder. Leaving the row armed cannot run it
+        twice, survives this process, and folds a repeating wake's missed
+        occurrences into the one fire that follows the hold.
+        """
+        try:
+            held = _held_arrival(self)
+        except Exception:  # noqa: BLE001 — an unreadable registry is still a hold
+            logger.debug("held team could not be compared again", exc_info=True)
+            return True
+        if held:
+            self._note_held_opener()
+        return held
+
     def _retry_bound_team_for_admission(self) -> None:
         """Consume a new definition or receipt generation, not a new authorization."""
         if self._team_follow_state is not None:
@@ -14359,6 +14431,10 @@ class Session:
                 fingerprint.append(os.stat(root).st_mtime_ns)
             except OSError:
                 fingerprint.append(0)
+        if fingerprint and pending_team:
+            # An edit to a row that is already here (or undoing one) moves
+            # neither root. Watch the rows this session's own binding names too.
+            fingerprint.extend(self._bound_definition_generation())
         now = time.monotonic()
         last = self._attachment_reresolved_at
         if last is not None:
@@ -14398,11 +14474,29 @@ class Session:
             self._unresolved_team = ""
             self._unresolved_team_restore_copy = None
             self._unresolved_team_notice = None
+            self._attachment_refusal_detail = ""
         if agent_done and pending_agent:
             self._unresolved_agent = ""
         if team_done and agent_done:
             self.attachment_restore_notice = ""
             logger.info("attachment re-resolve: applied the stored attachment")
+
+    def _bound_definition_generation(self) -> tuple[int, ...]:
+        """File generations of the rows this session's binding names; ``()`` if unknown.
+
+        A retry throttle, never authorization.
+        """
+        from local_operator.network.move_team import follow_inputs_generation
+
+        root = getattr(self.team_registry, "config_dir", None)
+        directory = getattr(self._transcript, "directory", None)
+        if root is None or directory is None:
+            return ()
+        try:
+            return follow_inputs_generation(Path(root), Path(directory))
+        except Exception:  # noqa: BLE001 — a malformed binding names nothing to watch
+            logger.debug("bound definition generation unavailable", exc_info=True)
+            return ()
 
     def _transcript_has_assistant_message(self) -> bool:
         """Whether the DURABLE conversation has produced any assistant reply.
@@ -30449,9 +30543,17 @@ class Session:
         from local_operator.guard.session_scope import require_session_writable
 
         require_session_writable(self._config_dir, self._session_id)
-        # Team follow (slice 1B): a managed binding cannot start work until the
-        # design §5 handoff ordering check exists. No-op for unmanaged sessions.
-        self._require_team_follow_handoff()
+        # A held arrival starts no turn, and nobody is waiting on this route to be
+        # told: keep the rows for the next turn instead of raising into a
+        # background task. Wakes and monitors stay armed and never get here
+        # (:meth:`_team_suspends_schedules`); an answered card or a job result does.
+        held = _held_arrival(self)
+        if held:
+            self._note_held_opener()
+        else:
+            # Team follow (slice 1B): a managed binding cannot start work until the
+            # design §5 handoff ordering check exists. No-op for unmanaged sessions.
+            self._require_team_follow_handoff()
         # Sampled BEFORE the lock wait, so it dates this work's ARRIVAL rather
         # than the moment it reached the front of the queue. An abort landing
         # during the wait therefore bumps the epoch past this sample, which is
@@ -30468,6 +30570,9 @@ class Session:
                 logger.info(
                     "delivery skipped: Guard work session %s is sealed read-only", self._session_id
                 )
+                return
+            if held:
+                await self._hold_deliveries_at_admission(initial)
                 return
             if self._leaving_deliveries:
                 # THE LATCH, RE-CHECKED AT ADMISSION (session 664a234ec561,

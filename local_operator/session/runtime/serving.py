@@ -5210,6 +5210,12 @@ class ServingSessionHandle(SessionHandle):
             # the code switch is off).
             or getattr(self._session, "_team_follow_state", None) is not None
         )
+        # A session another device placed here is usually messaged only over the
+        # mesh, so that sender must be able to finish the restore once the team's
+        # definitions allow it. It is the restore opening runs: it compares, and
+        # who sent the message grants nothing.
+        placed_team = getattr(self._session, "placed_team_unresolved", None)
+        held_placed_team = callable(placed_team) and placed_team() is True
         pending_standalone_agent = (
             mesh_origin is None
             and owner_typed
@@ -5217,7 +5223,7 @@ class ServingSessionHandle(SessionHandle):
             and getattr(self._session, "_standalone_agent_recovery", None) == "pending"
         )
         recover_attachment = False
-        if pending_bound_team or pending_standalone_agent:
+        if pending_bound_team or held_placed_team or pending_standalone_agent:
             turn_lock = getattr(self._session, "_turn_lock", None)
             recover_attachment = not (
                 self._disposing
@@ -5421,9 +5427,12 @@ class ServingSessionHandle(SessionHandle):
             # Nothing awaited on this route: the same owner is still idle and
             # eligible. Do not freeze a file ticket until attachment admission
             # succeeds, just as on the preflight path above.
-            if pending_bound_team:
+            if pending_bound_team or held_placed_team:
                 try:
-                    self._session._retry_bound_team_for_admission()
+                    if held_placed_team:
+                        self._session._retry_held_team()
+                    else:
+                        self._session._retry_bound_team_for_admission()
                 except ProfileRegistryUnavailable:
                     self._command_reservations.reject(command_id)
                     raise
