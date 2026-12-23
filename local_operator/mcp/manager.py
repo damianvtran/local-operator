@@ -5475,7 +5475,7 @@ class McpManager:
         machine_read = context.monitor_check or context.result_parsed_by_harness
         dropped_note = None if machine_read else outbound_args_note(prepared.rejected, properties)
 
-        def noted(result: ToolResult) -> ToolResult:
+        def noted(result: ToolResult, *, allow_schema_hint: bool = True) -> ToolResult:
             # Appended as its own block, after the tool's content: the
             # server's text stays byte-identical for anything that reads it,
             # and ``is_error`` is untouched -- the note explains a call, it
@@ -5485,7 +5485,7 @@ class McpManager:
             updated_details: dict[str, Any] | None = None
             if dropped_note is not None:
                 extra_blocks.append(TextContent(text="\n" + dropped_note))
-            if result.is_error and not machine_read:
+            if allow_schema_hint and result.is_error and not machine_read:
                 schema_hint = mcp_validation_schema_hint(
                     result.text,
                     raw_schema,
@@ -5526,11 +5526,20 @@ class McpManager:
                     except asyncio.CancelledError:
                         raise  # abort stays abort
                     except Exception as retry_exc:
-                        return noted(self._error_result(tool_call_id, tool_label, retry_exc))
+                        return noted(
+                            self._error_result(tool_call_id, tool_label, retry_exc),
+                            allow_schema_hint=False,
+                        )
                 else:
-                    return noted(self._error_result(tool_call_id, tool_label, exc))
+                    return noted(
+                        self._error_result(tool_call_id, tool_label, exc),
+                        allow_schema_hint=False,
+                    )
             else:
-                return noted(self._error_result(tool_call_id, tool_label, exc))
+                return noted(
+                    self._error_result(tool_call_id, tool_label, exc),
+                    allow_schema_hint=not isinstance(exc, (OSError, TimeoutError, ConnectionError)),
+                )
         # Flattening can walk megabytes of MCP content and spilling performs
         # filesystem I/O. Keep both off the event loop so one verbose server
         # cannot starve streaming, cancellation, or sibling tool progress.

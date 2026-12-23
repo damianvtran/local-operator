@@ -300,12 +300,50 @@ def outbound_args_note(
     )
 
 
+#: Qualified schema/argument subjects paired with validation-error adjectives so
+#: non-validation runtime errors (auth, EOF, DNS, missing files, malformed XML)
+#: are never misclassified as schema errors.
+_MCP_SCHEMA_SUBJECT = (
+    r"(?:arguments?|args?|parameters?|params?|properties|property|fields?|keys?|"
+    r"options?|inputs?|actions?|action\s+types?|types?|enums?|values?|schema|"
+    r"coordinates?|buttons?|modifiers?|scroll\s+direction|direction)"
+)
+
 #: Matches MCP server error text indicating an argument/schema/enum/bounds
-#: validation mismatch (never transient transport/auth/5xx errors).
+#: validation mismatch (never transient transport/auth/network/resource errors).
 _MCP_SCHEMA_ERROR_RE = re.compile(
-    r"\b(?:unsupported|invalid|unknown|unexpected|missing|required|must\s+be|"
-    r"expected\s+one\s+of|not\s+valid|additional\s+properties|validation\s+error|"
-    r"schema|out\s+of\s+range|compound\s+key)\b",
+    r"(?:"
+    r"\b(?:invalid|unknown|unexpected|unrecognized|unsupported|missing|required)\s+"
+    + _MCP_SCHEMA_SUBJECT
+    + r"\b"
+    r"|\b(?:invalid|unsupported|unknown|unexpected)\s+"
+    r"(?:keyword\s+argument|enum\s+value|value\s+for|type\s+for|"
+    r"argument\s+type|parameter\s+type)\b"
+    r"|\bmissing\s+required\s+(?:argument|parameter|property|field|key|input)\b"
+    r"|\bfield\s+required\b"
+    r"|\b(?:field|property|parameter|argument)\s+(?:['\"`][\w.-]+['\"`]\s+)?is\s+required\b"
+    r"|\b(?:additional\s+properties|extra\s+inputs\s+are\s+not\s+permitted|"
+    r"validation\s+error|schema\s+validation|failed\s+schema|json\s+schema|"
+    r"expected\s+one\s+of|must\s+be\s+(?:one\s+of|an?\s+(?:integer|int|number|float|"
+    r"string|str|boolean|bool|array|list|object|dict)|between\b|>=|<=|>|<|"
+    r"(?:at\s+(?:least|most)|non-negative|positive)\b)|"
+    r"input\s+should\s+be|not\s+valid\s+under|out\s+of\s+range|compound\s+key|"
+    r"got\s+an\s+unexpected\s+keyword\s+argument)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+#: Fast-rejects auth, transport, DNS, filesystem, and runtime payload errors
+#: even if they contain an ambiguous word near a schema keyword.
+_MCP_NON_SCHEMA_ERROR_RE = re.compile(
+    r"\b(?:"
+    r"http\s+[45]\d\d|unauthorized|forbidden|authentication\s+required|"
+    r"invalid\s+(?:api[\s_-]?key|access[\s_-]?token|auth[\s_-]?token|token|credentials?|"
+    r"session|signature|certificate|xml|html|accessibility\s+xml|json\s+response)|"
+    r"unexpected\s+eof|unknown\s+host|connection\s+(?:refused|reset|closed|timed?\s*out)|"
+    r"timed?\s*out|permission\s+denied|no\s+such\s+file|file\s+(?:missing|not\s+found)|"
+    r"rate\s+limit(?:ed|ing)?|service\s+unavailable"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -362,6 +400,8 @@ def mcp_validation_schema_hint(
         return None
     if max_chars < 40:
         return None
+    if _MCP_NON_SCHEMA_ERROR_RE.search(error_text) is not None:
+        return None
     if _MCP_SCHEMA_ERROR_RE.search(error_text) is None:
         return None
 
@@ -380,14 +420,14 @@ def mcp_validation_schema_hint(
     if required:
         parts.append(f"required=[{_bounded_names(required, _MAX_SCHEMA_HINT_KEYS)}]")
 
-    top_keys: list[str] = []
-    nested_keys_present = False
+    top_scalar_keys: list[str] = []
     for prop_name, prop_schema in properties.items():
         key = str(prop_name)
         if key == INTENT_FIELD:
             continue
-        top_keys.append(_format_schema_key_with_bounds(key, prop_schema))
+        formatted_top = _format_schema_key_with_bounds(key, prop_schema)
         if not isinstance(prop_schema, Mapping):
+            top_scalar_keys.append(formatted_top)
             continue
 
         top_enum = prop_schema.get("enum")
@@ -415,7 +455,6 @@ def mcp_validation_schema_hint(
         if nested_schema is not None:
             nested_props = nested_schema.get("properties")
             if isinstance(nested_props, Mapping) and nested_props:
-                nested_keys_present = True
                 nested_req_raw = nested_schema.get("required")
                 nested_req = [
                     str(n)
@@ -442,9 +481,13 @@ def mcp_validation_schema_hint(
                             parts.append(f"{nested_prefix}.{sub_key} enum=[{enum_str}]")
                 key_names = _bounded_names(item_key_labels, _MAX_SCHEMA_HINT_KEYS)
                 parts.append(f"{nested_prefix} keys=[{key_names}]")
+            else:
+                top_scalar_keys.append(formatted_top)
+        else:
+            top_scalar_keys.append(formatted_top)
 
-    if top_keys and not nested_keys_present:
-        parts.append(f"keys=[{_bounded_names(top_keys, _MAX_SCHEMA_HINT_KEYS)}]")
+    if top_scalar_keys:
+        parts.append(f"keys=[{_bounded_names(top_scalar_keys, _MAX_SCHEMA_HINT_KEYS)}]")
 
     if rejected_args:
         parts.append(f"rejected=[{_bounded_names(rejected_args, MAX_NOTE_REJECTED_NAMES)}]")

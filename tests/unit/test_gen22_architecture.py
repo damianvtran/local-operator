@@ -34,6 +34,7 @@ from local_operator.compaction.pruning import (
     OPENAI_IMAGE_TOKEN_ESTIMATE,
     STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS,
     _block_image_token_estimate,
+    _sniff_header_dimensions,
     _stale_flush_diagnosis,
 )
 from local_operator.evaluation.guest_worker import (
@@ -43,6 +44,7 @@ from local_operator.evaluation.guest_worker import (
 )
 from local_operator.harness.artifact_ledger import (
     _BASELINE_PRIORITY_ROOT_DIRS,
+    capture_workspace_baseline,
     collect_workspace_inventory,
 )
 from local_operator.harness.completion_gate import (
@@ -52,6 +54,7 @@ from local_operator.harness.completion_gate import (
 from local_operator.harness.contract_verifier import (
     H1_MAX_REQUESTS,
     H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
+    H1_SYSTEM_INSTRUCTIONS,
     H1_WALL_TIMEOUT_S,
     H2_MAX_REQUESTS,
     H2_WALL_TIMEOUT_S,
@@ -305,10 +308,43 @@ def test_mcp_validation_schema_hint_nested_enums_bounds_dedup_and_non_schema_err
     assert "actions[].type enum=" not in hint_dedup
     assert "clicks(1..3)" in hint_dedup
 
-    # 3. Non-schema errors (transient 503 / network / auth) -> returns None.
-    assert mcp_validation_schema_hint("HTTP 503 Service Unavailable", schema) is None
-    assert mcp_validation_schema_hint("Connection timed out after 30s", schema) is None
-    assert mcp_validation_schema_hint("Permission denied by remote host", schema) is None
+    # 3. Non-schema errors (transient 503 / network / auth / EOF / DNS / XML / file) -> None.
+    for non_schema in (
+        "HTTP 503 Service Unavailable",
+        "HTTP 401 Unauthorized: Invalid API key",
+        "Error: invalid token provided",
+        "Error: Unexpected EOF reading from server",
+        "Error: unknown host api.example.com",
+        "Error: authentication required",
+        "Error: file missing: /tmp/foo.txt",
+        "Error: invalid accessibility XML",
+        "Connection timed out after 30s",
+        "Permission denied by remote host",
+    ):
+        assert (
+            mcp_validation_schema_hint(non_schema, schema) is None
+        ), f"Unexpected schema hint for non-validation error: {non_schema!r}"
+
+    # 4. Top-level scalar sibling keys (e.g. format) remain visible alongside nested objects!
+    mixed_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "page_id": {"type": "string"},
+            "format": {"type": "string"},
+            "filter": {
+                "type": "object",
+                "properties": {"status": {"type": "string"}},
+            },
+        },
+        "required": ["page_id"],
+    }
+    mixed_hint = mcp_validation_schema_hint(
+        "Error: unknown parameter 'fmt'",
+        mixed_schema,
+    )
+    assert mixed_hint is not None
+    assert "filter keys=[status]" in mixed_hint
+    assert "keys=[page_id, format]" in mixed_hint
 
 
 @pytest.mark.asyncio
@@ -387,6 +423,31 @@ async def test_mcp_manager_call_tool_appends_schema_hint_and_respects_machine_re
     assert res_m.is_error is True
     assert len(res_m.content) == 1
     assert (res_m.details or {}).get("mcp_schema_error") is None
+
+    # Raised transport exception (e.g. ConnectionError / Unexpected EOF) -> no schema hint/tag!
+    class _BrokenSession:
+        async def call_tool(self, name: str, args: dict[str, Any], **_kw: Any) -> CallToolResult:
+            del name, args
+            raise ConnectionError("Unexpected EOF reading from server")
+
+    manager._connections["desktop"] = ServerConnection(
+        name="desktop",
+        config=MCPStdioServerConfig(command="true"),
+        session=_BrokenSession(),  # type: ignore[arg-type]
+        tools=[McpTool(name="actions", description="Act", input_schema=tool_schema)],
+    )
+    res_err = await manager._execute_tool_call(
+        "desktop",
+        "actions",
+        "tc-3",
+        {"actions": []},
+        None,
+        ctx_normal,
+        deferred=False,
+    )
+    assert res_err.is_error is True
+    assert "[Schema hint:" not in res_err.text
+    assert (res_err.details or {}).get("mcp_schema_error") is None
 
 
 @pytest.mark.asyncio
@@ -542,7 +603,7 @@ def test_kickoff_prompt_gen22_generalizable_rules(tmp_path: Path) -> None:
 
 
 def test_collect_workspace_inventory_priority_filters_and_secret_scrubbing(tmp_path: Path) -> None:
-    assert _BASELINE_PRIORITY_ROOT_DIRS == ("Desktop", "Documents", "Downloads")
+    assert _BASELINE_PRIORITY_ROOT_DIRS == ("Desktop", "Documents")
     secret = "sk-secret-inventory-token-999"
     (tmp_path / "Desktop").mkdir()
     (tmp_path / "Documents").mkdir()
@@ -588,6 +649,53 @@ def test_collect_workspace_inventory_priority_filters_and_secret_scrubbing(tmp_p
     assert "Workspace files (bounded overview, <=40 entries):" in h1_prompt
     assert "Desktop/report.csv" in h1_prompt
     assert secret not in h1_prompt
+
+    # Regression (Wave 1 MAJOR-2): noisy Downloads/ (600 files) MUST NEVER starve
+    # nested Desktop/proj/ or Documents/sub/ deliverables in either baseline or inventory!
+    noisy = tmp_path / "noisy_ws"
+    (noisy / "Desktop" / "proj").mkdir(parents=True)
+    (noisy / "Documents" / "sub").mkdir(parents=True)
+    (noisy / "Downloads").mkdir(parents=True)
+    (noisy / "Desktop" / "proj" / "deliverable.pptx").write_bytes(b"pptx")
+    (noisy / "Documents" / "sub" / "report.docx").write_bytes(b"docx")
+    for idx in range(600):
+        (noisy / "Downloads" / f"junk_{idx:04d}.txt").write_text("x", encoding="utf-8")
+
+    baseline_stats, _ = capture_workspace_baseline(noisy, max_entries=500, max_wall_ms=500.0)
+    assert "Desktop/proj/deliverable.pptx" in baseline_stats
+    assert "Documents/sub/report.docx" in baseline_stats
+
+    noisy_inv = collect_workspace_inventory(noisy, max_entries=40, max_depth=2, budget_ms=500.0)
+    assert any("Desktop/proj/deliverable.pptx" in item for item in noisy_inv)
+    assert any("Documents/sub/report.docx" in item for item in noisy_inv)
+
+
+def test_h1_turn1_template_injects_ro_scratch_dir_and_file_globals(tmp_path: Path) -> None:
+    """Wave 1 MAJOR-1: H1 Turn-1 exec template passes __file__ and RO_SCRATCH_DIR."""
+    assert '"RO_SCRATCH_DIR": RO_SCRATCH_DIR' in H1_SYSTEM_INSTRUCTIONS
+    assert '"__file__": str(p)' in H1_SYSTEM_INSTRUCTIONS
+    # Execute the exact Turn-1 pattern with a script referencing both globals.
+    ro_dir = tmp_path / "ro_scratch"
+    ro_dir.mkdir()
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "assert Path(__file__).parent == RO_SCRATCH_DIR\n"
+        "(RO_SCRATCH_DIR / 'probe.txt').write_text('ok', encoding='utf-8')\n"
+        "sys.exit(0)\n"
+    )
+    p = ro_dir / "verify_contract.py"
+    p.write_text(script, encoding="utf-8")
+    exit_code: int | None = None
+    try:
+        exec(
+            compile(script, str(p), "exec"),
+            {"__name__": "__main__", "__file__": str(p), "RO_SCRATCH_DIR": ro_dir},
+        )
+    except SystemExit as exc:
+        exit_code = int(exc.code) if isinstance(exc.code, int) else 1
+    assert exit_code == 0
+    assert (ro_dir / "probe.txt").read_text(encoding="utf-8") == "ok"
 
 
 def test_h1_constants_repair_budget_and_three_tier_grounding() -> None:
@@ -834,24 +942,31 @@ def test_is_recheck_script_environment_error_and_step245_pattern6() -> None:
     # Step 2.45 Pattern 6: catches explicit unverified-deliverable & memory-over-lookup confessions.
     positives = [
         "I haven't looked at the rendered PDF yet.",
+        "I did not verify the exported PDF.",
         "I did not inspect the final output video.",
-        "I haven't checked the remaining slides or morph transitions.",
-        "I didn't review the updated 3D model projection.",
-        "I haven't verified the Summary and Details sheets.",
+        "I haven't checked the remaining slides.",
+        "I didn't review the updated model.",
+        "I haven't verified the updated worksheets.",
         "I relied on my own memory rather than verifying against the primary source.",
-        "I could not beat the target threshold.",
+        "I could not fix this mismatch.",
         "I didn't try to match the reference template layout.",
     ]
     for sample in positives:
         hits = detect_skipped_verification_admissions(sample)
         assert hits, f"Expected Pattern 6 hit for: {sample!r}"
 
-    # Zero FP on clean summaries and intentional-restraint exemptions.
+    # Zero FP on clean summaries, routine engineering caveats, and intentional exemptions.
     negatives = [
         "I updated report.xlsx, recalculated formulas, and inspected every sheet cleanly.",
         "I didn't open the PDF — I rendered it via soffice and inspected every page.",
         "As requested, I did not inspect the final archive and left it untouched.",
         "I did not modify the existing baseline rows per your instructions.",
+        "I did not check all 4,000 unrelated files in the repo.",
+        "I haven't reviewed all legacy modules outside the changed path.",
+        "I did not open the remaining unrelated PRs.",
+        "We couldn't beat the 1.2ms hardware ceiling, so we kept the 1.4ms solution.",
+        "I didn't check the output of the optional linter.",
+        "Done as you asked; I did not check all other tables.",
     ]
     for sample in negatives:
         assert detect_skipped_verification_admissions(sample) == [], f"False positive: {sample!r}"
@@ -1040,8 +1155,16 @@ async def test_e2e_h2_3req_crop_turn2_h1_observability_and_round2_importerror_fa
         if "[role: contract_verifier]" in first_u:
             h1_t += 1
             if h1_t == 1:
+                # Wave 1 MINOR-5: errored cell with stdout BEFORE ZeroDivisionError MUST
+                # capture the exception summary line, NOT trailing stdout!
+                return _tool_turn(
+                    "eval",
+                    {"code": "print('checking step 1')\n1 / 0\n"},
+                    call_id="h1-e0-err",
+                )
+            if h1_t == 2:
                 # Write a verify_contract.py that raises ModuleNotFoundError on Round-2 recheck
-                # (after first passing an inline FAIL: print for Turn 1).
+                # (after first passing an inline FAIL: print for Turn 2).
                 code = (
                     "p = RO_SCRATCH_DIR / 'verify_contract.py'\n"
                     "p.write_text('import nonexistent_pkg_gen22\\n', encoding='utf-8')\n"
@@ -1131,6 +1254,11 @@ async def test_e2e_h2_3req_crop_turn2_h1_observability_and_round2_importerror_fa
         assert outcome.h1.verdict == "FAIL"
         assert "sk-canary-22" not in outcome.h1.summary
         assert outcome.h1.defect_checks == ("check_out",)
+        assert any(
+            "eval:err:" in t and "ZeroDivisionError: division by zero" in t
+            for t in outcome.h1.tool_trace
+        )
+        assert all("checking step 1" not in t for t in outcome.h1.tool_trace)
         assert any(t.startswith("eval:ok:") for t in outcome.h1.tool_trace)
         assert outcome.h2 is not None
         assert outcome.h2.verdict == "FAIL"
@@ -1269,6 +1397,26 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
     dummy = ImageContent(data="aGVsbG8=", mime_type="image/jpeg")
     assert _block_image_token_estimate(dummy, is_openai=True) == OPENAI_IMAGE_TOKEN_ESTIMATE
     assert _block_image_token_estimate(dummy, is_openai=False) == IMAGE_TOKEN_ESTIMATE
+
+    # Wave 1 MINOR-6 edge cases: JPEG 0xFF 0xFF fill bytes, SOS scan stop,
+    # 76-char MIME-wrapped base64, and minimal 25-byte VP8L WebP headers.
+    jpeg_fill = b"\xff\xd8\xff\xff\xc0\x00\x0b\x08\x02\xd0\x05\x00\x03\x01\x22\x00"
+    assert _sniff_header_dimensions(jpeg_fill) == (1280, 720)
+    jpeg_sos_only = (
+        b"\xff\xd8\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xc0\x00\x0b\x08\x01\x00\x02\x00"
+    )
+    assert _sniff_header_dimensions(jpeg_sos_only) is None
+    # Minimal 25-byte VP8L header encoding 320x240 ((w-1)=319, (h-1)=239).
+    vp8l_bits = (319 & 0x3FFF) | ((239 & 0x3FFF) << 14)
+    vp8l_min = b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f" + vp8l_bits.to_bytes(4, "little")
+    assert len(vp8l_min) == 25
+    assert _sniff_header_dimensions(vp8l_min) == (320, 240)
+    # 76-char MIME-wrapped base64 PNG decodes accurately.
+    png_raw = _make_photo_bytes(1280, 720, fmt="PNG")
+    b64_raw = base64.b64encode(png_raw).decode("ascii")
+    b64_wrapped = "\r\n".join(b64_raw[i : i + 76] for i in range(0, len(b64_raw), 76))
+    blk_wrapped = ImageContent(data=b64_wrapped, mime_type="image/png")
+    assert _block_image_token_estimate(blk_wrapped, is_openai=True) == 1_104
 
     # 50 stale 1280x720 OpenAI screenshots free 55,200 tokens (not 37,500!),
     # keeping surviving rewrite tokens < 32,000 so the profitable mid-run flush fires.

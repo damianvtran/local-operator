@@ -478,7 +478,10 @@ _JPEG_SOF_MARKERS_PRUNING = frozenset(
 def _decode_b64_prefix(data: str, max_raw_bytes: int) -> bytes:
     """Decode up to ``max_raw_bytes`` from base64 ``data`` without decoding the whole image."""
     b64_chars = ((max_raw_bytes + 2) // 3) * 4
-    chunk = data[:b64_chars]
+    # Over-slice slightly before stripping MIME line breaks/whitespace so
+    # 76-char wrapped base64 still decodes the full ``max_raw_bytes`` prefix.
+    raw_slice_len = b64_chars + (b64_chars // 32) + 64
+    chunk = "".join(data[:raw_slice_len].split())[:b64_chars]
     rem = len(chunk) % 4
     if rem:
         chunk = chunk[:-rem]
@@ -498,18 +501,18 @@ def _sniff_header_dimensions(raw: bytes) -> tuple[int, int] | None:
     if len(raw) >= 10 and raw[:6] in (b"GIF87a", b"GIF89a"):
         width, height = struct.unpack("<HH", raw[6:10])
         return (width, height) if width > 0 and height > 0 else None
-    if len(raw) >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+    if len(raw) >= 25 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         chunk = raw[12:16]
-        if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
-            w_raw, h_raw = struct.unpack("<HH", raw[26:30])
-            width, height = w_raw & 0x3FFF, h_raw & 0x3FFF
-            return (width, height) if width > 0 and height > 0 else None
         if chunk == b"VP8L" and raw[20] == 0x2F:
             bits = struct.unpack("<I", raw[21:25])[0]
             width = (bits & 0x3FFF) + 1
             height = ((bits >> 14) & 0x3FFF) + 1
             return (width, height) if width > 0 and height > 0 else None
-        if chunk == b"VP8X":
+        if len(raw) >= 30 and chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            w_raw, h_raw = struct.unpack("<HH", raw[26:30])
+            width, height = w_raw & 0x3FFF, h_raw & 0x3FFF
+            return (width, height) if width > 0 and height > 0 else None
+        if len(raw) >= 30 and chunk == b"VP8X":
             width = int.from_bytes(raw[24:27], "little") + 1
             height = int.from_bytes(raw[27:30], "little") + 1
             return (width, height) if width > 0 and height > 0 else None
@@ -517,25 +520,33 @@ def _sniff_header_dimensions(raw: bytes) -> tuple[int, int] | None:
     if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
         index = 2
         end = len(raw)
-        while index + 3 < end:
+        while index < end:
             if raw[index] != 0xFF:
                 index += 1
                 continue
-            marker = raw[index + 1]
-            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                index += 2
-                continue
-            if index + 4 > end:
+            # Skip any ITU-T T.81 legal 0xFF fill bytes before the marker byte.
+            while index < end and raw[index] == 0xFF:
+                index += 1
+            if index >= end:
                 return None
-            length = struct.unpack(">H", raw[index + 2 : index + 4])[0]
-            if marker in _JPEG_SOF_MARKERS_PRUNING:
-                if index + 9 > end:
-                    return None
-                height, width = struct.unpack(">HH", raw[index + 5 : index + 9])
-                return (width, height) if width > 0 and height > 0 else None
+            marker = raw[index]
+            index += 1
+            # Stop at EOI (0xD9), Start of Scan (0xDA -> entropy data), or stuffed 0x00.
+            if marker in (0xD9, 0xDA, 0x00):
+                return None
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if index + 2 > end:
+                return None
+            length = struct.unpack(">H", raw[index : index + 2])[0]
             if length < 2:
                 return None
-            index += 2 + length
+            if marker in _JPEG_SOF_MARKERS_PRUNING:
+                if index + 7 > end:
+                    return None
+                height, width = struct.unpack(">HH", raw[index + 3 : index + 7])
+                return (width, height) if width > 0 and height > 0 else None
+            index += length
     return None
 
 

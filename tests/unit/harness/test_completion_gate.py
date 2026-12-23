@@ -1249,14 +1249,12 @@ class TestSkippedVerificationAdmissions:
     @pytest.mark.parametrize(
         "retired_prose_hedge",
         [
-            # Retired Gen 20B Pattern 1 & Pattern 2 prose-hedge disclaimers MUST return [].
+            # Retired Gen 20B Pattern 1 & Pattern 2 vague prose-hedge disclaimers MUST return [].
             "I didn't scroll through the rest of the calendar.",
             "I didn't visually inspect the rendered slides.",
             "I couldn't visually inspect the remaining pages.",
-            "I did not verify the exported PDF.",
             "I skipped verifying the spreadsheet formulas.",
             "I haven't tested the built binary.",
-            "I did not open the generated workbook to check it.",
             "I didn't scroll down, but I created the ICS file.",
             "I didn't open the PDF — I haven't verified it yet.",
             "I didn't verify the PDF output because it cannot be verified locally.",
@@ -1279,6 +1277,8 @@ class TestSkippedVerificationAdmissions:
         "pattern6_confession",
         [
             "I did not check the remaining tabs.",
+            "I did not verify the exported PDF.",
+            "I did not open the generated workbook to check it.",
             "I verified the CSV, but I didn't inspect the rendered PDF.",
         ],
     )

@@ -305,7 +305,8 @@ H1_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
     'p = RO_SCRATCH_DIR / "verify_contract.py"\n'
     'p.write_text(script, encoding="utf-8")\n'
     "try:\n"
-    '    exec(compile(script, str(p), "exec"), {"__name__": "__main__"})\n'
+    '    exec(compile(script, str(p), "exec"), '
+    '{"__name__": "__main__", "__file__": str(p), "RO_SCRATCH_DIR": RO_SCRATCH_DIR})\n'
     "except SystemExit as _e:\n"
     '    print(f"VERIFY_EXIT={_e.code}")\n'
     "```\n"
@@ -1719,13 +1720,22 @@ async def _run_single_verifier_child(
         if is_error:
             non_empty = [ln.strip() for ln in joined_text.splitlines() if ln.strip()]
             first_line = non_empty[0] if non_empty else "error"
-            if first_line.startswith("Traceback (most recent call last):"):
-                tb_lines = [
-                    ln
-                    for ln in non_empty
-                    if not ln.startswith("--- ") and not ln.startswith("(empty)")
-                ]
-                err_line = tb_lines[-1] if tb_lines else first_line
+            tb_idx = next(
+                (
+                    i
+                    for i, ln in enumerate(non_empty)
+                    if ln.startswith("Traceback (most recent call last):")
+                ),
+                None,
+            )
+            if tb_idx is not None:
+                tb_lines: list[str] = []
+                for ln in non_empty[tb_idx + 1 :]:
+                    if ln.startswith("--- "):
+                        break
+                    if ln != "(empty)":
+                        tb_lines.append(ln)
+                err_line = tb_lines[-1] if tb_lines else non_empty[tb_idx]
             else:
                 err_line = first_line
             err_head = scrub_secrets(err_line, secrets)[:100]

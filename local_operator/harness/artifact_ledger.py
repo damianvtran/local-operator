@@ -89,8 +89,12 @@ DEFAULT_BASELINE_MAX_WALL_MS = 75.0
 DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
 #: Root-level subdirectories prioritized at the front of
 #: :func:`capture_workspace_baseline` and :func:`collect_workspace_inventory` BFS
-#: so noisy sibling folders never starve primary deliverable directories.
-_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents", "Downloads")
+#: so noisy sibling folders (including large ``Downloads/`` directories) never
+#: starve primary deliverable directories or their nested subdirectories.
+_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: Secondary root-level directories walked by :func:`collect_workspace_inventory`
+#: after ``Desktop/**`` and ``Documents/**`` drain, before remaining root dirs.
+_INVENTORY_SECONDARY_ROOT_DIRS: tuple[str, ...] = ("Downloads",)
 #: Root-level OS stub/system directories skipped during
 #: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
 _BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
@@ -1592,26 +1596,50 @@ def collect_workspace_inventory(
     deadline = time.monotonic() + max(0.001, float(budget_ms) / 1000.0)
     items: list[str] = []
     priority_dirs: deque[tuple[Path, int]] = deque()
+    secondary_dirs: deque[tuple[Path, int]] = deque()
     other_dirs: deque[tuple[Path, int]] = deque([(resolved_cwd, 0)])
     visited_dirs: set[str] = {str(resolved_cwd)}
     priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
+    secondary_rank = {name: idx for idx, name in enumerate(_INVENTORY_SECONDARY_ROOT_DIRS)}
+    # Bound per-directory scandir collection before sorting so huge flat dirs
+    # (e.g. 50k files) respect ``budget_ms`` without eagerly materializing all dentries.
+    per_dir_cap = max(entry_limit * 4, 256)
     scanned = 0
 
-    while (priority_dirs or other_dirs) and len(items) < entry_limit:
+    while (priority_dirs or secondary_dirs or other_dirs) and len(items) < entry_limit:
         if scanned >= 16 and time.monotonic() >= deadline:
             break
         if priority_dirs:
             current_dir, depth = priority_dirs.popleft()
-            is_priority = True
+            queue_tier = "priority"
+        elif secondary_dirs:
+            current_dir, depth = secondary_dirs.popleft()
+            queue_tier = "secondary"
         else:
             current_dir, depth = other_dirs.popleft()
-            is_priority = False
+            queue_tier = "other"
         is_root = depth == 0
         root_priority_children: list[tuple[int, Path]] = []
+        root_secondary_children: list[tuple[int, Path]] = []
         root_other_children: list[tuple[str, Path]] = []
+        raw_entries: list[os.DirEntry[str]] = []
         try:
             with os.scandir(current_dir) as it:
-                raw_entries = sorted(it, key=lambda e: e.name.lower())
+                dir_seen = 0
+                for entry in it:
+                    dir_seen += 1
+                    if dir_seen % 32 == 0 and time.monotonic() >= deadline:
+                        break
+                    name = entry.name
+                    if name in SKIP_DIR_NAMES or name.startswith("."):
+                        continue
+                    if len(raw_entries) < per_dir_cap or (
+                        is_root and (name in priority_rank or name in secondary_rank)
+                    ):
+                        raw_entries.append(entry)
+                    elif not is_root:
+                        break
+            raw_entries.sort(key=lambda e: e.name.lower())
         except OSError:
             continue
 
@@ -1648,9 +1676,15 @@ def collect_workspace_inventory(
                                 if rank is not None:
                                     root_priority_children.append((rank, child_dir))
                                 else:
-                                    root_other_children.append((entry_name.lower(), child_dir))
-                            elif is_priority:
+                                    sec_rank = secondary_rank.get(entry_name)
+                                    if sec_rank is not None:
+                                        root_secondary_children.append((sec_rank, child_dir))
+                                    else:
+                                        root_other_children.append((entry_name.lower(), child_dir))
+                            elif queue_tier == "priority":
                                 priority_dirs.append((child_dir, depth + 1))
+                            elif queue_tier == "secondary":
+                                secondary_dirs.append((child_dir, depth + 1))
                             else:
                                 other_dirs.append((child_dir, depth + 1))
                         # List non-root project subdirectories explicitly so H1 sees
@@ -1682,6 +1716,8 @@ def collect_workspace_inventory(
         if is_root:
             for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
                 priority_dirs.append((child_dir, 1))
+            for _, child_dir in sorted(root_secondary_children, key=lambda item: item[0]):
+                secondary_dirs.append((child_dir, 1))
             for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
                 other_dirs.append((child_dir, 1))
 
