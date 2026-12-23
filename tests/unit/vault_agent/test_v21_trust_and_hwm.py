@@ -523,3 +523,53 @@ def test_transfer_verifier_refuses_a_bridge_pin_equal_to_either_root(
                 auth.make_bootstrap(valid_until=int(time.time()) + 3600, include_beacon=False),
                 config_dir,
             )
+
+
+def test_release_root_pks_are_distinct_valid_points() -> None:
+    from local_operator.vault_agent import crypto
+
+    assert trust.RELEASE_ROOT_PKS
+    for pk in trust.RELEASE_ROOT_PKS:
+        assert len(pk) == 32
+        assert crypto.validate_ed25519_public_key(pk) == pk
+    assert len(set(trust.RELEASE_ROOT_PKS)) == len(trust.RELEASE_ROOT_PKS)
+
+
+def test_wrong_purpose_alg_and_signer_are_refused_under_two_keys() -> None:
+    one, two = FixtureAuthority(), FixtureAuthority(root_seed=secrets.token_bytes(32))
+    anchor = trust.TrustAnchor(root_pks=(one.root_pk, two.root_pk))
+    bundle = two.make_bootstrap()
+    krl = anchor.verify_krl(bundle["krl"], now=NOW)
+    good = bundle["certs"][0]
+    assert good["purpose"] == "enrol-beacon"
+
+    with pytest.raises(trust.TrustError) as wrong_purpose:
+        anchor.verify_cert(good, krl=krl, expected_purpose="resolve-op", now=NOW)
+    assert wrong_purpose.value.code == "trust_invalid_object"
+
+    bad_alg = one.make_cert(
+        purpose="enrol-beacon",
+        kid="kid_beacon_01",
+        alg="p256-hpke",
+        pk_bytes=two.share_pk_sec1,
+        valid_until=NOW + 3600,
+    )
+    with pytest.raises(trust.TrustError) as wrong_alg:
+        anchor.verify_cert(bad_alg, krl=krl, now=NOW)
+    assert wrong_alg.value.code == "trust_invalid_object"
+
+    forged = one.make_bootstrap()["certs"][0]
+    body_hash = wire.cert_body_hash(
+        purpose=forged["purpose"],
+        kid=forged["kid"],
+        alg=forged["alg"],
+        pk_bytes=crypto.b64url_decode_strict(forged["pk"]),
+        not_before=forged["not_before"],
+        valid_until=forged["valid_until"],
+        generation=forged["generation"],
+        serial=forged["serial"],
+    )
+    forged["sig"] = keys.sign_proof(one.share_op_seed, wire.cert_sig_message(body_hash))
+    with pytest.raises(trust.TrustError) as wrong_signer:
+        anchor.verify_cert(forged, krl=krl, now=NOW)
+    assert wrong_signer.value.code == "trust_invalid_signature"
