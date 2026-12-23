@@ -74,6 +74,9 @@ MAX_CHECK_PACK_BYTES = 384 * 1024 * 1024
 MAX_CHECK_PEAK_BYTES = 2 * MAX_CHECK_PACK_BYTES + 64 * 1024 * 1024
 #: Pack and compression overhead between the uploaded bytes and the completed pack.
 _PACK_SLACK = 1024 * 1024
+#: Per-object framing (header and zlib framing) when a thin base is appended; measured at
+#: 8.47 B/object for 8 B bases, with margin for the largest object header.
+_BASE_FRAMING_BYTES = 32
 _BASE_BATCH = 65536
 
 #: Refused whether or not the forge protects them: these usually deploy.
@@ -126,7 +129,7 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
         if not updates:
             return {"updates": [], "remote": []}  # a retry of a push that did arrive
         # In the job's folder: gone with the job, however the job ends.
-        _unpack(git, ctx.job.dir / "quarantine", pack, len(next(iter(updates.values()))) // 2)
+        _unpack(git, ctx.job.dir / "quarantine", pack)
         bot = facts_mod.identity(worker, root)
         _check_history(git, updates, tips)
         _check_authors(git, updates, bot)
@@ -218,11 +221,12 @@ def _check_protected(updates: dict[str, str], repo: RepoFacts) -> None:
 
 
 def _thin_base_bytes(git: OwnerGit, bases: frozenset[str], *, stop_over: int) -> int:
-    """Uncompressed bytes of the mirror objects a thin pack names as bases.
+    """Bytes the mirror objects a thin pack names as bases add when copied into the pack.
 
-    Missing names are not counted: they are either already in the upload (the complete pack
-    carries them) or ``index-pack`` refuses the pack itself. Stops once over ``stop_over``,
-    since only the comparison with the budget remains.
+    Each base counts its uncompressed size and its per-object pack/zlib framing. Missing
+    names are not counted: they are either already in the upload (the complete pack carries
+    them) or ``index-pack`` refuses the pack itself. Stops once over ``stop_over``, since
+    only the comparison with the budget remains.
     """
     total = 0
     ordered = sorted(bases)
@@ -237,10 +241,16 @@ def _thin_base_bytes(git: OwnerGit, bases: frozenset[str], *, stop_over: int) ->
         for line in done.stdout.splitlines():
             text = line.strip()
             if text.isdigit():
-                total += int(text)
+                total += int(text) + _BASE_FRAMING_BYTES
         if total > stop_over:
             return total
     return total
+
+
+def _object_id_bytes(git: OwnerGit) -> int:
+    """The mirror's object id width (sha1=20, sha256=32), never the borrower's update sha."""
+    fmt = git.lines("rev-parse", "--show-object-format")
+    return 32 if fmt and fmt[0].strip() == "sha256" else 20
 
 
 def _check_quarantine(quarantine: Path) -> None:
@@ -266,12 +276,12 @@ def _check_quarantine(quarantine: Path) -> None:
         )
 
 
-def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -> None:
+def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None) -> None:
     (quarantine / "pack").mkdir(mode=0o700, parents=True)
     if pack is None:
         git.quarantine = quarantine
         return
-    info = packscan.check_pack(pack, git.job.check, id_bytes=id_bytes)
+    info = packscan.check_pack(pack, git.job.check, id_bytes=_object_id_bytes(git))
     uploaded = pack.stat().st_size
     budget = MAX_CHECK_PACK_BYTES - _PACK_SLACK - uploaded
     if budget < 0:

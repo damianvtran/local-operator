@@ -446,6 +446,32 @@ def test_finished_downloads_are_bounded(jobs: ForgeJobs, monkeypatch: pytest.Mon
         Rig.until(lambda job=job: jobs.poll(job, DEVICE)["state"] == "done")
 
 
+def test_a_retried_final_chunk_returns_the_same_bytes_after_eof(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"x" * (1024 * 1024)
+    monkeypatch.setattr(jobs_mod, "MAX_HELD_DOWNLOAD_BYTES", len(payload))
+    job = _serving(jobs, payload)
+    offset = 0
+    while True:
+        part = jobs.chunk_get(job, DEVICE, offset, jobs_mod.SYNC_CHUNK_BYTES)
+        data = base64.b64decode(part["data"])
+        assert data == payload[offset : offset + len(data)]
+        if part["eof"]:
+            final, final_offset = part, offset
+            break
+        offset += len(data)
+    assert final_offset + len(data) == len(payload)
+    assert not (jobs.jobs_dir / job / "out").exists()
+    assert jobs._jobs[job]._download_size == 0
+
+    retry = jobs.chunk_get(job, DEVICE, final_offset, jobs_mod.SYNC_CHUNK_BYTES)
+    assert retry == final
+    # The final chunk's bytes are released, so another full-size download fits the same cap.
+    second = _serving(jobs, payload)
+    assert jobs.poll(second, DEVICE)["state"] == "done"
+
+
 def test_held_downloads_stay_under_the_per_device_byte_cap(
     jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
 ) -> None:

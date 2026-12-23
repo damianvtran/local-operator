@@ -1351,7 +1351,9 @@ objects. A push with a delta chain deeper than 100 objects is refused. A push ch
 most 384 MiB for the uploaded pack plus the server-side objects a thin pack names as bases;
 each file it writes is capped at 384 MiB (roughly 832 MiB peak including the temporary pack and
 index). A device may hold at most 512 MiB of finished fetch downloads at once; one larger
-download is held only when nothing else is held, and waiting downloads keep no pack on disk.
+download is held only when nothing else is held, and waiting downloads keep no pack on disk
+while waiting. Building a download can still use a pack per worker thread, up to two more
+in-flight packs per worker per device beyond that 512 MiB finished cap.
 
 ## What a remote node can and cannot inherit
 

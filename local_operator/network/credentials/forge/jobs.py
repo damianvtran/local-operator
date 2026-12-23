@@ -131,6 +131,8 @@ class ForgeJob:
         self._download: Path | None = None
         self._download_size = 0
         self._download_released = False
+        #: The last chunk, kept after EOF so a retried final chunk gets the same bytes.
+        self._download_tail: tuple[int, int, bytes] | None = None
         self._setup_done = False
         self._pending: tuple[dict[str, Any] | None, ForgeRefusal | None] | None = None
         self._files = 0
@@ -296,6 +298,7 @@ class ForgeJob:
         size = path.stat().st_size
         self._download = path
         self._download_size = size
+        self._download_tail = None
         return size
 
     # -- for the table -------------------------------------------------------
@@ -458,6 +461,7 @@ class ForgeJob:
             self._download = None
             self._download_size = 0
             self._download_released = True
+            self._download_tail = None
             shutil.rmtree(self._dir, ignore_errors=True)
 
 
@@ -590,6 +594,16 @@ class ForgeJobs:
         path = job._download
         if job.state != "done" or path is None or job._killed is not None:
             raise ForgeRefusal("forge_error", "this operation has nothing to download")
+        if job._download_released:
+            tail = job._download_tail
+            if tail is None or offset != tail[0] or min(limit, SYNC_CHUNK_BYTES) < len(tail[2]):
+                raise ForgeRefusal("forge_error", "this operation has nothing to download")
+            return {
+                "data": base64.b64encode(tail[2]).decode("ascii"),
+                "offset": offset,
+                "size": tail[1],
+                "eof": True,
+            }
         try:
             with open(path, "rb") as handle:
                 size = os.fstat(handle.fileno()).st_size
@@ -603,6 +617,7 @@ class ForgeJobs:
                 with job._cond:
                     job._download_released = True
                     job._download_size = 0
+                    job._download_tail = (offset, size, data)
                 self._cond.notify_all()
             # The whole file has been read: free its disk now rather than waiting for a sweep.
             with contextlib.suppress(OSError):
