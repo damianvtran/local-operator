@@ -3344,17 +3344,36 @@ def test_durable_projection_carries_the_stopped_session_s_asks_from_the_index(
         asks=[ask("lapsed-1", "timed_out"), ask("gone-1", "dismissed")],
     )
 
+    from local_operator.operator import trust
+
+    # The operator key this computer would load, never the one really installed here.
+    presence: dict[str, bool | None] = {"value": True}
+
+    def anchor(uid: Any = None) -> trust.AnchorLoad:
+        if presence["value"] is None:
+            raise IsADirectoryError("synthetic")
+        key = trust.OperatorAnchor(
+            key_id="k", spki=b"\x04" + b"\x01" * 64, backend="x", presence=presence["value"]
+        )
+        return trust.AnchorLoad(
+            anchor=key, path=tmp_path, root_owned=True, reason="synthetic", exists=True
+        )
+
+    monkeypatch.setattr(trust, "load_anchor", anchor)
     projection = _durable_projection("stopped-session")
     assert projection is not None
     asks = projection.asks or []
     assert [row.ask_id for row in asks] == ["lapsed-1"]
     assert asks[0].status == "timed_out"
     assert projection.asks_open == 0
-    # Said before the person answers: no runtime is up to mint the challenge.
-    assert projection.to_json()["ask_proof"] == {
-        "counts": False,
-        "reason": "session_not_running",
-    }
+    # Said before the person answers, from the key itself: being stopped is no obstacle,
+    # because asking for the challenge wakes the session.
+    assert projection.to_json()["ask_proof"] == {"counts": True, "reason": "ok"}
+    for value, reason in ((False, "operator_key_file_only"), (None, "no_operator_key")):
+        presence["value"] = value
+        again = _durable_projection("stopped-session")
+        assert again is not None
+        assert again.to_json()["ask_proof"] == {"counts": False, "reason": reason}
 
 
 @pytest.mark.parametrize("include_ordinary", [False, True])

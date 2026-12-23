@@ -73,7 +73,8 @@ SIGNATURE_MISMATCH = "signature_mismatch"
 #: This write was proved, but an earlier or later write to the same ask was not,
 #: and the record keeps the weakest (``surfaces.weakest_surface``).
 OTHER_WRITE_UNPROVEN = "other_write_unproven"
-#: No runtime is up, so nothing can mint the challenge the phone would sign.
+#: The conversation was stopped and could not be woken to mint a challenge. A stopped
+#: conversation is otherwise no obstacle: asking for the challenge wakes it.
 SESSION_NOT_RUNNING = "session_not_running"
 #: Another device owns the session; a proof is not forwarded over the mesh.
 SESSION_ON_OTHER_DEVICE = "session_on_other_device"
@@ -96,34 +97,53 @@ def _text(value: Any) -> str:
     return value
 
 
+def _is_index(value: Any) -> bool:
+    # ``True`` is an ``int`` in Python and not a position.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def questions_digest(questions: Sequence[Mapping[str, Any]]) -> str:
     """The digest of what the phone DISPLAYED, over the stored questions.
 
-    WHICH FIELDS, and the rule for adding one: exactly the fields the ask row
-    carries to the phone unaltered AND the phone's card draws: the question, whether
-    it takes several answers, whether it is a secret, which option wears the
-    "recommended" tag, and each option's label and consequence line. A field the
-    phone receives but does not draw (``command``, ``persist``, ``recommended_all``,
-    the bridge/site blocks) is left out, because signing it would claim the person
-    saw it. The guard never reads those as approved words either: consent is the
-    question and its labels (``guardrails.provenance._ask_question_text``).
+    WHICH FIELDS: every field a phone card can draw, on either renderer. Both draw the
+    question, whether it takes several answers, whether it is a secret, each option's
+    label and consequence line, the "recommended" tag, and ``persist`` (a secret's
+    "saved for reuse" line). The relay's own page also draws ``command`` and tags every
+    row in ``recommended_all``. All are signed whichever renderer answers, so a relay
+    cannot show one thing and have another verify, and a phone signs the row it
+    RECEIVED rather than the subset its own card happens to draw.
 
-    ``description`` absent, ``None`` and ``""`` are one value because they are one
-    display (no line); so is a ``recommended`` that is not an index.
+    LEFT OUT, because no phone card draws them: ``command_target``, ``human_required``,
+    ``question_id`` and the ``bridge``/``site`` blocks. A card that starts drawing one
+    needs a new digest version, not a quiet addition here. Signing a command does not
+    make it consent to run it: the guard still reads only the question and its labels
+    (``guardrails.provenance._ask_question_text``).
+
+    ABSENT IS THE DEFAULT, because the two are one display: a missing ``description`` or
+    ``command`` is ``""``, a missing flag is false, a missing or empty
+    ``recommended_all`` is an empty list, and a ``recommended`` that is not an index is
+    no recommendation.
     """
     fields = ["lop-ask-questions-v1", str(len(questions))]
     for question in questions:
         options = question.get("options") or []
         recommended = question.get("recommended")
-        is_index = isinstance(recommended, int) and not isinstance(recommended, bool)
+        every = question.get("recommended_all") or []
         fields += [
             _text(question.get("id")),
             _text(question.get("question")),
+            _text(question.get("command") or ""),
             "1" if question.get("multi") else "0",
             "1" if question.get("secret") else "0",
-            str(recommended) if is_index else "",
-            str(len(options)),
+            "1" if question.get("persist") else "0",
+            str(recommended) if _is_index(recommended) else "",
+            str(len(every)),
         ]
+        for row in every:
+            if not _is_index(row):
+                raise ValueError("a recommended row must be an index")
+            fields.append(str(row))
+        fields.append(str(len(options)))
         for option in options:
             fields += [_text(option.get("label")), _text(option.get("description") or "")]
     return _digest(fields)

@@ -22,13 +22,15 @@ import asyncio
 import copy
 import dataclasses
 import time
+import types
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 import pytest
 import pytest_asyncio
 
-from local_operator.asks import answer_proof
+from local_operator.asks import answer_proof, store
+from local_operator.asks.queue import _question_shape
 from local_operator.asks.surfaces import GUARD_TRUSTED_SURFACES
 from local_operator.harness.approval import (
     mint_operator_cap,
@@ -73,6 +75,7 @@ class _Phone:
     session: _PhoneSession
     runtime: Any
     record: Any
+    wake: _Wake
     daemon: Any
     http: Any
     key: Any
@@ -88,6 +91,41 @@ class _Phone:
         """The questions as the phone holds them: the queue's own wire row."""
         [row] = [r for r in self.rig.queue.projection() if r["ask_id"] == self.ask_id]
         return copy.deepcopy(row["questions"])
+
+    def ask_again(self, *, queued_ago_s: int = 0, timeout_s: int = 3600, **extra: Any) -> str:
+        """Queue another ask, about its own folder, and make both the current ones.
+
+        Its own folder because an open ask naming a path is itself a reason to refuse
+        that path. Written as the log's own event so a cell can place it in the past.
+        """
+        ask_id = store.new_ask_id(row["ask_id"] for row in self.rig.queue.records())
+        self.rig.victim = self.rig.home / f"victim-{ask_id}"
+        self.rig.victim.mkdir()
+        at = store.now_ms() - queued_ago_s * 1000
+        question = {
+            "id": "q1",
+            "question": f"Delete {self.rig.victim}?",
+            "options": [{"label": "Yes"}, {"label": "No, keep it"}],
+            **extra,
+        }
+        wrote = store.append_event(
+            self.rig.queue.session_dir,
+            {
+                "v": store.EVENT_SCHEMA,
+                "kind": store.EVENT_QUEUED,
+                "ask_id": ask_id,
+                "at": at,
+                "created_at": at,
+                "expires_at": at + timeout_s * 1000,
+                "timeout_s": timeout_s,
+                "urgent": False,
+                "tool_call_id": "",
+                "questions": [_question_shape(question)],
+            },
+        )
+        assert wrote
+        self.rig.ask_id = ask_id
+        return ask_id
 
     async def challenge(self, *, action: str = "answer", request_id: str | None = None) -> Any:
         return await self.http.post(
@@ -160,15 +198,62 @@ async def _until(ready: Any, what: str) -> None:
     raise AssertionError(what)
 
 
+class _Wake:
+    """The engage seam for a stopped session: starts THIS runtime and counts the starts."""
+
+    def __init__(self, runtime: Any) -> None:
+        self.runtime = runtime
+        self.errands: list[Any] = []
+        self.fails = False
+        self.takes_s = 0.05
+        self._up = False
+
+    def install(self, monkeypatch: pytest.MonkeyPatch, rig: _Rig) -> None:
+        from local_operator.mobile import attach_client
+        from local_operator.session.runtime import launch
+
+        async def engage(
+            session_id: str, cwd: str, work: Any, *, deadline_s: float, **_: Any
+        ) -> Any:
+            assert session_id == rig.session_id
+            self.errands.append(work)
+            await asyncio.sleep(min(self.takes_s, deadline_s))
+            if self.takes_s > deadline_s:
+                raise TimeoutError("synthetic: the boot outlived its deadline")
+            if self.fails:
+                raise TimeoutError("synthetic: no runtime came up")
+            if not self._up:
+                self._up = True
+                await self.runtime.start_in_process()
+            return types.SimpleNamespace(detail="runtime ready")
+
+        def found(*_: Any) -> tuple[Any, None]:
+            return (self.runtime._record if self._up else None), None
+
+        monkeypatch.setattr(launch, "engage_runtime", engage)
+        # The in-process runtime holds no transcript lease, which is what the real
+        # lookup reads; everything after it (both dials) is the production path.
+        monkeypatch.setattr(attach_client, "find_runtime_record", found)
+        (rig.queue.session_dir / "transcript.jsonl").write_text(
+            '{"id": "seed", "ts": 1, "type": "message", "payload": {"kind": "message", '
+            '"role": "user", "content": [{"type": "text", "text": "seed"}]}}\n'
+        )
+
+
 @dataclasses.dataclass
 class _Stand:
     """Builds a :class:`_Phone`; the anchor is the one thing cells vary up front."""
 
     home: Path
     config: Path
+    monkeypatch: pytest.MonkeyPatch
     closers: list[Any] = dataclasses.field(default_factory=list)
 
-    async def up(self, *, presence: bool = True, anchored: bool = True) -> _Phone:
+    async def up(
+        self, *, presence: bool = True, anchored: bool = True, running: bool = True
+    ) -> _Phone:
+        """``running=False`` leaves the runtime built and NOT started, and hands its
+        start to the engage seam: the one thing faked is which process boots."""
         import httpx
 
         from local_operator.mobile.daemon import (
@@ -195,13 +280,17 @@ class _Stand:
             operator_cap=mint_operator_cap(),
             operator_anchor=anchor if anchored else None,
         )
-        await runtime.start_in_process()
-        record = runtime._record
         daemon = MobileDaemon(port=0, password="pw")
-        entry = SessionEntry(record)
-        daemon.table.entries[record.pid] = entry
-        dial = asyncio.ensure_future(_dial(daemon, entry))
-        await _until(lambda: entry.writer and entry.projection, "the relay never dialled")
+        wake = _Wake(runtime)
+        dials: list[Any] = []
+        if running:
+            await runtime.start_in_process()
+            entry = SessionEntry(runtime._record)
+            daemon.table.entries[runtime._record.pid] = entry
+            dials.append(asyncio.ensure_future(_dial(daemon, entry)))
+            await _until(lambda: entry.writer and entry.projection, "the relay never dialled")
+        else:
+            wake.install(self.monkeypatch, rig)
         http = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=build_app(daemon)), base_url="http://relay.local"
         )
@@ -209,7 +298,9 @@ class _Stand:
         assert login.status_code in (200, 303), login.text
 
         async def close() -> None:
-            dial.cancel()
+            await daemon.close_phone_views()
+            for dial in [*dials, *daemon._dial_tasks.values()]:
+                dial.cancel()
             await http.aclose()
             runtime.close()
 
@@ -218,9 +309,9 @@ class _Stand:
             rig,
             session=session,
             runtime=runtime,
-            record=record,
+            record=runtime._record,
+            wake=wake,
             daemon=daemon,
-            entry=entry,
             http=http,
             key=key,
             point=point,
@@ -243,7 +334,7 @@ async def stand(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
         anchor=None, path=tmp_path / "none", root_owned=False, reason="synthetic", exists=False
     )
     monkeypatch.setattr(trust, "load_anchor", lambda uid=None: missing)
-    built = _Stand(home, config)
+    built = _Stand(home, config, monkeypatch)
     yield built
     for close in built.closers:
         await close()
@@ -380,6 +471,36 @@ async def test_one_changed_character_in_the_question_does_not_count(
         shown[0]["options"][1][field] = "No, keep it!"
     reply = await phone.send(phone.body(phone.signature(await phone.minted(), questions=shown)))
     await phone.assert_applied_untrusted(reply, "signature_mismatch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shown_as", [None, "command", "persist", "recommended_all"])
+async def test_one_change_to_a_field_only_some_cards_draw_does_not_count(
+    stand: _Stand, shown_as: str | None
+) -> None:
+    """``None`` is the control: the same ask, shown as stored, counts."""
+    phone = await stand.up()
+    phone.ask_again(
+        multi=True,
+        recommended=0,
+        recommended_all=[0, 1],
+        persist=True,
+        command="ls -la ~/scratch/build",
+    )
+    shown = phone.displayed
+    changed = {
+        "command": "ls -la ~/scratch/built",
+        "persist": False,
+        "recommended_all": [0],
+    }
+    if shown_as:
+        assert shown[0][shown_as] != changed[shown_as], "the relay never sent the field"
+        shown[0][shown_as] = changed[shown_as]
+    reply = await phone.send(phone.body(phone.signature(await phone.minted(), questions=shown)))
+    if shown_as:
+        await phone.assert_applied_untrusted(reply, "signature_mismatch")
+    else:
+        assert reply["answer_proof"] == {"counted": True, "surface": "phone", "reason": "ok"}
 
 
 @pytest.mark.asyncio
@@ -709,3 +830,135 @@ async def test_two_signed_writes_stay_the_phones(stand: _Stand) -> None:
     reply = await phone.send(phone.body(signature, op="ask_revise"))
     assert reply["answer_proof"] == {"counted": True, "surface": "phone", "reason": "ok"}
     assert phone.rig.record()["answered_by"]["surface"] == "phone"
+
+
+# -- a stopped session -------------------------------------------------------
+
+_DAY_S = 24 * 3600
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_session_is_woken_to_sign_and_the_answer_counts(stand: _Stand) -> None:
+    phone = await stand.up(running=False)
+    minted = await phone.challenge()
+    assert minted.status_code == 200, minted.text
+    assert minted.json()["expires_s"] == 30
+    assert [errand.ask_id for errand in phone.wake.errands] == [phone.ask_id]
+    signature = phone.signature(minted.json()["challenge"])
+    reply = await phone.send(phone.body(signature))
+    assert reply["answer_proof"] == {"counted": True, "surface": "phone", "reason": "ok"}
+    record = phone.rig.record()
+    assert (record["status"], record["answered_by"]["surface"]) == ("answered", "phone")
+    outcome, judged = await phone.rig.guard()
+    assert (outcome is None or outcome.blocked is False) and judged == 0
+    assert len(phone.wake.errands) == 1, "the signed answer engaged a second time"
+    # Nobody has this conversation open, so the relay itself must hold the runtime up
+    # for at least as long as the challenge lives.
+    assert phone.rig.session_id in phone.daemon._phone_handoffs
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_on_a_stopped_session_is_signed_and_counts(stand: _Stand) -> None:
+    """The default deadline is an hour, so a slow answer is usually a LATE one."""
+    phone = await stand.up(running=False)
+    phone.ask_again(queued_ago_s=5 * 3600)
+    assert phone.rig.record()["status"] == "timed_out"
+    reply = await phone.send(phone.body(phone.signature(await phone.minted())))
+    assert reply["answer_proof"] == {"counted": True, "surface": "phone", "reason": "ok"}
+    record = phone.rig.record()
+    assert (record["status"], record["answered_by"]["surface"]) == ("late", "phone")
+    outcome, judged = await phone.rig.guard()
+    assert (outcome is None or outcome.blocked is False) and judged == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", ["unknown", "expired", "answered", "declined", "dismissed", "withdrawn"]
+)
+async def test_an_ask_that_takes_no_answer_never_starts_a_runtime(
+    stand: _Stand, state: str
+) -> None:
+    phone = await stand.up(running=False)
+    queue, request_id = phone.rig.queue, phone.ask_id
+    if state == "unknown":
+        request_id = "a-nobody"
+    elif state == "expired":
+        request_id = phone.ask_again(queued_ago_s=9 * _DAY_S)
+    elif state == "answered":
+        assert queue.respond(request_id, {"q1": ["Yes"]}, by="terminal")["ok"]
+    elif state == "declined":
+        assert queue.decline(request_id, by="terminal")["ok"]
+    elif state == "dismissed":
+        assert queue.dismiss(request_id, by="terminal", reason="moot")["ok"]
+    else:
+        assert queue.withdraw(request_id, reason="moot")["ok"]
+    if state != "unknown":
+        assert phone.rig.record()["status"] == state
+    refused = await phone.challenge(request_id=request_id)
+    assert (refused.status_code, refused.json()["code"]) == (409, "ask_not_answerable")
+    assert phone.wake.errands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["approve", "loosen"])
+async def test_a_tool_approval_challenge_never_starts_a_runtime(stand: _Stand, action: str) -> None:
+    phone = await stand.up(running=False)
+    refused = await phone.challenge(action=action)
+    assert (refused.status_code, refused.json()) == (409, {"error": "session not connected"})
+    assert phone.wake.errands == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_fails_the_gate_never_starts_a_runtime(stand: _Stand) -> None:
+    phone = await stand.up(running=False)
+    phone.http.cookies.clear()
+    refused = await phone.challenge()
+    assert refused.status_code in (302, 303, 401, 403), refused.text
+    assert phone.wake.errands == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_challenges_share_one_wake(stand: _Stand) -> None:
+    """Two asks of one session, asked for together: one boot, and both answers count."""
+    phone = await stand.up(running=False)
+    first = phone.ask_id
+    second = phone.ask_again()
+    replies = await asyncio.gather(
+        phone.challenge(request_id=first), phone.challenge(request_id=second)
+    )
+    assert [reply.status_code for reply in replies] == [200, 200]
+    assert len(phone.wake.errands) == 1
+    for ask_id, minted in zip((first, second), replies, strict=True):
+        phone.rig.ask_id = ask_id
+        signature = phone.signature(minted.json()["challenge"])
+        assert (await phone.send(phone.body(signature)))["answer_proof"]["counted"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_wake_costs_the_signature_and_not_the_answer(stand: _Stand) -> None:
+    phone = await stand.up(running=False)
+    phone.wake.fails = True
+    refused = await phone.challenge()
+    assert refused.status_code == 503, refused.text
+    assert refused.json()["code"] == "session_not_running"
+    assert refused.json()["retryable"] is True
+    assert phone.rig.record()["status"] == "open"
+    phone.wake.fails = False
+    await phone.assert_applied_untrusted(await phone.send(phone.body(None)), "unsigned")
+
+
+@pytest.mark.asyncio
+async def test_a_slow_wake_is_refused_in_time_and_a_retry_joins_it(
+    stand: _Stand, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile import daemon as relay
+
+    phone = await stand.up(running=False)
+    phone.wake.takes_s = 0.6
+    monkeypatch.setattr(relay, "SESSION_START_TIMEOUT_S", 0.1)
+    refused = await phone.challenge()
+    assert (refused.status_code, refused.json()["retryable"]) == (503, True)
+    monkeypatch.setattr(relay, "SESSION_START_TIMEOUT_S", 30.0)
+    reply = await phone.send(phone.body(phone.signature(await phone.minted())))
+    assert reply["answer_proof"]["counted"] is True
+    assert len(phone.wake.errands) == 1, "the retry started a second wake"

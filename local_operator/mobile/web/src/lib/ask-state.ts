@@ -10,9 +10,10 @@
  * it now so the two surfaces cannot fork the table before then.
  *
  * WHO ANSWERED. The runtime stamps `answered_by.surface` with `desktop`,
- * `terminal`/`tui`, or `remote` — the last for EVERY phone and relay-page answer —
- * so "another phone" and "the web" are not distinguishable from the wire; a
- * client knows only whether IT sent the answer (`answeredHere`).
+ * `terminal`/`tui`, `phone`, or `remote`. `phone` is an answer a paired phone SIGNED
+ * (docs/mobile.md, "Signed ask answers"). `remote` is every other phone and relay-page
+ * answer, so for those "another phone" and "the web" are not distinguishable from the
+ * wire; a client knows only whether IT sent the answer (`answeredHere`).
  */
 
 export type AskStateIcon =
@@ -32,6 +33,7 @@ export type AskStateKey =
 	| "answered"
 	| "answered_desktop"
 	| "answered_terminal"
+	| "answered_phone"
 	| "answered_remote"
 	| "late"
 	| "declined"
@@ -72,6 +74,8 @@ const elsewhere = (surface: unknown): AskStateKey | null => {
 		case "terminal":
 		case "tui":
 			return "answered_terminal";
+		case "phone":
+			return "answered_phone";
 		case "remote":
 			return "answered_remote";
 		default:

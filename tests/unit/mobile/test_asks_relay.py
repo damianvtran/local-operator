@@ -706,13 +706,12 @@ def test_an_answer_to_a_stopped_session_engages_it(monkeypatch, op, body, answer
     reply = _client().post(f"/api/sessions/{SESSION_A}/command", json={"op": op, **body})
 
     assert reply.status_code == 200, reply.text
-    # A stopped session cannot have minted the challenge a signature needs, so the
-    # reply says this answer does not authorise anything and why (docs/mobile.md,
-    # "Signed ask answers"). This fake's ack names no surface.
+    # Sent without a signature, so the reply says it does not authorise anything
+    # (docs/mobile.md, "Signed ask answers"). This fake's ack names no surface.
     assert reply.json() == {
         "ok": True,
         "detail": answered_with,
-        "answer_proof": {"counted": False, "surface": "", "reason": "session_not_running"},
+        "answer_proof": {"counted": False, "surface": "", "reason": "unsigned"},
     }
     # The errand is the ASK errand, carrying the id for the log line, and the
     # session engaged is the one the phone answered against.

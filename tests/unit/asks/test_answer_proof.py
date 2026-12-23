@@ -74,6 +74,31 @@ _UNICODE = {
     "recommended": None,
 }
 
+#: The fields only some cards draw. Each is signed whichever card answers.
+_COMMAND = {**_ONE, "command": "rm -rf ~/scratch/build && ls -la"}
+_SECRET = {
+    "id": "token",
+    "question": "Paste the deploy token",
+    "options": [],
+    "secret": True,
+    "persist": True,
+}
+_RECOMMENDED_SET = {**_MULTI, "recommended": 0, "recommended_all": [0, 1]}
+#: One question with every optional field missing, and the same one with each spelled
+#: out at its default. They look the same on a card, so they must sign the same.
+_ABSENT = {"id": "q1", "question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}
+_DEFAULTS = {
+    "id": "q1",
+    "question": "Ship it?",
+    "options": [{"label": "Yes", "description": ""}, {"label": "No", "description": None}],
+    "command": "",
+    "multi": False,
+    "secret": False,
+    "persist": False,
+    "recommended": None,
+    "recommended_all": [],
+}
+
 #: ``(name, act, questions, answers, images)``.
 _CASES: list[tuple[str, str, list[dict[str, Any]], Any, Any]] = [
     ("single_choice_recommended", "respond", [_ONE], {"q1": ["Yes, delete it"]}, None),
@@ -98,6 +123,11 @@ _CASES: list[tuple[str, str, list[dict[str, Any]], Any, Any]] = [
     ),
     ("revise", "revise", [_ONE], {"q1": ["No, keep it"]}, None),
     ("decline", "decline", [_ONE, _MULTI], None, None),
+    ("command", "respond", [_COMMAND], {"q1": ["Yes, delete it"]}, None),
+    ("persisted_secret", "respond", [_SECRET], {"token": ["synthetic-value"]}, None),
+    ("recommended_all", "respond", [_RECOMMENDED_SET], {"q2": ["app.log", "db.log"]}, None),
+    ("optional_fields_absent", "respond", [_ABSENT], {"q1": ["Yes"]}, None),
+    ("optional_fields_at_default", "respond", [_DEFAULTS], {"q1": ["Yes"]}, None),
 ]
 
 _SESSION, _ASK = "session-0001", "a-7f3c"
@@ -123,8 +153,10 @@ def _independent(case: dict[str, Any]) -> dict[str, str]:
     shown = ["lop-ask-questions-v1", str(len(questions))]
     for q in questions:
         pick = q.get("recommended")
-        shown += [q["id"], q["question"], "1" if q.get("multi") else "0"]
-        shown += ["1" if q.get("secret") else "0", "" if pick is None else str(pick)]
+        every = q.get("recommended_all") or []
+        shown += [q["id"], q["question"], q.get("command") or ""]
+        shown += ["1" if q.get(flag) else "0" for flag in ("multi", "secret", "persist")]
+        shown += ["" if pick is None else str(pick), str(len(every)), *map(str, every)]
         shown.append(str(len(q["options"])))
         for option in q["options"]:
             shown += [option["label"], option.get("description") or ""]
@@ -250,6 +282,11 @@ def test_every_bound_field_moves_the_message() -> None:
         "recommended": edited(lambda q: q[0].update(recommended=1)),
         "option order": edited(lambda q: q[0]["options"].reverse()),
         "multi": edited(lambda q: q[0].update(multi=True)),
+        "persist": edited(lambda q: q[1].update(persist=True)),
+        "command": edited(lambda q: q[0].update(command="rm -rf ~/scratch/build")),
+        "command changed": edited(lambda q: q[0].update(command="rm -rf ~/scratch/built")),
+        "recommended set": edited(lambda q: q[0].update(recommended_all=[0, 1])),
+        "recommended set changed": edited(lambda q: q[0].update(recommended_all=[0])),
         "secret": edited(lambda q: q[1].update(secret=True)),
     }
     for image_field, value in (("question_id", "notes"), ("mime_type", "image/png")):
@@ -257,6 +294,19 @@ def test_every_bound_field_moves_the_message() -> None:
         images[1][image_field] = value
         moved[f"image {image_field}"] = _message(case, images=images)
     assert len({base, *moved.values()}) == len(moved) + 1, sorted(moved)
+
+
+def test_a_missing_optional_field_signs_as_its_default() -> None:
+    """They are one display. A store that starts writing a default must not break phones."""
+    assert answer_proof.questions_digest([_ABSENT]) == answer_proof.questions_digest([_DEFAULTS])
+    vectors = {row["name"]: row["expected"]["questions_sha256"] for row in _golden()["vectors"]}
+    assert vectors["optional_fields_absent"] == vectors["optional_fields_at_default"]
+
+
+@pytest.mark.parametrize("rows", [["0"], [True], [None], [0.5]])
+def test_a_recommended_row_that_is_not_an_index_is_refused(rows: Any) -> None:
+    with pytest.raises(ValueError):
+        answer_proof.questions_digest([{**_ONE, "recommended_all": rows}])
 
 
 @pytest.mark.parametrize(
