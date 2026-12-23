@@ -87,6 +87,7 @@ async def test_rows_after_a_published_index_never_build_one(tmp_path, monkeypatc
         assert built == []
         assert (str(tmp_path), SID) not in ti._RESIDENT
     index = real_refresh(tmp_path, SID)
+    assert index is not None
     numbered = {row["id"]: row["journal_seq"] for frame in frames for row in frame["rows"]}
     assert numbered == {entry.id: index.journal_rows[entry.id] for entry in sent}
     assert {frame["journal_generation"] for frame in frames} == {index.journal_generation}
@@ -318,9 +319,11 @@ def test_only_a_viewer_that_receives_order_events_counts():
         return SimpleNamespace(**{**fields, **changes})
 
     server = object.__new__(RuntimeServer)
-    server._clients = {}
-    assert not server._has_order_viewers()
-    server._clients = {1: client(kind="control"), 2: client(journal_order=False)}
-    assert not server._has_order_viewers()
-    server._clients[3] = client()
-    assert server._has_order_viewers()
+    for clients, expected in (
+        ({}, False),
+        ({1: client(kind="control"), 2: client(journal_order=False)}, False),
+        ({3: client()}, True),
+        ({3: client(), 4: client(kind="control")}, True),
+    ):
+        object.__setattr__(server, "_clients", clients)
+        assert server._has_order_viewers() is expected
