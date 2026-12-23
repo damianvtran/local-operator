@@ -973,7 +973,10 @@ def scenario_running(a: Device, b: Device, args: argparse.Namespace) -> None:
         # holder with no runtime record, which is what this helper process is.
         code, said = receipt.get("code"), str(receipt.get("message"))
         require(code in ("busy", "viewed_elsewhere"), f"unexpected refusal code {code!r}")
-        require(child in said and "running" in said, f"refusal does not name the child: {said}")
+        require(
+            child in said and "could not be paused" in said,
+            f"refusal does not name the child: {said}",
+        )
         require(digest_table(tree, before, digests(a, tree["members"]), "A"), "A changed")
         require(not present(b, tree["members"]), "B gained member dirs")
     finally:

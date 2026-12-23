@@ -203,6 +203,21 @@ def test_a_roster_cannot_pull_in_a_users_own_conversation(
     assert STRANGER in result["carry"]["subagents_notice"]
 
 
+def test_a_nested_child_listed_by_the_root_is_an_ordinary_member(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """The root's roster lists nested subagents, while their own record names the lead."""
+    server_a, server_b = pair[0], pair[1]
+    _tree(server_a)
+    nested = _owned_session(server_a, STRANGER)
+    mark_session_origin(nested, ORIGIN_SUBAGENT, parent=KIDS[0])
+    _write_roster(_sessions(server_a) / SESSION, [*KIDS, STRANGER])
+    tree = tree_move.read_tree(Path(server_a.root), SESSION)
+    assert tree.members == [SESSION, *KIDS, STRANGER] and tree.unlisted == [] == tree.unproven
+    assert _offload(pair, monkeypatch)["ok"] is True
+    assert (_sessions(server_b) / STRANGER).is_dir()
+
+
 def test_another_parents_child_in_the_roster_refuses_by_name(
     pair: Devices, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:

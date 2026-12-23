@@ -198,7 +198,15 @@ def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str
     parents: dict[str, set[str]] = {}
     damaged: set[str] = set()
     disowned: dict[str, str] = {}
-    for entry in os.scandir(Path(root) / "sessions"):
+    try:
+        folders = list(os.scandir(Path(root) / "sessions"))
+    except FileNotFoundError:
+        folders = []  # no store yet, so no children
+    except OSError as unreadable:
+        raise TreeRefused(
+            REASON_RECORDS_UNREADABLE, _t_refusal("records_unreadable")
+        ) from unreadable
+    for entry in folders:
         if not _CHILD_ID.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
             continue
         named: set[str] = set()
@@ -222,7 +230,7 @@ def read_tree(root: Path, session_id: str) -> Tree:
 
     A roster or receipt never ADDS a session: both live in the parent's folder, so
     trusting them would let one conversation carry off (and delete) another's.
-    The roster is still read, per parent, because it can prove something is wrong.
+    Rosters are still read, because they can prove something is wrong.
     """
     parents, damaged, disowned = _proven_parents(Path(root))
     children: dict[str, list[str]] = {}
@@ -230,29 +238,34 @@ def read_tree(root: Path, session_id: str) -> Tree:
         for parent in named:
             children.setdefault(parent, []).append(child)
     sessions = Path(root) / "sessions"
-    members, unlisted, unproven = [session_id], [], []
+    members = [session_id]
     seen = {session_id}
+    rostered: dict[str, None] = {}  # every id any roster in the tree lists, in order
     for current in members:  # grows while walked: BFS, each id once, no cap
         direct = [c for c in children.get(current, []) if c not in seen]
         for child in direct:
             # Two parents named, or a marker the destination could not check.
             if len(parents[child]) > 1 or child in damaged:
                 raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
-        # ``None`` (no roster yet) lists nobody. A roster far shorter than the disk is
-        # normal, so a difference is reported, never treated as damage.
-        rostered = set(_roster_child_ids(sessions / current) or ())
-        for child in sorted(rostered):
-            if child == session_id or not (sessions / child).is_dir():
-                continue  # a deleted subagent's row is ordinary
-            if child not in parents:
-                unproven.append(child)
-            elif current not in parents[child]:
-                raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
-        unlisted.extend(c for c in direct if c not in rostered)
+        # A roster far shorter than the disk is normal, so a difference is reported,
+        # never treated as damage.
+        rostered.update(dict.fromkeys(_roster_child_ids(sessions / current) or ()))
         members.extend(direct)
         seen.update(direct)
-    unproven.extend(sorted(c for c, parent in disowned.items() if parent in seen))
-    return Tree(members, unlisted, [c for c in dict.fromkeys(unproven) if c not in seen])
+    # Judged over the WHOLE tree, once it is known: the root's roster also lists nested
+    # subagents, whose own records rightly name the lead that started them.
+    unproven = []
+    for child in rostered:
+        if child in seen or not (sessions / child).is_dir():
+            continue  # a member, or the ordinary row of a deleted subagent
+        if child in parents:
+            raise TreeRefused(REASON_PARENT_CONFLICT, _t_refusal("parent_conflict", child))
+        unproven.append(child)
+    unproven.extend(
+        sorted(c for c, parent in disowned.items() if parent in seen and c not in rostered)
+    )
+    unlisted = [child for child in members[1:] if child not in rostered]
+    return Tree(members, unlisted, unproven)
 
 
 def enumerate_members(root: Path, session_id: str) -> list[str]:
@@ -862,7 +875,7 @@ def opened_sentence(child: str) -> str:
 
 
 def running_sentence(child: str, cause: str) -> str:
-    return _t_refusal("member_running", child, cause=cause)
+    return _t_refusal("member_running", child, cause=cause.strip().rstrip("."))
 
 
 def left_lines(rows: Sequence[Mapping[str, Any]], *, device: str) -> list[str]:

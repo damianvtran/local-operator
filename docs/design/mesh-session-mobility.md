@@ -1175,9 +1175,9 @@ Rosters and receipts never add a session.
 |---|---|
 | A roster that cannot be read or parsed, or an unreadable registry | refuse, nothing changed |
 | A child whose two records name different parents, or whose marker is damaged | refuse, naming it |
-| A rostered folder whose own records name another parent | refuse, naming it |
+| A rostered folder whose own records name a parent outside the tree | refuse, naming it (the root's roster also lists nested subagents, whose parent is the lead: those are members) |
 | A rostered folder with no record of a parent, or now a conversation of its own | stays, named (`unproven`) |
-| A proven child the roster does not list | moves, counted as unlisted; no row is added for it |
+| A proven child no roster in the tree lists | moves, counted as unlisted; no row is added for it |
 | A roster row with no folder | ignored: a deleted subagent |
 
 A roster can be much shorter than what is on disk. That is normal and never a refusal. An
