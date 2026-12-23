@@ -53,14 +53,68 @@ __all__ = [
 _CANDIDATE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 #: A remainder starting with one of these is a longer identifier (``bash_file``,
-#: ``bash2``) — a different tool, never a garble.
-_IDENT_CHAR_RE = re.compile(r"^[a-z0-9_]")
+#: ``bash2``) — a different tool, never a garble. A set rather than a regex
+#: because the prefix walk below asks this question once per prefix; the
+#: characters are exactly the regex's ``[a-z0-9_]``.
+_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
 #: ``(real name, remainder length)`` pairs already warned about, so one
 #: garbled call costs one WARNING per process instead of one per request
 #: build. The remainder itself is never stored — only its length, for the
 #: same reason the log line never carries it.
 _LOGGED_NEAR_MISSES: set[tuple[str, int]] = set()
+
+
+def _candidate_names(tools: Iterable[object]) -> tuple[set[str], int]:
+    """The usable tool names in ``tools``, filtered once, and the longest one.
+
+    Split out so :func:`normalise_replay_tool_names` can build the set ONCE for
+    the whole history instead of rebuilding and filtering the tool list for
+    every historical call — O(history tool calls x tool count) per provider
+    round, on the event loop (audit 2026-12-23). The longest-candidate length
+    bounds the prefix walk below, so it stays O(longest candidate) rather than
+    O(call-name length) for pathologically long provider-supplied names.
+    """
+    candidates: set[str] = set()
+    longest = 0
+    for tool in tools:
+        tool_name = tool if isinstance(tool, str) else getattr(tool, "name", None)
+        if not isinstance(tool_name, str):
+            continue
+        if len(tool_name) < 3 or tool_name.startswith("mcp__"):
+            continue
+        if not _CANDIDATE_RE.match(tool_name):
+            continue
+        candidates.add(tool_name)
+        if len(tool_name) > longest:
+            longest = len(tool_name)
+    return candidates, longest
+
+
+def _near_miss_from_candidates(name: str, candidates: set[str], longest: int) -> str | None:
+    """``near_miss_tool`` against an already-built candidate set.
+
+    The rule is a longest-prefix match, so walk ``name``'s candidate-length
+    prefixes from the longest one that can match (the longest candidate, and
+    never the whole name: a near-miss always leaves a non-empty remainder)
+    down to the three-character candidate minimum and return the first one in
+    the set. That is O(longest candidate) set lookups instead of a scan over
+    every tool, and independent of how long a provider-supplied name is.
+
+    An exact name is never a near-miss, even when a shorter candidate is its
+    prefix (``bash_x`` is both a candidate and prefixed by ``bash``). The
+    character AFTER the candidate must not continue an identifier:
+    ``bashLecture`` and ``bash-x`` are garbles, ``bash_file`` and ``bash2``
+    are different tools.
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    if name in candidates:
+        return None
+    for end in range(min(len(name) - 1, longest), 2, -1):
+        if name[:end] in candidates and name[end] not in _IDENT_CHARS:
+            return name[:end]
+    return None
 
 
 def near_miss_tool(name: str, tools: Iterable[object]) -> str | None:
@@ -72,26 +126,8 @@ def near_miss_tool(name: str, tools: Iterable[object]) -> str | None:
     """
     if not isinstance(name, str) or not name:
         return None
-    candidates: list[str] = []
-    for tool in tools:
-        tool_name = tool if isinstance(tool, str) else getattr(tool, "name", None)
-        if not isinstance(tool_name, str):
-            continue
-        if len(tool_name) < 3 or tool_name.startswith("mcp__"):
-            continue
-        if not _CANDIDATE_RE.match(tool_name):
-            continue
-        candidates.append(tool_name)
-    best: str | None = None
-    for candidate in candidates:
-        if name == candidate:
-            return None
-        if name.startswith(candidate):
-            remainder = name[len(candidate) :]
-            if remainder and not _IDENT_CHAR_RE.match(remainder):
-                if best is None or len(candidate) > len(best):
-                    best = candidate
-    return best
+    candidates, longest = _candidate_names(tools)
+    return _near_miss_from_candidates(name, candidates, longest)
 
 
 #: The result text a sanitised replay carries in place of the original
@@ -140,6 +176,10 @@ def normalise_replay_tool_names(
     the harness's error, so that result needed no rewrite, and consuming
     keeps the pending set from leaking onto a later reuse.
     """
+    # Built ONCE for the whole history: the candidate set is the same for every
+    # historical call, and rebuilding it per call is the O(H*T) cost this
+    # function was paying on every provider round.
+    candidates, longest = _candidate_names(tool_names)
     out: list[Message] = []
     pending: dict[str, str] = {}
     for message in messages:
@@ -150,7 +190,7 @@ def normalise_replay_tool_names(
             calls: list[ToolCall] = []
             changed = False
             for call in message.tool_calls:
-                real = near_miss_tool(call.name, tool_names)
+                real = _near_miss_from_candidates(call.name, candidates, longest)
                 if real is None:
                     calls.append(call)
                     continue
