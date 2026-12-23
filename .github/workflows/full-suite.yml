@@ -392,12 +392,13 @@ jobs:
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
           if [ -n "$base" ] \
             && git cat-file -e "$base:scripts/merge_gate_plan.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/affected_tests.py" 2>/dev/null \
             && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null \
             && git cat-file -e "$base:scripts/shard_tests.py" 2>/dev/null \
             && git cat-file -e "$base:scripts/pyright_scope.py" 2>/dev/null; then
             plan_dir="$RUNNER_TEMP/merge-gate-planner"
             mkdir -p "$plan_dir"
-            for f in merge_gate_plan ci_scope shard_tests pyright_scope; do
+            for f in merge_gate_plan affected_tests ci_scope shard_tests pyright_scope; do
               git show "$base:scripts/$f.py" > "$plan_dir/$f.py"
             done
             blob="$(git rev-parse "$base:scripts/merge_gate_plan.py")"
