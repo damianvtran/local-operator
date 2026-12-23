@@ -1152,8 +1152,8 @@ The steps of §6.3 are unchanged; each gains the members:
 * **copy.** `D` stages each child in its own `network/staging/<child>/` through the same
   `net_sync` pull, id validator, containment check and team check as the parent. A child's
   `unattended` stamp and detached-team marker are never wider than the parent's result on
-  `D`. A child keeps `origin: subagent`, and `D` checks that this marker names a parent
-  inside the offered tree, else it rolls back. An id `D` already holds is declined, not failed.
+  `D`. A child keeps `origin: subagent`, and `D` checks its parent
+  (below), else it rolls back. An id `D` already holds is declined, not failed.
 * **ready.** `D` sends `member_digests: {id: content_digest}`, each derived from its own
   staged bytes. `O` re-checks EVERY member (owned, no writer, same plan, complete, equal
   digest) before it removes anything. One failure refuses the whole move.
@@ -1169,12 +1169,27 @@ The steps of §6.3 are unchanged; each gains the members:
 registry on `O` combined with the child's `origin.json`. Both are always read. A child that
 arrived from another device has no registry row (`D` never writes one from wire data), and a
 marker can be missing, in which case `O` restores it from its own registry before the copy.
-Rosters and receipts never add a session.
+Rosters and receipts never add a session. `O` collects the whole tree first, then judges it.
+
+**Nested subagents and the next hop.** The registry does not travel, so a child whose lead was
+deleted or stayed behind would lose its link to the root on `D`. Each member row therefore
+carries `lineage`: the parent its marker names, then each ancestor up to the root. `D` accepts
+it only if it starts at the staged marker's own parent and ends at the moving session. A step
+that did not arrive must not be a session on `D`, unless `D`'s own records already put that
+session under one that is arriving (the lead that stayed on the way out, now that the
+conversation comes back). If it is, `D` declines the child: it stays on `O` and is named.
+`D` writes the marker's parent and the ancestors that arrived into the child's `mesh.json`.
+That stamp counts as one more of the child's own records, and says nothing about any other
+session, so a peer cannot use it to attach one of `D`'s sessions to a conversation it sent.
 
 | What `O` finds | Result |
 |---|---|
-| A roster that cannot be read or parsed, or an unreadable registry | refuse, nothing changed |
-| A child whose two records name different parents, or whose marker is damaged | refuse, naming it |
+| A roster that cannot be read or parsed | refuse, nothing changed |
+| A registry that cannot be read whole | refuse, nothing changed; a session with no sign of a subagent (record, roster row or receipt) still moves |
+| A child whose records name two parents, both in the tree (the root relaunched a nested subagent) | moves |
+| A child whose records also name a real session outside the tree, or whose marker is damaged | refuse, naming it |
+| A child whose lead's folder is gone (retention removes a settled one) | moves; the lead only links it to the root, and is not a member |
+| A rostered child whose named parent has no folder, registry row or stamp | stays, named (`unproven`) |
 | A rostered folder whose own records name a parent outside the tree | refuse, naming it (the root's roster also lists nested subagents, whose parent is the lead: those are members) |
 | A rostered folder with no record of a parent, or now a conversation of its own | stays, named (`unproven`) |
 | A proven child no roster in the tree lists | moves, counted as unlisted; no row is added for it |

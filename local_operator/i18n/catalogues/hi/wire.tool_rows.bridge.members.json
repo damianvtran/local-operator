@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "बातचीत में सदस्य नहीं जोड़ सका",
+  "wire.tool_rows.bridge.members.add.running": "बातचीत में सदस्य जोड़ रहा है",
+  "wire.tool_rows.bridge.members.add.settled": "बातचीत में सदस्य जोड़ा",
+  "wire.tool_rows.bridge.members.add.unchanged": "पहले से बातचीत में है",
+  "wire.tool_rows.bridge.members.remove.failed": "बातचीत से सदस्य नहीं हटा सका",
+  "wire.tool_rows.bridge.members.remove.running": "बातचीत से सदस्य हटा रहा है",
+  "wire.tool_rows.bridge.members.remove.settled": "बातचीत से सदस्य हटाया",
+  "wire.tool_rows.bridge.members.remove.unchanged": "पहले से बातचीत में नहीं है"
+}

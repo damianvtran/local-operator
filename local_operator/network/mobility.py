@@ -6444,7 +6444,7 @@ def _source_prepare(
                 "0" * 71,  # a plan id's length ("sha256:" + 64 hex)
                 {child: {"plan_id": "0" * 71} for child in tree_travelling},
                 tree_left,
-                tree.unlisted,
+                tree,
             ),
         )
         if too_big:
@@ -7047,7 +7047,7 @@ def _source_prepare(
             str(manifest.get("plan_id") or ""),
             tree_members,
             tree_left,
-            tree.unlisted,
+            tree,
         )
         # Again with the real manifest beside it, still before anything is journaled.
         too_big = tree_move.answer_refusal(len(tree_members), tree_rows, manifest)

@@ -320,7 +320,7 @@
         }
       ],
       "references": {
-        "harness/bridge_copy.py": 96
+        "harness/bridge_copy.py": 97
       }
     },
     "wire.notification_sound": {
