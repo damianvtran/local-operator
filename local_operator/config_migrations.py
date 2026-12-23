@@ -601,12 +601,16 @@ def run_startup_migrations(
         logger.warning("config migration: account file refresh skipped: %s", exc)
         logger.debug("config migration: traceback", exc_info=True)
     try:
-        # Lazily imported: the store module (pydantic models, the runtime
-        # scan's dependencies) must not ride the import path of every CLI
-        # start just because one migration may touch it.
-        from local_operator.projects import migrate_coordination_links
+        # Lazily imported, and only when a row may need it: the store module
+        # (pydantic models, a validated copy of every row) must not be the price
+        # of every CLI start just because one migration may touch it. On a store
+        # of 1,600 rows it held 127 MB in each process (coordination_rekind.py).
+        from local_operator.coordination_rekind import rekind_due
 
-        migrate_coordination_links(config_dir)
+        if rekind_due(config_dir):
+            from local_operator.projects import migrate_coordination_links
+
+            migrate_coordination_links(config_dir)
     except Exception as exc:  # noqa: BLE001 — never a reason not to start
         logger.warning("config migration: project coordination migration skipped: %s", exc)
         logger.debug("config migration: traceback", exc_info=True)

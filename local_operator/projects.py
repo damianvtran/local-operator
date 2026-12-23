@@ -75,6 +75,7 @@ from pydantic import (
 
 from local_operator import advisories
 from local_operator.atomic_files import is_link
+from local_operator.coordination_rekind import keep_rule
 from local_operator.procstate import O_BINARY
 
 logger = logging.getLogger(__name__)
@@ -4328,27 +4329,14 @@ def readable_error(exc: Exception) -> str:
 def _coordination_keep_rule(
     project: Project, *, cos_session_id: str, cos_display_name: str
 ) -> str | None:
-    """The KEEP clause that protects a row from demotion, or ``None`` to demote.
-
-    The three clauses, in the ruling's order:
-
-    1. ``owner`` names her — casefold against her CURRENT display name. A
-       rename since the row was written breaks the match; the dry run shows
-       it, and a wrong demotion is one ``op='link'`` from restored.
-    2. She is the SOLE linked session — the row is hers (nothing else can
-       work on it, so demoting her would leave it unowned).
-    3. She authored EVERY non-empty ``by`` entry on the row (at least one) —
-       the record is hers even where other session files exist.
-    """
-    owner = (project.owner or "").strip().casefold()
-    if cos_display_name and owner and owner == cos_display_name.strip().casefold():
-        return "owner"
-    if len(project.sessions) == 1:
-        return "sole_link"
-    authors = [(entry.by or "").strip() for entry in project.updates if (entry.by or "").strip()]
-    if authors and all(author == cos_session_id for author in authors):
-        return "authored_all"
-    return None
+    """:func:`local_operator.coordination_rekind.keep_rule` for a validated row."""
+    return keep_rule(
+        owner=project.owner,
+        sessions=project.sessions,
+        authors=[entry.by or "" for entry in project.updates],
+        cos_session_id=cos_session_id,
+        cos_display_name=cos_display_name,
+    )
 
 
 def migrate_coordination_links(

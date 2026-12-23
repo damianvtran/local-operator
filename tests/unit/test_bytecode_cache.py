@@ -309,3 +309,11 @@ def test_the_compiler_refuses_without_a_redirect(
     bytecode._run_child()
 
     assert calls == [], "the compiler was spawned without a redirect to write into"
+
+
+def test_the_warm_covers_the_lop_command_itself() -> None:
+    """Agents run ``lop`` from shells that inherit the refusal, so a cache without
+    ``cli.py`` recompiled its 21,000 lines on every call. Probed AND compiled: a
+    probe alone would report the cache cold for ever."""
+    assert "local_operator.cli" in bytecode._PROBE_MODULES
+    assert "from local_operator import cli" in bytecode._CHILD_SOURCE
