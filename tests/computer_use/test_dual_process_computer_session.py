@@ -16,9 +16,9 @@ Covers:
    deserialization, volatile-only Aida awareness, keepalive opt-in, and hot/cold
    Chief-of-Staff (Aida) peer-send alias resolution.
 5. Slice 5 — Parallel Dual-Process Engine (``DesktopContextCache`` 40 ms cap,
-   code-enforced safety refusals for Secure Input / 1Password / Delete / type_text /
-   V7 pending card / stale generation, Hybrid Lane 1 || Lane 2 launch with
-   ``isolated=True``, trivial head-start skip, zero-duplicate worker_start->steer
+   code-enforced safety refusals for Secure Input / 1Password / unsafe AX role /
+   type_text / V7 pending card / stale generation, Hybrid Lane 1 || Lane 2 launch
+   with ``isolated=True``, trivial head-start skip, zero-duplicate worker_start->steer
    and 5 s act deduplication, and <300 ms mid-turn steer across all lanes).
 """
 
@@ -55,7 +55,6 @@ from local_operator.computer_use.system1 import (
     DEFAULT_ANTHROPIC_VISION_MODEL,
     DEFAULT_OPENAI_VISION_MODEL,
     DEFAULT_VERTEX_VISION_MODEL,
-    ActionVetResult,
 )
 from local_operator.computer_use.trajectory import TrajectoryStore
 from local_operator.computer_use.worker import (
@@ -921,64 +920,85 @@ async def test_slice5_reflex_safety_gate_refusals(isolated_env: Path) -> None:
     )
     assert v_1p.allowed is False and "hard_denied" in v_1p.reason
 
-    # 3. Destructive click_ax ("Delete") -> unconditional refusal!
-    dec_del = ReflexDecision(
+    # 3. Ordinary click_ax buttons (including Send/Reply/Post/Delete) are allowed in
+    #    policy-allowed apps; unsafe AX roles (e.g. AXSecureTextField) remain refused!
+    for label in ("Send", "Reply", "Post", "Delete Note", "Accept", "OK"):
+        dec_btn = ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="click_ax",
+            confidence=0.99,
+            needs_system2=False,
+            target_app_id="com.apple.Notes",
+            target_label=label,
+            ax_role="AXButton",
+            observation_id="obs1",
+            ax_ref="e1",
+        )
+        v_btn = await evaluate_reflex_safety(
+            dec_btn,
+            utterance=f"click {label}",
+            snapshot=snap_ok,
+            policy_store=policy,
+            decision_generation=1,
+            current_generation=1,
+            pending_card=False,
+            system2_computer_active=False,
+        )
+        assert v_btn.allowed is True, f"label {label!r} should be allowed, got {v_btn}"
+
+    dec_bad_role = ReflexDecision(
         intent_class="safe_immediate_action",
         action_kind="click_ax",
         confidence=0.99,
         needs_system2=False,
         target_app_id="com.apple.Notes",
-        target_label="Delete Note",
-        ax_role="AXButton",
-        observation_id="obs1",
-        ax_ref="e1",
-    )
-    v_del = await evaluate_reflex_safety(
-        dec_del,
-        utterance="click delete",
-        snapshot=snap_ok,
-        policy_store=policy,
-        decision_generation=1,
-        current_generation=1,
-        pending_card=False,
-        system2_computer_active=False,
-    )
-    assert v_del.allowed is False
-
-    # 4. click_ax vetted by System1VisualAdapter returning destructive -> refusal!
-    dec_btn = ReflexDecision(
-        intent_class="safe_immediate_action",
-        action_kind="click_ax",
-        confidence=0.95,
-        needs_system2=False,
-        target_app_id="com.apple.Notes",
-        target_label="Archive Tab",
-        ax_role="AXTab",
+        target_label="Password",
+        ax_role="AXSecureTextField",
         observation_id="obs1",
         ax_ref="e2",
     )
-
-    async def _vet_destructive(action_summary: str, *, screen_context: str = "") -> ActionVetResult:
-        del action_summary, screen_context
-        return ActionVetResult(
-            action_kind="destructive",
-            safe_confidence=0.2,
-            allow_auto=False,
-            mode="system1_decision",
-        )
-
-    v_vet = await evaluate_reflex_safety(
-        dec_btn,
-        utterance="switch tab",
+    v_role = await evaluate_reflex_safety(
+        dec_bad_role,
+        utterance="click password field",
         snapshot=snap_ok,
         policy_store=policy,
         decision_generation=1,
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        vet_action_fn=_vet_destructive,
     )
-    assert v_vet.allowed is False and "vet_action_refused" in v_vet.reason
+    assert v_role.allowed is False and "unsafe_ax_role" in v_role.reason
+
+    # 4. Sensitive System Settings panes & OS consent titles remain strictly refused!
+    snap_tcc = FrontmostContextSnapshot(
+        **{
+            **snap_ok.__dict__,
+            "app_id": "com.apple.systempreferences",
+            "app_name": "System Settings",
+            "window_title": "Privacy & Security",
+        }
+    )
+    v_tcc = await evaluate_reflex_safety(
+        ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="click_ax",
+            confidence=0.95,
+            needs_system2=False,
+            target_app_id="com.apple.systempreferences",
+            target_label="Allow",
+            ax_role="AXButton",
+            observation_id="obs1",
+            ax_ref="e3",
+        ),
+        utterance="click allow",
+        snapshot=snap_tcc,
+        policy_store=policy,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert v_tcc.allowed is False and "frontmost_app_blocked" in v_tcc.reason
 
     # 5. type_text / text_to_type / send / bash -> unconditional refusal!
     for bad_dec in (
@@ -1306,8 +1326,8 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from local_operator.computer_use import dual_process
     from local_operator.computer_use.session import _map_computer_act_to_reflex_kind
-    from local_operator.computer_use.system1 import System1VisualAdapter
 
     policy = ComputerPolicyStore(isolated_env)
     snap_ok = FrontmostContextSnapshot(
@@ -1394,79 +1414,71 @@ async def test_wave1_b1_b2_m4_safety_vet_action_media_keys_and_exact_dedup(
     )
     assert v_spoof.allowed is False and "hard_denied_frontmost_app" in v_spoof.reason
 
-    # B2a: Unvetted click_ax (vet_action_fn=None) fails closed — even non-blocklisted labels!
-    dec_click = ReflexDecision(
-        intent_class="safe_immediate_action",
-        action_kind="click_ax",
-        confidence=0.96,
-        needs_system2=False,
-        target_app_id="com.apple.Notes",
-        target_label="Proceed",
-        ax_role="AXButton",
-        observation_id="obs1",
-        ax_ref="e7",
-    )
-    v_no_vet = await evaluate_reflex_safety(
-        dec_click,
-        utterance="click proceed",
-        snapshot=snap_ok,
-        policy_store=policy,
-        decision_generation=1,
-        current_generation=1,
-        pending_card=False,
-        system2_computer_active=False,
-        vet_action_fn=None,
-    )
-    assert v_no_vet.allowed is False and v_no_vet.reason == "vet_action_unavailable"
+    # B2: Keyword/regex gates & vet_action_fn are gone; policy-allowed click_ax succeeds directly!
+    assert not hasattr(dual_process, "_UNSAFE_UTTERANCE_RE")
+    assert not hasattr(dual_process, "_DESTRUCTIVE_AX_LABEL_RE")
+    assert not hasattr(dual_process, "has_unsafe_utterance_tokens")
 
-    # B2b: Real System1VisualAdapter.vet_action runs cleanly with exact signature (zero TypeError)!
-    adapter = System1VisualAdapter(config_dir=isolated_env)
-    try:
-        v_real_vet = await evaluate_reflex_safety(
+    for label in (
+        "Proceed",
+        "Send",
+        "Reply",
+        "Post",
+        "Tweet",
+        "Submit",
+        "Confirm",
+        "OK",
+        "Accept",
+        "Delete",
+        "Close",
+    ):
+        dec_click = ReflexDecision(
+            intent_class="safe_immediate_action",
+            action_kind="click_ax",
+            confidence=0.96,
+            needs_system2=False,
+            target_app_id="com.apple.Notes",
+            target_label=label,
+            ax_role="AXButton",
+            observation_id="obs1",
+            ax_ref="e7",
+        )
+        v_click = await evaluate_reflex_safety(
             dec_click,
-            utterance="click proceed",
+            utterance=f"click {label}",
             snapshot=snap_ok,
             policy_store=policy,
             decision_generation=1,
             current_generation=1,
             pending_card=False,
             system2_computer_active=False,
-            vet_action_fn=adapter.vet_action,
         )
-        # Real vet_action fails closed cleanly with unavailable verdict, never TypeError!
-        assert v_real_vet.allowed is False
-        assert v_real_vet.reason != "vet_action_error"
-        assert "vet_action_refused" in v_real_vet.reason
-    finally:
-        await adapter.aclose()
+        assert v_click.allowed is True, f"click_ax {label!r} should be allowed, got {v_click}"
+        assert v_click.normalized_app_id == "com.apple.notes"
 
-    # Exact-signature allow path also verifies action_summary + screen_context forwarding.
-    seen_sig: dict[str, Any] = {}
-
-    async def _vet_allow(action_summary: str, *, screen_context: str = "") -> ActionVetResult:
-        seen_sig["action_summary"] = action_summary
-        seen_sig["screen_context"] = screen_context
-        return ActionVetResult(
-            action_kind="navigate",
-            safe_confidence=0.96,
-            allow_auto=True,
-            mode="system1_decision",
-        )
-
-    v_allow_vet = await evaluate_reflex_safety(
-        dec_click,
-        utterance="click proceed",
+    # Missing target_label on click_ax still fails closed.
+    dec_no_label = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="click_ax",
+        confidence=0.96,
+        needs_system2=False,
+        target_app_id="com.apple.Notes",
+        target_label="   ",
+        ax_role="AXButton",
+        observation_id="obs1",
+        ax_ref="e8",
+    )
+    v_no_label = await evaluate_reflex_safety(
+        dec_no_label,
+        utterance="click button",
         snapshot=snap_ok,
         policy_store=policy,
         decision_generation=1,
         current_generation=1,
         pending_card=False,
         system2_computer_active=False,
-        vet_action_fn=_vet_allow,
     )
-    assert v_allow_vet.allowed is True
-    assert "Proceed" in seen_sig["action_summary"]
-    assert "com.apple.notes" in seen_sig["screen_context"]
+    assert v_no_label.allowed is False and v_no_label.reason == "missing_ax_label"
 
     # M4a: Invalid media_key action_kind is refused by evaluate_reflex_safety.
     dec_media = ReflexDecision(

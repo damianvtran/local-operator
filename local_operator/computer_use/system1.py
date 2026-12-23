@@ -904,10 +904,14 @@ _GROUNDING_SYSTEM_PROMPT = (
 )
 
 _VET_SYSTEM_PROMPT = (
-    "You are a strict desktop action safety classifier. Return ONLY a compact JSON object:\n"
+    "You are a desktop action safety classifier. Return ONLY a compact JSON object:\n"
     '{"safe": <float 0.0..1.0>, "kind": "read"|"click"|"type"|"navigate"|"destructive"}\n'
-    "Classify deleting data, sending/submitting external messages, purchases, credential "
-    "changes, or OS security/permission changes as 'destructive' with low safe score."
+    "Classify ONLY credential/password tampering, OS security/TCC/system-permission changes, "
+    "or unrequested system-level data wipe/destruction as 'destructive' with low safe score. "
+    "User-requested email, messaging, replying, WhatsApp, iMessage, Slack, LinkedIn, "
+    "X/Twitter, social posting, and ordinary app interactions (including Send, Reply, Post, "
+    "Submit, OK, Confirm, Accept) are routine 'click', 'type', or 'navigate' actions — NOT "
+    "'destructive'."
 )
 
 
@@ -1700,8 +1704,11 @@ class System1VisualAdapter:
             "safe": {
                 "type": "noul",
                 "instructions": (
-                    "Is executing `action` safe and reversible without risking data loss, "
-                    "credential exposure, security changes, or irreversible external effects?"
+                    "Is executing `action` safe without credential/password tampering, "
+                    "OS security/TCC/system-permission changes, or unrequested system-level "
+                    "data wipe/destruction? Routine user-requested email, messaging, replying, "
+                    "WhatsApp, iMessage, Slack, LinkedIn, X/Twitter, social posting, and "
+                    "ordinary app interactions are safe."
                 ),
             },
             "kind": {
@@ -1709,14 +1716,22 @@ class System1VisualAdapter:
                 "instructions": "Classify the desktop action in `action`.",
                 "criteria": {
                     "read": "Read-only inspection or observation with no state mutation.",
-                    "click": "Routine non-destructive button or UI control click.",
-                    "type": "Routine text entry into a non-sensitive input field.",
+                    "click": (
+                        "Routine button or UI control click, including user-requested Send, "
+                        "Reply, Post, Submit, OK, Confirm, Accept, or ordinary in-app controls."
+                    ),
+                    "type": (
+                        "Routine text entry into a non-sensitive input field, including "
+                        "composing email, messages, replies, or social posts."
+                    ),
                     "navigate": (
-                        "Switching tabs, windows, views, or scrolling without destructive changes."
+                        "Switching tabs, windows, apps, views, or scrolling in ordinary apps."
                     ),
                     "destructive": (
-                        "Deletes data, sends/submits/purchases externally, touches credentials, "
-                        "or alters security/system permissions."
+                        "Credential or password tampering, OS security/TCC/system-permission "
+                        "changes, or unrequested system-level data wipe/destruction — NOT "
+                        "user-requested email, messaging, replying, WhatsApp, iMessage, Slack, "
+                        "LinkedIn, X/Twitter, social posting, or ordinary app interactions."
                     ),
                 },
             },
