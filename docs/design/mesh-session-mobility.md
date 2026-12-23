@@ -1160,7 +1160,8 @@ The steps of §6.3 are unchanged; each gains the members:
 * **commit.** `O` journals `carried` and one entry per child (`tree_root` names the
   parent), which stops new openers. It then takes every child's writer lease, which an
   opener already past that check also needs, and reads each plan id again. A child that was
-  opened or changed rolls the move back, so none is removed under a writer. `O` then renames the parent out of `sessions/` (the commit point for the tree), then
+  opened or changed rolls the move back, so none is removed under a writer. The leases are
+  released on every exit. `O` then renames the parent out of `sessions/` (the commit point for the tree), then
   hands off and tombstones each child.
 * **promote.** `D` verifies all children, promotes them, trims the roster to what landed,
   and promotes the parent LAST.

@@ -383,6 +383,7 @@ def test_an_opener_already_past_the_guard_cannot_take_a_child_being_removed(
     _tree(server_a)
     link, answer = _prepare(pair, monkeypatch)
     ids = [row["session_id"] for row in answer[tree_move.MEMBERS_KEY]]
+    digests = _source_digests(server_a.root, ids)
     hand_off = cleanup.hand_off_session_dir
     refused: list[str] = []
 
@@ -391,10 +392,13 @@ def test_an_opener_already_past_the_guard_cannot_take_a_child_being_removed(
             with pytest.raises(SessionLeaseHeldError):
                 acquire_session_lease(Path(target))
             refused.append(Path(target).name)
+            # Holding the lease, the relay has added nothing to the conversation.
+            kid = Path(target).name
+            assert _source_digests(server_a.root, [kid])[kid] == digests[kid]
         return hand_off(target, **kw)
 
     monkeypatch.setattr(cleanup, "hand_off_session_dir", opener_arrives_first)
-    result = _commit(server_a, link, _source_digests(server_a.root, ids))
+    result = _commit(server_a, link, digests)
     assert result["result"] == "committed", result
     assert sorted(refused) == sorted(KIDS)
     assert not any((_sessions(server_a) / kid).exists() for kid in KIDS)

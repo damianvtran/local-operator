@@ -11614,8 +11614,8 @@ class RelayServer:
         THE AGE COMES FROM ``launch.lease_claimed_at`` (the claim's acquisition
         time; why that is the claim file's mtime is documented there). The relay
         asks launch rather than statting the claim itself because it may not
-        import ``session_lease`` beyond ``lease_holder``
-        (``test_the_relay_never_becomes_a_session_owner``).
+        import ``session_lease`` beyond ``lease_holder``, a move's commit fence in
+        ``tree_move`` aside (``test_the_relay_never_becomes_a_session_owner``).
 
         THE BUDGET IS THE SENDER'S (``types.REMOTE_COLD_BOOT_BUDGET_S``, read at
         call time so a test can move it): past it the claim is ``not_responding``,
