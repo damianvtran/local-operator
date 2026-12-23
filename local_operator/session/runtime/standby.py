@@ -351,6 +351,38 @@ _WARM_EXTRA: tuple[str, ...] = (
     "local_operator.session.cleanup",
     "local_operator.session.runtime.journal",
     "local_operator.variables",
+    # What an adopted runtime still imported between adoption and its published
+    # record, on the event loop, once the product had grown past the cover above:
+    # 164 of our modules, ~0.2 s of CPU inside every cold model switch. Largest
+    # marginal cost first; the tail left out is ~1 ms a module.
+    # ``test_the_warm_covers_what_an_adopted_boot_imports`` names the ones that matter.
+    "local_operator.computer_use.tool",
+    "local_operator.session.runtime.supplements",
+    "local_operator.network.credentials.store",
+    "local_operator.analytics.model",
+    "local_operator.slash_commands",
+    "local_operator.computer_use.session",
+    "local_operator.hub_sync.skill_bundle_storage",
+    "local_operator.ui_console.backend",
+    "local_operator.plugins.accounts",
+    "local_operator.providers.controller",
+    "local_operator.providers.shared_catalogue",
+    "local_operator.session.delegated_retention",
+    "local_operator.vault_agent.eligibility",
+    "local_operator.tools.plugins_tool",
+    "local_operator.asks.queue",
+    "local_operator.session.index_read_model",
+    "local_operator.wakes.install",
+    "local_operator.music.reference",
+    "local_operator.aida.bootstrap",
+    "local_operator.research_evidence",
+    "local_operator.session.runtime.launch",
+    "local_operator.session.attachment_gc",
+    "local_operator.team_bridge.integration_consent",
+    "local_operator.mobile.durable",
+    "local_operator.asks.app_attest",
+    "local_operator.mobile.peer_cycles",
+    "local_operator.librarian",
 )
 
 #: Environment names a WARMED interpreter may already have acted on, so a
@@ -361,12 +393,30 @@ _WARM_EXTRA: tuple[str, ...] = (
 #: variable (``LOCAL_OPERATOR_*``, ``LOP_*``) is read at CALL time, after
 #: adoption has installed the requester's environment. ``TMPDIR``/``TZ`` are
 #: added because ``tempfile`` and ``time`` cache them on first use, and
-#: ``LOP_BUILD_PREFIX`` because the warm's build stamp is read through it. Every
+#: ``LOP_BUILD_PREFIX`` because the warm's build stamp is read through it. The
+#: ``LOP_*`` switches below are the exception to "read at call time": their modules
+#: latch them AT IMPORT, which the warm performs, so a spare warmed under another
+#: value must be declined (``test_every_switch_the_warm_latches_is_compared``). Every
 #: other name (``PATH``, API keys, a terminal's variables, the desktop token) is
 #: simply replaced by the requester's value before the runtime starts, which is
 #: exactly what a cold child would have inherited.
 _WARM_SENSITIVE_NAMES = frozenset(
-    {"HOME", "LANG", "LANGUAGE", "ARCHFLAGS", "TMPDIR", "TZ", "LOP_BUILD_PREFIX"}
+    {
+        "HOME",
+        "LANG",
+        "LANGUAGE",
+        "ARCHFLAGS",
+        "TMPDIR",
+        "TZ",
+        "LOP_BUILD_PREFIX",
+        "LOP_ASK_GATE",
+        "LOP_ASK_NONBLOCKING",
+        "LOP_I18N",
+        "LOP_NO_REPLY",
+        "LOP_NOTIFY",
+        "LOP_OPEN_TRACE",
+        "LOP_SUPPLEMENTS",
+    }
 )
 _WARM_SENSITIVE_PREFIXES = ("LC_", "OTEL_", "PYDANTIC_", "PYTHON", "_PYTHON")
 

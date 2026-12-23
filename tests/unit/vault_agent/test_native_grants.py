@@ -23,6 +23,8 @@ from ._v21_harness import DLG_V2, ITEM_V2, NOW, VAULT_V2, FixtureAuthority
 from .conftest import FakeResponse
 from .test_v21_blind_share_resolve_and_op_status import _setup_gen2_device
 
+MAX_AGE = eligibility.NATIVE_GRANT_MAX_AGE
+
 
 def _stamp(seconds: int) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
@@ -72,9 +74,11 @@ def test_repeated_rotations_bound_and_prune_without_renewing(
 ) -> None:
     auth = FixtureAuthority()
     gate = _setup_gen2_device(config_dir, monkeypatch, auth)
-    # Put a full pre-history migration in the independent lane. Populate the
-    # observed lane at its theoretical four-bucket ceiling to prove the limit;
-    # this stress input deliberately packs the synthetic admissions densely.
+    # Put a full pre-history migration in the independent lane, then fill the
+    # observed lane to its limit. The real one covers two 30-day lifetimes at 20
+    # creates a day; a small one proves the same refusal without 78 commits.
+    assert native_grants._HISTORY_ID_LIMIT == 62 * 20
+    monkeypatch.setattr(native_grants, "_HISTORY_ID_LIMIT", 80)
     now = (NOW // 86_400 + 2) * 86_400 - 30
     clock = SimpleNamespace(time=lambda: now)
     monkeypatch.setattr(native_grants, "time", clock)
@@ -106,13 +110,28 @@ def test_repeated_rotations_bound_and_prune_without_renewing(
     )
     assert not _commit(config_dir, gate, auth, [overlap], now=now)
     assert path.read_bytes() == before
-    now = first_seen + 86_400 + 240
-    next_grant = _grant(gate, 96, now + 86_400 * 2)
+    now = first_seen + MAX_AGE + 240
+    next_grant = _grant(gate, 96, now + MAX_AGE * 2)
     assert _commit(config_dir, gate, auth, [next_grant], now=now) == [
-        replace(next_grant, expires_at=_stamp(now + 86_400))
+        replace(next_grant, expires_at=_stamp(now + MAX_AGE))
     ]
     views = native_grants.read_views(config_dir, gate)
     assert len(views.primary) == 1 and views.retained == []
+
+
+def test_a_thirty_day_grant_stays_usable_until_it_expires(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth = FixtureAuthority()
+    gate = _setup_gen2_device(config_dir, monkeypatch, auth)
+    start = now = int(time())
+    monkeypatch.setattr(native_grants, "time", SimpleNamespace(time=lambda: now))
+    grant = _grant(gate, 7, start + 30 * 86_400)
+    assert _commit(config_dir, gate, auth, [grant], now=now) == [grant]
+    for elapsed, usable in ((86_400 + 1, True), (30 * 86_400 - 1, True), (30 * 86_400, False)):
+        now = start + elapsed
+        held = {g.delegation_id for g in native_grants.read_views(config_dir, gate).current}
+        assert (grant.delegation_id in held) is usable, elapsed
 
 
 @pytest.mark.parametrize("authority_skew", [0, 60])
@@ -122,7 +141,7 @@ def test_signed_read_overlap_cannot_revive_expired_id(
     auth = FixtureAuthority()
     gate = _setup_gen2_device(config_dir, monkeypatch, auth)
     first = now = int(time())
-    horizon = first + 86_400
+    horizon = first + MAX_AGE
     monkeypatch.setattr(native_grants, "time", SimpleNamespace(time=lambda: now))
     old = _grant(gate, 4, horizon)
     assert _commit(config_dir, gate, auth, [old], now=now) == [old]

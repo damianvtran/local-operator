@@ -238,6 +238,8 @@ def test_the_module_keeps_one_gating_convention() -> None:
         "ttl_seconds",
         "source_username_secret",
         "username",
+        "save_as",
+        "recipient",
     )
 
 

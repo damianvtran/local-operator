@@ -15,19 +15,21 @@ from local_operator.vault_agent.eligibility import Gate, Grant
 
 _HISTORY_KEY = "candidate_history"
 _HISTORY_VERSION = 1
-_HINT_LIFETIME = 24 * 60 * 60
+# A hint may live as long as the grant it describes. Anything shorter would make
+# a device forget a valid approval and ask the person to sync it again.
+_HINT_LIFETIME = access.NATIVE_GRANT_MAX_AGE
 # Authority issues a 60s challenge without clamping it to grant expiry, and
 # accepts request timestamps at most 60s from its clock (g2_agent.go,
 # g2_enrol_intake.go). A create may therefore be stamped up to 60s after our
 # first local read, and its last signed read can expire another 60s past the
 # grant. Keep a non-selectable tombstone across that overlap, not a live hint.
 _PROOF_OVERLAP = 60 + 60
-# Authority compiles 20 successful creates/account/UTC day, with a maximum grant
-# life of 24h (g2runtime/clients.go, authority/g2_limits_ops.go, g2_delegation.go).
-# Two 24h lifetimes plus the signed clock/challenge overlaps still span at most
-# four UTC buckets. This is a storage bound, not a live/wire grant limit.
+# Authority compiles 20 successful creates/account/UTC day (g2runtime/clients.go,
+# authority/g2_limits_ops.go). Two maximum lifetimes (g2_delegation.go) plus the
+# signed clock/challenge overlaps span at most two UTC buckets more than their
+# days. This is a storage bound, not a live/wire grant limit.
 # Pre-history rows get a separate 16-ID lane.
-_HISTORY_ID_LIMIT = 4 * 20
+_HISTORY_ID_LIMIT = (2 * (_HINT_LIFETIME // 86_400) + 2) * 20
 _LIMIT = access.NATIVE_GRANT_LIMIT
 
 type Scope = tuple[str, str]

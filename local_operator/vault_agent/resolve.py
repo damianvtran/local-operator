@@ -29,10 +29,10 @@ import os
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 from local_operator.clients._http import APIError
@@ -128,8 +128,9 @@ class VaultAgentRefusal(Exception):
 
 @dataclass(frozen=True)
 class Resolved:
-    value: str
-    username: str | None
+    # Never in a repr: a debugger, log line or assertion must not print them.
+    value: str = field(repr=False)
+    username: str | None = field(repr=False)
     expires_at: str | None
     name: str | None = None
     kind: str | None = None
@@ -1084,6 +1085,156 @@ def resolve_item(
         username=username if isinstance(username, str) and username else None,
         expires_at=expires_at if isinstance(expires_at, str) else None,
         kind=raw_kind if isinstance(raw_kind, str) and raw_kind else None,
+    )
+
+
+#: ``save_as`` names are plain identifiers. That keeps them usable unquoted in
+#: ``lop secret get``, keeps lookalike spellings out of the store, and leaves the
+#: dotted ``inbox.<hex>`` names to the transfer receiver that owns them.
+_SAVE_AS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,199}")
+
+
+class RedactionSink(Protocol):
+    """The session scrubber a saved value must reach before it is written."""
+
+    def register_redaction(self, value: str) -> bool: ...
+
+    def redaction_values(self) -> list[str]: ...
+
+
+@dataclass(frozen=True)
+class SavedItem:
+    """What :func:`resolve_and_save` stored. Names and times only, never a value."""
+
+    name: str
+    username_name: str | None
+    item_expires_at: str | None
+
+
+def _save_names(save_as: str) -> tuple[str, str]:
+    from local_operator.secrets.store import is_reserved_secret_name
+
+    name = save_as.strip()
+    if is_reserved_secret_name(unicodedata.normalize("NFKC", name)):
+        raise VaultAgentRefusal(
+            "reserved_secret",
+            "save_as names a harness-managed credential. Pass a different name.",
+        )
+    if not _SAVE_AS_RE.fullmatch(name):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "save_as must be letters, digits and underscores, not start with a digit, and be "
+            "at most 200 characters.",
+        )
+    return name, f"{name}_USERNAME"
+
+
+def _name_taken(name: str) -> VaultAgentRefusal:
+    return VaultAgentRefusal(
+        "secret_exists",
+        f"A stored secret named {name} already exists; it was not replaced and nothing was saved. "
+        "Pass a different save_as.",
+    )
+
+
+def _refuse_taken(config_dir: Path, names: tuple[str, ...]) -> None:
+    from local_operator.secrets.access import open_store
+    from local_operator.secrets.errors import SecretNotFound
+    from local_operator.secrets.keys import store_path
+
+    if not store_path(config_dir).exists():
+        return
+    store = open_store(config_dir)
+    for name in names:
+        try:
+            store.revision(name)  # existence only: opens no record
+        except SecretNotFound:
+            continue
+        raise _name_taken(name)
+
+
+def resolve_and_save(
+    config_dir: Path,
+    *,
+    vault_id: str,
+    item_id: str,
+    save_as: str,
+    sink: RedactionSink,
+    session_id: str | None = None,
+) -> SavedItem:
+    """Resolve one item straight into the encrypted local store, unread.
+
+    The Vault-item counterpart of the transfer receiver (``vault_agent.inbox``):
+    register for redaction first, then create, never overwrite. The value stays
+    inside this frame, so the tool has nothing it could print. Everything that
+    can be refused locally is refused before the mint spends a challenge.
+
+    The copy outlives the item: Vault expiry, rotation and revocation do not
+    reach it. The record's description says so, for whoever lists it later.
+    """
+
+    names = _save_names(save_as)
+    try:
+        # The username's name only matters if the item has one, which is not known
+        # yet; the write below still refuses to replace it.
+        _refuse_taken(config_dir, names[:1])
+    except VaultAgentRefusal:
+        raise
+    except Exception:  # noqa: BLE001 - a locked or damaged store: spend nothing
+        raise VaultAgentRefusal(
+            "secret_store_error",
+            "The encrypted store could not be opened, so nothing was resolved or saved.",
+        ) from None
+
+    resolved = resolve_item(config_dir, vault_id=vault_id, item_id=item_id)
+    if is_payment_card_kind(resolved.kind):
+        raise VaultAgentRefusal("payment_card_resolve_refused", PAYMENT_CARD_RESOLVE_REFUSED)
+    expires_at = resolved.expires_at
+    if expires_at and eligibility.parse_instant(expires_at) is None:
+        expires_at = "unknown"
+    username = resolved.username if (resolved.username or "").strip() else None
+    origin = (
+        f"Radient Vault {vault_id}/{item_id}, saved unread. "
+        + (f"The Vault item expires {expires_at}; this copy does not." if expires_at else "")
+    ).strip()
+
+    from local_operator.secrets.access import open_store
+    from local_operator.secrets.errors import SecretExists
+
+    try:
+        entries = [(names[0], resolved.value, origin)]
+        if username is not None:
+            entries.append((names[1], username, f"Username for {names[0]}. {origin}"))
+        for _, text, _ in entries:
+            sink.register_redaction(text)  # False also means already registered
+            if text.strip() not in sink.redaction_values():
+                raise ValueError("redaction_unavailable")
+    except Exception:  # noqa: BLE001 - closed copy: no detail may carry the value
+        raise VaultAgentRefusal(
+            "save_failed",
+            "This session could not protect the value from being printed, so it was not saved.",
+        ) from None
+    try:
+        _refuse_taken(config_dir, tuple(name for name, _, _ in entries))
+        open_store(config_dir, create=True).set_together(
+            [(name, text.encode("utf-8"), description) for name, text, description in entries],
+            session_id=session_id,
+        )
+    except VaultAgentRefusal:
+        raise
+    except SecretExists:
+        # Taken by another session while this one was resolving.
+        raise _name_taken(" or ".join(name for name, _, _ in entries)) from None
+    except Exception:  # noqa: BLE001 - closed copy, as above
+        raise VaultAgentRefusal(
+            "save_failed",
+            f"The encrypted store did not confirm saving {names[0]}. The value was not shown. "
+            "Check op='list' for that name before trying again.",
+        ) from None
+    return SavedItem(
+        name=names[0],
+        username_name=names[1] if username is not None else None,
+        item_expires_at=expires_at,
     )
 
 

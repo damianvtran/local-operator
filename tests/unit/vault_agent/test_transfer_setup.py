@@ -298,7 +298,9 @@ async def test_prepare_denied_while_ready_here_suggests_one_dm_never_a_resend(re
     assert text.startswith("transfer_unavailable.")
     assert "recipient may not have credential transfers set up" in text
     assert "ONE plain `bridge` `dm`" in text and "lop login radient" in text
-    assert "Do not resend, retry or use vault_share" in text
+    assert "Do not resend or retry the transfer" in text
+    # Nothing left, so the Vault item route is open; it brings its own card.
+    assert "use `vault_share` if this tool offers it" in text and "confirms that on a card" in text
     assert "upstream" not in text and "Guard" not in text
     assert not any(p.endswith(("/seal", "/commit")) for p in relay.paths)
 
@@ -329,7 +331,9 @@ async def test_no_device_here_points_at_signin_or_the_readiness_check(relay, set
     result = await relay.run()
     text = _text(result)
     assert result.details["code"] == "transfer_unavailable" and needle in text
-    assert "Don't use vault_share" in text and "repeat the send request" in text
+    # Not ready means the Vault item route, on the operator's request, comes first.
+    assert text.index("use `vault_share` if this tool offers it") < text.index("lop login radient")
+    assert "repeat the send request" in text and "Use no other route" in text
     # Conditional on the operator's own message, never stated as fact.
     assert "if your operator asked you in their own message to send this" in text.lower()
     assert "Since your operator asked" not in text

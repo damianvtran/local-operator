@@ -32,6 +32,13 @@ That reader never waits for the index, so let the same background work yield
 until the finite HTTP response exits. No SSE handoff, no new pause budget, and
 no priority over another interactive open.
 
+SETTINGS PICKS. The first model switch after a server start waited a median
+~0.4 s for its 202, against ~10 ms for the next: opening the conversation had just
+released its index scan, and the pick's few worker-thread hops then competed with
+that scan for the GIL. So the POST holds too, until its response exits, and the
+applier (``SettingsApplier._run``) holds for the attempt. Both use
+``transcript_index.hold_pick``, which pauses scans but never defers one's start.
+
 WHO MAY TAKE IT. Only a request that already passes ``require_desktop`` -- the
 very dependency the desktop sessions router enforces (posture, Origin rule,
 constant-time bearer compare) -- so an unauthenticated local process cannot
@@ -81,6 +88,8 @@ TRACE_SCOPE_KEY = "local_operator.desktop_events_ingress_trace"
 #: component; the route resolves it (``pool.session``, whose lookup answers an
 #: unknown id with 404) only after this layer has run.
 _PAINT_PATH = re.compile(r"^/v1/desktop/sessions/([^/]{1,128})/(events|history)$")
+#: A model, effort, speed or folder pick (``routes.desktop_settings_intents``).
+_PICK_PATH = re.compile(r"^/v1/desktop/sessions/([^/]{1,128})/(settings-intents)$")
 _OPEN_TRACE_HEADER = b"x-lop-open-trace"
 _CLIENT_STREAM = re.compile(rb"[0-9a-f]{32}")
 
@@ -133,21 +142,25 @@ def hand_off(scope: Scope | None) -> None:
 
 
 class EarlyPaintHoldMiddleware:
-    """Let background scans yield to authenticated desktop transcript paints."""
+    """Let background scans yield to authenticated desktop paints and settings picks."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("method") != "GET":
+        method = scope.get("method") if scope["type"] == "http" else None
+        if method not in ("GET", "POST"):
             await self.app(scope, receive, send)
             return
         # Dispatch into the outer user ASGI middleware, not socket arrival or
         # HTTP parsing. Sample before matching/auth, but retain nothing on the
         # request until the same auth check that guards the hold succeeds.
         entry = (time.monotonic(), time.time() * 1000) if open_trace.enabled() else None
-        match = _PAINT_PATH.match(scope.get("path", ""))
-        if match is None or not _needs_paint_hold(match.group(2), scope.get("query_string") or b""):
+        pick = method == "POST"
+        match = (_PICK_PATH if pick else _PAINT_PATH).match(scope.get("path", ""))
+        if match is None or not (
+            pick or _needs_paint_hold(match.group(2), scope.get("query_string") or b"")
+        ):
             await self.app(scope, receive, send)
             return
         root = _root(scope.get("app"))
@@ -161,7 +174,8 @@ class EarlyPaintHoldMiddleware:
             # own dependency; this layer only declines to hold.
             await self.app(scope, receive, send)
             return
-        release = transcript_index.hold_paint(root, match.group(1))
+        hold = transcript_index.hold_pick if pick else transcript_index.hold_paint
+        release = hold(root, match.group(1))
         scope[SCOPE_KEY] = release
         try:
             if entry is None or match.group(2) != "events":

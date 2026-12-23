@@ -52,11 +52,10 @@ BEAT_INTERVAL_S = 0.05
 #: loop that fell over fails instead of blocking the worker, never to assert
 #: that a machine is fast (AGENTS.md, "Prefer a structural invariant").
 BEAT_DEADLINE_S = 45.0
-#: How long a test waits for a TRANSITION republish to land in the record, and for
-#: the one-step hop that observes it. Shorter than ``BEAT_DEADLINE_S`` on purpose:
-#: that one covers a runtime BOOTING under fleet load, while this one covers a
-#: rewrite the caller performs itself — it is a backstop for the publish having
-#: moved off the runtime's loop later, not a budget anyone expects to spend.
+#: How long a test waits for the publisher to settle, and with a margin for the
+#: one-step hop that does it. Shorter than ``BEAT_DEADLINE_S`` on purpose: that one
+#: covers a runtime BOOTING under fleet load, while this one covers one small file
+#: write. A backstop so a write that never lands fails instead of parking the loop.
 TRANSITION_DEADLINE_S = 5.0
 
 
@@ -126,41 +125,29 @@ async def test_the_beat_publishes_the_gap_it_measured_and_the_cpu_it_burned(
 
         # A TRANSITION REPUBLISH DOES NOT BLANK IT — AND DOES NOT RE-MEASURE IT.
         #
-        # DRIVEN AND READ INSIDE ONE STEP OF THE RUNTIME'S OWN LOOP, and the
-        # atomicity is the fix. ``start()`` hosts this runtime on its own thread
-        # and loop, the heartbeat is a task on that loop, and a coroutine step
-        # that never awaits cannot be interleaved by another task — so the value
-        # the transition carries forward is compared against the value that was in
-        # the record in the SAME instant, and no beat can land between them.
+        # DRIVEN AND READ INSIDE ONE STEP OF THE RUNTIME'S OWN LOOP, SETTLED ON BOTH
+        # SIDES. ``start()`` hosts this runtime on its own thread and loop, the
+        # heartbeat is a task on that loop, and a coroutine step that never awaits
+        # cannot be interleaved by another task: no beat can take a new measurement
+        # between the two reads.
         #
-        # WHAT WENT WRONG WITHOUT THAT, in the two instants this cell used to
-        # compare:
+        # THE STEP ALONE IS NOT ENOUGH, because the FILE is written by the publisher's
+        # own thread. A beat applied just before this step may still be on its way to
+        # disk, so an unsettled first read finds the measurement BEFORE it and the
+        # transition's write then publishes the newer one: a correct republish read as
+        # a re-measured one (0.05108 != 0.05228, CI run 51228245264). Waiting for
+        # ``record_settled`` before each read makes the file say what the record says.
+        # Blocking the loop on it is safe: the writer never needs this loop.
         #
-        #  * the transition was read ONCE, from the test's own thread, while the
-        #    heartbeat's liveness floor (``RuntimeServer._heartbeat_loop``)
-        #    republishes ``handle.is_conversationally_active()`` — False for an idle
-        #    test session, so it reverts the injected bit, correctly. Measured on
-        #    this host on 2026-09-21 at load 38-140, with the test's own
-        #    ``BEAT_INTERVAL_S`` of 0.05 s: ``busy=True`` survived 7.7-95 ms while
-        #    the read after ``set_busy`` cost 2.6-75 ms, so 2 of 20 trials read the
-        #    pre-transition record — 4 red runs in 100 on the unmodified tree.
-        #  * and the carried value was checked with ``>= measured``, where
-        #    ``measured`` was sampled from an EARLIER beat. ``beat_lag_s`` is a
-        #    per-beat GAP, not a timestamp, so it is not monotone: measured here at
-        #    58 of 116 consecutive observations DECREASING, by 0.11-69 ms. That
-        #    assertion therefore held only when no beat landed between the two
-        #    samples, and it got worse the moment the hop below widened that gap.
+        # One read of each side, and no retry. A retry that found the bit already set
+        # would compare the republished record with itself and pass whatever the
+        # republish had done. ``beat_lag_s`` is a per-beat GAP and not monotone, so
+        # only equality across one republish states the property; it fails on a
+        # blanked field and on a re-measured one alike.
         #
-        # The equality below is the same property stated soundly — the republish
-        # must carry the measurement forward UNCHANGED — and it fails on a blanked
-        # field and on a re-measured one alike.
-        #
-        # The bit is sharper evidence in this shape, not weaker: an idle session's
-        # floor can only ever publish ``busy=False``, so a record that reads
-        # ``busy=True`` below can only have been written by the transition
-        # republish itself. Nothing in the product is pinned to make it pass — the
-        # floor keeps beating and keeps reverting the bit; the cell stops sampling
-        # across it.
+        # ``busy`` proves which write is being read: an idle session's floor
+        # (``is_conversationally_active``) only ever publishes ``busy=False``, so a
+        # record that turns ``busy=True`` was written by the transition itself.
         # The runtime's own loop, named once and narrowed: ``_loop`` is ``None``
         # until the thread runner installs it, and the hop below must not be handed
         # a foreign loop — see the assertion beside it.
@@ -170,41 +157,29 @@ async def test_the_beat_publishes_the_gap_it_measured_and_the_cpu_it_burned(
             runtime_loop is not asyncio.get_running_loop()
         ), "the hop below must target the runtime's own loop or it deadlocks the caller"
 
-        def _transition_then_read() -> tuple[float | None, float | None, SessionRecord | None]:
-            """One step of the runtime's loop: nothing can rewrite the record in it.
+        def _settled_record() -> SessionRecord | None:
+            settled = runtime.record_settled()
+            assert settled is not None, "the runtime has no published record"
+            settled.result(TRANSITION_DEADLINE_S)
+            return _published(runtime._record.pid)
 
-            Returns the measurement published IMMEDIATELY BEFORE the transition,
-            the transition's own record, and the republished record — the third of
-            which must carry the second's measurement forward.
-            """
-            before = _published(runtime._record.pid)
+        async def _transition_between_reads() -> tuple[SessionRecord | None, SessionRecord | None]:
+            """One step of the runtime's loop, no awaits inside: the record on disk
+            immediately before the transition, and the one the transition wrote."""
+            before = _settled_record()
             runtime.set_busy(True)
-            after = _published(runtime._record.pid)
-            if before is None:
-                return (None, None, after)
-            return (before.beat_lag_s, before.cpu_since_beat_s, after)
+            return before, _settled_record()
 
-        async def _one_step(body: Any) -> Any:
-            """Park ``body`` in a single step of the runtime's loop: no awaits inside."""
-            return body()
-
-        deadline = time.monotonic() + TRANSITION_DEADLINE_S
-        before_lag: float | None = None
-        before_cpu: float | None = None
-        republished = None
-        while time.monotonic() < deadline:
-            hop = asyncio.run_coroutine_threadsafe(_one_step(_transition_then_read), runtime_loop)
-            before_lag, before_cpu, republished = await asyncio.wait_for(
-                asyncio.wrap_future(hop), timeout=TRANSITION_DEADLINE_S
-            )
-            if republished is not None and republished.busy is True:
-                break
-            # A retry is here for a publish that moves off that loop later — it is
-            # not expected to be spent today, and it is not a bet on a fast host.
-            await asyncio.sleep(BEAT_INTERVAL_S)
-        assert (
-            republished is not None and republished.busy is True
+        hop = asyncio.run_coroutine_threadsafe(_transition_between_reads(), runtime_loop)
+        before, republished = await asyncio.wait_for(
+            asyncio.wrap_future(hop), timeout=3 * TRANSITION_DEADLINE_S
+        )
+        assert before is not None and republished is not None, "the record left the disk"
+        assert (before.busy, republished.busy) == (
+            False,
+            True,
         ), "the turn-boundary republish never reached the published record"
+        before_lag, before_cpu = before.beat_lag_s, before.cpu_since_beat_s
         assert (
             before_lag is not None and before_cpu is not None
         ), "the record held no measurement for the republish to carry forward"
