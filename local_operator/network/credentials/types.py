@@ -418,6 +418,20 @@ def peer_affinity(value: Any) -> tuple[int, int] | None:
 MAX_NARROWING_LIST_ENTRIES = 2000
 
 
+def _wire_lent_source(value: Any) -> str:
+    """A peer's ``lent_source``, or ``""`` for anything but the two lendable kinds."""
+    from local_operator.network.credentials.github import LENDABLE_SOURCES
+
+    return value if isinstance(value, str) and value in LENDABLE_SOURCES else ""
+
+
+def _wire_lent_expires(value: Any) -> str:
+    """A peer's ``lent_expires`` parsed to our own spelling, so no peer text is printed."""
+    from local_operator.network.credentials.github import normalise_expires
+
+    return normalise_expires(value)
+
+
 def _bounded_narrowing(value: Any) -> dict[str, Any]:
     """A ``Grant.narrowing`` map a peer sent, bounded to shapes this build reads.
 
@@ -594,7 +608,14 @@ BROKER_ERROR_TTL_MS: dict[str, int] = {
     # through to a wider one. Owner-side states no retry from the borrower can
     # change, so they cache long like the App's own codes.
     "github_token_unusable": 300_000,
+    # Only owners older than the limited-credential rule send this one.
     "github_gh_unusable": 300_000,
+    # The owner has nothing it may lend: only a gh login, or a stored token that
+    # is not fine-grained. A person repairs it there.
+    "github_limited_token_required": 300_000,
+    "github_token_not_limited": 300_000,
+    # GitHub did not settle what the token is: honour the owner's retry hint.
+    "github_token_unverified": 0,
     # The store itself could not be read, so no arm could be resolved — the
     # ladder STOPS rather than serving a wider arm (review round 1, M1).
     "github_store_unreadable": 300_000,
@@ -898,6 +919,13 @@ class Grant:
     #: gets NO extension (the hold ends at ``grant_expires_at_ms``, today's bound).
     #: Approved 2026-11-13 (C5); see ``credentials.OFFLINE_HOLD_S``.
     hold_until_ms: int = 0
+    #: ON THE WIRE, information only: which kind of GitHub credential this is
+    #: (``app`` / ``token``) and when GitHub says a token expires
+    #: (``github.normalise_expires``'s spellings). NOT ``token_expires_at_ms``: a
+    #: non-zero value there means "an App token GitHub can revoke" to every
+    #: borrower (``github.is_installation_grant``). Empty from an older owner.
+    lent_source: str = ""
+    lent_expires: str = ""
     #: PROCESS-LOCAL receipt stamps, never on the wire (``GrantCache.put`` sets
     #: them once): THIS device's wall clock and sleep-inclusive clock when the grant
     #: arrived. The borrower's own cap on the hold is measured from these, so an
@@ -959,6 +987,10 @@ class Grant:
             detail["identity"] = dict(self.identity)
         if self.narrowing:
             detail["narrowing"] = dict(self.narrowing)
+        if self.lent_source:
+            detail["lent_source"] = self.lent_source
+        if self.lent_expires:
+            detail["lent_expires"] = self.lent_expires
         if self.hold_until_ms:
             # Only when stated, so the frame to/from an older peer is unchanged.
             detail["hold_until_ms"] = self.hold_until_ms
@@ -980,7 +1012,9 @@ class Grant:
         ref_row = ref if isinstance(ref, dict) else {}
         scope_row = scope if isinstance(scope, dict) else {}
         identity = detail.get("identity")
-        return cls(
+        from local_operator.network.credentials.github import may_be_gh_login
+
+        grant = cls(
             access_token=str(detail.get("access_token") or ""),
             kind=str(detail.get("token_kind") or "bearer"),
             # A garbled expiry reads as 0 — already expired — so ``GrantCache`` never
@@ -1010,7 +1044,15 @@ class Grant:
             latency_ms=peer_int(detail.get("latency_ms")),
             grant_id=str(detail.get("grant_id") or ""),
             narrowing=_bounded_narrowing(detail.get("narrowing")),
+            lent_source=_wire_lent_source(detail.get("lent_source")),
+            lent_expires=_wire_lent_expires(detail.get("lent_expires")),
         )
+        if may_be_gh_login(grant):
+            # No offline hold: it ends with its lease unless the owner renews it under
+            # the limited-token rule. Decided here so that a session, a subagent and the
+            # relay all read the same grant.
+            grant.hold_until_ms = 0
+        return grant
 
 
 # ---------------------------------------------------------------------------

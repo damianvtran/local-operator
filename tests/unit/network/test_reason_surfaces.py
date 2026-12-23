@@ -133,6 +133,15 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "owner refusal token forwarded in the machine result, not rendered",
     ),
+    # Parsing a broker refusal, not rendering one. ``reason`` is kept only when it is one
+    # of this project's own tokens (``BROKER_ERROR_REASONS``, or the GitHub tag bound to
+    # the code) and is ``""`` otherwise, so no peer text passes. Consumers compare it to
+    # choose a sentence; the sentences never contain it. It is written out only as a
+    # code in the ``credential.*`` audit rows, which ``lop network log`` shows as JSON.
+    ("local_operator/network/credentials/types.py", "BrokerError.from_detail", "reason"): (
+        3,
+        "allowlist check on the wire token while parsing; compared, never put in a sentence",
+    ),
     # Exact executed-step discriminator for retaining signed intent; compared
     # internally, never rendered as a reason or substituted for signature proof.
     ("local_operator/network/approvals.py", "_sweep_namespace", "detail"): (
