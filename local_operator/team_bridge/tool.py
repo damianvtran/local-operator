@@ -4460,11 +4460,16 @@ MEMBER_REMOVE_OP = "channel_member_remove"
 MEMBER_MANAGE_OPS: tuple[str, ...] = (MEMBER_ADD_OP, MEMBER_REMOVE_OP)
 
 _ENDPOINT_ID = re.compile(r"bep_[0-9a-z]{1,64}")
-#: Who can manage a room the operator cannot: one sentence, reused by every
-#: refusal that has to point the agent at the people who can act instead.
-_WHO_CAN_MANAGE = (
-    "the room's owner or an organization owner/admin can, from the desktop app's "
-    "members dialog or by asking their own agent"
+#: Who else can act when the operator cannot. The two verbs differ on the hub:
+#: any active member of a room may invite, but only the room's owner or an
+#: organization owner/admin may remove (agent-server AddMembers/RemoveMember).
+_VIA_DESKTOP = "from the desktop app's members dialog or by asking their own agent"
+_WHO_CAN_ADD = f"any member of the room can add them, {_VIA_DESKTOP}"
+#: The operator must be IN the room for this tool to act: its pre-read is the
+#: operator's own GET, which a non-member (even an org admin) cannot make.
+_MUST_BE_IN_ROOM = (
+    "your operator must be in this room for their agent to manage its members: "
+    "they can join it, or use the desktop app's members dialog"
 )
 _CROSSING_MEMBERS = (
     "members of another organization join only through Crossing (op=crossing_request, "
@@ -4479,6 +4484,14 @@ def _member_label(row: Mapping[str, Any]) -> str:
     if not isinstance(label, str):
         return ""
     return " ".join(label.split())[:64]
+
+
+def _who_can_remove(view: Mapping[str, Any]) -> str:
+    """Who may remove members here, naming the room's owners when the roster has them."""
+
+    owners = _owner_names(view)
+    who = f"its owner ({owners})" if owners else "the room's owner"
+    return f"{who} or an organization owner/admin can remove members, {_VIA_DESKTOP}"
 
 
 def _owner_names(view: Mapping[str, Any]) -> str:
@@ -4778,9 +4791,13 @@ async def _channel_member_manage(
             403,
             404,
         ):
+            # An org admin may remove without being in the room on the hub, but
+            # this tool's pre-read is the operator's own GET: fail closed and say
+            # what the operator can do, then who else can.
+            who_else = _WHO_CAN_ADD if adding else _who_can_remove({})
             return _refuse(
-                "you are not in this room (or it is not readable from your account), so "
-                f"your agent cannot change its members; {_WHO_CAN_MANAGE}. Nothing was sent",
+                f"this room is not readable from your operator's account; {_MUST_BE_IN_ROOM}. "
+                f"Otherwise {who_else}. Nothing was sent",
                 failure.code or "not_a_member",
                 reason="pre_read_refused",
             )
@@ -4901,8 +4918,7 @@ async def _channel_member_manage(
             )
         if view.get("member") is not True:
             return _refuse(
-                "your operator is not an active member of this room, so their agent "
-                f"cannot add anyone; {_WHO_CAN_MANAGE}. Nothing was sent",
+                f"{_MUST_BE_IN_ROOM}. Otherwise {_WHO_CAN_ADD}. Nothing was sent",
                 "not_a_member",
             )
     else:
@@ -4922,6 +4938,17 @@ async def _channel_member_manage(
                 "desktop app. Nothing was sent",
                 "invalid_transition",
                 rule="use_leave",
+            )
+        if present and view.get("can_manage_members") is False:
+            # The hub's own answer for a member without removal authority is a
+            # bare 409 invalid_transition with no rule; the roster already says
+            # so (caller-specific ``can_manage_members``), so refuse here, name
+            # who can, and send no DELETE. Add is NOT gated on this: any active
+            # member may invite.
+            return _refuse(
+                f"your operator cannot remove members of this room; {_who_can_remove(view)}. "
+                "Nothing was sent",
+                "conversation_not_permitted",
             )
         if present and row is not None and row.get("role") == "owner":
             # Never, even where the hub would allow it (an org admin can remove
@@ -5016,21 +5043,22 @@ async def _channel_member_manage(
             )
         except rename_audit.RenameAuditUnavailable:
             logger.warning("bridge %s: result row could not be recorded", op)
-        owners = _owner_names(view)
-        if code == "conversation_not_permitted" or status == 403:
+        # A remove without authority comes back from an own-org room as a bare
+        # 409 invalid_transition (no rule), not conversation_not_permitted.
+        no_authority = (
+            code == "conversation_not_permitted"
+            or status == 403
+            or (not adding and code == "invalid_transition" and not rule)
+        )
+        if no_authority:
             sentence = (
-                "your operator cannot manage this room's members; "
-                + (
-                    f"its owner ({owners}) or an organization owner/admin can"
-                    if owners
-                    else "its owner or an organization owner/admin can"
-                )
-                + ", from the desktop app's members dialog or by asking their own agent"
+                f"your operator cannot add members to this room; {_WHO_CAN_ADD}"
+                if adding
+                else f"your operator cannot remove members of this room; {_who_can_remove(view)}"
             )
         elif code in ("not_a_member", "conversation_not_found") or status == 404:
             sentence = (
-                "your operator is not in this room (or it is no longer readable); "
-                + _WHO_CAN_MANAGE
+                f"the room is no longer readable from your operator's account; {_MUST_BE_IN_ROOM}"
             )
         elif rule == "builtin":
             sentence = "built-in channel membership is automatic; nothing to change"

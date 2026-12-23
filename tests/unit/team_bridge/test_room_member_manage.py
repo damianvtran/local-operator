@@ -339,33 +339,95 @@ async def test_the_owners_own_add_of_its_pending_agent_is_consent_not_a_noop(
 
 
 @pytest.mark.asyncio
-async def test_no_permission_names_who_can(tmp_path: Path) -> None:
-    hub = FakeHub([_human(ME), _human(OWNER, role="owner", display_label="Olu"), _human(BEN)])
-    hub.write_refusal = (
-        403,
-        {"msg": "not permitted", "code": "conversation_not_permitted"},
+async def test_no_removal_authority_refuses_from_the_roster_with_zero_writes(
+    tmp_path: Path,
+) -> None:
+    # The real hub's roster carries the caller-specific ``can_manage_members``;
+    # a plain member cannot remove, so nothing is sent and the owner is named.
+    hub = FakeHub(
+        [_human(ME), _human(OWNER, role="owner", display_label="Olu"), _human(BEN)],
+        can_manage_members=False,
     )
     details = await _run(tmp_path, hub, _remove(BEN), _witness_for(f"remove {BEN} from {CID}"))
 
-    assert details["ok"] is False
-    assert details["code"] == "conversation_not_permitted"  # the hub's own code is kept
-    assert details["http_status"] == 403
-    assert "cannot manage this room's members" in details["error"]
+    assert details["ok"] is False and details["code"] == "conversation_not_permitted", details
+    assert "cannot remove members of this room" in details["error"]
     assert f"Olu ({OWNER})" in details["error"]
     assert "organization owner/admin" in details["error"]
-    assert len(hub.writes) == 1
-    assert [r["outcome"] for r in _audit(tmp_path)] == ["authorized", "conversation_not_permitted"]
+    assert "members dialog" in details["error"]
+    assert hub.writes == []
+    assert [r["outcome"] for r in _audit(tmp_path)] == ["conversation_not_permitted"]
 
 
 @pytest.mark.asyncio
-async def test_operator_outside_the_room_is_told_who_can_add(tmp_path: Path) -> None:
+async def test_adding_is_not_gated_on_removal_authority(tmp_path: Path) -> None:
+    # Any active member may invite on the hub, so the same roster still adds.
+    hub = FakeHub([_human(ME), _human(OWNER, role="owner")], can_manage_members=False)
+    details = await _run(tmp_path, hub, _add(BEN), _witness_for(f"add {BEN} to {CID}"))
+    assert details["state"] == "added", details
+    assert len(hub.writes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        # The real own-org answer for a member without authority: no details.
+        (409, {"msg": "not allowed", "code": "invalid_transition"}),
+        (403, {"msg": "not permitted", "code": "conversation_not_permitted"}),
+    ],
+)
+async def test_a_hub_no_authority_refusal_names_who_can(
+    tmp_path: Path, status: int, body: dict[str, Any]
+) -> None:
+    # The roster said the operator could manage, but the hub disagreed at write time.
+    hub = FakeHub([_human(ME), _human(OWNER, role="owner", display_label="Olu"), _human(BEN)])
+    hub.write_refusal = (status, body)
+    details = await _run(tmp_path, hub, _remove(BEN), _witness_for(f"remove {BEN} from {CID}"))
+
+    assert details["ok"] is False
+    assert details["code"] == body["code"]  # the hub's own code is kept
+    assert details["http_status"] == status
+    assert "cannot remove members of this room" in details["error"]
+    assert f"Olu ({OWNER})" in details["error"]
+    assert "this message" not in details["error"]  # never the hub's generic text
+    assert len(hub.writes) == 1
+    assert [r["outcome"] for r in _audit(tmp_path)] == ["authorized", body["code"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["add", "remove"])
+async def test_operator_outside_the_room_is_told_to_join_and_who_else_can(
+    tmp_path: Path, op: str
+) -> None:
     hub = FakeHub([_human(OWNER, role="owner")])
     hub.read_refusal = (404, {"msg": "not found", "code": "conversation_not_found"})
-    details = await _run(tmp_path, hub, _add(BEN), _witness_for(f"add {BEN} to {CID}"))
+    args, command = (
+        (_add(BEN), f"add {BEN} to {CID}")
+        if op == "add"
+        else (_remove(BEN), f"remove {BEN} from {CID}")
+    )
+    details = await _run(tmp_path, hub, args, _witness_for(command))
 
     assert details["ok"] is False and details["code"] == "conversation_not_found"
-    assert "room's owner or an organization owner/admin" in details["error"]
+    # Even an org admin must be in the room for the agent to act: say so first.
+    assert "must be in this room for their agent to manage" in details["error"]
     assert "members dialog" in details["error"]
+    if op == "add":
+        assert "any member of the room can add them" in details["error"]
+    else:
+        assert "organization owner/admin can remove members" in details["error"]
+    assert hub.writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_member_add_says_any_member_can_invite(tmp_path: Path) -> None:
+    # A tenant channel the operator can read but has not joined.
+    hub = FakeHub([_human(OWNER, role="owner")], member=False)
+    details = await _run(tmp_path, hub, _add(BEN), _witness_for(f"add {BEN} to {CID}"))
+    assert details["code"] == "not_a_member", details
+    assert "must be in this room" in details["error"]
+    assert "any member of the room can add them" in details["error"]
     assert hub.writes == []
 
 
