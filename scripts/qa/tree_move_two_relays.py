@@ -119,6 +119,7 @@ import textwrap
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from uuid import uuid4
@@ -1311,14 +1312,19 @@ def scenario_imposter(a: Device, b: Device, args: argparse.Namespace) -> None:
 def scenario_damaged_roster(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_wide_tree(a, "dr", 3, 3)
     roster = a.sessions / tree["parent"] / "subagent-roster.v1.json"
-    damaged = roster.read_bytes()[: roster.stat().st_size // 2]
+    whole = roster.read_bytes()
+    damaged = whole[: len(whole) // 2]
     roster.write_bytes(damaged)
     before = digests(a, tree["members"])
     receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
     summarize("receipt (unparseable roster)", receipt)
     refused_untouched(a, b, tree["members"], before, receipt)
     # Outside the content digest, so it needs its own check.
-    require(roster.read_bytes() == damaged, "the damaged roster was rewritten")
+    same = roster.read_bytes() == damaged
+    # Put back: ``sessions cleanup`` removes nothing while ANY roster is unreadable, which
+    # would break the later cases that need the real retention pass.
+    roster.write_bytes(whole)
+    require(same, "the damaged roster was rewritten")
 
 
 def scripted(*calls: tuple[str, dict[str, Any]]) -> str:
@@ -1596,7 +1602,7 @@ def scenario_crash_leftovers(a: Device, b: Device, args: argparse.Namespace) -> 
     lost_rollback(a, b, "unsent")
 
 
-def hop(src: Device, dst: Device, tree: dict[str, Any]) -> None:
+def hop(src: Device, dst: Device, tree: dict[str, Any]) -> dict[str, Any]:
     """One forward move issued on ``src``: every member lands, equal, and leaves ``src``."""
     before = digests(src, tree["members"])
     receipt = move(src, dst, tree["parent"], "--yes", "--no-engage-on-arrival")
@@ -1608,6 +1614,42 @@ def hop(src: Device, dst: Device, tree: dict[str, Any]) -> None:
     require(not present(src, tree["members"]), f"{src.name} still holds a member")
     compare_tree(tree, before, digests(dst, tree["members"]))
     require(not staging_residue(dst), f"{dst.name} staging residue: {staging_residue(dst)}")
+    return receipt
+
+
+def subagents_on(dev: Device) -> set[str]:
+    """Every session on ``dev`` marked as a subagent that has a transcript to open."""
+    found = set()
+    for marker in dev.sessions.glob("*/origin.json"):
+        if (marker.parent / "transcript.jsonl").is_file():
+            if json.loads(marker.read_text()).get("origin") == "subagent":
+                found.add(marker.parent.name)
+    return found
+
+
+def all_open(devices: list[Device], seen: dict[str, set[str]]) -> None:
+    """Open every subagent a case left behind, on whichever device now holds it.
+
+    A move takes each member's writer lease; one the relay never released shows up only
+    here, as a session that refuses to open. The relays keep running, so nothing frees it.
+    """
+    for dev in devices:
+        stop_all_sessions(dev)  # a session's own idle runtime would refuse a second opener
+        todo = sorted(subagents_on(dev) - seen[dev.name])
+        text = f"rig after {uuid4().hex[:8]}"
+
+        def opens(sid: str) -> str:
+            run = dev.lop("exec", "--resume", sid, text, ok=False)
+            if run.returncode == 0 and answered(dev, sid, text):
+                return ""
+            return f"{sid}: {(_tail(run.stderr).splitlines() or ['no answer'])[-1][:200]}"
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            bad = [line for line in pool.map(opens, todo) if line]
+        print(f"  subagents now on {dev.name}: {len(todo) - len(bad)}/{len(todo)} open by id")
+        require(
+            not bad, f"{len(bad)} subagents on {dev.name} do not open, e.g. {bad[0] if bad else ''}"
+        )
 
 
 def use_after_hops(dev: Device, tree: dict[str, Any], child: str) -> None:
@@ -1720,16 +1762,25 @@ def scenario_round_trip(a: Device, b: Device, args: argparse.Namespace) -> None:
 
     def id_taken() -> None:
         tree = seed_tree(a, "rt", 1)
-        lead = tree["children"]["lead"]["id"]
-        # An unrelated conversation on B already has the lead's id, so the lead stays on A.
-        # On the way back, the nested child's record then names THAT session on B.
+        stay = [tree["children"][k]["id"] for k in ("lead", "nested")]
+        lead = stay[0]
+        # An unrelated conversation on B already has the lead's id, so the lead stays on A,
+        # and so does its nested child: B must not file it under a stranger's session.
         (b.sessions / exec_session(b, "[rt] unrelated")).rename(b.sessions / lead)
-        on_a, on_b = digests(a, [lead])[lead], digests(b, [lead])[lead]
-        there_and_back(without_lead(tree))
-        same_a = (digests(a, [lead])[lead] or {}).get("raw") == on_a["raw"]
-        same_b = (digests(b, [lead])[lead] or {}).get("raw") == on_b["raw"]
-        print(f"  the lead on A unchanged={same_a}; B's own session unchanged={same_b}")
+        on_a, on_b = digests(a, stay), digests(b, [lead])[lead]
+        rest = {**tree, "members": [s for s in tree["members"] if s not in stay]}
+        receipt = hop(a, b, rest)
+        left = {r["session_id"]: r["reason"] for r in receipt["subagents"]["left"]}
+        print(f"  left on A: {left}")
+        require(set(left) == set(stay), f"the receipt names {left}, wanted {stay}")
+        hop(b, a, rest)
+        now_a, now_b = digests(a, stay), digests(b, [lead])[lead]
+        same_a = all(now_a[s] and now_a[s]["raw"] == on_a[s]["raw"] for s in stay)
+        same_b = bool(now_b) and now_b["raw"] == on_b["raw"]
+        print(f"  lead and nested on A unchanged={same_a}; B's own session unchanged={same_b}")
         require(same_a and same_b, "a session that should have stayed was changed or moved")
+        for sid in tree["members"]:
+            open_by_id(a, sid)
 
     each_half(
         {
@@ -2058,8 +2109,14 @@ def main() -> int:
             banner(f"scenario: {name}")
             for dev in devices:
                 dev.old_residue |= set(staging_residue(dev))
+            seen = {dev.name: subagents_on(dev) for dev in devices}
             try:
-                SCENARIOS[name](a, b, args)
+                try:
+                    SCENARIOS[name](a, b, args)
+                finally:
+                    # Raises over the case's own error on purpose: a session nobody can
+                    # open is the worse result, and the case's error stays chained to it.
+                    all_open(devices, seen)
                 verdict = "PASS"
                 why = ""
                 if name in KNOWN_DEFERRED:
@@ -2069,6 +2126,8 @@ def main() -> int:
                 verdict, why = "KNOWN-DEFERRED", str(err)
             except RigError as err:
                 print(f"  FAIL: {err}")
+                if isinstance(err.__context__, RigError):
+                    print(f"  and before that: {err.__context__}")
                 verdict, why = "FAIL", str(err).splitlines()[0][:420]
             if name in KNOWN_DEPENDENCY:
                 verdict = f"KNOWN-DEPENDENCY: {verdict}"
