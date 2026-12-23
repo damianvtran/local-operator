@@ -1855,6 +1855,48 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Sweeps terminal queue records past the TTL out of <config>/network/queue/ "
         "(the glob's own move-*.json matches); the directory is a sibling of sessions/",
     ),
+    # -- the heavy-job line (PR #5654): flocked files in <config>/run/heavy-jobs/queue/ --
+    # Reviewed with ``queue/`` pointed at a fake ``sessions/`` tree by symlink: the
+    # session directory, its transcript and a DIRECTORY with a ticket's name survived.
+    (
+        "local_operator/heavy_lease.py::join_line",
+        "os.rename",
+        "Renames the FILE this call just created with O_EXCL to a sibling name in "
+        "<config>/run/heavy-jobs/queue/. The name is time, pid and 8 random hex digits, "
+        "with no session id, and renaming a file over a directory fails",
+    ),
+    (
+        "local_operator/heavy_lease.py::join_line",
+        "<path>.unlink",
+        "Removes only this call's own pending dot-file after a failure; unlink refuses "
+        "directories",
+    ),
+    (
+        "local_operator/heavy_lease.py::Ticket.close",
+        "<path>.unlink",
+        "The path is the ticket `join_line` built, or the name `_put_first` gave it, found "
+        "by its pid and random part in the same directory; names are never reused, and "
+        "unlink refuses directories",
+    ),
+    (
+        "local_operator/heavy_lease.py::_put_first",
+        "os.rename",
+        "Renames a waiting job's ticket FILE within <config>/run/heavy-jobs/queue/, from a "
+        "listed name that fully matches `_TICKET_NAME` to the same name with an earlier "
+        "time; neither can hold a slash or a session id",
+    ),
+    (
+        "local_operator/heavy_lease.py::_note_start",
+        "<path>.unlink",
+        "The fixed file <config>/run/heavy-jobs/queue/first-starts; unlink refuses directories",
+    ),
+    (
+        "local_operator/heavy_lease.py::_look",
+        "<path>.unlink",
+        "Only a listed name that fully matches `_TICKET_NAME` and whose lock is free: no "
+        "session or transcript file has that form, a name cannot hold a slash, a symlink "
+        "loses only the link, and unlink refuses directories",
+    ),
     # -- the mesh send queue (PR #4956): every op via a no-follow directory fd --
     # ``network/mailqueue.py`` opens ``<config>/network/mailqueue`` and each
     # ``<device>`` directory with O_DIRECTORY|O_NOFOLLOW (a symlink is refused, so

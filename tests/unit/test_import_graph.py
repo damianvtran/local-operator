@@ -857,6 +857,9 @@ _RESCUE_LEAF_MODULES = frozenset(
         "local_operator.session.runtime.registry",
         "local_operator.session.runtime.rescue",
         "local_operator.session.runtime.types",
+        # Stdlib-only by its own import contract; ``registry`` keeps a stat-validated
+        # cache of each record's folder in it.
+        "local_operator.stat_cache",
     }
 )
 

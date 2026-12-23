@@ -821,7 +821,7 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     paint path.
 
     It is deliberately not used for dispatch, and the reason is measured rather
-    than stylistic. This protocol carries 166 public members and a POSITIVE
+    than stylistic. This protocol carries 168 public members and a POSITIVE
     ``isinstance`` walks every one of them; measured on an arm64 host, CPython
     3.12.13, min-of-seven over 2,000 iterations:
 
@@ -933,7 +933,8 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     through, 166 once ``inline_ui_provider_login_capable`` joined the viewer
     contract so the desktop bridge checks the authenticated owner's negotiated
     provider-login capability through a declared member rather than an
-    undeclared duck-probe), so
+    undeclared duck-probe, 168 once the bridge needed ``owner_stream_live`` and
+    ``set_owner_view_callback`` to serve a peer's content by its live stream), so
     recompute it
     rather
     than adjusting it by the size of your own change.
@@ -1022,6 +1023,14 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
         So it does NOT distinguish never-bound from lost. A caller needing
         that reads ``degraded_reason`` or ``runtime_pid``; a caller asking
         "is a turn reachable right now" wants exactly this.
+        """
+        ...
+
+    @property
+    def owner_stream_live(self) -> bool:
+        """Whether the owner's stream that delivered this state is still open.
+
+        Not :attr:`is_cold`, which is also True while a healthy connection re-syncs.
         """
         ...
 
@@ -1939,6 +1948,10 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
 
     def set_refresh_callback(self, callback: Callable[[], Any] | None) -> None:
         """Called when the runtime retired itself for a newer build."""
+        ...
+
+    def set_owner_view_callback(self, callback: Callable[[bool], None] | None) -> None:
+        """Called ``True`` when the owner's stream is synced, ``False`` when it refuses view."""
         ...
 
     def set_drain_callback(self, callback: Callable[..., Any] | None) -> None:

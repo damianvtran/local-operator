@@ -23,5 +23,21 @@
   "cli.services_heavy.not_runtime_max": "{value} không phải là số giây nguyên từ {low} đến {high}",
   "cli.services_heavy.runtime_exceeded": "stopped: lần chạy đã vượt quá giới hạn thời gian chạy {limit} giây (mã thoát {code}); hãy tăng giới hạn bằng --runtime-max SECONDS, hoặc bằng --timeout trên run_bounded.py mà nó bao bọc",
   "cli.services_heavy.teardown_unproven": "teardown unproven: một phần của lần chạy vẫn còn tồn tại {wait} giây sau SIGKILL; khe vẫn được giải phóng (mã thoát {code})",
-  "cli.services_heavy.start_unconfirmed": "stopped: không thể xác nhận scope systemd đã khởi động ({reason}); lệnh có thể đã chạy một phần, đã bị dừng và không được chạy lại; hãy kiểm tra tác dụng phụ trước khi thử lại"
+  "cli.services_heavy.start_unconfirmed": "stopped: không thể xác nhận scope systemd đã khởi động ({reason}); lệnh có thể đã chạy một phần, đã bị dừng và không được chạy lại; hãy kiểm tra tác dụng phụ trước khi thử lại",
+  "cli.services_heavy.first": "Chỉ dành cho việc sửa lỗi trên production hoặc xử lý sự cố: đưa tác vụ này lên trước các tác vụ thông thường đang chờ. Bắt buộc nêu lý do; lý do được status hiển thị và lưu trong nhật ký kiểm toán. Tác vụ đang chạy không bao giờ bị ngắt. Tối đa {most} tác vụ có thể chờ ở đầu hàng, và sau khi {most} tác vụ trong số đó bắt đầu liên tiếp, tác vụ thông thường chờ lâu nhất sẽ đến lượt",
+  "cli.services_heavy.first_verb": "Chỉ dành cho việc sửa lỗi trên production hoặc xử lý sự cố: đưa một tác vụ đang chờ lên trước các tác vụ thông thường đang chờ. Tác vụ đang chạy không bao giờ bị ngắt. Tối đa {most} tác vụ có thể chờ ở đầu hàng",
+  "cli.services_heavy.first_target": "pid hoặc id của tác vụ đang chờ, như `lop services heavy status` hiển thị",
+  "cli.services_heavy.first_reason": "Vì sao tác vụ không thể chờ đến lượt; được status hiển thị và lưu trong nhật ký kiểm toán",
+  "cli.services_heavy.first_blank": "lý do để trống; tác vụ chỉ được lên đầu hàng khi có nêu lý do",
+  "cli.services_heavy.first_moved": "đã đưa lên trước các tác vụ thông thường đang chờ: {job}. Các tác vụ đang chạy không bị ngắt",
+  "cli.services_heavy.first_already": "đã ở đầu hàng từ trước: {job}",
+  "cli.services_heavy.first_full": "chưa đưa lên đầu hàng: đã có {most} tác vụ ở đầu hàng, mức tối đa cho phép: {jobs}.",
+  "cli.services_heavy.first_several": "chưa đưa lên đầu hàng: {target} có nhiều tác vụ đang chờ. Hãy chỉ định một tác vụ theo id: {jobs}",
+  "cli.services_heavy.first_old": "chưa đưa lên đầu hàng: {job} được xếp hàng bởi một phiên bản lop cũ hơn; không thể di chuyển tác vụ của phiên bản đó",
+  "cli.services_heavy.first_none": "chưa đưa lên đầu hàng: không có tác vụ đang chờ nào khớp với {target}. `lop services heavy status` liệt kê các tác vụ đang chờ",
+  "cli.services_heavy.first_busy": "chưa đưa lên đầu hàng: hiện không thể thay đổi hàng đợi.",
+  "cli.services_heavy.first_waits": "Tác vụ này chờ theo thứ tự đến.",
+  "cli.services_heavy.waiter": "  đang chờ, vị trí {place}: {job}, id {id}, đã chờ {age}, sẽ thôi chờ sau {left}",
+  "cli.services_heavy.waiter_no_limit": "  đang chờ, vị trí {place}: {job}, id {id}, đã chờ {age}",
+  "cli.services_heavy.waiter_first": "    đã đưa lên đầu hàng: {reason} (bởi {by})"
 }

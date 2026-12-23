@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
 from local_operator.i18n.keys import cli_network_join as _network_join
+from local_operator.i18n.keys import cli_network_member as _network_member
 from local_operator.i18n.keys import cli_network_send as _network_send
 from local_operator.i18n.keys import cli_network_sessions as _network_sessions
 from local_operator.i18n.keys import wire_github as _github_strings
@@ -1584,10 +1585,10 @@ def _relay_call(
     for a thing that never happened is the defect this parameter exists to make
     visible.
 
-    ``allow_no_relay`` is narrower: member removal may run locally only when no
-    live relay record exists. Once a running relay was asked, silence can mean
-    its operation failed or partially completed, not permission to repeat the
-    destructive operation offline. Keep that distinction at this single lookup.
+    ``allow_no_relay`` is narrower: an offline-capable mutation may run locally
+    only when no live relay record exists. It takes precedence over
+    ``report_unsent`` only for that no-record case. A contacted relay's silence
+    is not permission to repeat an operation offline.
     ``no_answer_message`` lets the caller name its already-resolved context;
     it is display-only and never sent in the control frame or read back from disk.
 
@@ -1603,6 +1604,8 @@ def _relay_call(
     from local_operator.network import relay, store
 
     record = store.find_own_relay()
+    if record is None and allow_no_relay:
+        return None
     if record is None and report_unsent:
         from local_operator.network.types import ControlRequestUnsent
 
@@ -1614,7 +1617,7 @@ def _relay_call(
         else None
     )
     if reply is None:
-        if allow_no_answer or (allow_no_relay and record is None):
+        if allow_no_answer:
             return None
         from local_operator.network.types import MeshRefusal
 
@@ -2164,22 +2167,42 @@ def _apply_capability_change(
     ``Any`` for the change, not ``CapabilityChange``: it is defined in ``relay.py``,
     which this module imports lazily so ``lop network --help`` stays stdlib-fast.
     """
+    from local_operator.i18n.text import tr
     from local_operator.network import store
     from local_operator.network.relay import (
         CapabilityChange,
         capability_change_event,
         set_member_capabilities,
     )
+    from local_operator.network.types import ControlRequestUnsent, MeshRefusal
 
+    text = tr("cli.network_member")
     fields: dict[str, Any] = {"grant": list(grant)} if grant else {"revoke": list(revoke)}
-    live = _relay_call(
-        "net_member_caps",
-        network=record.network_id,
-        device_id=device_id,
-        allow_no_answer=True,
-        **fields,
-    )
+    try:
+        live = _relay_call(
+            "net_member_caps",
+            network=record.network_id,
+            device_id=device_id,
+            allow_no_relay=True,
+            no_answer_message=text(_network_member.caps_unconfirmed()),
+            report_unsent=True,
+            **fields,
+        )
+    except ControlRequestUnsent:
+        # A relay was discovered; the control client never wrote the op line.
+        # Do not infer offline from failure to connect or authenticate locally.
+        raise MeshRefusal(CODE_RELAY_UNAVAILABLE, _relay_unavailable_message()) from None
     if live is not None:
+        if "view" in revoke:
+            verified = live.get("view_retirement_verified")
+            if verified is False:
+                raise MeshRefusal(
+                    "view_revoke_incomplete", text(_network_member.view_revoke_incomplete())
+                )
+            if verified is not True:
+                raise MeshRefusal(
+                    "relay_restart_required", text(_network_member.view_revoke_unverified())
+                )
         return (
             CapabilityChange(
                 device_id=str(live.get("device_id") or device_id),
@@ -2193,6 +2216,10 @@ def _apply_capability_change(
     from local_operator.network.audit import AuditLog
 
     with store.mutate(record.network_id) as fresh:
+        # A stale heartbeat hides a wedged relay from the contact lookup, but
+        # cannot prove it has no transports. Offline fallback must not edit then.
+        if store.scan_own_relay()[0] is not None:
+            raise MeshRefusal(CODE_RELAY_UNAVAILABLE, _relay_unavailable_message())
         change = set_member_capabilities(fresh, device_id=device_id, **fields)
         if change.changed:
             store.save(fresh)

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -599,6 +602,9 @@ def test_tier3a_bounds_high_fanout_modules_and_preserves_monotonicity() -> None:
     )
     assert transcript.tier == "3a" and transcript.lane == "tiered"
     transcript_sel = {t for s in transcript.unit_shards for t in s}
+    scanners = merge_gate_plan.affected_tests.tree_scan_tests(
+        REPO, ["local_operator/session/transcript.py"]
+    )
     assert any(t.startswith("tests/unit/session/") for t in transcript_sel)
     cross_subsys = [
         t
@@ -606,9 +612,13 @@ def test_tier3a_bounds_high_fanout_modules_and_preserves_monotonicity() -> None:
         if not t.startswith("tests/unit/session/")
         and t not in merge_gate_plan.CORE_SMOKE_PACK
         and t not in merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS
+        and t not in scanners  # selected for what they read, outside the import cap
     ]
     assert len(cross_subsys) <= merge_gate_plan.TIER3A_FANOUT_MAX_FILES, len(cross_subsys)
-    assert transcript.projected_unit_seconds < 3200.0, transcript.projected_unit_seconds
+    # The budget bounds importer fan-out; scanners are a fixed extra on any change.
+    weights, fallback = merge_gate_plan.shard_tests.load_weights(REPO / "tests/durations.json")
+    fan_out = transcript.projected_unit_seconds - sum(weights.get(t, fallback) for t in scanners)
+    assert fan_out < 3200.0, fan_out
     for reader in merge_gate_plan.GLOBAL_LONG_LIVED_PY_READERS:
         file_part = reader.split("::", 1)[0]
         assert reader in transcript_sel or file_part in transcript_sel
@@ -1117,3 +1127,61 @@ def test_loaded_tree_change_arms_the_lost_install_e2e_and_packaging(tmp_path: Pa
     assert "tests/e2e/test_runtime_refresh_e2e.py" in p.e2e_targets
     assert "tests/unit/test_loaded_tree.py" in p.unit_shards[0]
     assert ci_scope.flags_for(["python"], ["local_operator/loaded_tree.py"], False)["packaging"]
+
+
+_TREE_COUNTER = "tests/unit/scripts/test_affected_tests_tree_scan.py"
+
+
+@pytest.mark.parametrize(
+    ("changed", "tier", "scanner"),
+    [
+        # #5676 merged green and broke this scanner of local_operator/ on main.
+        (
+            ["local_operator/session/runtime/standby.py"],
+            "2",
+            "tests/unit/network/test_reason_surfaces.py",
+        ),
+        # #5680 likewise, through the count this file pins over tests/unit/.
+        (
+            [
+                "local_operator/session/runtime/registry.py",
+                "tests/unit/session/runtime/test_registry.py",
+            ],
+            "2",
+            _TREE_COUNTER,
+        ),
+        (["tests/unit/session/runtime/test_registry.py"], "1", _TREE_COUNTER),
+        # A hub file: Tier 3A is bounded, but not by dropping scanners.
+        (["local_operator/cli.py"], "3a", "tests/unit/network/test_reason_surfaces.py"),
+    ],
+)
+def test_the_gate_runs_every_test_that_scans_a_changed_tree(
+    changed: list[str], tier: str, scanner: str
+) -> None:
+    p = merge_gate_plan.plan(REPO, event="pull_request", base="HEAD^", changed_paths=changed)
+    planned = {t for shard in p.unit_shards for t in shard}
+    assert p.tier == tier, p.reason
+    assert scanner in planned
+    # The gate and `scripts/affected_tests.py` share one detector, so neither can
+    # select a scanner the other misses.
+    assert set(merge_gate_plan.affected_tests.tree_scan_tests(REPO, changed)) <= planned
+
+
+def test_the_workflow_extracts_every_module_the_planner_imports(tmp_path: Path) -> None:
+    """The gate runs the planner from a copy of the listed base scripts. One left
+    out would fail every plan, and so send every PR to the full suite."""
+    workflow = (REPO / ".github/workflows/full-suite.yml").read_text(encoding="utf-8")
+    names = re.findall(r"for f in (merge_gate_plan [\w ]+); do", workflow)
+    assert len(names) == 1
+    for name in names[0].split():
+        assert f'"$base:scripts/{name}.py" 2>/dev/null' in workflow, name
+        shutil.copy(REPO / "scripts" / f"{name}.py", tmp_path)
+    run = subprocess.run(
+        [sys.executable, "merge_gate_plan.py", "--help"],
+        cwd=tmp_path,
+        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stderr

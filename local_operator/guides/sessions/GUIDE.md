@@ -131,32 +131,33 @@ tier on the node; a node keeping its own tier map needs the tier set there. It
 is never worked around with `model=inherit` or a session unless the operator
 asks.
 
-Every session on a machine shares its memory, so `bash` ENFORCES a machine-wide
-limit on heavy jobs: one at a time on hosts with 16 GB or less (parallel builds
-OOMed one on 2026-11-16), up to four on larger ones. Switch:
-`bash.heavy_jobs.enabled`; node tuning: `LOCAL_OPERATOR_HEAVY_JOB_SLOTS` and
-`LOCAL_OPERATOR_HEAVY_JOB_WAIT_S` (queue limit, default 900 s). Builds, type
-checks, JS test runners and `pytest -n` queue for a slot and say whom they wait
-behind; watchers and dev servers never queue; `lop services status` names the
-holder.
+Every session on a machine shares its memory, so `bash` queues heavy jobs (builds,
+type checks, JS test runners, `pytest -n` or on a directory) machine-wide, in
+arrival order: one large job at a time with 16 GB or less (parallel builds OOMed
+such a host), up to four with more. Jobs capped at 1024 MB or less
+(`memory_mb`, enforced) may run beside them when memory allows, so set it on
+small heavy runs (at 1024 or more it makes any command heavy). A call that must wait returns a QUEUED job that keeps its place,
+starts itself and delivers its result: do other work, never re-run it. It gives
+up after an hour. `lop services heavy run -- <cmd>` holds a slot until it exits:
+wrap only a script's heavy step. For a production fix or incident only, `heavy run
+--first "<reason>"` or `heavy first <id> "<reason>"` goes ahead of the waiting jobs.
+`lop services heavy status` lists holders and waiters. Switch:
+`bash.heavy_jobs.enabled`; node tuning: `LOCAL_OPERATOR_HEAVY_JOB_SLOTS`,
+`LOCAL_OPERATOR_HEAVY_JOB_WAIT_S`. Watchers and dev servers never queue.
 On Linux a heavy `bash` call also runs in a systemd scope whose kernel limit is
 its memory budget (`memory_mb`) x1.25 (at least +512 MiB), never above half the
 machine's RAM; a kernel kill there reads `MEMORY LIMIT EXCEEDED: the kernel
 stopped…`, and the limit counts tmpfs/`/tmp` writes and file cache. It is a
-ceiling against accidental spikes, not a boundary: `systemctl --user
-set-property`, `echo max > memory.max` (the file is yours), a nested `systemd-run
---scope` or a `cgroup.procs` write escapes it. The release row says
-`uncontained` when it SAW a lift (even one restored later) or the shell alive
-outside the scope; it does not see a child that leaves, a shell that moves and
-exits at once, or a lift undone within microseconds.
+ceiling against accidental spikes, not a boundary: a command can lift or leave
+it. The release row says `uncontained` when it saw that; a brief or indirect
+escape can go unseen.
 Turning it off (`bash.heavy_jobs.scope` or `bash.memory.enabled` false) is an
 operator action: `lop config edit <key> false` or /settings, no restart. The
 agent `setting` tool refuses it; that closes only that tool, and a bash
 `lop config edit` still writes the key.
-Quick iterations: pass `-n 0` to stay off the slot.
-Wait or retry; never escape the queue by backgrounding a build with
-`nohup`/`setsid` or splitting it across sessions. `systemd-run --user --scope
--p MemoryMax=…` caps a job in addition to the queue, never instead of it.
+`pytest <named files> -n 0` needs no slot. Never escape the queue by
+backgrounding a build with `nohup`/`setsid` or splitting it across sessions.
+`systemd-run --user --scope -p MemoryMax=…` caps a job in addition to the queue, never instead of it.
 Known limit: `uv cache prune` needs uv's exclusive cache lock, which no one
 gets while any session runs `uvx workspace-mcp`, so prune only a quiet node.
 

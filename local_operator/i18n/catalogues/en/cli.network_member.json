@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "This device’s relay did not confirm the grant change. It may already have applied it; this command did not retry.",
+  "cli.network_member.view_revoke_incomplete": "The View grant was withdrawn, but the relay could not confirm that all affected connections stopped writing. Retry the same revoke to check completion.",
+  "cli.network_member.view_revoke_unverified": "The running relay could not verify that the affected connections stopped. It may already have saved the grant change. Restart the relay on the current version before retrying."
+}

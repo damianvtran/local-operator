@@ -723,6 +723,11 @@ def _loaded_no_restart(body: str, target: str, pid: int) -> bool | None:
     return True if set(fields) <= neutral else None
 
 
+#: ``launchctl print``'s exit code for a label that is not registered. Every other
+#: non-zero code is a failure to answer, not an answer.
+JOB_ABSENT_EXIT = 113
+
+
 def observe_job(*, label: str, path: Path, run: Callable[..., object]) -> JobObservation:
     """One guarded launchctl snapshot: live, positively absent, or unknown.
 
@@ -739,7 +744,7 @@ def observe_job(*, label: str, path: Path, run: Callable[..., object]) -> JobObs
     if result is None:
         return JobObservation(JobState.UNKNOWN, None, "supervisor did not answer")
     code = getattr(result, "returncode", None)
-    if code == 113:
+    if code == JOB_ABSENT_EXIT:
         return JobObservation(JobState.ABSENT, None, "registration is absent")
     if code != 0:
         return JobObservation(JobState.UNKNOWN, None, "supervisor reading is unavailable")

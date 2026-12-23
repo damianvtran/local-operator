@@ -203,6 +203,11 @@ def _remote_facade(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[dict[str
     return built
 
 
+def _stream_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a stub whose rows came off the wire: they are served only while it is open."""
+    monkeypatch.setattr(AttachedSession, "owner_stream_live", property(lambda self: True))
+
+
 def _seed_local(root: Path, session_id: str) -> None:
     path = root / "sessions" / session_id
     path.mkdir(parents=True, exist_ok=True)
@@ -590,6 +595,7 @@ async def test_the_transcript_is_read_off_the_wire_not_off_this_disk(
         return list(rows)
 
     monkeypatch.setattr(AttachedSession, "history", fake_history)
+    _stream_is_live(monkeypatch)
 
     response = await client.get(f"/v1/desktop/sessions/{OTHER}/history")
     assert response.status_code == 200, response.text
@@ -673,6 +679,7 @@ async def test_a_page_that_runs_dry_asks_the_peer_for_older_rows(
 
     monkeypatch.setattr(AttachedSession, "history", fake_history)
     monkeypatch.setattr(AttachedSession, "load_older_display_page", fake_older)
+    _stream_is_live(monkeypatch)
     # The facade reports a token while it still has rows to fetch; only then is
     # asking the peer the right move.
     monkeypatch.setattr(
@@ -992,11 +999,12 @@ def _wire_facade(
 ) -> None:
     """A REAL cold facade whose wire window is ``rows`` and whose join is ``entry_times``.
 
-    ``is_cold`` is the ONE predicate this lies about, and it is the predicate that
-    chooses between the wire branch and the owner's stored journal — which is the
-    branch the ``ts_source`` table lives on. Everything else is the production
-    facade (its frontend state store, its tokens, its placement), so the pool, the
-    identity check and the snapshot's own field reads stay real.
+    ``is_cold`` (and the live stream it implies) is the ONE predicate this lies
+    about, and it is the predicate that chooses between the wire branch and the
+    owner's stored journal — which is the branch the ``ts_source`` table lives on.
+    Everything else is the production facade (its frontend state store, its tokens,
+    its placement), so the pool, the identity check and the snapshot's own field
+    reads stay real.
     """
     from local_operator.session import remote_open
 
@@ -1020,6 +1028,7 @@ def _wire_facade(
 
     monkeypatch.setattr(remote_open, "open_remote_viewer", fake_open)
     monkeypatch.setattr(AttachedSession, "is_cold", property(lambda self: False))
+    _stream_is_live(monkeypatch)
 
 
 def _entry_time_rig(monkeypatch: pytest.MonkeyPatch, root: Path) -> tuple[str, str]:
@@ -1232,6 +1241,8 @@ async def test_the_events_route_forwards_entry_ts_into_the_open_frame(remote_api
     seen: list[dict[str, Any]] = []
 
     class _RecordingBridge(SimpleNamespace):
+        awaits_owner = False
+
         def subscribe(self, **kwargs: Any) -> Any:
             return SimpleNamespace(id="sub", frontend_replace=kwargs.get("frontend_replace"))
 

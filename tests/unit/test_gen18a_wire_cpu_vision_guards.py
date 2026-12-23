@@ -489,10 +489,10 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     assert len(blocks_la) == 1
     assert blocks_la[0].mime_type == "image/png"
 
-    # 3) Selective defaults (Gen 20D):
-    #    - 1034x1462 portrait PDF (height >= 1300) -> 1024 (EVAL_IMAGE_TALL_DOC_EDGE)
-    #    - 1654x2339 portrait PDF -> 1024 (EVAL_IMAGE_TALL_DOC_EDGE)
-    #    - 1280x720 ordinary landscape crop -> 896 (EVAL_IMAGE_DEFAULT_EDGE)
+    # 3) Selective defaults (Gen 21A restored):
+    #    - 1034x1462 portrait PDF (height >= 1300) -> 1280 (EVAL_IMAGE_TALL_DOC_EDGE)
+    #    - 1654x2339 portrait PDF -> 1280 (EVAL_IMAGE_TALL_DOC_EDGE)
+    #    - 1280x720 ordinary landscape crop -> 1024 (EVAL_IMAGE_DEFAULT_EDGE)
     #    - Explicit max_edge=1500 preserved (<= 1568)
     from local_operator.tools.eval import (
         EVAL_IMAGE_DEFAULT_EDGE,
@@ -522,9 +522,9 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
     for blk in blocks_dpi:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             dims.append(im.size)
-    assert max(dims[0]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1024 for 1034x1462 portrait PDF
-    assert max(dims[1]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1024 for 1654x2339 portrait PDF
-    assert max(dims[2]) == EVAL_IMAGE_DEFAULT_EDGE  # 896 for 1280x720 crop
+    assert max(dims[0]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for 1034x1462 portrait PDF
+    assert max(dims[1]) == EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for 1654x2339 portrait PDF
+    assert max(dims[2]) == EVAL_IMAGE_DEFAULT_EDGE  # 1024 for 1280x720 crop
     assert max(dims[3]) == 1500  # explicit 1500 preserved (< 1568)
     assert IMAGE_MAX_EDGE == 1568
 
@@ -533,7 +533,7 @@ def test_1b_eval_show_image_jpeg_compression_high_dpi_and_invariants() -> None:
 async def test_1b_eval_subprocess_preserves_1280_edge_on_oversized_portrait_pdf(
     tmp_path: Path,
 ) -> None:
-    """Oversized (>3 MiB) 1654x2339 portrait PDF keeps 1024px tall-doc edge across IPC."""
+    """Oversized (>3 MiB) 1654x2339 portrait PDF keeps 1280px tall-doc edge across IPC."""
     from local_operator.tools import eval as eval_tool
 
     big_pdf_png = _make_photo_png(1654, 2339)
@@ -554,7 +554,7 @@ async def test_1b_eval_subprocess_preserves_1280_edge_on_oversized_portrait_pdf(
         assert len(images) == 1
         assert images[0].mime_type == "image/jpeg"
         with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as wire_im:
-            assert wire_im.size == (724, 1024)
+            assert wire_im.size == (905, 1280)
     finally:
         await eval_tool.close_session_kernel("gen18a-oversized-pdf")
 

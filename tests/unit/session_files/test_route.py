@@ -815,7 +815,7 @@ async def test_first_http_cwd_and_real_registry_readers_run_off_loop(api, monkey
     loop_thread = threading.get_ident()
     cwd_threads, registry_threads = [], []
     real_cwd = desktop_session_files.service.session_cwd
-    real_registry = registry.scan
+    real_registry = registry.recorded_cwds
 
     def cwd(*args, **kwargs):
         cwd_threads.append(threading.get_ident())
@@ -826,11 +826,12 @@ async def test_first_http_cwd_and_real_registry_readers_run_off_loop(api, monkey
         return real_registry(*args, **kwargs)
 
     monkeypatch.setattr(desktop_session_files.service, "session_cwd", cwd)
-    monkeypatch.setattr(registry, "scan", runtime_registry)
+    monkeypatch.setattr(registry, "recorded_cwds", runtime_registry)
     response = await client.get(URL)
     assert response.status_code == 200 and response.json()["result"]["state"] == "ready"
     assert cwd_threads and all(thread != loop_thread for thread in cwd_threads)
     if terminal:
+        # Every call, so also the first one, which reads the records from disk.
         assert registry_threads and all(thread != loop_thread for thread in registry_threads)
     else:
         assert registry_threads == [], "desktop marker does not need runtime fallback"

@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "本设备的中继未确认授权变更。它可能已经应用了该变更；此命令未重试。",
+  "cli.network_member.view_revoke_incomplete": "View授权已撤回，但中继无法确认所有受影响的连接都已停止写入。请重试同一次撤回来检查是否完成。",
+  "cli.network_member.view_revoke_unverified": "正在运行的中继无法验证受影响的连接已停止。它可能已经保存了授权变更。请先在当前版本上重启中继，然后再重试。"
+}

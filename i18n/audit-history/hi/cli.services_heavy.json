@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "cli.services_heavy",
-  "history_sha256": "1db021e266500709f641e5f3f36bc53c04fc9bc6d3913d9b980cc6e3171f4d48",
+  "history_sha256": "3e1e03d08b0dd6d6ebe07ea0525c3051a5eb147681c5b432476b3237fe6d7602",
   "entries": [
     {
       "locale": "hi",
@@ -274,6 +274,55 @@
       },
       "status": "passed",
       "note": "Independent audit, PR #5071 @ e8c0e4b3f: new key start_unconfirmed keeps all 3 sidecar facts (may have partly run; stopped, not re-run; check side effects before retry), literal stopped/systemd, {reason}, namespace scope term; other 24 keys byte-identical. 0 findings."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "7184321f7ea6a8cca98a98dfc9901e6a0f6167f5e4311446d07f793153fc0946",
+      "context_sha256": "51fcae11626425407dc72719cb1d8757083baf79b882ccd712144297d4c04842",
+      "target_sha256": "fd7df137d697d40e580342a784139ab5da0b98acef108606f0b65906147c792f",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent, session 5e4e9f670c17; did not author the en source",
+        "session": "5e4e9f670c17",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #5683 at 14a694d8bf2: 16 new keys (first, first_*, waiter*) translated by direct LLM reasoning (no MT). 'job', 'slot' and 'queue' follow this namespace's existing renderings. The other 25 values are byte-identical to the last passed target (sha256 8676c748b0c2a78dcd273f94cf4f483717bf3c45a4b10186d7a4de8247395eb7). The en source changed, so hi must not ship cli.services_heavy until an independent i18n auditor appends a passed receipt against this source hash. No native audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "cli.services_heavy",
+      "source_sha256": "7184321f7ea6a8cca98a98dfc9901e6a0f6167f5e4311446d07f793153fc0946",
+      "context_sha256": "51fcae11626425407dc72719cb1d8757083baf79b882ccd712144297d4c04842",
+      "target_sha256": "fd7df137d697d40e580342a784139ab5da0b98acef108606f0b65906147c792f",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent, session 5e4e9f670c17; did not author the en source",
+        "session": "5e4e9f670c17",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 6ea945f62bc3; did not author the en source or the translation (session 5e4e9f670c17) and wrote no locale value",
+        "session": "6ea945f62bc3",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent audit, PR #5683 @ 271eceee714: 16 new keys: order, {most} limit, never-interrupted and refusals exact. NIT: काम follows this namespace; glossary job is जॉब. 25 other keys unchanged."
     }
   ]
 }

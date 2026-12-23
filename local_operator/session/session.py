@@ -256,6 +256,7 @@ from local_operator.harness.types import (
     TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
+    YieldOutcome,
     invoke_tool_gate,
 )
 from local_operator.harness.wake import (
@@ -1169,6 +1170,7 @@ def _run_step225_checks_sync(
     final_text: str = "",
     pre_mutation_backups: Mapping[str, Any] | None = None,
     scratchpad_dir: str | None = None,
+    has_guardrail_block: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1319,6 +1321,9 @@ def _run_step225_checks_sync(
                 scratch_targets,
                 turn_start_ns=turn_start_ns,
                 final_text=final_text,
+                baseline_stats=baseline_stats,
+                cwd=cwd,
+                has_guardrail_block=has_guardrail_block,
             )
             for finding in uncommitted_findings:
                 if getattr(finding, "blocking", False):
@@ -2206,6 +2211,17 @@ _STOPPED_WORK_RESIDUE_TYPES = frozenset(
         # answer and even a decline are all a person deciding, which is fresh
         # intent and clears the abort exactly like a typed prompt.
         ASK_TIMEOUT_MESSAGE_TYPE,
+    }
+)
+
+#: Ask deliveries. Their durable copy is the ask log, which the next runtime's
+#: boot reconcile re-delivers, so a leaving runtime need not hold a queued one.
+_ASK_ROW_TYPES = frozenset(
+    {
+        ASK_RELAY_MESSAGE_TYPE,
+        ASK_RESPONSE_MESSAGE_TYPE,
+        ASK_TIMEOUT_MESSAGE_TYPE,
+        ASK_WITHDRAWN_MESSAGE_TYPE,
     }
 )
 
@@ -5783,6 +5799,10 @@ def find_live_session(session_id: str) -> "Session | None":
         return inst
 
 
+#: How often a held turn looks for its jobs (``Session._wait_for_held_jobs``).
+_HELD_JOB_POLL_S = 0.25
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -6771,6 +6791,11 @@ class Session:
         self._holding_job_results = 0
         self._tracked_held_job_results: set[str] = set()
         self._pending_held_job_stops: set[str] = set()
+        #: Rows held by a departure that promised no successor (a cancelled idle
+        #: exit, a signal drain), by id, with the abort epoch they arrived under.
+        #: If this runtime ends up staying, it owes them a turn itself
+        #: (``_deliver_released``). A build replacement hands them to the inbox.
+        self._held_for_this_runtime: dict[str, tuple[CustomMessage, int]] = {}
         self._held_job_receipt_lock = asyncio.Lock()
         #: One-shot wake fires a leaving runtime handed to its LIVE turn, by
         #: ``(wake_id, occurrence)``, so a fire left parked past the turn's last
@@ -7781,6 +7806,8 @@ class Session:
         #: the same clean-exit ordering, so the dispose rung always runs and
         #: would otherwise relabel a user's own cancel as an error.
         self._deliberate_stop_noted: bool = False
+        #: ``lop stop`` / ``/stop`` on the whole session (``note_session_stop``).
+        self._session_stop_noted: bool = False
         # The loop's held end owns billing, but a later post-turn compaction owns
         # occupancy. Carry that newer level to the boundary without rewriting the
         # usage objects that lifetime cost and analytics still need.
@@ -23213,12 +23240,17 @@ class Session:
             check_uncommitted_scratchpad_deliverables,
         )
 
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         return bool(
             check_uncommitted_scratchpad_deliverables(
                 scratchpad_dir,
                 targets,
                 turn_start_ns=self._turn_start_ns,
                 final_text="",
+                baseline_stats=baseline_stats,
+                cwd=self._cwd or None,
+                has_guardrail_block=has_guardrail_block,
             )
         )
 
@@ -26011,6 +26043,15 @@ class Session:
             return
         self._cut_off_cause = cause
         self._cut_off_detail = detail
+
+    def note_session_stop(self) -> None:
+        """The user is ending the SESSION, not just its turn: hand on no new work.
+
+        ``note_deliberate_stop`` cannot say this. It also covers a turn stop, after
+        which work that arrives is still owed a turn. Never cleared: the process
+        exits.
+        """
+        self._session_stop_noted = True
 
     def note_deliberate_stop(self) -> None:
         """Record positive evidence that THIS turn is a user's own stop.
@@ -32576,6 +32617,7 @@ class Session:
                 # than registering a second seam the charging rule does not
                 # know about — is what keeps the two in step.
                 get_follow_up_messages=self._guardrail_continuations,
+                on_before_yield=self._wait_for_held_jobs,
                 resolve_fallback_tool=self._resolve_tool_outside_inventory,
                 # Redact stored credential values out of every tool result
                 # before the message lands in the transcript. The store is
@@ -33408,11 +33450,13 @@ class Session:
         (``process._drain_inbox_into``), with ``wake=True`` because each was a
         delivery somebody asked to be acted on.
 
-        Only wake and peer ``CustomMessage`` rows are taken; everything else
-        (plain steers, asks, monitors) keeps its place and its pre-existing
-        handling. A peer row carries its own ``message.id`` so the successor's
-        ``receive_peer_message`` duplicate gate answers a second copy instead of
-        appending it twice. Never raises: this runs in the turn's ``finally``.
+        Wake and peer ``CustomMessage`` rows are spooled; a monitor update is held
+        like any other delivery. Plain steers and asks keep their place: each has
+        its own durable copy (the steer's inbox row, the ask log), and a runtime
+        that stays flushes the queue (``_deliver_released``). A peer row carries its
+        own ``message.id`` so the successor's ``receive_peer_message`` duplicate gate
+        answers a second copy instead of appending it twice. Never raises: this runs
+        in the turn's ``finally``.
 
         EVERY ROW GOES THROUGH ``inbox.append_for_successor`` (review round 1,
         R1-1), the vehicle the admission-time spool
@@ -33440,6 +33484,7 @@ class Session:
 
         kept: list[AgentMessage] = []
         taken: list[CustomMessage] = []
+        held: list[AgentMessage] = []
         while not self._steering_queue.empty():
             item = self._steering_queue.get_nowait()
             if isinstance(item, CustomMessage) and (
@@ -33447,6 +33492,10 @@ class Session:
                 or item.custom_type in PEER_DELIVERABLE_CUSTOM_TYPES
             ):
                 taken.append(item)
+            elif isinstance(item, CustomMessage) and item.custom_type not in _ASK_ROW_TYPES:
+                # A monitor update: no inbox row can carry it, and this queue is
+                # its only copy.
+                held.append(item)
             else:
                 kept.append(item)
         for item in kept:
@@ -33455,7 +33504,12 @@ class Session:
         # consumed by a boundary; either way the memo must not outlive it.
         live_finals: dict[tuple[str, int], DueWake] = getattr(self, "_live_final_wakes", {})
         self._live_final_wakes = {}
+        if held:
+            await self._hold_deliveries_at_admission(held)
         if not taken:
+            if held:
+                self._courtesy_wake_count = 0
+                self.refresh_frontend_state()
             return
         directory = getattr(self._transcript, "directory", None)
         for message in taken:
@@ -38073,8 +38127,20 @@ class Session:
         # an invisible re-entrant child turn from a nested job conflicts with
         # its teardown (and nobody has a panel for it); the child can still
         # consume nested work deliberately through its own jobs/wait tools.
-        if self._job_id is not None:
+        # The exception is a job its turn is being held open for
+        # (``_wait_for_held_jobs``): that turn is still running, so nothing
+        # re-enters, and this is the only way the child learns the result.
+        held = job_id in self.jobs.turn_holds()
+        if self._job_id is not None and not (held and self._is_streaming):
             return
+        try:
+            await self._route_completed_job(job_id, text, job)
+        finally:
+            # Last: the wait ends on this, and must find the result in place.
+            self.jobs.release_turn_hold(job_id)
+
+    async def _route_completed_job(self, job_id: str, text: str, job: Any) -> None:
+        """Give one settled job to the model, now or at its next boundary."""
         if getattr(job, "type", "") == "music":
             # BEFORE the consumed gate: a track the model collected with ``wait`` is still
             # one the operator made and must see in the producing turn's highlights.
@@ -38338,7 +38404,7 @@ class Session:
                     continue
             self._append_or_park_journal(message)
             if not getattr(job, "consumed", False):
-                await self._spool_held_job_result(message, handoff_epoch)
+                await self._owe_held_row(message, handoff_epoch)
         if failed:
             await self._journal_held_delivery_failure(failed, reason)
 
@@ -38360,6 +38426,10 @@ class Session:
         arrival without the durability this arm exists to give it.
         """
         handoff_epoch = self._held_job_handoff_epoch
+        # Sampled before the appends below, which the departure can be abandoned
+        # during. A dismissal never buys a turn, and a disposal that is not a
+        # departure has nobody to owe one to.
+        owes_turn = self._leaving_deliveries and not self._is_dismissal_batch(initial)
         for message in initial:
             try:
                 if not self._transcript.has_entry(getattr(message, "id", "")):
@@ -38379,23 +38449,92 @@ class Session:
             # row never disagree about what the user said.
             if isinstance(message, CustomMessage):
                 self._append_or_park_journal(message)
-                if handoff_epoch is not None and message.custom_type == JOB_RESULT_MESSAGE_TYPE:
-                    job = self.jobs.get(str(message.details.get("job_id") or ""))
-                    if not getattr(job, "consumed", False):
-                        await self._spool_held_job_result(message, handoff_epoch)
+                if owes_turn:
+                    await self._owe_held_row(message, handoff_epoch)
+
+    async def _owe_held_row(self, message: CustomMessage, handoff_epoch: int | None) -> None:
+        """Record that a held row still needs a turn, whoever ends up running it.
+
+        Every row a departure holds comes through here, so none is left waiting
+        for an unrelated turn. A build replacement (``handoff_epoch`` set) spools
+        a reference for whichever runtime reads the inbox next, this one included
+        if the move is abandoned. Any other departure promises no successor, so
+        the row is remembered here in case this runtime stays.
+        """
+        if self._one_shot_exit:
+            return
+        if message.custom_type == JOB_RESULT_MESSAGE_TYPE:
+            job = self.jobs.get(str(message.details.get("job_id") or ""))
+            if getattr(job, "consumed", False):
+                return
+        epoch = self._abort_epoch
+        # The echo of work the user stopped is not a new instruction. Anything
+        # else is, exactly as it is with no departure in progress: the stop flags
+        # stay set until the next turn opens, so they cannot refuse it.
+        if self._is_stopped_work_residue([message]) and (
+            self._abort_requested
+            or (
+                handoff_epoch is not None
+                and (self._deliberate_stop_noted or handoff_epoch != epoch)
+            )
+        ):
+            return
+        if handoff_epoch is not None:
+            # The user is ending the session itself: a successor would reopen it.
+            if self._session_stop_noted or await self._spool_held_job_result(message):
+                return
+        # Tracked, so a turn that already carries the row settles it. A row whose
+        # inbox write failed lands here too: this runtime may still be staying.
+        self.track_held_job_results([message.id])
+        self._held_for_this_runtime[message.id] = (message, epoch)
+        if not self._leaving_deliveries:
+            # The departure was abandoned during the append.
+            self._release_held_deliveries()
+
+    def _release_held_deliveries(self) -> None:
+        """This runtime is staying: give what it held while leaving a turn now.
+
+        Spawned because the callers are synchronous latch releases. The held
+        count is what keeps an idle exit from landing before the turn opens.
+        """
+        held = list(self._held_for_this_runtime.values())
+        self._held_for_this_runtime = {}
+        if not held and self._steering_queue.empty():
+            return
+        self._holding_job_results += 1
+        if self._spawn_background(self._deliver_released(held)) is None:
+            self._holding_job_results -= 1
+
+    async def _deliver_released(self, held: list[tuple[CustomMessage, int]]) -> None:
+        """Run what a departure parked or held, now that it is not happening."""
+        try:
+            # What a turn parked past its last boundary: its turn-end flush was
+            # skipped while leaving. A live turn still has its own flush to come.
+            if not self._is_streaming:
+                await self._flush_parked_deliveries()
+            cards = [message for message, epoch in held if epoch == self._abort_epoch]
+            if not cards:
+                return
+            # A turn that already carried a row settled it, so this opens none.
+            await self._run_held_rows(cards)
+            if self._leaving_deliveries:
+                # Leaving again before the turn could open: still owed.
+                for card in cards:
+                    if self._held_row_owes_turn(card):
+                        await self._owe_held_row(card, self._held_job_handoff_epoch)
+        finally:
+            self._holding_job_results -= 1
 
     def arm_held_job_result_handoff(self) -> None:
         """This retirement is a serving build replacement, not an intentional stop."""
         if self._held_job_handoff_epoch is None:
             self._held_job_handoff_epoch = self._abort_epoch
 
-    async def _spool_held_job_result(
-        self, message: CustomMessage, handoff_epoch: int | None
-    ) -> None:
-        # A stop before registration prevents publication; a stop after
-        # registration snapshots the exact ID even if the append has not landed.
-        if handoff_epoch != self._abort_epoch or self._one_shot_exit or self._deliberate_stop_noted:
-            return
+    async def _spool_held_job_result(self, message: CustomMessage) -> bool:
+        """Reference the row in the inbox. False if that write failed."""
+        # The caller refuses what a stop already covered. A stop after the
+        # registration below snapshots the exact ID even if the append has not
+        # landed.
         from local_operator.session.runtime.inbox import (
             SOURCE_HELD_JOB_RESULT,
             InboxLine,
@@ -38405,10 +38544,10 @@ class Session:
 
         directory = self._transcript.directory
         if directory is None:
-            return
+            return False
         self.track_held_job_results([message.id])
         if message.id not in self._tracked_held_job_results:
-            return
+            return True  # some turn already read it
         # Persist only the reference. Job text, presentation and ID already
         # belong to the transcript, even if compaction moves it out of context.
         line = InboxLine(
@@ -38422,11 +38561,12 @@ class Session:
             if await await_spool_write(
                 append_for_successor, self._config_dir, directory, line, cwd=str(self._cwd)
             ):
-                return
+                return True
         except Exception:  # noqa: BLE001 — the transcript card is still durable
             logger.warning("could not hand off held job result %s", message.id, exc_info=True)
-            return
+            return False
         logger.warning("could not hand off held job result %s", message.id)
+        return False
 
     def held_job_result_settled(self, row_id: str) -> bool:
         return any(
@@ -38525,10 +38665,7 @@ class Session:
                 if entry is None:
                     raise SpoolWriteError("held job-result card is temporarily unreadable")
                 for message in replay_entries([entry], None, mode="audit"):
-                    if (
-                        isinstance(message, CustomMessage)
-                        and message.custom_type == JOB_RESULT_MESSAGE_TYPE
-                    ):
+                    if isinstance(message, CustomMessage):
                         cards.append(message)
             return cards
 
@@ -38549,19 +38686,48 @@ class Session:
         cards = await self._resolve_held_job_cards(ids)
         invalid = set(ids) - {card.id for card in cards}
         self._tracked_held_job_results.difference_update(invalid)
+
+        async def due() -> bool:
+            # The prompt ahead of us can persist backoff before releasing the
+            # turn lock. The drain's earlier due check cannot authorize this
+            # admission; read the same durable deadline before moving any cards.
+            directory = self._transcript.directory
+            return directory is not None and await asyncio.to_thread(
+                spooled_turn_due, self._config_dir, directory.name
+            )
+
+        attempted = await self._run_held_rows(cards, due=due, arrived_at_epoch=arrived_at_epoch)
+        if attempted and any(self._held_row_owes_turn(card) for card in cards):
+            raise SpoolWriteError("held job-result handoff is still owed")
+        return invalid
+
+    def _held_row_owes_turn(self, card: CustomMessage) -> bool:
+        return (
+            card.id in self._tracked_held_job_results
+            and card.id not in self._pending_held_job_stops
+        )
+
+    async def _run_held_rows(
+        self,
+        cards: list[CustomMessage],
+        *,
+        due: Callable[[], Awaitable[bool]] | None = None,
+        arrived_at_epoch: int | None = None,
+    ) -> bool:
+        """Open one turn on rows that are already durable. True if it tried.
+
+        The rows move to the end of the live context rather than being appended
+        again: the transcript already holds them. A row some other turn carried in
+        the meantime is settled, and with none left no turn opens.
+        """
+        epoch = self._abort_epoch if arrived_at_epoch is None else arrived_at_epoch
         moved: list[tuple[int, AgentMessage]] = []
         attempted = False
-
-        def actionable(card: CustomMessage) -> bool:
-            return (
-                card.id in self._tracked_held_job_results
-                and card.id not in self._pending_held_job_stops
-            )
 
         def take_unread() -> list[AgentMessage]:
             nonlocal attempted
             self._flush_context_journal()
-            unread = [card for card in cards if actionable(card)]
+            unread = [card for card in cards if self._held_row_owes_turn(card)]
             # A failed provider can leave the continuation flag sticky with no
             # stop epoch. The guard checked the real stop decision under the
             # turn lock; this is a retry, not residue from a stopped turn.
@@ -38574,31 +38740,32 @@ class Session:
             history[:] = [msg for msg in history if msg.id not in ids_to_move]
             return list(unread)
 
-        async def may_retry() -> bool:
-            # The prompt ahead of us can persist backoff before releasing the
-            # turn lock. The drain's earlier due check cannot authorize this
-            # admission; read the same durable deadline before moving any cards.
-            directory = self._transcript.directory
-            if directory is None or not await asyncio.to_thread(
-                spooled_turn_due, self._config_dir, directory.name
-            ):
+        async def may_run() -> bool:
+            if due is not None and not await due():
                 return False
             # Stop, departure, or a waiting person may arrive during the read.
             return (
                 not self._leaving_deliveries
                 and not self._disposed
-                and self._abort_epoch == arrived_at_epoch
+                and self._abort_epoch == epoch
                 and not self._person_is_waiting()
-                and any(actionable(card) for card in cards)
+                and any(self._held_row_owes_turn(card) for card in cards)
             )
 
         try:
             await self._prompt_messages(
                 [],
                 initial_after_guard=take_unread,
-                guard=may_retry,
-                guard_note="held job-result handoff not due, already covered, or stopped",
-                opener="job_result",
+                guard=may_run,
+                guard_note="held rows not due, already covered, or stopped",
+                # A person can be at the other end of a held peer row; see
+                # ``_flush_parked_deliveries``.
+                carried_prompt=any(c.custom_type == PEER_MESSAGE_MESSAGE_TYPE for c in cards),
+                opener=(
+                    "job_result"
+                    if all(c.custom_type == JOB_RESULT_MESSAGE_TYPE for c in cards)
+                    else "parked_flush"
+                ),
             )
         finally:
             # If admission failed before the loop restored the moved cards,
@@ -38608,9 +38775,7 @@ class Session:
             for index, message in moved:
                 if message.id not in live:
                     history.insert(index, message)
-        if attempted and any(actionable(card) for card in cards):
-            raise SpoolWriteError("held job-result handoff is still owed")
-        return invalid
+        return attempted
 
     async def _journal_held_delivery_failure(
         self, jobs: list[tuple[str, str]], reason: str
@@ -38751,14 +38916,19 @@ class Session:
     def resume_job_deliveries_to_turns(self) -> None:
         """Release :meth:`retire_job_deliveries_to_transcript` -- the move was abandoned.
 
-        For ``end_drain``'s give-up arm (``process._abandon_move``): a runtime
-        that is serving again must be able to deliver again, or the children that
-        settle for the rest of its life are held until someone types something.
-        Hints already spooled are deliberately left for the kept runtime's
-        inbox drain, just as they would be for a replacement runtime.
+        For ``end_drain`` (``process._abandon_move``) and ``end_retire`` (a
+        cancelled idle exit): a runtime that is serving again must deliver again,
+        and what it held or parked while leaving needs a turn now rather than when
+        someone next types something. Hints already spooled are deliberately left
+        for the kept runtime's inbox drain, just as they would be for a
+        replacement runtime.
         """
         self._leaving_deliveries = False
         self._held_job_handoff_epoch = None
+        self._release_held_deliveries()
+        # A Bridge body that arrived meanwhile is durable in its own store, but its
+        # follow-up refused to start while leaving.
+        self._rearm_pending_body_followup()
 
     @staticmethod
     def _job_result_message(
@@ -38931,6 +39101,10 @@ class Session:
             return
         pending = list(self._deferred_job_results.items())
         self._deferred_job_results.clear()
+        if self._job_id is not None:
+            # A child is disposed next and never opens a turn of its own. Its
+            # rows are in its transcript; the held turn was their one reader.
+            return
         results: list[tuple[str, str, Any]] = []
         messages: list[CustomMessage] = []
         for job_id, (job, text, message) in pending:
@@ -41493,6 +41667,7 @@ class Session:
             ledger, "git_start_head", None
         )
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         final_text = self._last_turn_assistant_text() or ""
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
@@ -41512,6 +41687,7 @@ class Session:
                 final_text=final_text,
                 pre_mutation_backups=pre_mutation_backups,
                 scratchpad_dir=scratchpad_dir,
+                has_guardrail_block=has_guardrail_block,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -43387,6 +43563,81 @@ class Session:
                 provider_payload={RENDERED_INJECTION_KEY: True},
             )
         ]
+
+    async def _wait_for_held_jobs(self) -> YieldOutcome:
+        """Keep this turn open while a command it queued has not finished.
+
+        ``"cut"`` means a graceful stop ended the wait with a command still owed:
+        the loop then ends the turn as cut off, not as a finished answer.
+        ``"waited"`` means the turn really sat idle, so what ended the wait does
+        not count towards the limit on re-entries without work.
+
+        In EVERY session. A dispose cancels every job, so a heavy command told
+        "it starts by itself" never ran, behind an answer that read as a success
+        (PR #5654 round 1, M1). Hosts that stay open between turns were exempt
+        once, and lost it too: a killed runtime found no live turn to report, and
+        the REPL reached the end of its input (round 3, M4 and M5). An open turn
+        is what the restart handling already recovers, so it covers them all.
+
+        The model is not blocked meanwhile: it has done all it wanted to, and a
+        steer, a note from the parent, another job's result or an abort ends the
+        wait at once. ALL held jobs are awaited, not the first: each re-entry is a
+        model call, and the loop allows only a few in a row without new work.
+        Bounded by the queue's own limit plus the command's timeout. The results
+        reach the model through ``_deferred_job_results`` at the drain that
+        follows this hook.
+        """
+        held: set[str] = set()
+        idled: YieldOutcome = None
+        while self.jobs.turn_holds():
+            held.update(self.jobs.turn_holds())
+            for job_id in self.jobs.turn_holds():
+                job = self.jobs.get(job_id)
+                if job is None or job.consumed:
+                    self.jobs.release_turn_hold(job_id)
+                elif job.status == "cancelled":
+                    # The manager delivers no cancellation, since whoever
+                    # cancelled normally knows. This model does not: it is here.
+                    message = self._job_result_message(job_id, job.result_text or "", job)
+                    self._deferred_job_results[job_id] = (job, "", message)
+                    self.jobs.release_turn_hold(job_id)
+            if not self.jobs.turn_holds():
+                return idled
+            if self._graceful_cancel_requested:
+                return "cut"
+            signal = self._signal
+            if (
+                self._disposed
+                or (signal is not None and signal.aborted)
+                or not self._steering_queue.empty()
+                or self._aside_thunks
+                # A subagent that finished must not wait out someone's build.
+                or self._deferred_job_results.keys() - held
+            ):
+                return idled
+            await asyncio.sleep(_HELD_JOB_POLL_S)
+            idled = "waited"
+        return idled
+
+    def take_unrun_commands(self) -> list[str]:
+        """What this ending session queued and will now cancel, one line each.
+
+        Read by the hosts that dispose after a turn, BEFORE the dispose: an
+        abort, an error or a spent budget can end the turn while a command still
+        waits, and that must be said rather than left to be assumed. Each is
+        returned once, so :meth:`dispose` logs only what no host has reported.
+        """
+        lines: list[str] = []
+        for job_id, started in self.jobs.turn_holds().items():
+            job = self.jobs.get(job_id)
+            if job is None or job.status not in ("running", "cancelled"):
+                continue
+            # i18n: ignore tool-result text for the model, also shown by exec
+            what = "was stopped before it finished" if started else "did not run"
+            why = "" if started else ": it was still waiting for the heavy-job slot"
+            lines.append(f"{job.label} {what}{why}.")
+            self.jobs.release_turn_hold(job_id)
+        return lines
 
     async def _guardrail_continuations(self) -> list[AgentMessage]:
         """The ONE follow-up hook: continuation guardrails plus completion verification.
@@ -52318,7 +52569,13 @@ class Session:
         The saved slot is CLEARED on the way out, so a later retire while
         serving starts from the hook as it stands NOW rather than at whatever
         it was before the previous drain.
+
+        THE FIRES THE DRAIN ALREADY SWALLOWED COME BACK TOO, whichever hook is in
+        force: restoring the hook only covers fires after this point, and a
+        retiring one is held in the scheduler rather than spooled, so the
+        abandon's inbox drain cannot return it.
         """
+        self._release_held_wakes()
         try:
             if self._wake_deliver_hook != self._spool_wake_to_inbox:
                 return False
@@ -52334,6 +52591,20 @@ class Session:
         except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
             logger.debug("could not restore wake delivery after an abandoned drain", exc_info=True)
             return False
+
+    def _release_held_wakes(self) -> None:
+        """Let this runtime fire the wakes it was holding for a successor.
+
+        Spawned, not awaited: both callers are synchronous, and
+        ``WakeScheduler.release_pending`` waits for the pump's write lock, which
+        ``_queue_wake_rearm`` may be running under. Never raises.
+        """
+        try:
+            scheduler = getattr(self, "_wake", None)
+            if scheduler is not None:
+                self._spawn_background(scheduler.release_pending())
+        except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
+            logger.warning("could not release the wakes held for a successor", exc_info=True)
 
     async def _spool_parked_wake(
         self, wake_message: CustomMessage, *, for_successor: bool = False
@@ -52632,6 +52903,12 @@ class Session:
             "session runtime: wake %s re-armed for the successor (its fire retired the schedule)",
             due.schedule.id,
         )
+        # The departure can be abandoned while a fire is still on its way here (a
+        # turn-end spool awaits its writes), after the abandon's own release has
+        # run. Such a hold has no successor either. Absent on partial hosts, which
+        # only ever hold for a real departure.
+        if not getattr(self, "_leaving_deliveries", True):
+            self._release_held_wakes()
         return True
 
     async def hand_wakes_to_successor(self) -> int:
@@ -56073,9 +56350,10 @@ class Session:
           skip is visible.
         - After it, that map is zeroed — the aggregated catch-up prompt now
           carries the count, so re-annotating would tell the agent the same
-          skip twice. A LATE one-shot (overdue beyond ``MAX_ARM_MS``, i.e.
-          missed while the process was down, not a timer tick late) still
-          self-annotates from its own due time, which needs no snapshot.
+          skip twice. A LATE one-shot (overdue beyond ``MAX_ARM_MS``, not a timer
+          tick late) still self-annotates from its own due time, which needs no
+          snapshot. Its wording names no cause: the process may have been down, or
+          a departure it then abandoned may have held the wake.
 
         The boundary case the asymmetry produces — a one-shot only seconds
         overdue gets a note pre-catch-up and none after — is intentional:
@@ -56093,8 +56371,8 @@ class Session:
             # than the timer's resolution is still attributable directly.
             if schedule.every_ms is None and now_ms - schedule.next_due_at > MAX_ARM_MS:
                 return (
-                    "(This wake was scheduled to fire earlier but is being delivered after "
-                    "the session resumed, so it was missed at its scheduled time.)"
+                    "(This wake was scheduled to fire earlier and is being delivered late, "
+                    "so it was missed at its scheduled time.)"
                 )
             return None
         if occurrences == 1:
@@ -57528,6 +57806,14 @@ class Session:
             # running (on purpose); the receipt is what carries the attribution
             # across the restart, via the boot reconcile pass.
             teardown_stamps = self._stamp_teardown_attribution()
+            # The backstop for a host that reports nothing itself. A count, not
+            # the command lines, which may hold values a log should not keep.
+            if unrun := self.take_unrun_commands():
+                logger.warning(
+                    "session %s ended before %d command(s) it queued had finished",
+                    self.session_id,
+                    len(unrun),
+                )
             await self.jobs.dispose()
             # SECOND handed-tab pass (review R1). The first ran in
             # ``_close_browser_surface`` above, but ``jobs.dispose`` is what

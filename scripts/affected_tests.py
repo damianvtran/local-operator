@@ -25,8 +25,8 @@ SIMPLE and EXPLAINABLE, not complete:
 * a path none of those place selects the nearest `tests/unit/<subdir>` that
   mirrors its package directory — NEVER `tests/unit` itself; a path with no
   such directory is reported as unplaced and selects nothing extra;
-* TREE-SCAN guards: tests that scan (`rglob("*.py")`, `os.walk`) a product
-  directory a changed `local_operator/` or `scripts/` path is under, detected
+* TREE-SCAN guards: tests that scan (`rglob("*.py")`, `os.walk`) a directory a
+  changed `local_operator/`, `scripts/` or `tests/` path is under, detected
   from their AST, not listed (see "tree-scan guards" below);
 * always `GUARD_TESTS`, the tree-wide ratchets that PR CI also runs.
 
@@ -85,6 +85,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -340,7 +341,7 @@ def _index(
     places `Path(<product module>.__file__)` receivers; without it the scans
     are not computed (empty).
     """
-    hinted = root is not None and _TREE_SCAN_HINT.search(source) is not None
+    hinted = root is not None and _may_scan(source, root)
     try:
         tree = ast.parse(source, filename=rel)
     except (SyntaxError, ValueError):
@@ -591,7 +592,13 @@ def _nearest_test_dir(root: Path, rel: str) -> str | None:
 # so its `*` counts as `*.py` there, and its other patterns (`*.md` beside
 # `*.py`) are kept too.
 #
-# STILL UNSEEN: a `.py` filter in an IMPORTED predicate (`keep(n)` from a
+# A scan inside a helper the test IMPORTS from `scripts/` or `tests/` is read with
+# the arguments of that call (`imported_scans`). The merge gate selects by this
+# rule too, through `tree_scan_tests`: until 2026-12-23 it had only its own
+# import and mirror rules, so a guard detected here still did not run there.
+#
+# STILL UNSEEN: a tree read through `git ls-files` or a subprocess, a helper's
+# helper, a `.py` filter in an IMPORTED predicate (`keep(n)` from a
 # helper module), in an imported constant (`from helpers import PY`), in a
 # caller in ANOTHER file, in a same-file pytest FIXTURE consumer (the test
 # that takes `files` as an argument is no call of the fixture), in a METHOD
@@ -618,10 +625,12 @@ def _nearest_test_dir(root: Path, rel: str) -> str | None:
 # Cost, measured 2026-12-10 on this host over all 2,827 unit test files: the
 # parse `select` already did takes ~28 s, the scan evaluation adds ~3.5 s.
 
-#: The product roots a tree-scan guard is selected for. A test-only or docs-only
-#: change selects no scanner (the changed-test rule still selects a changed one).
-TREE_SCAN_ROOTS: tuple[str, ...] = ("local_operator", "scripts")
-#: Changed paths that reach every product scanner: the root conftests load into
+#: The roots a tree-scan guard is selected for. `tests` is one because a guard
+#: may read or COUNT the test tree: #5680 merged green and left `main` red on
+#: `scripts/test_affected_tests_tree_scan.py`, whose pinned count its test change
+#: moved. A docs-only change selects no scanner.
+TREE_SCAN_ROOTS: tuple[str, ...] = ("local_operator", "scripts", "tests")
+#: Changed paths that reach every scanner: the root conftests load into
 #: every test (they are WIDE too).
 _TREE_SCAN_ALL_TRIGGERS = frozenset(
     {"conftest.py", "tests/conftest.py", f"{UNIT_ROOT}/conftest.py"}
@@ -768,6 +777,9 @@ class _TreeScans:
         self.scan_calls: list[ast.Call] = []
         self.functions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
         self.calls: dict[str, list[ast.Call]] = {}
+        #: (function, parameter) -> the places an IMPORTING file passes for it,
+        #: set only while `imported_scans` reads that function's scans.
+        self.bound: dict[tuple[str, str], set[str]] = {}
         #: Name -> how often it is READ (call targets included).
         self.loads: dict[str, int] = {}
         #: A name bound to a PRODUCT import -> its dotted name (`t` for
@@ -901,6 +913,9 @@ class _TreeScans:
             return {_UNRESOLVED} if any(a is not None and a.arg == name for a in star) else None
         if name in _TMP_FIXTURES:
             return {_OUTSIDE}
+        given = self.bound.get((getattr(function, "name", ""), name))
+        if given is not None:
+            return given
         index = names.index(name)
         values: list[ast.expr | None] = []
         if index < len(positional):
@@ -1221,9 +1236,44 @@ class _TreeScans:
                     )
         return False
 
-    def scans(self) -> list[_Scan]:
-        """One `_Scan` per scan call in the file (a glob over several
-        patterns is still one call: the ratchet checks calls).
+    def imported_scans(self) -> list[_Scan]:
+        """The scans of each repository function this file calls by import, read
+        with THIS call's arguments.
+
+        WHY: `affected_tests._unit_test_files(root)` lists every unit test, but
+        the `rglob` is in `scripts/`, so the caller's own scans place nothing.
+        One level only, and an unresolved directory is dropped, not failed
+        closed: most such calls hand a helper the test's own tmp tree. Helpers
+        under `local_operator/` are not followed: what those scan is the data
+        they load, which the import and data-as-text rules cover.
+        """
+        found: list[_Scan] = []
+        for node in self.scope_of:
+            if not isinstance(node, ast.Call):
+                continue
+            chain: list[str] = []
+            func: ast.expr = node.func
+            while isinstance(func, ast.Attribute):
+                chain.insert(0, func.attr)
+                func = func.value
+            if not isinstance(func, ast.Name) or func.id not in self.modules:
+                continue
+            dotted, _, name = ".".join([self.modules[func.id], *chain]).rpartition(".")
+            helper = _helper_scans(self.root, dotted)
+            for function in helper.functions.get(name, []) if helper is not None else []:
+                assert helper is not None
+                spec = function.args
+                positional = [a.arg for a in (*spec.posonlyargs, *spec.args)]
+                passed = [*zip(positional, node.args)]
+                passed += [(k.arg, k.value) for k in node.keywords if k.arg]
+                helper.bound = {(name, arg): self.places(value) for arg, value in passed}
+                found += helper.scans(within=function)
+                helper.bound = {}
+        return found
+
+    def scans(self, *, within: ast.AST | None = None) -> list[_Scan]:
+        """One `_Scan` per scan call in the file, or in the function `within` (a
+        glob over several patterns is still one call: the ratchet checks calls).
 
         Each entry's name glob is the file-name pattern the scan keeps (`*.py`,
         `record.json`, `*` for a pattern-less walk), so a scan of `*.md` is
@@ -1232,6 +1282,8 @@ class _TreeScans:
         """
         found: list[_Scan] = []
         for node in self.scan_calls:
+            if within is not None and within not in self._scopes(node):
+                continue
             name = _scan_api(node) or ""
             func = node.func
             owner = (
@@ -1324,6 +1376,42 @@ class _TreeScans:
         return found
 
 
+#: A test's imports of a helper module, as text: the module, then the rest of the
+#: line or parentheses, whose words may name submodules (`from scripts import x`).
+_HELPER_IMPORT = re.compile(
+    r"^[ \t]*(?:from|import)[ \t]+((?:scripts|tests)[\w.]*)([^(\n]*(?:\([^)]*)?)", re.MULTILINE
+)
+
+
+def _may_scan(source: str, root: Path) -> bool:
+    """Whether `source` is worth evaluating: it spells a scan API or imports a
+    helper module that does. Text only, so ~2,400 other files are not parsed."""
+    if _TREE_SCAN_HINT.search(source) is not None:
+        return True
+    for module, names in _HELPER_IMPORT.findall(source):
+        dotted = [module, *(f"{module}.{name}" for name in re.findall(r"\w+", names))]
+        if any(_helper_scans(root, name) is not None for name in dotted):
+            return True
+    return False
+
+
+@lru_cache(maxsize=None)
+def _helper_scans(root: Path, dotted: str) -> _TreeScans | None:
+    """The evaluator of helper module `dotted` (`scripts.x`, `tests.y`), or None
+    when it is not one or spells no scan API."""
+    if dotted.split(".", 1)[0] not in ("scripts", "tests"):
+        return None
+    rel = dotted.replace(".", "/")
+    rel += "/__init__.py" if (root / rel).is_dir() else ".py"
+    try:
+        source = (root / rel).read_text(encoding="utf-8")
+        if _TREE_SCAN_HINT.search(source) is None:
+            return None
+        return _TreeScans(rel, ast.parse(source, filename=rel), root)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
 def _is_name(expr: ast.expr, name: str) -> bool:
     return isinstance(expr, ast.Name) and expr.id == name
 
@@ -1389,14 +1477,46 @@ def tree_scan_places(rel: str, tree: ast.Module, root: Path) -> frozenset[tuple[
 
     `place` is a repo-relative path under a `TREE_SCAN_ROOTS` root, "." (the
     repository), or `_ANY_PRODUCT` (a Python scan whose directory could not be
-    evaluated: fails closed). Places outside the product (tests/, tmp dirs,
-    benchmarks/) are dropped, and so is an unresolved scan that does not read
+    evaluated: fails closed). Places outside those roots (tmp dirs, benchmarks/)
+    are dropped, and so is an unresolved scan that does not read
     Python (see the section comment).
     """
     out: set[tuple[str, str]] = set()
-    for scan in _TreeScans(rel, tree, root).scans():
+    scans = _TreeScans(rel, tree, root)
+    for scan in scans.scans():
         out |= _scan_places(scan)
+    for scan in scans.imported_scans():
+        out |= {entry for entry in _scan_places(scan) if entry[0] != _ANY_PRODUCT}
     return frozenset(out)
+
+
+def tree_scan_tests(root: Path, paths: Sequence[str]) -> list[str]:
+    """Every unit test whose directory scans read one of `paths`.
+
+    For `merge_gate_plan.py`, which has its own import and mirror rules but no
+    rule for a test that names nothing: only files that may scan are parsed.
+    """
+    root = root.resolve()
+    out: list[str] = []
+    for rel in _unit_test_files(root):
+        try:
+            source = (root / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _may_scan(source, root) and _tree_scan_hit(_source_places(rel, source, root), paths):
+            out.append(rel)
+    return out
+
+
+@lru_cache(maxsize=None)
+def _source_places(rel: str, source: str, root: Path) -> frozenset[tuple[str, str]]:
+    """`tree_scan_places` of a file that may scan. One that does not parse fails
+    CLOSED as a scanner of every root; pytest then reports its syntax error."""
+    try:
+        tree = ast.parse(source, filename=rel)
+    except (SyntaxError, ValueError):
+        return frozenset({(_ANY_PRODUCT, "*.py")})
+    return tree_scan_places(rel, tree, root)
 
 
 def tree_scan_audit(rel: str, source: str, root: Path) -> list[tuple[int, str, str]]:
@@ -1440,8 +1560,8 @@ def tree_scan_audit(rel: str, source: str, root: Path) -> list[tuple[int, str, s
 
 def _tree_scan_hit(places: Iterable[tuple[str, str]], paths: Sequence[str]) -> str | None:
     """The first place (sorted, so the reason is stable) holding a changed
-    path the scan keeps, or None. Only product paths and the root conftests
-    count: a docs- or test-only diff selects no scanner. Concrete places sort
+    path the scan keeps, or None. Only `TREE_SCAN_ROOTS` paths and the root
+    conftests count: a docs-only diff selects no scanner. Concrete places sort
     before "." and `_ANY_PRODUCT`, so the reason names the narrowest one."""
     ordered = sorted(places, key=lambda entry: (entry[0] in (_ANY_PRODUCT, "."), entry))
     for rel in paths:
@@ -1460,7 +1580,9 @@ def _tree_scan_hit(places: Iterable[tuple[str, str]], paths: Sequence[str]) -> s
 
 def _describe_place(place: str) -> str:
     if place == _ANY_PRODUCT:
-        return "an unresolved *.py root, read as " + " and ".join(f"{r}/" for r in TREE_SCAN_ROOTS)
+        return "an unresolved *.py root, read as any of " + ", ".join(
+            f"{r}/" for r in TREE_SCAN_ROOTS
+        )
     if place == ".":
         return "the repository root"
     return f"{place}/"

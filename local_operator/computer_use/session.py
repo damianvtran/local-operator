@@ -117,10 +117,12 @@ _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
 #: guarantee (``ComputerSession._ensure_turn_hud_outcome``) adds nothing.
 _TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
-#: Explicit allowlist of operational native app-launch/focus error codes on a
-#: policy-allowed app that may fall through to System 2 desktop control (Dock /
-#: Spotlight / Finder). Every other error code — including all policy, security,
-#: permission, guardrail, approval, lease-integrity, unsafe-utterance, and any
+#: Explicit allowlist of operational native app-launch/focus error codes and
+#: System-1 reflex eligibility deferrals (``unsafe_utterance_token``,
+#: ``low_confidence``, ``system2_active``) on a policy-allowed app that may
+#: fall through to System 2 desktop control (Dock / Spotlight / Finder). Every
+#: other error code — including all policy, security, permission, guardrail,
+#: approval, secure-input, hard-deny, lease-integrity, invalid-target, and any
 #: unrecognized refusal code — fails closed with ``wire.computer.blocked`` and
 #: MUST NEVER fall through to System 2.
 _APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS: frozenset[str] = frozenset(
@@ -134,6 +136,9 @@ _APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS: frozenset[str] = frozenset(
         "timeout",
         "host_unavailable",
         "desktop_busy",
+        "unsafe_utterance_token",
+        "low_confidence",
+        "system2_active",
     }
 )
 _APP_REQUEST_INTERRUPTED_ERRORS: frozenset[str] = frozenset({"user_interrupted", "cancelled"})
@@ -1886,6 +1891,11 @@ class ComputerSession(Session):
                 confidence=1,
                 needs_system2=False,
             )
+            # ``parse_app_request`` already guaranteed a whole-utterance single-app
+            # navigation request and ``installed_app_ids`` resolved a real bundle,
+            # so skip English utterance-token heuristics (which falsely collide
+            # with benign app names like Email / Reset) while keeping every real
+            # policy, hard-deny, secure-input, approval, and permission check active.
             verdict = await evaluate_reflex_safety(
                 decision,
                 utterance=ledger.utterance,
@@ -1895,6 +1905,7 @@ class ComputerSession(Session):
                 pending_card=self.pending_gate is not None,
                 system2_computer_active=self._system2_computer_active,
                 policy_store=controller.policy_store,
+                check_utterance_tokens=False,
             )
             if not verdict.allowed:
                 return verdict.reason.partition(":")[0]
@@ -2008,7 +2019,7 @@ class ComputerSession(Session):
             return None
         else:
             # Fail closed on every policy, security, permission, guardrail,
-            # approval, lease-integrity, unsafe-utterance, or unknown refusal.
+            # approval, secure-input, hard-deny, lease-integrity, or unknown refusal.
             text = render_resolved(_app_copy.blocked())
 
         logger.info("computer_reflex %s", json.dumps(evidence))

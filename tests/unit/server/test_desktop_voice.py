@@ -75,6 +75,8 @@ class FakeRemote:
 
 
 class FakeBridge:
+    awaits_owner = False
+
     def __init__(self, remote: FakeRemote) -> None:
         self.remote = remote
         self.published: list[tuple[str, dict[str, Any]]] = []
@@ -742,6 +744,19 @@ async def test_text_announces_a_pending_approval_from_its_card_and_answers_nothi
     assert ask.status_code == 404
     assert rig.pool.remote.gate_answers == []
     assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
+async def test_text_does_not_announce_a_card_kept_from_a_stream_that_ended(
+    rig: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _enable(rig, SESSION_A)
+    rig.pool.remote.pending_gate = SimpleNamespace(
+        request_id="gate-1", kind="approval", title="bash", detail="rm -rf build/"
+    )
+    monkeypatch.setattr(FakeBridge, "awaits_owner", True)
+    kept = await _text(rig, SESSION_A, {"kind": "gate", "request_id": "gate-1"})
+    assert kept.status_code == 404 and "rm -rf" not in kept.text
 
 
 @pytest.mark.asyncio
@@ -3211,15 +3226,28 @@ async def test_computer_draft_preserves_authoritative_isolation(
     response = await _recording_with(rig, review_draft="true")
     if outcome == "matched":
         assert response.status_code == 200 and rig.pool.remote.admissions[0]["text"] == review.text
-    else:
+        assert len(review.calls) == len(review.spend) == 1
+    elif outcome == "no_target_speech":
+        # Bystander speech remains strictly filtered even under default degraded_passthrough.
         assert response.status_code == 422 and review.text not in response.text
-        assert response.json()["detail"]["code"] == (
-            "voice_lock_filtered"
-            if outcome == "no_target_speech"
-            else "voice_lock_insufficient_audio"
-        )
+        assert response.json()["detail"]["code"] == "voice_lock_filtered"
         assert not rig.pool.remote.admissions
-    assert len(review.calls) == len(review.spend) == 1
+        assert len(review.calls) == len(review.spend) == 1
+    else:
+        # Short-command insufficient_audio (<0.8s) fails open silently to unfiltered STT
+        # under default fail_mode="degraded_passthrough".
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["text"] == review.text
+        assert result["speaker_isolation"]["applied"] is False
+        assert result["speaker_isolation"]["mode"] == "voiceprint"
+        assert result["speaker_isolation"]["outcome"] == "degraded_passthrough"
+        assert result["speaker_isolation"]["degraded"] is True
+        assert result["speaker_isolation"]["degraded_reason"] == "insufficient_audio"
+        assert rig.pool.remote.admissions[0]["text"] == review.text
+        assert len(review.calls) == 2
+        assert review.calls[0].get("speaker_isolation") == "voiceprint"
+        assert "speaker_isolation" not in review.calls[1]
 
 
 @pytest.mark.asyncio
@@ -3720,3 +3748,130 @@ async def test_concurrent_status_reads_share_a_probe_but_never_an_older_one(
     await first
     assert await asyncio.gather(*later) == [True] * 5
     assert runs == 2
+
+
+@pytest.mark.asyncio
+async def test_stage_a_insufficient_audio_fails_open_preserving_pinned_provider(
+    rig: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage A insufficient_audio fails open to unfiltered STT under degraded_passthrough,
+    preserving exact audio bytes and pinned ``only`` provider, while fail_mode='closed'
+    stays 422 voice_lock_insufficient_audio and bystander speech stays 422 voice_lock_filtered."""
+    from local_operator import settings_io
+    from local_operator.stt import AudioPath, SpeakerIsolationResult, SttOutcome
+
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.mode"], "voiceprint"
+    )
+    settings_io.write_setting(
+        ConfigManager(rig.root),
+        settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+        "degraded_passthrough",
+    )
+    _choose(rig, "radient")
+    await _enable(rig, SESSION_A)
+
+    seen_calls: list[dict[str, Any]] = []
+    seen_bytes: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        seen_calls.append(dict(kwargs))
+        seen_bytes.append(path.read_bytes())
+        if len(seen_calls) == 1:
+            return SttOutcome(
+                text="",
+                path=AudioPath.PROVIDER_STT_RADIENT,
+                attempts=(),
+                provider="elevenlabs",
+                speaker_isolation=SpeakerIsolationResult(
+                    applied=True,
+                    mode="voiceprint",
+                    outcome="insufficient_audio",
+                    degraded=False,
+                    profile_id="vp_0123456789abcdef01234567",
+                    sensitivity="standard",
+                ),
+            )
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+    resp = await _recording(rig)
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["result"]
+    assert result["text"] == "Open Steam"
+    assert result["speaker_isolation"]["applied"] is False
+    assert result["speaker_isolation"]["mode"] == "voiceprint"
+    assert result["speaker_isolation"]["outcome"] == "degraded_passthrough"
+    assert result["speaker_isolation"]["degraded"] is True
+    assert result["speaker_isolation"]["degraded_reason"] == "insufficient_audio"
+    assert result["speaker_isolation"]["profile_id"] == "vp_0123456789abcdef01234567"
+    # Confirm emitted metadata conforms to validate_voiceprint_response / cascade contract.
+    from local_operator.stt.voice_lock import validate_voiceprint_response
+
+    validated = validate_voiceprint_response(
+        result["speaker_isolation"],
+        fail_mode="degraded_passthrough",
+        attended_composer=True,
+    )
+    assert validated.applied is False
+    assert validated.degraded is True
+    assert validated.outcome == "degraded_passthrough"
+    assert validated.degraded_reason == "insufficient_audio"
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert seen_calls[1]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert seen_calls[0]["voice_lock"].mode == "voiceprint"
+    assert seen_calls[1]["voice_lock"].mode == "off"
+    assert seen_bytes[0] == seen_bytes[1]
+    assert rig.pool.remote.admissions[-1]["text"] == "Open Steam"
+
+    # Under fail_mode="closed", insufficient_audio must NOT retry and must stay 422.
+    settings_io.write_setting(
+        ConfigManager(rig.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    seen_calls.clear()
+    seen_bytes.clear()
+    closed_resp = await _recording(rig)
+    assert closed_resp.status_code == 422, closed_resp.text
+    assert closed_resp.json()["detail"]["code"] == "voice_lock_insufficient_audio"
+    assert len(seen_calls) == 1
+    assert len(rig.pool.remote.admissions) == 1
+
+    # Under degraded_passthrough, bystander speech (no_target_speech) stays strictly 422.
+    settings_io.write_setting(
+        ConfigManager(rig.root),
+        settings_io.BY_KEY["stt.voice_lock.fail_mode"],
+        "degraded_passthrough",
+    )
+    seen_calls.clear()
+
+    async def fake_bystander(path: Path, **kwargs: Any) -> SttOutcome:
+        del path
+        seen_calls.append(dict(kwargs))
+        return SttOutcome(
+            text="",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+            speaker_isolation=SpeakerIsolationResult(
+                applied=True,
+                mode="voiceprint",
+                outcome="no_target_speech",
+                degraded=False,
+                profile_id="vp_0123456789abcdef01234567",
+                sensitivity="standard",
+            ),
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_bystander)
+    bystander_resp = await _recording(rig)
+    assert bystander_resp.status_code == 422, bystander_resp.text
+    assert bystander_resp.json()["detail"]["code"] == "voice_lock_filtered"
+    assert len(seen_calls) == 1
+    assert len(rig.pool.remote.admissions) == 1

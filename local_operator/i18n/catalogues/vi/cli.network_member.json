@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "Bộ chuyển tiếp của thiết bị này đã không xác nhận thay đổi cấp quyền. Có thể bộ chuyển tiếp đã áp dụng thay đổi này rồi; lệnh này không thử lại.",
+  "cli.network_member.view_revoke_incomplete": "Cấp quyền View đã bị thu hồi, nhưng bộ chuyển tiếp không thể xác nhận rằng tất cả kết nối bị ảnh hưởng đã ngừng ghi. Hãy thử lại cùng lệnh thu hồi để kiểm tra xem đã hoàn tất chưa.",
+  "cli.network_member.view_revoke_unverified": "Bộ chuyển tiếp đang chạy không thể xác minh rằng các kết nối bị ảnh hưởng đã dừng. Có thể bộ chuyển tiếp đã lưu thay đổi cấp quyền rồi. Hãy khởi động lại bộ chuyển tiếp ở phiên bản hiện tại trước khi thử lại."
+}

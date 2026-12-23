@@ -72,6 +72,7 @@ from local_operator.agents import AgentData, AgentRegistry
 from local_operator.config import ConfigManager
 from local_operator.console import VerbosityLevel
 from local_operator.env import EnvConfig
+from local_operator.harness.jobs import take_unrun_commands
 from local_operator.harness.types import AgentEndEvent, AgentEvent, Message, MessageRole
 from local_operator.jobs import JobContextRecord, JobManager, JobStatus
 from local_operator.types import ConversationRole, OperatorType, Schedule, ScheduleUnit
@@ -719,9 +720,10 @@ class SchedulerService:
         await self._push_job_status(job_id, JobStatus.PROCESSING)
 
         timeout_seconds = self._run_timeout_seconds()
+        unrun: list[str] = []
         try:
             response_text, context_records = await asyncio.wait_for(
-                self._run_agent_session(agent_id_str, target_agent_data, prompt),
+                self._run_agent_session(agent_id_str, target_agent_data, prompt, unrun),
                 timeout=timeout_seconds,
             )
         except asyncio.TimeoutError:
@@ -733,7 +735,9 @@ class SchedulerService:
                 job_id,
                 JobStatus.FAILED,
                 {
-                    "error": f"Scheduled task timed out after {timeout_seconds:.0f} seconds",
+                    "error": " ".join(
+                        [f"Scheduled task timed out after {timeout_seconds:.0f} seconds", *unrun]
+                    ),
                     "schedule_id": schedule_id_str,
                     "agent_id": agent_id_str,
                 },
@@ -820,7 +824,11 @@ class SchedulerService:
         return expanded
 
     async def _run_agent_session(
-        self, agent_id_str: str, agent_data: AgentData, prompt: str
+        self,
+        agent_id_str: str,
+        agent_data: AgentData,
+        prompt: str,
+        unrun: list[str] | None = None,
     ) -> tuple[str, list[JobContextRecord]]:
         """Build a fresh session for the scheduled run and drive one turn.
 
@@ -829,6 +837,10 @@ class SchedulerService:
         agent's own transcript, and ``yolo=True`` (unattended approval
         auto-grant). The engine reads ``os.getcwd()`` at construction time,
         so the agent's working directory is applied around construction only.
+
+        ``unrun`` collects the queued commands the end of the run cut off. A
+        parameter because a timeout cancels this coroutine, which then cannot
+        return or raise them.
         """
         session_args = argparse.Namespace(
             hosting=agent_data.hosting or None,
@@ -868,9 +880,11 @@ class SchedulerService:
 
         full_prompt = f"{prompt}\n\n## Additional Instructions\n\n{SCHEDULE_INSTRUCTIONS}"
 
+        unrun = [] if unrun is None else unrun
         try:
             await session.prompt(full_prompt)
         finally:
+            unrun += take_unrun_commands(session)
             if unsubscribe is not None:
                 try:
                     unsubscribe()
@@ -887,7 +901,11 @@ class SchedulerService:
         messages = list(end_event.messages) if end_event is not None else []
 
         if end_event is not None and end_event.error:
-            raise RuntimeError(f"Scheduled run ended with error: {end_event.error}")
+            error = " ".join([str(end_event.error), *unrun])
+            raise RuntimeError(f"Scheduled run ended with error: {error}")
+        if unrun:
+            # Not a success: the schedule asked for work that did not happen.
+            raise RuntimeError(f"Scheduled run ended early: {' '.join(unrun)}")
 
         response_text = ""
         for message in reversed(messages):

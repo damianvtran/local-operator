@@ -1084,6 +1084,8 @@ async def open_session(
 
     ``mode="own"`` builds the session in this process (``has_ui=False``) — the
     same shape as ``lop exec`` foreground: if the caller dies, the turn dies.
+    A turn that queued a heavy command stays open until it has run, since leaving
+    this block would cancel it.
     ``mode="attach"`` opens the viewer path for an id whose runtime is already
     live (``spec.resume`` is required; every other spec field is refused) and
     yields the ``AttachedSession``; a cold id is refused with a remedy rather

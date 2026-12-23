@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "Le relais de cet appareil n’a pas confirmé la modification de l’autorisation. Elle a peut-être déjà été appliquée ; cette commande n’a pas relancé l’opération.",
+  "cli.network_member.view_revoke_incomplete": "L’autorisation View a été retirée, mais le relais n’a pas pu confirmer que toutes les connexions concernées ont cessé d’écrire. Relancez la même révocation pour vérifier si elle est terminée.",
+  "cli.network_member.view_revoke_unverified": "Le relais actif n’a pas pu vérifier que les connexions concernées s’étaient arrêtées. Il a peut-être déjà enregistré la modification de l’autorisation. Redémarrez le relais sur la version actuelle avant de réessayer."
+}

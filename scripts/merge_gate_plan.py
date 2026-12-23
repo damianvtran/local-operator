@@ -17,7 +17,7 @@ JSON plan artifact:
   or verified 1-line `release_bump` PRs -> 0 unit VMs, 0 e2e VMs.
 * **Tier 1 (`tests-only`)**: changes confined to `tests/**`, inert docs, or
   non-infra `scripts/**` (no root/shared `conftest.py`) -> changed unit tests
-  + direct importers + whole-tree test readers on 1 dynamic shard; targeted e2e
+  + direct importers + tests that scan the tree on 1 dynamic shard; targeted e2e
   only if `tests/e2e/**` or e2e-imported scripts changed.
 * **Tier 2 (`scoped-prod`)**: standard non-hub `local_operator/**` / `i18n/**`
   PRs whose depth-1 + mirror selection fits within <=250 files and <=25% of
@@ -57,8 +57,9 @@ from pathlib import Path
 from typing import Sequence
 
 if __package__:
-    from . import ci_scope, pyright_scope, shard_tests
+    from . import affected_tests, ci_scope, pyright_scope, shard_tests
 else:  # pragma: no cover - invoked directly by workflow steps
+    import affected_tests
     import ci_scope
     import pyright_scope
     import shard_tests
@@ -619,7 +620,14 @@ def _balance_targets(
 
 
 def _add_global_readers(root: Path, changed: Sequence[str], selected: set[str]) -> None:
-    """Attach static invariant readers relevant to ``changed``, deduplicated by file."""
+    """Attach every test that reads ``changed`` without importing or naming it.
+
+    Tests that scan or count the tree are DETECTED (``affected_tests``): the import
+    and mirror rules never reach them, and the lists below missed two that left
+    ``main`` red after green gates (#5676, #5680). Added after the Tier 2 ceilings,
+    so they never move a PR to a wider tier. The lists cover readers with no scan.
+    """
+    selected.update(affected_tests.tree_scan_tests(root, changed))
     readers: list[str] = []
     if any(p.startswith("tests/unit/") for p in changed):
         readers.extend(GLOBAL_TEST_READERS)

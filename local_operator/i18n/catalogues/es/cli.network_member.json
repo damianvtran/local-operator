@@ -1,0 +1,5 @@
+{
+  "cli.network_member.caps_unconfirmed": "El relé de este dispositivo no confirmó el cambio de concesión. Puede que ya lo haya aplicado; este comando no reintentó la operación.",
+  "cli.network_member.view_revoke_incomplete": "La concesión de View se retiró, pero el relé no pudo confirmar que todas las conexiones afectadas dejaran de escribir. Reintenta la misma revocación para comprobar si se completó.",
+  "cli.network_member.view_revoke_unverified": "El relé en ejecución no pudo verificar que las conexiones afectadas se detuvieran. Puede que ya haya guardado el cambio de concesión. Reinicia el relé con la versión actual antes de reintentar."
+}

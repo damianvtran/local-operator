@@ -137,8 +137,8 @@ async def test_load_note_never_speaks_for_a_live_delta_and_preserves_one_shot_ji
         assert session._missed_delivery_note(jitter) is None
         late = DueWake(schedule=_row(now - MAX_ARM_MS - 1_000), occurrence=1, final=True)
         assert session._missed_delivery_note(late) == (
-            "(This wake was scheduled to fire earlier but is being delivered after "
-            "the session resumed, so it was missed at its scheduled time.)"
+            "(This wake was scheduled to fire earlier and is being delivered late, "
+            "so it was missed at its scheduled time.)"
         )
     finally:
         await session.dispose()
@@ -622,9 +622,8 @@ async def test_punctual_and_late_one_shot_deliveries_keep_their_existing_bytes(
         punctual_receipt, late_receipt = _receipts(events)
         assert punctual_receipt.text == format_wake_delivery_text(punctual)
         assert late_receipt.text == (
-            "(This wake was scheduled to fire earlier but is being delivered after the "
-            "session resumed, so it was missed at its scheduled time.)\n\n"
-            + format_wake_delivery_text(late)
+            "(This wake was scheduled to fire earlier and is being delivered late, "
+            "so it was missed at its scheduled time.)\n\n" + format_wake_delivery_text(late)
         )
         await _wait_for(lambda: len(stream.requests) >= 1)
     finally:

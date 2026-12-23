@@ -82,6 +82,50 @@ on 2026-11-20 a bash-tool lease on a ``go test -race`` line held the only slot
 while a ``lop services heavy run`` inside that same line queued behind it for
 its whole 3300 s timeout, and every other heavy command was refused at 900 s.
 
+THE LINE, AND THE SMALL-JOB LANE (2026-12-22)
+--------------------------------------------
+Measured over 28 h on a 36 GB host with one slot: 396 refusals after 900 s
+against 335 runs, and a waiter that ran had waited 426 s at the median, while
+70% of the hold time was ``heavy run``, mostly whole scripts. Two causes were
+the queue's own: waiters raced a 0.25 s flock poll, so arrival order meant
+nothing, and a 20 s ``go test`` of one package needed the very slot a 40 minute
+script was holding.
+
+* THE LINE. Each waiter holds an ``flock`` on its own file in ``queue/``
+  (:class:`Ticket`), named by arrival time. Only the first live ticket tries for
+  a full slot. The lock is the liveness proof, as it is for the slots: a waiter
+  killed by any means loses it and the next poll removes the file, and one that
+  is alive but stopped (SIGSTOP) is passed over once its heartbeat is old.
+* THE LANE. A SMALL job may also run in ``slot-4..6``, beside whatever holds the
+  full slots. Small means the bash tool ENFORCES a cap of at most
+  :data:`SMALL_JOB_MB` on it: the caller declared one (``memory_mb``), or the
+  classifier proved the run narrow (:data:`_NARROW_REASONS`), in which case the
+  lane imposes it. A wrong "narrow" verdict therefore costs that one command its
+  run. The cap covers the group AND the descendants that left it, for as long as
+  their parent link holds; a child re-parented to pid 1 is no longer counted, so
+  a line that visibly detaches or starts a browser is never small
+  (:data:`_DETACHES`). An auto-sized ceiling is never small, however
+  little a starved host grants, so exhaustion cannot turn a build into one.
+* WHAT ADMITS A SMALL JOB is one inequality, :func:`_fits`: memory available NOW
+  covers its cap plus all the growth every live holder is still allowed (cap
+  minus measured RSS). An unmeasurable host, a holder whose cap is unknown (an
+  older lop's record) or a held lock with no record all answer "no", and the job
+  waits in line for a full slot exactly as before.
+* WHAT CHANGED IN THE INVARIANT. "One heavy job at a time" is now "one LARGE job
+  at a time, plus small ones whose caps fit in memory measured available".
+  Large jobs still exclude each other through the same slot files, and one never
+  starts beside a small job unless its own cap fits too. The price is the
+  reserve ``memory_guard`` leaves a single command (up to 1 GB): the lane may
+  spend it. What is declared but not enforced (``heavy run`` on macOS has no
+  scope) is counted at its declared budget; it could always exceed that.
+* MIXED VERSIONS. An older lop tries only ``slot-0..3``, so it can neither take
+  nor be blocked by a lane slot, ignores ``queue/``, and lists lane holders in
+  its status because they are ordinary ``slot-N.json`` records. It does not
+  stand in line, so until every session is updated it can still overtake.
+* FIRST. A production fix may go ahead of everyone waiting (:func:`put_first`),
+  never of a running job. "First" is part of the ticket's NAME, so the build that
+  introduced tickets already sorts it first.
+
 USING AND DISABLING IT
 ----------------------
 The ``bash`` tool classifies each command with :func:`is_heavy` and, for a
@@ -90,8 +134,9 @@ non-heavy command never touches the lease. The kill switch is the config key
 ``bash.heavy_jobs.enabled`` (LIVE, read per heavy command; default on). Two
 node tuning knobs are environment overrides: ``LOCAL_OPERATOR_HEAVY_JOB_SLOTS``
 (0 = auto, see :func:`auto_slot_count`) and ``LOCAL_OPERATOR_HEAVY_JOB_WAIT_S``
-(how long a heavy command queues before it is refused, default 900, separate
-from and never capped by the command's own ``timeout``).
+(how long a heavy command queues before it is refused, default 900, or
+:data:`BACKGROUND_WAIT_SECONDS_DEFAULT` for one queued as a background job;
+separate from and never capped by the command's own ``timeout``).
 ``lop services status`` prints the current holders.
 """
 
@@ -106,9 +151,20 @@ import shlex
 import stat
 import time
 import tomllib
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 
 from local_operator import heavy_audit
 from local_operator.atomic_files import atomic_write_text
@@ -164,6 +220,12 @@ HEAVY_JOBS_SLOTS_DEFAULT = 0
 #: Deliberately NOT capped by the bash call's ``timeout``: that bounds the
 #: command's own run, which starts at spawn, after the queue.
 HEAVY_JOBS_WAIT_SECONDS_DEFAULT = 900
+#: The same bound for a command queued as a BACKGROUND job, where nobody is
+#: blocked by the wait and giving up only throws away its place in line. An hour,
+#: not unbounded: the recorded demand exceeds what one slot serves, and a test
+#: that finally starts hours later answers a question no one is asking any more.
+#: An explicit ``LOCAL_OPERATOR_HEAVY_JOB_WAIT_S`` governs both.
+BACKGROUND_WAIT_SECONDS_DEFAULT = 3600
 #: Accepted ranges for the env overrides; a value outside (or non-finite, or
 #: unparseable) falls back to the default rather than stopping a command.
 _WAIT_SECONDS_RANGE = (1.0, 4 * 3600.0)
@@ -171,6 +233,11 @@ _WAIT_SECONDS_RANGE = (1.0, 4 * 3600.0)
 #: A caller asking for this much memory (``memory_mb``) is declaring a heavy
 #: job whatever the command looks like.
 HEAVY_MEMORY_MB_THRESHOLD = 1024
+
+#: The largest enforced cap that still counts as a SMALL job (the lane, module
+#: docstring). Deliberately the threshold above: the size at which a declaration
+#: alone starts to make a command heavy is the size up to which it is small.
+SMALL_JOB_MB = HEAVY_MEMORY_MB_THRESHOLD
 
 #: Hosts at or below this much RAM get exactly one slot. node2's 15.7 GB OOM'd
 #: with three builds in parallel; one is the only count proven safe there.
@@ -180,9 +247,38 @@ _SINGLE_SLOT_MAX_TOTAL_MB = 16 * 1024
 #: leaves headroom for everything else on the box.
 _MB_PER_SLOT = 8 * 1024
 _MAX_SLOTS = 4
+#: The lane's slot files start above every index an older lop can try, which is
+#: what makes a shared directory safe (module docstring, "MIXED VERSIONS").
+_LANE_BASE = _MAX_SLOTS
+#: Memory decides how many small jobs really run (:func:`_fits`); this bounds
+#: what memory does not measure, CPU and disk on a host that is already busy.
+_LANE_SLOTS = 3
 
 #: How often a waiter retries; flock(LOCK_NB) is a syscall, so this is cheap.
 _POLL_SECONDS = 0.25
+#: The retry of a waiter that cannot be served yet: one behind others in line, or
+#: one whose cap did not fit. The second costs a memory probe (``vm_stat``, at
+#: worst a ``ps`` per holder), so it must not run four times a second.
+_IDLE_POLL_SECONDS = 1.0
+#: A live ticket not refreshed for this long belongs to a stopped process
+#: (SIGSTOP, a wedged loop); it keeps its place but stops blocking the line. Well
+#: above any stall seen at load 300+, and only liveness hangs on it.
+_TICKET_STALE_SECONDS = 60.0
+_TICKET_TOUCH_SECONDS = 5.0
+#: How many jobs may wait as first at once, and how many may start in a row while
+#: an ordinary job waits. Without the second bound a run of "urgent" jobs would
+#: keep everyone else out until their wait limit ended.
+FIRST_MAX = 2
+#: How long :func:`put_first` tries for its lock, which is held for a file rename.
+_FIRST_LOCK_SECONDS = 5.0
+#: Characters of a reason kept: it is printed on one-line status rows.
+_FIRST_REASON_CHARS = 200
+#: After this long without the admission lock the waiter at the head falls back
+#: to the slot files alone: a stopped process holding it must not stop the host.
+_ADMISSION_STUCK_SECONDS = 30.0
+#: A hold past this is named as long wherever holders are shown. The recorded p90
+#: is 731 s, and it is scripts, not builds, that live above it.
+LONG_HOLD_SECONDS = 600.0
 #: Former raw-preview length of the holder record's ``command``. The record now
 #: stores :func:`heavy_audit.command_label` (argv[0] plus a filtered subcommand)
 #: instead, so no argv text reaches ``slot-N.json``, the status rows or the
@@ -205,6 +301,33 @@ class HeavyClass:
     #: killed (2026-11-22: ~21 min, two other sessions timed out behind it). The
     #: bash tool refuses such a line before taking a slot; see :func:`polls_lease`.
     polls_lease: bool = False
+    #: The classifier proved the run narrow, so it may use the small-job lane
+    #: under an imposed :data:`SMALL_JOB_MB` cap. See :data:`_NARROW_REASONS`.
+    narrow: bool = False
+    #: The line starts another lease taker (:data:`_NESTS_LEASE`). Its payload
+    #: runs in its own process group, outside this call's cap, so the line is
+    #: never small whatever it declares.
+    nests_lease: bool = False
+    #: The line detaches a process or starts a browser (:data:`_DETACHES`), so a
+    #: child may end up where the cap cannot follow it: never small.
+    detaches: bool = field(default=False, compare=False)
+
+    def small_mb(self, declared_mb: float | None, ceiling_mb: int | None) -> int | None:
+        """The enforced cap this job may use the lane under, or None if not small.
+
+        ``ceiling_mb`` is the resolved ceiling, None when the memory guard is
+        off: with nothing enforcing a cap there is no small job. A small AUTO
+        ceiling does not count (module docstring).
+        """
+        if self.long_lived or self.nests_lease or self.detaches:
+            return None
+        if not ceiling_mb or ceiling_mb <= 0:
+            return None
+        if declared_mb is not None and 0 < declared_mb <= SMALL_JOB_MB:
+            return min(int(ceiling_mb), SMALL_JOB_MB)
+        if self.narrow and declared_mb is None:
+            return min(int(ceiling_mb), SMALL_JOB_MB)
+        return None
 
     def label(self, command: str) -> str:
         """The holder label: the segment that made the line heavy, else argv[0].
@@ -249,6 +372,11 @@ class Holder:
     owner_session_id: str = ""
     #: The subagent's task label as its delegator wrote it, when known.
     agent_label: str = ""
+    #: The memory the holder may use (its cap, or ``heavy run``'s declared
+    #: budget); None when unknown, as in every record an older lop wrote.
+    memory_mb: int | None = None
+    #: Why this job went first in line (:func:`put_first`); ``""`` if it did not.
+    first: str = ""
 
     def who(self) -> str:
         """``<session>/<pid>`` when the session is known, else ``pid N``.
@@ -521,8 +649,9 @@ def _logical_lines(command: str) -> list[str] | None:
     newline is a line continuation (removed, as the shell does), and a ``#`` at
     the start of a word is a comment to the end of its line, dropped so an
     apostrophe in it (``# don't``) cannot flip the quote state. ``\\r\\n`` is
-    one newline. Heredoc bodies are NOT special-cased: they are classified as
-    command lines, which errs toward leasing. Linear, no subprocess.
+    one newline. A heredoc body still here (:func:`_drop_heredoc_data` removes
+    those that are only data) is read as command lines, which errs toward
+    leasing. Linear, no subprocess.
     """
     lines: list[str] = []
     buf: list[str] = []
@@ -849,6 +978,222 @@ def _package_scripts(directory: str | None) -> dict[str, str] | None:
     return None
 
 
+#: Reasons that mean "heavy, but a reliably narrow run". Only what is provable from
+#: the words qualifies; anything else keeps its plain reason and waits for a full
+#: slot. (A targeted low-worker pytest needs no entry: it takes no slot at all.)
+_GO_TEST_NARROW = "go test <package>"
+_NARROW_REASONS = frozenset({_GO_TEST_NARROW})
+
+
+def _heavier(first: str | None, second: str | None) -> str | None:
+    """The reason for a line running both: a full-size one wins, else the first.
+
+    ``go test ./a -run X && go build ./...`` is a build, whichever comes first.
+    """
+    if first is None or (first in _NARROW_REASONS and second is not None):
+        return second
+    return first
+
+
+#: ``go test`` flags that take a separate value, so it is not read as a package.
+_GO_TEST_VALUE_FLAGS = frozenset(
+    {"run", "skip", "timeout", "count", "p", "parallel", "cpu", "tags", "mod", "modfile"}
+    | {"overlay", "o", "outputdir", "ldflags", "gcflags", "asmflags", "covermode", "C"}
+    | {"coverprofile", "cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace"}
+    | {"shuffle", "vet", "list", "benchtime", "fuzztime", "pkgdir", "buildmode"}
+)
+#: Flags that make even one package a big run: the race detector multiplies memory
+#: 5-10x, ``coverpkg`` instruments other packages, the rest run arbitrary work.
+_GO_TEST_WIDE_FLAGS = frozenset({"race", "msan", "asan", "bench", "fuzz", "coverpkg"}) | {
+    "exec",
+    "toolexec",
+    "a",
+}
+#: The same bar as :data:`_PYTEST_LIGHT_MAX_WORKERS`, for ``go``'s ``-p``.
+_GO_TEST_NARROW_MAX_P = 2
+
+
+def _classify_go_test(args: list[str], assignments: Sequence[str]) -> str:
+    """``go test <package>`` for a reliably narrow run, else ``go test``.
+
+    Narrow: every package is named literally (none means the current directory),
+    and either ``-p`` holds the parallelism to two or it is a single package with
+    a ``-run`` filter. A pattern (``./...``), a shell expansion, ``GOFLAGS`` in
+    the prefix and :data:`_GO_TEST_WIDE_FLAGS` are not. Unknown flags' values
+    read as extra packages, which only ever makes a run look wider.
+    """
+    if any(a.startswith("GOFLAGS=") for a in assignments):
+        return "go test"
+    packages: list[str] = []
+    parallel: str | None = None
+    filtered = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if not arg.startswith("-"):
+            packages.append(arg)
+            continue
+        name, has_value, value = arg.lstrip("-").partition("=")
+        if name == "args":
+            break  # the rest belongs to the test binary
+        if name in _GO_TEST_WIDE_FLAGS:
+            return "go test"
+        if not has_value and name in _GO_TEST_VALUE_FLAGS:
+            value = args[index] if index < len(args) else ""
+            index += 1
+        if name == "p":
+            parallel = value
+        elif name == "run":
+            filtered = bool(value)
+    if any("..." in p or _SUBST in p or set(p) & set("$*?[{") for p in packages):
+        return "go test"
+    if parallel is not None:
+        serial = parallel.isdigit() and 0 < int(parallel) <= _GO_TEST_NARROW_MAX_P
+        return _GO_TEST_NARROW if serial else "go test"
+    return _GO_TEST_NARROW if filtered and len(packages) <= 1 else "go test"
+
+
+#: The opening of a here-document: ``<<EOF``, ``<<-'EOF'``, ``<<\\EOF``.
+_HEREDOC = re.compile(r"<<-?[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def _heredoc_openings(line: str, quotes: list[str]) -> list[re.Match[str]] | None:
+    """The here-documents ``line`` really opens, or None when that is unclear.
+
+    ``<<EOF`` inside quotes or a comment opens nothing. Reading it as an opening
+    swallowed the lines up to the next real ``EOF``, a build among them, and so
+    called a heavy command light (PR #5654 round 1, m2). ``quotes`` is the open
+    quoting carried from line to line: ``'``, ``"``, or ``(`` for a ``$(``.
+    """
+    found: list[re.Match[str]] = []
+    index = 0
+    if re.search(r"\bcase\b", line) and ("(" in quotes or "$(" in line):
+        return None  # an arm's lone ")" would close the substitution early
+    while index < len(line):
+        char = line[index]
+        state = quotes[-1] if quotes else ""
+        if state == "'":
+            if char == "'":
+                quotes.pop()
+        elif char == "\\":
+            index += 1
+        elif char == "`":
+            return None
+        elif line.startswith("$(", index):
+            quotes.append("(")
+            index += 1
+        elif char == '"':
+            if state == '"':
+                quotes.pop()
+            else:
+                quotes.append('"')
+        elif state != '"':
+            if char == "'":
+                if line[index - 1 : index] == "$":
+                    return None  # $'...' has its own escapes
+                quotes.append("'")
+            elif char == "(":
+                quotes.append("(")
+            elif char == ")":
+                if not state:
+                    return None  # a `case` arm, or a line this does not follow
+                quotes.pop()
+            elif char == "#" and (index == 0 or line[index - 1] in " \t;&|("):
+                break
+            elif line.startswith("<<<", index):
+                index += 2
+            elif line.startswith("<<", index):
+                opening = _HEREDOC.match(line, index)
+                if opening is None:
+                    return None
+                found.append(opening)
+                index = opening.end() - 1
+        index += 1
+    return found
+
+
+#: Interpreters whose own language a here-document would be, given by any path.
+_NOT_A_SHELL = re.compile(r"(?:python|node|ruby|perl)[\d.]*")
+#: Words that may run a here-document's text as shell commands, wherever in the
+#: line they stand (``gtimeout 60 bash x.sh``), besides :data:`_SHELLS`.
+_MAY_RUN_TEXT = frozenset({"source", ".", "eval", "ssh", "xargs", "parallel", "make", "sudo"}) | {
+    "su",
+    "at",
+    "batch",
+    "tmux",
+    "screen",
+}
+
+
+def _drop_heredoc_data(command: str) -> str:
+    """``command`` without the here-document bodies that cannot run as shell.
+
+    Why: a body was read as command lines, so writing a review comment that says
+    "`go test ./...` passed" queued for the machine's build slot. In the
+    recorded day 169 of 549 heavy calls were heavy only through such text; this
+    rule clears 86 of them, 18 of which had been refused after 900 s.
+
+    A body is data only when nothing left on the line could execute it: no
+    shell-like word, no program named by a variable, and no program or ``*.sh``
+    file the line may have written itself, which it would mention twice. Any
+    doubt keeps the old reading, as does a delimiter that never closes. The
+    substitutions in an unquoted body do run, so those stay.
+    """
+    if "<<" not in command:
+        return command
+    lines = command.split("\n")
+    rest: list[str] = []
+    substituted: list[str] = []
+    found = False
+    index = 0
+    quotes: list[str] = []
+    while index < len(lines):
+        line = lines[index]
+        rest.append(line)
+        index += 1
+        openings = _heredoc_openings(line, quotes)
+        if openings is None:
+            return command
+        for opening in openings:
+            body: list[str] = []
+            while index < len(lines) and lines[index].strip("\t\r") != opening.group(3):
+                body.append(lines[index])
+                index += 1
+            if index >= len(lines):
+                return command
+            index += 1
+            found = True
+            if not opening.group(1) and not opening.group(2):
+                # Quotes mean nothing in a here-document: `'$(x)'` still runs x.
+                text = "\n".join(body).replace("'", "")
+                substituted.extend(_mask_substitutions(text)[1])
+    if not found or quotes:
+        return command
+    kept = "\n".join(rest)
+    masked, bodies = _mask_substitutions(kept)
+    files: list[str] = []
+    for segment in [*_segments(masked), *(t for b in bodies for t in _segments(b))]:
+        words = _strip_wrappers(list(segment))
+        if not words:
+            continue
+        if "/" in words[0] or words[0].startswith("$") or _SUBST in words[0]:
+            files.append(os.path.basename(words[0]) if "/" in words[0] else "")
+        for position, word in enumerate(words):
+            if os.path.basename(word) in _SHELLS | _MAY_RUN_TEXT:
+                return command
+            if word.endswith(".sh") and (position or "/" not in word):
+                files.append(os.path.basename(word))
+    for name in files:
+        if _NOT_A_SHELL.fullmatch(name):
+            continue
+        if not re.fullmatch(r"[\w.-]+", name):
+            return command  # named by a variable or a pattern
+        if len(re.findall(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", command)) > files.count(name):
+            return command
+    return "\n".join([kept, *substituted])
+
+
 def _classify_command(
     command: str, cwd: str | None, depth: int, seen: _Seen = frozenset()
 ) -> str | None:
@@ -862,19 +1207,18 @@ def _classify_command(
         return _shallow_guess(command)
     heavy: str | None = None
     long_lived = False
-    command, bodies = _mask_substitutions(command)
+    command, bodies = _mask_substitutions(_drop_heredoc_data(command))
     for body in bodies:
         # `$(pnpm build)` still runs the build; only its heaviness counts, since
         # a watcher's output can never be substituted (it would never end).
-        heavy = heavy or _unpack(_classify_command(body, cwd, depth + 1, seen))[0]
+        heavy = _heavier(heavy, _unpack(_classify_command(body, cwd, depth + 1, seen))[0])
     for segment in _segments(command):
         if segment[0] in ("cd", "pushd"):
             cwd = _cd(cwd, segment[1:])
             continue
         reason, lived = _unpack(_classify_segment(segment, cwd, depth, seen))
         long_lived = long_lived or lived
-        if heavy is None:
-            heavy = reason
+        heavy = _heavier(heavy, reason)
     if long_lived:
         return _HEAVY_LONG_LIVED + heavy if heavy else _LONG_LIVED
     return heavy
@@ -996,7 +1340,13 @@ def _classify_pm(
     if (pkg_dir, script) in seen:
         body = None  # a script that (indirectly) calls itself: judge it by name
     if body is not None:
-        verdict = _classify_command(body, pkg_dir, depth + 1, seen | {(pkg_dir, script)})
+        # A flag added to `pnpm py` does not change the pytest its body names (the
+        # name still decides the slot), so no `-n 0` is assumed in there.
+        token = _ASSUME_SERIAL_PYTEST.set(False)
+        try:
+            verdict = _classify_command(body, pkg_dir, depth + 1, seen | {(pkg_dir, script)})
+        finally:
+            _ASSUME_SERIAL_PYTEST.reset(token)
         reason, lived = _unpack(verdict)
         if lived:
             return _HEAVY_LONG_LIVED + f"{program} {script}" if reason else _LONG_LIVED
@@ -1155,6 +1505,8 @@ def _classify_segment(
             return _LONG_LIVED
         heavy = next((name for name in names if _PM_HEAVY_SCRIPT.match(name)), None)
         return f"{program} {heavy}" if heavy else None
+    if program == "go" and args[:1] == ["test"]:
+        return _classify_go_test(args[1:], assignments)
     if program in ("cargo", "go") and args[:1] and args[0] in ("build", "test"):
         return f"{program} {args[0]}"
     if program == "bundle" and args[:1] == ["exec"]:
@@ -1315,6 +1667,27 @@ def _heavy_workers(value: str | None) -> bool:
         return True
 
 
+#: Set only inside :func:`serial_pytest_skips_queue`: read every pytest
+#: the line itself spells as ``-n 0``.
+_ASSUME_SERIAL_PYTEST: ContextVar[bool] = ContextVar("assume_serial_pytest", default=False)
+
+
+def serial_pytest_skips_queue(command: str, memory_mb: float | None, cwd: str | None) -> bool:
+    """Whether this exact heavy line would need no slot if its pytest had ``-n 0``.
+
+    The classifier answers, over the whole line, so a hint built on it cannot be
+    wrong about a directory target, a second heavy command or a declared
+    ``memory_mb``. ``heavy run -- pytest ...`` takes a slot whatever it wraps.
+    """
+    if nests_lease(command):
+        return False
+    token = _ASSUME_SERIAL_PYTEST.set(True)
+    try:
+        return is_heavy(command, memory_mb, cwd=cwd) is None
+    finally:
+        _ASSUME_SERIAL_PYTEST.reset(token)
+
+
 def _classify_pytest(
     args: list[str], cwd: str | None, env_addopts: list[str] | None = None
 ) -> str | None:
@@ -1344,7 +1717,8 @@ def _classify_pytest(
     if any(arg in _PYTEST_INFO_FLAGS for arg in args):
         return None
     config = _pytest_addopts(cwd, _config_file_arg([*env_addopts, *args]))
-    if _heavy_workers(_xdist_workers([*config, *env_addopts, *args])):
+    workers = _xdist_workers([*config, *env_addopts, *args])
+    if _heavy_workers(workers) and not _ASSUME_SERIAL_PYTEST.get():
         return "pytest -n"
     targets: list[str] = []
     skip = False
@@ -1414,11 +1788,50 @@ def is_heavy(
     is heavy regardless.
     """
     if memory_mb is not None and memory_mb >= HEAVY_MEMORY_MB_THRESHOLD:
-        return HeavyClass(f"memory_mb={int(memory_mb)}")
+        return HeavyClass(
+            f"memory_mb={int(memory_mb)}",
+            nests_lease=nests_lease(command),
+            detaches=_DETACHES.search(command) is not None,
+        )
     reason, long_lived = _unpack(_classify_command(command, cwd, 0))
     if reason is None:
         return None
-    return HeavyClass(reason, long_lived=long_lived, polls_lease=polls_lease(command))
+    return HeavyClass(
+        reason,
+        long_lived=long_lived,
+        polls_lease=polls_lease(command),
+        narrow=reason in _NARROW_REASONS,
+        nests_lease=nests_lease(command),
+        detaches=_DETACHES.search(command) is not None,
+    )
+
+
+#: Words that leave the command's process tree or usually start a browser, whose
+#: launcher detaches it. The lane's cap follows a child that left the GROUP by its
+#: parent link; one whose parent then exits is re-parented to pid 1 and lost, and
+#: a double fork can do that between two samples. Best effort: a browser started
+#: from inside a script is only covered while its parent lives.
+_DETACHES = re.compile(
+    r"(?<![\w-])(?:setsid|nohup|disown|daemonize|launchctl|playwright|puppeteer|cypress"
+    r"|chrom(?:e|ium)|chromedriver|geckodriver|selenium)(?![\w-])",
+    re.IGNORECASE,
+)
+
+
+#: A command that takes the lease itself, or a nested runtime whose tools do.
+_NESTS_LEASE = re.compile(
+    r"(?:^|[\s;&|(`'\"])(?:\S*/)?(?:lop|lo|local-operator)(?=\s)[^;&|\n]*?"
+    r"(?:\bservices\s+heavy\s+run|\bexec)\b"
+)
+
+
+def nests_lease(command: str) -> bool:
+    """Whether ``command`` visibly starts another lease taker. Best effort.
+
+    One hidden in a script is caught later: :func:`acquire` refuses a heavy job
+    whose ancestor holds only a lane slot.
+    """
+    return _NESTS_LEASE.search(command) is not None
 
 
 #: A lease READ: ``lop|lo|local-operator [options] services [heavy] status``.
@@ -1491,6 +1904,8 @@ class Settings:
     enabled: bool
     slots: int
     wait_seconds: float
+    #: The queue bound of a command waiting as a background job.
+    background_wait_seconds: float = BACKGROUND_WAIT_SECONDS_DEFAULT
 
 
 def _env_number(name: str, default: float, low: float, high: float) -> float:
@@ -1548,7 +1963,15 @@ def configured_settings() -> Settings:
     wait = _env_number(
         HEAVY_JOBS_WAIT_SECONDS_ENV, HEAVY_JOBS_WAIT_SECONDS_DEFAULT, *_WAIT_SECONDS_RANGE
     )
-    return Settings(enabled=enabled, slots=resolve_slot_count(slots), wait_seconds=wait)
+    background = _env_number(
+        HEAVY_JOBS_WAIT_SECONDS_ENV, BACKGROUND_WAIT_SECONDS_DEFAULT, *_WAIT_SECONDS_RANGE
+    )
+    return Settings(
+        enabled=enabled,
+        slots=resolve_slot_count(slots),
+        wait_seconds=wait,
+        background_wait_seconds=background,
+    )
 
 
 def lease_dir() -> Path:
@@ -1749,6 +2172,10 @@ class Lease:
         audit: dict[str, Any] | None = None,
     ):
         self.slot = slot
+        #: Taken in the small-job lane: the holder must enforce ``memory_mb``.
+        self.lane = slot >= _LANE_BASE
+        mb = record.get("memory_mb")
+        self.memory_mb: int | None = mb if isinstance(mb, int) else None
         self._fd: int | None = fd
         self._record_path = record_path
         self._record = record
@@ -1767,6 +2194,10 @@ class Lease:
     @property
     def held(self) -> bool:
         return self._fd is not None
+
+    @property
+    def held_seconds(self) -> float:
+        return time.monotonic() - self._taken
 
     def fileno(self) -> int | None:
         """The lock descriptor, for the spawn's ``pass_fds`` (None once released).
@@ -2191,8 +2622,14 @@ def try_acquire(
     memory_mb: int | None = None,
     label: str | None = None,
     owner: tuple[str, str] | None = None,
+    lane: bool = False,
+    first: str = "",
 ) -> Lease | None:
     """Take a free slot without waiting, or return None when all are held.
+
+    The raw take: it neither stands in line nor checks memory, which is
+    :func:`acquire`'s job. ``lane`` tries the small-job slots instead of the
+    ``slots`` full ones.
 
     Every take is appended to the audit trail (:mod:`local_operator.heavy_audit`)
     with ``waited_s`` (the caller's time in the queue) and the ``memory_mb``
@@ -2210,7 +2647,8 @@ def try_acquire(
     # slot is held, or hold one while it waits.
     owner_id, agent_label = owner if owner is not None else _owner_of(directory, session_id)
     directory.mkdir(parents=True, exist_ok=True)
-    for slot in range(max(1, slots)):
+    indexes = range(_LANE_BASE, _LANE_BASE + _LANE_SLOTS) if lane else range(max(1, slots))
+    for slot in indexes:
         lock_path = directory / f"slot-{slot}.lock"
         # Read-only: flock needs no write access (Linux and macOS), and the
         # leased command inherits this descriptor, so a sandboxed read-tier
@@ -2241,6 +2679,9 @@ def try_acquire(
             "command": label[:PREVIEW_CHARS],
             "started_at": time.time(),
             "pgid": None,
+            # What the lane's arithmetic charges this holder (:func:`_fits`).
+            "memory_mb": memory_mb,
+            "first": first,
         }
         _write_record(record_path, record)
         audit = {
@@ -2251,7 +2692,14 @@ def try_acquire(
             "label": label,
             "memory_mb": memory_mb,
         }
-        heavy_audit.record(directory, "take", slot=slot, waited_s=round(waited_s, 3), **audit)
+        heavy_audit.record(
+            directory,
+            "take",
+            slot=slot,
+            waited_s=round(waited_s, 3),
+            first=first or None,
+            **audit,
+        )
         return Lease(slot, fd, record_path, record, audit)
     return None
 
@@ -2350,6 +2798,7 @@ def read_holders(directory: Path, slots: int | None = None) -> list[Holder]:
         if slots is not None and slot >= slots:
             continue
         pgid = raw.get("pgid")
+        memory_mb = raw.get("memory_mb")
         harness_alive = _pid_alive(pid)
         if not harness_alive and not (isinstance(pgid, int) and _group_alive(pgid)):
             continue
@@ -2368,6 +2817,14 @@ def read_holders(directory: Path, slots: int | None = None) -> list[Holder]:
                 harness_alive=harness_alive,
                 owner_session_id=str(raw.get("owner_session_id") or ""),
                 agent_label=str(raw.get("agent_label") or ""),
+                memory_mb=(
+                    memory_mb
+                    if isinstance(memory_mb, int)
+                    and not isinstance(memory_mb, bool)
+                    and memory_mb > 0
+                    else None
+                ),
+                first=str(raw.get("first") or ""),
             )
         )
     return holders
@@ -2380,9 +2837,36 @@ def _holder_label(command: Any) -> str:
 
 
 def describe_holders(holders: Iterable[Holder]) -> str:
-    """``<session or pid N> (<command>)`` for each holder, comma-joined."""
-    parts = [f"{h.who()} ({h.command})" if h.command else h.who() for h in holders]
+    """``<session or pid N> (<command>)`` for each holder, comma-joined.
+
+    A holder past a minute also shows its age, because whether to wait or do
+    something else depends on it; past :data:`LONG_HOLD_SECONDS` it says "long".
+    """
+    now = time.time()
+    parts = []
+    for holder in holders:
+        part = f"{holder.who()} ({holder.command})" if holder.command else holder.who()
+        age = now - holder.started_at if holder.started_at > 0 else 0.0
+        if age >= 60:
+            part += f" for {int(age // 60)}m" + (" (long)" if age >= LONG_HOLD_SECONDS else "")
+        parts.append(part)
     return ", ".join(parts) if parts else "an unidentified holder"
+
+
+def long_hold_line(held_s: float, waiting: int) -> str | None:
+    """Tell the caller of a long hold what it cost others; None when it cost nothing.
+
+    Printed to the holder after the run, since it alone can shorten the next
+    one: of 23 h held in the recorded day, about 15 h were scripts wrapped in
+    ``heavy run``. The lease never shortens a hold itself.
+    """
+    if held_s < LONG_HOLD_SECONDS or waiting <= 0:
+        return None
+    return (
+        f"this run held the machine's heavy-job slot for {int(held_s // 60)}m while {waiting} "
+        "other job(s) waited. Wrap only the build or test step in `lop services heavy run`, "
+        "not the whole script."
+    )
 
 
 @dataclass(frozen=True)
@@ -2418,8 +2902,661 @@ def refusal_message(
     )
 
 
-def queued_line(holders: Iterable[Holder], waited: float) -> str:
-    return f"queued behind {describe_holders(holders)}, waited {int(waited)}s"
+def queued_line(
+    holders: Iterable[Holder],
+    waited: float,
+    place: tuple[int, int] | None = None,
+    limit_s: float | None = None,
+) -> str:
+    """The waiter's line; ``place`` is ``(position, line length)`` when known.
+
+    ``limit_s`` is the whole wait allowed. Its end is on the line because it was
+    invisible: a production push was 13 minutes from giving up unnoticed.
+    """
+    line = f"queued behind {describe_holders(holders)}, waited {int(waited)}s"
+    if place is not None:
+        line += f", {place[0]} of {place[1]} in line"
+    if limit_s is not None:
+        line += f", gives up in {short_age(limit_s - waited)}"
+    return line
+
+
+def short_age(seconds: float) -> str:
+    """``40s`` below two minutes, else whole minutes: ``48m``."""
+    seconds = max(0, int(seconds))
+    return f"{seconds}s" if seconds < 120 else f"{seconds // 60}m"
+
+
+# -- the line ---------------------------------------------------------------
+
+#: ``wait-<arrival ns>-<pid>-<random>.<s|l>``: arrival order is name order, and the
+#: suffix says small or large without opening the file. A job put first has
+#: :data:`_FIRST_NS` taken off its arrival, which sorts it before every ordinary
+#: ticket and keeps arrival order among those put first.
+_TICKET_NAME = re.compile(r"wait-(\d{20})-(\d+)-([0-9a-f]{8})\.([sl])")
+_FIRST_NS = 10**18
+#: A name's arrival below this (2017) was shifted; true until 2049.
+_FIRST_BELOW_NS = 15 * 10**17
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """One live place in line, as another waiter sees it."""
+
+    name: str
+    pid: int
+    arrived_at: float
+    small: bool
+    first: bool = False
+    #: What the ticket says about its job (:meth:`Ticket.note`); None for an empty
+    #: ticket, which the build before :func:`put_first` writes. Its owner looks for
+    #: itself under a fixed name, so it must never be renamed.
+    info: Mapping[str, Any] | None = None
+
+    @property
+    def token(self) -> str:
+        """The part of the name that never changes, unlike the arrival."""
+        return self.name.split("-", 2)[2]
+
+    @property
+    def id(self) -> str:
+        """The short id ``lop services heavy first`` accepts."""
+        return self.token.split("-", 1)[1].split(".", 1)[0]
+
+    def _text(self, key: str) -> str:
+        return str((self.info or {}).get(key) or "")
+
+    @property
+    def label(self) -> str:
+        return self._text("label")
+
+    @property
+    def reason(self) -> str:
+        return self._text("reason") if self.first else ""
+
+    @property
+    def put_by(self) -> str:
+        return self._text("by") if self.first else ""
+
+    @property
+    def until(self) -> float | None:
+        """When its own wait limit ends, as an epoch time; None if unknown."""
+        value = (self.info or {}).get("until")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def who(self) -> str:
+        session = self._text("session")
+        return f"{session}/{self.pid}" if session else f"pid {self.pid}"
+
+
+class Ticket:
+    """This waiter's place in line; close it exactly once, on every path.
+
+    The open descriptor's ``flock`` is what says "still waiting", so nothing has
+    to be cleaned up when the process dies: the next waiter to look removes the
+    file (:func:`waiting_line`). It is kept while a queued call moves from the
+    foreground into a background job, which is what lets it keep its place.
+    """
+
+    def __init__(self, path: Path, fd: int):
+        self.path = path
+        self.started = time.monotonic()
+        self._fd: int | None = fd
+        self._touched = self.started
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    @property
+    def token(self) -> str:
+        return self.name.split("-", 2)[2]
+
+    @property
+    def id(self) -> str:
+        return self.token.split("-", 1)[1].split(".", 1)[0]
+
+    def locate(self) -> Path:
+        """Where the ticket is now: :func:`put_first` may have renamed it."""
+        if not self.path.exists():
+            for found in self.path.parent.glob(f"wait-*-{self.token}"):
+                self.path = found
+        return self.path
+
+    def reason(self) -> str:
+        """Why it was put first; ``""`` when it was not."""
+        path = self.locate()
+        if not path.name.startswith("wait-") or int(path.name.split("-", 2)[1]) >= _FIRST_BELOW_NS:
+            return ""
+        try:
+            return str(json.loads(path.read_text()).get("reason") or "")
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def note(self, **fields: Any) -> None:
+        """Add ``fields`` to what the ticket tells others; best effort.
+
+        Under :func:`put_first`'s lock, because it writes the same file: two writers
+        at once left invalid JSON, which reads as an older build's ticket. Blocks
+        for as long as that lock does.
+        """
+        with _first_lock(self.path.parent.parent) as alone:
+            if alone:
+                _note_ticket(self.locate(), fields)
+
+    def touch(self) -> None:
+        """Refresh the heartbeat (:data:`_TICKET_STALE_SECONDS`), at most every few seconds."""
+        now = time.monotonic()
+        if self._fd is None or now - self._touched < _TICKET_TOUCH_SECONDS:
+            return
+        self._touched = now
+        try:
+            os.utime(self._fd)  # the file, whatever its name is by now
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            self.locate().unlink()
+        except OSError:
+            pass  # renamed this instant: unlocked below, so the next look removes it
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __del__(self) -> None:
+        self.close()  # a dropped waiter must not hold up the line
+
+
+def _note_ticket(path: Path, fields: Mapping[str, Any]) -> bool:
+    """Merge ``fields`` into the ticket at ``path``, in place.
+
+    Never through a rename: the owner's lock is on this very file. A reader that
+    meets a half-written one takes it for an empty ticket, once.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        data = json.dumps({**(_ticket_info(fd) or {}), **fields}).encode()
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
+        os.ftruncate(fd, len(data))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _ticket_info(fd: int) -> dict[str, Any] | None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        info = json.loads(os.read(fd, 8192))
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def join_line(directory: Path, *, small: bool = False, **info: Any) -> Ticket | None:
+    """Take the last place in line; None when the directory cannot hold one.
+
+    ``info`` is what the ticket tells others about the job (``label``,
+    ``session``, ``until``). Without a ticket the caller races for a slot as
+    every waiter used to, which is unfair but never wrong.
+    """
+    if fcntl is None:
+        return None
+    line = directory / "queue"
+    name = f"wait-{time.time_ns():020d}-{os.getpid()}-{os.urandom(4).hex()}.{'s' if small else 'l'}"
+    pending = line / f".{name}"
+    fd: int | None = None
+    try:
+        line.mkdir(parents=True, exist_ok=True)
+        # Locked BEFORE it gets a name others look for: between create and
+        # flock it would read as a dead waiter's file and be removed.
+        flags = os.O_RDONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(pending, flags, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _note_ticket(pending, info)
+        os.rename(pending, line / name)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        try:
+            pending.unlink()
+        except OSError:
+            pass
+        return None
+    return Ticket(line / name, fd)
+
+
+def _look(directory: Path, gone: set[str]) -> list[Waiting] | None:
+    """One pass over the tickets in name order; None when it must be repeated.
+
+    A listed ticket that is no longer there may have been moved by
+    :func:`put_first`. Leaving it out would let the job behind it start, so its name
+    goes into ``gone`` and the caller lists again.
+    """
+    assert fcntl is not None
+    line: list[Waiting] = []
+    missed = len(gone)
+    try:
+        names = sorted(os.listdir(directory / "queue"))
+    except OSError:
+        return line
+    stale_before = time.time() - _TICKET_STALE_SECONDS
+    for name in names:
+        match = _TICKET_NAME.fullmatch(name)
+        if match is None or name in gone:
+            continue
+        path = directory / "queue" / name
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        except FileNotFoundError:
+            gone.add(name)
+            continue
+        except OSError:
+            continue
+        try:
+            # LOCK_SH, so two waiters checking the same file never make each
+            # other read it as alive; the owner's LOCK_EX refuses both.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                if os.fstat(fd).st_mtime >= stale_before:
+                    arrived = int(match.group(1))
+                    first = arrived < _FIRST_BELOW_NS
+                    line.append(
+                        Waiting(
+                            name,
+                            int(match.group(2)),
+                            (arrived + (_FIRST_NS if first else 0)) / 1e9,
+                            match.group(4) == "s",
+                            first,
+                            _ticket_info(fd),
+                        )
+                    )
+            except OSError:
+                pass
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+    return line if len(gone) == missed else None
+
+
+def waiting_line(directory: Path) -> list[Waiting]:
+    """Everyone still waiting, in the order they will start; removes dead waiters' files.
+
+    Jobs put first, then the others, each by arrival. The one exception keeps the
+    line fair: once :data:`FIRST_MAX` first jobs have started past the longest
+    waiting ordinary job, that one is next.
+    """
+    if fcntl is None:
+        return []
+    gone: set[str] = set()
+    while (line := _look(directory, gone)) is None:
+        pass  # ends: each name is missed once, and names are never reused
+    if line and line[0].first:
+        starts = _first_starts(directory)
+        owed = next((other for other in line if not other.first), None)
+        # Not an empty ticket: its build keeps waiting behind the first job, which
+        # would then wait for it, and neither would start.
+        if owed is not None and owed.info is not None and len(starts) >= FIRST_MAX:
+            if owed.arrived_at < starts[-FIRST_MAX]:
+                line = [owed, *(other for other in line if other is not owed)]
+    return line
+
+
+# -- going first ------------------------------------------------------------
+
+
+def _first_starts(directory: Path) -> list[float]:
+    """When first jobs last started with no ordinary one from the line in between."""
+    try:
+        raw = json.loads((directory / "queue" / "first-starts").read_text())["starts"]
+        return [float(value) for value in raw]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _note_start(directory: Path, first: bool) -> None:
+    """Keep :func:`_first_starts` true after a start from the head of the line."""
+    path = directory / "queue" / "first-starts"
+    try:
+        if first:
+            starts = [*_first_starts(directory), time.time()][-FIRST_MAX:]
+            _write_record(path, {"starts": starts})
+        else:
+            path.unlink()
+    except OSError:
+        pass
+
+
+def clean_reason(reason: str) -> str:
+    """``reason`` as one printable line without secrets; ``""`` when it says nothing.
+
+    Every copy of a reason passes here: it goes to the audit log, which outlives the
+    session, and to status, which any session can read. Scrubbed before the cut,
+    which could leave a part of a token too short to recognise.
+    """
+    from local_operator.redaction_shapes import scrub_shapes
+
+    line = " ".join(reason.split())
+    line = "".join(c for c in line if c.isprintable()).strip()
+    return scrub_shapes(line)[:_FIRST_REASON_CHARS]
+
+
+@contextmanager
+def _first_lock(directory: Path) -> Iterator[bool]:
+    """Yield True as the only process that changes tickets; False if that took too long.
+
+    Not the admission lock: that one is held through memory probes.
+    """
+    deadline = time.monotonic() + _FIRST_LOCK_SECONDS
+    while True:
+        with _admission(directory, "first.lock") as alone:
+            if alone or time.monotonic() >= deadline:
+                yield alone
+                return
+        time.sleep(0.05)
+
+
+@dataclass(frozen=True)
+class Moved:
+    """What :func:`put_first` did; ``waiting`` are the jobs the outcome is about."""
+
+    #: ``moved``; ``already`` first; ``none`` or ``several`` waiting jobs match;
+    #: ``full``, :data:`FIRST_MAX` are first already; ``old``, its lop cannot
+    #: be moved; ``busy``, the lock could not be had.
+    outcome: str
+    waiting: tuple[Waiting, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome in ("moved", "already")
+
+
+def put_first(directory: Path, target: str, reason: str, *, by: str = "") -> Moved:
+    """Move the waiting job ``target`` (pid or ticket id) ahead of the ordinary line.
+
+    For production fixes and incidents. It only reorders the line: a running job
+    is never touched. The reason goes on the ticket, so status shows it, and on
+    the audit trail (``first``), so it can be asked about later.
+    """
+    reason = clean_reason(reason)
+    if not reason:
+        raise ValueError("a job is only put first for a stated reason")
+    # Locked, or two simultaneous moves could break the FIRST_MAX count.
+    with _first_lock(directory) as alone:
+        return _put_first(directory, target, reason, by) if alone else Moved("busy")
+
+
+def _put_first(directory: Path, target: str, reason: str, by: str) -> Moved:
+    line = waiting_line(directory)
+    found = tuple(other for other in line if target in (str(other.pid), other.id))
+    if len(found) != 1:
+        return Moved("several" if found else "none", found)
+    job = found[0]
+    if job.first:
+        return Moved("already", found)
+    if job.info is None:
+        return Moved("old", found)
+    ahead = tuple(other for other in line if other.first)
+    if len(ahead) >= FIRST_MAX:
+        return Moved("full", ahead)
+    path = directory / "queue" / job.name
+    name = f"wait-{int(job.name.split('-', 2)[1]) - _FIRST_NS:020d}-{job.token}"
+    # The reason before the name: nothing is first without one.
+    if not _note_ticket(path, {"reason": reason, "by": by}):
+        return Moved("none")
+    try:
+        os.rename(path, path.with_name(name))
+    except OSError:
+        return Moved("none")  # it started, or gave up, meanwhile
+    heavy_audit.record(
+        directory,
+        "first",
+        pid=job.pid,
+        session=str(job.info.get("session") or "") or None,
+        label=job.label or None,
+        waited_s=round(max(0.0, time.time() - job.arrived_at), 3),
+        reason=reason,
+        by=by or None,
+    )
+    return Moved("moved", found)
+
+
+# -- admission --------------------------------------------------------------
+
+
+def _free_memory_mb() -> int | None:
+    """Memory available now, by ``memory_guard``'s own rule; None if unmeasurable.
+
+    Including its swap floor: a host that has run its swap dry has less to give
+    than its file-backed pages suggest.
+    """
+    from local_operator import memory_guard
+
+    available = memory_guard._available_memory_mb(memory_guard._default_runner)
+    if available is None:
+        return None
+    swap = memory_guard._free_swap_mb(memory_guard._default_runner)
+    if swap is not None and swap < memory_guard._SWAP_FLOOR_MB:
+        return min(available, swap + memory_guard._SWAP_FLOOR_MB)
+    return available
+
+
+def _group_rss_mb(pgid: int) -> int | None:
+    from local_operator import memory_guard
+
+    rss = memory_guard.group_rss_bytes(pgid)
+    return None if rss is None else rss // (1024 * 1024)
+
+
+def _fits(cost_mb: int | None, holders: Sequence[Holder]) -> bool:
+    """Whether ``cost_mb`` fits beside ``holders``, each grown to its full cap.
+
+    ``available >= cost + sum(cap - rss)``. What a holder already uses is gone
+    from ``available``, so only its remaining growth is charged; an unmeasured
+    RSS counts as zero, which charges the whole cap. Anything unknown is "no".
+    A payload in another process group (a nested ``heavy run``) is not in the
+    RSS, so it is charged twice: too strict, never too loose.
+    """
+    if cost_mb is None or cost_mb <= 0:
+        return False
+    caps = [holder.memory_mb for holder in holders]
+    if any(cap is None for cap in caps):
+        return False
+    free = _free_memory_mb()
+    if free is None or free < cost_mb:
+        return False
+    spare = free - cost_mb
+    if spare >= sum(cap or 0 for cap in caps):
+        return True  # fits without a `ps`
+    growth = 0
+    for holder in holders:
+        rss = _group_rss_mb(holder.pgid) if holder.pgid is not None else None
+        growth += max(0, (holder.memory_mb or 0) - (rss or 0))
+    return spare >= growth
+
+
+def _slot_locked(directory: Path, slot: int) -> bool:
+    """Whether someone holds ``slot``'s lock, whatever its record says."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(directory / f"slot-{slot}.lock", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        # SH and released at once. An older lop polling at this very instant
+        # misses one 0.25 s try; no new one can, it needs the admission lock.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+@contextmanager
+def _admission(directory: Path, lock: str = "admit.lock") -> Iterator[bool]:
+    """Yield True while this process alone decides who starts, False if another does.
+
+    Reading the holders, measuring memory and taking a slot must be one step:
+    two small jobs that each saw the same free gigabyte would both take it.
+    """
+    if fcntl is None:
+        yield False
+        return
+    fd: int | None = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            directory / lock,
+            os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = True
+    except OSError:
+        held = False
+    try:
+        yield held
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class _Try:
+    """One attempt: the lease if admitted, else where the waiter stands."""
+
+    lease: Lease | None = None
+    place: tuple[int, int] | None = None
+    #: The admission lock was someone else's, so nothing was decided.
+    contended: bool = False
+    #: Worth retrying at the fast poll: only a slot lock stood in the way.
+    soon: bool = False
+
+
+def _try_admit(
+    directory: Path,
+    slots: int,
+    ticket: Ticket | None,
+    take: Callable[[bool, int | None], Lease | None],
+    *,
+    memory_mb: int | None,
+    small_mb: int | None,
+    force: bool = False,
+    measure_mb: Callable[[], int | None] | None = None,
+) -> _Try:
+    """Admit this waiter if it is its turn. Blocking (file locks, maybe ``ps``).
+
+    ``take(lane, cap)`` performs the actual :func:`try_acquire`. In order:
+
+    1. The first in line takes a full slot, if one is free. When small jobs are
+       in the lane it must fit beside them; alone it always may, so one job can
+       run however little memory is left, as before.
+    2. The first SMALL job in line takes a lane slot if it fits beside every
+       holder. Not while a large job at the front is only waiting for the lane
+       to empty: refilling it would starve that job.
+
+    ``force`` (:data:`_ADMISSION_STUCK_SECONDS`) goes on without the admission
+    lock, for step 1 only: what is left is exactly the old slot rule.
+    """
+    line = waiting_line(directory)
+    place: tuple[int, int] | None = None
+    ahead: list[Waiting] = []
+    first = False
+    if ticket is not None:
+        ahead, first = _ahead(line, ticket)
+        place = (len(ahead) + 1, max(len(line), len(ahead) + 1))
+    small_turn = small_mb is not None and not any(other.small for other in ahead)
+    if ahead and not small_turn:
+        return _Try(place=place)
+    with _admission(directory) as alone:
+        if not alone and not force:
+            return _Try(place=place, contended=True, soon=True)
+        holders = read_holders(directory)
+        lane = [holder for holder in holders if holder.slot >= _LANE_BASE]
+        # The locks are the truth and the records only describe them: a lock
+        # nobody described is a holder of unknown size, beside which only an
+        # otherwise empty machine's one job may start.
+        described = {holder.slot for holder in holders}
+        lane_locked = {
+            slot
+            for slot in range(_LANE_BASE, _LANE_BASE + _LANE_SLOTS)
+            if _slot_locked(directory, slot)
+        }
+        open_slot = not all(_slot_locked(directory, slot) for slot in range(max(1, slots)))
+        if measure_mb is not None and open_slot and not ahead:
+            memory_mb = measure_mb()
+        room = not lane_locked or (lane_locked <= described and _fits(memory_mb, lane))
+        # A slot freed since `open_slot` was read waits for the next poll: taking it
+        # now would run, and record, a cap measured while it was still held.
+        if not ahead and room and (open_slot or measure_mb is None):
+            lease = take(False, memory_mb)
+            if lease is not None:
+                if ticket is not None:
+                    _note_start(directory, first)
+                return _Try(lease=lease, place=place)
+        if not small_turn or not alone:
+            return _Try(place=place, soon=not ahead and room)
+        if ahead and open_slot and not line[0].small:
+            return _Try(place=place)
+        for slot in range(_LANE_BASE + _LANE_SLOTS):
+            if slot not in described and _slot_locked(directory, slot):
+                return _Try(place=place)
+        if not _fits(small_mb, holders):
+            return _Try(place=place)
+        lease = take(True, small_mb)
+        if lease is not None and not ahead and not first:
+            _note_start(directory, False)
+        return _Try(lease=lease, place=place)
+
+
+def _ahead(line: list[Waiting], ticket: Ticket) -> tuple[list[Waiting], bool]:
+    """Who starts before ``ticket``, and whether it was put first.
+
+    Found by token, not by name: :func:`put_first` renames a ticket from another
+    process, and an owner comparing its old name would wait behind itself.
+    """
+    for index, other in enumerate(line):
+        if other.token == ticket.token:
+            return line[:index], other.first
+    # Not in line: this process was stopped so long that its ticket went stale.
+    name = ticket.locate().name
+    return [other for other in line if other.name < name], False
+
+
+@dataclass(frozen=True)
+class Queued:
+    """The foreground part of a wait ran out; ``ticket`` still holds the place."""
+
+    ticket: Ticket
+    holders: tuple[Holder, ...]
+    place: tuple[int, int] | None
+    #: What is left of the wait limit, in seconds.
+    gives_up_in: float | None = None
+
+
+def _drop_late_lease(work: Any) -> None:
+    """Release a slot won by an attempt whose waiter was cancelled meanwhile."""
+    if not work.cancelled() and work.exception() is None and work.result().lease is not None:
+        work.result().lease.release()
 
 
 async def acquire(
@@ -2436,65 +3573,174 @@ async def acquire(
     sleep: Callable[[float], Awaitable[Any]] | None = None,
     label: str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> Lease | InheritedLease | Refusal | None:
-    """Wait up to ``wait_seconds`` for a slot.
+    small_mb: int | None = None,
+    ticket: Ticket | None = None,
+    foreground_seconds: float | None = None,
+    measure_mb: Callable[[], int | None] | None = None,
+    on_joined: Callable[[Ticket | None], None] | None = None,
+) -> Lease | InheritedLease | Refusal | Queued | None:
+    """Wait in line, up to ``wait_seconds`` from arrival, for a slot.
 
     Returns the :class:`Lease`, a :class:`Refusal` when the wait ran out, or
     ``None`` when ``aborted()`` turned true (the caller handles its own abort).
     ``on_wait`` receives the visible "queued behind …" line about once a second.
 
+    ``small_mb`` is the cap the caller will ENFORCE if it is given a lane slot
+    (:meth:`HeavyClass.small_mb`); a lease with ``lane`` set must run under
+    ``lease.memory_mb``. ``foreground_seconds`` returns :class:`Queued` after
+    that long instead of waiting on, so the caller can carry on and resume the
+    same wait later by passing its ``ticket``, with its place and its waited
+    time intact. ``measure_mb`` replaces ``memory_mb`` with a cap measured when a
+    full slot is free: under the admission lock, so the record other waiters
+    charge is the cap the job runs with. ``on_joined`` is called on a thread
+    with the new ticket (None when the line could not be joined), before the
+    first attempt: ``heavy run --first`` moves itself there.
+
     Re-entrant: when this process verifiably runs under an ancestor's slot
     (:func:`inherited_lease`, read from ``environ``, default this process's
     environment) it returns that :class:`InheritedLease` at once, with a
     ``nested`` audit line, instead of queueing behind its own ancestor (the
-    2026-11-20 deadlock, see :data:`HEAVY_LEASE_INHERITED_ENV`).
+    2026-11-20 deadlock, see :data:`HEAVY_LEASE_INHERITED_ENV`). A LANE slot is
+    not passed on like that: it was admitted for a small cap, and the nested
+    payload runs in its own process group, where that cap does not reach. It is
+    refused at once, because queueing it could deadlock with its ancestor.
     """
-    if sleep is None:
-        import asyncio
+    import asyncio
 
+    if sleep is None:
         sleep = asyncio.sleep
     label = label or heavy_audit.command_label(command)
     inherited = inherited_lease(directory, environ)
     if inherited is not None:
+        if ticket is not None:
+            ticket.close()
+        if inherited.slot >= _LANE_BASE:
+            return Refusal(nested_in_lane_message(reason), (inherited.holder,))
         record_nested(directory, inherited, session_id=session_id, label=label)
         return inherited
-    started = time.monotonic()
-    last_note = -1.0
+    if ticket is None:
+        ticket = join_line(
+            directory,
+            small=small_mb is not None,
+            label=label[:PREVIEW_CHARS],
+            session=session_id,
+            until=time.time() + wait_seconds,
+        )
+        if on_joined is not None:
+            try:
+                await asyncio.to_thread(on_joined, ticket)
+            except BaseException:
+                if ticket is not None:
+                    ticket.close()
+                raise
+    else:
+        # A resumed wait can have another limit (every job slot was taken).
+        waited = time.monotonic() - ticket.started
+        try:
+            # On a thread, since it can wait for a lock.
+            await asyncio.to_thread(ticket.note, until=time.time() + wait_seconds - waited)
+        except BaseException:
+            ticket.close()
+            raise
+    arrived = ticket.started if ticket is not None else time.monotonic()
+    resumed = time.monotonic()
     # Once per wait, not once per 0.25 s poll (see try_acquire's ``owner``).
     owner = _owner_of(directory, session_id)
-    while True:
-        lease = try_acquire(
+
+    def _take(lane: bool, cap: int | None) -> Lease | None:
+        return try_acquire(
             directory,
             slots,
             session_id=session_id,
             command=command,
-            waited_s=time.monotonic() - started,
-            memory_mb=memory_mb,
+            waited_s=time.monotonic() - arrived,
+            memory_mb=cap,
             label=label,
             owner=owner,
+            lane=lane,
+            first=ticket.reason() if ticket is not None else "",
         )
-        if lease is not None:
-            return lease
-        waited = time.monotonic() - started
-        if aborted is not None and aborted():
-            return None
-        if waited >= wait_seconds:
-            holders = tuple(read_holders(directory))
-            heavy_audit.record(
-                directory,
-                "timeout",
-                pid=os.getpid(),
-                session=session_id or None,
-                label=label,
-                waited_s=round(waited, 3),
-                memory_mb=memory_mb,
-                holders=[holder.pid for holder in holders],
+
+    last_note = -1.0
+    contended_since: float | None = None
+    keep_place = False
+    try:
+        while True:
+            now = time.monotonic()
+            force = (
+                contended_since is not None and now - contended_since >= _ADMISSION_STUCK_SECONDS
             )
-            return Refusal(refusal_message(holders, waited, reason, wait_seconds), holders)
-        if on_wait is not None and waited - last_note >= 1.0:
-            last_note = waited
-            on_wait(queued_line(read_holders(directory), waited))
-        await sleep(min(_POLL_SECONDS, max(0.01, wait_seconds - waited)))
+            # On a thread: `vm_stat`/`ps` take seconds on a loaded host, and
+            # this loop is also the one that draws the session.
+            work = asyncio.ensure_future(
+                asyncio.to_thread(
+                    _try_admit,
+                    directory,
+                    slots,
+                    ticket,
+                    _take,
+                    memory_mb=memory_mb,
+                    small_mb=small_mb,
+                    force=force,
+                    measure_mb=measure_mb,
+                )
+            )
+            try:
+                tried = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                work.add_done_callback(_drop_late_lease)
+                raise
+            if tried.lease is not None:
+                return tried.lease
+            if not tried.contended:
+                contended_since = None
+            elif contended_since is None:
+                contended_since = now
+            if ticket is not None:
+                ticket.touch()
+            waited = time.monotonic() - arrived
+            if aborted is not None and aborted():
+                return None
+            if waited >= wait_seconds:
+                holders = tuple(read_holders(directory))
+                heavy_audit.record(
+                    directory,
+                    "timeout",
+                    pid=os.getpid(),
+                    session=session_id or None,
+                    label=label,
+                    waited_s=round(waited, 3),
+                    memory_mb=memory_mb,
+                    holders=[holder.pid for holder in holders],
+                )
+                return Refusal(refusal_message(holders, waited, reason, wait_seconds), holders)
+            left = wait_seconds - waited
+            if foreground_seconds is not None and ticket is not None:
+                left = min(left, foreground_seconds - (time.monotonic() - resumed))
+                if left <= 0:
+                    keep_place = True
+                    return Queued(
+                        ticket,
+                        tuple(read_holders(directory)),
+                        tried.place,
+                        wait_seconds - waited,
+                    )
+            if on_wait is not None and waited - last_note >= 1.0:
+                last_note = waited
+                on_wait(queued_line(read_holders(directory), waited, tried.place, wait_seconds))
+            pause = _POLL_SECONDS if tried.soon else _IDLE_POLL_SECONDS
+            await sleep(min(pause, max(0.01, left)))
+    finally:
+        if ticket is not None and not keep_place:
+            ticket.close()
+
+
+def nested_in_lane_message(reason: str) -> str:
+    return (
+        f"HEAVY JOB NOT STARTED: this command ({reason}) runs inside a small job, whose memory "
+        f"cap ({SMALL_JOB_MB} MB or less) would not cover it. Run it as its own command, or "
+        f"start the outer one without a memory_mb of {SMALL_JOB_MB} or less."
+    )
 
 
 def status_line(directory: Path, slots: int, now: float | None = None) -> str:
@@ -2504,17 +3750,35 @@ def status_line(directory: Path, slots: int, now: float | None = None) -> str:
     auto sizing follows MemAvailable, which falls while builds run, so a
     holder taken under a larger count must not vanish from the report (PR
     #4104 R5). When they disagree the row says so: ``2 held (1 slot now)``.
+    Small jobs in the lane are counted apart, since they use up no slot. The
+    line's length and its oldest wait follow when anyone is waiting, then the
+    waiting jobs that were put first, and why.
     """
+    now = time.time() if now is None else now
+    line = waiting_line(directory)
+    tail = ""
+    if line:
+        oldest = max(0, int((now - min(other.arrived_at for other in line)) // 60))
+        tail = f"; {len(line)} waiting (longest {oldest}m)"
+        for other in line:
+            if other.first:
+                tail += f"; first in line: {other.who()} {other.label} ({other.reason})"
     holders = read_holders(directory)
     if not holders:
-        return f"heavy jobs: 0/{slots} slots in use"
-    now = time.time() if now is None else now
+        return f"heavy jobs: 0/{slots} slots in use" + tail
     parts = []
     for holder in holders:
-        minutes = max(0, int((now - holder.started_at) // 60))
-        parts.append(f"{holder.who()} {holder.command} ({minutes}m)")
-    if len(holders) <= slots and all(holder.slot < slots for holder in holders):
-        head = f"{len(holders)}/{slots} slots held"
+        age = max(0.0, now - holder.started_at)
+        long = ", long" if age >= LONG_HOLD_SECONDS else ""
+        kind = ", small" if holder.slot >= _LANE_BASE else ""
+        first = f", put first: {holder.first}" if holder.first else ""
+        parts.append(f"{holder.who()} {holder.command} ({int(age // 60)}m{kind}{long}{first})")
+    full = [holder for holder in holders if holder.slot < _LANE_BASE]
+    small = len(holders) - len(full)
+    if len(full) <= slots and all(holder.slot < slots for holder in full):
+        head = f"{len(full)}/{slots} slots held"
     else:
-        head = f"{len(holders)} held ({slots} slot{'s' if slots != 1 else ''} now)"
-    return f"heavy jobs: {head}: " + "; ".join(parts)
+        head = f"{len(full)} held ({slots} slot{'s' if slots != 1 else ''} now)"
+    if small:
+        head += f" + {small} small"
+    return f"heavy jobs: {head}: " + "; ".join(parts) + tail

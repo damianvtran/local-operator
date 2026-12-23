@@ -1136,3 +1136,145 @@ def test_installed_app_ids_discovers_crossover_and_wine_apps_in_user_application
     assert app_intent.installed_app_ids("TooDeep") == set()
     assert app_intent.installed_app_ids("InnerHelper") == set()
     assert app_intent.installed_app_ids("SecretApp") == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("utterance", "app_name", "bundle_id"),
+    [
+        ("Open up Slack.", "Slack", "com.tinyspeck.slackmacgap"),
+        ("Open Messages", "Messages", "com.apple.MobileSMS"),
+        ("Open Mail", "Mail", "com.apple.mail"),
+        ("Open Email", "Email", "com.example.Email"),
+        ("Open Reset", "Reset", "com.example.Reset"),
+    ],
+)
+async def test_policy_allowed_apps_with_token_colliding_names_open_on_fast_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    utterance: str,
+    app_name: str,
+    bundle_id: str,
+) -> None:
+    """Policy-allowed apps (Slack, Mail, Messages, Email, Reset) open cleanly, never blocked."""
+    from local_operator.i18n.keys import wire_computer as _app_copy
+    from local_operator.i18n.messages import render_resolved
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / f"computer-open-{app_name.lower()}"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (apps_dir,))
+    install(apps_dir, app_name, bundle_id)
+
+    host = Host(cfg)
+    host.returned_front = bundle_id
+    controller = ComputerUseWorkerController(
+        session_id=sdir.name, config_dir=cfg, session_dir=sdir, client=host
+    )
+    computer = build_computer_tool(None, controller_override=controller)
+    assert computer is not None
+    provider = AsyncMock(
+        spec=lambda request, signal=None: None, side_effect=AssertionError("unexpected S2 call")
+    )
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=provider,
+        tools=[computer],
+        system_blocks_provider=lambda _m=None: ["Head", "Tail"],
+        cwd=str(tmp_path),
+    )
+    session._computer_worker = controller
+    try:
+        await session.prompt(utterance)
+        answer = session._context.messages[-1]
+        assert isinstance(answer, Message) and answer.role == "assistant"
+        assert answer.text != render_resolved(_app_copy.blocked())
+        assert answer.text == render_resolved(_app_copy.opened())
+        evidence = evidence_for(session)
+        assert evidence["route"] == "native_app"
+        assert evidence["outcome"] == "succeeded"
+        launch_calls = [
+            p for ep, p, _ in host.calls if ep == "/apps" and p.get("operation") == "launch"
+        ]
+        assert len(launch_calls) == 1
+        assert launch_calls[0]["target"] == {"app_id": bundle_id}
+        provider.assert_not_called()
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferral_reason",
+    ["unsafe_utterance_token", "low_confidence", "system2_active"],
+)
+async def test_reflex_deferral_reasons_fall_through_to_system2_never_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deferral_reason: str,
+) -> None:
+    """Defense-in-depth: System-1 eligibility deferrals fall through to S2, never blocked."""
+    from local_operator.computer_use import dual_process
+    from local_operator.computer_use import session as cu_session
+    from local_operator.harness.types import (
+        StreamEndEvent,
+        StreamStartEvent,
+        StreamTextDelta,
+    )
+    from local_operator.i18n.keys import wire_computer as _app_copy
+    from local_operator.i18n.messages import render_resolved
+
+    cfg = tmp_path / "config"
+    sdir = cfg / "sessions" / f"computer-deferral-{deferral_reason}"
+    sdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(app_intent, "_application_dirs", lambda: (apps_dir,))
+    slack_id = "com.tinyspeck.slackmacgap"
+    install(apps_dir, "Slack", slack_id)
+
+    host = Host(cfg)
+    host.returned_front = slack_id
+    controller = ComputerUseWorkerController(
+        session_id=sdir.name, config_dir=cfg, session_dir=sdir, client=host
+    )
+    computer = build_computer_tool(None, controller_override=controller)
+    assert computer is not None
+
+    verdict = dual_process.SafetyVerdict(False, deferral_reason)
+    monkeypatch.setattr(dual_process, "evaluate_reflex_safety", AsyncMock(return_value=verdict))
+    monkeypatch.setattr(cu_session, "evaluate_reflex_safety", AsyncMock(return_value=verdict))
+
+    s2_calls = 0
+
+    async def s2_stream(request: Any, signal: Any = None):
+        nonlocal s2_calls
+        del request, signal
+        s2_calls += 1
+        yield StreamStartEvent()
+        yield StreamTextDelta(delta="Opened Slack via System 2.")
+        yield StreamEndEvent(stop_reason="stop")
+
+    session = ComputerSession(
+        transcript=Transcript(sdir),
+        model=build_model_spec("anthropic", "claude-opus-5-5"),
+        stream_fn=s2_stream,
+        tools=[computer],
+        system_blocks_provider=lambda _m=None: ["Head", "Tail"],
+        cwd=str(tmp_path),
+    )
+    session._computer_worker = controller
+    try:
+        await session.prompt("Open up Slack.")
+        assert s2_calls == 1
+        answer = session._context.messages[-1]
+        assert isinstance(answer, Message) and answer.role == "assistant"
+        assert answer.text == "Opened Slack via System 2."
+        assert answer.text != render_resolved(_app_copy.blocked())
+    finally:
+        await session.dispose()
