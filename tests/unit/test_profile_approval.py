@@ -1073,3 +1073,50 @@ async def test_signed_projected_policy_publishes_native_event_and_cold_history(r
             )
     finally:
         await session.dispose()
+
+
+@pytest.mark.parametrize("dead_name", ["0.json", "z.json"], ids=["dead-first", "dead-last"])
+def test_the_result_reaches_the_running_session_beside_a_dead_record(
+    root, monkeypatch, dead_name
+) -> None:
+    """A killed runtime's record must not use up the one nudge its successor gets."""
+    import os
+    import subprocess
+    import sys
+    from typing import Any
+
+    from local_operator import profile_approval as P
+    from local_operator.mobile import peer_client
+    from local_operator.session.runtime import registry
+    from local_operator.session.runtime.types import SessionRecord
+
+    child = subprocess.Popen([sys.executable, "-c", ""])
+    child.wait(timeout=30)
+    for pid, name in ((child.pid, dead_name), (os.getpid(), "5.json")):
+        path = registry.publish(
+            SessionRecord(
+                pid=pid,
+                kind="daemon",
+                session_id="synthetic-session",
+                conversation_name="synthetic",
+                cwd=str(root),
+                model_label="test/mock",
+                control_port=1,
+                control_key="k" * 32,
+            ),
+            root,
+        )
+        path.rename(path.with_name(name))
+    reached: list[int] = []
+
+    async def send(record: Any, **_fields: Any) -> None:
+        reached.append(record.pid)
+        if record.pid == child.pid:
+            raise ConnectionError("nobody is listening")
+
+    monkeypatch.setattr(peer_client, "send_peer_message", send)
+    (root / "sessions" / "synthetic-session").mkdir(parents=True, exist_ok=True)
+    # The whole publication, not the nudge alone: nothing before it may be assumed
+    # to have swept the dead record.
+    P._publish(root, proposal(root), {"state": "complete"})
+    assert reached == [os.getpid()]
