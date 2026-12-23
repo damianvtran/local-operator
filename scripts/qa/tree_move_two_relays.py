@@ -25,9 +25,9 @@ Scenarios:
             ``SubagentComms`` restore + peek code against B's roster) and hub resume
             (the desktop route ``POST …/children/{child}/messages {resume: true}``,
             which is ``admit_child_input(resume=True)`` → comms resume) on a settled child.
-``fault``   destination staging fails after 1 child is staged (hook below): the move
-            is refused/fails, A is byte-identical (digests unchanged), B holds no member
-            dir and no staging residue under ``network/staging``.
+``fault``   the copy dies on the second child, after its bytes landed (shim below): the
+            move fails, A's raw product digests are unchanged, B holds no member dir
+            and no staging residue under ``network/staging``.
 ``running`` a child holds a LIVE transcript lease (a helper process calling
             ``session_lease.acquire_session_lease``): the move without ``--queue`` is
             refused with reason ``running``; nothing changes on either device.
@@ -45,9 +45,11 @@ Scenarios:
 
 ASSUMPTIONS / HOOKS THIS RIG DEPENDS ON (name them in review if they change):
 
-1. ``LOP_TEST_TREE_MOVE_FAIL_AFTER=<n>`` (``tree_move.TEST_FAULT_ENV``): the destination's
-   ``stage_members`` must call ``tree_move.maybe_inject_stage_fault(<staged so far>)``
-   after each child it stages. Set only on B's relay, only in the ``fault`` scenario.
+1. No fault switch ships in the product. ``fault`` starts B's relay through
+   :func:`stage_fault_shim`, which wraps two module attributes the destination looks up
+   at call time: ``tree_move.stage_members`` (to know a call is inside the tree
+   staging) and ``sync.sync_from`` (the per-child copy it makes). If either is renamed or
+   bound at import, the shim never fires and the scenario FAILS saying so.
 2. ``lop sessions move --dry-run --json`` returns the preview; ``--yes --json`` the
    receipt (``ok``, ``code``, ``message``). The tree half is expected to add
    ``members`` / ``subagents_left`` (counts) to both; the rig prints them when present.
@@ -97,7 +99,6 @@ from smoke_wheel import _free_loopback_port, _reap, _tail  # noqa: E402
 PYTHON = REPO / ".venv" / "bin" / "python"
 LOP = REPO / ".venv" / "bin" / "lop"
 TIMEOUT = 120
-FAULT_ENV = "LOP_TEST_TREE_MOVE_FAIL_AFTER"  # == tree_move.TEST_FAULT_ENV
 TREE_CAP = "session-move-tree-v1"  # == wire.SESSION_MOVE_TREE_V1 / tree_move.TREE_MOVE_CAPABILITY
 
 
@@ -125,6 +126,62 @@ def banner(text: str) -> None:
 
 
 # ----------------------------------------------------------------------------- device
+
+
+#: Printed by the fault shim into B's relay log; the scenario reads them back.
+FAULT_ARMED = "RIG-FAULT armed"
+FAULT_FIRED = "RIG-FAULT fired"
+
+
+def stage_fault_shim(after: int) -> str:
+    """Python run in B's relay before the CLI: the copy of child ``after`` + 1 fails.
+
+    The failing child is REALLY copied first, then the copy raises, so staging holds
+    the parent, ``after`` finished children and one more: the most residue a mid-tree
+    failure can leave. The parent's own ``sync_from`` runs outside ``stage_members``
+    and is never touched; the scope is per thread because each move runs on its own.
+    """
+    return f"""
+import sys, threading
+from local_operator.network import sync as _sync, tree_move as _tree
+_scope = threading.local()
+_real_stage, _real_copy = _tree.stage_members, _sync.sync_from
+def _stage(*args, **kwargs):
+    _scope.copied = 0
+    try:
+        return _real_stage(*args, **kwargs)
+    finally:
+        _scope.copied = None
+def _copy(*args, **kwargs):
+    result = _real_copy(*args, **kwargs)
+    copied = getattr(_scope, "copied", None)
+    if copied is None:
+        return result
+    if copied >= {after}:
+        names = sorted(p.name for p in kwargs["into"].parent.iterdir())
+        print("{FAULT_FIRED} staging=" + ",".join(names), file=sys.stderr, flush=True)
+        raise OSError("rig: injected copy failure after {after} children")
+    _scope.copied = copied + 1
+    return result
+_tree.stage_members, _sync.sync_from = _stage, _copy
+print("{FAULT_ARMED}", file=sys.stderr, flush=True)
+"""
+
+
+#: An "old destination" without an old wheel: drop the capability from the tuple the
+#: handshake reads (relay.py reads ``wire.LINK_CAPABILITIES`` per handshake).
+OLD_DESTINATION_SHIM = f"""
+import local_operator.network.wire as _wire
+_wire.LINK_CAPABILITIES = tuple(c for c in _wire.LINK_CAPABILITIES if c != {TREE_CAP!r})
+"""
+
+#: The real CLI entry point, run in the interpreter a shim has just patched.
+RELAY_MAIN = """
+import sys
+from local_operator.cli import main
+sys.argv = ["lop", "network", "serve", "--no-launchd"]
+sys.exit(main())
+"""
 
 
 class Device:
@@ -207,24 +264,14 @@ class Device:
         return proc
 
     # -- relay
-    def start_relay(
-        self, *, without_tree_cap: bool = False, extra_env: dict[str, str] | None = None
-    ):
+    def start_relay(self, shim: str = "") -> None:
+        """(Re)start this device's relay; ``shim`` patches its process before the CLI runs."""
         self.stop_relay()
-        if without_tree_cap:
-            # An "old destination" without an old wheel: drop the capability from the
-            # tuple the handshake reads (relay.py reads ``wire.LINK_CAPABILITIES`` per
-            # handshake), then run the real CLI entry point in the same interpreter.
-            shim = (
-                "import sys; import local_operator.network.wire as w;"
-                f"w.LINK_CAPABILITIES = tuple(c for c in w.LINK_CAPABILITIES if c != {TREE_CAP!r});"
-                "from local_operator.cli import main;"
-                "sys.argv = ['lop', 'network', 'serve', '--no-launchd']; sys.exit(main())"
-            )
-            argv = [str(PYTHON), "-c", shim]
+        if shim:
+            argv = [str(PYTHON), "-c", shim + RELAY_MAIN]
         else:
             argv = [str(LOP), "network", "serve", "--no-launchd"]
-        self.relay_proc = self.spawn("relay", argv, extra_env)
+        self.relay_proc = self.spawn("relay", argv)
 
         def answering() -> bool:
             require(self.relay_proc.poll() is None, f"[{self.name}] relay exited")
@@ -562,16 +609,19 @@ def digest_table(
         f"  {'member':<8} {'session':<14} {'MB':>6}  {'A before':<18} "
         f"{after_label + ' after':<18} eq"
     )
+    # ARRIVAL_REWRITTEN is excused only for a member that ARRIVED. A compared with itself
+    # uses the raw product digest, or a source edit to those files would pass unseen.
+    key = "digest" if after_label == "B" else "raw"
     good = True
     for sid in tree["members"]:
         b, a = before.get(sid), after.get(sid)
-        eq = bool(b and a and b["digest"] == a["digest"])
+        eq = bool(b and a and b[key] == a[key])
         good &= eq
         verdict = ("OK" if eq else "DIFF") if after else ""
         mb = f"{(b or a or {}).get('bytes', 0) / 1e6:.1f}"
         print(
-            f"  {names[sid]:<8} {sid:<14} {mb:>6}  {(b or {}).get('digest', '-')[:16]:<18} "
-            f"{(a or {}).get('digest', '-')[:16]:<18} {verdict}"
+            f"  {names[sid]:<8} {sid:<14} {mb:>6}  {(b or {}).get(key, '-')[:16]:<18} "
+            f"{(a or {}).get(key, '-')[:16]:<18} {verdict}"
         )
     return good
 
@@ -797,7 +847,7 @@ def scenario_move(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_tree(a, "mv", args.big_mb)
     before = digests(a, tree["members"])
     print("  digests on A BEFORE:")
-    digest_table(tree, before, {}, "-")
+    digest_table(tree, before, {}, "B")
     hub_a = hub_on(a, tree, "nested")
     print(f"  baseline hub list on A: {len(hub_a['list'])} rows; peek nested: {hub_a['peek']}")
     require(
@@ -864,7 +914,7 @@ def scenario_large(a: Device, b: Device, args: argparse.Namespace) -> None:
 def scenario_fault(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_tree(a, "ft", args.big_mb)
     before = digests(a, tree["members"])
-    b.start_relay(extra_env={FAULT_ENV: "1"})
+    b.start_relay(stage_fault_shim(after=1))
     try:
         receipt = move(a, b, tree["parent"], "--yes", "--no-engage-on-arrival")
         summarize("receipt (fault after 1 staged child)", receipt)
@@ -872,13 +922,15 @@ def scenario_fault(a: Device, b: Device, args: argparse.Namespace) -> None:
         b.start_relay()
     require(not receipt.get("ok"), "move succeeded although the destination fault was armed")
     # A refusal before staging (consent, busy, capability) would leave A and B
-    # untouched too and pass every check below vacuously: prove the fault FIRED.
+    # untouched too and pass every check below vacuously: prove the fault FIRED, and
+    # that it fired with a half-staged tree on B's disk.
     relay_log = (b.root / "relay.log").read_text(errors="replace")
-    require(
-        "injected staging fault" in relay_log or "injected staging fault" in json.dumps(receipt),
-        f"the armed fault never fired (receipt code {receipt.get('code')!r}); the "
-        f"destination must call tree_move.maybe_inject_stage_fault after each staged child",
-    )
+    require(FAULT_ARMED in relay_log, "the fault shim never loaded in B's relay")
+    fired = [line for line in relay_log.splitlines() if FAULT_FIRED in line]
+    require(fired, f"the armed fault never fired (receipt code {receipt.get('code')!r})")
+    print(f"  {fired[-1]}")
+    staged = [c["id"] for c in tree["children"].values() if c["id"] in fired[-1]]
+    require(len(staged) == 2, f"fault fired with {len(staged)} children staged, wanted 2")
     after = digests(a, tree["members"])
     require(digest_table(tree, before, after, "A"), "A changed after a failed tree move")
     require(not present(b, tree["members"]), f"B holds member dirs: {present(b, tree['members'])}")
@@ -916,7 +968,7 @@ def scenario_running(a: Device, b: Device, args: argparse.Namespace) -> None:
 def scenario_old(a: Device, b: Device, args: argparse.Namespace) -> None:
     tree = seed_tree(a, "od", 1)
     before = digests(a, tree["members"])
-    b.start_relay(without_tree_cap=True)
+    b.start_relay(OLD_DESTINATION_SHIM)
     try:
         # Reconnect so A's link records the narrowed capability set.
         time.sleep(2)
