@@ -1,0 +1,449 @@
+"""A moved session keeps working through edits to its team, and says why when it can't.
+
+The operator edits a team on their own device and the definitions sync carries
+the edit to the device a conversation moved to. The binding check there refused
+every such edit to a role's text or roster for any session holding ``mesh.json``,
+and the refusal was RAISED while the conversation was being opened. So the first
+edit after a move left it unopenable: no message route worked, ``/team`` (the
+refusal's own remedy) could not be reached, and moving it back was refused too.
+
+Two temporary config roots stand in for the two devices. Definitions travel
+through the real bundle, and the arrival through the real offer and check.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import pytest
+
+from local_operator.agents import AgentEditFields, AgentRegistry
+from local_operator.network import definitions, identity, move_team, store
+from local_operator.network.move_team import KEY, LOCAL_BINDING_NAME
+from local_operator.network.sync import NEVER_COPIED
+from local_operator.network.types import MemberRecord, NetworkRecord
+from local_operator.resume import bind_session_attachment, read_session_attachment
+from local_operator.session.errors import AttachmentUnavailable
+from local_operator.session.placement import (
+    MeshStamp,
+    SessionPlacement,
+    write_stamp_into,
+)
+from local_operator.session.runtime.server import RuntimeServer
+from local_operator.session.runtime.serving import ServingSessionHandle
+from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+from tests.unit.network.test_move_parity import _role, _session_with_stored_attachment
+
+TEAM = "travelling"
+SID = "0000000000a1"
+
+
+class Devices(NamedTuple):
+    source: Path
+    here: Path
+    source_id: str
+    here_id: str
+    network: str
+
+    @property
+    def directory(self) -> Path:
+        return self.here / "sessions" / SID
+
+    def sync(self) -> None:
+        definitions.apply_bundle(
+            self.here, definitions.local_bundle(self.source), origin_device=self.source_id
+        )
+
+
+def _agent_id(root: Path, name: str) -> str:
+    row = AgentRegistry(root).get_agent_by_name(name)
+    assert row is not None
+    return row.id
+
+
+def _tags(root: Path, name: str, *tags: str) -> None:
+    AgentRegistry(root).update_agent(
+        _agent_id(root, name), AgentEditFields.model_validate({"tags": ["role", *tags]})
+    )
+
+
+def _prose(root: Path, name: str) -> None:
+    AgentRegistry(root).set_agent_system_prompt(_agent_id(root, name), f"Rewritten {name} text.")
+
+
+def _edit_team(root: Path, **fields: Any) -> None:
+    team = TeamRegistry(root).get_team_by_name(TEAM)
+    assert team is not None
+    TeamRegistry(root).update_team(team.id, TeamEditFields(**fields))
+
+
+@pytest.fixture
+def devices(tmp_path: Path) -> Devices:
+    source, here = tmp_path / "source", tmp_path / "here"
+    author, owner = identity.mint(source), identity.mint(here)
+    network = NetworkRecord(
+        network_id=store.new_network_id(),
+        name="synthetic",
+        self_device_id=owner.device_id,
+        members=[
+            MemberRecord(device_id=device.device_id, public_key=device.public_key)
+            for device in (owner, author)
+        ],
+    )
+    store.save(network, here)
+    for name in ("lead", "coder", "reviewer", "designer"):
+        _role(AgentRegistry(source), name, f"Original {name} text.")
+    _tags(source, "lead", "tools:read,bash,todo", "delegate:yes")
+    _tags(source, "reviewer", "tools:read,grep")
+    TeamRegistry(source).create_team(
+        TeamEditFields(
+            name=TEAM,
+            manager="lead",
+            members=[TeamMember(role="coder"), TeamMember(role="reviewer")],
+        )
+    )
+    result = Devices(source, here, author.device_id, owner.device_id, network.network_id)
+    result.sync()
+    return result
+
+
+def _open(root: Path) -> tuple[Any, Any]:
+    stored = read_session_attachment(root / "sessions" / SID)
+    return _session_with_stored_attachment(
+        root,
+        team=stored.team if stored else "",
+        agent=stored.agent if stored else "",
+        session_id=SID,
+        scoped_profiles=True,
+    )
+
+
+async def _answer_once(root: Path, *, attach: bool = False) -> None:
+    session, _ = _open(root)
+    if attach:
+        session.attach_team(TeamRegistry(root).get_team_by_name(TEAM))
+    await session.prompt("a turn")
+    await session.dispose()
+
+
+def _stamp(devices: Devices, kind: str, **origin: Any) -> None:
+    write_stamp_into(
+        devices.directory,
+        MeshStamp(
+            session_id=SID,
+            network_id=devices.network,
+            home_device=devices.here_id,
+            placement=SessionPlacement(
+                mode="peer", network_id=devices.network, home_device=devices.here_id
+            ),
+            origin={"kind": kind, "source_device": devices.source_id, **origin},
+        ),
+    )
+
+
+async def _move(devices: Devices) -> None:
+    """The conversation arrives with exactly what a promote leaves beside it."""
+    await _answer_once(devices.source, attach=True)
+    source = devices.source / "sessions" / SID
+    offer = move_team.source_offer(devices.source, source, supported=True)
+    shutil.copytree(source, devices.directory, ignore=shutil.ignore_patterns(*NEVER_COPIED))
+    checked = move_team.check_arrival(devices.here, devices.directory, offer)
+    assert checked is not None and "explicit_local" not in checked
+    _stamp(devices, "moved", source_session_id=SID, **{KEY: checked})
+
+
+def _create_for_peer(devices: Devices) -> None:
+    devices.directory.mkdir(parents=True)
+    _stamp(devices, "user", source_session_id="")
+    assert bind_session_attachment(devices.directory, team=TEAM, agent="", root=devices.here)
+
+
+def _binding(directory: Path) -> dict[str, Any]:
+    return json.loads((directory / LOCAL_BINDING_NAME).read_text("utf-8"))[KEY]
+
+
+async def _send(session: Any, tmp_path: Path) -> None:
+    """The ``--send`` route: the runtime's own prompt admission."""
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    await RuntimeServer(handle)._dispatch(
+        "prompt",
+        {"op": "prompt", "text": "go", "command_id": str(uuid.uuid4()), "wait_complete": True},
+    )
+
+
+async def _mailbox(session: Any, stream: Any, tmp_path: Path) -> None:
+    """The mailbox route: a peer message that wakes the session."""
+    from tests.unit.session.test_session import wait_for
+
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    before = len(stream.requests)
+    await handle.receive_peer_message("peer opening", mode="mailbox", wake=True)
+    await wait_for(lambda: len(stream.requests) > before and not session.is_streaming)
+
+
+async def _assert_works(devices: Devices, tmp_path: Path) -> None:
+    session, stream = _open(devices.here)
+    try:
+        assert session.active_team_name == TEAM, session.attachment_restore_notice
+        await _send(session, tmp_path)
+        await _mailbox(session, stream, tmp_path)
+        assert len(stream.requests) >= 2
+    finally:
+        await session.dispose()
+
+
+async def _assert_held(devices: Devices, tmp_path: Path, *reasons: str) -> None:
+    """It opens for reading; neither route runs a turn, and both say the same thing."""
+    before = (
+        (devices.directory / LOCAL_BINDING_NAME).read_bytes()
+        if (devices.directory / LOCAL_BINDING_NAME).exists()
+        else None
+    )
+    session, stream = _open(devices.here)
+    try:
+        assert session.active_team is None
+        for route in (_send(session, tmp_path), _mailbox(session, stream, tmp_path)):
+            with pytest.raises(AttachmentUnavailable) as refused:
+                await route
+            for reason in reasons:
+                assert reason in str(refused.value)
+        with pytest.raises(AttachmentUnavailable):
+            await session.prompt("a direct turn")
+        assert stream.requests == []
+    finally:
+        await session.dispose()
+    after = (
+        (devices.directory / LOCAL_BINDING_NAME).read_bytes()
+        if (devices.directory / LOCAL_BINDING_NAME).exists()
+        else None
+    )
+    assert after == before, "a refusal must not rewrite the recorded limits"
+
+
+FOLLOWED: dict[str, Callable[[Path], None]] = {
+    "manager-text": lambda root: _prose(root, "lead"),
+    "member-text": lambda root: _prose(root, "coder"),
+    "team-brief": lambda root: _edit_team(root, instructions="Rewritten brief."),
+    "narrower-tools": lambda root: _tags(root, "reviewer", "tools:read"),
+    "removed-role": lambda root: _edit_team(root, members=[TeamMember(role="coder")]),
+    "role-effort": lambda root: _tags(root, "coder", "effort:hi"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_here", [False, True], ids=["unopened", "opened"])
+@pytest.mark.parametrize("edit", list(FOLLOWED))
+async def test_a_moved_session_follows_a_synced_edit_that_widens_nothing(
+    devices: Devices, tmp_path: Path, edit: str, opened_here: bool
+) -> None:
+    await _move(devices)
+    if opened_here:
+        await _answer_once(devices.here)
+    FOLLOWED[edit](devices.source)
+    devices.sync()
+
+    await _assert_works(devices, tmp_path)
+
+    binding = _binding(devices.directory)
+    assert binding["explicit_local"] is False, "following is not a local choice"
+    if edit == "role-effort":
+        return  # The recorded effort stays in force, so the revision offered differs.
+    # The binding was re-recorded, so the conversation can also move on.
+    assert move_team.source_offer(devices.here, devices.directory, supported=True) is not None
+
+
+WIDENED: dict[str, tuple[Callable[[Path], None], str]] = {
+    "member-tools": (
+        lambda root: _tags(root, "reviewer", "tools:read,grep,bash"),
+        "role 'reviewer' gained tool pins: bash",
+    ),
+    "manager-tools": (
+        lambda root: _tags(root, "lead", "tools:read,bash,todo,edit", "delegate:yes"),
+        "role 'lead' gained tool pins: edit",
+    ),
+    "unrestricted": (lambda root: _tags(root, "reviewer"), "role 'reviewer'"),
+    "delegation": (
+        lambda root: _tags(root, "reviewer", "tools:read,grep", "delegate:yes"),
+        "role 'reviewer'",
+    ),
+    "added-role": (
+        lambda root: _edit_team(
+            root, members=[TeamMember(role=name) for name in ("coder", "reviewer", "designer")]
+        ),
+        "roles added to the roster: designer",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_here", [False, True], ids=["unopened", "opened"])
+@pytest.mark.parametrize("edit", list(WIDENED))
+async def test_a_synced_edit_that_widens_a_moved_session_is_held_with_its_reason(
+    devices: Devices, tmp_path: Path, edit: str, opened_here: bool
+) -> None:
+    await _move(devices)
+    if opened_here:
+        await _answer_once(devices.here)
+    apply, reason = WIDENED[edit]
+    apply(devices.source)
+    devices.sync()
+
+    await _assert_held(devices, tmp_path, reason, f"run /team {TEAM} in this session")
+
+
+@pytest.mark.asyncio
+async def test_the_named_step_cures_a_held_session_and_it_follows_from_then_on(
+    devices: Devices, tmp_path: Path
+) -> None:
+    """``/team`` in a moved session used to be undone by the next edit to a role's text."""
+    await _move(devices)
+    WIDENED["added-role"][0](devices.source)
+    devices.sync()
+    session, _ = _open(devices.here)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    result = await handle.run_slash_authoritative("team", TEAM, locality="local")
+    assert result["data"]["type"] == "team_attached"
+    await _send(session, tmp_path)
+    await session.dispose()
+
+    _prose(devices.source, "lead")
+    devices.sync()
+    await _assert_works(devices, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_drop_on_a_held_session_is_kept_for_its_next_turn(
+    devices: Devices,
+) -> None:
+    await _move(devices)
+    WIDENED["member-tools"][0](devices.source)
+    devices.sync()
+    session, stream = _open(devices.here)
+    try:
+        await session.receive_peer_message("read this later", wake=False)
+        assert "read this later" in (devices.directory / "transcript.jsonl").read_text("utf-8")
+        assert stream.requests == []
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded_owner", [True, False], ids=["current", "before-owner-field"])
+async def test_a_session_created_here_for_a_peer_follows_an_edit(
+    devices: Devices, tmp_path: Path, recorded_owner: bool
+) -> None:
+    """The reported case: created on the node, then its manager's text was edited."""
+    _create_for_peer(devices)
+    if not recorded_owner:
+        raw = {KEY: _binding(devices.directory)}
+        del raw[KEY]["prose_owner_session_id"]
+        (devices.directory / LOCAL_BINDING_NAME).write_text(json.dumps(raw), "utf-8")
+    _prose(devices.source, "lead")
+    devices.sync()
+    await _assert_works(devices, tmp_path)
+
+    WIDENED["member-tools"][0](devices.source)
+    devices.sync()
+    await _assert_held(devices, tmp_path, WIDENED["member-tools"][1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["another-device", "no-identity", "fork", "claimed-local"])
+async def test_only_an_arrival_this_device_admitted_follows(
+    devices: Devices, evidence: str
+) -> None:
+    await _move(devices)
+    await _answer_once(devices.here)
+    path = devices.directory / LOCAL_BINDING_NAME
+    binding = _binding(devices.directory)
+    if evidence == "another-device":
+        stamp = json.loads((devices.directory / "mesh.json").read_text("utf-8"))
+        stamp["home_device"] = stamp["placement"]["home_device"] = devices.source_id
+        (devices.directory / "mesh.json").write_text(json.dumps(stamp), "utf-8")
+    elif evidence == "no-identity":
+        _stamp(devices, "moved", source_session_id=SID)
+    elif evidence == "fork":
+        path.write_text(json.dumps({KEY: {**binding, "prose_owner_session_id": None}}), "utf-8")
+    else:
+        # A flag without the owner a fresh bind here records proves no choice.
+        path.write_text(json.dumps({KEY: {**binding, "explicit_local": True}}), "utf-8")
+    before = path.read_bytes()
+    _prose(devices.source, "coder")
+    devices.sync()
+    teams = TeamRegistry(devices.here)
+    team = teams.get_team_by_name(TEAM)
+    assert team is not None
+
+    with pytest.raises(move_team.TeamIdentityRefused):
+        move_team.bind_runtime_authority(
+            devices.directory, team, teams, AgentRegistry(devices.here), restoring=True
+        )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_an_approved_added_role_is_consent_only_for_a_team_chosen_here(
+    devices: Devices, tmp_path: Path
+) -> None:
+    """This device's approval widens its own sessions, never one that arrived."""
+    from local_operator import profile_approval, profile_proposals
+
+    await _move(devices)
+    await _answer_once(devices.here)
+    team = TeamRegistry(devices.here).get_team_by_name(TEAM)
+    assert team is not None
+    before = profile_approval.snapshot(devices.here, "team", team.id)
+    assert before is not None
+    members = [*team.members, TeamMember(role="designer")]
+    proposal = profile_proposals.file(
+        devices.here,
+        profile_kind="team",
+        operation="update",
+        target_id=team.id,
+        name=team.name,
+        before=before,
+        after={**before, "members": [member.model_dump(mode="json") for member in members]},
+        session_id=SID,
+    )
+    profile_proposals.apply(devices.here, proposal["id"], actor="desktop")
+
+    await _assert_held(devices, tmp_path, "roles added to the roster: designer")
+
+
+@pytest.mark.asyncio
+async def test_a_moved_subagent_follows_the_same_rule_as_its_parent(
+    devices: Devices, tmp_path: Path
+) -> None:
+    """A child travels with its own stamp and an ``origin.json`` naming its parent."""
+    await _move(devices)
+    (devices.directory / "origin.json").write_text(
+        json.dumps({"origin": "subagent", "parent": "0000000000b2"}), "utf-8"
+    )
+    _prose(devices.source, "coder")
+    devices.sync()
+    await _assert_works(devices, tmp_path)
+
+    WIDENED["delegation"][0](devices.source)
+    devices.sync()
+    await _assert_held(devices, tmp_path, WIDENED["delegation"][1])
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_team_names_the_new_name_instead_of_a_sync_to_wait_for(
+    devices: Devices, tmp_path: Path
+) -> None:
+    await _answer_once(devices.source, attach=True)
+    _edit_team(devices.source, name="renamed-team")
+    session, stream = _open(devices.source)
+    try:
+        with pytest.raises(AttachmentUnavailable, match="run /team renamed-team in this session"):
+            await _send(session, tmp_path)
+        assert stream.requests == []
+    finally:
+        await session.dispose()

@@ -13649,6 +13649,7 @@ class Session:
             from local_operator.network.move_team import (
                 TeamIdentityRefused,
                 is_pending_definition,
+                is_verified_arrival,
                 pending_moved_team,
                 restore_bound,
                 was_authorized_locally,
@@ -13699,7 +13700,7 @@ class Session:
                     )
                     self._attachment_refusal_detail = ""
                     return
-                if not was_authorized_locally(directory):
+                if not was_authorized_locally(directory) and not is_verified_arrival(directory):
                     # This failure still prevents reopen. Keep its exception
                     # type and cause, but do not display comparison internals
                     # or the local mirror's clock to remote admission callers.
@@ -13711,6 +13712,10 @@ class Session:
                     if self.active_team is None:
                         self._record_team_state(stored.team, attached=False)
                     raise
+                # A move this device admitted is HELD like a local choice, not
+                # raised: an unopenable conversation also puts the refusal's own
+                # remedy (``/team <name>`` in it) and the move back out of
+                # reach. It runs no turn meanwhile (:meth:`_deny_held_placed_team`).
                 self._unresolved_team = stored.team
                 observation = self._remember_team_restore_refusal(
                     stored.team, refusal_cause(refusal), revision=refusal.restore_revision
@@ -14020,6 +14025,41 @@ class Session:
             # pending line is over and there is no update to announce.
             self.attachment_restore_notice = ""
 
+    def _deny_held_placed_team(self) -> None:
+        """Run nothing in a session another device placed here while its team is held.
+
+        The runtime's prompt admission already refuses it, but wakes and peer
+        deliveries start turns without that check. Such a turn would run with
+        neither the team's brief nor its limits (a read-only manager's shell
+        confinement, the roster's delegation ceiling), so every route refuses
+        with the same reason and the same one step. Sessions started on this
+        device keep their existing behaviour: a wake runs with the
+        ``<attachment-notice>``. Team follow has its own gate and copy.
+        """
+        if (
+            not getattr(self, "_unresolved_team", "")
+            or self.active_team is not None
+            or self._team_follow_state is not None
+        ):
+            return
+        from local_operator.network.move_team import placed_by_peer
+
+        directory = getattr(self._transcript, "directory", None)
+        if directory is None or not placed_by_peer(directory):
+            return
+        if self._pending_moved_team is not None:
+            # Its definitions may have landed since: the same proof-only retry
+            # the prompt route makes at idle admission.
+            self._retry_bound_team_for_admission()
+            if self.active_team is not None:
+                return
+        from local_operator.session.errors import AttachmentUnavailable
+
+        raise AttachmentUnavailable(
+            detail=self.attachment_refusal_detail,
+            team_restore_copy=self._unresolved_team_restore_copy,
+        )
+
     def _require_team_follow_handoff(self) -> None:
         """Design §5 execution gate for a team-follow binding: deny without ordering.
 
@@ -14029,6 +14069,7 @@ class Session:
         does not ship, so managed work is DENIED; an attach or sync success
         never stands in for it. Unmanaged sessions return immediately.
         """
+        self._deny_held_placed_team()
         directory = getattr(self._transcript, "directory", None)
         from local_operator.network.move_team import managed_binding
 
@@ -14069,6 +14110,7 @@ class Session:
         with the flag off it refuses rather than running unmanaged. Unmanaged
         sessions return without importing the follow module.
         """
+        self._deny_held_placed_team()
         directory = getattr(self._transcript, "directory", None)
         from local_operator.network.move_team import managed_binding
 
@@ -17660,6 +17702,11 @@ class Session:
         from local_operator.guard.session_scope import require_session_writable
 
         require_session_writable(self._config_dir, self._session_id)
+        if wake or mode == "steer":
+            # A wake is acknowledged before its turn starts, so refusing only in
+            # the turn would answer "delivered" for a message nothing ran or
+            # kept. A quiet drop is still recorded for the next turn.
+            self._deny_held_placed_team()
         from local_operator.mobile.peer_send import valid_peer_message_id
 
         incoming = message_id if valid_peer_message_id(message_id) else None

@@ -1133,8 +1133,41 @@ def _compare(
                 raise TeamIdentityRefused(name, authority, restore_reason=reason)
 
 
+def _own_mesh_origin(root: Path, directory: Path) -> dict[str, Any] | None:
+    """``mesh.json``'s origin when the stamp places this very session HERE.
+
+    ``None`` for anything else (no stamp, an unreadable one, another device's or
+    another session's), so a caller can only ever read a stamp this device wrote
+    for the directory in hand. ``mesh.json`` is destination-authored and never
+    copied from a peer.
+    """
+    from local_operator.network.projection import self_device_id
+    from local_operator.session.placement import read_stamp
+
+    stamp = read_stamp(root, directory.name)
+    owner = self_device_id(root)
+    if stamp is None or not owner or stamp.home_device != owner:
+        return None
+    if stamp.session_id != directory.name or not isinstance(stamp.origin, dict):
+        return None
+    return stamp.origin
+
+
+#: ``mesh.json`` origin kinds of a session CREATED on this device for a peer.
+_CREATED_HERE_KINDS = frozenset({"user", "agent"})
+
+
 def _local_instruction_continuation(root: Path, directory: Path, expected: Any) -> bool:
-    """Only a device-local authorization can consume this device's decisions."""
+    """Only a device-local authorization can consume this device's decisions.
+
+    HOW THE CONVERSATION GOT HERE IS NOT THE QUESTION; WHO CHOSE THIS BINDING IS.
+    An ``explicit_local`` record naming this session as its owner is written only
+    by a fresh bind in this directory (``/team`` here, or a create here), and the
+    binding file is never copied from a peer. So it outranks an earlier arrival:
+    refusing it on the mere presence of ``mesh.json`` locked every session that a
+    peer had created here, or that had been re-attached here after a move, at the
+    first edit to a role's text, and re-attaching again could not cure it.
+    """
     from local_operator.fork import FORK_BOUNDARY_NAME
     from local_operator.resume import ORIGIN_FORK
     from local_operator.session.placement import MESH_STAMP_NAME
@@ -1146,25 +1179,75 @@ def _local_instruction_continuation(root: Path, directory: Path, expected: Any) 
             return False
         if not stat.S_ISREG((directory / LOCAL_BINDING_NAME).lstat().st_mode):
             return False
-        for marker in (MESH_STAMP_NAME, FORK_BOUNDARY_NAME):
-            try:
-                (directory / marker).lstat()
-            except FileNotFoundError:
-                continue
+        if os.path.lexists(directory / FORK_BOUNDARY_NAME):
             return False
-        # Session consumes the one-shot boundary before checking attachment.
-        # A previously stored fork may have copied explicit_local with no owner
-        # field. Fall back to durable origin for that legacy record only.
+        placed = os.path.lexists(directory / MESH_STAMP_NAME)
+        origin = _own_mesh_origin(root, directory) if placed else None
+        if placed and origin is None:
+            return False  # Unreadable, or not this device's session to continue.
         if _PROSE_OWNER_SESSION_ID in expected:
-            if expected[_PROSE_OWNER_SESSION_ID] != directory.name:
-                return False
-        else:
-            origin = _origin_record(directory)
-            if origin is not None and origin.get("origin") == ORIGIN_FORK:
-                return False
+            return expected[_PROSE_OWNER_SESSION_ID] == directory.name
+        # A binding from before the owner field. A previously stored fork may
+        # have copied explicit_local, so fall back to durable provenance: a
+        # recorded fork refuses, and so does an arrival (its explicit_local
+        # cannot be dated against the move). A create here is neither.
+        recorded = _origin_record(directory)
+        if recorded is not None and recorded.get("origin") == ORIGIN_FORK:
+            return False
+        if origin is not None:
+            return origin.get("kind") in _CREATED_HERE_KINDS and KEY not in origin
         return not _arrival_lineage(root, directory)
     except (OSError, RuntimeError, ValueError, TypeError):
         return False  # Unreadable placement or local journal proves nothing.
+
+
+def _verified_arrival(root: Path, directory: Path, expected: Any) -> bool:
+    """Whether ``expected`` descends from an arrival THIS device compared and admitted.
+
+    The evidence is the destination-authored stamp: :func:`check_arrival` writes
+    its team identity only after the offered record matched this device's own
+    definitions exactly, and the peer cannot supply either file. Such a binding
+    carries no user gesture, so it earns only what needs none: following an edit
+    that widens nothing (see "Local re-derivation"). It never consumes this
+    device's approved roster changes and never becomes ``explicit_local``.
+    """
+    from local_operator.fork import FORK_BOUNDARY_NAME
+
+    if (
+        not _restore_record_shape(expected)
+        or expected.get("explicit_local") is True
+        # Only a fork's inherited record carries an owner without a local choice.
+        or _PROSE_OWNER_SESSION_ID in expected
+    ):
+        return False
+    try:
+        if directory.resolve() != root.resolve() / "sessions" / directory.name:
+            return False
+        if os.path.lexists(directory / FORK_BOUNDARY_NAME):
+            return False
+        origin = _own_mesh_origin(root, directory)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    admitted = origin.get(KEY) if origin is not None else None
+    return (
+        isinstance(admitted, dict)
+        and admitted.get("id") == expected["id"]
+        and admitted.get("name") == expected.get("name")
+    )
+
+
+def is_verified_arrival(directory: Path) -> bool:
+    """:func:`_verified_arrival` for a session directory's current binding."""
+    directory = Path(directory)
+    root = directory.parent.parent  # <root>/sessions/<id>
+    return _verified_arrival(root, directory, _local_binding(directory))
+
+
+def placed_by_peer(directory: Path) -> bool:
+    """Whether another device moved this session here or created it here."""
+    directory = Path(directory)
+    origin = _own_mesh_origin(directory.parent.parent, directory)
+    return origin is not None and bool(origin.get("source_device"))
 
 
 def _local_roster_subset(expected: dict[str, Any], current: Team) -> Team | None:
@@ -1441,11 +1524,17 @@ def _compare_local_restore(
 ) -> tuple[TeamAuthority, bool]:
     from local_operator.profile_scope import scope_dir_for
 
-    def eligible() -> bool:
+    def own_registry() -> bool:
         return (
             root is not None
             and getattr(agents, "config_dir", None) == root
             and getattr(agents, "scope_dir", None) in (None, scope_dir_for(directory))
+        )
+
+    def eligible() -> bool:
+        return (
+            root is not None
+            and own_registry()
             and _local_instruction_continuation(root, directory, expected)
         )
 
@@ -1490,9 +1579,14 @@ def _compare_local_restore(
     except _DefinitionNotLoaded:
         raise  # Preserve the existing move/definition wait semantics.
     except TeamIdentityRefused as refusal:
-        # Last resort for a locally chosen binding only: re-derive it from the
-        # current definition when nothing widened. See "Local re-derivation".
-        if root is None or not eligible() or not isinstance(expected, dict):
+        # Last resort: re-derive the binding from the current definition when
+        # nothing widened. See "Local re-derivation" for who may.
+        if root is None or not isinstance(expected, dict):
+            raise
+        chosen_here = eligible()
+        if not chosen_here and not (
+            own_registry() and _verified_arrival(root, directory, expected)
+        ):
             raise
         # A root roster contraction is admitted only through the authenticated
         # preimage, whose surviving slots carry the RECORDED tier/effort; every
@@ -1504,10 +1598,15 @@ def _compare_local_restore(
         # roster changes".
         # Likewise a roster change applied from an actively subscribed hub link
         # (operator decision a-02ff). See "Hub roster additions".
+        # Both are this device's operator consenting to a WIDER roster, so only a
+        # binding chosen here may use them; an arrival is held for ``/team``.
         hub = _HubAdoption()
-        snapshot, consented, approved_at = _consented_rosters(
-            root, expected, snapshot, live if live is not None else snapshot, contracted, hub
-        )
+        consented: dict[str, list[str]] = {}
+        approved_at: ApprovedAt = {}
+        if chosen_here:
+            snapshot, consented, approved_at = _consented_rosters(
+                root, expected, snapshot, live if live is not None else snapshot, contracted, hub
+            )
         actual = snapshot.record()
         widening, verified = _rederivation_widening(
             expected,
@@ -1632,12 +1731,22 @@ def _compare_local_restore_exact(
 # protected nothing: the prose on this device is what every NEW session on this
 # device already gets.
 #
-# WHAT THIS ALLOWS, AND ONLY FOR A LOCAL CHOICE. When the exact comparison (and
-# its receipted exceptions) refuse, a binding that this device's operator chose
-# (``_local_instruction_continuation``: explicit_local, a real regular binding
-# file, no mesh.json, no fork boundary, the right owner, no arrival lineage),
-# read through the root agents registry, adopts the CURRENT definition if
-# :func:`_rederivation_widening` finds nothing widened:
+# WHAT THIS ALLOWS, AND FOR WHOM. When the exact comparison (and its receipted
+# exceptions) refuse, one of two bindings, read through the root agents
+# registry, adopts the CURRENT definition if :func:`_rederivation_widening`
+# finds nothing widened:
+#
+# * one this device's operator chose (``_local_instruction_continuation``:
+#   explicit_local, a real regular binding file, no fork boundary, this session
+#   as its owner; an older record without an owner must show no arrival);
+# * an ARRIVAL this device verified (``_verified_arrival``). A moved session's
+#   team is edited on the operator's own device and synced here, so refusing it
+#   on a role's prose made every moved conversation unopenable at the first
+#   edit, with the move back refused too. Its record was compared exactly
+#   against this device's definitions on arrival; what it lacks is a user
+#   gesture HERE, and an edit that widens nothing needs none.
+#
+# The checks are the same for both:
 #
 # * same team id/name and the same manager role id/name;
 # * live role and team key sets are subsets of the recorded ones (a removed
@@ -1670,9 +1779,11 @@ def _compare_local_restore_exact(
 # (explicit_local stays True); if that write fails nothing is authorised.
 #
 # WHY THIS DOES NOT REOPEN THE THREAT. Permissions cannot widen through this
-# path, arrivals/replicas/forks/reauthorize bindings never reach it, and every
-# re-derivation is journaled (``team-rederivations.jsonl``, naming each change
-# with its old and new digest and the checks that held) with a matching internal
+# path. An arrival reaches it only under the identity this device admitted, and
+# never with the operator's roster approvals (those are consent to widen);
+# unattested arrivals, replicas, forks and reauthorize bindings never reach it.
+# Every re-derivation is journaled (``team-rederivations.jsonl``, naming each
+# change with its old and new digest and the checks that held) with a matching internal
 # record (``TEAM_REDERIVATION_NOTICE_MESSAGE_TYPE``) in the session journal.
 #
 # RESIDUAL, stated honestly: a local process that rewrites role PROSE (not
@@ -3619,20 +3730,42 @@ def _check_destination(
         return _rebind_marker(stored.team)
     registry = TeamRegistry(root)
     team = _verify_name(stored.team, expected, _resolve(registry, stored.team))
-    record = _snapshot_at_root(root, team, registry, expected).record()
+    snapshot = _snapshot_at_root(root, team, registry, expected)
+    record = snapshot.record()
     _compare(expected, record, local=promoting, exact_revision=True)
     # Save the destination's actual authority, not the source's (possibly
     # wider) offer. UUIDs may differ across devices, never within one owner.
     origin = _mirrored_origin(root, team)
     if promoting and expected.get("origin") != origin:
         raise TeamIdentityRefused(team.name)
+    # The slot tiers and role efforts behind the digests just compared, as every
+    # local binding records them. Without them an arrival nobody has opened yet
+    # could not prove that a removed slot or a retagged effort widened nothing.
+    record = {
+        **record,
+        "origin": origin,
+        MEMBER_TIERS_KEY: _member_tiers(snapshot),
+        ROLE_EFFORTS_KEY: _role_efforts(snapshot),
+    }
     if expected.get(_REBIND_KEY) is True:
-        return {**record, "origin": origin, _REBIND_KEY: True}
-    return {**record, "origin": origin}
+        return {**record, _REBIND_KEY: True}
+    return record
 
 
 def check_promotion(root: Path, directory: Path) -> None:
     _check_destination(root, directory, _local_binding(directory), promoting=True)
+
+
+def _renamed_to(registry: TeamRegistry, expected: Any) -> str:
+    """The current name of the bound team when it was renamed here, else ``""``."""
+    if not _restore_record_shape(expected):
+        return ""
+    try:
+        team = registry.get_team(expected["id"])
+    except Exception:  # noqa: BLE001 — unreadable or absent: the ordinary miss stands
+        return ""
+    recorded = str(expected.get("name") or "")
+    return team.name if team.name.casefold() != recorded.casefold() else ""
 
 
 def restore_bound(
@@ -3661,6 +3794,18 @@ def restore_bound(
     ):
         raise TeamIdentityRefused(name)
     team = _resolve(registry, name) if registry is not None else None
+    if team is None and registry is not None and (renamed := _renamed_to(registry, expected)):
+        # Not a definition in flight: it is here under another name, so "wait
+        # for definitions to sync" would wait forever. The name is what the
+        # attachment stores, so following it needs the operator's one step.
+        refusal = TeamIdentityRefused(
+            name,
+            # i18n: ignore technical diagnostic carried verbatim by the relay protocol
+            f"the team is now named {renamed!r}; run /team {renamed} {REDERIVATION_REMEDY_SUFFIX}",
+            restore_reason="team_definition_changed",
+        )
+        refusal.widening = True
+        raise refusal
     try:
         return _verify_name(name, expected, team)
     except _DefinitionNotLoaded as missing:
@@ -3696,14 +3841,11 @@ def _pending_moved_team(
     # A local override (even an unreadable one) supersedes the move record.
     # Accept only the record check_arrival writes; local-only fields such as
     # explicit_local must not travel through this path into a runtime ceiling.
-    if directory.parent != root / "sessions" or set(expected) != {
-        "name",
-        "id",
-        "digest",
-        "manager",
-        "delegation",
-        "origin",
-    }:
+    # A stamp from an earlier build lacks the slot and effort journals.
+    if directory.parent != root / "sessions" or set(expected) - {
+        MEMBER_TIERS_KEY,
+        ROLE_EFFORTS_KEY,
+    } != {"name", "id", "digest", "manager", "delegation", "origin"}:
         return None
     try:
         (directory / LOCAL_BINDING_NAME).lstat()
@@ -4075,7 +4217,10 @@ def bind_runtime_authority(
             latest != expected
             or stored is None
             or stored.team != snapshot.team.name
-            or not _local_instruction_continuation(root, directory, latest)
+            or not (
+                _local_instruction_continuation(root, directory, latest)
+                or (not continued and _verified_arrival(root, directory, latest))
+            )
         ):
             raise TeamIdentityRefused(team.name)
     if directory is not None:
@@ -4090,7 +4235,11 @@ def bind_runtime_authority(
                 provenance[_PROSE_OWNER_SESSION_ID] = None
             elif legacy_migration is None:
                 provenance[_PROSE_OWNER_SESSION_ID] = directory.name
-        if restoring and explicit_local and isinstance(expected, dict):
+        if (
+            restoring
+            and isinstance(expected, dict)
+            and (explicit_local or snapshot.rederived is not None)
+        ):
             record = _with_local_floor_pins(expected, record)
         # Tightening must survive reopen and the next hop. In particular, an
         # intermediate owner's reopened brief is not pinned to an old digest.
