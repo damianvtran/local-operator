@@ -401,7 +401,8 @@ _HYDRATION_DECODE_BYTES_PER_S = 64 << 20
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+# ``slots`` on the per-row records: see ``condensed_projection.CondenseRecord``.
+@dataclass(frozen=True, slots=True)
 class MessageDoc:
     """One searchable message row (user/assistant/injected)."""
 
@@ -453,7 +454,7 @@ class MessageDoc:
             return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Checkpoint:
     """One rail checkpoint: the user's row, or a turn's closing row."""
 
@@ -497,7 +498,7 @@ class Checkpoint:
             return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RunRecord:
     """One RUN of a conversation: the rows between one opening and the next.
 
@@ -3127,7 +3128,7 @@ def preserved_naming(raw: dict[str, Any] | None, user_checkpoint_ids: set[str]) 
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Row:
     """One journal row, classified to exactly what the derivation needs."""
 

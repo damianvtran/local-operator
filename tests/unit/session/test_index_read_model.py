@@ -1480,7 +1480,11 @@ def test_an_other_row_is_answer_neutral_to_the_derivation():
         )
         # Ordinals shift by construction; compare everything ordinal-free.
         strip = lambda items: [  # noqa: E731
-            {k: v for k, v in vars(i).items() if "seq" not in k and "ordinal" not in k}
+            {
+                f.name: getattr(i, f.name)
+                for f in dataclasses.fields(i)
+                if "seq" not in f.name and "ordinal" not in f.name
+            }
             for i in items
         ]
         return strip(checkpoints), strip(messages), strip(runs)

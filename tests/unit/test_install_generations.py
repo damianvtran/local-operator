@@ -476,6 +476,28 @@ class TestInstallIntoGeneration:
         # layout's stable launchers.
         assert env["UV_TOOL_BIN_DIR"] != str(Path.home() / ".local" / "bin")
 
+    def test_a_generation_is_built_with_its_bytecode(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """uv ships no ``.pyc`` unless asked, and then every session started on a
+        fresh build compiles the import graph itself, slower and larger. An
+        operator's own value still wins.
+
+        The desktop app's ``PYTHONPYCACHEPREFIX`` must not reach the installer:
+        uv honours it, and would put every ``.pyc`` in the app's cache and none in
+        the build."""
+        monkeypatch.delenv("UV_COMPILE_BYTECODE", raising=False)
+        monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(home / "app-bytecode-cache"))
+        fake = FakeUv(version="0.52.0")
+        update_mod.install_into_generation(runner=fake, version="0.52.0")
+        env = fake.calls[0][1]
+        assert env["UV_COMPILE_BYTECODE"] == "1"
+        assert "PYTHONPYCACHEPREFIX" not in env
+
+        monkeypatch.setenv("UV_COMPILE_BYTECODE", "0")
+        env = update_mod._generation_env(update_mod.generations_dir() / "g1")
+        assert env["UV_COMPILE_BYTECODE"] == "0"
+
     def test_a_snapshot_source_rides_as_from(self, home: Path) -> None:
         """A source install resolves the tree it was HANDED, so the PyPI
         defences must not ride along: ``--refresh-package`` names a PyPI

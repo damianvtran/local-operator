@@ -3208,3 +3208,20 @@ def test_a_cached_suffix_only_row_count_reads_back_as_the_total(tmp_path: Path):
     cached = ti.read_index(tmp_path, SID)
     assert cached is not None
     assert cached.scan.rows == 3
+
+
+def test_the_per_row_index_records_carry_no_instance_dict() -> None:
+    """A resident index holds one of these per row or per collapsed segment.
+
+    Above 30 attributes CPython stops sharing instance-dict keys, so an unslotted
+    ``CondensedSegmentSummary`` cost ~1.5 KB of dict each: nearly half of a large
+    conversation's index, kept for as long as the session is open.
+    """
+    from local_operator.session import condensed_projection as cp
+
+    kept = [ti.MessageDoc, ti.Checkpoint, ti.RunRecord]
+    kept += [cp.CondensedRunSummary, cp.CondensedSegmentSummary, cp.ActionBucket]
+    # Not kept, but one is alive per row while a whole journal is scanned.
+    kept += [cp.CondenseRecord, cp.RawRunRow]
+    for cls in kept:
+        assert cls.__dictoffset__ == 0, f"{cls.__name__} instances carry a __dict__"

@@ -250,7 +250,7 @@ class HubReceipt:
     actor: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MediaRef:
     id: str
     mime_type: str
@@ -283,7 +283,12 @@ class MediaRef:
         }
 
 
-@dataclass(frozen=True)
+# SLOTS ON EVERY RECORD THIS MODULE KEEPS PER ROW OR PER SEGMENT, because one
+# process holds tens of thousands of them for as long as a conversation is open.
+# CPython shares instance-dict keys only up to 30 attributes; a wider record
+# (this one, ``CondensedSegmentSummary``) pays a private ~1.5 KB dict EACH, which
+# was 32 MB of an ~80 MB index on an 86 MB transcript (21,000 segments).
+@dataclass(frozen=True, slots=True)
 class CondenseRecord:
     """Host-free representation of one projected desktop TranscriptRecord.
 
@@ -411,7 +416,7 @@ class CountUnit:
     count: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ActionBucket:
     """Language-neutral `(name, op, count)` histogram entry."""
 
@@ -4160,7 +4165,7 @@ def _durable_record_body_from_entry(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CondensedSegmentSummary:
     """Compact, JSON-serializable summary of one collapsed segment within a run.
 
@@ -4343,7 +4348,7 @@ class CondensedSegmentSummary:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CondensedRunSummary:
     """Compact summary of one turn run stored in `index_read_model.condensed_runs`."""
 
@@ -4439,7 +4444,7 @@ class CondensedRunSummary:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RawRunRow:
     """One raw journal row belonging to a run, paired with its projected CondenseRecord."""
 
