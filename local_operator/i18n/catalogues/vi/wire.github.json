@@ -80,7 +80,7 @@
   "wire.github.reason_only_gh": "Đăng nhập GitHub duy nhất trên thiết bị này là đăng nhập gh CLI. Đăng nhập này bao trùm toàn bộ tài khoản nên không được cho thiết bị khác mượn.",
   "wire.github.reason_token_not_limited": "Token lưu với tên {name} không phải là token giới hạn (fine-grained) nên không được cho thiết bị khác mượn.",
   "wire.github.reason_token_rejected": "GitHub không còn chấp nhận token lưu với tên {name} nên token này không được cho thiết bị khác mượn. Có thể token đã hết hạn hoặc bị thu hồi.",
-  "wire.github.reason_token_unverified": "GitHub không xác nhận được token lưu với tên {name} là token giới hạn (fine-grained) nên chưa cho mượn quyền nào. Thử lại sau giây lát.",
+  "wire.github.reason_token_unverified": "Thiết bị này không xác nhận được với GitHub rằng token lưu với tên {name} là token giới hạn (fine-grained) nên chưa cho mượn quyền nào. Thử lại sau giây lát.",
   "wire.github.step_create": "Mở {url} để tạo token giới hạn chỉ cho các kho cần cho mượn, rồi lưu trên thiết bị này: {command}",
   "wire.github.step_replace": "Mở {url} để tạo token giới hạn mới chỉ cho các kho cần cho mượn, rồi thay token đã lưu trên thiết bị này: {command}",
   "wire.github.step_replace_on": "Trên {owner}, mở {url} để tạo token giới hạn mới chỉ cho các kho cần cho mượn, rồi thay token đã lưu trên thiết bị đó: {command}",
@@ -90,5 +90,7 @@
   "wire.github.borrower_token_unverified": "{owner} không xác nhận được với GitHub rằng token đã lưu là token giới hạn (fine-grained) nên chưa cho mượn quyền nào. Thử lại sau giây lát.",
   "wire.github.share_token_reach": "Lưu ý về GitHub: qua các lệnh của chính lop, thiết bị mượn chỉ dùng được token này cho các kho bạn cho mượn. Bản thân token làm được mọi việc bạn đã cho phép khi tạo nó trên GitHub, nên chỉ cấp cho nó đúng các kho đó.",
   "wire.github.ready_lends": "Quyền truy cập GitHub cho các thiết bị khác của bạn mượn: {label}",
-  "wire.github.ready_borrows": "Quyền truy cập GitHub mượn từ {owner}: {label}"
+  "wire.github.ready_borrows": "Quyền truy cập GitHub mượn từ {owner}: {label}",
+  "wire.github.label_with_expiry": "{label}, {expiry}",
+  "wire.github.reason_with_expiry": "{reason} ({expiry})"
 }

@@ -80,7 +80,7 @@
   "wire.github.reason_only_gh": "اس ڈیوائس پر GitHub کا واحد لاگ اِن gh CLI کا ہے۔ یہ پورے اکاؤنٹ کا احاطہ کرتا ہے، اس لیے دوسری ڈیوائسز کو مستعار نہیں دیا جاتا۔",
   "wire.github.reason_token_not_limited": "{name} کے نام سے محفوظ ٹوکن محدود (fine-grained) ٹوکن نہیں ہے، اس لیے دوسری ڈیوائسز کو مستعار نہیں دیا جاتا۔",
   "wire.github.reason_token_rejected": "GitHub اب {name} کے نام سے محفوظ ٹوکن قبول نہیں کرتا، اس لیے یہ دوسری ڈیوائسز کو مستعار نہیں دیا جاتا۔ ممکن ہے اس کی میعاد ختم ہو گئی ہو یا اسے منسوخ کر دیا گیا ہو۔",
-  "wire.github.reason_token_unverified": "GitHub تصدیق نہیں کر سکا کہ {name} کے نام سے محفوظ ٹوکن محدود (fine-grained) ہے، اس لیے کوئی رسائی مستعار نہیں دی گئی۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔",
+  "wire.github.reason_token_unverified": "یہ ڈیوائس GitHub سے تصدیق نہیں کر سکی کہ {name} کے نام سے محفوظ ٹوکن محدود (fine-grained) ہے، اس لیے کوئی رسائی مستعار نہیں دی گئی۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔",
   "wire.github.step_create": "{url} پر صرف ان ریپوزیٹریوں کے لیے محدود ٹوکن بنائیں جنہیں مستعار دینا ہے، اور اسے اس ڈیوائس پر محفوظ کریں: {command}",
   "wire.github.step_replace": "{url} پر صرف ان ریپوزیٹریوں کے لیے نیا محدود ٹوکن بنائیں جنہیں مستعار دینا ہے، اور اسے اس ڈیوائس پر محفوظ ٹوکن کی جگہ رکھیں: {command}",
   "wire.github.step_replace_on": "{owner} پر {url} کھول کر صرف ان ریپوزیٹریوں کے لیے نیا محدود ٹوکن بنائیں جنہیں مستعار دینا ہے، اور اسے اُس ڈیوائس پر محفوظ ٹوکن کی جگہ رکھیں: {command}",
@@ -90,5 +90,7 @@
   "wire.github.borrower_token_unverified": "{owner} GitHub سے تصدیق نہیں کر سکا کہ اس کا محفوظ ٹوکن محدود (fine-grained) ہے، اس لیے کوئی رسائی مستعار نہیں دی گئی۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔",
   "wire.github.share_token_reach": "GitHub نوٹ: lop کی اپنی کمانڈز کے ذریعے مستعار لینے والی ڈیوائس یہ ٹوکن صرف ان ریپوزیٹریوں کے لیے استعمال کر سکتی ہے جو آپ مستعار دیتے ہیں۔ خود ٹوکن وہ سب کچھ کر سکتا ہے جس کی اجازت آپ نے GitHub پر اسے بناتے وقت دی تھی، اس لیے اسے صرف انہی ریپوزیٹریوں تک رسائی دیں۔",
   "wire.github.ready_lends": "آپ کی دوسری ڈیوائسز کو مستعار دی گئی GitHub رسائی: {label}",
-  "wire.github.ready_borrows": "{owner} سے مستعار لی گئی GitHub رسائی: {label}"
+  "wire.github.ready_borrows": "{owner} سے مستعار لی گئی GitHub رسائی: {label}",
+  "wire.github.label_with_expiry": "{label}، {expiry}",
+  "wire.github.reason_with_expiry": "{reason} ({expiry})"
 }

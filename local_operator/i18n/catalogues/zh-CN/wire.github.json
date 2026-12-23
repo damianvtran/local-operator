@@ -80,7 +80,7 @@
   "wire.github.reason_only_gh": "此设备上唯一的GitHub登录是gh CLI登录。它涵盖整个账号，因此不会出借给其他设备。",
   "wire.github.reason_token_not_limited": "以{name}为名保存的令牌不是受限（fine-grained）令牌，因此不会出借给其他设备。",
   "wire.github.reason_token_rejected": "GitHub不再接受以{name}为名保存的令牌，因此不会将其出借给其他设备。该令牌可能已过期或被撤销。",
-  "wire.github.reason_token_unverified": "GitHub未能确认以{name}为名保存的令牌是受限（fine-grained）令牌，因此未出借任何权限。请稍后重试。",
+  "wire.github.reason_token_unverified": "此设备未能向GitHub确认以{name}为名保存的令牌是受限（fine-grained）令牌，因此未出借任何权限。请稍后重试。",
   "wire.github.step_create": "请打开 {url} 创建仅限待出借仓库的受限令牌，并将其保存到此设备：{command}",
   "wire.github.step_replace": "请打开 {url} 创建仅限待出借仓库的新受限令牌，并替换此设备上保存的令牌：{command}",
   "wire.github.step_replace_on": "请在{owner}上打开 {url} 创建仅限待出借仓库的新受限令牌，并替换该设备上保存的令牌：{command}",
@@ -90,5 +90,7 @@
   "wire.github.borrower_token_unverified": "{owner}未能向GitHub确认其保存的令牌是受限（fine-grained）令牌，因此未出借任何权限。请稍后重试。",
   "wire.github.share_token_reach": "GitHub提示：通过lop自身的命令，借用设备只能将此令牌用于你出借的仓库。但令牌本身可以执行你在GitHub上创建它时允许的所有操作，因此请只授予它对这些仓库的访问权限。",
   "wire.github.ready_lends": "已出借给你其他设备的GitHub访问权限：{label}",
-  "wire.github.ready_borrows": "从{owner}借用的GitHub访问权限：{label}"
+  "wire.github.ready_borrows": "从{owner}借用的GitHub访问权限：{label}",
+  "wire.github.label_with_expiry": "{label}，{expiry}",
+  "wire.github.reason_with_expiry": "{reason}（{expiry}）"
 }
