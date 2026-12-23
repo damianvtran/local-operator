@@ -412,40 +412,7 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
         # unauthorised, so the two cases stay distinguishable in the logs.
         if not is_wire_hex(frame.get("operator_cap")):
             raise ValueError("operator_cap must be a hex string")
-    # THE SIGNATURE FIELDS (revision 2). Same treatment as ``operator_cap`` and for
-    # the same reason — a credential that reaches the seam untyped is a credential
-    # the seam has to defend against — but validated WHERE THEY APPEAR rather than
-    # only on the ops that read them, because these three travel together and a
-    # client that sends one without the others has a bug worth naming: the seam
-    # would otherwise answer with a generic authority refusal and hide it.
-    #
-    # SHAPE ONLY, and deliberately loose where the value's length is variable:
-    # an ES256 signature is DER, so its hex length moves with the leading bytes
-    # of each integer, and a validator that pinned it would refuse valid
-    # signatures from some signers. The bound that matters is enforced at the
-    # verifier (``verify.MAX_SIGNATURE_BYTES``), which is the only place that
-    # knows what a signature is.
-    if "operator_sig" in frame:
-        signature = frame.get("operator_sig")
-        if not isinstance(signature, str) or len(signature) > 160 or len(signature) % 2:
-            raise ValueError("operator_sig must be a hex string")
-        try:
-            bytes.fromhex(signature)
-        except ValueError as exc:
-            raise ValueError("operator_sig must be a hex string") from exc
-    if "operator_key_id" in frame:
-        # ``is_operator_key_id``, NOT the nonce's shape: the key id is a truncated
-        # digest (32 hex characters) while a nonce/salt/proof is a full 32-byte
-        # value (64). The nonce's rule here rejected every signature the relay
-        # carried before the runtime ever saw it (stage D, found by the phone
-        # e2e cell) — the raw-socket path does not run through this validator,
-        # which is why nothing caught it sooner.
-        if not is_operator_key_id(frame.get("operator_key_id")):
-            raise ValueError("operator_key_id must be a hex string")
-    if "operator_cert" in frame:
-        certificate = frame.get("operator_cert")
-        if not isinstance(certificate, str) or not certificate or len(certificate) > 4096:
-            raise ValueError("operator_cert must be a bounded string")
+    validate_signature_fields(frame)
     # ``operator_nonce`` is deliberately NOT validated here, and the reason is the
     # one rule the two ends have to agree on (agent review round 2, R2-5/R2-6).
     # The nonce is read on exactly one frame — the CONNECT frame, by the runtime's
@@ -699,6 +666,49 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
             raise ValueError("job_id must be a non-empty string")
     elif op in CHILD_OPS:
         _validate_child_op(op, frame)
+
+
+def validate_signature_fields(frame: dict[str, Any]) -> None:
+    """Shape-check the operator/device signature fields wherever they appear.
+
+    Its own function because an ask answer is checked with it BEFORE the frame is:
+    there an unusable proof is dropped and the answer sent on
+    (``daemon._weigh_signature``), where every other op is refused.
+    """
+    # THE SIGNATURE FIELDS (revision 2). Same treatment as ``operator_cap`` and for
+    # the same reason — a credential that reaches the seam untyped is a credential
+    # the seam has to defend against — but validated WHERE THEY APPEAR rather than
+    # only on the ops that read them, because these three travel together and a
+    # client that sends one without the others has a bug worth naming: the seam
+    # would otherwise answer with a generic authority refusal and hide it.
+    #
+    # SHAPE ONLY, and deliberately loose where the value's length is variable:
+    # an ES256 signature is DER, so its hex length moves with the leading bytes
+    # of each integer, and a validator that pinned it would refuse valid
+    # signatures from some signers. The bound that matters is enforced at the
+    # verifier (``verify.MAX_SIGNATURE_BYTES``), which is the only place that
+    # knows what a signature is.
+    if "operator_sig" in frame:
+        signature = frame.get("operator_sig")
+        if not isinstance(signature, str) or len(signature) > 160 or len(signature) % 2:
+            raise ValueError("operator_sig must be a hex string")
+        try:
+            bytes.fromhex(signature)
+        except ValueError as exc:
+            raise ValueError("operator_sig must be a hex string") from exc
+    if "operator_key_id" in frame:
+        # ``is_operator_key_id``, NOT the nonce's shape: the key id is a truncated
+        # digest (32 hex characters) while a nonce/salt/proof is a full 32-byte
+        # value (64). The nonce's rule here rejected every signature the relay
+        # carried before the runtime ever saw it (stage D, found by the phone
+        # e2e cell) — the raw-socket path does not run through this validator,
+        # which is why nothing caught it sooner.
+        if not is_operator_key_id(frame.get("operator_key_id")):
+            raise ValueError("operator_key_id must be a hex string")
+    if "operator_cert" in frame:
+        certificate = frame.get("operator_cert")
+        if not isinstance(certificate, str) or not certificate or len(certificate) > 4096:
+            raise ValueError("operator_cert must be a bounded string")
 
 
 # ---------------------------------------------------------------------------
@@ -1825,6 +1835,11 @@ class SessionProjection:
     #: Only a live runtime can state its effective identity. An empty team in
     #: that statement means unbound; omission is unknown (durable/older owner).
     effective_identity: dict[str, str] | None = None
+    #: Whether a paired phone's signed ask answer would count as the operator's here,
+    #: ``{"counts": bool, "reason": token}`` (``asks/answer_proof``). Stated by the
+    #: runtime that would verify it, only beside ``asks``; ``None`` with asks present
+    #: is a runtime that predates signed answers.
+    ask_proof: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         # Direct explicit dict literal rather than ``asdict(self)``: previously
@@ -1876,6 +1891,8 @@ class SessionProjection:
             data["asks"] = [row.to_json() for row in self.asks]
         if self.asks_open is not None:
             data["asks_open"] = self.asks_open
+        if self.ask_proof is not None:
+            data["ask_proof"] = dict(self.ask_proof)
         data["usage"] = dict(self.usage)
         data["cumulative_parent_cost"] = self.cumulative_parent_cost
         data["child_costs"] = dict(self.child_costs)

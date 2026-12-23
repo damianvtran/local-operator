@@ -293,6 +293,32 @@ async def test_pin_only_peer_seed_recovers_answer_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asks", [[{"ask_id": "a-1"}], []])
+async def test_a_peers_yes_to_signed_answers_is_not_passed_on(tmp_path, monkeypatch, asks):
+    """The owner's ``ask_proof`` is about ITS phone. This relay carries no proof (and
+    today no ask answer) to another device, so repeating "yes" would be false."""
+    from types import SimpleNamespace
+
+    from local_operator.network import projection
+
+    row = SessionRow(id="remote-chat", mtime=0.0, name="synthetic", owner_device="peer-b")
+    owned = {"transcript": [], "asks": asks, "ask_proof": {"counts": True, "reason": "ok"}}
+    if not asks:
+        del owned["ask_proof"]
+    monkeypatch.setattr(remote, "mesh_read", lambda *_args: {"projection": owned})
+    monkeypatch.setattr(
+        projection,
+        "remote_owner_for",
+        lambda *_args, **_kwargs: SimpleNamespace(locate=lambda: (None, None)),
+    )
+    view = remote.RemoteView(tmp_path, row)
+    await view.connect()
+    assert view.frame is not None
+    told = {"counts": False, "reason": "session_on_other_device"} if asks else None
+    assert view.frame.get("ask_proof") == told
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query", [b"", b"tail=20&delta=1&have="])
 @pytest.mark.parametrize("marker", [_MARKER, "session_model_switch", "fork_boundary", "job_result"])
 async def test_peer_sse_filters_older_owner_seed_and_updates(tmp_path, monkeypatch, query, marker):

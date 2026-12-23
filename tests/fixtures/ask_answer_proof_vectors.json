@@ -1,0 +1,314 @@
+{
+  "about": "Bytes a paired phone signs for a queued-ask answer. Contract: docs/mobile.md.",
+  "domain_utf8": "lop-ask-answer-v1\u0000",
+  "public_point_hex": "04bd4fa7cab1d2e0ebf68ebd2a7e259351d49e65193c05d46277f788d01aaf4cbc3205c2a7174e1f683ebbcbb025ae4afbd19c9383268b5cc9494db7c2f5854fe8",
+  "vectors": [
+    {
+      "name": "single_choice_recommended",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "respond",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Delete ~/scratch/build?",
+          "options": [
+            {
+              "label": "Yes, delete it",
+              "description": "Removes 3 folders"
+            },
+            {
+              "label": "No, keep it"
+            }
+          ],
+          "recommended": 0
+        }
+      ],
+      "answers": {
+        "q1": [
+          "Yes, delete it"
+        ]
+      },
+      "images": null,
+      "expected": {
+        "questions_sha256": "0390096d968c4867d3c1a970b63572c8b99327ef503502d9baf1e1037a2ba891",
+        "answers_sha256": "f6c4e9fcc2a32b33bc1e8ef0cbf0bf9af35c133aaf9369f4c308ac65e84ea5dc",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d3766336300000007726573706f6e640000004030333930303936643936386334383637643363316139373062363335373263386239393332376566353033353032643962616631653130333761326261383931000000406636633465396663633261333262333362633165386566306362663062663961663335633133336161663933363966346333303861633635653834656135646300000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "30460221009c1635f06b73d31ae8b0709a7cf175c34138b3bd462c6b4497ae787baa6ad300022100f5199000903aa9719130b3a25ae9a8a66eb6e4549bbe0e4d19363ac9f7249bc7"
+    },
+    {
+      "name": "multi_question_multi_select_and_skipped",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "respond",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Delete ~/scratch/build?",
+          "options": [
+            {
+              "label": "Yes, delete it",
+              "description": "Removes 3 folders"
+            },
+            {
+              "label": "No, keep it"
+            }
+          ],
+          "recommended": 0
+        },
+        {
+          "id": "q2",
+          "question": "Which logs?",
+          "multi": true,
+          "options": [
+            {
+              "label": "app.log",
+              "description": ""
+            },
+            {
+              "label": "db.log",
+              "description": null
+            },
+            {
+              "label": "web.log",
+              "description": "Largest"
+            }
+          ]
+        },
+        {
+          "id": "notes",
+          "question": "Anything else?",
+          "options": []
+        }
+      ],
+      "answers": {
+        "notes": [],
+        "q2": [
+          "web.log",
+          "app.log"
+        ],
+        "q1": [
+          "No, keep it"
+        ]
+      },
+      "images": null,
+      "expected": {
+        "questions_sha256": "8d154efc9d589d2dcbe98e501de0fab27af76480b92e37b1ae7d9bee86338a66",
+        "answers_sha256": "bc52bff55b06e5196c23498d1f3659719549f9cbe11f32ba0d57919aeacec5d0",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d3766336300000007726573706f6e640000004038643135346566633964353839643264636265393865353031646530666162323761663736343830623932653337623161653764396265653836333338613636000000406263353262666635356230366535313936633233343938643166333635393731393534396639636265313166333262613064353739313961656163656335643000000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "3045022100f7b1316505c980714e50bb1590d0e490a267c1f4d2a3f6475c501b88a28e9c4b02202c72eb57fba1a2df43623302d9be6141e84a6390ea42b7efaa36cf551ed32330"
+    },
+    {
+      "name": "free_text",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "respond",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "notes",
+          "question": "Anything else?",
+          "options": []
+        }
+      ],
+      "answers": {
+        "notes": [
+          "  keep the spaces  "
+        ]
+      },
+      "images": null,
+      "expected": {
+        "questions_sha256": "6583a64726f5f63a6fe2d386f2aeb3fa07ee89bc1d268fa44e40a3cb593f58cb",
+        "answers_sha256": "271f5a9c01e8774229850f1cad09af7506279ad895939c58d008cd325659a5da",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d3766336300000007726573706f6e640000004036353833613634373236663566363361366665326433383666326165623366613037656538396263316432363866613434653430613363623539336635386362000000403237316635613963303165383737343232393835306631636164303961663735303632373961643839353933396335386430303863643332353635396135646100000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "3046022100f9bebb95fa176eda36ba497d00d1641bf145f2ae72ce60e391092c32fa674c2e022100b8f90915cc4524f7993596787c542497ea06c952c48460e32ee007ef0dc0e0cf"
+    },
+    {
+      "name": "unicode",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "respond",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q-ü",
+          "question": "Supprimer « café » et « café » ? 🗑️\n日本語 עברית ",
+          "options": [
+            {
+              "label": "Oui 👍🏽",
+              "description": "Irréversible\tvraiment"
+            },
+            {
+              "label": "Non"
+            }
+          ],
+          "recommended": null
+        }
+      ],
+      "answers": {
+        "q-ü": [
+          "Oui 👍🏽",
+          "écrit à la main"
+        ]
+      },
+      "images": null,
+      "expected": {
+        "questions_sha256": "c4c5d4e8c60e03fab3a2452c0aa7cddcf4e54e8e901147664131edf13981062e",
+        "answers_sha256": "116272a381d89278173edb52d5b854193aa5309f8efc5346c5d674d23772724c",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d3766336300000007726573706f6e640000004063346335643465386336306530336661623361323435326330616137636464636634653534653865393031313437363634313331656466313339383130363265000000403131363237326133383164383932373831373365646235326435623835343139336161353330396638656663353334366335643637346432333737323732346300000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "304502206746f2286fe5425c466d05b764495719a99d02e1fac913058af44e3b1859957e022100d2be7c3e53e4e49c2471186082b2a009a31f619dbf0c160938dec1548a2f835c"
+    },
+    {
+      "name": "images",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "respond",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Delete ~/scratch/build?",
+          "options": [
+            {
+              "label": "Yes, delete it",
+              "description": "Removes 3 folders"
+            },
+            {
+              "label": "No, keep it"
+            }
+          ],
+          "recommended": 0
+        },
+        {
+          "id": "notes",
+          "question": "Anything else?",
+          "options": []
+        }
+      ],
+      "answers": {
+        "q1": [
+          "Yes, delete it"
+        ],
+        "notes": [
+          "see both"
+        ]
+      },
+      "images": [
+        {
+          "question_id": "notes",
+          "mime_type": "image/png",
+          "data_b64": "iVBORw0KGgpzeW50aGV0aWMtaW1hZ2UtYnl0ZXM="
+        },
+        {
+          "question_id": "q1",
+          "mime_type": "image/jpeg",
+          "data_b64": "/9j/c3ludGhldGljLXNlY29uZC1pbWFnZQ=="
+        }
+      ],
+      "expected": {
+        "questions_sha256": "fb13df731520170bc4f64271ae032457f67d1dbc648040fce41d07e2466f473a",
+        "answers_sha256": "6064c7c2900d0868f7b37b4c533020b65937b5c5c763f379a4a8f4a7ec9c1c4e",
+        "images_sha256": "91ce58870f40ba2af7c9893c81a33fa5f7ea55502d5c1c988e7dec83cbd44f15",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d3766336300000007726573706f6e640000004066623133646637333135323031373062633466363432373161653033323435376636376431646263363438303430666365343164303765323436366634373361000000403630363463376332393030643038363866376233376234633533333032306236353933376235633563373633663337396134613866346137656339633163346500000040393163653538383730663430626132616637633938393363383161333366613566376561353535303264356331633938386537646563383363626434346631350000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "30440220192bc8b84f234d0193ff6f8ecc7022b4f3e3d54baa0f0a9dda33c7597e74a5410220423153be86d10bc7f0865eaa31beebe6049e0b4782a07d52b2d29932e69d1a2a"
+    },
+    {
+      "name": "revise",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "revise",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Delete ~/scratch/build?",
+          "options": [
+            {
+              "label": "Yes, delete it",
+              "description": "Removes 3 folders"
+            },
+            {
+              "label": "No, keep it"
+            }
+          ],
+          "recommended": 0
+        }
+      ],
+      "answers": {
+        "q1": [
+          "No, keep it"
+        ]
+      },
+      "images": null,
+      "expected": {
+        "questions_sha256": "0390096d968c4867d3c1a970b63572c8b99327ef503502d9baf1e1037a2ba891",
+        "answers_sha256": "a4037838d902cbd0cfd88d1029e8355b9062511ce7c328aa4b08864332a7143e",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d37663363000000067265766973650000004030333930303936643936386334383637643363316139373062363335373263386239393332376566353033353032643962616631653130333761326261383931000000406134303337383338643930326362643063666438386431303239653833353562393036323531316365376333323861613462303838363433333261373134336500000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "304602210089a7401ce572e77c3fc4ff8565ec02ea784e742e35c199473f2c5cd98efd21ae022100a604a08525f3702f6d0f8fca03a8effe746826fc282825fed8da62fafede27d6"
+    },
+    {
+      "name": "decline",
+      "session_id": "session-0001",
+      "ask_id": "a-7f3c",
+      "act": "decline",
+      "challenge": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "questions": [
+        {
+          "id": "q1",
+          "question": "Delete ~/scratch/build?",
+          "options": [
+            {
+              "label": "Yes, delete it",
+              "description": "Removes 3 folders"
+            },
+            {
+              "label": "No, keep it"
+            }
+          ],
+          "recommended": 0
+        },
+        {
+          "id": "q2",
+          "question": "Which logs?",
+          "multi": true,
+          "options": [
+            {
+              "label": "app.log",
+              "description": ""
+            },
+            {
+              "label": "db.log",
+              "description": null
+            },
+            {
+              "label": "web.log",
+              "description": "Largest"
+            }
+          ]
+        }
+      ],
+      "answers": null,
+      "images": null,
+      "expected": {
+        "questions_sha256": "d3222d44c1f4481be26dd7a9a83dd47016531b4e1a82383087e0cf265399f826",
+        "answers_sha256": "44cbf17da547a847f616afd667e527f98f2d2e695d5554745b925eb71b498a43",
+        "images_sha256": "2eab037e5aa115f2f49e79656aa791b6efaf05de7462412a563d4eefb1b8a9fd",
+        "message_hex": "6c6f702d61736b2d616e737765722d7631000000000c73657373696f6e2d3030303100000006612d37663363000000076465636c696e650000004064333232326434346331663434383162653236646437613961383364643437303136353331623465316138323338333038376530636632363533393966383236000000403434636266313764613534376138343766363136616664363637653532376639386632643265363935643535353437343562393235656237316234393861343300000040326561623033376535616131313566326634396537393635366161373931623665666166303564653734363234313261353633643465656662316238613966640000004035613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561356135613561"
+      },
+      "signature_der_hex": "3044022006e2a8dcb021f76092aa28b192c3b5dcdb668ef6ce2e5a41d84d566176da5a0b02201826af79117fae346eb9240a407567edb9a3dc2b6263aacd4af8e163ef9b69d4"
+    }
+  ]
+}

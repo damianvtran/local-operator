@@ -128,8 +128,10 @@ _MAX_ASKS = 4
 #: Ask-answer surfaces where a PERSON pressed the button. ``chat`` is excluded
 #: on purpose: it is written by the AGENT's ``ask_withdraw answered_in_chat``,
 #: i.e. the agent asserting what the operator said. ``relay``/``remote`` are
-#: another session's hop, not a human surface.
-TRUSTED_ASK_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror"})
+#: another session's hop, not a human surface. ``phone`` is trusted because the
+#: runtime writes it only over a verified device signature on that exact question
+#: and answer (``asks/answer_proof``); an unsigned phone answer still reads ``remote``.
+TRUSTED_ASK_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror", "phone"})
 
 #: Words that make an ask answer a refusal ("Leave them", "No, keep it").
 _DECLINE_RE = re.compile(

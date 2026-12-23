@@ -3350,6 +3350,11 @@ def test_durable_projection_carries_the_stopped_session_s_asks_from_the_index(
     assert [row.ask_id for row in asks] == ["lapsed-1"]
     assert asks[0].status == "timed_out"
     assert projection.asks_open == 0
+    # Said before the person answers: no runtime is up to mint the challenge.
+    assert projection.to_json()["ask_proof"] == {
+        "counts": False,
+        "reason": "session_not_running",
+    }
 
 
 @pytest.mark.parametrize("include_ordinary", [False, True])

@@ -317,6 +317,14 @@ AUTO_STEER_CAPABILITY = "auto-steer-v1"
 #: siblings: a handle that would swallow the images must not claim it keeps them.
 ASK_ATTACHMENTS_CAPABILITY = "ask-attachments-v1"
 
+#: Additive discovery capability: this runtime mints ``operator_challenge`` for the
+#: action ``answer``, checks a paired phone's signature on an ask answer, and names
+#: the recorded label in the reply (``asks/answer_proof``). WHETHER a signature
+#: would COUNT here is a different question with a live answer (it depends on the
+#: operator key installed now), so that rides the projection's ``ask_proof`` block
+#: instead of this string.
+ASK_PROOF_CAPABILITY = "ask-proof-v1"
+
 #: The refusal for an image answer sent to an owner that did not advertise
 #: :data:`ASK_ATTACHMENTS_CAPABILITY`. Worded for the person looking at the answer
 #: card: what happened, and the one move that still works. ONE constant because

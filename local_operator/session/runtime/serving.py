@@ -8804,6 +8804,23 @@ class ServingSessionHandle(SessionHandle):
         probe = getattr(queue, "minted_here", None)
         return bool(probe(ask_id)) if callable(probe) else False
 
+    def ask_proof_view(self, ask_id: str) -> dict[str, Any] | None:
+        """The stored ask a phone's signature is checked against (``asks/answer_proof``).
+
+        ``questions`` as THIS session's log holds them, and ``answered_surface``, the
+        label on the record now (empty while unanswered, and for a decline, whose
+        record carries no answer). Synchronous and read on the session's own loop by
+        its caller, because ``ask_queue()`` builds the queue lazily there.
+        """
+        queue = self._session.ask_queue()
+        record = queue.find(ask_id) if queue is not None else None
+        if record is None:
+            return None
+        return {
+            "questions": [dict(question) for question in record.get("questions") or ()],
+            "answered_surface": str((record.get("answered_by") or {}).get("surface") or ""),
+        }
+
     @_on_session_loop
     async def ask_respond(
         self,

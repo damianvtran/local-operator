@@ -894,6 +894,77 @@ transcript reorders/shrinks. Authenticated JSON reads also emit Weak ETags
 (`W/"..."`) with `304 Not Modified` and gzip compression (`Vary: Accept-Encoding`),
 while `text/event-stream` SSE responses are strictly exempt from compression.
 
+### Signed ask answers — `ask_answer_proof`
+
+A phone answer to a queued ask is recorded as `remote`, which never authorises a
+dangerous delete, unless the paired phone signs it. A valid signature records
+`answered_by: {"surface": "phone", "proof": "device-signature"}`, which the delete
+guard and profile changes accept and private Hub writes do not (those need someone at
+the computer). The key is the one the phone paired with; signing raises no prompt.
+
+**A proof decides the label and never delivery.** A missing, bad, expired, replayed or
+revoked proof still answers the ask. The relay's 403 for a revoked or unconfirmed phone
+(`operator_device_revoked`, `operator_device_unconfirmed`) does not apply to `ask_respond`, `ask_revise` or
+`ask_decline`: the proof is dropped and the answer is forwarded.
+
+1. **Can this relay do it?** `capabilities.ask_answer_proof = {"available": true,
+   "version": 1}`. The runtime's own capability string is `ask-proof-v1`.
+2. **Would it count here?** The session projection carries
+   `ask_proof: {"counts": bool, "reason": string}` whenever it carries asks. It is read
+   from the operator key installed now, so show it before the person sends. Absent with
+   asks present means the session's runtime predates this.
+3. **Get a challenge.** `POST /api/sessions/{id}/operator/challenge` with
+   `{"action": "answer", "request_id": "<ask_id>"}` answers `{"challenge", "expires_s": 30}`.
+   It is single use and bound to that ask. If this call fails, send the answer unsigned.
+4. **Send.** The ordinary command body (`op`, `ask_id`, `answers`, `images`) plus
+   `operator_sig` (DER ECDSA P-256/SHA-256, hex), `operator_key_id` and
+   `operator_cert`, exactly as a signed tool approval carries them.
+5. **Read the result.** The reply adds
+   `answer_proof: {"counted": bool, "surface": string, "reason": string}`. `surface` is
+   the label on the record after this write (empty when the runtime did not name one).
+
+**An unsigned answer cannot be signed afterwards.** The record keeps the weakest of all
+its writes, so a signed `ask_revise` after an unsigned answer replies `counted: false`,
+`other_write_unproven`. An unsigned revision of a signed answer removes the consent.
+
+| `reason` | Where | Meaning |
+|---|---|---|
+| `ok` | both | It counts, or it counted |
+| `no_operator_key` | both | This computer has no trusted operator key |
+| `operator_key_file_only` | both | The operator key is a readable file, so any local process could certify a phone |
+| `session_not_running` | both | Nothing is running to mint a challenge; the answer wakes the session and is `remote` |
+| `session_on_other_device` | projection | Another device owns the session; no proof crosses the mesh |
+| `runtime_unsupported` | reply | The session's runtime predates this |
+| `unsigned` | reply | No signature came with the answer |
+| `malformed` | reply | A proof field, or an answer or image it covers, is not a readable shape |
+| `challenge_missing`, `challenge_expired` | reply | Never minted on this connection, already spent, or older than 30 s |
+| `device_refused` | reply | The certificate is missing, forged, expired, revoked or not admitted |
+| `ask_unknown` | reply | The runtime's store has no such ask |
+| `signature_mismatch` | reply | The signature does not cover this question, answer and challenge |
+| `other_write_unproven` | reply | This write was proved, and another write to the same ask was not |
+
+**The signed bytes.** `lp(s)` is a 4-byte big-endian byte length, then the UTF-8 bytes.
+`H(fields)` is the lowercase hex SHA-256 of every field's `lp`, concatenated. Strings
+are used exactly as received: no trimming, no Unicode normalisation.
+
+    message   = "lop-ask-answer-v1\0" + lp(session_id) + lp(ask_id) + lp(act)
+                + lp(questions) + lp(answers) + lp(images) + lp(challenge)
+    act       = "respond" | "revise" | "decline"
+    questions = H("lop-ask-questions-v1", count, then for each question:
+                  id, question, multi "1"/"0", secret "1"/"0", recommended index or "",
+                  option count, then for each option: label, description or "")
+    answers   = H("lop-ask-answers-v1", count, then for each question in the ask's order:
+                  id, value count, then each value)
+    images    = H("lop-ask-images-v1", count, then for each image in the order sent:
+                  question_id, mime_type, hex SHA-256 of the decoded bytes)
+
+Counts and indexes are decimal strings. A skipped question is present with no values. A
+decline signs zero answers and zero images. The runtime rebuilds `questions` from its
+own store, so a changed question never verifies. Only fields the card draws are signed:
+`command`, `persist` and `recommended_all` reach the phone and are left out.
+
+Golden vectors for all of this: `tests/fixtures/ask_answer_proof_vectors.json`.
+
 ### The transfer verb — a conversation's move (`POST /api/sessions/{id}/transfer`)
 
 The write half, and the relay's half of
