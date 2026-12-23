@@ -53,7 +53,10 @@ def parse_heavy(
     help_locale = resolve_help_locale()
     common = common_parser(help_locale)
     parser = _SilentParser(parents=[common])
-    services = parser.add_subparsers(dest="subcommand").add_parser(_PATH[0], parents=[common])
+    # ``Any``: the stubs tie ``parents`` to this parser's own class, but a parent
+    # only lends its actions.
+    commands: argparse._SubParsersAction[Any] = parser.add_subparsers(dest="subcommand")
+    services = commands.add_parser(_PATH[0], parents=[common])
     add_heavy(services.add_subparsers(dest="services_command"), common, help_locale)
     try:
         args = parser.parse_args(argv)
