@@ -49,8 +49,9 @@ MAX_DOWNLOADS = 8
 MAX_HELD_DOWNLOAD_BYTES = 512 * 1024 * 1024
 #: A released download keeps its final chunk for a retry. Polling never extends this fixed
 #: grace, and a device keeps at most this many released jobs/tails (4 MiB of tails at the
-#: 512 KiB chunk size), evicting the oldest released ones first.
-RELEASED_GRACE_S = 60.0
+#: 512 KiB chunk size), evicting the oldest released ones first. Longer than the client's
+#: 60 s ask timeout plus its reconnect allowance, so a retry after a silent timeout replays.
+RELEASED_GRACE_S = 120.0
 MAX_DOWNLOAD_TAILS = MAX_DOWNLOADS
 MAX_DOWNLOAD_TAIL_BYTES = MAX_DOWNLOAD_TAILS * SYNC_CHUNK_BYTES
 MAX_ANSWERS = 256
