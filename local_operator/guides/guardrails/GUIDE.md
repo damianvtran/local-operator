@@ -19,14 +19,18 @@ is a new action and needs no approval. A review-type child whose brief carries a
 byte-identical arguments (still guard-checked):
 
 1. **Re-evaluation.** Every refusal ends with `(guard <version>)`. If the
-   installed version (`guard: <version> (installed)`) differs and
-   `preview_tool_call` of that identical call now reports `ALLOW` or `WARN` (a
-   REVIEW or refusal keeps it final; a different spelling is still a reroute),
-   re-issue it once.
+   installed version (`guard: <version> (installed)`) differs and the
+   `preview_tool_call` Python check (the snippet under Rules below; it is not an
+   agent tool) of that identical call now reports `ALLOW` or `WARN` (a REVIEW or
+   refusal keeps it final; a different spelling is still a reroute), re-issue
+   it once.
 2. **Operator approval.** A turn the operator typed in this session naming and
    approving the action, or the operator's answer to an `ask` (in this session
-   or a parent or child session in its task tree, on their own surface) naming
-   the exact full path.
+   or a parent or child session in its task tree) naming the exact full path —
+   and only when that answer is attested or otherwise proven to be the
+   operator's: the desktop app's "Confirm and send…" confirmation sheet, or the
+   terminal/TUI that started the runtime. An `unverified` or relayed answer
+   never counts.
 3. **Transient busy hold.** Only when the refusal itself is marked
    `(busy hold)` (a worktree cleanup held solely because a confirmed live
    process held its cwd inside the checkout, or a git read that timed out
@@ -135,7 +139,8 @@ preserves the retryable `(busy hold)` marker.
   checkout even with approval. Status does not prove what caused the deletions.
   Do not ask, reissue the refused call, add force to it, or switch tools. After
   verifying the exact path, Git registration, ownership, idleness and payload,
-  you can use read-only `preview_tool_call` on a separate recovery plan:
+  you can use the read-only `preview_tool_call` Python check (see Rules below)
+  on a separate recovery plan:
   `git -C <primary-repo> worktree remove --force -- <absolute-path>`.
   A preview is evidence, not authority to execute or lift a refusal. Stop on
   unresolved facts, staged/mixed changes, foreign ownership, active holders,
@@ -190,7 +195,8 @@ Never force-push main; open a PR instead.
 | `question` | Question for the judge (`review` only) |
 | body | Guidance carried in refusals/warnings |
 
-Test before saving with `preview_tool_call` (pure, never runs the call or judge):
+Test before saving with the `preview_tool_call` Python function (not an agent tool —
+run it from `bash`/Python; pure, never runs the call or judge):
 
 ```python
 from local_operator.guardrails.preview import preview_tool_call
@@ -205,8 +211,8 @@ Leave a short dated HTML comment in the rule body explaining any calibration.
 ## Limits and settings
 
 - Up to 200 rule files per directory. Unparseable files or custom rules using
-  `resolver:` are silently skipped — always verify with `parse_rule` and
-  `preview_tool_call`.
+  `resolver:` are silently skipped — always verify with `parse_rule` and the
+  `preview_tool_call` Python function.
 - Guardrails check model tool calls and shell syntax; they are not an OS sandbox.
   Arbitrary code in another interpreter or unresolvable paths land at HIGH
   (judge), not guaranteed CRITICAL.

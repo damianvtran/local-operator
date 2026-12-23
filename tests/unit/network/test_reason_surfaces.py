@@ -94,6 +94,22 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # These f-strings use this device's HeavyClass.reason command label
     # (long-lived-command and acquired notices) and memory_budget.reason
     # (why the local cap is off). Neither value comes from a mesh peer.
+    ("local_operator/network/credentials/types.py", "BrokerError.from_detail", "reason"): (
+        3,
+        "allowlist check on the wire token while parsing; compared, never put in a sentence",
+    ),
+    ("local_operator/tools/eval.py", "execute_eval", "reason"): (
+        2,
+        "local abort-signal reason in an abort notice, never a mesh peer code",
+    ),
+    ("local_operator/network/credentials/forge/agent_cli.py", "locate", "reason"): (
+        1,
+        "node_env.lend_ignored's English sentence for a local ignored lend, never a peer code",
+    ),
+    ("local_operator/tools/eval.py", "_execute_readonly_eval", "reason"): (
+        2,
+        "local abort-signal reason in an abort notice, never a mesh peer code",
+    ),
     ("local_operator/tools/builtin.py", "_acquire_heavy_lease", "reason"): (
         3,
         "local heavy-command labels and memory-cap explanation, not mesh peer codes",
@@ -132,6 +148,15 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/network/credentials/renewal.py", "node_take", "reason"): (
         1,
         "owner refusal token forwarded in the machine result, not rendered",
+    ),
+    # Parsing a broker refusal, not rendering one. ``reason`` is kept only when it is one
+    # of this project's own tokens (``BROKER_ERROR_REASONS``, or the GitHub tag bound to
+    # the code) and is ``""`` otherwise, so no peer text passes. Consumers compare it to
+    # choose a sentence; the sentences never contain it. It is written out only as a
+    # code in the ``credential.*`` audit rows, which ``lop network log`` shows as JSON.
+    ("local_operator/network/credentials/types.py", "BrokerError.from_detail", "reason"): (
+        3,
+        "allowlist check on the wire token while parsing; compared, never put in a sentence",
     ),
     # Exact executed-step discriminator for retaining signed intent; compared
     # internally, never rendered as a reason or substituted for signature proof.

@@ -2588,6 +2588,14 @@ def _refusal_words(code: str, owner: str) -> str:
         return f"the provider refused {owner}'s login — sign in again on {owner}"
     if code == "no_local_credential":
         return f"{owner} has no login for this — sign in on {owner}"
+    from local_operator.network.credentials import github as github_mod
+
+    if code in (*github_mod.NOT_LENDABLE_CODES, github_mod.CODE_TOKEN_UNVERIFIED):
+        # The whole sentence, not a listing-length summary: the link and the command
+        # in it are the repair, and this row is where a stopped lend is noticed.
+        from local_operator.network.credentials.messages import github_refusal_sentence
+
+        return github_refusal_sentence(code, owner)
     if code == "refresh_failed":
         return f"{owner} could not refresh the login — try again shortly"
     if code in ("rate_limited", "owner_busy"):
@@ -3027,12 +3035,25 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
             if row["owned_here"] and key == github_mod.GITHUB_KEY:
                 # THE LEND THIS DEVICE SERVES, NAMED BY ITS ARM (lend honesty,
                 # 2026-11-19): the placement's ``kind`` is the row's wire type and
-                # stays put; ``label`` is what the operator reads, so a gh-served
-                # lend no longer prints as ``github-app``. Resolved once per listing.
+                # stays put; ``label`` is what the operator reads. Resolved once per
+                # listing.
                 if github_source is None:
                     github_source = github_mod.resolve_source(_config_dir())
                 row["source"] = github_source
-                row["label"] = github_mod.source_label(github_source)
+                row["label"] = github_mod.source_label(github_source, _config_dir())
+                row["lend_notes"] = github_mod.lend_lines(github_source, _config_dir())
+                if github_source == github_mod.SOURCE_TOKEN:
+                    row["expires"] = github_mod.token_check(_config_dir()).get("expires", "")
+            if not row["owned_here"] and key.startswith("forge:"):
+                from local_operator.network.credentials.forge import node_env
+                from local_operator.network.credentials.types import is_forge_key
+
+                if is_forge_key(key):
+                    reason = node_env.lend_ignored(
+                        _config_dir(), document.network_id, entry.owner_device
+                    )
+                    if reason:
+                        row["lend_ignored"] = reason
             if not row["owned_here"]:
                 holder = entry.is_holder(self_device)
                 if holder:
@@ -3048,6 +3069,18 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                     granted_at=_holder_granted_at(entry, self_device),
                     owner_seen_at=_owner_seen_at(record, entry.owner_device),
                 )
+                if key == github_mod.GITHUB_KEY and row["borrow"]["state"] in ("active", "idle"):
+                    # What the owner said it lent, while that lend is still the last
+                    # word: after a refusal the borrow line gives the step instead.
+                    lent, expires = state.last_lent(key)
+                    if lent:
+                        row["source"], row["expires"] = lent, expires
+                        row["label"] = github_mod.lent_label(lent)
+                        row["lend_notes"] = github_mod.lent_expiry_lines(
+                            lent,
+                            expires,
+                            owner=_peer_label(entry.owner_device_name or entry.owner_device),
+                        )
             if row["owned_here"]:
                 # THE OWNER'S OWN VIEW OF EACH HOLDER'S COPY (S3; design §5.2): one
                 # segment per member row — ``synced (gen 7)`` / ``stale (gen 6 of
@@ -3077,8 +3110,8 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
         else:
             lines.append(f"{network_name}:")
             # The type column is sized to the widest entry (min 15, the historic
-            # width) so the 27-character gh label keeps ``owner:`` aligned across
-            # rows instead of pushing that one row right (agent review n1 / QA Q3).
+            # width) so a long GitHub label keeps ``owner:`` aligned across rows
+            # instead of pushing that one row right (agent review n1 / QA Q3).
             kind_width = max([15] + [len(r.get("label") or r["kind"]) for r in keys])
             for row in keys:
                 owner = (
@@ -3092,12 +3125,9 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                 lines.append(
                     f"  {row['credential_name']:<14} {shown_kind:<{kind_width}} owner: {owner}{who}"
                 )
-                if row.get("source") == github_mod.SOURCE_GH:
-                    # The same caution the ``shareable`` row and ``ready`` give, on
-                    # the lend itself: borrowers of this row get the full account.
-                    from local_operator.network.readiness import GITHUB_BROAD_TOKEN_NOTE
-
-                    lines.append(f"      {GITHUB_BROAD_TOKEN_NOTE}")
+                if row.get("lend_ignored"):
+                    lines.append(f"      ignored: {row['lend_ignored']}")
+                lines.extend(f"      {note}" for note in row.get("lend_notes") or [])
                 if row.get("mark"):
                     mark_tail = " — never crosses" if row["mark"] == "local-only" else ""
                     lines.append(f"      marked {row['mark']}{mark_tail}")
@@ -3336,11 +3366,10 @@ def _shareable_providers(self_device: str) -> list[dict[str, Any]]:
     from local_operator.network.credentials import github as github_mod
 
     if github_mod.source_present(_config_dir()):
-        # The github row's sources live OUTSIDE ``auth.db`` (the secret store and
-        # gh's own login), so it is the one row that can exist on a device
-        # with no credential store yet, and it is assembled BEFORE the store guard
-        # below can return early. Any ladder arm (§3.2) — and a resolvable one,
-        # never an unreadable store — makes the row real.
+        # The github row's sources live OUTSIDE ``auth.db`` (the secret store), so
+        # it is the one row that can exist on a device with no credential store
+        # yet, and it is assembled BEFORE the store guard below can return early.
+        # Only a source this device may lend (§3.2) makes the row real.
         rows.append(_github_shareable_row(self_device))
 
     store = offers.open_store(_config_dir())
@@ -3465,8 +3494,11 @@ def _github_revocation_payload(
             f"cannot (lost, stolen or offline) may keep using it {residual}"
         )
     elif source == github_mod.SOURCE_GH:
+        # Never lent now, but a borrower that has not asked since this device was
+        # updated can still hold one from before, and this is how it ends.
         copied = (
-            "the gh CLI login is a user token this device did not mint: there is no "
+            "a gh CLI login lent by an earlier version is a user token this device did "
+            "not mint: there is no "
             "server-side revoke here — revoke the GitHub CLI's access at GitHub "
             "(Settings -> Applications -> Authorized OAuth Apps; `gh auth logout` only "
             "forgets it locally) to end it; a node that hears this revoke "
@@ -3539,9 +3571,9 @@ def _github_revoke_lines(
         ]
     if source in (github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH):
         served = (
-            "the GITHUB_TOKEN-class PAT this device served"
+            "the GITHUB_TOKEN this device served"
             if source == github_mod.SOURCE_TOKEN
-            else "the gh CLI login this device served"
+            else "a gh CLI login lent by an earlier version"
         )
         end = (
             "revoke the PAT at GitHub (Settings -> Developer settings -> Personal " "access tokens)"
@@ -3599,9 +3631,9 @@ def _github_share_disclosure(name: str, source: str) -> str:
     intra-uid separation, and no surface may say the loan is bound to a
     session.
 
-    The token arms add §3.4's narrowing-honesty clause, because only the App is
-    narrowed server-side: the helper bounds lop's own paths to the designated
-    repositories, and the token itself is the owner's login beyond them.
+    The token arm adds §3.4's narrowing-honesty clause, because only the App is
+    narrowed to the list server-side: the helper bounds lop's own paths to it, and
+    the token itself reaches whatever it was given at GitHub.
     """
     device = (
         f"note: this loan is authorised by the DEVICE, not a session — while the "
@@ -3609,13 +3641,8 @@ def _github_share_disclosure(name: str, source: str) -> str:
     )
     from local_operator.network.credentials import github as github_mod
 
-    if source in (github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH):
-        return (
-            device + ". GitHub note: the borrowing device can use this token against any "
-            "repository the git helper is configured to serve, and nothing else "
-            "through lop's own paths; the token itself is your full login, so treat "
-            "a share like a copy of your login"
-        )
+    if source == github_mod.SOURCE_TOKEN:
+        return f"{device}. {_github_text(_github_strings.share_token_reach())}"
     return device
 
 
@@ -3646,14 +3673,14 @@ def _github_shareable_row(self_device: str) -> dict[str, Any]:
             )
     # THE ARM THAT WOULD SERVE, beside the stable ``kind`` (lend honesty,
     # 2026-11-19): ``kind`` stays ``github-app`` for every reader keyed on it, and
-    # ``source``/``label`` say what actually travels — a gh login is the account's
-    # full user token, not an App grant. Metadata only: no token is read.
+    # ``source``/``label`` say what actually travels. Metadata only: no token is read.
     source = github_mod.resolve_source(_config_dir())
     return {
         "provider": github_mod.GITHUB_KEY,
         "kind": github_mod.GITHUB_KIND,
         "source": source,
-        "label": github_mod.source_label(source),
+        "label": github_mod.source_label(source, _config_dir()),
+        "lend_notes": github_mod.lend_lines(source, _config_dir()),
         "identity_label": "",
         "shared_with": shared_with,
         "remedy": (
@@ -4003,7 +4030,7 @@ def _github_designation_now(*, refresh: bool, progress: bool = False) -> tuple[A
     """THIS device's effective GitHub designation and the arm serving it.
 
     The arm's credential is read the way the owner's serve reads it (the stored
-    App key, the stored token, or gh's login), and the list is computed by the
+    App key or the stored token), and the list is computed by the
     one function the serve uses, so the receipt cannot describe a different list
     than a borrow would get. A credential that cannot be read here still answers
     from the cache (``allow_fetch=False``) instead of failing the command.
@@ -4021,15 +4048,9 @@ def _github_designation_now(*, refresh: bool, progress: bool = False) -> tuple[A
             app = github_mod.read_app_key(root)
         elif source == github_mod.SOURCE_TOKEN:
             token = github_mod.read_token_secret(root)
-        elif source == github_mod.SOURCE_GH:
-            token = github_mod.read_gh_token()
-    except (
-        github_mod.GithubAppKeyError,
-        github_mod.GithubTokenError,
-        github_mod.GithubGhError,
-    ):
+    except (github_mod.GithubAppKeyError, github_mod.GithubTokenError):
         return github_mod.designation(root, source=source, allow_fetch=False), source
-    if source not in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH):
+    if source not in github_mod.LENDABLE_SOURCES:
         return github_mod.designation(root, source=source, allow_fetch=False), source
     timer = None
     if progress:
@@ -4197,6 +4218,13 @@ def _cmd_credential_github(args: argparse.Namespace) -> int:
                         )
                     ),
                 ) from exc
+        if github_mod.resolve_source(root) == github_mod.SOURCE_GH:
+            # Nothing is lent from a gh login, so there is no list to print; the
+            # reset above, if asked for, has already been made.
+            raise MeshRefusal(
+                github_mod.CODE_LIMITED_TOKEN_REQUIRED,
+                github_mod.limited_token_required_message(),
+            )
         designated, source = _github_designation_now(
             refresh=bool(args.refresh) or use_default, progress=not bool(args.json)
         )
@@ -4285,6 +4313,11 @@ def _cmd_credential(args: argparse.Namespace) -> int:
     from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import offers
     from local_operator.network.credentials import placement as placement_mod
+    from local_operator.network.credentials.forge import workers as forge_workers
+    from local_operator.network.credentials.types import (
+        is_device_scoped_key,
+        is_forge_key,
+    )
     from local_operator.network.identity import load as load_identity
     from local_operator.network.types import MeshRefusal
 
@@ -4319,6 +4352,8 @@ def _cmd_credential(args: argparse.Namespace) -> int:
         )
 
     if verb == "share":
+        if is_forge_key(key):
+            forge_workers.require_configured(key, _config_dir())
         kind, provider, label = offers.shape_for_key(key, _config_dir())
         _require_local_credential(key, provider)
     else:
@@ -4332,7 +4367,7 @@ def _cmd_credential(args: argparse.Namespace) -> int:
     # silently overridden here.
     scope = str(getattr(args, "scope", "") or "")
     if verb == "share" and not scope:
-        scope = "device" if github_mod.is_github_key(key) else "session"
+        scope = "device" if is_device_scoped_key(key) else "session"
 
     # Consent is authority; placement is only its mergeable projection. Revoke
     # persists its tombstone first, and legacy share cannot clear that tombstone.
@@ -4571,6 +4606,26 @@ def _cmd_credential(args: argparse.Namespace) -> int:
         # 60-minute ceiling).
         revoked_now: int | None = None
         lent_hold_until_ms = 0
+        if is_forge_key(key):
+            # Nothing was lent, so none of the "until the token expires" lines below apply.
+            detail = _relay_call(
+                "credential_revoke",
+                credential_key=key,
+                holder=device,
+                allow_no_answer=True,
+                timeout=10.0,
+            )
+            ended = int(detail.get("ended") or 0) if isinstance(detail, dict) else None
+            payload["operations_ended"] = ended
+            lines.append(
+                f"new operations by {name}: refused now; no credential was ever on that device"
+            )
+            lines.append(
+                f"running operations ended: {ended}"
+                if ended is not None
+                else "the relay here did not answer; a running operation stops before it writes"
+            )
+            return _emit(args, payload, lines)
         if github_mod.is_github_key(key):
             detail = _relay_call(
                 "credential_revoke",
@@ -4805,6 +4860,14 @@ def _credential_mark(args: argparse.Namespace, record: Any, identity: Any) -> in
             f"this device holds no secret named {name!r}, so there is nothing to mark; "
             f"store it first ('lop secret set {name}')",
         )
+    from local_operator.network.credentials.forge.workers import is_worker_secret
+
+    if is_worker_secret(name, _config_dir()):
+        raise MeshRefusal(
+            "local_only",
+            f"{name!r} belongs to a forge worker, so it never leaves this device and cannot "
+            "be marked",
+        )
     mark = "" if str(args.mark) == "default" else str(args.mark)
     with sync_mod.mutate(record.network_id) as state:
         state.record_mark(key, mark or None)
@@ -4871,6 +4934,26 @@ def _credential_mark(args: argparse.Namespace, record: Any, identity: Any) -> in
     return _emit(args, payload, lines)
 
 
+def _require_limited_token(check: Callable[[], Any]) -> None:
+    """Refuse a share of a GitHub token that every borrow or copy would refuse.
+
+    Asked at the share because the operator is looking, with the step that fixes it.
+    A check GitHub did not settle does not block the share: a share moves nothing by
+    itself, and the owner asks again before anything leaves.
+    """
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.types import MeshRefusal
+
+    try:
+        check()
+    except github_mod.GithubTokenError as exc:
+        if exc.kind != "unverified":
+            raise MeshRefusal(
+                github_mod.token_refusal_code(exc.kind),
+                f"{exc} {github_mod.limited_token_step(github_mod.SOURCE_TOKEN)}",
+            ) from exc
+
+
 def _require_local_credential(key: str, provider: str) -> None:
     """Refuse to share something this device does not hold.
 
@@ -4885,32 +4968,61 @@ def _require_local_credential(key: str, provider: str) -> None:
     mean two things.
     """
     from local_operator.network import readiness as readiness_mod
+    from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import offers
-    from local_operator.network.credentials.types import is_mcp_key, mcp_url_from_key
+    from local_operator.network.credentials import sync as sync_mod
+    from local_operator.network.credentials.types import (
+        is_mcp_key,
+        mcp_url_from_key,
+        secret_name_from_key,
+    )
     from local_operator.network.types import MeshRefusal
 
-    if offers.credential_here(key, _config_dir()):
-        return
-    from local_operator.network.credentials import github as github_mod
-
     if github_mod.is_github_key(key):
-        # THE LADDER IS THE HOLD CHECK (§3.2): an App, a GITHUB_TOKEN-class
-        # secret, or the gh CLI's own login — any arm is something to lend, and
-        # this is the SAME one order the lender serves with. An UNREADABLE store
-        # refuses by name rather than reading as empty (M1): a share must not
-        # promise a device that cannot resolve its own ladder.
+        # Before the shared presence read below: a stored token is PRESENT whatever
+        # kind it is, and only this branch asks whether it may be lent.
+        # THE LADDER IS THE HOLD CHECK (§3.2): an App or a limited token is
+        # something to lend, and this is the SAME one order the lender serves with.
+        # An UNREADABLE store refuses by name rather than reading as empty (M1): a
+        # share must not promise a device that cannot resolve its own ladder.
         source = github_mod.resolve_source(_config_dir())
         if source == github_mod.SOURCE_UNREADABLE:
             raise MeshRefusal(
                 github_mod.CODE_STORE_UNREADABLE,
                 "this device's encrypted secret store could not be read, so the GitHub "
                 "source ladder cannot be resolved and nothing can be shared from here "
-                "until it is repaired — no wider source is substituted while it is "
-                "unreadable (the network guide has the ladder).",
+                "until it is repaired (the network guide has the ladder).",
             )
+        if source == github_mod.SOURCE_GH:
+            raise MeshRefusal(
+                github_mod.CODE_LIMITED_TOKEN_REQUIRED,
+                github_mod.limited_token_required_message(),
+            )
+        if source == github_mod.SOURCE_TOKEN:
+            _require_limited_token(lambda: github_mod.lendable_token(_config_dir()))
         if source:
             return
         raise MeshRefusal("no_local_credential", github_mod.no_source_message())
+    if offers.credential_here(key, _config_dir()):
+        if github_mod.is_token_secret_key(key):
+            # The copy of the token is held to the lend's rule (``sync.owner_copy``).
+            _require_limited_token(lambda: github_mod.check_token_copy(key, _config_dir()))
+        scan = sync_mod.secret_oauth_scan(key, _config_dir())
+        if scan:
+            name = secret_name_from_key(key)
+            code, why = github_mod.oauth_copy_refusal(name, scan)
+            if scan != "found":
+                raise MeshRefusal(code, why)
+            raise MeshRefusal(
+                code,
+                f"{why} "
+                + _github_text(
+                    _github_strings.step_replace(
+                        url=github_mod.limited_token_url(), command=f"lop secret update {name}"
+                    )
+                ),
+            )
+        return
     if is_mcp_key(key):
         url = mcp_url_from_key(key)
         # THE REMAINDER IS THE NAME, RESOLVED FROM THIS DEVICE'S OWN CONFIG. The

@@ -111,6 +111,14 @@ class _FakeGithub:
         self.revoke_requests: list[str] = []
         self.tokens: set[str] = set()
         self.fail_next_revokes = 0
+        #: ``GET /user``, the owner's "is this a limited token?" question: who
+        #: asked, and what to answer. ``user_scopes`` None = by the token's prefix,
+        #: as GitHub does (no scopes header for a fine-grained token).
+        self.user_requests: list[str] = []
+        self.user_status = 200
+        self.user_body: dict[str, Any] = {"login": "octo"}
+        self.user_scopes: str | None = None
+        self.user_expires = ""
         self._seq = 0
         server = self
 
@@ -127,6 +135,25 @@ class _FakeGithub:
                 self.end_headers()
                 if data:
                     self.wfile.write(data)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path != "/user":
+                    self.send_error(501)
+                    return
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                server.user_requests.append(token)
+                data = json.dumps(server.user_body).encode("utf-8")
+                self.send_response(server.user_status)
+                scopes = server.user_scopes
+                if scopes is None and not token.startswith("github_pat_"):
+                    scopes = "repo, workflow"
+                if scopes is not None:
+                    self.send_header("X-OAuth-Scopes", scopes)
+                if server.user_expires:
+                    self.send_header("GitHub-Authentication-Token-Expiration", server.user_expires)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def do_POST(self) -> None:  # noqa: N802
                 if not re.fullmatch(r"/app/installations/\d+/access_tokens", self.path):
@@ -892,7 +919,7 @@ def test_the_missing_source_is_the_named_ladder_state(env: _Env) -> None:
     )
     assert "owner-laptop" in sentence
     assert "holds no GitHub credential" in sentence
-    assert "the gh CLI's own login" in sentence and "GITHUB_TOKEN-class" in sentence
+    assert "limited (fine-grained) token saved as GITHUB_TOKEN" in sentence
     assert "the stronger GitHub App" in sentence
     assert "the network guide has the ladder" in sentence
     assert "Public clones" in sentence
@@ -1654,8 +1681,8 @@ def test_the_t6_t7_acceptance_records_are_present_and_claim_no_coverage() -> Non
     token_disclosure = network_cli._github_share_disclosure(
         "peer-b", github_mod.SOURCE_TOKEN
     )  # noqa: SLF001
-    assert "treat a share like a copy of your login" in token_disclosure
-    assert "treat a share like a copy of your login" not in disclosure
+    assert "give it just those repositories" in token_disclosure
+    assert "give it just those repositories" not in disclosure
     guides = Path(__file__).resolve().parents[3] / "local_operator" / "guides" / "network"
     appendix = Path(__file__).resolve().parents[3] / "docs" / "design" / "mesh-credentials.md"
     guide = guides / "GUIDE.md"

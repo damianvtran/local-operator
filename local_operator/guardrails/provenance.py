@@ -132,8 +132,9 @@ _MAX_ASKS = 4
 TRUSTED_ASK_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror"})
 
 #: Words that make an ask answer a refusal ("Leave them", "No, keep it").
+#: "no longer" describes a state ("can no longer read the file"), not a refusal.
 _DECLINE_RE = re.compile(
-    r"(?i)\b(no|nope|keep|cancel|don'?t|do not|stop|leave|not now|not yet|hold off"
+    r"(?i)\b(no(?!\s+longer\b)|nope|keep|cancel|don'?t|do not|stop|leave|not now|not yet|hold off"
     r"|skip|later|wait|no thanks|abort|nah|negative|never ?mind|reject|deny|decline)\b"
 )
 _ASK_ID_RE = re.compile(r"(?<![\w-])(a-[0-9a-f]{4,12})(?![\w-])")

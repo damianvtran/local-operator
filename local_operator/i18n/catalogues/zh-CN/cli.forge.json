@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "本设备无权使用可执行此操作的机器人。{detail}",
+  "cli.forge.refusal.wrong_org": "该机器人不能用于此仓库地址。{detail}",
+  "cli.forge.refusal.mac_only": "此操作只能在拥有该机器人的设备上进行。{detail}",
+  "cli.forge.refusal.mac_offline": "未收到拥有该机器人的设备的答复。你的提交仍安全保存在本设备上。{detail}",
+  "cli.forge.refusal.protected_branch": "该机器人无权向此分支push，因此未push任何内容。{detail}",
+  "cli.forge.refusal.branches_only": "只能push分支，因此未push任何内容。{detail}",
+  "cli.forge.refusal.no_delete": "该机器人不会删除分支。{detail}",
+  "cli.forge.refusal.no_force": "此次push会丢弃分支上已有的提交，因此未push任何内容。{detail}",
+  "cli.forge.refusal.author_not_bot": "每个新提交的作者和提交者都必须是该机器人，因此未push任何内容。{detail}",
+  "cli.forge.refusal.branch_not_ours": "此分支属于其他人，因此未push任何内容。{detail}",
+  "cli.forge.refusal.auto_merge_on": "已打开的MR设置了自动merge，因此未做任何更改。{detail}",
+  "cli.forge.refusal.quick_action": "文本中有一行会被GitLab或GitHub当作命令执行，因此未发送任何内容。{detail}",
+  "cli.forge.refusal.not_ours": "此MR不是由该机器人创建的，因此未做任何更改。{detail}",
+  "cli.forge.refusal.too_large": "已超出限制，因此操作已停止。{detail}",
+  "cli.forge.refusal.forge_error": "操作未能完成。{detail}"
+}

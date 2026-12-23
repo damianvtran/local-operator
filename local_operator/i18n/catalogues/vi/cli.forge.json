@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "Thiết bị này không có quyền dùng bot cho thao tác này. {detail}",
+  "cli.forge.refusal.wrong_org": "Không thể dùng bot với địa chỉ kho này. {detail}",
+  "cli.forge.refusal.mac_only": "Việc này chỉ thực hiện được trên thiết bị sở hữu bot. {detail}",
+  "cli.forge.refusal.mac_offline": "Không nhận được phản hồi từ thiết bị sở hữu bot. Các commit của bạn vẫn an toàn ngay trên thiết bị này. {detail}",
+  "cli.forge.refusal.protected_branch": "Bot không được phép push lên nhánh này nên không có gì được push. {detail}",
+  "cli.forge.refusal.branches_only": "Chỉ có thể push nhánh nên không có gì được push. {detail}",
+  "cli.forge.refusal.no_delete": "Bot không xóa nhánh. {detail}",
+  "cli.forge.refusal.no_force": "Lần push này sẽ làm mất các commit đã có trên nhánh nên không có gì được push. {detail}",
+  "cli.forge.refusal.author_not_bot": "Mọi commit mới phải có bot là tác giả và người commit nên không có gì được push. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Nhánh này thuộc về người khác nên không có gì được push. {detail}",
+  "cli.forge.refusal.auto_merge_on": "Merge request đang mở được đặt tự động merge nên không có gì được thay đổi. {detail}",
+  "cli.forge.refusal.quick_action": "Văn bản có một dòng mà GitLab hoặc GitHub sẽ chạy như một lệnh nên không có gì được gửi. {detail}",
+  "cli.forge.refusal.not_ours": "Merge request này không do bot mở nên không có gì được thay đổi. {detail}",
+  "cli.forge.refusal.too_large": "Vượt quá giới hạn nên thao tác đã bị dừng. {detail}",
+  "cli.forge.refusal.forge_error": "Thao tác không hoàn tất. {detail}"
+}

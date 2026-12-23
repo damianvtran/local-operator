@@ -1210,7 +1210,7 @@ async def test_policy_allowed_apps_with_token_colliding_names_open_on_fast_path(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "deferral_reason",
-    ["unsafe_utterance_token", "low_confidence", "system2_active"],
+    ["low_confidence", "system2_active"],
 )
 async def test_reflex_deferral_reasons_fall_through_to_system2_never_blocked(
     tmp_path: Path,
@@ -1276,5 +1276,8 @@ async def test_reflex_deferral_reasons_fall_through_to_system2_never_blocked(
         assert isinstance(answer, Message) and answer.role == "assistant"
         assert answer.text == "Opened Slack via System 2."
         assert answer.text != render_resolved(_app_copy.blocked())
+        assert (
+            "unsafe_utterance_token" not in cu_session._APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS
+        )
     finally:
         await session.dispose()

@@ -870,6 +870,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "list.remove on the in-memory _listeners callback registry; no filesystem path",
     ),
     (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs._next",
+        "<path>.remove",
+        "deque.remove: takes the job that runs next out of its worker's in-memory queue; "
+        "no filesystem path",
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs._work",
+        "<path>.remove",
+        "list.remove: takes an ended job out of its worker's in-memory running list; "
+        "no filesystem path",
+    ),
+    (
         # `/sound remove <id>` (C4): `custom_sounds.remove` is the custom-sound
         # store's own entry point, already classified above. It takes an id the
         # store validates by regex and resolves to a FILE under
@@ -1697,6 +1709,109 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "sibling of sessions/ — never a session directory. The id is the network record's "
         "own, and the sweep is ignore_errors over a directory this module's "
         "`credentials_dir_for` created",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs.__init__",
+        "shutil.rmtree",
+        "Clears <config>/network/forge/jobs, a fixed path under network/ and a sibling of "
+        "sessions/: jobs live in memory, so what is there belongs to a relay that is gone.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs.close",
+        "shutil.rmtree",
+        "The same fixed <config>/network/forge/jobs folder, when the relay stops.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJob._discard",
+        "shutil.rmtree",
+        "One finished job's folder: <config>/network/forge/jobs/<id>, where the id is a "
+        "token this module drew itself and never one a borrower sent.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJob.run",
+        "<path>.unlink",
+        "The command's own input, output and error FILES inside that job folder.",
+        3,
+    ),
+    (
+        "local_operator/network/credentials/forge/mirror.py::open_mirror",
+        "shutil.rmtree",
+        "A git mirror whose creation was cut short: "
+        "<config>/network/forge/mirrors/<sha256>.git. The name is a hash, so no repository "
+        "path can steer it.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/mirror.py::open_mirror",
+        "<path>.unlink",
+        "The in-use marker FILE inside that mirror.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/mirror.py::evict",
+        "shutil.rmtree",
+        "The least recently used mirrors over the size cap, listed by globbing "
+        "<config>/network/forge/mirrors/*.git.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/mirror.py::_clear_leftovers",
+        "<path>.unlink",
+        "Lock and temporary FILES a killed git left inside one mirror, whose lock is held.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/agent_cli.py::write_once",
+        "<path>.unlink",
+        # The path is `_pending_file(...)`: a sha256 of the request, plus `.json`, under the fixed
+        # folder network/forge-node/pending. No text of the request reaches the name, and
+        # unlink removes one file, never a folder.
+        "Drops <config>/network/forge-node/pending/<sha256>.json, the request id of a write, once "
+        "the owner has answered it (both exits: refused, and done).",
+        2,
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore.once",
+        "<path>.unlink",
+        # Named by a hash like the pending file above, in the store's own folder under network/.
+        "Drops the record of one forge write that certainly was not sent, so that the same request "
+        "can be tried again. The name is a hash; no session data is under that folder.",
+    ),
+    (
+        "local_operator/network/credentials/forge/requests.py::ReplayStore._prune",
+        "<path>.unlink",
+        # A glob over the same folder, which only `_save` writes to.
+        "Keeps the newest records of forge writes for one device and drops older ones, all "
+        "*.json files directly in the store's own folder.",
+    ),
+    (
+        "local_operator/network/credentials/forge/node_env.py::_write",
+        "os.replace",
+        "Puts a finished temporary FILE over its target under <config>/network/forge-node. "
+        "The one part of the name that comes from another device, the worker's, is matched "
+        "against letters, digits and hyphens first.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/node_env.py::_write",
+        "<path>.unlink",
+        "That temporary FILE, when the replace did not happen.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/push.py::_unpack",
+        "<path>.unlink",
+        "The uploaded pack FILE in the job folder, once unpacked.",
+        1,
+    ),
+    (
+        "local_operator/network/credentials/forge/push.py::_check_authors",
+        "<path>.unlink",
+        "The list of raw commits, a FILE in the job folder.",
         1,
     ),
     (

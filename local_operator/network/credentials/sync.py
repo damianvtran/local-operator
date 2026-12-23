@@ -94,6 +94,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 from local_operator.network.credentials.types import (
     SECRET_KIND,
     BrokerError,
+    is_secret_key,
     peer_int,
     secret_name_from_key,
 )
@@ -377,6 +378,12 @@ def _read_secret_value(key: str, root: Path | None) -> dict[str, Any] | None:
         name = secret_name_from_key(key)
     except ValueError:
         return None
+    from local_operator.network.credentials.forge.workers import is_worker_secret
+
+    if is_worker_secret(name, root):
+        # The one place a stored secret's value is read for another device, so this holds
+        # for any caller that did not ask ``mark_for`` first.
+        return None
     try:
         from local_operator.secrets import access
 
@@ -401,6 +408,42 @@ def _read_secret_value(key: str, root: Path | None) -> dict[str, Any] | None:
         }
     finally:
         _close_quietly(store)
+
+
+def _copied_token(meta: Mapping[str, Any]) -> bytes:
+    """The secret's own bytes inside a class-2 copy payload (:func:`_secret_copy_payload`)."""
+    return bytes.fromhex(str((meta.get("value") or {}).get("value") or ""))
+
+
+def _oauth_scan(meta: Mapping[str, Any]) -> str:
+    """:func:`github.oauth_token_scan` of the secret's value and description: both travel."""
+    from local_operator.network.credentials.github import oauth_token_scan
+
+    described = str((meta.get("value") or {}).get("description") or "").encode("utf-8", "replace")
+    return oauth_token_scan(_copied_token(meta)) or oauth_token_scan(described)
+
+
+def secret_oauth_scan(key: str, root: Path | None) -> str:
+    """Why the copy refuses ``key``'s stored secret whatever its name, or ``""`` (share verb)."""
+    meta = _read_secret_value(key, root) if is_secret_key(key) else None
+    return _oauth_scan(meta) if meta is not None else ""
+
+
+def _token_ruled_out(key: str, meta: Mapping[str, Any], root: Path | None) -> str:
+    """Why this secret is known not to be copyable, without a call; ``""`` otherwise.
+
+    For every secret, whether a GitHub OAuth token (what a ``gh`` login holds) is in it, or
+    could not be ruled out; for the GitHub token's row also :func:`github.copy_ruled_out`.
+    """
+    from local_operator.network.credentials import github as github_mod
+
+    if not is_secret_key(key):
+        return ""
+    if _oauth_scan(meta):
+        return "not_limited"
+    if not github_mod.is_token_secret_key(key):
+        return ""
+    return github_mod.copy_ruled_out(key, _copied_token(meta), root)
 
 
 def _network_record(root: Path | None, network_id: str) -> Any:
@@ -770,7 +813,16 @@ class SyncState:
     # -- selection marks (§4.2) ----------------------------------------------
 
     def mark_for(self, key: str) -> str:
-        """The operator's mark for ``key``: ``sync``/``local-only``/``""``."""
+        """The operator's mark for ``key``: ``sync``/``local-only``/``""``.
+
+        A forge worker's secret is local-only whatever was recorded. Answering here is what
+        makes every reader of the mark withhold it, and turns a copy made before the worker
+        was configured into a wipe.
+        """
+        from local_operator.network.credentials.forge.workers import worker_secret_state
+
+        if worker_secret_state(key, self.root):
+            return MARK_LOCAL_ONLY
         row = self.marks.get(key)
         return str(row.get("mark") or "") if isinstance(row, dict) else ""
 
@@ -1523,7 +1575,9 @@ class SyncEngine:
                     # and the ledger row it left behind turns into a wipe.
                     continue
                 meta = self._read_value(key, entry)
-                if meta is None:
+                # A token GitHub last rejected is not offered again until a check of it
+                # succeeds. Its earlier copies stay: it may only have expired.
+                if meta is None or _token_ruled_out(key, meta, self._root):
                     continue
                 gen = _ensure_generation(state, key, meta)
                 digest = str(meta.get("digest") or "")
@@ -1562,6 +1616,8 @@ class SyncEngine:
         # A lost delivery ACK does not end the owner's duty to wipe a copy it
         # sent. Use the same conservative union as member removal, without ever
         # letting a dispatch count as an ACK or bypass the serveability guard.
+        from local_operator.network.credentials.forge.workers import worker_secret_state
+
         wipes: list[dict[str, Any]] = []
         for row in state.open_copies(device_id):
             key = str(row["key"])
@@ -1577,7 +1633,12 @@ class SyncEngine:
                     and copies_by_class(str(entry.kind))
                     and entry.is_holder(device_id)
                     and state.mark_for(key) != MARK_LOCAL_ONLY
-                    and self._read_value(key, entry) is not None
+                    # Settings too damaged to say which secrets are a worker's stop new
+                    # copies (``_read_value`` is empty then), but end none that are out.
+                    and (
+                        worker_secret_state(key, self._root) is None
+                        or self._read_value(key, entry) is not None
+                    )
                 ):
                     continue
             expected = state.prepare_ending(device_id, key)
@@ -1794,9 +1855,15 @@ class SyncEngine:
         except Exception:  # noqa: BLE001 — an unopenable store holds nothing
             return None
         try:
-            return read_copy_value(store, key, entry, root=self._root)
+            meta = read_copy_value(store, key, entry, root=self._root)
         finally:
             _close_quietly(store)
+        # A GitHub token known not to be limited has no copyable value, so it is not
+        # announced and a copy delivered earlier is owed a wipe, exactly as for a key
+        # marked local-only.
+        if meta is not None and _token_ruled_out(key, meta, self._root) == "not_limited":
+            return None
+        return meta
 
     # -- the member side: announce in, apply, ack out ------------------------
 
@@ -2843,6 +2910,25 @@ def _sync_error(code: str, key: str, message: str) -> dict[str, Any]:
     return {"kind": "error", "code": code, "key": key, "message": message}
 
 
+def _holds_allowed_token(broker: Any, key: str, entry: Any, held_digest: str) -> bool:
+    """Whether the member already has exactly this token and nothing rules it out.
+
+    Such an ask is answered ``in_sync`` and moves no value, so GitHub is not asked: an
+    outage there must not make a working copy read as unavailable.
+    """
+    if not held_digest:
+        return False
+    try:
+        meta = read_copy_value(broker._auth_store_instance(), key, entry, root=broker.root)
+    except Exception:  # noqa: BLE001 — unreadable: the ordinary path answers by name
+        return False
+    return (
+        meta is not None
+        and meta.get("digest") == held_digest
+        and not _token_ruled_out(key, meta, broker.root)
+    )
+
+
 def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, Any]:
     """Serve a ``copy`` request (member -> owner). Returns a ``detail`` object.
 
@@ -2937,6 +3023,28 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
                 f"{key!r} is marked local-only on this device, so it never crosses; "
                 "nothing was copied",
             )
+    # THE GITHUB TOKEN'S CHECK, for every copy there is: this handler is the only place
+    # a secret's value leaves for another device, so a row shared before this rule
+    # existed meets it too. Asked HERE because the guard below allows no network I/O;
+    # the value it reads is then compared with the one checked.
+    from local_operator.network.credentials import github as github_mod
+
+    checked_token: bytes | None = None
+    if github_mod.is_token_secret_key(key) and not _holds_allowed_token(
+        broker, key, entry, held_digest
+    ):
+        try:
+            checked_token = github_mod.check_token_copy(
+                key,
+                broker.root,
+                minter=broker._github_minter,  # noqa: SLF001 — one API client
+                check=broker._github_source.confirm,  # noqa: SLF001 — and one check at a time
+            )
+        except github_mod.GithubTokenError as exc:
+            if exc.kind != "absent":  # an absent one is the ``no_value`` answer below
+                return broker._refuse(
+                    link, key, key, by, github_mod.token_refusal_code(exc.kind), str(exc)
+                )
     # Copy is also an owner serve. Keep the current deny check and local
     # extraction under the same bounded consent lock; no rotating OAuth enters
     # this path and no refresh/network I/O belongs inside this guard.
@@ -2961,7 +3069,24 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
                     "no_value",
                     f"this device has no copyable value for {key!r} right now; nothing was copied",
                 )
+            scan = _oauth_scan(meta) if is_secret_key(key) else ""
+            if scan:
+                code, why = github_mod.oauth_copy_refusal(secret_name_from_key(key), scan)
+                return broker._refuse(link, key, key, by, code, why)
             digest = str(meta.get("digest") or "")
+            if (
+                github_mod.is_token_secret_key(key)
+                and _copied_token(meta).strip() != checked_token
+                and not (held_digest and held_digest == digest)
+            ):
+                return broker._refuse(
+                    link,
+                    key,
+                    key,
+                    by,
+                    github_mod.CODE_TOKEN_UNVERIFIED,
+                    f"{key!r} changed while it was being checked; nothing was copied",
+                )
             legacy_equal = False
             if "held_digest" not in frame and held > 0:
                 # A MEMBER BUILD THAT PREDATES THE FIELD (the live cloud-node-1

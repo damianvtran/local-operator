@@ -947,7 +947,15 @@ Credentials are brokered by default, and TWO CLASSES ARE COPIED (the provisionin
 design, `mesh-consent-provisioning.md` §2.1): rows of kind `api-key-static` (a
 provider API key you signed in with) and rows whose key starts `secret:` (kind
 `store-secret`: anything in the `lop secret` store, a `GITHUB_TOKEN` among them —
-except the provider-owned `LOP_PROVIDER_*` rows, which are never offered). What
+except the provider-owned `LOP_PROVIDER_*` rows, which are never offered). The
+GitHub token (`secret:GITHUB_TOKEN`) is copied only when it passes the same
+limited-token check as a lend; any other token there is refused by name, and a copy
+of one delivered earlier is removed at the next sync. A GitHub OAuth token (`gho_`,
+the kind a `gh` login holds) is not copied under any name when it can be read in the
+secret's value or description: as plain text, percent-encoded, behind JSON escapes, or
+in base64 (a `Basic` header or a Docker config, for example). For push and PRs share
+`github` instead; the copy is for an MCP server that declares
+`ref:GITHUB_TOKEN`. What
 arrives is that device's OWN material, and where it rests depends on the class.
 A `store-secret` copy is re-sealed into the device's own encrypted store under its
 own master key: never plaintext, never the owner's key. An `api-key-static` copy is
@@ -1081,37 +1089,50 @@ rotated at the provider; rotating it is the only way to end it.
 
 ### GitHub push and PR-write (the `github` credential)
 
-Push and PR-write through the mesh ride the owner's own GitHub login, brokered
-like any other credential — and like every credential here, the DEVICE is the
-trust unit: while the share stands, **any process or session on the borrowing
-device (same user) can use it**, because there is no per-session secret on a
-node for the design to bound.
+Push and PR-write through the mesh ride a **limited** GitHub credential the owner
+holds, brokered like any other credential — and like every credential here, the
+DEVICE is the trust unit: while the share stands, **any process or session on the
+borrowing device (same user) can use it**, because there is no per-session secret
+on a node for the design to bound.
 
 **The source ladder** (strongest first; checked on the owner for each new
-borrow, so a re-login or token rotation needs no gesture on the node):
+borrow, so a token rotation needs no gesture on the node):
 
 1. **A GitHub App**, if one is configured — the strongest route, and the only
    one GitHub-side narrowing and per-token revocation apply to (setup below).
-2. **A `GITHUB_TOKEN`-class token** in the owner's secret store — the durable
-   route: `lop secret set GITHUB_TOKEN`, then paste a **fine-grained PAT**
-   scoped to the designated repositories with an expiry. It can be revoked at
+2. **A limited token**: a GitHub **fine-grained personal access token** saved in
+   the owner's secret store as `GITHUB_TOKEN`. Create it for just the repositories
+   to lend, with **Contents** and **Pull requests** set to read and write and an
+   expiry (the refusal text and `lop network credentials` print a link with the
+   form filled in), then run `lop secret set GITHUB_TOKEN` on the owner and paste
+   it. To replace one, run `lop secret update GITHUB_TOKEN`. It can be revoked at
    GitHub on its own, without touching anything else.
-3. **The owner's `gh` CLI login** — the zero-setup route: if that device is
-   already signed in with `gh`, there is nothing to configure. The broker asks
-   `gh` itself for its token (the login lives in gh's config file or the OS
-   keychain — wherever that install keeps it); the owner is the trusted side,
-   and the borrowing device never reads it.
 
-The owner's `gh` login read has a dedicated, single-flight worker: unrelated
-provider/MCP work cannot queue ahead of its keychain lookup. The raw login is
-cached **in memory for at most 30 seconds**; repository policy is still read for
-every flight. Ordinary `gh auth login/logout` hosts-file changes invalidate the
-cache on the next owner read, without waiting for the TTL. A keychain-only change is picked up by the next owner read
-after that 30-second bound. Revoke and panic invalidate the source cache; existing
-borrower permission leases are not extended by this cache.
+**The owner's `gh` CLI login is never lent.** It covers the whole account, so a
+device that has only a `gh` login refuses each borrow and names the step above.
+The owner's own use of `gh` on that device does not change. This holds for a
+share that was already in place too: the borrower gets the refusal at its next
+borrow or renewal, and stops using what it held.
 
-The whole source lookup is bounded at 12 seconds, above `gh`'s own 10-second
-subprocess timeout. This is a caller bound, including designation enumeration:
+**The owner checks the token before lending it.** It must have GitHub's
+fine-grained prefix, and GitHub's own answer about it must carry no OAuth scopes.
+A classic token, an OAuth token or any other kind is refused
+(`github_token_not_limited`), and so is one GitHub no longer accepts
+(`github_token_unusable`). If GitHub can't be reached or its answer doesn't settle
+the question, nothing is lent (`github_token_unverified`) and the borrower can try
+again shortly. A confirmed token is remembered in memory for 5 minutes, so a burst
+of borrows makes one check; a changed token is always checked again, and revoke
+and panic forget the confirmation.
+
+**When the token expires.** `lop network credentials` and `lop network ready` show
+which kind is lent and the token's expiry date, on the owner and on the borrower.
+They warn from 14 days before the date, say so once it has passed, and say when a
+token has no expiry date. The owner's date is the one GitHub gave at the last
+check, so a token nobody has borrowed or shared yet reads as not checked.
+
+The source lookup has a dedicated, single-flight worker, so unrelated provider/MCP
+work cannot queue ahead of it. It is bounded at 12 seconds, above the 10-second
+limit of one GitHub call. This is a caller bound, including designation enumeration:
 a slow cold listing may outlast it, but the ONE worker finishes warming the
 existing enumeration cache; callers never spawn replacements or wait indefinitely.
 A GitHub lookup/budget timeout travels as `rate_limited` plus `reason: owner_busy`,
@@ -1120,16 +1141,16 @@ and honest timeout copy, not a claim that too many requests arrived. Other
 families retain their existing codes. GitHub borrowing and explicit `credential
 refresh github` retry **once**, after 250 ms. Ordinary GitHub borrowing allows at
 least 14 seconds per control ask; explicit refresh retains its existing 75-second
-window because App minting is outside the bounded gh lane. An ordinary borrow
+window because App minting is outside the bounded source lane. An ordinary borrow
 may instead use its **still-current permission lease** during proactive refresh;
 an expired lease, answered deny, revoke, panic or forced refresh never gets that
 fallback. This is not a new offline lease or refresh authority.
 
 **Which repositories a share lends for — by default, every one the owner's
-login can push to.** Before a hand-picked list has been lent (or after the
-explicit return to the default below), the owner ENUMERATES: for a token or a
-`gh` login, every repository that login can push to (`GET /user/repos`, owned,
-collaborator and organization-member, keeping push access); for an App, every
+credential can push to.** Before a hand-picked list has been lent (or after the
+explicit return to the default below), the owner ENUMERATES: for a
+token, every repository it can push to (`GET /user/repos`, owned, collaborator and
+organization-member, keeping push access); for an App, every
 repository the installation covers. It is always an explicit list — shown on
 the share receipt, in readiness, and carried on every grant — never "all
 repositories":
@@ -1207,18 +1228,16 @@ and the `credential revoke` receipt says which applies:
   `credential revoke` runs (`DELETE /installation/token`; verified, idempotent).
   Only if no revoke can be delivered (neither device running at window end, or
   the call fails) does it fall back to its own 60-minute ceiling.
-- **`GITHUB_TOKEN`-class token or the `gh` login**: lop did not mint these, so
-  there is no server-side revoke here and no window-end DELETE — a grant
+- **Limited token (`GITHUB_TOKEN`)**: lop did not mint it, so there is no server-side revoke here and no window-end DELETE — a grant
   already lent is dropped by the borrowing device within the grant window, but
   the token itself keeps working at GitHub until it expires or **you revoke it
-  there** (Settings → Developer settings → Personal access tokens; for the gh
-  login, Settings → Applications, or signing out of `gh`).
+  there** (Settings → Developer settings → Personal access tokens). A `gh` login
+  lent by an earlier version is revoked under Settings → Applications.
 
-**Scope, honestly:** only the App route is narrowed at GitHub. For the token
-routes, the borrowing device can use the token against any repository the git
-helper is configured to serve, and nothing else *through lop's own paths* — but
-the token itself is your full login, so **treat a share like a copy of your
-login**.
+**Scope, honestly:** only the App route is narrowed to the lent list at GitHub.
+With a token, the borrowing device can use it only for the repositories you lend
+*through lop's own paths* — but the token itself can do whatever you allowed when
+you created it, so **give it just the repositories you mean to lend**.
 
 **The App route (optional, stronger):**
 
@@ -1237,16 +1256,98 @@ login**.
 5. On the owner: `lop network credential share github --with <device>`. The
    borrower needs nothing else — the next command picks the share up.
 
-### GitLab push and PR-write (not yet brokered)
+### Bot accounts (forge workers)
 
-GitLab's equivalent is designed but not built yet (`glab` gets a sibling
-adapter, a dedicated slice): `GITLAB_TOKEN` or the owner's `glab`-stored
-login as the sources, `GITLAB_TOKEN` plus a **gitlab.com-scoped** helper as the
-delivery, and the same lease/refresh rules. GitLab's token model is closer to
-the App route than GitHub's OAuth token is — a scoped token can be minted for
-the mesh and revoked alone — so the strong path will mint-or-use a dedicated
-token rather than share the primary login. Until then, GitLab push through the
-mesh is unavailable; public clones and everything non-GitLab are unaffected.
+A device can run git and merge requests for another device as a bot account. The bot's
+credential, on GitLab or GitHub, never leaves the device that holds it. Configure each
+bot by hand in that device's `config.yml`; nothing else can write this setting:
+
+```yaml
+values:
+  network:
+    credentials:
+      forge:
+        workers:
+          acme:
+            host: gitlab.example
+            owner: acme            # a GitLab group path or one GitHub organization
+            login: acme-bot
+            bot_id: 1001
+            assignee_id: 2002      # optional
+            secret: ACME_BOT_TOKEN # the name in `lop secret`, never the value
+            # GitHub only, together: app_id and installation_id
+```
+
+Store the credential on the same device with `lop secret set ACME_BOT_TOKEN`. On GitLab it
+is an access token of the bot account with the `api` scope, and the bot needs the Developer
+role in the group. A mistake in any entry stops all workers, and `share` says what to fix.
+The secret a worker names is never copied, offered or shared, not even by an explicit
+`secret:` share. While the worker settings cannot be read, no secret is newly
+shared; copies made before stay.
+
+**Turn it on and off.** Every worker starts off. All of these run on the device that holds
+the credential:
+
+1. On: `lop network credential share forge:acme --with <device>`.
+2. Check, in a new shell of a session on the other device:
+   `forge-agent check acme/app` prints
+   `worker=acme-bot id=1001 repo=acme/app expires=2030-01-31`.
+3. Off: `lop network credential revoke forge:acme --from <device>`. This also ends whatever
+   the bot is doing for that device at that moment.
+4. On again: a plain `share` is refused once access was taken away, so that nothing can
+   quietly undo a revoke. Add `--request-approval` to the same command. It prints two
+   commands: `lop network approvals approve <id>`, which a person answers with the operator
+   key, and the same `share` with `--approval <id>`, which then turns the bot on.
+
+The other device uses the bot only if the lending device may prompt sessions there;
+`lop network credentials` shows a lend from another device as ignored and why when that right
+is missing.
+
+**Where git goes.** On the borrowing device, git reaches a covered owner only through the
+bot, also while the lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
+`git@HOST:OWNER/REPO`. An https address with a user name, or with the host in other
+letters, is refused with the address to use. Not caught, so they use that device's own
+login: ssh with a user other than `git`, ssh with the host in other letters, and an owner
+in unusual mixed case. A Python kernel that is already running learns of a new bot when it
+restarts.
+
+If the lending device's relay is killed outright (SIGKILL), a git command it had started
+runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
+
+**What a session does with it.** Plain `git clone`, `fetch`, `commit` and `push` work in the
+bot's repositories and are done as the bot. `forge-agent --help` lists the rest: `open`,
+`comment`, `reply`, `edit` and `ready` for merge requests, and reading diffs, discussions,
+pipelines and job logs. Merging, approving, closing, deleting branches and starting or
+retrying pipelines are not available to the other device at all. When two devices lend a bot
+for the same repository, name one: `forge-agent comment --device studio ...`, and for `commit`
+and `push` directly after the command, as in `forge-agent push --device studio`. Plain `git`
+does not ask and always uses the same one of them.
+
+**When it refuses.** Every refusal starts with its code in brackets, and nothing was changed
+on the forge unless the text says it may have been. That happens when the answer to a write
+was lost: the text links to the request, and running the same command again first looks for the
+earlier write, so nothing is posted twice.
+
+| Code | Why | What to do |
+| --- | --- | --- |
+| `access_off` | The bot is off for this device. | Turn it on, as above. |
+| `wrong_org` | The repository is outside the bot's `owner`, or it moved. | Use a repository of that owner, or point the remote at the new path. |
+| `mac_only` | Only the device that holds the credential does this. | Ask a session or a person there. |
+| `mac_offline` | That device did not answer. Commits are safe where they are. | Wake it, then run the same command again. A request or comment is not written twice. |
+| `protected_branch` | The branch is protected, or is the default, `main`, `master` or `production`. | Push another branch and open a merge request. |
+| `branches_only` | Something other than a branch was pushed, such as a tag. | Push a branch. Tags are made on the owner device. |
+| `no_delete` | The push would delete a branch. | Delete it on the owner device. |
+| `no_force` | The push would drop commits the branch already has. | Fetch, merge or rebase onto it, and push again. |
+| `author_not_bot` | A new commit has somebody else as author or committer. | `git commit --amend --reset-author`, for each such commit, then push. |
+| `branch_not_ours` | Somebody else made the branch. | Push to a branch of your own, and open the request from it. |
+| `auto_merge_on` | The open request merges by itself, so a change could merge it. | Have a person turn auto-merge off first. |
+| `quick_action` | A line of the text starts like a command, such as `/merge`. | Put a word before the slash. |
+| `not_ours` | The request was not opened by the bot. | Comment on it instead; only its author changes it. |
+| `too_large` | The text, push or answer is over a limit, which the message names. | Send less at once. |
+| `forge_error` | The forge or the owner device failed, or two devices lend a bot for the repository; the message says which. | Follow the message, then run the same command again. |
+
+A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
+objects. A push with a delta chain deeper than 100 objects is refused.
 
 ## What a remote node can and cannot inherit
 

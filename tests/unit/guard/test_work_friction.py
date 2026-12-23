@@ -490,6 +490,31 @@ async def test_eval_verb_mismatch_review_basis_and_fail_closed(tmp_path: Path) -
     assert allowed is not None and not allowed.blocked and allowed.destructive
 
 
+def test_dangerous_delete_block_has_correction_basis_for_false_positive_report() -> None:
+    """A built-in dangerous-delete block can be reported after a direct correction."""
+    tool = SimpleNamespace(name="bash", execute=None)
+    args = {"command": "rm -rf ~/dummy-dir"}
+    builtin_block = SimpleNamespace(
+        blocked=True,
+        destructive=True,
+        rule="dangerous-delete",
+        report_basis="",
+        risk="high",
+    )
+    assert evidence.basis(tool, args, builtin_block) == "correction"
+    # A custom rule merely named dangerous-delete is not the built-in block.
+    custom_block = SimpleNamespace(
+        blocked=True,
+        destructive=True,
+        rule="dangerous-delete",
+        report_basis="rule",
+        risk="rule",
+    )
+    assert evidence.basis(tool, args, custom_block) is None
+    # A background call never captures report evidence.
+    assert evidence.basis(tool, {**args, "background": True}, builtin_block) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("direct", [True, False])
 async def test_real_session(setup: Any, direct: bool) -> None:

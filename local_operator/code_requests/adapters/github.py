@@ -50,6 +50,7 @@ from typing import Any, Mapping
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.code_requests.adapters.base import (
     MAX_PAGES,
     Comment,
@@ -356,7 +357,9 @@ class GitHubAdapter:
         client: httpx.AsyncClient | None = None,
     ) -> FetchOutcome:
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=_TIMEOUT_S, follow_redirects=True)
+        http = client or httpx.AsyncClient(
+            timeout=_TIMEOUT_S, follow_redirects=True, **tls_options()
+        )
         outcome = FetchOutcome()
         base = api_base(ref.host)
         stored = stored or {}
@@ -412,7 +415,9 @@ class GitHubAdapter:
         """
         url = f"{api_base(ref.host)}/repos/{ref.project}/pulls/{ref.number}"
         own_client = client is None
-        http = client or httpx.AsyncClient(timeout=_TIMEOUT_S, follow_redirects=True)
+        http = client or httpx.AsyncClient(
+            timeout=_TIMEOUT_S, follow_redirects=True, **tls_options()
+        )
         try:
             response = await self._get(http, url, token, None)
             if response.status_code == 200:
