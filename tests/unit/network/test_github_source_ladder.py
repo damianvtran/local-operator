@@ -27,6 +27,7 @@ import pytest
 import yaml
 
 from local_operator.network.credentials import github as github_mod
+from local_operator.network.credentials import github_source
 from local_operator.network.credentials import owner as owner_mod
 from local_operator.network.credentials import placement as placement_mod
 from local_operator.paths import CONFIG_DIR_ENV
@@ -603,7 +604,9 @@ def test_a_check_github_does_not_settle_is_refused(
     with caplog.at_level("DEBUG"), _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
         detail = _ask(rig)
         assert detail["code"] == code, detail
-        # Nothing about a failure is remembered as an answer: the next ask checks again.
+        # The failure answers for a few seconds; the next ask after that is a real one.
+        source = rig.broker._github_source  # noqa: SLF001
+        source._clock = lambda: time.monotonic() + github_source.CHECK_RETRY_S  # noqa: SLF001
         github_api.user_status, github_api.user_body = 200, {"login": "octo"}
         assert _ask(rig)["kind"] == "grant"
     assert PAT not in json.dumps(detail) and PAT not in caplog.text

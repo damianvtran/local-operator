@@ -131,10 +131,15 @@ def _retire_code(verdict: str) -> str:
     return verdict
 
 
+#: ``github.CODE_TOKEN_UNVERIFIED``, spelled here to keep that import lazy.
+_UNVERIFIED = "github_token_unverified"
+
 #: Outcomes that are not an owner answer about permission either, so they neither
-#: serve nor drop a held grant: a local broker fault, a busy owner, a quota rest.
+#: serve nor drop a held grant: a local broker fault, a busy owner, a quota rest, and a
+#: GitHub token check that did not finish. That last one refuses the ask it answers; the
+#: leases GitHub already confirmed run to their own end and are not extended by it.
 _TRANSIENT_REFUSALS: frozenset[str] = frozenset(
-    {"internal", "rate_limited", "owner_busy", "quota_blocked", "unsupported"}
+    {"internal", "rate_limited", "owner_busy", "quota_blocked", "unsupported", _UNVERIFIED}
 )
 
 #: The report kinds that ask the owner for a forced refresh (``owner.py``'s
@@ -804,6 +809,8 @@ class MeshCredentialClient:
                 current = time.time() if now is None else now
                 elapsed_ms = int(max(0.0, current - stamp) * 1000.0)
                 ttl = max(0, owner_ms - elapsed_ms)
+        if status == "rate_limited" and row.get("reason") == _UNVERIFIED:
+            status = _UNVERIFIED
         return BrokerError(
             code=status,
             key=key,
@@ -841,10 +848,13 @@ class MeshCredentialClient:
         # A new relay and an older session can share this document. Preserve
         # the old transient status on DISK as well as on the wire; otherwise the
         # older process could still interpret a normalized code as a new fence.
+        # An unfinished token check is recorded the same way: under its own code the
+        # document would read it as a withdrawal and fence every session's lease.
+        transient = error.code in ("owner_busy", _UNVERIFIED)
         self.state.observe(
             key,
-            "rate_limited" if error.code == "owner_busy" else error.code,
-            reason="owner_busy" if error.code == "owner_busy" else "",
+            "rate_limited" if transient else error.code,
+            reason=error.code if transient else "",
             owner_device=error.owner_device or self.owner_of(key),
             retry_after_ms=ttl,
             # WHAT THE OWNER SAID, IF ANYTHING (review round 2, M2): ``ttl`` above
@@ -1050,7 +1060,7 @@ class MeshCredentialClient:
         if not (
             is_github_key(key)
             and isinstance(outcome, BrokerError)
-            and outcome.code in _BUSY_REFUSALS
+            and (outcome.code in _BUSY_REFUSALS or outcome.code == _UNVERIFIED)
         ):
             return outcome
         # ``rate_limited`` reaches here too (the owner relay's slot-full refusal is a

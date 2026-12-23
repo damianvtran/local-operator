@@ -3005,7 +3005,10 @@ def owner_copy(broker: Any, link: Any, frame: Mapping[str, Any]) -> dict[str, An
     ):
         try:
             checked_token = github_mod.check_token_copy(
-                key, broker.root, minter=broker._github_minter  # noqa: SLF001 — one API client
+                key,
+                broker.root,
+                minter=broker._github_minter,  # noqa: SLF001 — one API client
+                check=broker._github_source.confirm,  # noqa: SLF001 — and one check at a time
             )
         except github_mod.GithubTokenError as exc:
             if exc.kind != "absent":  # an absent one is the ``no_value`` answer below

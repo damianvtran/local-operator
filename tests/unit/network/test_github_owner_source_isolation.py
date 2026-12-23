@@ -795,3 +795,113 @@ def test_missing_designation_is_an_explicit_refusal_not_an_assertion(
         )
         assert isinstance(result, BrokerError) and result.code == "internal"
         assert "scope could not be verified" in result.message
+
+
+def test_a_failed_check_answers_the_retries_that_follow_it(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.network.credentials import github_source
+
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
+        clock = [100.0]
+        rig.broker._github_source._clock = lambda: clock[0]
+        github_api.user_status = 503
+        for n in range(4):
+            detail = _ask(rig, for_session=f"synthetic-{n}")
+            assert detail["code"] == github_mod.CODE_TOKEN_UNVERIFIED
+        assert len(github_api.user_requests) == 1
+        github_api.user_status = 200
+        clock[0] += github_source.CHECK_RETRY_S
+        assert _ask(rig)["kind"] == "grant"
+        assert len(github_api.user_requests) == 2
+
+
+def test_a_slow_check_is_shared_bounded_and_its_late_answer_used(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three borrows and a copy of the same token: one call, and none waits it out."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from local_operator.network.credentials import github_source
+
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
+        source, minter = rig.broker._github_source, rig.broker._github_minter
+        release = threading.Event()
+        asked = []
+        real = minter.authenticated_user
+
+        def slow(token: str) -> Any:
+            asked.append(1)
+            assert release.wait(5)
+            return real(token)
+
+        def copy() -> str:
+            with pytest.raises(github_mod.GithubTokenError) as refused:
+                github_mod.check_token_copy(
+                    "secret:GITHUB_TOKEN", env.root, minter=minter, check=source.confirm
+                )
+            return refused.value.kind
+
+        monkeypatch.setattr(minter, "authenticated_user", slow)
+        monkeypatch.setattr(github_source, "CHECK_TIMEOUT_S", 0.4)
+        began = time.monotonic()
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                asks = [pool.submit(_ask, rig, for_session=f"synthetic-{i}") for i in range(3)]
+                copied = pool.submit(copy)
+                codes = {ask.result(3)["code"] for ask in asks}
+                assert codes == {github_mod.CODE_TOKEN_UNVERIFIED}
+                assert copied.result(3) == "unverified"
+            assert _ask(rig)["code"] == github_mod.CODE_TOKEN_UNVERIFIED
+            assert time.monotonic() - began < 2, "a caller waited for the whole slow call"
+            assert len(asked) == 1
+        finally:
+            release.set()
+            source._check_thread.join(3)
+        assert _ask(rig)["kind"] == "grant"
+        assert len(asked) == 1, "GitHub's late answer was thrown away"
+
+
+def test_an_unfinished_check_refuses_the_ask_and_leaves_confirmed_leases_alone(
+    borrower: Any, github_api: Any
+) -> None:
+    """GitHub is down: nothing new is lent, nothing lent is cut short or extended."""
+    import time
+
+    from local_operator.network.credentials.types import BrokerError, Grant
+
+    b = borrower
+    source = b.rig.broker._github_source
+
+    def borrow(session: str) -> Any:
+        return b.client.request_grant_sync("github", session_id=session)
+
+    leases = {name: borrow(name) for name in ("one", "two", "three")}
+    assert all(isinstance(lease, Grant) for lease in leases.values())
+    # "one" is close to its end, so its next ask goes to the owner.
+    leases["one"].grant_expires_at_ms = int(time.time() * 1000) + 5_000
+    ends = {n: (g.grant_expires_at_ms, g.hold_until_ms) for n, g in leases.items()}
+
+    source.invalidate()  # the remembered yes has passed; GitHub must be asked again
+    github_api.user_status = 503
+    refused = borrow("new")
+    assert isinstance(refused, BrokerError) and refused.code == github_mod.CODE_TOKEN_UNVERIFIED
+    assert b.client.grants.peek("github", "new") is None
+    asks = len(b.calls)
+    for name, lease in leases.items():
+        assert borrow(name) is lease, name
+        assert (lease.grant_expires_at_ms, lease.hold_until_ms) == ends[name]
+    assert len(b.calls) == asks + 1, "only the lease near its end asked the owner"
+
+    # At its own end it stops, although its offline hold has hours left.
+    leases["one"].grant_expires_at_ms = int(time.time() * 1000) - 1
+    ended = borrow("one")
+    assert isinstance(ended, BrokerError) and ended.code == github_mod.CODE_TOKEN_UNVERIFIED
+    assert borrow("two") is leases["two"]
+
+    # A definite answer ends all of them.
+    source.invalidate()
+    github_api.user_status = 401
+    assert borrow("new").code == github_mod.CODE_TOKEN_UNUSABLE
+    assert all(b.client.grants.peek("github", name) is None for name in leases)

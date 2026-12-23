@@ -25,6 +25,7 @@ process, two roots).
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import time
@@ -758,8 +759,13 @@ def _owner_acked(mesh: Any, key: str, name: str) -> bool:
     return bool(meta) and ack.get("digest") == meta["digest"] and _member_has(mesh.b.root, name)
 
 
-def test_the_check_per_reconcile_pass_and_per_value(token_mesh: Any) -> None:
+def test_the_check_per_reconcile_pass_and_per_value(
+    token_mesh: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Over the real relay: one GitHub request per NEW value, none per pass."""
+    from local_operator.network.credentials import github_source
+
+    monkeypatch.setattr(github_source, "CHECK_RETRY_S", 0.3)
     mesh = token_mesh
     key, name = "secret:GITHUB_TOKEN", "GITHUB_TOKEN"
     mesh.store_a.set(name, _LIMITED, description="")
@@ -773,6 +779,7 @@ def test_the_check_per_reconcile_pass_and_per_value(token_mesh: Any) -> None:
     assert not _member_has(mesh.b.root, name)
 
     mesh.api.user_status = 200
+    time.sleep(github_source.CHECK_RETRY_S)  # a failed answer is repeated for this long
     _tick(mesh)
     assert net_fixtures.wait_for(lambda: _owner_acked(mesh, key, name))
     settled = len(mesh.api.user_requests)
@@ -796,7 +803,45 @@ def test_the_check_per_reconcile_pass_and_per_value(token_mesh: Any) -> None:
     assert mesh.api.user_requests[settled:] == [newer.decode()]
 
 
-@pytest.mark.parametrize("value", [b"gho_madeup", b"Bearer gho_madeup"], ids=["plain", "header"])
+#: Made up; only the prefix matters.
+_OAUTH = "gho_" + "madeup"
+_WRAPPED = {
+    name: text.encode()
+    for name, text in {
+        "plain": _OAUTH,
+        "header": f"Bearer {_OAUTH}",
+        "name-value": f"SETTING={_OAUTH}",
+        "url": f"https://git.test/r?q={_OAUTH}",
+        "url-encoded": f"https://git.test/r?q=x%3A{_OAUTH}",
+        "url-encoded-twice": f"next=x%253A{_OAUTH}",
+        "json": json.dumps({"value": _OAUTH}),
+        "json-escape": json.dumps(f"first line\n{_OAUTH}"),
+        "basic": "Basic " + base64.b64encode(f"user:{_OAUTH}".encode()).decode(),
+    }.items()
+}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"xgho_madeup",
+        b"my_gho_madeup",
+        b"%78gho_madeup",
+        b"gho_",
+        b"gho-madeup",
+        b"ghp_madeup",
+        b"github_pat_madeup",
+        base64.b64encode(bytes(range(256)) * 8),
+        b"",
+    ],
+)
+def test_a_value_without_an_oauth_token_is_not_taken_for_one(value: bytes) -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    assert not github_mod.carries_oauth_token(value)
+
+
+@pytest.mark.parametrize("value", _WRAPPED.values(), ids=_WRAPPED)
 def test_a_gh_login_token_is_not_copied_under_another_name(
     token_mesh: Any, value: bytes, capsys: pytest.CaptureFixture[str]
 ) -> None:

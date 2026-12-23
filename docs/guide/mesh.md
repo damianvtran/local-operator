@@ -176,7 +176,9 @@ lent `GITHUB_TOKEN` for up to 24 hours after its last grant (a GitHub
 App token for at most an hour), and a copy of the token taken off it works until
 the token itself is revoked. For a lost node, **revoke the token at GitHub**:
 Settings → Developer settings → Personal access tokens. A device's `gh` login is
-never lent; a borrow there needs a GitHub App or a limited (fine-grained) token.
+never lent; a borrow there needs a GitHub App or a limited (fine-grained) token. If an
+earlier version lent one, revoke it under Settings → Applications → Authorized OAuth
+Apps → GitHub CLI → Revoke (`gh auth logout` only forgets the token locally).
 
 **The desktop app has its own view of it.**
 [`local-operator-ui`](https://github.com/damianvtran/local-operator-ui) mounts a

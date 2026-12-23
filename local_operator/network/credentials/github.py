@@ -125,6 +125,7 @@ reach the wire.
 
 from __future__ import annotations
 
+import binascii
 import contextlib
 import dataclasses
 import datetime
@@ -1556,9 +1557,17 @@ def check_limited_token(token: str, *, minter: "GithubMinter | None" = None) -> 
 
 
 def check_stored_token(
-    root: Path | None, token: str, *, hint: str, minter: "GithubMinter | None" = None
+    root: Path | None,
+    token: str,
+    *,
+    hint: str,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
 ) -> str:
     """:func:`check_limited_token` for the stored token, recording what it said.
+
+    ``check`` replaces that call: the relay passes ``GithubSource.confirm``, which is
+    the same check with a time limit and shared between concurrent callers.
 
     ``hint`` must be read BEFORE the token: if the secret is replaced in between,
     the record then names the old row and matches nothing, instead of describing
@@ -1566,7 +1575,7 @@ def check_stored_token(
     nothing, because it learned nothing.
     """
     try:
-        expires = check_limited_token(token, minter=minter)
+        expires = (check or check_limited_token)(token, minter=minter)
     except GithubTokenError as exc:
         if exc.kind != "unverified":
             # A token GitHub stopped accepting usually expired: keep the date the
@@ -1579,12 +1588,20 @@ def check_stored_token(
 
 
 def lendable_token(
-    root: Path | None = None, *, minter: "GithubMinter | None" = None
+    root: Path | None = None,
+    *,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
 ) -> tuple[str, str]:
     """``(token, expires)`` for the stored token once GitHub confirms it. Blocking."""
     hint = source_hint(SOURCE_TOKEN, root)
     token = read_token_secret(root)
-    return token, check_stored_token(root, token, hint=hint, minter=minter)
+    return token, check_stored_token(root, token, hint=hint, minter=minter, check=check)
+
+
+def token_error(kind: str) -> GithubTokenError:
+    """The refusal :func:`check_limited_token` raises for ``kind``."""
+    return GithubTokenError(kind, _token_reason(kind))
 
 
 def token_refusal_code(kind: str) -> str:
@@ -1621,14 +1638,47 @@ def is_token_secret_key(key: str) -> bool:
 
 
 def carries_oauth_token(value: bytes) -> bool:
-    """Whether a stored value is, or ends in, a GitHub OAuth token (``gho_``).
+    """Whether a GitHub OAuth token (``gho_``) is anywhere inside a stored value.
 
     That is the kind a ``gh`` login holds. Nothing here ever stores one, but a person can
     paste one under any name and a mirrored MCP server can then declare ``ref:<that
-    name>``, so the copy route looks at the value and not only at the row's name. After a
-    space too: an MCP header secret is stored with its scheme (``Bearer ...``).
+    name>``, so the copy route looks at the value and not only at the row's name. Such a
+    value is often a header, a URL or JSON, so the wrappers those use are undone first:
+    percent-encoding, and the base64 of a ``Basic`` header.
     """
-    return re.search(rb"(?:^|\s)gho_[A-Za-z0-9]", value) is not None
+    from urllib.parse import unquote_to_bytes
+
+    for _ in range(3):  # a URL inside a URL is encoded twice
+        if _OAUTH_TOKEN.search(value) or _OAUTH_TOKEN.search(_base64_text(value)):
+            return True
+        decoded = unquote_to_bytes(value)
+        if decoded == value:
+            break
+        value = decoded
+    return False
+
+
+#: Not inside a longer word (``xgho_...``), except after a JSON escape: in ``\ngho_...``
+#: the letter before the token belongs to the escape.
+_OAUTH_TOKEN = re.compile(rb"(?:(?<![A-Za-z0-9_])|(?<=\\[bfnrt]))gho_[A-Za-z0-9]")
+_BASE64_RUN = re.compile(rb"[A-Za-z0-9+/_-]{12,}")
+
+
+def _base64_text(value: bytes) -> bytes:
+    """Every base64 run in ``value`` decoded, NUL-separated.
+
+    From each of the four alignments, because a run can start with characters that
+    belong to what surrounds it (a URL path).
+    """
+    out: list[bytes] = []
+    for run in _BASE64_RUN.findall(value):
+        run = run.replace(b"-", b"+").replace(b"_", b"/")
+        for start in range(4):
+            part = run[start:]
+            out.append(binascii.a2b_base64(part[: len(part) - len(part) % 4]))
+            if len(part) % 4 > 1:  # the unpadded tail
+                out[-1] += binascii.a2b_base64(part[-(len(part) % 4) :] + b"==")
+    return b"\0".join(out)
 
 
 def _is_canonical_token_key(key: str) -> bool:
@@ -1652,7 +1702,11 @@ def copy_ruled_out(key: str, token: bytes, root: Path | None = None) -> str:
 
 
 def check_token_copy(
-    key: str, root: Path | None = None, *, minter: "GithubMinter | None" = None
+    key: str,
+    root: Path | None = None,
+    *,
+    minter: "GithubMinter | None" = None,
+    check: Callable[..., str] | None = None,
 ) -> bytes:
     """The token under ``key`` once GitHub confirms it is limited. Blocking.
 
@@ -1662,9 +1716,9 @@ def check_token_copy(
     from local_operator.network.credentials.types import secret_name_from_key
 
     if _is_canonical_token_key(key):
-        return lendable_token(root, minter=minter)[0].encode()
+        return lendable_token(root, minter=minter, check=check)[0].encode()
     token = read_token_secret(root, name=secret_name_from_key(key))
-    check_limited_token(token, minter=minter)
+    (check or check_limited_token)(token, minter=minter)
     return token.encode()
 
 

@@ -250,6 +250,60 @@ def test_a_share_reaches_the_borrower_and_a_borrow_is_served_over_the_link(
     assert all(link.stray_replies == 0 for link in mesh.b.links.values())
 
 
+def test_four_waiting_github_borrows_do_not_fail_a_model_borrow(
+    mesh: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub does not answer, and every slow-op worker of the owner is waiting for it."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.secrets import access
+
+    access.open_store(mesh.a.root, create=True).set("GITHUB_TOKEN", b"github_pat_made-up")
+    release = threading.Event()
+    asked = []
+
+    def silent(_self: Any, _token: str) -> Any:
+        asked.append(1)
+        release.wait(20)
+        raise github_mod.GithubApiError("offline", "synthetic")
+
+    monkeypatch.setattr(github_mod.GithubMinter, "authenticated_user", silent)
+    _share(mesh)
+    assert _pulled_or_held(mesh, STUB_PROVIDER)
+    for root in (mesh.a.root, mesh.b.root):
+        document = placement_mod.PlacementDocument.load(
+            mesh.network_id, root, self_device=mesh.owner
+        )
+        document.declare(
+            github_mod.GITHUB_KEY,
+            owner_device=mesh.owner,
+            owner_device_name="owner",
+            kind=github_mod.GITHUB_KIND,
+            by=mesh.owner,
+        )
+        document.grant(github_mod.GITHUB_KEY, mesh.borrower, scope="device", by=mesh.owner)
+        document.save()
+    client = _borrower_client(mesh)
+    try:
+        with ThreadPoolExecutor(max_workers=relay.SLOW_OP_WORKERS) as pool:
+            waiting = [
+                pool.submit(client.request_grant_sync, "github", session_id=f"gh-{n}")
+                for n in range(relay.SLOW_OP_WORKERS)
+            ]
+            assert net_fixtures.wait_for(lambda: bool(asked))
+            time.sleep(0.3)  # the other three reach the owner and join the same check
+            assert not any(ask.done() for ask in waiting)
+            grant = client.request_grant_sync(STUB_PROVIDER, session_id="model")
+            assert isinstance(grant, Grant), grant
+            refusals = [ask.result(15) for ask in waiting]
+        assert {r.code for r in refusals} == {github_mod.CODE_TOKEN_UNVERIFIED}, refusals
+        assert len(asked) == 1
+    finally:
+        release.set()
+
+
 def test_a_frame_that_cannot_be_answered_costs_the_owner_nothing(mesh: Any) -> None:
     """The ORDERING half of Q2: a request whose reply cannot be matched is refused FIRST.
 
