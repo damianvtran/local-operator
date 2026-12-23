@@ -3715,8 +3715,17 @@ def _generation_env(generation: Path) -> dict[str, str]:
     built with ``bin`` would have been one whose scripts every reader looked for
     in ``Scripts`` and found nothing — the silent half-layout this module's own
     ``_console_script_names`` comment calls the failure nobody reproduces.
+
+    ``UV_COMPILE_BYTECODE`` MAKES A GENERATION SHIP ITS BYTECODE. uv leaves it
+    out by default, so the first sessions on every new build each compiled the
+    whole import graph themselves, all at once, because a release is exactly
+    when the fleet restarts. That is not only CPU: a runtime that compiled its
+    own imports published at 364 MB against 266 MB for one that read a ``.pyc``,
+    and the difference is never handed back. An explicit value in the
+    environment still wins.
     """
     return {
+        "UV_COMPILE_BYTECODE": "1",
         **os.environ,
         "UV_TOOL_DIR": str(generation / "tools"),
         "UV_TOOL_BIN_DIR": str(generation / _interpreter_dir()),

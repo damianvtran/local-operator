@@ -404,31 +404,51 @@ def request_fingerprint(request: Any) -> tuple[str, int]:
     messages = getattr(request, "messages", None) or []
     tools = getattr(request, "tools", None) or []
 
-    canonical = {
-        # Bumped only if the canonical form itself changes meaning; a reader
-        # comparing two digests across versions must then know they differ.
-        "v": _PROMPT_FINGERPRINT_VERSION,
-        # No ``provider`` / ``model_id`` here, deliberately (R1-2): the route
-        # is not part of WHICH context this is, and the row stores it already.
-        "system_blocks": [block if isinstance(block, str) else str(block) for block in blocks],
-        "messages": [_fingerprint_message(message) for message in messages],
-        "tools": [
-            [
-                getattr(tool, "name", "") or "",
-                getattr(tool, "description", "") or "",
-                getattr(tool, "parameters", None) or {},
-            ]
-            for tool in tools
-        ],
-    }
-    try:
-        blob = json.dumps(
-            canonical,
+    def encode(value: Any) -> bytes:
+        return json.dumps(
+            value,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
             default=_non_json_placeholder,
+        ).encode("utf-8")
+
+    # HASHED PIECE BY PIECE, NEVER AS ONE STRING. The digest is of the canonical
+    # object ``{"messages", "system_blocks", "tools", "v"}`` in its sorted-key
+    # compact JSON form. Building that document first held the whole context
+    # several times over on EVERY model call (the string, up to 4 bytes per
+    # character once one emoji is in it, plus its UTF-8 copy), and freed blocks
+    # that size stay in the process's footprint. Each message is serialised,
+    # hashed and dropped instead; the bytes fed to the digest are the same, so
+    # stored ``prompt_hash`` values stay comparable.
+    #
+    # ``v`` is bumped only if the canonical form itself changes meaning; a reader
+    # comparing two digests across versions must then know they differ. There is
+    # no ``provider`` / ``model_id`` here, deliberately (R1-2): the route is not
+    # part of WHICH context this is, and the row stores it already.
+    digest = hashlib.sha256()
+    try:
+        digest.update(b'{"messages":[')
+        for index, message in enumerate(messages):
+            if index:
+                digest.update(b",")
+            digest.update(encode(_fingerprint_message(message)))
+        digest.update(b'],"system_blocks":')
+        digest.update(encode([b if isinstance(b, str) else str(b) for b in blocks]))
+        digest.update(b',"tools":')
+        digest.update(
+            encode(
+                [
+                    [
+                        getattr(tool, "name", "") or "",
+                        getattr(tool, "description", "") or "",
+                        getattr(tool, "parameters", None) or {},
+                    ]
+                    for tool in tools
+                ]
+            )
         )
+        digest.update(b',"v":' + encode(_PROMPT_FINGERPRINT_VERSION) + b"}")
     except (TypeError, ValueError):
         # Unreachable with the type-name fallback above, but a diagnostic must
         # not be the thing that breaks a turn: an unhashable request records no
@@ -438,10 +458,7 @@ def request_fingerprint(request: Any) -> tuple[str, int]:
         # R1-6); it is ``debug`` because the contract is best-effort, not lossless.
         logger.debug("analytics: request fingerprint failed", exc_info=True)
         return "", len(blocks) + len(messages)
-    return (
-        hashlib.sha256(blob.encode("utf-8")).hexdigest(),
-        len(blocks) + len(messages),
-    )
+    return digest.hexdigest(), len(blocks) + len(messages)
 
 
 class PrefixSections(NamedTuple):

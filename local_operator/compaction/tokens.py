@@ -486,6 +486,25 @@ def _spawn_loader(epoch: int) -> bool:
     return True
 
 
+def _release_rank_table(encoding: object | None) -> None:
+    """Drop the Python copy of the BPE ranks once the encoder is built.
+
+    ``tiktoken.Encoding`` copies ``mergeable_ranks`` into its Rust core and then
+    keeps the source dict too: 100,256 ``bytes`` -> ``int`` pairs, about 12 MB in
+    EVERY session process (twice that for an o200k model). Counting only calls
+    the core. The dict's remaining readers are ``tiktoken._educational`` and the
+    pickling of an UNREGISTERED encoding; the harness does neither.
+
+    A private attribute, so its absence in another tiktoken release simply means
+    there is nothing to drop.
+    """
+    if getattr(encoding, "_mergeable_ranks", None):
+        try:
+            setattr(encoding, "_mergeable_ranks", {})
+        except AttributeError:
+            logger.debug("tokenizer rank table could not be released", exc_info=True)
+
+
 def _load_encoding(epoch: int) -> object | None:
     """One load attempt; the caller must own the claim for ``epoch``.
 
@@ -501,6 +520,7 @@ def _load_encoding(epoch: int) -> object | None:
             import tiktoken
 
             encoding: object | None = tiktoken.get_encoding("cl100k_base")
+            _release_rank_table(encoding)
         except Exception as exc:  # noqa: BLE001 - degrade, never raise
             announced = False
             delay = 0.0
@@ -828,6 +848,7 @@ def _get_model_encoding(model: str) -> object | None:
             encoding = tiktoken.encoding_for_model(model)
         except Exception:  # noqa: BLE001 - unknown model name, not a failure
             encoding = tiktoken.get_encoding("cl100k_base")
+        _release_rank_table(encoding)
     except Exception:  # noqa: BLE001 - degrade, never raise
         # May be None while the tokenizer is in cooldown; that is a transient
         # answer, not a property of the model, so it is not cached.
