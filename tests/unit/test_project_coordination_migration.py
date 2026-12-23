@@ -357,3 +357,26 @@ def test_the_startup_gate_is_not_fooled_by_a_later_duplicate_schema_key(
     (tmp_path / "projects").mkdir(parents=True)
     (tmp_path / "projects" / "0a0000000001.json").write_text('{"schema": 2, ' + json.dumps(row)[1:])
     assert rekind_due(tmp_path) is True
+
+
+def test_the_startup_gate_sees_a_repeated_schema_key_across_the_head_boundary(
+    tmp_path: Path,
+) -> None:
+    """The repeated key's token may straddle the 128-byte head boundary: the
+    first read stops mid-token, so the scan of the rest must carry an overlap.
+    """
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    row = _row("0a0000000001", "dup", sessions=[COS, WORKER], schema=1)
+    body = {k: v for k, v in row.items() if k != "schema"}
+    prefix = '{"schema": 2, "name": "'
+    tail = '", "schema": 1, ' + json.dumps(body)[1:]
+    pad = 124 - len(prefix) - 3  # the repeated key's token starts at byte 124
+    text = prefix + "x" * pad + tail
+    repeated_at = text.index('"schema"', len(prefix) - 1)
+    assert repeated_at < 128 < repeated_at + len('"schema"')
+    (tmp_path / "projects").mkdir(parents=True)
+    (tmp_path / "projects" / "0a0000000001.json").write_text(text)
+    assert rekind_due(tmp_path) is True
