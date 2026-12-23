@@ -413,6 +413,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(``<config>/guard/``: the consent queue and report drafts), per install, and "
         "must never travel with a session.",
     ),
+    "local_operator/tools/eval.py": (
+        1,
+        "``READONLY_EVAL_TOOL_NAME`` ('eval') identifies the registered read-only eval "
+        "tool, not a session-directory entry. Read-only kernels never write restart "
+        "markers into ``session_dir``; the normal eval kernel's ``KERNEL_MARKER_NAME`` "
+        "('eval-kernel.json') is already classified in ``sync.COPY_SET_NAMES``.",
+    ),
     "local_operator/session/temporary.py": (
         3,
         "``TOMBSTONES_NAME`` ('.temporary-tombstones.json'), ``STATE_NAME`` "
@@ -434,6 +441,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         1,
         "``SUBMIT_VERDICT_TOOL_NAME`` ('submit_verdict') is a registered host tool "
         "identifier for the Critic v5 completion verifier, not a file or "
+        "session-directory entry.",
+    ),
+    "local_operator/harness/contract_verifier.py": (
+        2,
+        "``BROWSER_INSPECT_TOOL_NAME`` ('browser_inspect') is a registered host tool "
+        "identifier and ``CONTRACT_DIR_PREFIX`` ('lop-verify-') is the prefix of ephemeral "
+        "OS temp directories created outside ``cwd`` and ``session_dir``, never a "
         "session-directory entry.",
     ),
     "local_operator/harness/finisher.py": (

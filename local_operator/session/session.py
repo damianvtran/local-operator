@@ -739,10 +739,10 @@ def _needs_visual_audit(
 
 
 #: Step 2.25 deterministic artifact integrity gate bounds & request cap.
-# Tightened from 16 -> 10 in Gen 20B (adaptive up to 14 on large multi-slide
-# template wipes via ``compute_step225_repair_budget``, with +2 save-commit
-# grace on commit cliffs; uncapped interactive runs remain unenforced via #5622).
-ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 10
+# Restored to 12 in Gen 21B (adaptive up to 16 on large multi-slide template
+# wipes via ``compute_step225_repair_budget``, with +2 save-commit grace on
+# commit cliffs; uncapped interactive runs remain unenforced via #5622).
+ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS = 12
 #: Completion-gate scopes eligible for the bounded one-time +2 save-commit grace
 #: when an enforced budget hits 0 remaining tool requests right after a failed
 #: tool batch while a newer repaired deliverable sits in scratchpad.
@@ -751,6 +751,8 @@ _SAVE_COMMIT_GRACE_SCOPES: frozenset[str] = frozenset(
         "artifact-integrity-gate",
         "visual-inspection-gate",
         "post-mutation-verify-gate",
+        "contract-verify-repair",
+        "contract-verify-recheck",
         "skipped-verification-gate",
     }
 )
@@ -1170,6 +1172,7 @@ def _run_step225_checks_sync(
     final_text: str = "",
     pre_mutation_backups: Mapping[str, Any] | None = None,
     scratchpad_dir: str | None = None,
+    has_guardrail_block: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1320,6 +1323,9 @@ def _run_step225_checks_sync(
                 scratch_targets,
                 turn_start_ns=turn_start_ns,
                 final_text=final_text,
+                baseline_stats=baseline_stats,
+                cwd=cwd,
+                has_guardrail_block=has_guardrail_block,
             )
             for finding in uncommitted_findings:
                 if getattr(finding, "blocking", False):
@@ -6515,6 +6521,30 @@ class Session:
         self._evidence_audit_cache_read_share: float | None = None
         self._evidence_audit_cost_usd: float = 0.0
         self._evidence_audit_nudge_sent: bool = False
+        self._contract_verifier_ran: bool = False
+        self._contract_verifier_verdict: str | None = None
+        self._contract_verifier_outcome: str | None = None
+        self._contract_verifier_defect_count: int = 0
+        self._contract_verifier_requests: int = 0
+        self._contract_verifier_cost_usd: float = 0.0
+        self._contract_verifier_sandbox_mode: str | None = None
+        self._contract_verifier_script_written: bool = False
+        self._visual_inspector_ran: bool = False
+        self._visual_inspector_verdict: str | None = None
+        self._visual_inspector_outcome: str | None = None
+        self._visual_inspector_defect_count: int = 0
+        self._visual_inspector_crops_attached: int = 0
+        self._visual_inspector_requests: int = 0
+        self._visual_inspector_cost_usd: float = 0.0
+        self._contract_repair_triggered: bool = False
+        self._contract_repair_completed_requests: int = 0
+        self._contract_repair_budget_hit: bool = False
+        self._contract_recheck_budget_hit: bool = False
+        self._contract_repair_edited: bool = False
+        self._deterministic_recheck_ran: bool = False
+        self._deterministic_recheck_passed: bool | None = None
+        self._deterministic_recheck_followup_triggered: bool = False
+        self._deterministic_recheck_followup_completed_requests: int = 0
         self._skipped_verification_triggered: bool = False
         self._skipped_verification_snippets: list[str] = []
         self._skipped_verification_completed_requests: int = 0
@@ -8178,6 +8208,25 @@ class Session:
         self._turn_post_mutation_verify_start_step_seq: int = 0
         self._turn_post_mutation_verify_nudge_sent: bool = False
         self._turn_post_mutation_verify_targets: tuple[str, ...] = ()
+        self._turn_contract_verify_attempted: bool = False
+        self._turn_contract_verify_triggered: bool = False
+        self._turn_in_contract_verify_repair: bool = False
+        self._turn_in_contract_verify_recheck: bool = False
+        self._turn_contract_verify_recheck_attempted: bool = False
+        self._turn_contract_repair_budget_hit: bool = False
+        self._turn_contract_recheck_budget_hit: bool = False
+        self._turn_contract_verify_budget: Any = None
+        self._turn_contract_verify_uninstall: Callable[[], None] | None = None
+        self._turn_contract_verify_repair_requests: int = 0
+        self._turn_contract_verify_recheck_requests: int = 0
+        self._turn_contract_verify_dir: Path | None = None
+        self._turn_contract_verify_h1_dir: Path | None = None
+        self._turn_contract_verify_script_path: Path | None = None
+        self._turn_contract_verify_h1_had_fail: bool = False
+        self._turn_contract_verify_repair_start_file_mutations: int = 0
+        self._turn_contract_verify_repair_start_gui_mutations: int = 0
+        self._turn_contract_verify_repair_start_step_seq: int = 0
+        self._turn_contract_verify_repair_start_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
         self._turn_skipped_verification_budget: Any = None
@@ -22873,6 +22922,26 @@ class Session:
             active_post_mutation_verify_requests = max(
                 active_pmv_budget_used, self._turn_post_mutation_verify_requests
             )
+        active_contract_repair_requests = 0
+        if self._turn_in_contract_verify_repair:
+            active_cr_budget_used = (
+                int(getattr(self._turn_contract_verify_budget, "used", 0) or 0)
+                if self._turn_contract_verify_budget is not None
+                else 0
+            )
+            active_contract_repair_requests = max(
+                active_cr_budget_used, self._turn_contract_verify_repair_requests
+            )
+        active_contract_recheck_requests = 0
+        if self._turn_in_contract_verify_recheck:
+            active_crc_budget_used = (
+                int(getattr(self._turn_contract_verify_budget, "used", 0) or 0)
+                if self._turn_contract_verify_budget is not None
+                else 0
+            )
+            active_contract_recheck_requests = max(
+                active_crc_budget_used, self._turn_contract_verify_recheck_requests
+            )
         active_skipped_verification_requests = 0
         if self._turn_in_skipped_verification:
             active_sv_budget_used = (
@@ -23021,6 +23090,42 @@ class Session:
             "evidence_audit_cache_read_share": self._evidence_audit_cache_read_share,
             "evidence_audit_cost_usd": self._evidence_audit_cost_usd,
             "evidence_audit_nudge_sent": self._evidence_audit_nudge_sent,
+            "contract_verifier_ran": self._contract_verifier_ran,
+            "contract_verifier_verdict": self._contract_verifier_verdict,
+            "contract_verifier_outcome": self._contract_verifier_outcome,
+            "contract_verifier_defect_count": self._contract_verifier_defect_count,
+            "contract_verifier_requests": self._contract_verifier_requests,
+            "contract_verifier_cost_usd": self._contract_verifier_cost_usd,
+            "contract_verifier_sandbox_mode": self._contract_verifier_sandbox_mode,
+            "contract_verifier_script_written": self._contract_verifier_script_written,
+            "visual_inspector_ran": self._visual_inspector_ran,
+            "visual_inspector_verdict": self._visual_inspector_verdict,
+            "visual_inspector_outcome": self._visual_inspector_outcome,
+            "visual_inspector_defect_count": self._visual_inspector_defect_count,
+            "visual_inspector_crops_attached": self._visual_inspector_crops_attached,
+            "visual_inspector_requests": self._visual_inspector_requests,
+            "visual_inspector_cost_usd": self._visual_inspector_cost_usd,
+            "contract_repair_triggered": self._contract_repair_triggered,
+            "contract_repair_requests": (
+                self._contract_repair_completed_requests + active_contract_repair_requests
+            ),
+            "contract_repair_budget_hit": bool(
+                self._contract_repair_budget_hit
+                or (
+                    self._turn_in_contract_verify_repair
+                    and _scoped_budget_hit(self._turn_contract_verify_budget)
+                )
+            ),
+            "contract_repair_edited": self._contract_repair_edited,
+            "deterministic_recheck_ran": self._deterministic_recheck_ran,
+            "deterministic_recheck_passed": self._deterministic_recheck_passed,
+            "deterministic_recheck_followup_triggered": (
+                self._deterministic_recheck_followup_triggered
+            ),
+            "deterministic_recheck_followup_requests": (
+                self._deterministic_recheck_followup_completed_requests
+                + active_contract_recheck_requests
+            ),
             "skipped_verification_triggered": self._skipped_verification_triggered,
             "skipped_verification_snippets": list(self._skipped_verification_snippets),
             "skipped_verification_requests": (
@@ -23238,12 +23343,17 @@ class Session:
             check_uncommitted_scratchpad_deliverables,
         )
 
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         return bool(
             check_uncommitted_scratchpad_deliverables(
                 scratchpad_dir,
                 targets,
                 turn_start_ns=self._turn_start_ns,
                 final_text="",
+                baseline_stats=baseline_stats,
+                cwd=self._cwd or None,
+                has_guardrail_block=has_guardrail_block,
             )
         )
 
@@ -33101,6 +33211,18 @@ class Session:
                     ):
                         self._turn_post_mutation_verify_requests += 1
                     if (
+                        self._turn_in_contract_verify_repair
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_contract_verify_repair_requests += 1
+                    if (
+                        self._turn_in_contract_verify_recheck
+                        and isinstance(event.message, Message)
+                        and event.message.usage is not None
+                    ):
+                        self._turn_contract_verify_recheck_requests += 1
+                    if (
                         self._turn_in_skipped_verification
                         and isinstance(event.message, Message)
                         and event.message.usage is not None
@@ -40377,6 +40499,23 @@ class Session:
         self._turn_post_mutation_verify_nudge_sent = False
         self._turn_post_mutation_verify_targets = ()
         self._post_mutation_verify_budget_hit = False
+        self._cleanup_turn_contract_verify_dir()
+        self._turn_contract_verify_attempted = False
+        self._turn_contract_verify_triggered = False
+        self._turn_in_contract_verify_repair = False
+        self._turn_in_contract_verify_recheck = False
+        self._turn_contract_verify_recheck_attempted = False
+        self._turn_contract_repair_budget_hit = False
+        self._turn_contract_recheck_budget_hit = False
+        self._turn_contract_verify_budget = None
+        self._turn_contract_verify_uninstall = None
+        self._turn_contract_verify_repair_requests = 0
+        self._turn_contract_verify_recheck_requests = 0
+        self._turn_contract_verify_h1_had_fail = False
+        self._turn_contract_verify_repair_start_file_mutations = 0
+        self._turn_contract_verify_repair_start_gui_mutations = 0
+        self._turn_contract_verify_repair_start_step_seq = 0
+        self._turn_contract_verify_repair_start_tool_calls = 0
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
         self._turn_skipped_verification_budget = None
@@ -40820,6 +40959,57 @@ class Session:
         self._turn_post_mutation_verify_targets = ()
         return budget_hit
 
+    def _cleanup_turn_contract_verify_dir(self) -> None:
+        """Delete any ephemeral ``lop-verify-*`` directory owned by this turn."""
+        contract_dir = self._turn_contract_verify_dir
+        self._turn_contract_verify_dir = None
+        self._turn_contract_verify_h1_dir = None
+        self._turn_contract_verify_script_path = None
+        if contract_dir is not None:
+            from local_operator.harness.contract_verifier import cleanup_contract_dir
+
+            cleanup_contract_dir(contract_dir)
+
+    def _finalize_active_contract_verify_gate(self) -> bool:
+        """Uninstall any active Step 2.35 repair/recheck budget and fold telemetry once."""
+        budget = self._turn_contract_verify_budget
+        uninstall = self._turn_contract_verify_uninstall
+        self._turn_contract_verify_budget = None
+        self._turn_contract_verify_uninstall = None
+        if callable(uninstall):
+            try:
+                uninstall()
+            except Exception:  # noqa: BLE001 — cleanup must never raise
+                logger.debug("contract verify gate budget uninstall failed", exc_info=True)
+
+        budget_hit = _scoped_budget_hit(budget)
+        if self._turn_in_contract_verify_repair or (
+            budget is not None and getattr(budget, "scope", None) == "contract-verify-repair"
+        ):
+            if budget_hit:
+                self._contract_repair_budget_hit = True
+                self._turn_contract_repair_budget_hit = True
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._contract_repair_completed_requests += max(
+                budget_used, self._turn_contract_verify_repair_requests
+            )
+        elif self._turn_in_contract_verify_recheck or (
+            budget is not None and getattr(budget, "scope", None) == "contract-verify-recheck"
+        ):
+            if budget_hit:
+                self._contract_recheck_budget_hit = True
+                self._turn_contract_recheck_budget_hit = True
+            budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
+            self._deterministic_recheck_followup_completed_requests += max(
+                budget_used, self._turn_contract_verify_recheck_requests
+            )
+
+        self._turn_in_contract_verify_repair = False
+        self._turn_in_contract_verify_recheck = False
+        self._turn_contract_verify_repair_requests = 0
+        self._turn_contract_verify_recheck_requests = 0
+        return budget_hit
+
     def _finalize_active_skipped_verification_gate(self) -> bool:
         """Uninstall any active Step 2.45 skipped-verification budget and fold telemetry once."""
         budget = self._turn_skipped_verification_budget
@@ -40890,6 +41080,8 @@ class Session:
         self._finalize_active_integrity_gate()
         self._finalize_active_visual_gate()
         self._finalize_active_post_mutation_verify_gate()
+        self._finalize_active_contract_verify_gate()
+        self._cleanup_turn_contract_verify_dir()
         self._finalize_active_skipped_verification_gate()
         self._finalize_active_self_confession_fix()
         self._finalize_active_warm_verify()
@@ -41537,6 +41729,9 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
+            or self._turn_contract_verify_recheck_attempted
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -41688,6 +41883,7 @@ class Session:
             ledger, "git_start_head", None
         )
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         final_text = self._last_turn_assistant_text() or ""
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
@@ -41707,6 +41903,7 @@ class Session:
                 final_text=final_text,
                 pre_mutation_backups=pre_mutation_backups,
                 scratchpad_dir=scratchpad_dir,
+                has_guardrail_block=has_guardrail_block,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)
@@ -41802,6 +41999,9 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._integrity_gate_budget_hit
+            or self._turn_contract_verify_triggered
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -42541,6 +42741,507 @@ class Session:
             )
         ]
 
+    async def _handle_active_contract_verify_yield(self) -> list[AgentMessage]:
+        """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up.
+
+        * After ``contract-verify-repair``: uninstalls the repair budget, records
+          edit/request telemetry, and runs ``verify_contract.py`` at ``$0.000``
+          inside an ephemeral ``ro-eval`` sandbox if H1 wrote one and reported
+          defects. Exits cleanly on pass or empirical disproof (read-only tool
+          inspection with zero edits), otherwise installs at most ONE bounded
+          6-request ``contract-verify-recheck`` follow-up with ONLY residual
+          ``FAIL:`` lines.
+        * After ``contract-verify-recheck``: uninstalls the follow-up budget,
+          runs one final ``$0.000`` script check for telemetry, cleans up
+          ``contract_dir``, and ALWAYS returns ``[]``.
+        """
+        from local_operator.harness.contract_verifier import (
+            CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
+            CONTRACT_RECHECK_TIMEOUT_S,
+            build_contract_recheck_followup_prompt,
+            evaluate_contract_recheck_result,
+        )
+        from local_operator.tools.eval import run_readonly_eval_script
+
+        was_repair = self._turn_in_contract_verify_repair
+        was_recheck = self._turn_in_contract_verify_recheck
+        script_path = self._turn_contract_verify_script_path
+        h1_dir = self._turn_contract_verify_h1_dir
+        h1_had_fail = self._turn_contract_verify_h1_had_fail
+
+        budget_hit = self._finalize_active_contract_verify_gate()
+
+        ledger = self._turn_artifact_ledger
+        cur_file_mut = (
+            int(getattr(ledger, "file_mutation_count", 0) or 0) if ledger is not None else 0
+        )
+        cur_gui_mut = (
+            int(getattr(ledger, "gui_mutation_count", 0) or 0) if ledger is not None else 0
+        )
+        cur_step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
+
+        # Count only actual file or GUI mutations (never read-only GUI screenshots
+        # or browser inspections) so read-only empirical disproof stays intact.
+        edited_since_repair_start = (
+            cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
+            or cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
+        )
+        if edited_since_repair_start:
+            self._contract_repair_edited = True
+
+        repair_tool_calls = max(
+            0,
+            max(
+                cur_step_seq - self._turn_contract_verify_repair_start_step_seq,
+                self._turn_executed_tool_calls - self._turn_contract_verify_repair_start_tool_calls,
+            ),
+        )
+        aborted = bool(
+            self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+        )
+
+        if was_recheck:
+            if (
+                not aborted
+                and h1_had_fail
+                and script_path is not None
+                and h1_dir is not None
+                and script_path.is_file()
+            ):
+                try:
+                    final_res = await run_readonly_eval_script(
+                        script_path,
+                        cwd=self._cwd or ".",
+                        readonly_scratch_root=h1_dir,
+                        timeout_s=CONTRACT_RECHECK_TIMEOUT_S,
+                    )
+                    self._deterministic_recheck_ran = True
+                    final_passed, _ = evaluate_contract_recheck_result(final_res)
+                    self._deterministic_recheck_passed = final_passed
+                except Exception:  # noqa: BLE001 — never fail turn on recheck telemetry
+                    logger.debug("Final deterministic recheck script failed", exc_info=True)
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        if not was_repair:
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        if (
+            aborted
+            or not h1_had_fail
+            or script_path is None
+            or h1_dir is None
+            or not script_path.is_file()
+        ):
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        try:
+            recheck_res = await run_readonly_eval_script(
+                script_path,
+                cwd=self._cwd or ".",
+                readonly_scratch_root=h1_dir,
+                timeout_s=CONTRACT_RECHECK_TIMEOUT_S,
+            )
+        except Exception:  # noqa: BLE001 — fail open on recheck harness error
+            logger.debug("Round-2 deterministic recheck failed; failing open", exc_info=True)
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        self._deterministic_recheck_ran = True
+        if recheck_res.timed_out:
+            # Fail open on a hanging verification script instead of burning a
+            # 6-request follow-up on a verifier-script timeout.
+            self._deterministic_recheck_passed = False
+            self._cleanup_turn_contract_verify_dir()
+            return []
+        recheck_passed, fail_lines = evaluate_contract_recheck_result(recheck_res)
+        self._deterministic_recheck_passed = recheck_passed
+        if recheck_passed:
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        # Empirical disproof escape valve: author inspected via tool call(s)
+        # without editing the deliverable — accept and exit with zero spin.
+        if not edited_since_repair_start and repair_tool_calls >= 1:
+            self._cleanup_turn_contract_verify_dir()
+            return []
+
+        if (
+            not self._turn_contract_verify_recheck_attempted
+            and not budget_hit
+            and self._completion_turn_ended_cleanly()
+        ):
+            self._turn_contract_verify_recheck_attempted = True
+            self._deterministic_recheck_followup_triggered = True
+            recheck_budget, uninstall = self._install_completion_check_budget(
+                CONTRACT_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                scope="contract-verify-recheck",
+            )
+            self._turn_contract_verify_budget = recheck_budget
+            self._turn_contract_verify_uninstall = uninstall
+            self._turn_in_contract_verify_recheck = True
+            self._turn_contract_verify_recheck_requests = 0
+            followup_text = build_contract_recheck_followup_prompt(
+                recheck_res,
+                fail_lines,
+                script_path=script_path,
+                secrets=self._verification_secrets(),
+            )
+            return [
+                Message.user(
+                    followup_text,
+                    provider_payload={RENDERED_INJECTION_KEY: True},
+                )
+            ]
+
+        self._cleanup_turn_contract_verify_dir()
+        return []
+
+    async def _contract_verification_continuation(self) -> list[AgentMessage]:
+        """Step 2.35 of ``_guardrail_continuations``: Blind proof-carrying contract verifier.
+
+        Launches H1 (blind spec-first contract verifier via ``ro-eval``, strictly
+        withholding the author's closing summary) and, conditionally in parallel,
+        H2 (1280px visual/spatial micro-inspector). On merged ``PASS`` or any
+        fail-open error, cleans up ``contract_dir`` and returns ``[]`` with zero
+        transcript pollution. On proof-gated ``FAIL``, installs a 12-request
+        ``contract-verify-repair`` budget via ``_install_completion_check_budget``
+        (preserving PR ``#5622`` uncapped safety) and injects the surgical repair
+        handoff (with up to 2 H2 crop images when present).
+        """
+        if self._completion_verification_mode == "off":
+            return []
+        if self._completion_verification_strategy != "deterministic":
+            return []
+        if not self.has_workspace_tools():
+            return []
+        if self._turn_contract_verify_attempted:
+            return []
+        if (
+            self._job_id is not None
+            or bool(self._parent_session_id)
+            or self._confinement_root is not None
+            or self._completion_verify_forbidden()
+            or (self._signal is not None and self._signal.aborted)
+            or self._turn_skipped_verification_attempted
+            or self._turn_self_confession_fix_attempted
+            or self._turn_warm_verify_ran
+            or self._turn_completion_verified
+            or self._turn_completion_rounds > 0
+            or self._turn_in_completion_repair
+            or self._integrity_gate_budget_hit
+            or self._visual_gate_budget_hit
+            or self._skipped_verification_budget_hit
+            or self._warm_verify_budget_hit
+            or self._has_active_scoped_request_budget()
+        ):
+            return []
+        if not self._completion_turn_ended_cleanly():
+            return []
+        ledger = self._turn_artifact_ledger
+        if ledger is None:
+            return []
+
+        from local_operator.harness.artifact_integrity import xlsx_has_charts
+        from local_operator.harness.artifact_ledger import (
+            ExecutionArtifactLedger,
+            _collect_git_diff_stat,
+        )
+        from local_operator.harness.completion_gate import (
+            format_evidence_audit_git_summary,
+        )
+        from local_operator.harness.contract_verifier import (
+            CONTRACT_REPAIR_MAX_REQUESTS,
+            CONTRACT_VERIFY_MIN_FILE_MUTATIONS,
+            CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS,
+            CONTRACT_VERIFY_MIN_TOOL_CALLS,
+            CONTRACT_VERIFY_MIN_USD,
+            CONTRACT_VERIFY_MIN_WALL_S,
+            CONTRACT_VERIFY_REQUEST_MAX_CHARS,
+            H1_MAX_GUARDRAIL_BLOCKS,
+            H1_MAX_MUTATED_FILES,
+            H1_MAX_SOURCE_FILES,
+            cleanup_contract_dir,
+            format_contract_deliverable_entry,
+            run_contract_verification,
+        )
+        from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
+
+        file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
+        gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
+        if not (
+            self._turn_executed_tool_calls >= CONTRACT_VERIFY_MIN_TOOL_CALLS
+            and (
+                file_mutation_count >= CONTRACT_VERIFY_MIN_FILE_MUTATIONS
+                or gui_tool_calls >= CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS
+            )
+        ):
+            return []
+
+        remaining_wall_s = self._remaining_wall_s()
+        if remaining_wall_s is not None and (
+            not math.isfinite(remaining_wall_s) or remaining_wall_s < CONTRACT_VERIFY_MIN_WALL_S
+        ):
+            return []
+        remaining_usd = self._remaining_usd()
+        if remaining_usd is not None and (
+            not math.isfinite(remaining_usd) or remaining_usd < CONTRACT_VERIFY_MIN_USD
+        ):
+            return []
+
+        secrets = self._verification_secrets()
+        raw_explicit: Any = getattr(ledger, "explicit_mutated_files", ()) or ()
+        explicit_files: tuple[str, ...] = tuple(str(p) for p in raw_explicit)
+        explicit_set = set(explicit_files)
+
+        discovered_files: tuple[str, ...] = ()
+        delta_obj: Any = None
+        if self._ledger_has_indirect_mutations(ledger) and self._cwd:
+            delta_obj = await self._snapshot_turn_workspace_delta_cached(ledger, secrets=secrets)
+            if delta_obj is not None:
+                discovered_files = tuple(
+                    str(p) for p in (getattr(delta_obj, "discovered_files", ()) or ())
+                )
+            if self._completion_verify_forbidden() or (
+                self._signal is not None and self._signal.aborted
+            ):
+                return []
+
+        candidate_files: tuple[str, ...] = tuple(
+            dict.fromkeys((*explicit_files, *discovered_files))
+        )
+        request_text = self._verification_request_context(
+            max_chars=CONTRACT_VERIFY_REQUEST_MAX_CHARS
+        )
+        scratchpad_dir = self._scratchpad_dir()
+
+        mutated_entries: list[str] = []
+        any_visual_deliverable = False
+        any_xlsx_has_charts = False
+        seen_real: set[str] = set()
+        for raw_path in candidate_files:
+            if len(mutated_entries) >= H1_MAX_MUTATED_FILES:
+                break
+            is_explicit = raw_path in explicit_set
+            resolved = _resolve_deterministic_gate_path(
+                raw_path,
+                cwd=self._cwd or None,
+                scratchpad_dir=scratchpad_dir,
+                allow_xdg_templates=(
+                    is_explicit and _is_xdg_template_explicitly_requested(raw_path, request_text)
+                ),
+            )
+            if resolved is None:
+                continue
+            try:
+                real_key = os.path.realpath(str(resolved))
+            except OSError:
+                continue
+            if real_key in seen_real:
+                continue
+            seen_real.add(real_key)
+            rel_norm = _relative_gate_display_path(resolved, cwd=self._cwd or None)
+            try:
+                st = resolved.stat()
+            except OSError:
+                mutated_entries.append(format_contract_deliverable_entry(rel_norm))
+                continue
+
+            baseline_entry = None
+            if self._turn_baseline_stats:
+                baseline_entry = (
+                    self._turn_baseline_stats.get(rel_norm)
+                    or self._turn_baseline_stats.get(raw_path)
+                    or self._turn_baseline_stats.get(str(resolved))
+                )
+            mutated_entries.append(
+                format_contract_deliverable_entry(
+                    rel_norm,
+                    size_bytes=st.st_size,
+                    baseline_entry=baseline_entry,
+                    mtime_ns=st.st_mtime_ns,
+                )
+            )
+
+            if st.st_size > 0:
+                is_visual = _needs_visual_audit(
+                    (raw_path,),
+                    request_text=request_text,
+                    has_final_screen=False,
+                    cwd=self._cwd or None,
+                    explicit_mutated_files=candidate_files,
+                )
+                if is_visual:
+                    any_visual_deliverable = True
+                elif resolved.suffix.lower() in {".xlsx", ".xlsm"}:
+                    try:
+                        if await asyncio.to_thread(xlsx_has_charts, resolved):
+                            any_xlsx_has_charts = True
+                    except Exception:  # noqa: BLE001 — fail open on unreadable workbook
+                        pass
+                    if self._completion_verify_forbidden() or (
+                        self._signal is not None and self._signal.aborted
+                    ):
+                        return []
+
+        source_files_read = tuple(
+            str(p)
+            for p in list(getattr(ledger, "source_files_read", ()) or ())[:H1_MAX_SOURCE_FILES]
+        )
+        referenced_urls = tuple(
+            ExecutionArtifactLedger._scrub_embedded_urls(str(u), secrets)
+            for u in (getattr(ledger, "referenced_urls", ()) or ())
+            if u
+        )
+        git_act = getattr(ledger, "git_activity", None)
+        if git_act is None and delta_obj is not None:
+            git_act = getattr(delta_obj, "git", None)
+        git_summary: str | None = None
+        git_diff_stat: str | None = None
+        if git_act is not None and getattr(git_act, "has_activity", False):
+            git_summary = format_evidence_audit_git_summary(
+                branch=getattr(git_act, "branch", None),
+                commit_count=len(getattr(git_act, "commits", ()) or ()),
+                dirty_count=len(getattr(git_act, "dirty_files", ()) or ()),
+                pushed_count=len(getattr(git_act, "pushed_refs", ()) or ()),
+            )
+            raw_stat = getattr(git_act, "diff_stat", None)
+            if isinstance(raw_stat, str) and raw_stat.strip():
+                git_diff_stat = raw_stat.strip()
+        if git_diff_stat is None and self._cwd and self._turn_git_start_head:
+            try:
+                cwd_path = Path(self._cwd).expanduser().resolve()
+                git_diff_stat = await asyncio.to_thread(
+                    _collect_git_diff_stat,
+                    cwd_path,
+                    git_root=cwd_path,
+                    git_start_head=self._turn_git_start_head,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — git diff stat is best-effort
+                git_diff_stat = None
+
+        open_browser_tabs: list[dict[str, str]] = []
+        try:
+            open_browser_tabs = await asyncio.to_thread(
+                fetch_loopback_cdp_tabs,
+                secrets=secrets,
+            )
+        except Exception:  # noqa: BLE001 — CDP discovery degrades silently
+            open_browser_tabs = []
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
+
+        raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
+        guardrail_blocks = [str(b) for b in list(raw_blocks)[:H1_MAX_GUARDRAIL_BLOCKS] if b]
+        raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
+        pre_mutation_backups: dict[str, Path] = (
+            {str(k): Path(v) for k, v in raw_pre_backups.items()}
+            if isinstance(raw_pre_backups, Mapping)
+            else {}
+        )
+
+        needs_visual_audit = self._can_send_verifier_images() and (
+            any_visual_deliverable
+            or any_xlsx_has_charts
+            or gui_tool_calls >= CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS
+            or (bool(open_browser_tabs) and gui_tool_calls >= 1)
+        )
+
+        # Hard 1/turn latch BEFORE launching children so timeouts, errors, or
+        # later yields never re-enter Step 2.35 in this turn.
+        self._turn_contract_verify_attempted = True
+
+        outcome = await run_contract_verification(
+            parent_session=self,
+            request_text=request_text,
+            source_files_read=source_files_read,
+            referenced_urls=referenced_urls,
+            mutated_entries=mutated_entries,
+            git_summary=git_summary,
+            git_diff_stat=git_diff_stat,
+            open_browser_tabs=open_browser_tabs,
+            guardrail_blocks=guardrail_blocks,
+            pre_mutation_backups=pre_mutation_backups,
+            needs_visual_audit=needs_visual_audit,
+            secrets=secrets,
+        )
+
+        # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.
+        self._contract_verifier_ran = outcome.h1.ran
+        self._contract_verifier_verdict = outcome.h1.verdict
+        self._contract_verifier_outcome = outcome.h1.outcome
+        self._contract_verifier_defect_count = len(outcome.h1.defects)
+        self._contract_verifier_requests += outcome.h1.requests
+        self._contract_verifier_cost_usd = round(
+            self._contract_verifier_cost_usd + outcome.h1.cost_usd, 6
+        )
+        self._contract_verifier_sandbox_mode = outcome.h1.sandbox_mode
+        self._contract_verifier_script_written = outcome.h1.script_written
+
+        if outcome.h2 is not None and outcome.h2.ran:
+            self._visual_inspector_ran = True
+            self._visual_inspector_verdict = outcome.h2.verdict
+            self._visual_inspector_outcome = outcome.h2.outcome
+            self._visual_inspector_defect_count = len(outcome.h2.defects)
+            self._visual_inspector_crops_attached = len(outcome.handoff_images)
+            self._visual_inspector_requests += outcome.h2.requests
+            self._visual_inspector_cost_usd = round(
+                self._visual_inspector_cost_usd + outcome.h2.cost_usd, 6
+            )
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            cleanup_contract_dir(outcome.contract_dir)
+            return []
+
+        if outcome.merged_verdict != "FAIL" or not outcome.handoff_text.strip():
+            cleanup_contract_dir(outcome.contract_dir)
+            return []
+
+        # Retain ephemeral contract_dir until Round-2 deterministic recheck completes.
+        self._turn_contract_verify_dir = outcome.contract_dir
+        self._turn_contract_verify_h1_dir = outcome.h1_dir
+        self._turn_contract_verify_script_path = outcome.script_path
+        self._turn_contract_verify_h1_had_fail = outcome.h1_had_fail_defects
+        self._turn_contract_verify_repair_start_file_mutations = int(
+            getattr(ledger, "file_mutation_count", 0) or 0
+        )
+        self._turn_contract_verify_repair_start_gui_mutations = int(
+            getattr(ledger, "gui_mutation_count", 0) or 0
+        )
+        self._turn_contract_verify_repair_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_contract_verify_repair_start_tool_calls = self._turn_executed_tool_calls
+
+        repair_budget, uninstall = self._install_completion_check_budget(
+            CONTRACT_REPAIR_MAX_REQUESTS,
+            scope="contract-verify-repair",
+        )
+        self._turn_contract_verify_budget = repair_budget
+        self._turn_contract_verify_uninstall = uninstall
+        self._turn_contract_verify_triggered = True
+        self._contract_repair_triggered = True
+        self._turn_in_contract_verify_repair = True
+        self._turn_contract_verify_repair_requests = 0
+
+        repair_images = list(outcome.handoff_images) if self._can_send_verifier_images() else []
+        if outcome.h2 is not None and outcome.h2.ran:
+            self._visual_inspector_crops_attached = len(repair_images)
+        return [
+            Message.user(
+                outcome.handoff_text,
+                images=repair_images or None,
+                provider_payload={RENDERED_INJECTION_KEY: True},
+            )
+        ]
+
     async def _skipped_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.45 of ``_guardrail_continuations``: structural incomplete-action fallback gate.
 
@@ -42569,9 +43270,12 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._turn_post_mutation_verify_triggered
+            or self._turn_contract_verify_triggered
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -42820,6 +43524,9 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
+            or self._turn_contract_verify_recheck_attempted
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -43685,6 +44392,17 @@ class Session:
             pmv_nudge = self._handle_active_post_mutation_verify_yield()
             if pmv_nudge:
                 return pmv_nudge
+        if self._turn_in_contract_verify_repair or self._turn_in_contract_verify_recheck:
+            was_contract_recheck = self._turn_in_contract_verify_recheck
+            contract_followup = await self._handle_active_contract_verify_yield()
+            if contract_followup:
+                return contract_followup
+            if (
+                was_contract_recheck
+                or self._turn_contract_repair_budget_hit
+                or self._turn_contract_recheck_budget_hit
+            ):
+                return []
         if self._turn_in_skipped_verification:
             self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:
@@ -43710,9 +44428,9 @@ class Session:
         visual_check = await self._visual_inspection_continuation()
         if visual_check:
             return visual_check
-        post_mutation_verify = await self._post_mutation_verify_continuation()
-        if post_mutation_verify:
-            return post_mutation_verify
+        contract_verify = await self._contract_verification_continuation()
+        if contract_verify:
+            return contract_verify
         skipped_check = await self._skipped_verification_continuation()
         if skipped_check:
             return skipped_check
@@ -57920,6 +58638,7 @@ class Session:
                 # not leak this session's servers (the reap never raises itself).
                 await self._reap_session_process_groups()
                 await self._cleanup_turn_pre_mutation_backups_async()
+                self._cleanup_turn_contract_verify_dir()
                 # The manager can outlive this session (a borrowed parent
                 # manager, the server host): drop its ledger. Never raises.
                 self._forget_mcp_seen_urls()

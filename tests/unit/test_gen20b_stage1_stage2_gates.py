@@ -397,53 +397,73 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_order_20b"))
+    monkeypatch.setattr(
+        "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+        lambda **_kw: [],
+    )
 
-    # Case A: Stage 1 returns REPAIR on a draft that ALSO matches Step 2.45 Pattern 3 ->
-    # Step 2.35 runs FIRST, Stage 2 runs with REPAIR budget (8), Step 2.45 is SKIPPED!
+    # Case A: Step 2.35 (Gen 21B H1) returns proof-gated FAIL on a draft that ALSO
+    # matches Step 2.45 Pattern 3 -> Step 2.35 runs FIRST, installs 12-req repair
+    # budget (enforced on capped run), and Step 2.45 is SKIPPED!
     ws_a = tmp_path / "ws_a"
     ws_a.mkdir()
     (ws_a / "src.txt").write_text("source\n", encoding="utf-8")
     step_a = 0
+    h1_a = 0
     order_a: list[str] = []
     budgets_a: list[ScopedRequestBudget] = []
 
     def reply_a(req: ChatRequest) -> list[Any]:
-        nonlocal step_a
-        if req.purpose == "evidence_audit":
-            order_a.append("stage1")
-            assert req.model.reasoning_effort == "high"
-            return _text_turn(
-                json.dumps(
-                    {
-                        "checked": ["out.txt created"],
-                        "verdict": "REPAIR",
-                        "gaps": [
-                            {
-                                "requirement": "Complete import",
-                                "status": "CONTRADICTED",
-                                "evidence": (
-                                    "Import preview was still open and unconfirmed in tool log."
-                                ),
-                                "target": "out.txt",
-                                "check": "read out.txt",
-                            }
-                        ],
-                    }
+        nonlocal step_a, h1_a
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            h1_a += 1
+            if h1_a == 1:
+                order_a.append("stage1")
+                assert req.model.reasoning_effort == "high"
+                return _tool_turn(
+                    "eval", {"code": "print(open('out.txt').read())"}, call_id="a-h1-r"
                 )
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "FAIL",
+                    "summary": "out.txt incomplete",
+                    "passing_checks": [],
+                    "defects": [
+                        {
+                            "check_name": "check_import",
+                            "expected": "status=complete",
+                            "actual": "status=incomplete_draft",
+                            "observed_evidence": (
+                                "read of out.txt returned: status=incomplete_draft"
+                            ),
+                            "target_path": "out.txt",
+                        }
+                    ],
+                },
+                call_id="a-h1-v",
             )
         step_a += 1
-        if step_a <= 9:
+        if step_a <= 5:
             return _tool_turn("read", {"path": "src.txt"}, call_id=f"a-r{step_a}")
-        if step_a == 10:
-            return _tool_turn("write", {"path": "out.txt", "content": "v1\n"}, call_id="a-w1")
-        if step_a == 11:
+        if step_a == 6:
+            return _tool_turn(
+                "write", {"path": "out.txt", "content": "status=incomplete_draft\n"}, call_id="a-w1"
+            )
+        if step_a == 7:
             return _text_turn("Updated out.txt and left the import preview open.")
-        if step_a == 12:
+        if step_a == 8:
             order_a.append("stage2")
-            return _tool_turn("read", {"path": "out.txt"}, call_id="a-v1")
-        if step_a == 13:
+            return _tool_turn(
+                "write", {"path": "out.txt", "content": "status=complete\n"}, call_id="a-v1"
+            )
+        if step_a == 9:
             return _text_turn("Completed import and verified out.txt.")
-        raise AssertionError(f"Step 2.45 must not double-gate after Stage 2 (step {step_a})")
+        raise AssertionError(f"Step 2.45 must not double-gate after Step 2.35 (step {step_a})")
 
     sess_a = Session(
         model=MODEL,
@@ -469,63 +489,80 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
 
     assert order_a == ["stage1", "stage2"]
     assert len(budgets_a) == 1
-    assert budgets_a[0].max_requests == POST_MUTATION_VERIFY_REPAIR_BUDGET_REQUESTS == 8
+    assert budgets_a[0].scope == "contract-verify-repair"
+    assert budgets_a[0].max_requests == 12
     assert budgets_a[0].enforced is True
     tel_a = sess_a.completion_verification_telemetry
-    assert tel_a["post_mutation_verify_triggered"] is True
+    assert tel_a["contract_repair_triggered"] is True
     assert tel_a["skipped_verification_triggered"] is False
 
-    # Case B: Stage 1 returns PASS (or fails open on Turn 2!) on a draft matching Pattern 4 ->
-    # Step 2.45 STILL runs as $0 fallback! Also tests multi-turn reset after a prior Stage 2 turn.
+    # Case B: Turn 1 triggers Step 2.35 repair; Turn 2 Step 2.35 returns PASS/fail-open
+    # on a draft matching Pattern 4 -> per-turn latch resets cleanly and Step 2.45 fires!
     ws_b = tmp_path / "ws_b"
     ws_b.mkdir()
     (ws_b / "src.txt").write_text("source\n", encoding="utf-8")
     turn_idx = 0
     step_b = 0
+    h1_b = 0
 
     def reply_b(req: ChatRequest) -> list[Any]:
-        nonlocal step_b
-        if req.purpose == "evidence_audit":
+        nonlocal step_b, h1_b
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            h1_b += 1
             if turn_idx == 1:
-                # Turn 1 triggers Stage 2 (setting session-cumulative triggered telemetry).
-                return _text_turn(
-                    json.dumps(
-                        {
-                            "checked": ["draft written"],
-                            "verdict": "VERIFY",
-                            "gaps": [
-                                {
-                                    "requirement": "Verify out.txt",
-                                    "status": "UNVERIFIED",
-                                    "evidence": "No post-write read of out.txt in tool output.",
-                                    "target": "out.txt",
-                                    "check": "read out.txt",
-                                }
-                            ],
-                        }
+                if h1_b == 1:
+                    return _tool_turn(
+                        "eval", {"code": "print(open('out.txt').read())"}, call_id="b1-h1-r"
                     )
+                return _tool_turn(
+                    "submit_verdict",
+                    {
+                        "verdict": "FAIL",
+                        "summary": "Turn 1 mismatch",
+                        "passing_checks": [],
+                        "defects": [
+                            {
+                                "check_name": "check_t1",
+                                "expected": "turn1_final",
+                                "actual": "turn1_draft",
+                                "observed_evidence": ("read of out.txt showed: turn1_draft"),
+                                "target_path": "out.txt",
+                            }
+                        ],
+                    },
+                    call_id="b1-h1-v",
                 )
-            # Turn 2: Stage 1 fails open (invalid JSON) -> Step 2.45 MUST still run!
-            return _text_turn("not valid json at all")
+            # Turn 2: H1 returns PASS -> Step 2.45 MUST still run as $0 fallback!
+            return _tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Ok", "passing_checks": [], "defects": []},
+                call_id="b2-h1-pass",
+            )
         step_b += 1
         if turn_idx == 1:
-            if step_b <= 9:
+            if step_b <= 5:
                 return _tool_turn("read", {"path": "src.txt"}, call_id=f"b1-r{step_b}")
-            if step_b == 10:
-                return _tool_turn("write", {"path": "out.txt", "content": "t1\n"}, call_id="b1-w1")
-            if step_b == 11:
+            if step_b == 6:
+                return _tool_turn(
+                    "write", {"path": "out.txt", "content": "turn1_draft\n"}, call_id="b1-w1"
+                )
+            if step_b == 7:
                 return _text_turn("Done with turn 1.")
-            if step_b == 12:
+            if step_b == 8:
                 return _tool_turn("read", {"path": "out.txt"}, call_id="b1-v1")
             return _text_turn("Turn 1 verified.")
         # Turn 2
-        if step_b <= 9:
+        if step_b <= 5:
             return _tool_turn("read", {"path": "src.txt"}, call_id=f"b2-r{step_b}")
-        if step_b == 10:
+        if step_b == 6:
             return _tool_turn("write", {"path": "out.txt", "content": "t2\n"}, call_id="b2-w1")
-        if step_b == 11:
+        if step_b == 7:
             return _text_turn("The target workbook was not overwritten due to a guardrail block.")
-        if step_b == 12:
+        if step_b == 8:
             return _text_turn("Saved target workbook cleanly.")
         raise AssertionError(f"Unexpected Turn 2 step {step_b}")
 
@@ -551,16 +588,14 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
         turn_idx = 1
         step_b = 0
         await sess_b.prompt("Turn 1 task.")
-        # Turn 1 ran Stage 2 with VERIFY budget == 4!
         assert len(budgets_b) == 1
-        assert budgets_b[0].scope == "post-mutation-verify-gate"
-        assert budgets_b[0].max_requests == POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS == 4
+        assert budgets_b[0].scope == "contract-verify-repair"
+        assert budgets_b[0].max_requests == 12
         assert budgets_b[0].enforced is True
 
         turn_idx = 2
         step_b = 0
         await sess_b.prompt("Turn 2 task.")
-        # Turn 2 Stage 1 failed open -> per-turn latch reset cleanly -> Step 2.45 fired!
         assert sess_b.completion_verification_telemetry["skipped_verification_triggered"] is True
         assert any(b.scope == "skipped-verification-gate" for b in budgets_b)
     finally:
@@ -595,38 +630,55 @@ async def test_stage2_split_budget_preserves_5622_uncapped_safety(
     finally:
         await s_default.dispose()
 
-    # Uncapped session with VERIFY verdict -> installs max_requests=4 with enforced=False!
+    # Uncapped session with contract FAIL -> installs max_requests=12 with enforced=False!
+    monkeypatch.setattr(
+        "local_operator.harness.verifier_browser.fetch_loopback_cdp_tabs",
+        lambda **_kw: [],
+    )
     step = 0
+    h1_step = 0
     installed: list[ScopedRequestBudget] = []
 
     def reply(req: ChatRequest) -> list[Any]:
-        nonlocal step
-        if req.purpose == "evidence_audit":
-            return _text_turn(
-                json.dumps(
-                    {
-                        "checked": ["wrote out.txt"],
-                        "verdict": "VERIFY",
-                        "gaps": [
-                            {
-                                "requirement": "Verify out.txt contents",
-                                "status": "UNVERIFIED",
-                                "evidence": "No post-edit read of out.txt ran in tool log.",
-                                "target": "out.txt",
-                                "check": "read out.txt",
-                            }
-                        ],
-                    }
+        nonlocal step, h1_step
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            h1_step += 1
+            if h1_step == 1:
+                return _tool_turn(
+                    "eval", {"code": "print(open('out.txt').read())"}, call_id="u-h1-r"
                 )
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "FAIL",
+                    "summary": "out.txt wrong",
+                    "passing_checks": [],
+                    "defects": [
+                        {
+                            "check_name": "check_out",
+                            "expected": "content=verified",
+                            "actual": "content=placeholder",
+                            "observed_evidence": ("read of out.txt returned: content=placeholder"),
+                            "target_path": "out.txt",
+                        }
+                    ],
+                },
+                call_id="u-h1-v",
             )
         step += 1
-        if step <= 9:
+        if step <= 5:
             return _tool_turn("read", {"path": "src.txt"}, call_id=f"u-r{step}")
-        if step == 10:
-            return _tool_turn("write", {"path": "out.txt", "content": "hi\n"}, call_id="u-w1")
-        if step == 11:
+        if step == 6:
+            return _tool_turn(
+                "write", {"path": "out.txt", "content": "content=placeholder\n"}, call_id="u-w1"
+            )
+        if step == 7:
             return _text_turn("Done.")
-        if step == 12:
+        if step == 8:
             return _tool_turn("read", {"path": "out.txt"}, call_id="u-v1")
         return _text_turn("Verified.")
 
@@ -658,7 +710,8 @@ async def test_stage2_split_budget_preserves_5622_uncapped_safety(
     )
     assert POST_MUTATION_VERIFY_VERIFY_BUDGET_REQUESTS == 4
     assert len(installed) == 1
-    assert installed[0].max_requests == 4
+    assert installed[0].scope == "contract-verify-repair"
+    assert installed[0].max_requests == 12
     assert installed[0].enforced is False
 
 
@@ -818,6 +871,27 @@ async def test_mid_turn_gui_thrash_advisory_hint_oneshot_conditions_and_zero_cap
 
     def reply_e2e(req: ChatRequest) -> list[Any]:
         nonlocal gui_steps
+        first_u = next(
+            (m.text or "" for m in req.messages if getattr(m, "role", None) == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            return _tool_turn(
+                "submit_verdict",
+                {
+                    "verdict": "PASS",
+                    "summary": "37 UI actions ok",
+                    "passing_checks": [],
+                    "defects": [],
+                },
+                call_id="gui-h1-pass",
+            )
+        if "[role: visual_inspector]" in first_u:
+            return _tool_turn(
+                "submit_verdict",
+                {"verdict": "PASS", "summary": "Visual ok", "defects": []},
+                call_id="gui-h2-pass",
+            )
         if req.purpose == "evidence_audit":
             return _text_turn('{"checked":["37 UI actions completed"],"verdict":"PASS","gaps":[]}')
         last_msg = req.messages[-1] if req.messages else None
@@ -858,15 +932,15 @@ async def test_mid_turn_gui_thrash_advisory_hint_oneshot_conditions_and_zero_cap
 
 
 def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_path: Path) -> None:
-    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 10
-    assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 14
+    assert ARTIFACT_INTEGRITY_GATE_MAX_REQUESTS == 12
+    assert INTEGRITY_GATE_BUDGET_MAX_REQUESTS == 16
 
-    # Budget matrix: normal=10, 3-4 wiped=12, 5+ wiped or >=2 structural=14.
+    # Budget matrix (Gen 21B): normal=12, 3-4 wiped=14, 5+ wiped or >=2 structural=16.
     assert (
         compute_step225_repair_budget(
             [IntegrityFinding(code="PYTHON_SYNTAX_ERROR", severity="error", path="a.py")]
         )
-        == 10
+        == 12
     )
     assert (
         compute_step225_repair_budget(
@@ -876,7 +950,7 @@ def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_pat
                 )
             ]
         )
-        == 10
+        == 12
     )
     assert (
         compute_step225_repair_budget(
@@ -886,7 +960,7 @@ def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_pat
                 )
             ]
         )
-        == 12
+        == 14
     )
     assert (
         compute_step225_repair_budget(
@@ -896,7 +970,7 @@ def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_pat
                 )
             ]
         )
-        == 12
+        == 14
     )
     assert (
         compute_step225_repair_budget(
@@ -906,7 +980,7 @@ def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_pat
                 )
             ]
         )
-        == 14
+        == 16
     )
     assert (
         compute_step225_repair_budget(
@@ -915,7 +989,7 @@ def test_step225_budget_content_preservation_and_step230_semantic_prompt(tmp_pat
                 IntegrityFinding(code="XLSX_CHART_DROPPED", severity="error", path="m.xlsx"),
             ]
         )
-        == 14
+        == 16
     )
 
     # Step 2.25 gate prompt includes batching & post-restoration content preservation.

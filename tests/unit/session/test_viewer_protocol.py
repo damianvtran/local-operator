@@ -1335,9 +1335,13 @@ def test_app_py_dominates_the_derivation_so_a_global_floor_cannot_work() -> None
     # the attached client's negotiated base+provider inline-UI capability off the
     # facade. Facade-only — an in-process owner has no attach client to query.
     # Declared in ``ViewerSessionProtocol`` in the same commit; the floors stay put.
-    assert len(viewer_only) == 85, (
+    # 85 → 87 is ``owner_stream_live`` and ``set_owner_view_callback``: the desktop
+    # bridge serves what a peer's stream delivered only while that stream is live.
+    # Facade-only — an in-process owner is its own stream.
+    # Declared in ``ViewerSessionProtocol`` in the same commit; the floors stay put.
+    assert len(viewer_only) == 87, (
         f"there are {len(viewer_only)} viewer-only members; _SCANNED's comment "
-        "says 85, and the aggregate floor is set at 40 against that number. A "
+        "says 87, and the aggregate floor is set at 40 against that number. A "
         "drop here is the decay that floor exists to catch, so check it is "
         "genuinely a removal before editing this figure."
     )

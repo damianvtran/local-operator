@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Mapping
 from contextlib import aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, NamedTuple, cast
 
+from anyio import CancelScope
 from fastapi import (
     APIRouter,
     Depends,
@@ -125,9 +126,11 @@ from local_operator.server.utils.desktop_sessions import (
     PeerSessionOwnerChanged,
     PeerSessionUnreachable,
     PreEncodedFrame,
+    RemoteViewDenied,
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
+    facade_of,
     move_session,
     resolve_working_directory,
     temporary_deleted_refusal,
@@ -2492,6 +2495,13 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
         # The catalogue resolved a new placement, not simultaneous holders.
         raise HTTPException(
             409, _wd.desktop_refusal(error=error.code).envelope(code=error.code)
+        ) from None
+    except RemoteViewDenied as error:
+        # THE OWNER'S ANSWER ABOUT ACCESS, so a 403 that says whose and a declared
+        # code a client can act on. Not the 409 family below: those are about
+        # reaching the device, and this one answered.
+        raise HTTPException(
+            403, _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
         ) from None
     except PeerSessionUnreachable as error:
         # A PEER HOLDS THIS CONVERSATION AND THIS DEVICE CANNOT REACH THAT DEVICE
@@ -4877,6 +4887,7 @@ async def child_status(session_id: str, child_id: str, request: Request):
     effort and its rungs, audio capability. Per-model rungs live here rather
     than on every roster row (§3.5)."""
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         return reply(await bridge.remote.child_status(child_id))
 
@@ -6687,6 +6698,7 @@ async def _answer_delegated_ask(
 async def profile_action_status(session_id: str, body: ProfileActionStatus, request: Request):
     """Read only a bound action's live state; origin is this authenticated route."""
     async with errors(request), host(request).session(session_id, read=True) as bridge:
+        facade_of(bridge)
         assert bridge.remote is not None
         return reply(await bridge.remote.profile_action_status(**body.model_dump()))
 
@@ -8536,6 +8548,9 @@ async def events(
             return
         released = True
         release_paint()
+        if opening:
+            # Read for the status, then never sent: nothing else will close it.
+            await bridge_frames.aclose()
         await context.__aexit__(None, None, None)
 
     query_params = getattr(request, "query_params", None)
@@ -8549,10 +8564,41 @@ async def events(
         {"delta_resume": True} if (delta_resume and epoch is not None and has_after_seq) else {}
     )
 
+    # One HTTP request owns the correlation; the bridge and its cold/attach
+    # tasks may be reused by another stream of this same session.
+    open_id = ingress_trace.open_id if ingress_trace is not None else None
+    bridge_frames = bridge.events(
+        sub,
+        epoch=epoch,
+        after_seq=effective_after_seq,
+        entry_times=bool(entry_ts),
+        open_frame=bool(open_frame),
+        condensed=bool(condensed),
+        display_mode=display_mode,
+        hide_cross_session=bool(hide_cross_session),
+        **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+        **inline_ui_opt_in(inline_ui),
+        **delta_resume_opts,
+        peer_journal_source=bool(peer_journal_source),
+        trace_open_id=open_id,
+    )
+    # A PEER'S CONVERSATION WITH NO LIVE STREAM IS THE OWNER'S TO ANSWER, and the
+    # answer can be a refusal, which only has a status before the response starts.
+    # So the first frame is read here rather than inside the body: the same one
+    # read, a little earlier. Every other open streams exactly as before.
+    opening: list[dict[str, Any]] = []
+    if bridge.awaits_owner:
+        try:
+            async with errors(request):
+                opening.append(await anext(bridge_frames))
+        except BaseException:
+            with CancelScope(shield=True):
+                await bridge_frames.aclose()
+                await release_once()
+            raise
+
     async def stream():
-        # One HTTP request owns the correlation; the bridge and its cold/attach
-        # tasks may be reused by another stream of this same session.
-        wire_open_id = ingress_trace.open_id if ingress_trace is not None else None
+        wire_open_id = open_id
         try:
             # THE GENERATOR IS CLOSED BEFORE THE RELEASE, AND THAT ORDER IS THE
             # FIX (F-A). On a CANCELLED teardown -- which is what an SSE client's
@@ -8576,25 +8622,11 @@ async def events(
             # ``refresh_watch()`` on the cancellation path, both of which were
             # silently skipped there. Closing it *inside* the ``try`` is the
             # load-bearing part: the outer ``finally`` below has not run yet.
-            async with aclosing(
-                bridge.events(
-                    sub,
-                    epoch=epoch,
-                    after_seq=effective_after_seq,
-                    entry_times=bool(entry_ts),
-                    open_frame=bool(open_frame),
-                    condensed=bool(condensed),
-                    display_mode=display_mode,
-                    hide_cross_session=bool(hide_cross_session),
-                    **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
-                    **inline_ui_opt_in(inline_ui),
-                    **delta_resume_opts,
-                    peer_journal_source=bool(peer_journal_source),
-                    trace_open_id=wire_open_id,
-                )
-            ) as frames:
+            async with aclosing(bridge_frames) as frames:
                 try:
-                    async for frame in frames:
+                    while (
+                        frame := opening.pop() if opening else await anext(frames, None)
+                    ) is not None:
                         if not sub.inline_ui:
                             if isinstance(frame, PreEncodedFrame):
                                 frame = frame.without_inline_ui()
@@ -8648,6 +8680,10 @@ async def events(
                             # resume) no longer needs the GIL to itself, so a
                             # deferred scan may start now.
                             release_paint()
+                except RemoteViewDenied:
+                    # The owner ended the view under an open response, which has no
+                    # status left to give. It ends, and the reopen is told why.
+                    return
                 finally:
                     # STAMPED BEFORE THE GENERATOR IS CLOSED, AND THE ORDER IS
                     # LOAD-BEARING RATHER THAN TIDY (F-B). Closing it arms the

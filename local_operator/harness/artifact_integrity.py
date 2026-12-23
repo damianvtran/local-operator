@@ -3113,7 +3113,7 @@ _SCRATCH_EXCLUDED_STEM_RE = re.compile(
     re.IGNORECASE,
 )
 _SCRATCH_REPAIRED_PREFIX_RE = re.compile(
-    r"^(?:repaired|fixed|updated|final|patched|new|out|output)[_-]?(.*)$",
+    r"^(?:repaired|fixed|updated|final|patched)[_-]?(.*)$",
     re.IGNORECASE,
 )
 _SCRATCH_REPAIRED_SUFFIX_RE = re.compile(
@@ -3521,29 +3521,52 @@ def _is_scratch_candidate_excluded(path: Path) -> bool:
     return False
 
 
+def _scratch_match_kind(
+    scratch_file: Path,
+    target_file: Path,
+    *,
+    targets_with_same_ext: int,
+) -> Literal["none", "bare_name", "explicit_repair"]:
+    """Classify how ``scratch_file`` corresponds to ``target_file``.
+
+    Separating explicit repair/final markers from bare identical filenames lets
+    :func:`check_uncommitted_scratchpad_deliverables` ignore intermediate
+    scratch copies written alongside an already-updated workspace deliverable
+    while still catching genuinely stranded repairs.
+    """
+    s_ext = scratch_file.suffix.lower()
+    t_ext = target_file.suffix.lower()
+    if not s_ext or s_ext != t_ext or s_ext not in _DELIVERABLE_EXTENSIONS:
+        return "none"
+    if scratch_file.name.lower() == target_file.name.lower():
+        return "bare_name"
+    s_stem = scratch_file.stem.lower()
+    t_stem = target_file.stem.lower()
+    if targets_with_same_ext == 1 and s_stem in _SCRATCH_GENERIC_REPAIRED_STEMS:
+        return "explicit_repair"
+    m_pre = _SCRATCH_REPAIRED_PREFIX_RE.match(s_stem)
+    if m_pre is not None and m_pre.group(1) == t_stem:
+        return "explicit_repair"
+    m_suf = _SCRATCH_REPAIRED_SUFFIX_RE.match(s_stem)
+    if m_suf is not None and m_suf.group(1) == t_stem:
+        return "explicit_repair"
+    return "none"
+
+
 def _scratch_matches_target(
     scratch_file: Path,
     target_file: Path,
     *,
     targets_with_same_ext: int,
 ) -> bool:
-    s_ext = scratch_file.suffix.lower()
-    t_ext = target_file.suffix.lower()
-    if not s_ext or s_ext != t_ext or s_ext not in _DELIVERABLE_EXTENSIONS:
-        return False
-    if scratch_file.name.lower() == target_file.name.lower():
-        return True
-    s_stem = scratch_file.stem.lower()
-    t_stem = target_file.stem.lower()
-    if targets_with_same_ext == 1 and s_stem in _SCRATCH_GENERIC_REPAIRED_STEMS:
-        return True
-    m_pre = _SCRATCH_REPAIRED_PREFIX_RE.match(s_stem)
-    if m_pre is not None and m_pre.group(1) == t_stem:
-        return True
-    m_suf = _SCRATCH_REPAIRED_SUFFIX_RE.match(s_stem)
-    if m_suf is not None and m_suf.group(1) == t_stem:
-        return True
-    return False
+    return (
+        _scratch_match_kind(
+            scratch_file,
+            target_file,
+            targets_with_same_ext=targets_with_same_ext,
+        )
+        != "none"
+    )
 
 
 def check_uncommitted_scratchpad_deliverables(
@@ -3552,6 +3575,9 @@ def check_uncommitted_scratchpad_deliverables(
     *,
     turn_start_ns: int,
     final_text: str = "",
+    baseline_stats: Mapping[str, tuple[int, int]] | None = None,
+    cwd: Path | str | None = None,
+    has_guardrail_block: bool = False,
 ) -> list[IntegrityFinding]:
     """Detect finished repaired deliverables stranded in scratchpad without being
     copied over their workspace target (strict 0%-FP conjunction, < 2 ms)."""
@@ -3567,8 +3593,31 @@ def check_uncommitted_scratchpad_deliverables(
     except OSError:
         return []
 
+    cwd_path = Path(cwd).expanduser() if cwd is not None and str(cwd).strip() else None
+    baseline_stat_by_real: dict[str, tuple[int, int]] = {}
+    if baseline_stats:
+        for raw_key, raw_val in baseline_stats.items():
+            if not (
+                isinstance(raw_val, tuple)
+                and len(raw_val) == 2
+                and isinstance(raw_val[0], int)
+                and isinstance(raw_val[1], int)
+            ):
+                continue
+            key_text = str(raw_key).strip()
+            if not key_text:
+                continue
+            kp = Path(key_text).expanduser()
+            if not kp.is_absolute() and cwd_path is not None:
+                kp = cwd_path / kp
+            try:
+                k_real = os.path.realpath(str(kp))
+            except OSError:
+                k_real = str(kp)
+            baseline_stat_by_real[k_real] = (raw_val[0], raw_val[1])
+
     # Filter deliverable targets strictly outside scratchpad_dir.
-    valid_targets: list[tuple[Path, os.stat_result]] = []
+    valid_targets: list[tuple[Path, str, os.stat_result]] = []
     ext_counts: Counter[str] = Counter()
     seen_targets: set[str] = set()
     for raw_t in target_paths:
@@ -3591,7 +3640,7 @@ def check_uncommitted_scratchpad_deliverables(
         except OSError:
             continue
         seen_targets.add(t_real_str)
-        valid_targets.append((t, st_t))
+        valid_targets.append((t, t_real_str, st_t))
         ext_counts[ext] += 1
 
     if not valid_targets:
@@ -3646,16 +3695,34 @@ def check_uncommitted_scratchpad_deliverables(
     findings: list[IntegrityFinding] = []
     flagged_targets: set[str] = set()
     for s_path, st_s in scratch_files:
-        for t_path, st_t in valid_targets:
+        for t_path, t_real_str, st_t in valid_targets:
             t_key = str(t_path)
             if t_key in flagged_targets:
                 continue
-            if not _scratch_matches_target(
+            match_kind = _scratch_match_kind(
                 s_path,
                 t_path,
                 targets_with_same_ext=ext_counts[t_path.suffix.lower()],
-            ):
+            )
+            if match_kind == "none":
                 continue
+            if match_kind == "bare_name":
+                # A bare filename match (e.g. scratchpad/predictions.csv) is often
+                # an intermediate copy written after the workspace target was already
+                # updated this turn. Only flag bare-name matches when the target is
+                # still untouched since turn baseline or a guardrail blocked a write.
+                baseline_entry = baseline_stat_by_real.get(t_real_str)
+                if baseline_entry is not None:
+                    target_untouched_since_baseline = baseline_entry == (
+                        st_t.st_mtime_ns,
+                        st_t.st_size,
+                    )
+                elif turn_start_ns > 0:
+                    target_untouched_since_baseline = st_t.st_mtime_ns < turn_start_ns
+                else:
+                    target_untouched_since_baseline = True
+                if not (target_untouched_since_baseline or has_guardrail_block):
+                    continue
             # Strictly >= 1s newer than target AND different SHA-256 bytes.
             if st_s.st_mtime_ns <= st_t.st_mtime_ns + 1_000_000_000:
                 continue
@@ -5763,24 +5830,24 @@ def _wiped_slide_count(finding: Any) -> int:
 
 
 #: Default adaptive Step 2.25 request-budget ceiling for large multi-slide /
-#: multi-sheet structural repairs (tightened from 24 -> 14 in Gen 20B so
-#: template restorations batch concisely; Save-Commit Grace +2 still protects
+#: multi-sheet structural repairs (restored to 16 in Gen 21B so multi-slide
+#: template restorations never starve; Save-Commit Grace +2 still protects
 #: against commit-cliff tracebacks).
-INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 14
+INTEGRITY_GATE_BUDGET_MAX_REQUESTS = 16
 
 
 def compute_step225_repair_budget(
     blocking_findings: Sequence[Any],
     *,
-    base_requests: int = 10,
+    base_requests: int = 12,
     max_requests: int = INTEGRITY_GATE_BUDGET_MAX_REQUESTS,
 ) -> int:
     """Compute adaptive Step 2.25 repair request budget for structural wipes.
 
-    Keeps ``base_requests`` (10) for all normal findings (syntax errors, stale
+    Keeps ``base_requests`` (12) for all normal findings (syntax errors, stale
     caches, 1-2 wiped slides, or a single dropped chart). Expands cleanly up to
-    ``max_requests`` (14) only when multi-slide template wipes (3-4 slides ->
-    12, 5+ slides -> 14) or >=2 distinct blocking structural findings (14)
+    ``max_requests`` (16) only when multi-slide template wipes (3-4 slides ->
+    14, 5+ slides -> 16) or >=2 distinct blocking structural findings (16)
     require multi-step XML extraction and visual re-verification.
     """
     budget = base_requests

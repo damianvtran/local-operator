@@ -62,8 +62,9 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, NamedTuple, cast
+from typing import Any, Awaitable, Callable, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -95,7 +96,7 @@ from local_operator.scratchpad import (
 )
 from local_operator.tools import shell_env
 from local_operator.tools.builtin import (
-    EXEC_OUTPUT_LIMIT_CHARS,
+    EVAL_OUTPUT_LIMIT_CHARS,
     TRACEBACK_TAIL_CHARS,
     _bash_output_summary,
     _display_target,
@@ -190,6 +191,40 @@ class EvalParams(BaseModel):
     )
 
 
+#: Tool name exposed by :func:`build_readonly_eval_tool`. Models see the
+#: familiar ``"eval"`` tool name and ``show_image()`` helper while writes are
+#: strictly confined to ``readonly_scratch_root`` across Linux Landlock, macOS
+#: Seatbelt, and universal PEP 578 audit hooks.
+READONLY_EVAL_TOOL_NAME = "eval"
+
+
+class ReadonlyEvalParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    code: str = Field(description="Python code to run in the persistent read-only kernel.")
+    timeout: float = Field(
+        default=EVAL_DEFAULT_TIMEOUT_SECONDS,
+        gt=0,
+        le=EVAL_MAX_TIMEOUT_SECONDS,
+        description=(
+            "Max seconds before the kernel is killed (state is lost). "
+            f"Capped at {EVAL_MAX_TIMEOUT_SECONDS:.0f}s."
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class ReadonlyScriptResult:
+    """Result of one ephemeral read-only script execution via :func:`run_readonly_eval_script`."""
+
+    ok: bool
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool
+    sandbox_mode: Literal["landlock", "seatbelt", "audithook_only"]
+
+
 class _Kernel:
     """One live worker process plus its process-tree ownership and LRU state."""
 
@@ -200,6 +235,8 @@ class _Kernel:
         windows_job: int | None = None,
         scrub_read: int | None = None,
         managed: bool = False,
+        readonly: bool = False,
+        sandbox_mode: str | None = None,
     ) -> None:
         self.process = process
         # On Windows, closing this Job Object is the process-tree equivalent of
@@ -230,6 +267,8 @@ class _Kernel:
         #: must never close such a kernel: its kernel-only clock is wrong
         #: exactly when the runtime is busy (turns, subagents, tool calls).
         self.managed = managed
+        self.readonly = readonly
+        self.sandbox_mode = sandbox_mode
         #: Latched once the cross-process restart marker for this generation
         #: has been written — set only on a SUCCESSFUL write, so a transient
         #: failure retries on the next completed exchange. One write per
@@ -271,12 +310,12 @@ _PROTOCOL_FRAME_LIMIT = 32 * 1024 * 1024
 #: Parent-side bounds for inline ``show_image()`` attachments. Explicit
 #: ``max_edge`` clamps to ``[EVAL_IMAGE_MIN_EDGE, IMAGE_MAX_EDGE]``
 #: (``[256, 1568]``); omitted ``max_edge`` defaults to
-#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``896``) or ``EVAL_IMAGE_TALL_DOC_EDGE``
-#: (``1024``) strictly for tall portrait text pages (``height > width`` and
+#: ``EVAL_IMAGE_DEFAULT_EDGE`` (``1024``) or ``EVAL_IMAGE_TALL_DOC_EDGE``
+#: (``1280``) strictly for tall portrait text pages (``height > width`` and
 #: ``height >= 1300``).
 EVAL_IMAGE_MIN_EDGE = 256
-EVAL_IMAGE_DEFAULT_EDGE = 896
-EVAL_IMAGE_TALL_DOC_EDGE = 1024
+EVAL_IMAGE_DEFAULT_EDGE = 1024
+EVAL_IMAGE_TALL_DOC_EDGE = 1280
 EVAL_IMAGE_MAX_COUNT = 4
 
 
@@ -639,25 +678,92 @@ def _write_marker(session_dir: str, generation: str) -> bool:
         return False
 
 
+def _readonly_root_digest(readonly_scratch_root: Path | str) -> str:
+    ro_root_real = Path(readonly_scratch_root).expanduser().resolve()
+    return hashlib.sha256(str(ro_root_real).encode("utf-8")).hexdigest()[:12]
+
+
+def _readonly_session_key(readonly_scratch_root: Path | str, context: ToolContext | None) -> str:
+    """Isolated registry key for one read-only eval kernel.
+
+    Scoping by both ``readonly_scratch_root`` digest and ``_session_key`` keeps
+    concurrent read-only children (e.g. parallel verifiers) isolated from each
+    other and from the parent session's read-write ``eval`` kernel.
+    """
+    return f"ro:{_readonly_root_digest(readonly_scratch_root)}:{_session_key(context)}"
+
+
 async def close_session_kernel(session_id: str) -> None:
-    """Release a retired session's idle interpreter and reset receipt.
+    """Release a retired session's idle interpreter(s) and reset receipt.
 
     Session disposal first cancels its turn, but an eval may still be unwinding
     (or spawning). Mark that owner for retirement on return rather than killing
     an interpreter under a live protocol exchange. The in-flight call retains
     its normal abort/timeout ownership, and can never repopulate the idle pool.
+    Also reaps any read-only kernels (``ro:<digest>:<session_id>``) belonging
+    to ``session_id``.
     """
-    _LOST_KERNELS.pop(session_id, None)
-    # The process's own history of this key ends here too: if the same process
-    # ever serves the key again (a revived session), the marker file must read
-    # as "a previous kernel existed" again — its state is gone with this one.
-    # The marker FILE itself survives on purpose: a restart's first cell is
-    # exactly who needs it (see the module docstring).
-    _SERVED_KERNEL_KEYS.discard(session_id)
-    if session_id in _ACTIVE_KERNELS:
-        _CLOSE_ON_RETURN.add(session_id)
-    kernel = _KERNELS.pop(session_id, None)
-    if kernel is not None:
+    matching_keys: list[str] = [session_id]
+    seen: set[str] = {session_id}
+    for store in (_KERNELS, _ACTIVE_KERNELS, _LOST_KERNELS, _SERVED_KERNEL_KEYS):
+        for candidate in list(store):
+            if candidate in seen:
+                continue
+            parts = candidate.split(":", 2)
+            if len(parts) == 3 and parts[0] == "ro" and parts[2] == session_id:
+                seen.add(candidate)
+                matching_keys.append(candidate)
+
+    kernels_to_close: list[_Kernel] = []
+    for key in matching_keys:
+        _LOST_KERNELS.pop(key, None)
+        # The process's own history of this key ends here too: if the same process
+        # ever serves the key again (a revived session), the marker file must read
+        # as "a previous kernel existed" again — its state is gone with this one.
+        # The marker FILE itself survives on purpose: a restart's first cell is
+        # exactly who needs it (see the module docstring).
+        _SERVED_KERNEL_KEYS.discard(key)
+        if key in _ACTIVE_KERNELS:
+            _CLOSE_ON_RETURN.add(key)
+        kernel = _KERNELS.pop(key, None)
+        if kernel is not None:
+            kernels_to_close.append(kernel)
+    for kernel in kernels_to_close:
+        await _close_kernel(kernel)
+
+
+async def close_readonly_kernel(
+    readonly_scratch_root: Path | str,
+    session_id: str | None = None,
+) -> None:
+    """Deterministically close read-only eval kernel(s) bound to ``readonly_scratch_root``.
+
+    Callers owning an ephemeral scratch root (e.g. verification children) call
+    this in ``finally:`` before deleting ``readonly_scratch_root`` so no worker
+    process lingers holding open directory handles or memory.
+    """
+    prefix = f"ro:{_readonly_root_digest(readonly_scratch_root)}:"
+    if session_id is not None:
+        target_keys = [f"{prefix}{session_id}"]
+    else:
+        seen: set[str] = set()
+        target_keys = []
+        for store in (_KERNELS, _ACTIVE_KERNELS, _LOST_KERNELS, _SERVED_KERNEL_KEYS):
+            for candidate in list(store):
+                if candidate not in seen and candidate.startswith(prefix):
+                    seen.add(candidate)
+                    target_keys.append(candidate)
+
+    kernels_to_close: list[_Kernel] = []
+    for key in target_keys:
+        _LOST_KERNELS.pop(key, None)
+        _SERVED_KERNEL_KEYS.discard(key)
+        if key in _ACTIVE_KERNELS:
+            _CLOSE_ON_RETURN.add(key)
+        kernel = _KERNELS.pop(key, None)
+        if kernel is not None:
+            kernels_to_close.append(kernel)
+    for kernel in kernels_to_close:
         await _close_kernel(kernel)
 
 
@@ -1059,12 +1165,26 @@ def _remember(key: str, kernel: _Kernel) -> None:
     # cannot immediately invalidate its own successful receipt.
     idle_budget = max(1, MAX_KERNELS - len(_ACTIVE_KERNELS) - len(_BACKGROUND_KERNELS))
     while len(_KERNELS) > idle_budget:
-        _key, evicted = _KERNELS.popitem(last=False)
-        # Safe by construction: this call's kernel was just moved to the
-        # MRU end, and eviction only runs while more than one entry is
-        # resident, so the LRU end it pops can never be the kernel in use.
+        # Prefer evicting idle read-only kernels (`ro:*`) before any
+        # session-managed parent kernel, preserving LRU order within each tier.
+        evict_key: str | None = None
+        for candidate_key in _KERNELS:
+            if candidate_key == key:
+                continue
+            if candidate_key.startswith("ro:"):
+                evict_key = candidate_key
+                break
+        if evict_key is None:
+            for candidate_key in _KERNELS:
+                if candidate_key == key:
+                    continue
+                evict_key = candidate_key
+                break
+        if evict_key is None:
+            break
+        evicted = _KERNELS.pop(evict_key)
         _retire(evicted)
-        _record_reset(_key, "kernel evicted to make room for other active sessions")
+        _record_reset(evict_key, "kernel evicted to make room for other active sessions")
 
 
 def _restore(key: str, kernel: _Kernel, position: int) -> None:
@@ -1095,6 +1215,9 @@ async def _spawn(
     scratchpad_dir: str | None = None,
     managed: bool = False,
     session_id: str = "",
+    *,
+    readonly_scratch_root: Path | str | None = None,
+    env_extra: Mapping[str, str] | None = None,
 ) -> _Kernel:
     """Start a worker with platform-native process-tree ownership.
 
@@ -1161,26 +1284,72 @@ async def _spawn(
     # pops it out of ``os.environ`` as soon as it has resolved it.
     scrub_read: int | None = None
     scrub_write: int | None = None
-    injections: dict[str, str] = {
-        # The scratchpad path rides the same three arms as the bash
-        # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
-        # session, CLEARED when the name is inherited and this session
-        # has none, omitted otherwise. The worker is long-lived and
-        # inherits the environment for its whole life, so an inherited
-        # path would outlive the session that set it.
-        **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
-        # Audit attribution for a `lop` the cell runs, on the bash
-        # tool's three arms. The worker is per session, so the id is
-        # this kernel's own for its whole life.
-        **session_id_env_injection(session_id),
-        # The bash tool's agent-descent marker, which the worker lacked:
-        # a cell's `subprocess.run(["lop", ...])` is as much an agent's
-        # call as a bash command, so every `in_agent_shell()` consumer
-        # (the exec/interactive refusals, the human-only owner-audit
-        # gate of `lop team-bridge holds`) must see it here too
-        # (#4251 security review S-1).
-        AGENT_SHELL_ENV: "1",
-    }
+    ro_root: Path | None = None
+    initial_sandbox_mode: str | None = None
+    if readonly_scratch_root is not None:
+        # Read-only kernels are never session-managed (no cross-process restart
+        # marker writes into session_dir, and preferred for idle eviction).
+        managed = False
+        ro_root = Path(readonly_scratch_root).expanduser().resolve()
+        ro_tmp = ro_root / "tmp"
+        ro_mpl = ro_root / "mplconfig"
+        ro_cache = ro_root / "cache"
+        ro_config = ro_root / "config"
+        ro_data = ro_root / "data"
+        for subdir in (ro_tmp, ro_mpl, ro_cache, ro_config, ro_data):
+            subdir.mkdir(parents=True, exist_ok=True)
+        injections: dict[str, str] = {
+            **session_id_env_injection(session_id),
+            AGENT_SHELL_ENV: "1",
+        }
+        if env_extra:
+            for k, v in env_extra.items():
+                if (
+                    isinstance(k, str)
+                    and isinstance(v, str)
+                    and k
+                    not in {
+                        "HOME",
+                        "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
+                        "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
+                    }
+                ):
+                    injections[k] = v
+        # Confine temp/library cache/config writes inside ro_root without ever
+        # overriding HOME (so ~/Desktop and Path.home() keep resolving to the
+        # real user workspace).
+        injections["LOCAL_OPERATOR_EVAL_READONLY_ROOT"] = str(ro_root)
+        injections["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = ""
+        injections["TMPDIR"] = str(ro_tmp)
+        injections["TMP"] = str(ro_tmp)
+        injections["TEMP"] = str(ro_tmp)
+        injections["MPLCONFIGDIR"] = str(ro_mpl)
+        injections["XDG_CACHE_HOME"] = str(ro_cache)
+        injections["XDG_CONFIG_HOME"] = str(ro_config)
+        injections["XDG_DATA_HOME"] = str(ro_data)
+        injections["LOCAL_OPERATOR_SCRATCHPAD"] = str(ro_root)
+        injections["PYTHONDONTWRITEBYTECODE"] = "1"
+    else:
+        injections = {
+            # The scratchpad path rides the same three arms as the bash
+            # tool's (see ``scratchpad.SCRATCHPAD_PATH_ENV``): set for this
+            # session, CLEARED when the name is inherited and this session
+            # has none, omitted otherwise. The worker is long-lived and
+            # inherits the environment for its whole life, so an inherited
+            # path would outlive the session that set it.
+            **scratchpad_env_injection(ensure_scratchpad_dir(scratchpad_dir)),
+            # Audit attribution for a `lop` the cell runs, on the bash
+            # tool's three arms. The worker is per session, so the id is
+            # this kernel's own for its whole life.
+            **session_id_env_injection(session_id),
+            # The bash tool's agent-descent marker, which the worker lacked:
+            # a cell's `subprocess.run(["lop", ...])` is as much an agent's
+            # call as a bash command, so every `in_agent_shell()` consumer
+            # (the exec/interactive refusals, the human-only owner-audit
+            # gate of `lop team-bridge holds`) must see it here too
+            # (#4251 security review S-1).
+            AGENT_SHELL_ENV: "1",
+        }
     try:
         scrub_read, scrub_write = os.pipe()
         os.set_inheritable(scrub_write, True)
@@ -1244,6 +1413,39 @@ async def _spawn(
         flags = [SAFE_PATH_FLAG, "-u"] if resolved.version >= (3, 11) else ["-u"]
         spawn_argv = [resolved.executable, *flags, worker_script]
         spawn_options["executable"] = resolved.executable
+
+    # Layer 2 (macOS Seatbelt): wrap read-only eval workers with
+    # ShellWriteConfinement.at(ro_root) so kernel syscalls enforce read-everywhere /
+    # write-only-inside-ro_root across Python and any C extension or subprocess.
+    # Falls back cleanly to Layer 3 (PEP 578 audit hook) when sandbox-exec is
+    # unavailable (e.g. inside a nested sandbox).
+    if ro_root is not None and sys.platform == "darwin":
+        from local_operator.tools.confinement import (
+            SANDBOX_EXEC,
+            ShellWriteConfinement,
+            shell_sandbox_unavailable_reason_async,
+        )
+
+        if await shell_sandbox_unavailable_reason_async() is None:
+            ro_confinement = ShellWriteConfinement.at(ro_root)
+            if ro_confinement.unavailable_reason() is None:
+                # In the resolved.is_self branch, spawn_argv[0] is a branded
+                # argv0 label when spawn_options["executable"] holds the real
+                # binary path (or spawn_options["executable"] is None when no
+                # branded link was planted, in which case spawn_argv[0] IS the
+                # real binary). Under sandbox-exec, inner_argv[0] MUST be the
+                # real executable path and spawn_options["executable"] MUST be
+                # SANDBOX_EXEC.
+                real_exe = str(spawn_options.get("executable") or spawn_argv[0])
+                inner_argv = [real_exe, *spawn_argv[1:]]
+                wrapped = ro_confinement.wrap(inner_argv)
+                if wrapped is not None:
+                    spawn_argv = wrapped
+                    spawn_options["executable"] = str(SANDBOX_EXEC)
+                    env["LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX"] = "seatbelt"
+                    initial_sandbox_mode = "seatbelt"
+    if ro_root is not None and initial_sandbox_mode is None:
+        initial_sandbox_mode = "audithook_only"
     spawn_options["env"] = env
 
     # In flight until recorded (QA Q3, PR #3987): see ``spawned.spawning``.
@@ -1285,7 +1487,14 @@ async def _spawn(
     if scrub_write is not None:
         with contextlib.suppress(OSError):
             os.close(scrub_write)
-    return _Kernel(process, windows_job=windows_job, scrub_read=scrub_read, managed=managed)
+    return _Kernel(
+        process,
+        windows_job=windows_job,
+        scrub_read=scrub_read,
+        managed=managed,
+        readonly=(ro_root is not None),
+        sandbox_mode=initial_sandbox_mode,
+    )
 
 
 async def _read_crash_stderr(kernel: _Kernel) -> str:
@@ -1755,7 +1964,7 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
     parts.append(f"--- stdout ---\n{stdout if stdout else '(empty)'}")
     parts.append(f"--- stderr ---\n{stderr if stderr else '(empty)'}")
     text, _spill_details = spill_truncate(
-        "\n".join(parts), "eval", context, EXEC_OUTPUT_LIMIT_CHARS
+        "\n".join(parts), "eval", context, EVAL_OUTPUT_LIMIT_CHARS
     )
     return text
 
@@ -2089,6 +2298,9 @@ async def _render(
     on_update: Callable[[AgentToolUpdate], None] | None,
     code: str,
     reset: str | None = None,
+    *,
+    default_image_max_edge: int | None = None,
+    readonly: bool = False,
 ) -> ToolResult:
     """Build the ToolResult from one worker response.
 
@@ -2172,6 +2384,8 @@ async def _render(
         failure_count,
         printed_count,
         images,
+        default_image_max_edge,
+        readonly,
     )
 
 
@@ -2237,6 +2451,7 @@ def _process_eval_images(
     context: ToolContext | None,
     *,
     tool_call_id: str = "",
+    default_max_edge: int | None = None,
 ) -> tuple[list[ImageContent], list[str]]:
     """Decode, validate, bound, and label inline ``show_image()`` entries off-loop.
 
@@ -2366,6 +2581,13 @@ def _process_eval_images(
             continue
 
         raw_edge = entry.get("max_edge")
+        base_default_edge = (
+            max(EVAL_IMAGE_MIN_EDGE, min(default_max_edge, max_allowed_edge))
+            if isinstance(default_max_edge, int)
+            and not isinstance(default_max_edge, bool)
+            and default_max_edge > 0
+            else EVAL_IMAGE_DEFAULT_EDGE
+        )
         if isinstance(raw_edge, int) and not isinstance(raw_edge, bool) and raw_edge > 0:
             clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(raw_edge, max_allowed_edge))
         elif (
@@ -2376,10 +2598,10 @@ def _process_eval_images(
         ):
             # Preserve legibility on tall portrait document renders (e.g.
             # 1034x1462 or 1654x2339 PDF pages) without escalating landscape
-            # slide decks past the 896px default.
-            clamped_edge = EVAL_IMAGE_TALL_DOC_EDGE
+            # slide decks past the 1024px default.
+            clamped_edge = max(base_default_edge, EVAL_IMAGE_TALL_DOC_EDGE)
         else:
-            clamped_edge = EVAL_IMAGE_DEFAULT_EDGE
+            clamped_edge = base_default_edge
 
         try:
             payload, wire_mime, summary = bound_image_for_model(raw, info, max_edge=clamped_edge)
@@ -2450,6 +2672,8 @@ def _build_render_result(
     failure_count: int = 0,
     printed_count: int = 0,
     images: list[Any] | None = None,
+    default_image_max_edge: int | None = None,
+    readonly: bool = False,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
@@ -2462,7 +2686,12 @@ def _build_render_result(
     """
     stdout = _scrub_eval_stream(stdout, context)
     stderr = _scrub_eval_stream(stderr, context)
-    image_blocks, image_lines = _process_eval_images(images, context, tool_call_id=tool_call_id)
+    image_blocks, image_lines = _process_eval_images(
+        images,
+        context,
+        tool_call_id=tool_call_id,
+        default_max_edge=default_image_max_edge,
+    )
     # FIRST line of the body in BOTH renderings: the model must read that
     # earlier state is gone before any output or error text it could otherwise
     # interpret against a namespace it built three calls ago. Leading the body
@@ -2496,7 +2725,7 @@ def _build_render_result(
     # while the pad line is state of the pad the cell named (see
     # ``_eval_pad_write_check``). It costs nothing when it does not fire, which
     # is the ordinary cell — the gate is then pure string work.
-    pad_line = _eval_pad_write_check(code, context)
+    pad_line = None if readonly else _eval_pad_write_check(code, context)
     if pad_line:
         notice.append(pad_line)
     secret_line = _eval_secret_steer(code, context)
@@ -2504,7 +2733,7 @@ def _build_render_result(
         notice.append(secret_line)
 
     def assemble(lead: list[str]) -> str:
-        if printed_failures and len("\n".join(notice + lead)) > EXEC_OUTPUT_LIMIT_CHARS:
+        if printed_failures and len("\n".join(notice + lead)) > EVAL_OUTPUT_LIMIT_CHARS:
             # About to be elided: say the printed failures up front after all.
             notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
         return "\n".join(notice + lead)
@@ -2518,7 +2747,7 @@ def _build_render_result(
             + image_lines
             + [_bash_output_summary(stdout, stderr)]
         )
-        text, spill_details = spill_truncate(body, "eval", context, EXEC_OUTPUT_LIMIT_CHARS)
+        text, spill_details = spill_truncate(body, "eval", context, EVAL_OUTPUT_LIMIT_CHARS)
         details = spill_details
         if display:
             details = {**(details or {}), "display": display}
@@ -2549,7 +2778,7 @@ def _build_render_result(
             "re-run show_image() cleanly without the failing code to view.]"
         )
     body = assemble([error_text, *image_lines, *omitted_note, _bash_output_summary(stdout, stderr)])
-    text, spill_details = spill_truncate(body, "eval", context, EXEC_OUTPUT_LIMIT_CHARS)
+    text, spill_details = spill_truncate(body, "eval", context, EVAL_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
     if image_blocks:
@@ -2808,8 +3037,440 @@ def sync_eval_tool_background_schema(tool: AgentTool, *, allow_background: bool)
     return tool.model_copy(update={"parameters": stripped})
 
 
-def build_eval_tool() -> AgentTool:
+def _normalize_sandbox_mode(
+    raw: Any, fallback: str | None = None
+) -> Literal["landlock", "seatbelt", "audithook_only"]:
+    for candidate in (raw, fallback):
+        if candidate == "landlock":
+            return "landlock"
+        if candidate == "seatbelt":
+            return "seatbelt"
+        if candidate == "audithook_only":
+            return "audithook_only"
+    return "audithook_only"
+
+
+async def _execute_readonly_eval(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: AbortSignal | None,
+    on_update: Callable[[AgentToolUpdate], None] | None,
+    context: ToolContext | None,
+    *,
+    readonly_scratch_root: Path,
+    default_image_max_edge: int | None = None,
+) -> ToolResult:
+    """Execute one Python cell in an isolated, read-only confined kernel."""
+    try:
+        params = ReadonlyEvalParams(**args)
+    except ValidationError as exc:
+        return _validation_error(tool_call_id, READONLY_EVAL_TOOL_NAME, exc)
+    if not params.code.strip():
+        return _error(tool_call_id, READONLY_EVAL_TOOL_NAME, "code must be a non-empty string")
+
+    confinement = confinement_of(context)
+    if confinement is not None:
+        return _error(
+            tool_call_id,
+            READONLY_EVAL_TOOL_NAME,
+            "refused: this session is confined to "
+            f"{confinement.root}; the Python kernel is a general execution "
+            "environment this boundary does not cover",
+        )
+
+    if signal is not None and signal.aborted:
+        return _error(
+            tool_call_id,
+            READONLY_EVAL_TOOL_NAME,
+            f"aborted ({signal.reason or 'aborted'}): code not run",
+            details={FAULT_KEY: FAULT_ABORTED},
+        )
+
+    cell = _scan_secret_cell(params.code)
+    if cell.refused and (cell.blocking or not secret_redaction_live(context)):
+        return _error(
+            tool_call_id,
+            READONLY_EVAL_TOOL_NAME,
+            _secret_sink_refusal(cell, text=params.code, tool_name=READONLY_EVAL_TOOL_NAME),
+        )
+
+    _reap_idle(time.monotonic())
+
+    key = _readonly_session_key(readonly_scratch_root, context)
+    idle = _KERNELS.get(key)
+    if idle is not None and idle.process.returncode is not None:
+        _KERNELS.pop(key)
+        _retire(idle)
+        _record_reset(key, "idle Python kernel exited")
+
+    if key in _ACTIVE_KERNELS:
+        return _error(
+            tool_call_id,
+            READONLY_EVAL_TOOL_NAME,
+            "Session kernel is busy; wait for the current eval call to finish.",
+        )
+
+    receipt = _LOST_KERNELS.pop(key, None)
+    reset = receipt
+    _ACTIVE_KERNELS.add(key)
+
+    kernel = _KERNELS.pop(key, None)
+    if kernel is None:
+        try:
+            kernel = await _spawn(
+                _safe_cwd(context),
+                key,
+                scratchpad_dir=None,
+                managed=False,
+                session_id=_session_id_of(context),
+                readonly_scratch_root=readonly_scratch_root,
+            )
+        except OSError as exc:
+            _ACTIVE_KERNELS.discard(key)
+            _CLOSE_ON_RETURN.discard(key)
+            if receipt is not None:
+                _record_reset(key, receipt)
+            return _error(
+                tool_call_id, READONLY_EVAL_TOOL_NAME, f"failed to start Python kernel: {exc}"
+            )
+        except BaseException:
+            _ACTIVE_KERNELS.discard(key)
+            _CLOSE_ON_RETURN.discard(key)
+            if receipt is not None:
+                _record_reset(key, receipt)
+            raise
+    kernel.last_used = time.monotonic()
+
+    request_id = uuid.uuid4().hex
+    # Read-only kernels NEVER expose parent tool-bridge callbacks.
+    fg_request: dict[str, Any] = {
+        "id": request_id,
+        "code": params.code,
+        "tool_bridge": False,
+    }
+    if default_image_max_edge is not None:
+        fg_request["default_image_max_edge"] = default_image_max_edge
+    session_creds = _session_credentials_snapshot(context)
+    if session_creds:
+        fg_request["session_credentials"] = session_creds
+
+    exchange = asyncio.create_task(
+        _exchange(
+            kernel,
+            fg_request,
+            request_id,
+            dispatch_tool=None,
+        )
+    )
+    abort_waiter = asyncio.create_task(signal.wait()) if signal is not None else None
+
+    response: dict[str, Any] | None = None
+    crash: _WorkerCrash | None = None
+    timed_out = False
+    aborted = False
+    externally_cancelled = False
+    try:
+        waiters: list[asyncio.Task[Any]] = [exchange]
+        if abort_waiter is not None:
+            waiters.append(abort_waiter)
+        done, _pending = await asyncio.wait(
+            waiters, timeout=params.timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if exchange in done:
+            try:
+                response = exchange.result()
+            except _WorkerCrash as exc:
+                crash = exc
+            except Exception as exc:  # noqa: BLE001 - protocol failures retire state
+                crash = _WorkerCrash(f"eval protocol exchange failed: {type(exc).__name__}: {exc}")
+        elif abort_waiter is not None and abort_waiter in done:
+            aborted = True
+        else:
+            timed_out = True
+    except asyncio.CancelledError:
+        externally_cancelled = True
+        raise
+    finally:
+        if response is None:
+            exchange.cancel()
+            with contextlib.suppress(BaseException):
+                await exchange
+        if abort_waiter is not None and not abort_waiter.done():
+            abort_waiter.cancel()
+            with contextlib.suppress(BaseException):
+                await abort_waiter
+        if externally_cancelled:
+            _retire(kernel)
+        dispose_requested = key in _CLOSE_ON_RETURN
+        _CLOSE_ON_RETURN.discard(key)
+        _ACTIVE_KERNELS.discard(key)
+
+    if aborted or timed_out:
+        _retire(kernel)
+        if aborted:
+            return _lost_state_error(
+                tool_call_id,
+                f"aborted ({signal.reason if signal else 'aborted'}): kernel killed mid-run",
+                details={FAULT_KEY: FAULT_ABORTED},
+            )
+        return _lost_state_error(
+            tool_call_id,
+            f"TIMEOUT after {params.timeout}s: kernel killed mid-run.",
+        )
+    if crash is not None:
+        _retire(kernel)
+        redacted = _redact_for_context(crash.stderr, context)
+        detail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
+        return _error(
+            tool_call_id,
+            READONLY_EVAL_TOOL_NAME,
+            "Python kernel crashed while running the code (fatal signal or "
+            "os._exit — it cannot be caught in-process).\n"
+            "Session state was lost — the kernel restarts fresh on the next "
+            f"call.\n--- stderr (tail) ---\n{detail}",
+        )
+
+    sandbox_mode = _normalize_sandbox_mode(
+        (response or {}).get("sandbox_mode"), kernel.sandbox_mode
+    )
+    kernel.sandbox_mode = sandbox_mode
+    kernel.last_used = time.monotonic()
+    if dispose_requested:
+        _retire(kernel)
+    else:
+        _remember(key, kernel)
+    # Never write session restart markers into session_dir for read-only kernels.
+    result = await _render(
+        tool_call_id,
+        response or {},
+        context,
+        on_update,
+        code=params.code,
+        reset=reset,
+        default_image_max_edge=default_image_max_edge,
+        readonly=True,
+    )
+    details: dict[str, Any] = {
+        **(result.details or {}),
+        "kernel_generation": kernel.generation,
+        "readonly": True,
+        "sandbox_mode": sandbox_mode,
+    }
+    if reset is not None:
+        details["kernel_reset"] = True
+        details["reset_reason"] = reset
+        details["code_executed"] = True
+    result.details = details
+    return result
+
+
+async def run_readonly_eval_script(
+    script_path: Path,
+    *,
+    cwd: str | Path,
+    readonly_scratch_root: Path | str,
+    timeout_s: float = 30.0,
+    env_extra: Mapping[str, str] | None = None,
+) -> ReadonlyScriptResult:
+    """Run ``script_path`` once inside an ephemeral 3-layer read-only eval worker.
+
+    Spawns a fresh worker via :func:`_spawn` with the exact same workspace
+    Python resolution, writable ``TMPDIR``/``MPLCONFIGDIR``/XDG subdirs inside
+    ``readonly_scratch_root``, and Landlock/Seatbelt/audit-hook enforcement as
+    :func:`build_readonly_eval_tool`, then unconditionally closes and reaps the
+    worker process group in ``finally:``.
+    """
+    resolved_script = Path(script_path).expanduser().resolve()
+    ro_root = Path(readonly_scratch_root).expanduser().resolve()
+    work_cwd = str(Path(cwd).expanduser().resolve())
+
+    try:
+        script_source = await asyncio.to_thread(resolved_script.read_text, "utf-8")
+    except OSError as exc:
+        return ReadonlyScriptResult(
+            ok=False,
+            returncode=2,
+            stdout="",
+            stderr=f"failed to read script {resolved_script}: {exc}",
+            timed_out=False,
+            sandbox_mode="audithook_only",
+        )
+
+    try:
+        kernel = await _spawn(
+            work_cwd,
+            session_key=f"ro-script:{uuid.uuid4().hex[:8]}",
+            scratchpad_dir=None,
+            managed=False,
+            session_id="",
+            readonly_scratch_root=ro_root,
+            env_extra=env_extra,
+        )
+    except OSError as exc:
+        return ReadonlyScriptResult(
+            ok=False,
+            returncode=1,
+            stdout="",
+            stderr=f"failed to start read-only eval worker: {exc}",
+            timed_out=False,
+            sandbox_mode="audithook_only",
+        )
+
+    fallback_mode = _normalize_sandbox_mode(kernel.sandbox_mode)
+    driver_code = (
+        "import sys as _ro_sys, traceback as _ro_tb\n"
+        f"_ro_script = {str(resolved_script)!r}\n"
+        f"_ro_source = {script_source!r}\n"
+        "_ro_sys.argv = [_ro_script]\n"
+        "_ro_rc = 0\n"
+        "_ro_ns = {\n"
+        "    '__name__': '__main__',\n"
+        "    '__file__': _ro_script,\n"
+        "    'RO_SCRATCH_DIR': RO_SCRATCH_DIR,\n"
+        "}\n"
+        "try:\n"
+        "    exec(compile(_ro_source, _ro_script, 'exec'), _ro_ns)\n"
+        "except SystemExit as _ro_exc:\n"
+        "    if _ro_exc.code is None:\n"
+        "        _ro_rc = 0\n"
+        "    elif isinstance(_ro_exc.code, int):\n"
+        "        _ro_rc = int(_ro_exc.code)\n"
+        "    else:\n"
+        "        print(_ro_exc.code, file=_ro_sys.stderr)\n"
+        "        _ro_rc = 1\n"
+        "except Exception:\n"
+        "    _ro_tb.print_exc(file=_ro_sys.stderr)\n"
+        "    _ro_rc = 1\n"
+        "_ro_rc\n"
+    )
+    request_id = uuid.uuid4().hex
+    request: dict[str, Any] = {
+        "id": request_id,
+        "code": driver_code,
+        "tool_bridge": False,
+    }
+    try:
+        try:
+            response = await asyncio.wait_for(
+                _exchange(kernel, request, request_id, dispatch_tool=None),
+                timeout=timeout_s,
+            )
+        except TimeoutError:
+            return ReadonlyScriptResult(
+                ok=False,
+                returncode=-1,
+                stdout="",
+                stderr=f"TIMEOUT after {timeout_s}s",
+                timed_out=True,
+                sandbox_mode=fallback_mode,
+            )
+        except _WorkerCrash as exc:
+            rc = kernel.process.returncode
+            return ReadonlyScriptResult(
+                ok=False,
+                returncode=int(rc) if isinstance(rc, int) and rc != 0 else 1,
+                stdout="",
+                stderr=exc.stderr,
+                timed_out=False,
+                sandbox_mode=fallback_mode,
+            )
+
+        sandbox_mode = _normalize_sandbox_mode(response.get("sandbox_mode"), fallback_mode)
+        stdout_text = str(response.get("stdout") or "")
+        stderr_text = str(response.get("stderr") or "")
+        if not response.get("ok"):
+            err = str(response.get("error") or "")
+            if err:
+                stderr_text = f"{stderr_text}\n{err}".strip() if stderr_text else err
+            return ReadonlyScriptResult(
+                ok=False,
+                returncode=1,
+                stdout=stdout_text,
+                stderr=stderr_text,
+                timed_out=False,
+                sandbox_mode=sandbox_mode,
+            )
+        raw_result = response.get("result")
+        try:
+            returncode = int(str(raw_result)) if raw_result is not None else 0
+        except ValueError:
+            returncode = 0
+        return ReadonlyScriptResult(
+            ok=(returncode == 0),
+            returncode=returncode,
+            stdout=stdout_text,
+            stderr=stderr_text,
+            timed_out=False,
+            sandbox_mode=sandbox_mode,
+        )
+    finally:
+        await _close_kernel(kernel)
+
+
+def build_readonly_eval_tool(
+    readonly_scratch_root: Path | str,
+    *,
+    default_image_max_edge: int | None = None,
+) -> AgentTool:
+    """Build a read-only ``eval`` tool confined to ``readonly_scratch_root``.
+
+    Exposes the familiar ``"eval"`` tool name and ``show_image()`` helper on a
+    persistent workspace Python kernel whose writes are enforced strictly inside
+    ``readonly_scratch_root`` (Linux Landlock LSM + macOS Seatbelt + PEP 578
+    audit hook), with no parent ``tool()`` bridge and ``approval_tier="read"``.
+    """
+    resolved_root = Path(readonly_scratch_root).expanduser().resolve()
+
+    @_guard(READONLY_EVAL_TOOL_NAME)
+    async def _execute_ro(
+        tool_call_id: str,
+        args: dict[str, Any],
+        signal: AbortSignal | None = None,
+        on_update: Callable[[AgentToolUpdate], None] | None = None,
+        context: ToolContext | None = None,
+    ) -> ToolResult:
+        return await _execute_readonly_eval(
+            tool_call_id,
+            args,
+            signal,
+            on_update,
+            context,
+            readonly_scratch_root=resolved_root,
+            default_image_max_edge=default_image_max_edge,
+        )
+
     return AgentTool(
+        name=READONLY_EVAL_TOOL_NAME,
+        label="Python (read-only)",
+        describe_approval=_describe_eval_approval,
+        description=(
+            "Run Python in a persistent read-only workspace kernel. Full read "
+            "access to workspace files; writes are strictly confined to "
+            "RO_SCRATCH_DIR (pre-bound Path, also in "
+            "os.environ['LOCAL_OPERATOR_SCRATCHPAD']). State survives across "
+            "calls. Use show_image(source, caption='', max_edge=...) to render "
+            "up to 4 inline images per call."
+        ),
+        parameters=ReadonlyEvalParams.model_json_schema(),
+        approval_tier="read",
+        concurrency="exclusive",
+        interruptible=True,
+        execute=_execute_ro,
+    )
+
+
+def build_eval_tool(
+    *,
+    readonly_scratch_root: Path | str | None = None,
+    default_image_max_edge: int | None = None,
+    allow_background: bool = True,
+) -> AgentTool:
+    if readonly_scratch_root is not None:
+        return build_readonly_eval_tool(
+            readonly_scratch_root=readonly_scratch_root,
+            default_image_max_edge=default_image_max_edge,
+        )
+    tool = AgentTool(
         name="eval",
         label="Python",
         describe_approval=_describe_eval_approval,
@@ -2837,3 +3498,4 @@ def build_eval_tool() -> AgentTool:
         interruptible=True,
         execute=execute_eval,
     )
+    return sync_eval_tool_background_schema(tool, allow_background=allow_background)

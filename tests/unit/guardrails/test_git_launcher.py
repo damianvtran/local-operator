@@ -494,6 +494,58 @@ def test_unnamed_bare_repository_is_not_read_and_not_passed(
     assert "laid out as a bare repository" in refused[0] and "--git-dir" in refused[0]
 
 
+def test_run_git_marks_a_timed_out_read_in_the_timed_out_list(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_git appends True to ``timed_out`` when the read is cut by the timeout."""
+    from local_operator.guardrails import git_secrets
+
+    def slow_prepare(cmd: list[str], **kwargs: object) -> tuple[list[str], dict[str, str]]:
+        return ["/bin/sleep", "5"], dict(kwargs.get("base") or {})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_secrets.git_launcher, "prepare", slow_prepare)
+    timed_out: list[bool] = []
+    result = git_secrets._run_git(
+        ["rev-parse", "--git-dir"], cwd=str(repo), timeout=0.05, timed_out=timed_out
+    )
+    assert result is None
+    assert timed_out == [True]
+
+
+def test_a_timed_out_bare_probe_is_a_busy_hold_not_a_bare_repository(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow 3 s read under load must not be read as a bare-repository layout."""
+    from local_operator.guardrails import git_secrets
+
+    path = home / "clean"
+    path.mkdir()
+    _git(path, "init", "-q")
+    (path / "f.txt").write_text("one\n")
+    _git(path, "add", ".")
+    _git(path, "commit", "-qm", "one")
+    _git(home, "init", "-q", "--bare", "clean-origin.git")
+    _git(path, "remote", "add", "origin", str(home / "clean-origin.git"))
+    _git(path, "push", "-q", "origin", "main")
+    _git(path, "fetch", "-q", "origin")
+
+    real = git_secrets._run_git
+
+    def slow(args: object, **kwargs: object) -> object:
+        if "rev-parse" in args and "--git-dir" in args:  # type: ignore[operator]
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)  # type: ignore[union-attr]
+            return None
+        return real(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_secrets, "_run_git", slow)
+    refused = check_git_secret_leak("git push", cwd=str(path))
+    assert refused is not None
+    assert "timed out" in refused[0] and "(busy hold)" in refused[0]
+    assert "laid out as a bare repository" not in refused[0]
+
+
 def test_named_bare_repository_is_scanned_as_before(home: Path, repo: Path) -> None:
     bare = home / "mirror.git"
     _git(home, "clone", "-q", "--bare", str(repo), "mirror.git")
