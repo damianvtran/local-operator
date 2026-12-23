@@ -399,15 +399,16 @@ _KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE = re.compile(
 )
 _KUBECTL_SAFE_GOTEMPLATE_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|`[^`]*`)$')
 _KUBECTL_SAFE_GOTEMPLATE_RANGE_RE = re.compile(r"^range\s+\.items$")
-#: A keys-only iteration of the ``.data`` map: ``range $k[, $v] := .data``.
-#: Printing ONLY the bound key variable yields the secret's key names (the same
-#: metadata-level output the refusal prescribes as
-#: ``-o jsonpath='{.data}' | jq 'keys'``); the bound value variable, in either
-#: of its names, stays rejected by the loop (it is not the key variable).
-#: The two-variable form is accepted only when the names differ, so a template
-#: cannot bind one name twice and print the value under the key's name.
+#: A keys-only iteration of the ``.data`` map: ``range $k, $v := .data`` (both
+#: variables required: Go's single-variable ``range $v := .data`` binds the map
+#: VALUE, not the key). Printing ONLY the bound key variable yields the
+#: secret's key names (the same metadata-level output the refusal prescribes
+#: as ``-o jsonpath='{.data}' | jq 'keys'``); the bound value variable stays
+#: rejected by the loop (it is not the key variable). The names must differ,
+#: so a template cannot bind one name twice and print the value under the
+#: key's name.
 _KUBECTL_SAFE_GOTEMPLATE_KEY_RANGE_RE = re.compile(
-    r"^range\s+\$([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*\$([A-Za-z_][A-Za-z0-9_]*))?\s*:=\s*\.data$"
+    r"^range\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*\.data$"
 )
 
 #: Maximum recursion depth for nested substitutions / ``sh -c``.
@@ -890,7 +891,7 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
     Returns ``True`` ONLY when every expression in the template provably reads
     exclusively allowlisted scalar ``.metadata`` fields or ``.metadata.labels``,
     ``.type``, ``.kind``, ``.apiVersion``, or ``.immutable`` (optionally over
-    ``.items``), or the bound key variable of a ``range $k := .data`` key
+    ``.items``), or the bound key variable of a ``range $k, $v := .data`` key
     listing (key names only, never the value variable). Any file-backed format,
     unbalanced delimiter, root dump (``.``, ``@``, ``$``), variable binding,
     pipeline, dynamic indexing, or unknown construct fails closed (``False``).

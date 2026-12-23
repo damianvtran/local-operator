@@ -998,6 +998,11 @@ _W3_3_KUBECTL_METADATA = [
         "'{{range $k, $k := .data}}{{$k}}{{\"\\n\"}}{{end}}' | sed 's/a/b/'"
     ),
     "kubectl get secret db -o go-template='{{range $k := .data}}{{end}}{{$k}}' | sed 's/a/b/'",
+    # Single-variable `range $v := .data` binds the map VALUE in Go templates.
+    (
+        "kubectl get secret db -o go-template="
+        "'{{range $v := .data}}{{$v}}{{\"\\n\"}}{{end}}' | sed 's/a/b/'"
+    ),
     "kubectl get secret db -o go-template='{{$k := .data}}{{$k}}' | sed 's/a/b/'",
 ]
 
@@ -1066,10 +1071,6 @@ def test_w3_bypass_vectors_blocked(command: str) -> None:
         (
             "kubectl get secret db -o go-template="
             "'{{range $k, $_ := .data}}{{$k}}{{\"\\n\"}}{{end}}' | grep -i firebase | head -20"
-        ),
-        (
-            "kubectl get secret db -o go-template="
-            "'{{range $k := .data}}{{$k}}{{\"\\n\"}}{{end}}' | grep -i QA | head -20"
         ),
         "kubectl get secret db -o custom-columns=NS:.metadata.namespace,UID:{.metadata.uid}",
     ],
