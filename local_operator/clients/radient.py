@@ -695,6 +695,26 @@ def _no_ambient_credential(request: requests.PreparedRequest) -> requests.Prepar
     return request
 
 
+class _HandoffBody:
+    """A request body that reports when its last byte has been handed to the socket.
+
+    ``__len__`` keeps a ``Content-Length`` header (no chunked encoding), and the
+    bytes are exactly what ``requests`` would have produced for ``json=``.
+    """
+
+    def __init__(self, data: bytes, on_handoff: Callable[[], None]) -> None:
+        self._data = data
+        self._on_handoff = on_handoff
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self):  # -> Iterator[bytes]
+        for start in range(0, len(self._data), 16384):
+            yield self._data[start : start + 16384]
+        self._on_handoff()
+
+
 class RadientClient:
     """Client for interacting with the Radient API.
 
@@ -1542,10 +1562,26 @@ class RadientClient:
     # and redirects are refused so the person's bearer is never re-sent.
 
     def _guard_call(
-        self, method: str, path: str, *, action: str, stop_epoch: int | None = None, **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        action: str,
+        stop_epoch: int | None = None,
+        on_body_handoff: Callable[[], None] | None = None,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         url = f"{self.base_url}/guard/{path}"
         headers = self._get_headers(content_type="application/json")
+        if on_body_handoff is not None and "json" in kwargs:
+            # The Guard dispatch gate must be released when the BODY is handed to
+            # the transport, not when the response arrives. ``requests`` offers no
+            # such event for ``json=``, so send the identical bytes through an
+            # iterable that reports its own exhaustion (Content-Length is kept via
+            # ``__len__``, so the wire is unchanged).
+            kwargs["data"] = _HandoffBody(
+                json.dumps(kwargs.pop("json"), allow_nan=False).encode("utf-8"), on_body_handoff
+            )
         if stop_epoch is not None:
             headers["Radient-Guard-Epoch"] = str(stop_epoch)
         try:
@@ -1634,11 +1670,20 @@ class RadientClient:
             "POST", "consents", action="record your Radient Guard answer", json=dict(envelope)
         )
 
-    def guard_ingest(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+    def guard_ingest(
+        self,
+        envelope: Mapping[str, Any],
+        *,
+        on_body_handoff: Callable[[], None] | None = None,
+    ) -> Dict[str, Any]:
         """``POST /v1/guard/ingest``: one install-key-signed batch (v2 work-only contract)."""
 
         return self._guard_call(
-            "POST", "ingest", action="send Radient Guard stats", json=dict(envelope)
+            "POST",
+            "ingest",
+            action="send Radient Guard stats",
+            on_body_handoff=on_body_handoff,
+            json=dict(envelope),
         )
 
     def guard_ingest_v2(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1646,11 +1691,20 @@ class RadientClient:
 
         return self.guard_ingest(envelope)
 
-    def guard_ingest_traces(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:
+    def guard_ingest_traces(
+        self,
+        envelope: Mapping[str, Any],
+        *,
+        on_body_handoff: Callable[[], None] | None = None,
+    ) -> Dict[str, Any]:
         """``POST /v1/guard/traces``: work-only v2 install-key-signed trace batch."""
 
         return self._guard_call(
-            "POST", "traces", action="send Radient Guard traces", json=dict(envelope)
+            "POST",
+            "traces",
+            action="send Radient Guard traces",
+            on_body_handoff=on_body_handoff,
+            json=dict(envelope),
         )
 
     def guard_create_report_action_v2(self, envelope: Mapping[str, Any]) -> Dict[str, Any]:

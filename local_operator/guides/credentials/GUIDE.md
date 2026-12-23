@@ -339,7 +339,7 @@ Inspect only `lop vault status --json | jq '{state,available,connected,can_share
 Report the state, not the full output. If signed out, ineligible for Team or locally stopped, stop and say why.
 For transfers use `transfer_state`, not Vault `available`: `ready` means local setup, not permission.
 `signin_required`: run `lop login radient`; after the operator signs in via browser, ask for a new explicit request.
-Missing (older build), unknown or `unavailable`? No transfer. Never retry or reroute a send, even via a person.
+Missing (older build), unknown or `unavailable`? No transfer; the `radient-vault` guide, if listed, has the other route. Never retry or reroute a send, even via a person.
 `enroll_required` is for Vault access only. `connected` doesn't prove write access; native `can_share` isn't authoritative.
 Ready but tool absent? Check a fresh session. Unknown command? Check `lop --version` for an unsupported build.
 Report holds and refusals. No hidden operations, re-entry or values in chat, a Team Bridge message, PR or shared or committed file.

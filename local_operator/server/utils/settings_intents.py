@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from local_operator.atomic_files import is_link
+from local_operator.session import transcript_index
 
 logger = logging.getLogger(__name__)
 
@@ -735,6 +736,7 @@ class SettingsApplier:
         update_stopping: Callable[[], bool] | None = None,
     ) -> None:
         self.store = IntentStore(config_dir)
+        self._config_dir = config_dir
         self.driver = driver
         self._publish = publish
         self.clock = clock
@@ -1077,9 +1079,14 @@ class SettingsApplier:
                     return
                 state.wake.clear()
                 self._active_steps += 1
+                # Someone is watching this pick land. Background index scans give way
+                # to it exactly as they did to its POST (``server.early_paint_hold``);
+                # their own pause budget still bounds a slow attempt.
+                release = transcript_index.hold_pick(self._config_dir, session_id)
                 try:
                     delay = await self._step(session_id)
                 finally:
+                    release()
                     self._active_steps -= 1
                 if delay is None:
                     return

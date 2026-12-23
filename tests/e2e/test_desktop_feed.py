@@ -397,6 +397,17 @@ def _publish_record(root: Path, session_id: str, **fields: Any) -> Path:
     )
 
 
+async def _first_boot_settled() -> None:
+    """Wait for the writes a fresh store's first boot makes behind the server.
+
+    Aida and the Librarian each pin themselves, and the Librarian arms a wake, from
+    tasks the server schedules and never awaits. The workspace-rest receipt is fenced
+    on those files and a pin rings the catalogue doorbell, so a boot write landing
+    mid-test is correct behaviour that looks like a failure.
+    """
+    await asyncio.gather(app.state.aida_boot_task, app.state.librarian_boot_task)
+
+
 @pytest.mark.asyncio
 async def test_workspace_rest_uses_existing_catalogue_and_feed_authority(
     desktop_server, record_property
@@ -405,6 +416,7 @@ async def test_workspace_rest_uses_existing_catalogue_and_feed_authority(
     from local_operator.session_lease import acquire_session_lease
 
     root, client = desktop_server
+    await _first_boot_settled()
     sid = "dede" * 3
     directory = root / "sessions" / sid
     directory.mkdir(parents=True)
@@ -1675,6 +1687,7 @@ async def test_a_pin_written_over_the_route_rings_the_catalogue_doorbell(
        counter it would have announced.
     """
     root, client = desktop_server
+    await _first_boot_settled()
     session_id = await _create(client, workspace, "44444444-4444-4444-8444-444444444401")
 
     async with client.stream("GET", "/v1/desktop/events") as response:

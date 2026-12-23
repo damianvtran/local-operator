@@ -5892,6 +5892,20 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     return release
 
 
+def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+    """Make background scans give way to a settings pick; returns the release.
+
+    Under a key of its own (no session id contains a colon), not the session's: a
+    paint hold also defers the START of its own session's scan for up to
+    :data:`_PAINT_HOLD_CEILING_S`, which is right for a first frame and wrong for a
+    pick, whose attempt may start a runtime. This way every scan treats a pick as
+    another conversation's open: at most :data:`_YIELD_BUDGET_S` before it starts and
+    the same while it runs, and nothing at all once the hold is
+    :data:`_YIELD_HOLD_STALE_S` old.
+    """
+    return hold_paint(config_dir, f"pick:{session_id}")
+
+
 # ---------------------------------------------------------------------------
 # Yielding to other opens: a background scan never starves another first frame
 # ---------------------------------------------------------------------------
