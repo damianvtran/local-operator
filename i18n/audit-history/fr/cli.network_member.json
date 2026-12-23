@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "cli.network_member",
-  "history_sha256": "4fb12b6d14fc107222be2259b081fac72a084d44320481e9dc034c017544ee64",
+  "history_sha256": "3b2ca77a3540571a3261fea09ac33492da4c04c3c577f48360ffd4cd268da618",
   "entries": [
     {
       "locale": "fr",
@@ -24,6 +24,39 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the fr catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/fr.md. French: relais (glossary), autorisation (as in the pool-grant copy), modifier l’autorisation for the grant change, fine insécable (U+202F) before ; as the fr punctuation rule requires, curly apostrophe U+2019 throughout; 'View' kept Latin as the named permission; addresses vous (relancez/redémarrez), 'le relais actif' as in cli.network_sessions.relay_unpaged. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the fr locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "850676c14bf2222692039ff51010cbd88e247d5171e633e45cae274aa3f9cdc2",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team subagent, independent; did not author the translations or the en source)",
+        "session": "673e7b007e65",
+        "model": "radient/auto",
+        "fallback": "none observed in this session",
+        "date": "2026-12-22",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 1,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit 2026-12-22 of 3/3 keys vs en 72ac94f4ac86 + sidecar: autorisation, vous register, 'View' Latin; 0 blocker/major; 1 MINOR: caps_unconfirmed has U+0020 before ';' (fr style guide requires U+202F)."
     }
   ]
 }

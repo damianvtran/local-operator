@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "cli.network_member",
-  "history_sha256": "112d8b2f7c766eebaf7d85b8d05d3ee49c8bfa8b9959d84cfd34171150e9a936",
+  "history_sha256": "a1a17940966d5ea64f348d657cf185d2a5aac95046ebeeb6a66f2fea348ae5a4",
   "entries": [
     {
       "locale": "ru",
@@ -24,6 +24,39 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the ru catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/ru.md. Russian: ретранслятор (glossary), разрешение for grant (as in the pool-grant copy), отзыв for revoke with операция отзыва to keep the noun unambiguous; 'View' kept Latin, undeclined; «запущенный ретранслятор», «текущая версия» (as in tui.update), «прежде чем повторять попытку»; Latin ; punctuation, no typographic spacing before punctuation; ё written where the word has it (завершён). The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the ru locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "ru",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "c62d671f9cd70dd514a998a75a2e8e204bee82a1d0324f96359cdc1ecb130bd9",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team subagent, independent; did not author the translations or the en source)",
+        "session": "673e7b007e65",
+        "model": "radient/auto",
+        "fallback": "none observed in this session",
+        "date": "2026-12-22",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 1,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit 2026-12-22 of 3/3 keys vs en 72ac94f4ac86 + sidecar: ретранслятор, вы register, 'View' Latin; 0 blocker/major; 1 MINOR: «разрешение» vs the ru guide's recorded «право `update`» for a mesh grant."
     }
   ]
 }

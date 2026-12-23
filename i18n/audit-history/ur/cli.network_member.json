@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "cli.network_member",
-  "history_sha256": "e9c31702d804cee15118f2231cd8997e16382526f12a6f2e8f03e5161222674f",
+  "history_sha256": "47f5ff3228bec3ffb2e16f7042ade83ee4dabd5ec3a07008e23622b1230091f8",
   "entries": [
     {
       "locale": "ur",
@@ -24,6 +24,39 @@
       },
       "status": "translated",
       "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the ur catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/ur.md. Urdu: ریلے (glossary), اجازت نامہ for grant (as cli.network_join.flag_attestation), «اس ڈیوائس کا ریلے» / «اس ڈیوائس پر چلنے والا ریلے» (as cli.network_sessions.relay_unpaged), منسوخی for the revoke noun, respectful آپ imperative (کریں/چلائیں), دوبارہ کوشش (as cli.services_heavy.start_unconfirmed), موجودہ ورژن (as session.loaded_install.moving), ری اسٹارٹ (as wire.sessions_remote_stop.relay_restart); 'View' kept Latin as the named permission; Urdu ؛ in prose; no manual bidi control characters stored. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the ur locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "ur",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "120ba5cb00b77f39a641c4ea8bc95714a13b90821a9045bb6c51eeca50d1f9af",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team subagent, independent; did not author the translations or the en source)",
+        "session": "673e7b007e65",
+        "model": "radient/auto",
+        "fallback": "none observed in this session",
+        "date": "2026-12-22",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 1
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit 2026-12-22 of 3/3 keys vs en 72ac94f4ac86 + sidecar: ریلے, اجازت نامہ, آپ imperative, 'View' Latin, no bidi controls; 0 blocker/major; 1 NIT: «وہی منسوخی دوبارہ چلائیں» slightly stiff."
     }
   ]
 }
