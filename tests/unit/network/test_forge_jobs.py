@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import threading
 import time
@@ -470,6 +471,56 @@ def test_a_retried_final_chunk_returns_the_same_bytes_after_eof(
     # The final chunk's bytes are released, so another full-size download fits the same cap.
     second = _serving(jobs, payload)
     assert jobs.poll(second, DEVICE)["state"] == "done"
+
+
+def test_released_download_tails_are_bounded_under_polling(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(jobs_mod, "RELEASED_GRACE_S", 0.3)
+    size = 64 * 1024
+
+    def offer(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "pack"
+        path.write_bytes(b"x" * size)
+        return {"size": job.serve(path)}
+
+    seen: list[str] = []
+    stop = threading.Event()
+
+    def status() -> tuple[int, int]:
+        with jobs._cond:
+            live = [
+                job
+                for job in jobs._jobs.values()
+                if job._download is not None and job._download_released
+            ]
+            tails = sum(len(job._download_tail[2]) if job._download_tail else 0 for job in live)
+            return len(live), tails
+
+    def poller() -> None:
+        while not stop.is_set():
+            for job_id in list(seen):
+                with contextlib.suppress(ForgeRefusal):
+                    jobs.poll(job_id, DEVICE)
+            stop.wait(0.005)
+
+    thread = threading.Thread(target=poller, daemon=True)
+    thread.start()
+    try:
+        for _ in range(250):
+            job = _start(jobs, offer)
+            seen.append(job)
+            assert _finish(jobs, job)["result"] == {"size": size}
+            part = jobs.chunk_get(job, DEVICE, 0, jobs_mod.SYNC_CHUNK_BYTES)
+            assert part["eof"] and len(base64.b64decode(part["data"])) == size
+            alive, tails = status()
+            assert alive <= jobs_mod.MAX_DOWNLOAD_TAILS
+            assert tails <= jobs_mod.MAX_DOWNLOAD_TAIL_BYTES
+        # Polling cannot keep released jobs or their retry tails past the fixed grace.
+        Rig.until(lambda: status() == (0, 0), timeout=4.0)
+    finally:
+        stop.set()
+        thread.join()
 
 
 def test_held_downloads_stay_under_the_per_device_byte_cap(

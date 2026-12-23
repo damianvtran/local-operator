@@ -47,6 +47,12 @@ MAX_DOWNLOADS = 8
 #: fit (two of them fit side by side); one download larger than this is admitted only when the
 #: device holds nothing else, so a single very large fetch still completes.
 MAX_HELD_DOWNLOAD_BYTES = 512 * 1024 * 1024
+#: A released download keeps its final chunk for a retry. Polling never extends this fixed
+#: grace, and a device keeps at most this many released jobs/tails (4 MiB of tails at the
+#: 512 KiB chunk size), evicting the oldest released ones first.
+RELEASED_GRACE_S = 60.0
+MAX_DOWNLOAD_TAILS = MAX_DOWNLOADS
+MAX_DOWNLOAD_TAIL_BYTES = MAX_DOWNLOAD_TAILS * SYNC_CHUNK_BYTES
 MAX_ANSWERS = 256
 FINISHED_TTL_S = 600.0
 JOB_DEADLINE_S = 1800.0
@@ -133,6 +139,7 @@ class ForgeJob:
         self._download_released = False
         #: The last chunk, kept after EOF so a retried final chunk gets the same bytes.
         self._download_tail: tuple[int, int, bytes] | None = None
+        self._download_released_at = 0.0
         self._setup_done = False
         self._pending: tuple[dict[str, Any] | None, ForgeRefusal | None] | None = None
         self._files = 0
@@ -299,6 +306,7 @@ class ForgeJob:
         self._download = path
         self._download_size = size
         self._download_tail = None
+        self._download_released_at = 0.0
         return size
 
     # -- for the table -------------------------------------------------------
@@ -462,6 +470,7 @@ class ForgeJob:
             self._download_size = 0
             self._download_released = True
             self._download_tail = None
+            self._download_released_at = 0.0
             shutil.rmtree(self._dir, ignore_errors=True)
 
 
@@ -500,6 +509,7 @@ class ForgeJobs:
         self._jobs: dict[str, ForgeJob] = {}
         self._lanes: dict[str, _Lane] = {}
         self._closed = False
+        self._pruned_at = 0.0
 
     def start(
         self,
@@ -591,11 +601,16 @@ class ForgeJobs:
         job = self._find(job_id, device_id)
         if not _is_offset(offset) or not _is_offset(limit) or limit == 0:
             raise ForgeRefusal("forge_error", "the download request is malformed")
-        path = job._download
-        if job.state != "done" or path is None or job._killed is not None:
+        with self._cond:
+            with job._cond:
+                path = job._download
+                released = job._download_released
+                tail = job._download_tail
+                state = job.state
+                killed = job._killed
+        if state != "done" or path is None or killed is not None:
             raise ForgeRefusal("forge_error", "this operation has nothing to download")
-        if job._download_released:
-            tail = job._download_tail
+        if released:
             if tail is None or offset != tail[0] or min(limit, SYNC_CHUNK_BYTES) < len(tail[2]):
                 raise ForgeRefusal("forge_error", "this operation has nothing to download")
             return {
@@ -615,9 +630,12 @@ class ForgeJobs:
         if eof:
             with self._cond:
                 with job._cond:
-                    job._download_released = True
-                    job._download_size = 0
+                    # Publish the tail before the released flag a retry reads under the lock.
                     job._download_tail = (offset, size, data)
+                    job._download_released = True
+                    job._download_released_at = time.monotonic()
+                    job._download_size = 0
+                self._prune_released(job._download_released_at)
                 self._cond.notify_all()
             # The whole file has been read: free its disk now rather than waiting for a sweep.
             with contextlib.suppress(OSError):
@@ -721,12 +739,52 @@ class ForgeJobs:
 
     def _find(self, job_id: str, device_id: str) -> ForgeJob:
         with self._cond:
+            now = time.monotonic()
+            if now - self._pruned_at >= 0.05:
+                self._prune_released(now)
             job = self._jobs.get(job_id) if isinstance(job_id, str) else None
+            if job is not None and (
+                job._download is not None
+                and job._download_released
+                and now - (job._download_released_at or now) > RELEASED_GRACE_S
+            ):
+                del self._jobs[job.id]
+                job._discard()
+                job = None
             if job is None or not device_id or job.device_id != device_id:
                 # One answer for both: another device's job must not be observable.
                 raise ForgeRefusal("forge_error", "there is no such operation")
-            job.touched = time.monotonic()
+            job.touched = now
             return job
+
+    def _prune_released(self, now: float) -> None:
+        """Bound released downloads and their retry tails, independently of polling.
+
+        Holds the lock. Released jobs keep one final chunk for a retry: they expire after a
+        fixed grace from release, and each device keeps at most MAX_DOWNLOAD_TAILS tails /
+        MAX_DOWNLOAD_TAIL_BYTES, evicting the oldest released jobs.
+        """
+        self._pruned_at = now
+        released: dict[str, list[ForgeJob]] = {}
+        for job in list(self._jobs.values()):
+            if job._download is None or not job._download_released:
+                continue
+            released_at = job._download_released_at or now
+            if now - released_at > RELEASED_GRACE_S:
+                del self._jobs[job.id]
+                job._discard()
+                continue
+            released.setdefault(job.device_id, []).append(job)
+        for jobs in released.values():
+            jobs.sort(key=lambda job: job._download_released_at)
+            while jobs and (
+                len(jobs) > MAX_DOWNLOAD_TAILS
+                or sum(len(job._download_tail[2]) if job._download_tail else 0 for job in jobs)
+                > MAX_DOWNLOAD_TAIL_BYTES
+            ):
+                victim = jobs.pop(0)
+                del self._jobs[victim.id]
+                victim._discard()
 
     def _sweep(self) -> None:
         """End stalled uploads and abandoned jobs, and drop finished jobs nobody came back for.
@@ -738,6 +796,7 @@ class ForgeJobs:
                 job._kill(ForgeRefusal("forge_error", "the upload stopped part-way"))
             elif job.state in ("queued", "waiting", "waiting_download"):  # running ones self-check
                 job._end_if_abandoned()
+        self._prune_released(now)
         finished = sorted(
             (job for job in self._jobs.values() if job.state in ("done", "failed")),
             key=lambda job: job.touched,
