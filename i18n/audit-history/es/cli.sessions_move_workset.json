@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "cli.sessions_move_workset",
-  "history_sha256": "10561fa284cea8e1a12c9b8a92bdbcbd5b46f253c654665a6028d335b650022a",
+  "history_sha256": "e2c8f0e394f5f3520ba6a13ab8671d914ccd446c9c39ac96d849b5c9d6835606",
   "entries": [
     {
       "locale": "es",
@@ -317,6 +317,36 @@
         {
           "path": "i18n/audits/evidence/es/cli.sessions_move_workset/slot2-cwd/report.md",
           "sha256": "9f01ea0572536dc596918519fa16fba8e62ecc92fc6eb1cabded1eaf223740fe"
+        }
+      ]
+    },
+    {
+      "locale": "es",
+      "namespace": "cli.sessions_move_workset",
+      "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+      "translator": {
+        "agent": "coder (lopdev) session e08e9100dd0c; 7 of 20 values reworded by the auditor",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev) session 48866a2987c9",
+        "model": "anthropic/claude-opus-5-6",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 7,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "PR #5714: 20 new keys audited at 74afac8a2f. 7 corrected by the auditor (1 MAJOR, 4 change meaning); 0 open. Corrected values have had no second reader. Same model as translator. No native review. Evidence: pr5714-r1/record.json.",
+      "companions": [
+        {
+          "path": "i18n/audits/evidence/es/cli.sessions_move_workset/pr5714-r1/record.json",
+          "sha256": "667ff2c9d6b504a912c2166ecb873bd816b45af92e1e1f14e03d6a53ec74db0c"
+        },
+        {
+          "path": "i18n/audits/evidence/es/cli.sessions_move_workset/pr5714-r1/report.md",
+          "sha256": "d5cdfcd281173743849d243efaaca4875ef8075ab7c9ca58e651de3eccaf21a4"
         }
       ]
     }

@@ -1,0 +1,166 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-hi",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "hi",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "a3319842ed26baae8b05dd2f766f18260d892858fc876f50821e5547b888c4f4",
+ "target_sha256": "b80a1a8a33d0639b328f9533da55a105ef67497cfde5f486a6a38e074b495c92",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.left_by_choice",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Agrees with the sibling reasons, or replaces a calque.",
+   "before": "आपने इसे वहीं छोड़ना चुना",
+   "after": "आपने इसे वहीं छोड़ने का फ़ैसला किया"
+  },
+  {
+   "key": "reason.already_merged",
+   "severity": "MAJOR",
+   "kind": "wording",
+   "why": "Glossary: merge stays Latin; shipped word for unsaved.",
+   "before": "इसके बदलाव पहले ही मर्ज हो चुके हैं और इसमें कुछ भी असहेजा नहीं है",
+   "after": "इसके बदलाव पहले ही merge हो चुके हैं और इसमें बिना सहेजा कोई काम नहीं है"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MAJOR",
+   "kind": "wording",
+   "why": "Glossary: commit stays Latin.",
+   "before": "बिना कमिट की फ़ाइलें: {files}, किसी रिमोट पर नहीं गए कमिट: {commits}",
+   "after": "बिना commit की फ़ाइलें: {files}, ऐसे commits जो किसी रिमोट पर नहीं हैं: {commits}"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for unsaved; verb agreement.",
+   "before": "इस बातचीत ने {source} पर इन फ़ोल्डरों में कमांड चलाए। इनमें असहेजा काम है और lop नहीं बता सकता कि ये इसी बातचीत के हैं या नहीं। जब तक आप हर एक के बारे में तय नहीं करते, मूव रुका रहेगा:",
+   "after": "इस बातचीत ने {source} पर इन फ़ोल्डरों में कमांड चलाईं। इनमें बिना सहेजा काम है और lop नहीं बता सकता कि ये इसी बातचीत के हैं या नहीं। जब तक आप हर एक के बारे में तय नहीं करते, मूव रुका रहेगा:"
+  },
+  {
+   "key": "unclear_how",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Natural purpose clause / house style for directives and spacing.",
+   "before": "हर फ़ोल्डर के लिए, भेजने को --take-folder PATH या वहीं छोड़ने को --leave-folder PATH जोड़ें।",
+   "after": "हर फ़ोल्डर को भेजने के लिए --take-folder PATH या वहीं छोड़ने के लिए --leave-folder PATH जोड़ें।"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"हर चीज़ … नहीं है\" can read as \"nothing is saved elsewhere\"; now \"some of it is not saved elsewhere\".",
+   "before": "इस बातचीत में सिर्फ़ ज़िक्र हुआ, इसलिए शामिल नहीं, लेकिन इनकी हर चीज़ कहीं और सहेजी हुई नहीं है। ये {source} पर ही रहेंगे:",
+   "after": "इस बातचीत में इनका सिर्फ़ ज़िक्र हुआ है, इसलिए ये शामिल नहीं हैं, लेकिन इनमें कुछ ऐसा है जो कहीं और सहेजा नहीं गया है। ये {source} पर ही रहेंगे:"
+  },
+  {
+   "key": "mentioned_unchecked",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for unsaved.",
+   "before": "{path}  (जाँचा नहीं जा सका कि इसमें असहेजा काम है या नहीं)",
+   "after": "{path}  (जाँचा नहीं जा सका कि इसमें बिना सहेजा काम है या नहीं)"
+  },
+  {
+   "key": "mentioned_unsaved_elsewhere",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Rebuilt an ungrammatical opening; shipped words for unsaved and preview.",
+   "before": "इस बातचीत में सिर्फ़ ज़िक्र हुए कुछ फ़ोल्डरों में असहेजा काम हो सकता है। वे {source} पर ही रहेंगे; कौन-से हैं, यह देखने के लिए वहाँ मूव का प्रीव्यू चलाएँ।",
+   "after": "जिन फ़ोल्डरों का इस बातचीत में सिर्फ़ ज़िक्र हुआ है, उनमें से कुछ में बिना सहेजा काम हो सकता है। वे {source} पर ही रहेंगे; कौन-से हैं, यह देखने के लिए वहाँ मूव का पूर्वावलोकन चलाएँ।"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "The old wording was ungrammatical when the count is 1.",
+   "before": "और इसी वजह से {count} और रोके गए; --json सभी दिखाता है",
+   "after": "इसी वजह से रोकी गई अन्य फ़ाइलें: {count}; --json सभी दिखाता है"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"और कुछ भी मूव नहीं हुआ\" can read as \"nothing ELSE was moved\"; split into its own sentence, and names {source}.",
+   "before": "{source} पर इस बातचीत का इतिहास पढ़ा नहीं जा सका, इसलिए इसकी वर्किंग फ़ाइलें अज्ञात हैं और कुछ भी मूव नहीं हुआ। बातचीत को मूव करने और सारी वर्किंग फ़ाइलें वहीं छोड़ने के लिए --without-working-set के साथ फिर चलाएँ।",
+   "after": "{source} पर इस बातचीत का इतिहास पढ़ा नहीं जा सका, इसलिए इसकी वर्किंग फ़ाइलें अज्ञात हैं। कुछ भी मूव नहीं हुआ। बातचीत को मूव करने और सारी वर्किंग फ़ाइलें {source} पर ही छोड़ने के लिए --without-working-set के साथ फिर चलाएँ।"
+  },
+  {
+   "key": "help_take_folder",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for preview / repeatable; house spacing.",
+   "before": "यह फ़ोल्डर भेजें, जिसे प्रीव्यू बातचीत से जोड़ नहीं सका (दोहराया जा सकता है)",
+   "after": "यह फ़ोल्डर भेजें, जिसे पूर्वावलोकन बातचीत से जोड़ नहीं सका (दोहराया जा सकता है)"
+  },
+  {
+   "key": "preview_progress",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped form of seconds and ellipsis.",
+   "before": "वर्किंग फ़ाइलों की जाँच अभी जारी है ({seconds} से॰)…",
+   "after": "वर्किंग फ़ाइलों की जाँच अभी जारी है ({seconds} सेकंड)…"
+  },
+  {
+   "key": "preview_failed",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for preview.",
+   "before": "प्रीव्यू पूरा नहीं हुआ, इसलिए इस बातचीत की वर्किंग फ़ाइलें अज्ञात हैं। कुछ भी मूव नहीं हुआ।",
+   "after": "पूर्वावलोकन पूरा नहीं हुआ, इसलिए इस बातचीत की वर्किंग फ़ाइलें अज्ञात हैं। कुछ भी मूव नहीं हुआ।"
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for unsaved; verb agreement.",
+   "before": "--yes ने पुष्टि नहीं की: इस बातचीत ने {source} पर असहेजे काम वाले फ़ोल्डरों में कमांड चलाए और lop नहीं बता सकता कि वे इसी के हैं या नहीं। कुछ भी मूव नहीं हुआ। हर एक के लिए --take-folder या --leave-folder से तय करें।",
+   "after": "--yes ने पुष्टि नहीं की: इस बातचीत ने {source} पर ऐसे फ़ोल्डरों में कमांड चलाईं जिनमें बिना सहेजा काम है, और lop नहीं बता सकता कि वे इसी बातचीत के हैं या नहीं। कुछ भी मूव नहीं हुआ। हर एक के लिए --take-folder या --leave-folder से तय करें।"
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}
