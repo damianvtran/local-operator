@@ -30,6 +30,16 @@ class _Declined(Exception):
 class _SilentParser(LocalizedArgumentParser):
     """Raises wherever argparse would print or exit; children inherit the type."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # No long-option abbreviations here. argparse resolves a prefix within
+        # ONE parser, and this parser lacks the propagated global flags the
+        # full one carries: ``--re`` is unambiguous for ``--require-scope``
+        # here but also matches ``--resume`` there, and ``--run`` matches
+        # ``--run-in``. Declining every abbreviation sends that line to the
+        # full parser, the only authority on whether it is a usage error.
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
     def error(self, message: str) -> Any:
         raise _Declined
 
@@ -53,6 +63,20 @@ def parse_heavy(
     help_locale = resolve_help_locale()
     common = common_parser(help_locale)
     parser = _SilentParser(parents=[common])
+    # The full parser's top-level flags. This short path does not accept them
+    # (any line that uses one is declined and answered by the full parser),
+    # but their defaults are part of the namespace the heavy dispatch reads,
+    # so both parsers produce the same answer.
+    parser.set_defaults(
+        resume=None,
+        temporary=False,
+        yolo=False,
+        hosting=None,
+        model=None,
+        run_in=None,
+        tui=False,
+        no_tui=False,
+    )
     # ``Any``: the stubs tie ``parents`` to this parser's own class, but a parent
     # only lends its actions.
     commands: argparse._SubParsersAction[Any] = parser.add_subparsers(dest="subcommand")

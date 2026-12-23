@@ -26,6 +26,10 @@ from typing import Any, Sequence
 #: other way is read whole.
 _HEAD_BYTES = 128
 _SCHEMA_HEAD = re.compile(rb'\s*\{\s*"schema"\s*:\s*(\d+)\s*[,}]')
+#: A second ``"schema"`` key anywhere after the opening one. The pattern is
+#: deliberately loose (it would also match inside odd text): a false hit only
+#: makes the row take the slow whole-row read, never the wrong answer.
+_SCHEMA_KEY = re.compile(rb'"schema"\s*:')
 
 
 def keep_rule(
@@ -101,8 +105,16 @@ def _candidate(path: str, cos_session_id: str) -> dict[str, Any] | None:
         head = handle.read(_HEAD_BYTES) or b""
         opening = _SCHEMA_HEAD.match(head)
         if opening is not None and int(opening.group(1)) != 1:
-            return None
-        data = head + (handle.read() or b"")
+            # ``json.loads`` keeps the LAST duplicate key, so an opening
+            # ``"schema": 2`` settles the row only when no later
+            # ``"schema"`` key exists (one made by a merge or a hand edit).
+            # Read the rest; only the unique opening key is authoritative.
+            rest = handle.read() or b""
+            if not _SCHEMA_KEY.search(head, opening.end()) and not _SCHEMA_KEY.search(rest):
+                return None
+            data = head + rest
+        else:
+            data = head + (handle.read() or b"")
     # A session id is plain ASCII, which no JSON writer escapes.
     if cos_session_id.encode() not in data:
         return None

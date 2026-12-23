@@ -114,7 +114,6 @@ def test_a_heavy_command_loads_none_of_the_heavy_modules(
 _PARSED = [
     ["status"],
     ["wait", "--timeout", "5"],
-    ["wait", "--time", "5"],
     ["first", "123", "incident"],
     ["run", "--timeout", "9", "--require-scope", "--first", "incident", "--", "make", "-j4"],
     ["run", "pytest", "--help", "--timeout", "3"],
@@ -134,9 +133,29 @@ def test_the_short_parse_reads_a_heavy_command_as_the_full_parser_does(tail: lis
     quick = _quick(argv)
     assert quick is not None
     full = vars(cli.build_cli_parser().parse_args(argv))
-    # The full parser also carries every top-level flag's default.
-    assert vars(quick) == {name: full[name] for name in vars(quick)}
+    # The whole namespace matches, including the full parser's top-level flags.
+    assert vars(quick) == full
     assert {"subcommand", "services_command", "heavy_command", "debug"} <= set(vars(quick))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["services", "heavy", "wait", "--time", "5"],
+        ["services", "heavy", "run", "--re", "--", "true"],
+        ["services", "heavy", "run", "--run", "60", "--", "true"],
+        ["services", "heavy", "run", "--ru", "60", "--", "true"],
+    ],
+    ids=" ".join,
+)
+def test_the_short_parse_declines_options_it_would_read_by_abbreviation(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A prefix is resolved within ONE parser: ``--re`` is unambiguous for the
+    short parser's ``--require-scope`` but also matches ``--resume`` in the
+    full parser, which alone can judge it (``--run`` is ``--run-in`` there)."""
+    assert _quick(argv) is None
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize(

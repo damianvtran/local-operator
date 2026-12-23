@@ -341,3 +341,19 @@ def test_the_startup_gate_opens_when_a_row_is_unusual(
     _write_row(tmp_path, {k: v for k, v in row.items() if v is not None or k == "owner"})
     (tmp_path / "projects" / "torn.json").write_text('{"schema": 1, "sessions": ["' + COS)
     assert rekind_due(tmp_path) is due
+
+
+def test_the_startup_gate_is_not_fooled_by_a_later_duplicate_schema_key(
+    tmp_path: Path,
+) -> None:
+    """``json.loads`` keeps the LAST duplicate key. A row that opens on
+    ``"schema": 2`` but repeats the key later as 1 is a schema-1 row the
+    migration may demote, so the opening-bytes shortcut must not trust it."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    row = _row("0a0000000001", "dup", sessions=[COS, WORKER], schema=1)
+    (tmp_path / "projects").mkdir(parents=True)
+    (tmp_path / "projects" / "0a0000000001.json").write_text('{"schema": 2, ' + json.dumps(row)[1:])
+    assert rekind_due(tmp_path) is True
