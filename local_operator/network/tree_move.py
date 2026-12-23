@@ -194,6 +194,28 @@ def stage_members(
     raise NotImplementedError
 
 
+#: TEST-ONLY fault hook for the two-relay rig (``scripts/qa/tree_move_two_relays.py``).
+#: WHY: "a copy fails half-way through the tree" is the one failure the transaction
+#: exists for (A must stay byte-identical, B must keep no member and no staging
+#: residue), and no real fault can be timed to land between two children from
+#: outside. Inert unless this variable is set to a positive integer in the
+#: DESTINATION relay's own environment; a ``lop`` parent never exports it.
+TEST_FAULT_ENV: Final = "LOP_TEST_TREE_MOVE_FAIL_AFTER"
+
+
+def maybe_inject_stage_fault(staged_count: int) -> None:
+    """Raise once ``staged_count`` children are staged, if :data:`TEST_FAULT_ENV` asks.
+
+    ``stage_members`` calls this after EACH child it stages, so the raise takes the
+    same path a real copy failure does (the caller sweeps all staging).
+    """
+    import os
+
+    raw = os.environ.get(TEST_FAULT_ENV, "")
+    if raw.isdigit() and int(raw) > 0 and staged_count >= int(raw):
+        raise OSError(f"{TEST_FAULT_ENV}={raw}: injected staging fault after {staged_count}")
+
+
 def verify_members(server: "RelayServer", staged: Mapping[str, str]) -> tuple[str, str] | None:
     """Re-derive every staged child's digest before promotion (``_verify_staging``)."""
     raise NotImplementedError
