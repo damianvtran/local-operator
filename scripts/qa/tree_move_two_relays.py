@@ -273,7 +273,10 @@ class Device:
         self.relay_proc = self.spawn("relay", argv)
 
         def answering() -> bool:
-            require(self.relay_proc.poll() is None, f"[{self.name}] relay exited")
+            require(
+                self.relay_proc is not None and self.relay_proc.poll() is None,
+                f"[{self.name}] relay exited",
+            )
             status = self.lop("network", "status", "--json", ok=False)
             try:
                 return bool(json.loads(status.stdout).get("relay_answering"))
@@ -419,9 +422,8 @@ for child in spec["children"]:
         (pad / "notes.md").write_text("findings\n", encoding="utf-8")
     jid = child["job_id"]
     if not child.get("in_roster", True):
-        # Roster-less child: reachable ONLY through a ledger receipt in the PARENT's
-        # directory (``workset.session_tree``'s walk), the other half of
-        # ``tree_move.enumerate_members``' union. Not in the comms roster.
+        # A child the roster never listed: only its own marker (``origin.json``) proves it
+        # belongs here (``tree_move.read_tree``), so it moves and is counted as unlisted.
         ledger.write_stop_receipt(sessions / parent, ledger.build_stop_payload(
             job_id=jid, label=child["label"], child_session_id=child["id"],
             parent_session_id=parent, deliberate=True, actor="parent",
@@ -1141,7 +1143,7 @@ SCENARIOS = {
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--only", default=",".join(SCENARIOS))
     parser.add_argument("--big-mb", type=int, default=50)
     parser.add_argument("--keep-scratch", action="store_true")

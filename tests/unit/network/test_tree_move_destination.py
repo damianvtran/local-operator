@@ -124,6 +124,9 @@ def _setup(pair_: Devices, monkeypatch: pytest.MonkeyPatch, *, scratch: int = BI
     _child(server_a, KIDS[0])
     _child(server_a, KIDS[1], scratch=scratch)
     _child(server_a, KIDS[2], unattended=True)
+    # ``_TreeSource`` injects the tree fields itself, so the real source prepares a plain
+    # parent here (it would otherwise find these children and offer its own rows).
+    monkeypatch.setattr(tree_move, "read_tree", lambda root, sid: tree_move.Tree([sid], [], []))
     return server_a, server_b
 
 
@@ -204,7 +207,7 @@ def test_three_children_stage_digest_and_promote_before_the_parent(
     assert [r["session_dir"] for r in carried["records"]] == [str(sessions / c) for c in KIDS]
     assert [j["id"] for j in carried["jobs"]] == ["j0", "j1", "j2"]
     assert carried["generation"] == 7 and carried["accounting"] == roster["accounting"]
-    assert result.get("subagents", {}) == {"carried": list(KIDS), "left": []}
+    assert result.get("subagents", {}) == {"carried": list(KIDS), "left": [], "unlisted": []}
     # Nothing left in flight on the destination.
     assert _staged_names(server_b.root) == []
     assert read_handoff_journal(server_b.root) == {}
