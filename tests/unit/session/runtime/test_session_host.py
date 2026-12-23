@@ -787,6 +787,8 @@ def test_the_plist_is_a_sibling_of_the_wake_supervisor_not_an_extension(tmp_path
     assert "StartInterval" not in plist
     # Stopping the job must not be able to reach a runtime (R3).
     assert plist["AbandonProcessGroup"] is True
+    # Forked runtimes inherit launchd's throttled class without it.
+    assert plist["ProcessType"] == "Interactive"
     assert plist["EnvironmentVariables"] == {"LOCAL_OPERATOR_CONFIG_DIR": str(tmp_path)}
     args = plist["ProgramArguments"]
     assert isinstance(args, list) and host_install.HOST_MODULE in args

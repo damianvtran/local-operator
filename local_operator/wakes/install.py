@@ -656,6 +656,11 @@ def _uninstalled_marker(root: Path) -> Path:
     return root / ".wake-supervisor-uninstalled"
 
 
+def _restore_held_marker(root: Path) -> Path:
+    # Its mtime is when a wake save last found the restore unsafe.
+    return root / ".wake-supervisor-restore-held"
+
+
 def _supervisor_lock(root: Path) -> WakeWriteLock:
     # This is store-wide and separate from session wake-write locks: arming a
     # wake can reach the installer from the session persist path. Only entry
@@ -1150,12 +1155,31 @@ def _may_restore_process_type(path: Path, store: Path) -> bool:
 
     The file's own mtime is when it was last stripped, so no second record can
     disagree with it. An mtime in the future counts as fresh.
+
+    A "NOT NOW" IS REMEMBERED, because deciding it can take a census of every
+    process: 9 to 16 s on a busy Mac, on the saving session's event loop, on every
+    save. The memory is a file, not a module global, because a woken session is a
+    new process that saves its wake and exits. It only ever delays the restore, so
+    a marker that cannot be written costs the next save a census and nothing else.
     """
     if not _launchd_is_addressable():
         return False
-    if time.time() - path.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
+    now = time.time()
+    if now - path.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
         return False
-    return not _reload_would_end_sessions(path, store)
+    held = _restore_held_marker(store)
+    try:
+        if 0 <= now - held.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
+            return False
+    except OSError:
+        pass  # never held, or unreadable: ask
+    if not _reload_would_end_sessions(path, store):
+        return True
+    try:
+        held.touch()
+    except OSError:
+        logger.debug("could not record the held ProcessType restore", exc_info=True)
+    return False
 
 
 def _reload_would_end_sessions(path: Path, store: Path) -> bool:
@@ -1165,20 +1189,37 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
     PREVIOUS build, so only protections that build already has can apply:
 
     * On the generation layout it sees that ``current`` moved
-      (``supervisor._stop_is_build_restart``) and spares them. One already on
-      ``current`` is this build and recognises the rewrite itself. Either way a
-      readable generation means the reload is safe.
+      (``supervisor._stop_is_build_restart``) and spares them.
+    * One already on ``current`` is this build and recognises the rewrite by the
+      file's bytes having changed since it started
+      (``supervisor._stop_is_plist_reload``). That holds only if it started from
+      the STRIPPED file. When an older session wrote that file but its reload
+      never took effect, the supervisor still dates from the file with the key:
+      putting the key back restores the very bytes it compares with, and it reads
+      the reload as a real stop.
     * A pip or pipx install has no generation to compare, so that supervisor
-      would sweep. Before this key an update never reloaded it at all. The
-      reload waits until it owns nothing, by the census the Linux restart uses;
-      ``None`` (could not count) is not zero.
+      would sweep. Before this key an update never reloaded it at all.
+
+    In the last two cases the reload waits until the supervisor owns nothing, by
+    the census the Linux restart uses; ``None`` (could not count) is not zero.
     """
-    from local_operator import update
+    from local_operator import procstate, update
     from local_operator.wakes.owned_runtimes import count_owned
 
     pid = launchd.job_pid(label=LABEL, path=path, run=_launchctl)
-    if pid is None or update.generation_staleness_of_process(pid) is not None:
+    if pid is None:
         return False
+    moved = update.generation_staleness_of_process(pid)
+    if moved:
+        return False
+    if moved is False:
+        # The EXACT start, not the birth token's whole second: launchd can restart
+        # the job in the same second as the strip, and rounding down would read that
+        # supervisor as older than the file. Unknown, or a tie, proves nothing.
+        sample = procstate.process_sample(pid)
+        started_us = None if sample is None else sample.started_us
+        if started_us is not None and started_us * 1000 > path.stat().st_mtime_ns:
+            return False
     return count_owned(store) != 0
 
 
