@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from local_operator import macos_disclaim
+from local_operator import macos_disclaim, procstate
 from local_operator.macos_disclaim import (
     ENV_SPAWN_CHAIN,
     DisclaimedProcess,
@@ -509,6 +509,7 @@ def test_recorded_commands_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     still match and which stops a secret-bearing command line riding whole into
     every child's environment and every boot record."""
     long_command = "x" * 40_000
+    monkeypatch.setattr(macos_disclaim, "_native_parent_chain", lambda *_a, **_k: None)
     monkeypatch.setattr(macos_disclaim, "_process_table", lambda: {77: (1, long_command)})
     macos_disclaim._walk_cache.clear()
     chain = macos_disclaim._walk_parent_chain(77, cap=4)
@@ -652,6 +653,7 @@ def test_chain_annotation_does_not_write_into_the_memoised_walk(
 ) -> None:
     """R2-3: ``alive_at_spawn`` belongs to one spawn's chain, never the lineage memo."""
     monkeypatch.delenv(ENV_SPAWN_CHAIN, raising=False)
+    monkeypatch.setattr(macos_disclaim, "_native_parent_chain", lambda *_a, **_k: None)
     monkeypatch.setattr(
         macos_disclaim, "_process_table", lambda: {os.getppid(): (1, "/Applications/X.app/x")}
     )
@@ -723,3 +725,33 @@ def test_a_disclaimed_child_gets_popens_signal_defaults(tmp_path: Path) -> None:
         # ``os.kill(proc.pid, …)`` here could hit an unrelated process (R2-N1).
         proc.kill()
     assert "SURVIVED" not in out_path.read_text()
+
+
+def test_the_ancestor_walk_reads_the_kernel_and_falls_back_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server's first spawn waited ~0.5 s for a whole-table ``ps`` (2026-12-22)."""
+    hops = {900: (800, "/x/python -m serve"), 800: (1, "/Applications/X.app/Contents/MacOS/X")}
+    monkeypatch.setattr(procstate, "native_parent_and_command", hops.get, raising=False)
+    tables: list[int] = []
+
+    def table() -> dict[int, tuple[int, str]]:
+        tables.append(1)
+        return {900: (800, "/x/python -m serve"), 800: (700, "app"), 700: (1, "login -fp me")}
+
+    monkeypatch.setattr(macos_disclaim, "_process_table", table)
+    macos_disclaim._walk_cache.clear()
+    try:
+        assert macos_disclaim._walk_parent_chain(900, cap=8) == [
+            {"pid": 900, "argv0": "/x/python -m serve"},
+            {"pid": 800, "argv0": "/Applications/X.app/Contents/MacOS/X"},
+        ]
+        assert tables == []
+        # One hop only root may read (``login``): ``ps`` answers for the whole chain.
+        macos_disclaim._walk_cache.clear()
+        hops[800] = (700, "app")
+        chain = macos_disclaim._walk_parent_chain(900, cap=8)
+        assert [entry["pid"] for entry in chain] == [900, 800, 700]
+        assert tables == [1]
+    finally:
+        macos_disclaim._walk_cache.clear()

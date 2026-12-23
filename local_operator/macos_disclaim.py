@@ -435,6 +435,29 @@ def _process_table() -> dict[int, tuple[int, str]]:
 _walk_cache: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
 
+def _native_parent_chain(start_ppid: int, *, cap: int) -> list[dict[str, Any]] | None:
+    """The same walk read from the kernel, or ``None`` when only ``ps`` can answer.
+
+    The whole-table ``ps`` took ~0.5 s of a server's first model switch. Any hop the
+    kernel will not describe to us (``login`` and ``sudo`` belong to root) declines
+    the whole walk, so the recorded chain is never shorter than the one ``ps`` gives.
+    """
+    from local_operator.procstate import native_parent_and_command
+
+    chain: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    pid = start_ppid
+    while pid and pid > 1 and pid not in seen and len(chain) < cap:
+        seen.add(pid)
+        info = native_parent_and_command(pid)
+        if info is None:
+            return None
+        parent, command = info
+        chain.append({"pid": pid, "argv0": _bound_command(command)})
+        pid = parent
+    return chain
+
+
 def _walk_parent_chain(start_ppid: int, *, cap: int) -> list[dict[str, Any]]:
     """Walk up from ``start_ppid`` collecting ancestors, bounded by ``cap``.
 
@@ -459,6 +482,11 @@ def _walk_parent_chain(start_ppid: int, *, cap: int) -> list[dict[str, Any]]:
     cached = _walk_cache.get(key)
     if cached is not None:
         return cached
+
+    native = _native_parent_chain(start_ppid, cap=cap)
+    if native is not None:
+        _walk_cache[key] = native
+        return native
 
     table = _process_table()
     chain: list[dict[str, Any]] = []

@@ -2291,3 +2291,37 @@ def test_remote_reachability_tiers_origin_head_remote_tip_non_tip_and_local_reje
     local_hit = check_git_secret_leak('git commit -m "merge"', cwd=str(repo))
     assert local_hit is not None
     assert "local_leak.py:1 (vendor-prefixed-token)" in local_hit[0]
+
+
+def test_a_folder_git_would_not_accept_does_not_hide_an_open_merge(tmp_path: Path) -> None:
+    """Which repository a commit belongs to, and whether its merge is open, is git's answer.
+
+    A ``.git`` holding only ``HEAD`` is not a repository, so git keeps climbing. A
+    shortcut that stopped there read "no merge open" and fell back to scanning the
+    whole diff, which is cut at ``MAX_DIFF_BYTES``. The merge brings in more than that
+    ahead of the token, so the token went unseen.
+    """
+    _, repo = _init_repo_with_remote(tmp_path)
+    _git(repo, "checkout", "-b", "feat")
+    (repo / "feat.py").write_text("FEATURE = True\n", encoding="utf-8")
+    _git(repo, "add", "feat.py")
+    _git(repo, "commit", "-m", "feat: diverge")
+    _git(repo, "checkout", "main")
+    line = "x" * 99 + "\n"
+    bulk = line * (git_secrets_mod.MAX_DIFF_BYTES // len(line) + 100)
+    (repo / "a_bulk.txt").write_text(bulk, encoding="utf-8")
+    _git(repo, "add", "a_bulk.txt")
+    _git(repo, "commit", "-m", "main: bulk data")
+    _git(repo, "push", "origin", "main")
+    _git(repo, "checkout", "feat")
+    _git(repo, "merge", "--no-commit", "--no-ff", "origin/main")
+    (repo / "z_own.py").write_text(f'TOK = "{_MERGE_VENDOR_TOK_1}"\n', encoding="utf-8")
+    _git(repo, "add", "z_own.py")
+    sub = repo / "sub"
+    (sub / ".git").mkdir(parents=True)
+    (sub / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    for folder in (repo, sub):
+        hit = check_git_secret_leak('git commit -m "merge"', cwd=str(folder))
+        assert hit is not None, folder
+        assert "z_own.py:1 (vendor-prefixed-token)" in hit[0]
