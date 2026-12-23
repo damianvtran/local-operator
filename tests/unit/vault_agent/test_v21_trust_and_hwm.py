@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from local_operator.vault_agent import keys, trust, wire
+from local_operator.vault_agent import crypto, keys, trust, wire
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
 
@@ -526,8 +526,6 @@ def test_transfer_verifier_refuses_a_bridge_pin_equal_to_either_root(
 
 
 def test_release_root_pks_are_distinct_valid_points() -> None:
-    from local_operator.vault_agent import crypto
-
     assert trust.RELEASE_ROOT_PKS
     for pk in trust.RELEASE_ROOT_PKS:
         assert len(pk) == 32
