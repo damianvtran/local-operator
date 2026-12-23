@@ -872,12 +872,15 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 507 -> 509 with #5710 (2026-12-23): tests/unit/server/test_desktop_vault_onboarding.py:903
 #: and tests/unit/vault_agent/test_auto.py:1136 list one made-up home's `vault` folder, under
 #: `tmp_path`, to check what a failed setup leaves there. Neither scans product code.
-#: 509 -> 515 with #5715 (2026-12-23), all under the tests' own `tmp_path` roots and
-#: checking the move's staging, session folders or retained files: test_tree_move_destination.py,
-#: test_tree_move_e2e.py and test_tree_move_guarantees.py list `network/staging`; two sites in
-#: test_tree_move_source.py list one session folder; test_tree_move_nested.py lists a subagent
-#: folder to set its times. None scans product code.
-_UNSEEN_WALKS = 515
+#: 509 -> 519 with #5715 (2026-12-23) and PR #5721's four forge-git walks: #5715 adds six,
+#: all under the tests' own `tmp_path` roots and checking the move's staging, session
+#: folders or retained files: test_tree_move_destination.py, test_tree_move_e2e.py and
+#: test_tree_move_guarantees.py list `network/staging`; two sites in
+#: test_tree_move_source.py list one session folder; test_tree_move_nested.py lists a
+#: subagent folder to set its times. PR #5721 adds four: test_forge_git.py rglob/glob,
+#: test_forge_git_http.py rglob and test_forge_node_env.py iterdir walk fixture folders
+#: under tmp_path / the test rig's home. None scans product code.
+_UNSEEN_WALKS = 519
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

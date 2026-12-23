@@ -176,6 +176,14 @@ class PlacementState:
         stamp = row.get("last_grant_at")
         return float(stamp) if stamp else None
 
+    def last_lent(self, key: str) -> tuple[str, str]:
+        """``(source, expires)`` the last grant for ``key`` stated, ``("", "")`` when it did not."""
+        row = self._observations.get(key) or {}
+        return (
+            str(row.get("last_grant_lent_source") or ""),
+            str(row.get("last_grant_lent_expires") or ""),
+        )
+
     def last_grant_from(self, device: str) -> float | None:
         """When ``device`` last served this device a grant, for any key, or ``None``.
 
@@ -301,6 +309,11 @@ class PlacementState:
         "last_grant_expires_at_ms",
         "last_grant_hold_until_ms",
         "last_grant_held_offline",
+        # GitHub only, "" elsewhere: which kind of credential was lent and its
+        # expiry as GitHub stated it (``Grant.lent_source`` / ``lent_expires``), so
+        # the listing can show both to the borrower without asking the owner.
+        "last_grant_lent_source",
+        "last_grant_lent_expires",
     )
 
     #: The receipt of the LAST OFFLINE-HELD SERVE, as its own event naming its own
@@ -327,6 +340,8 @@ class PlacementState:
         grant_expires_at_ms: int = 0,
         hold_until_ms: int = 0,
         held_offline: bool = False,
+        lent_source: str = "",
+        lent_expires: str = "",
     ) -> None:
         """Record a successful borrow. Clears any refusal standing against ``key``.
 
@@ -364,6 +379,8 @@ class PlacementState:
             "last_grant_expires_at_ms": int(grant_expires_at_ms or 0),
             "last_grant_hold_until_ms": int(hold_until_ms or 0),
             "last_grant_held_offline": bool(held_offline),
+            "last_grant_lent_source": lent_source,
+            "last_grant_lent_expires": lent_expires,
         }
 
     def note_held_serve(

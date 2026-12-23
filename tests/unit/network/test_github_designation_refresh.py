@@ -348,7 +348,9 @@ def github_mesh(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
         owner_row.endpoints = [f"{host}:{port}"]
         store.save(copy, server_b.root)
     monkeypatch.setattr(github_mod, "resolve_source", lambda *a, **k: github_mod.SOURCE_TOKEN)
-    monkeypatch.setattr(github_mod, "read_token_secret", lambda *a, **k: "synthetic-pat")
+    monkeypatch.setattr(github_mod, "read_token_secret", lambda *a, **k: "github_pat_synthetic")
+    # The check has its own cells (test_github_source_ladder.py); this rig has no GitHub.
+    monkeypatch.setattr(github_mod, "check_limited_token", lambda *a, **k: "none")
     _write_config(server_a.root, [SCRATCH])
     owner_id = server_a.identity.device_id
     document = placement_mod.PlacementDocument.load(

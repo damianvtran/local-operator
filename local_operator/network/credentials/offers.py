@@ -35,7 +35,7 @@ share|revoke`` remain as adjustment surfaces, never prerequisites):
   host-local), so the v1 scope-surface caution is spent.
 * ``github-app`` — **yes when the adapter resolves a source** (§3): the
   candidate gate is the source ladder (``resolve_source``: the App secret, a
-  ``GITHUB_TOKEN``-class secret, or the ``gh`` login), and the ladder widens
+  ``GITHUB_TOKEN`` secret; a ``gh`` login is never lent), and the ladder decides
   which devices grow the row, not this default. The "one App covers every
   designated repository" concern is bounded by the repository allow-list and the
   helper's path check.
@@ -68,11 +68,14 @@ is imported inside the functions that need it.
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from local_operator.network import wire
+
+logger = logging.getLogger(__name__)
 
 #: The order of the offer states both ends speak. The joiner's state and the
 #: owner's registry can never carry a fourth string by accident: the wire frame
@@ -110,6 +113,8 @@ KIND_LABELS: dict[str, str] = {
     # row's name is the key MINUS the ``secret:`` prefix (the key itself is the
     # placement identity).
     "store-secret": "Secret",
+    # A bot account this device runs git and merge requests as (forge/workers.py).
+    "forge-worker": "Forge worker",
 }
 
 #: The per-kind default posture (§1.4 of ``mesh-consent-provisioning.md``,
@@ -119,6 +124,8 @@ KIND_LABELS: dict[str, str] = {
 #: which is the closed direction. ``store-secret`` is DELIBERATELY absent: its
 #: default is per KEY (§4.2's needs-list ∪ ``sync`` marks) and ``build_items``
 #: computes it directly — the absent-table answer is never reached for it.
+#: ``forge-worker`` is absent so that it is listed and never on by default: it lets another
+#: device act as a bot account, which only an explicit share may turn on.
 SHARE_DEFAULT_BY_KIND: dict[str, bool] = {
     "oauth-rotating": True,
     # Flipped from False (S1 of the provisioning design): static keys are the
@@ -282,12 +289,20 @@ def shape_for_key(key: str, config: Path) -> tuple[str, str, str]:
     """
     from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials.types import (
+        FORGE_KIND,
+        is_forge_key,
         is_mcp_key,
         is_secret_key,
         mcp_url_from_key,
         secret_name_from_key,
     )
 
+    if is_forge_key(key):
+        from local_operator.network.credentials.forge.workers import worker_for_key
+
+        worker = worker_for_key(key, config)
+        # The key is its own "provider": a provider id here could match a real login.
+        return FORGE_KIND, key, f"{worker.host}/{worker.owner}" if worker is not None else ""
     if is_secret_key(key):
         # Class 2's row: the kind is the class; the "provider" is the secret's
         # own name (there is no provider behind it), and there is no identity
@@ -296,7 +311,7 @@ def shape_for_key(key: str, config: Path) -> tuple[str, str, str]:
     if github_mod.is_github_key(key):
         # github has no store row, so its shape is the key's own name. The
         # identity label stays empty on purpose: the row is served from whichever
-        # ladder arm resolves (§3.2) — an App, a token, or a gh login — and a
+        # ladder arm resolves (§3.2) — an App or a token — and a
         # label naming one of them would become display data that is wrong the
         # moment the device's sources change.
         return github_mod.GITHUB_KIND, github_mod.GITHUB_KEY, ""
@@ -334,12 +349,21 @@ def credential_here(key: str, config: Path) -> bool:
     """
     from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials.types import (
+        is_forge_key,
         is_mcp_key,
         is_secret_key,
         mcp_url_from_key,
         secret_name_from_key,
     )
 
+    if is_forge_key(key):
+        from local_operator.network.credentials.forge.errors import ForgeConfigError
+        from local_operator.network.credentials.forge.workers import worker_for_key
+
+        try:
+            return worker_for_key(key, config) is not None
+        except ForgeConfigError:
+            return False
     if is_secret_key(key):
         # A class-2 key is "here" when THIS device's encrypted store holds the
         # name. The store is never CREATED by this read (the same rule the
@@ -366,11 +390,11 @@ def credential_here(key: str, config: Path) -> bool:
         finally:
             close_quietly(store)
     if github_mod.is_github_key(key):
-        # "Does this device hold it" for github is whether any ladder arm
-        # resolves (§3.2) — the App secret, a ``GITHUB_TOKEN``-class secret, or
-        # the gh CLI's own login — read read-only, the same guard as every
-        # other candidate (never constructs a store, never creates one). An
-        # UNREADABLE store is not a promise: ``source_present`` folds it to no
+        # "Does this device hold it" for github is whether it has something it
+        # may LEND (§3.2) — the App secret or a ``GITHUB_TOKEN`` secret, never a
+        # gh login — read read-only, the same guard as every other candidate
+        # (never constructs a store, never creates one). An UNREADABLE store is
+        # not a promise: ``source_present`` folds it to no
         # (M1 — a share must not claim what the serve path would refuse).
         return github_mod.source_present(config)
     if is_mcp_key(key):
@@ -482,6 +506,7 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
     read — the caller sends an empty offer and records WHY.
     """
     from local_operator.network.credentials.types import (
+        credential_key_for_forge,
         credential_key_for_mcp,
         credential_key_for_secret,
         is_device_bound_provider,
@@ -528,6 +553,7 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
             }
         )
 
+    from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import sync as sync_mod
 
     marks_state = sync_mod.SyncState.load(network_id) if network_id else None
@@ -535,9 +561,12 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
         key = credential_key_for_secret(name)
         if marks_state is not None and marks_state.mark_for(key) == sync_mod.MARK_LOCAL_ONLY:
             continue
+        if (
+            github_mod.is_token_secret_key(key)
+            and github_mod.token_check(config).get("result") == "not_limited"
+        ):
+            continue  # the copy would be refused (``sync.owner_copy``), so it is not offered
         rows.append({"key": key, "kind": "store-secret", "label": ""})
-
-    from local_operator.network.credentials import github as github_mod
 
     if github_mod.source_present(config):
         # A ladder arm resolves, so there is something to serve: the row has no
@@ -546,6 +575,19 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
         # ``share_default`` like every row, True for ``github-app`` since the
         # §1.4 flip — and this gate only says the row exists.
         rows.append({"key": github_mod.GITHUB_KEY, "kind": github_mod.GITHUB_KIND, "label": ""})
+
+    from local_operator.network.credentials.forge.errors import ForgeConfigError
+    from local_operator.network.credentials.forge.workers import load_workers
+
+    try:
+        keys = [credential_key_for_forge(name) for name in load_workers(config)]
+    except ForgeConfigError as exc:
+        # Not an unreadable store: everything else can still be offered.
+        logger.warning("no forge worker is offered: %s", exc.message)
+        keys = []
+    for key in keys:
+        kind, _name, label = shape_for_key(key, config)
+        rows.append({"key": key, "kind": kind, "label": label})
 
     rows.sort(key=lambda row: row["key"])
     return rows
@@ -562,6 +604,7 @@ def _secret_candidate_names(config: Path) -> list[str]:
     store refuses them on both its write and read paths for an agent caller),
     so listing one would promise a grant the serve path refuses.
     """
+    from local_operator.network.credentials.forge.workers import is_worker_secret
     from local_operator.secrets.keys import store_path
 
     if not store_path(config).exists():
@@ -577,7 +620,7 @@ def _secret_candidate_names(config: Path) -> list[str]:
     try:
         for record in store.list():
             name = str(getattr(record, "name", "") or "")
-            if not name or is_reserved_secret_name(name):
+            if not name or is_reserved_secret_name(name) or is_worker_secret(name, config):
                 continue
             names.append(name)
     except Exception as exc:  # noqa: BLE001 — an enumeration that failed is unreadable
@@ -757,15 +800,16 @@ def is_pool_excluded_key(key: str) -> bool:
     further.
     """
     from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials.types import is_device_scoped_key
 
     text = str(key or "")
-    if github_mod.is_github_key(text):
+    if is_device_scoped_key(text):
         return True
     return text.upper() == f"SECRET:{github_mod.APP_SECRET_NAME}"
 
 
 def session_scoped_keys(keys: Iterable[str]) -> list[str]:
-    """``keys`` minus the ones a grant can only make DEVICE-bound — every GitHub key.
+    """``keys`` minus the ones a grant can only make DEVICE-bound: GitHub and forge workers.
 
     WHY THIS EXISTS AS ONE FUNCTION. A pool member borrows session-scoped model
     credentials and may never hold a device-scoped one

@@ -20,9 +20,9 @@ agents. One session plans its work, runs tools, browses and remembers what it
 did. Give it a team and it becomes a manager that delegates to
 tool-restricted workers, messages sibling sessions in other repos, schedules
 its own follow-ups and picks them back up after you close the terminal. It
-runs on your machine, asks before it writes or executes, draws on the ChatGPT,
-Claude, Kimi, Grok, Z.AI and Qwen subscriptions you already pay for, and is
-MIT licensed.
+runs on your machine, asks before it writes or executes when you set Ask,
+draws on the ChatGPT, Claude, Kimi, Grok, Z.AI and Qwen subscriptions you
+already pay for, and is MIT licensed.
 
 ## Get it
 
@@ -339,9 +339,9 @@ More → [installation options, configuration, credentials and shell environment
 
 ## Safety model
 
-- **Approval-gated by default**: reads run; writes, commands and scheduled
-  wakes ask first, showing the exact command. `/approvals auto` or `--yolo`
-  opt out explicitly.
+- **You choose Ask or Auto**: in Ask mode writes and commands show the exact
+  command and wait. On a new install, requests you type run without asking;
+  scheduled runs and teammates' replies still wait. See [Safety](docs/guide/safety.md).
 - **Visible receipts** for every tool call; peer messages arrive as distinct cards.
 - **Roles cannot escalate**, and neither can anything they delegate to.
 - **Loopback only**: peer messaging, the mobile daemon and the browser bridge

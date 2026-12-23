@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.github",
-  "history_sha256": "a3b1636c65f10ffe27fcef79ed19a777feaecfa52c4fc4dd90523a77e4033251",
+  "history_sha256": "56be56977ef8a6fa5226e9b29dda4c8a9fa2a4f969492f78e5d4bd3483687b94",
   "entries": [
     {
       "locale": "zh-CN",
@@ -79,6 +79,30 @@
       },
       "status": "passed",
       "note": "PR4052 r2 delta PASS; 0 unresolved blocker/major; unchanged scope retained by hashes. Evidence: i18n/audits/evidence/zh-CN/wire.github/gh4052r2/record.json; second pass gh4052s2."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.github",
+      "source_sha256": "a52661fa824b1305d0e35bef9eb7ff3fd8cf65e17b04f6b815a5bd224a877eee",
+      "context_sha256": "c8f31203a301ee88662b41bc0aee909754fb6a568d7370063f1727782c96d7b1",
+      "target_sha256": "925163fa510cc964634d39ab15d1eb6dfa94148f6134cc21d63ac9aed5c09499",
+      "translator": {
+        "agent": "lopdev i18n-translator (commits 440efa79f3, adf387e957); session not recorded in the handoff",
+        "model": "unknown (not recorded in the commits or the handoff)",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at adf387e957: 26 new keys. Refusals, fix step, placeholders, plurals (1/2/5/14), width checked on rendered text. No findings; 68 other keys unchanged."
     }
   ]
 }

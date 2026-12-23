@@ -1,0 +1,4 @@
+{
+  "wire.settings.network_forge.workers.help": "Các tài khoản bot mà thiết bị này có thể dùng cho thao tác Git và merge request thay mặt các thiết bị khác. Chỉnh sửa trong config.yml của thiết bị này.",
+  "wire.settings.network_forge.workers.label": "Tài khoản bot Git"
+}

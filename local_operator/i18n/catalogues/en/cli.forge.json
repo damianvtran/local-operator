@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "This device does not have access to a bot for this. {detail}",
+  "cli.forge.refusal.wrong_org": "The bot does not work in this repository. {detail}",
+  "cli.forge.refusal.mac_only": "This can only be done on the device that owns the bot. {detail}",
+  "cli.forge.refusal.mac_offline": "No answer came back from the device that owns the bot. Your commits are safe on this device. {detail}",
+  "cli.forge.refusal.protected_branch": "The bot may not push to this branch, so nothing was pushed. {detail}",
+  "cli.forge.refusal.branches_only": "Only branches can be pushed, so nothing was pushed. {detail}",
+  "cli.forge.refusal.no_delete": "The bot does not delete branches. {detail}",
+  "cli.forge.refusal.no_force": "This push would drop commits that are already on the branch, so nothing was pushed. {detail}",
+  "cli.forge.refusal.author_not_bot": "Every new commit must have the bot as its author and committer, so nothing was pushed. {detail}",
+  "cli.forge.refusal.branch_not_ours": "This branch belongs to somebody else, so nothing was pushed. {detail}",
+  "cli.forge.refusal.auto_merge_on": "The open request is set to merge by itself, so nothing was changed. {detail}",
+  "cli.forge.refusal.quick_action": "The text contains a line the forge would run as a command, so nothing was sent. {detail}",
+  "cli.forge.refusal.not_ours": "The bot did not open this request, so nothing was changed. {detail}",
+  "cli.forge.refusal.too_large": "This is over a limit, so it was stopped. {detail}",
+  "cli.forge.refusal.forge_error": "The operation did not finish. {detail}"
+}

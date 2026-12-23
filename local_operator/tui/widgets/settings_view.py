@@ -2422,7 +2422,8 @@ class SettingsView(Vertical):
             self._repaint()
             return
         if setting.kind is Kind.READONLY:
-            self._error = _svc.error_retired()
+            retired = setting.section == "retired"
+            self._error = _svc.error_retired() if retired else setting.help
             self._repaint()
             return
         if setting.kind is Kind.CASCADE:
