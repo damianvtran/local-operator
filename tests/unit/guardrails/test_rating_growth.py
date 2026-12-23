@@ -126,6 +126,8 @@ print(len(set(_extract_git_actions(sys.stdin.read(), {cwd!r}, {cwd!r}))))
             1,
             id="adds-then-commits",
         ),
+        # Each push is read in two places: ``/x/a``, and ``/x`` should ``cd ..`` last.
+        pytest.param("cd /x/a; (cd ..; ls); git push;" * 6_000, 2, id="guessed-folders"),
     ],
 )
 def test_finding_nested_commits_stays_quick(command: str, found: int, tmp_path: Path) -> None:

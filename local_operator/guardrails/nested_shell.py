@@ -145,14 +145,6 @@ def _closers(text: str) -> list[str]:
     return found + _ending(text[at:])[1]
 
 
-class Script(NamedTuple):
-    """Text a piece runs as a script."""
-
-    text: str
-    #: Run by the calling shell itself (``eval``, ``source``), so a ``cd`` in it lasts.
-    here: bool = False
-
-
 class _Open(NamedTuple):
     """A group or compound command that has not ended yet."""
 
@@ -204,7 +196,7 @@ class NestedScripts:
         Bash runs a ``( … )``, each stage of a pipeline and a ``&`` job in a process
         of its own: a ``cd`` in one ends with it. Ask for every piece, in order.
         """
-        here = self.ends_in(cwd)
+        here = cwd if self._back_to is None else self._back_to
         text, _piped, op = self._lines[index]
         fed = self._flow.piped_in[index]
         split_off = op in ("|", "&")
@@ -224,30 +216,26 @@ class NestedScripts:
                 self._back_to = ended.cwd
         return here
 
-    def ends_in(self, cwd: str) -> str:
-        """Where the shell stands once the piece asked about last is done in ``cwd``."""
-        return cwd if self._back_to is None else self._back_to
-
-    def scripts(self, index: int, cwd: str) -> list[Script]:
+    def scripts(self, index: int, cwd: str) -> list[str]:
         """What piece ``index``, run in ``cwd``, hands to a shell, as bash text."""
         words = self._words(index)
         name = words.program
         if name == "eval":
             args = [self._text(word) for word in words.raw]
-            return [Script(" ".join(args[args[:1] == ["--"] :]), here=True)]
+            return [" ".join(args[args[:1] == ["--"] :])]
         if name in ("source", "."):
-            return [Script(self._file(index, words, 0), here=True)] if words.raw else []
+            return [self._file(index, words, 0)] if words.raw else []
         if name in _SHELL_C_WORDS:
             call = _shell_call([self._text(word) for word in words.raw])
             if call.checks_only:
                 return []
             if call.script is not None:
-                return [Script(self._text(words.raw[call.script]))]
+                return [self._text(words.raw[call.script])]
             if call.wants_c:
                 return []
             if call.file is not None:
-                return [Script(self._file(index, words, call.file))]
-            return [Script(self._stdin(index, words))]
+                return [self._file(index, words, call.file)]
+            return [self._stdin(index, words)]
         native = native_shell.shell_name(name)
         if native is None:
             return []
@@ -256,7 +244,7 @@ class NestedScripts:
         script = native_shell.translate(
             text, powershell=native != "cmd", cwd=cwd, start_in=run.start_in
         ).script
-        return [Script(script)]
+        return [script]
 
     def substitutions(self, index: int) -> list[str]:
         """The commands piece ``index`` runs for its own words: ``out=$(git push)``."""

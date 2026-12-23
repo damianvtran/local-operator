@@ -25,7 +25,9 @@ from local_operator.guardrails.git_secrets import (
     HIGH_PRECISION_CREDENTIAL_SHAPES,
     PRE_PUSH_SECRET_LEAK_RULE,
     _collect_added_diff_lines,
+    _Earlier,
     _extract_git_actions,
+    _read_git_actions,
     _read_remote_merge_parents,
     _walk_uninitialized_worktree,
     check_git_secret_leak,
@@ -2394,7 +2396,10 @@ def _refused(command: str, cwd: Path) -> bool:
 
 
 def _read(command: str, cwd: Path) -> list[git_secrets_mod._GitAction]:
-    return _extract_git_actions(command, str(cwd), None)
+    """What the first reading finds: the second only adds places, never takes one away."""
+    found = _read_git_actions(command, str(cwd), None, _Earlier(str(cwd)))
+    assert _extract_git_actions(command, str(cwd), None)[: len(found)] == found
+    return found
 
 
 @_EACH_SHELL
@@ -2495,8 +2500,12 @@ def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -
         ("( cd a; (cd b; git push); git push ); git commit", "a/b a ."),
         ("cd sub | cat; git commit", "."),
         ("cd sub & git commit", "."),
-        ("eval 'cd sub' && git commit", "sub"),
-        ("source <(echo 'cd sub') && git commit", "sub"),
+        # Followed inside, but not after: it may not have run.
+        ("eval 'cd sub' && git commit", "."),
+        ("eval 'cd sub && git push' && git commit", "sub ."),
+        ("source <(echo 'cd sub') && git commit", "."),
+        ("mkdir new; cd new; (ls); echo a | tee b; git commit", "new"),
+        ("out=$(mkdir new; cd new; git push); git commit", "new ."),
         ("{ cd sub; }; git commit", "sub"),
         ("{ cd sub; git push; } | cat; git commit", "sub ."),
         ("echo 'git push' | { cd sub; bash; }; git commit", "sub ."),
@@ -2504,7 +2513,7 @@ def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -
         ("for d in a; do (cd sub && git push); done; git commit", "sub ."),
         ("if (cd sub; git push); then git commit; fi", "sub ."),
         ("time (cd sub; echo done; git push); git commit", "sub ."),
-        ("bash -c 'eval \"cd sub\"; git push'; git commit", "sub ."),
+        ("bash -c 'eval \"cd sub; git push\"'; git commit", "sub ."),
         ("((cd sub && git push); git commit)", "sub ."),
         ("((x + 1)); (cd sub; git push); git commit", "sub ."),
         ("for ((i=0; i<3; i++)); do (cd sub; git push); done; git commit", "sub ."),
@@ -2535,10 +2544,31 @@ def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -
     ],
 )
 def test_a_cd_lasts_as_long_as_the_shell_that_ran_it(command: str, places: str) -> None:
-    actions = _extract_git_actions(command, "/work", "/home/me")
+    actions = _read_git_actions(command, "/work", "/home/me", _Earlier("/work"))
     assert [a.repo_dir for a in actions] == [
         os.path.normpath(os.path.join("/work", place)) for place in places.split()
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "places"),
+    [
+        # In the starting folder, whatever a child shell did before.
+        ("(cd ../app && make > /dev/null); git add . && git commit", "."),
+        ("cd sub | cat; git push", "."),
+        ("cd sub && git push", "sub"),
+        ("(cd sub && git push)", "sub"),
+        # Not if ``sub`` is missing, or the ``cd`` was skipped.
+        ("out=$(cd sub; git push)", "sub ."),
+        ("cd sub; (cd ..; ls); git push", "sub ."),
+        ("cd sub; cd .. | cat; git push", "sub ."),
+        ("cd sub; x=$(ls; cd ..; pwd); git push", "sub ."),
+        ("(cd sub; git add .) && git commit", ". sub"),
+    ],
+)
+def test_a_guessed_folder_is_scanned_in_both_places(command: str, places: str) -> None:
+    actions = _extract_git_actions(command, "/work", "/home/me")
+    assert [os.path.relpath(a.repo_dir, "/work") for a in actions] == places.split()
 
 
 def test_a_folder_that_only_looks_like_a_repository_has_no_index(leaky: Path) -> None:
@@ -2566,50 +2596,136 @@ def env_at_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.parametrize(
-    ("add", "refused"),
+    "script",
     [
-        ("cd sub && git add -A . && cd ..", False),
-        ("git add -A sub", False),
-        ("git add --all -- sub/a.txt", False),
-        ("git add -vA sub 2>/dev/null", False),
-        ("git add -A sub > /dev/null 2>&1", False),
-        ("git add -A sub .env", True),
-        ("git add -A .", True),
-        ("cd sub && git add -A && cd ..", True),
-        ("cd sub && git add -A .. && cd ..", True),
-        # None of these names a path, or one that is known not to be the root.
-        ("git add -A 2>/dev/null", True),
-        ("git add -A > /dev/null 2>&1", True),
-        ("git add 2>/dev/null -A", True),
-        ("git add -A &>/dev/null", True),
-        ("git add -A :/", True),
-        ("git add -A '*'", True),
-        ("git add -A {.env,sub}", True),
-        ('git add -A "$DIR"', True),
+        "git add -A && git commit -m x",
+        "git add -A . && git commit -m x",
+        "cd sub && git add -A .. && cd .. && git commit -m x",
+        "cd sub\ncd -\ngit add -A .\ngit commit -m x",
+        'cd sub\ncd "$OLDPWD"\ngit add -A .\ngit commit -m x',
+        "pushd sub\npopd\ngit add -A .\ngit commit -m x",
+        "(cd sub; cd -; git add -A .)\ngit commit -m x",
+        'if [ -n "$NOPE" ]; then cd sub; fi\ngit add -A .\ngit commit -m x',
+        "build() { cd sub; make; }\ngit add -A .\ngit commit -m x",
+        "git add -A :/ && git commit -m x",
+        'git add -A "$DIR" && git commit -m x',
     ],
 )
-def test_add_all_with_a_path_stages_that_path(env_at_root: Path, add: str, refused: bool) -> None:
-    assert _refused(f"{add} && git commit -m x", env_at_root) is refused
+def test_add_all_with_a_path_counts_as_the_whole_repository(env_at_root: Path, script: str) -> None:
+    """The path is no proof: after such a ``cd`` it names a folder the scan has wrong."""
+    assert _refused(script, env_at_root)
+    assert _refused(f"bash <<'E'\n{script}\nE\n", env_at_root)
 
 
-_NEW_REPO = 'cd "$tmp"\ngit init -q\ngit add .\ngit commit -m x'
+@pytest.fixture(scope="module")
+def env_files(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """A folder with a secret file at its root, by how far git has it."""
+    folders = {"no repository": tmp_path_factory.mktemp("none") / "repo"}
+    for name in ("loose", "staged", "unpushed"):
+        folders[name] = _init_push_repo(tmp_path_factory.mktemp(name), "repo")
+    for name, folder in folders.items():
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+        (folder / ".env").write_text("NAME=demo\n", encoding="utf-8")
+        if name in ("staged", "unpushed"):
+            _git(folder, "add", "-f", ".env")
+    _git(folders["unpushed"], "commit", "-m", "x")
+    for name in ("no repository", "staged"):
+        (folders[name] / "sub" / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    return folders
+
+
+_ADD_SUB = "git add -A sub\ngit commit -m x"
+_ADD_SRC = "git add -A src && git commit -m x"
+
+
+@pytest.mark.parametrize("shell", ["{0}", "bash <<'E'\n{0}\nE\n"])
+@pytest.mark.parametrize(
+    ("layout", "script"),
+    [
+        ("staged", f"f() {{\ncd ..\ngit init -q\ncd -\n{_ADD_SUB}\n}}\nf"),
+        ("staged", f'f() {{\ncd sub\ngit init -q .\ncd "$OLDPWD"\n{_ADD_SUB}\n}}\nf'),
+        ("staged", f'O=$PWD\ncd "$O/sub"\ngit init -q\ncd ..\n{_ADD_SRC}'),
+        ("staged", f'f() {{\ncd ..\ngit init -q .\ncd "$O"\n{_ADD_SRC}\n}}\nf'),
+        ("staged", f'(cd "$O/sub"\ntrue\ncd ..\n{_ADD_SRC})'),
+        ("staged", f"(cd ..\ngit init -q .)\n{_ADD_SRC}"),
+        ("staged", f"(cd ..\ngit init -q .\ncd -\n{_ADD_SRC})"),
+        # A ``cd`` that fails or is skipped, where the lines after it still run.
+        ("staged", "out=$(cd none; git init; git add -A; git commit -m init)"),
+        ("no repository", "out=$(cd none; git init; git add -A; git commit -m init)"),
+        ("staged", "eval 'cd none'; git commit -m x"),
+        ("staged", "[ -n \"$NOPE\" ] && eval 'cd sub'\ngit add .\ngit commit -m x"),
+        ("staged", "(cd none; (cd ..; ls); git add .; git commit -m x)"),
+        ("staged", "out=$(pushd .. >/dev/null; popd >/dev/null; git commit -m x)"),
+        ("loose", "out=$(cd sub; cd - >/dev/null; git add .; git commit -m x)"),
+        ("loose", '[ -n "$NOPE" ] && cd sub; (cd ..; ls); git add .; git commit -m x'),
+        ("loose", 'if [ -n "$NOPE" ]; then cd sub; cd .. | cat; fi; git add . && git commit -m x'),
+        # A new repository above this one is not the one the commit goes to.
+        ("staged", "bash -c 'cd ..; git init -q'; git add src; git commit -m x"),
+        ("staged", "out=$(git -C .. init -q; git add src; git commit -m x)"),
+        ("unpushed", "bash -c 'cd ..; git init -q'; git push origin main"),
+        ("no repository", f'if [ -n "$tmp" ]; then\ncd ..\ngit init -q\ncd "$O"\n{_ADD_SUB}\nfi'),
+        ("no repository", f'f() {{\ncd ..\ngit init -q\ncd "$O"\n{_ADD_SUB}\n}}\nf'),
+    ],
+)
+def test_no_commit_with_a_secret_is_lost_to_a_wrong_folder(
+    env_files: dict[str, Path], layout: str, script: str, shell: str
+) -> None:
+    """Real git commits a ``.env`` in each of these, and main refuses them."""
+    assert _refused(shell.format(script), env_files[layout])
+
+
+#: A new repository in a folder the scan cannot name.
+_NEW_REPO = 'cd "$tmp"\ngit init -q\ngit commit -q --allow-empty -m seed\n'
+_COMMIT_ALL = "git add .\ngit commit -m x"
+#: Scripts with a ``cd`` that cannot be read and a ``git init``, whose last commit still
+#: takes the files of the folder they start in.
+_COMMITS_HERE = {
+    "-C with a variable": f'{_NEW_REPO}git -C "$REPO" add .; git -C "$REPO" commit -m x',
+    "-C $OLDPWD": f'{_NEW_REPO}git -C "$OLDPWD" add .; git -C "$OLDPWD" commit -m x',
+    "--git-dir and --work-tree": _NEW_REPO
+    + 'git --git-dir="$O/.git" --work-tree="$O" add -A\n'
+    + 'git --git-dir="$O/.git" --work-tree="$O" commit -m x',
+    "GIT_DIR": _NEW_REPO
+    + 'export GIT_DIR="$O/.git" GIT_WORK_TREE="$O"\ngit add -A\ngit commit -m x',
+    "the project itself": f'cd "$PROJECT"; git init; {_COMMIT_ALL}',
+    "cd $PWD": f'cd "$PWD"; git init; {_COMMIT_ALL}',
+    "cd $(pwd)": f'cd "$(pwd)"; git init; {_COMMIT_ALL}',
+    "cd to the top": f'cd "$(git rev-parse --show-toplevel)"; git init; {_COMMIT_ALL}',
+    "cd -": f"{_NEW_REPO}cd -\n{_COMMIT_ALL}",
+    "cd $OLDPWD": f'{_NEW_REPO}cd "$OLDPWD"\n{_COMMIT_ALL}',
+    "popd": f"{_NEW_REPO.replace('cd', 'pushd')}popd\n{_COMMIT_ALL}",
+    "subshell": f"({_NEW_REPO})\n{_COMMIT_ALL}",
+    "loop": f'for d in "$tmp" .; do cd "$d"; git init; {_COMMIT_ALL}; done',
+    "function": f"setup() {{\n{_NEW_REPO}}}\n{_COMMIT_ALL}",
+    "if": f'if [ -n "$tmp" ]; then\n{_NEW_REPO}fi\n{_COMMIT_ALL}',
+    "after &&": f'[ -d "$tmp" ] && cd "$tmp" && git init\n{_COMMIT_ALL}',
+    "git init with a name": f'git init "$tmp"\n{_COMMIT_ALL}',
+}
+
+
+@pytest.mark.parametrize("script", _COMMITS_HERE.values(), ids=_COMMITS_HERE)
+def test_a_new_repository_elsewhere_excuses_no_commit(env_at_root: Path, script: str) -> None:
+    assert _refused(script, env_at_root)
+    assert _refused(f"bash <<'E'\n{script}\nE\n", env_at_root)
+
+
+@pytest.mark.parametrize("cd", ['cd "$PROJECT"', 'cd "$PWD"', 'cd "$(pwd)"', "true"])
+@pytest.mark.parametrize("shell", ["{0}", "bash <<'E'\n{0}\nE\n"])
+def test_the_first_commit_of_a_project_is_scanned(tmp_path: Path, shell: str, cd: str) -> None:
+    (tmp_path / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    assert _refused(shell.format(f"{cd}; git init; {_COMMIT_ALL}"), tmp_path)
 
 
 @pytest.mark.parametrize("shell", ["{0}", "({0})", "bash <<'E'\n{0}\nE\n", "bash -c '{0}'"])
-def test_a_new_repository_in_an_unknown_folder_is_not_this_one(
-    env_at_root: Path, shell: str
+def test_a_throwaway_repository_does_not_answer_for_this_one(
+    env_at_root: Path, tmp_path: Path, shell: str
 ) -> None:
-    for script in (_NEW_REPO, _NEW_REPO.replace("git add", "mkdir a; cd a\ngit add")):
-        assert not _refused(shell.format(script), env_at_root)
-    # Without the ``git init`` it may well be this one, whoever runs it.
-    assert _refused(shell.format(_NEW_REPO.replace("git init -q", "ls")), env_at_root)
-
-
-@pytest.mark.parametrize("back", ["cd -", 'cd "$OLDPWD"', "popd", "cd {0}", "cd {0}/sub && cd .."])
-def test_leaving_the_new_repository_ends_the_exception(env_at_root: Path, back: str) -> None:
-    after = f"{back.format(env_at_root)}\ngit add .\ngit commit -m x"
-    assert _refused(f"{_NEW_REPO}\n{after}", env_at_root)
-    assert _refused(f"({_NEW_REPO})\ngit add .\ngit commit -m x", env_at_root)
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    named = f"cd {tmp_path} && git init -q && git add . && git commit -m x"
+    assert not _refused(shell.format(named), env_at_root)
+    # One the scan cannot name is read as this folder, which holds no secret here.
+    assert not _refused(shell.format(_NEW_REPO + _COMMIT_ALL), env_at_root / "sub")
 
 
 @pytest.mark.parametrize("escape", ["\\UFFFFFFFF", "\\U00110000", "\\U7fffffff", "\\ud800"])
@@ -2675,7 +2791,12 @@ def test_nested_commands_reach_the_repository_on_windows(
         wh.make_repository("plain", folder / ".git", "")
 
     def read(command: str, cwd: str) -> list[tuple[str, str, bool]]:
-        found = _extract_git_actions(command, git_secrets_mod.hostpath.settled(cwd), None)
+        start = git_secrets_mod.hostpath.settled(cwd)
+        found = _read_git_actions(command, start, None, _Earlier(start))
+        # In the starting folder there is no second place to scan.
+        places = [a.repo_dir for a in _extract_git_actions(command, start, None)]
+        assert places[: len(found)] == [a.repo_dir for a in found]
+        assert len(places) == len(found) or set(places) != {start}
         return [(a.op, a.repo_dir, a.staged_by_earlier_add_dot) for a in found]
 
     repo = "/c/Users/me/work/repo"
