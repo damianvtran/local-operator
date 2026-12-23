@@ -59,6 +59,8 @@ DELEGATE_PATH = "/dashboard/vaults/delegate"
 DELEGATE_SYNC_PATH = f"{DELEGATE_PATH}/sync"
 AGENTS_PATH = "/dashboard/vaults/agents"
 DEVICES_PATH = "/dashboard/vaults/devices"
+#: One page to activate a pending device, choose vaults and allow the agent.
+SETUP_PATH = "/dashboard/vaults/setup"
 
 #: Exact Agent Delegate v2.1 §A6.1 local-stop copy (device-only; never claims Authority pause).
 LOCAL_STOP_PRIMARY = "This device has stopped sending Vault requests."
@@ -71,6 +73,10 @@ LOCAL_STOP_SECONDARY = (
 #: Design §4.4: every 5 s for up to 10 min. A grant takes a person a minute or
 #: two; polling faster buys nothing and spends the account's rate limit.
 POLL_SECONDS = 5.0
+#: The setup page allows access just after it activates the device, and the sync page
+#: counts approvals once, when it loads. This gives them time to land; if they take
+#: longer, the sync page stays usable for the whole hand-off window.
+APPROVAL_SETTLE_SECONDS = 8.0
 DEFAULT_TIMEOUT_SECONDS = 600
 #: Consecutive transient route-29 failures tolerated before giving up the wait.
 MAX_POLL_ERRORS = 3
@@ -139,7 +145,7 @@ def add_parser(subparsers: Any, *, parent_parser: Any, help_locale: str | None =
     enroll_parser = actions.add_parser(
         "enroll",
         help=(  # i18n: ignore v2.1 enroll subcommand help
-            "Enroll this device with the Radient Vault Authority via browser sign-in"
+            "Set up Vault on this device: sign in, then activate it and allow access in Console"
         ),
         parents=[parent_parser],
     )
@@ -489,6 +495,7 @@ def _confirm_native_scopes(
     from local_operator.vault_agent.resolve import (
         NativeChallengeEpochMismatch,
         NativeScopeDenied,
+        VaultAgentRefusal,
         native_resolve_bootstrap,
         native_resolve_challenge,
     )
@@ -543,6 +550,9 @@ def _confirm_native_scopes(
         return verified, "open" if verified else "unknown", evidence
     except NativeChallengeEpochMismatch:
         return [], "enroll_required", None
+    except VaultAgentRefusal as exc:
+        # A revoked device needs a new key; any other refusal proves nothing.
+        return [], "enroll_required" if exc.code == "endpoint_revoked" else "unknown", None
     except Exception:  # noqa: BLE001 - no valid Authority evidence is not a positive probe
         return [], "unknown", None
 
@@ -569,6 +579,7 @@ def _connect_native(
     err: Any,
     opener: Callable[[str], Any] | None,
     client_factory: Callable[[Path], VaultClient | None],
+    next_step: str | None = None,
 ) -> int:
     from local_operator.vault_agent import eligibility, handoff, keys, native_grants
 
@@ -613,13 +624,13 @@ def _connect_native(
             )
             candidates = pending.wait()
     except KeyboardInterrupt:
-        print(_t(_v.sync_interrupted()), file=err)
+        print(next_step or _t(_v.sync_interrupted()), file=err)
         return EXIT_INTERRUPTED
     except (OSError, ValueError):
         print(_t(_v.error()), file=err)
         return EXIT_NOT_CONNECTED
     if candidates is None:
-        print(_t(_v.sync_timeout(command=command)), file=err)
+        print(next_step or _t(_v.sync_timeout(command=command)), file=err)
         return EXIT_NOT_CONNECTED
     if eligibility.gate(root) != gate:
         print(_t(_v.sync_unverified(command=command)), file=err)
@@ -664,9 +675,12 @@ def connect(
     clock: Callable[[], float] = time.monotonic,
     opener: Callable[[str], Any] | None = None,
     client_factory: Callable[[Path], Any] | None = None,
+    next_step: str | None = None,
 ) -> int:
     """Refusals, timeouts and errors go to ``err`` (stderr), as ``hub_org`` and
-    the tunnel CLI do; the key block, the link and success go to ``out``."""
+    the tunnel CLI do; the key block, the link and success go to ``out``.
+
+    ``next_step`` is what ``enroll`` tells a person whose hand-off did not finish."""
 
     from local_operator.vault_agent import eligibility, keys, wire
     from local_operator.vault_agent.resolve import default_client_factory, pick_up_all
@@ -690,6 +704,8 @@ def connect(
     gate = eligibility.gate(root)
     if gate is None:
         print(_closed_reason(observation), file=err)
+        if next_step:
+            print(next_step, file=err)
         return EXIT_NOT_CONNECTED
     if gate.is_gen2:
         return _connect_native(
@@ -702,6 +718,7 @@ def connect(
             err=err,
             opener=opener,
             client_factory=client_factory or default_client_factory,
+            next_step=next_step,
         )
 
     expected_ae = None
@@ -1145,6 +1162,78 @@ def pause(root: Path, *, local: bool = False, out: Any = None, err: Any = None) 
     return EXIT_NOT_CONNECTED
 
 
+#: The one next step once this device is enrolled but its access has not arrived.
+_FINISH_SETUP = (
+    "This device is enrolled, but its access has not arrived yet. Approve access for it in "
+    "Console, then run `lop vault connect --sync` to finish."
+)
+
+
+def _already_enrolled(root: Path) -> bool:
+    """Whether this device still holds an enrolment it can use, so must not enrol again."""
+
+    from local_operator.vault_agent import eligibility, keys
+
+    # `lop vault stop` is lifted only by a new activation, as before: never by a rerun.
+    if eligibility.is_locally_stopped(root):
+        return False
+    enr = eligibility.read_enrollment(root)
+    if enr is None or enr.state != "active":
+        return False
+    try:
+        seed = keys.load_seed(enr.eid, root)
+    except Exception:  # noqa: BLE001 - an unreadable key is exactly what enrolling again repairs
+        return False
+    return seed is not None and keys.fingerprint_for_seed(seed) == enr.key_fingerprint
+
+
+def _live_access(
+    root: Path, client_factory: Callable[[Path], VaultClient | None]
+) -> tuple[list[Grant], str]:
+    """This enrolled device's Authority-checked access, and the state behind it."""
+
+    from local_operator.vault_agent import eligibility, keys, native_grants
+
+    gate = eligibility.gate(root)
+    if gate is None:
+        observation = _refresh(root)
+        gate = eligibility.gate(root)
+        if gate is None:
+            return [], observation.state
+    cached = native_grants.read_views(root, gate).primary
+    seed = keys.load_seed(gate.endpoint_id, root)
+    if not cached or seed is None:
+        return [], "awaiting_sync"
+    grants, state, _ = _confirm_native_scopes(root, gate, cached, seed, client_factory)
+    return grants, state
+
+
+def _sync_after_enroll(
+    root: Path,
+    *,
+    timeout: int,
+    out: Any,
+    err: Any,
+    opener: Callable[[str], Any] | None,
+    client_factory: Callable[[Path], VaultClient | None],
+) -> int:
+    """The same hand-off, checks and commit as ``lop vault connect --sync``."""
+
+    code = connect(
+        root,
+        sync=True,
+        timeout=max(1, timeout),
+        out=out,
+        err=err,
+        opener=opener,
+        client_factory=client_factory,
+        next_step=_FINISH_SETUP,
+    )
+    if code == EXIT_OK:
+        print("Vault setup is complete.", file=out)  # i18n: ignore v2.1 enroll completion
+    return code
+
+
 def enroll(
     root: Path,
     *,
@@ -1164,13 +1253,18 @@ def enroll(
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """Run ``lop vault enroll`` (Agent Delegate v2.1).
+    """Run ``lop vault enroll`` (Agent Delegate v2.1): from sign-in to usable access.
+
+    One command for the whole setup. It enrols the device, waits for the person to
+    activate it, then runs the ``connect --sync`` hand-off. A rerun continues where the
+    last one stopped, so it never enrols a device this machine already holds.
 
     Interactive browser + RFC 8252 loopback + PKCE only; refuses headless
     environments and accepts zero CLI/env/file bypasses for ``code``,
     ``id_token``, ``--yes``, or ``root_pk``.
     """
 
+    from local_operator.vault_agent import eligibility
     from local_operator.vault_agent import enroll as enrol_mod
     from local_operator.vault_agent.resolve import default_client_factory
     from local_operator.vault_agent.wire import fingerprint_grid
@@ -1229,11 +1323,81 @@ def enroll(
         for line in fingerprint_grid(fingerprint):
             print(f"  {line}", file=out)
         print(file=out)
-        print(  # i18n: ignore v2.1 activate instruction
-            "Activate this device on the Console Devices page:",
+        url = f"{CONSOLE_ORIGIN}{SETUP_PATH}?{urlencode({'eid': intake_id})}"
+        opener = browser_opener
+        if opener is None:
+            import webbrowser
+
+            opener = webbrowser.open
+        # Always printed too: a browser can claim to open a page it never shows.
+        with contextlib.suppress(Exception):
+            opener(url)
+        print(  # i18n: ignore v2.1 setup page instruction
+            "Finish in Console: check the fingerprint, choose vaults and allow your agent.",
+            file=out,
+        )
+        print(_link(url, out), file=out)
+        print(  # i18n: ignore v2.1 fallback for a Console without the setup page
+            "If that page isn't available, activate this device in Devices instead:",
             file=out,
         )
         print(_link(f"{CONSOLE_ORIGIN}{DEVICES_PATH}", out), file=out, flush=True)
+
+    make_client = client_factory or default_client_factory
+    pending = enrol_mod.read_pending(root)
+    if pending is not None:
+        saved = eligibility.read_enrollment(root)
+        if saved is not None and saved.key_fingerprint == pending.key_fingerprint:
+            # The last run saved the device and stopped before tidying up.
+            enrol_mod.forget_pending(root, pending)
+            pending = None
+        elif clock() >= pending.expires_at:
+            # The Authority hands an activation over only while the intake lives, so a
+            # device activated in that window with nobody waiting cannot be collected.
+            print(  # i18n: ignore v2.1 expired earlier enrolment
+                f"An earlier enrollment of this device ({pending.label}) expired unfinished, "
+                "so this starts a new one. If Devices lists one with this fingerprint, "
+                "revoke it:",
+                file=out,
+            )
+            for line in fingerprint_grid(pending.key_fingerprint):
+                print(f"  {line}", file=out)
+            enrol_mod.forget_pending(root, pending)
+            pending = None
+    try:
+        if pending is not None:
+            print(  # i18n: ignore v2.1 resumed enrolment
+                "Continuing the enrollment you already started. To sign in with another "
+                "account instead, run `lop vault disconnect` first.",
+                file=out,
+            )
+        elif _already_enrolled(root):
+            grants, state = _live_access(root, make_client)
+            if grants:
+                _print_native_verified(grants, out=out)
+                print(  # i18n: ignore v2.1 nothing left to set up
+                    "This device is already set up. Change its access in Console:", file=out
+                )
+                print(_link(f"{CONSOLE_ORIGIN}{AGENTS_PATH}", out), file=out)
+                return EXIT_OK
+            if state != "enroll_required":
+                print(  # i18n: ignore v2.1 already enrolled, access still to sync
+                    "This device is already enrolled, so only its access needs syncing. If "
+                    "Console says its activation changed or it was revoked, run "
+                    "`lop vault disconnect`, then `lop vault enroll`.",
+                    file=out,
+                )
+                return _sync_after_enroll(
+                    root,
+                    timeout=timeout,
+                    out=out,
+                    err=err,
+                    opener=browser_opener,
+                    client_factory=make_client,
+                )
+    except KeyboardInterrupt:
+        print(_FINISH_SETUP, file=err)
+        return EXIT_INTERRUPTED
 
     try:
         kwargs: dict[str, Any] = {
@@ -1248,15 +1412,22 @@ def enroll(
             "sleep": sleep,
             "activation_timeout": max(0, int(timeout)),
             "on_pending": _on_pending,
+            "pending": pending,
         }
         if headless_check is not None:
             kwargs["headless_check"] = headless_check
         result = enrol_mod.enroll_device(root, **kwargs)
     except KeyboardInterrupt:
-        print(_t(_v.interrupted()), file=err)
+        print(  # i18n: ignore v2.1 enroll interrupted before activation was seen
+            "Stopped. Run `lop vault enroll` again to continue.", file=err
+        )
         return EXIT_INTERRUPTED
     except enrol_mod.EnrolError as exc:
         print(str(exc), file=err)
+        if enrol_mod.read_pending(root) is not None:
+            print(  # i18n: ignore v2.1 enroll can be continued
+                "Run `lop vault enroll` again to continue with this device.", file=err
+            )
         return EXIT_NOT_CONNECTED
 
     enr = result.enrollment
@@ -1264,7 +1435,25 @@ def enroll(
         f"Enrolled Vault device {enr.eid} (ae={enr.ae}, row_rev={enr.row_rev}, state={enr.state}).",
         file=out,
     )
-    return EXIT_OK
+    print(  # i18n: ignore v2.1 enroll hand-off instruction
+        "Last step: on the Vault sync page that opens next, choose Send approved access. If it "
+        "shows no approvals yet, approve access first, then reload that page.",
+        file=out,
+        flush=True,
+    )
+    try:
+        sleep(APPROVAL_SETTLE_SECONDS)
+        return _sync_after_enroll(
+            root,
+            timeout=timeout,
+            out=out,
+            err=err,
+            opener=browser_opener,
+            client_factory=make_client,
+        )
+    except KeyboardInterrupt:
+        print(_FINISH_SETUP, file=err)
+        return EXIT_INTERRUPTED
 
 
 def main(args: argparse.Namespace) -> int:

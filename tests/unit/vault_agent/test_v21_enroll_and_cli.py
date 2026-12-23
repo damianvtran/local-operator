@@ -188,6 +188,9 @@ class _BrowserSimulator:
         self._threads: list[threading.Thread] = []
 
     def __call__(self, auth_url: str) -> bool:
+        if urllib.parse.urlsplit(auth_url).hostname != "127.0.0.1":
+            return True  # Console pages are the person's part, never a test request.
+
         def _visit() -> None:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(auth_url, timeout=5.0) as resp:
@@ -221,6 +224,8 @@ def test_loopback_pkce_enroll_end_to_end_google_and_authority_verification(
 
     auth = FixtureAuthority()
     bootstrap = auth.make_bootstrap()
+    # The access hand-off that follows is covered by test_enroll_setup.py.
+    monkeypatch.setattr(cli, "connect", lambda *_args, **_kwargs: cli.EXIT_OK)
     oidc = _MockOIDCServer(issuer="https://accounts.google.com")
     oidc.start()
 

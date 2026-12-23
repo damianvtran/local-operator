@@ -73,7 +73,8 @@ ENROLL_GUIDANCE = (
     "user completes the sign-in, compares the fingerprint and activates the device in Console."
 )
 _NATIVE_REENROLL = (
-    ENROLL_GUIDANCE + " They then approve access again, and `lop vault connect --sync` picks it up."
+    ENROLL_GUIDANCE + " They then approve access again, and the same command picks it up; if it "
+    "stopped first, run `lop vault connect --sync`."
 )
 NATIVE_KEY_UNREADABLE = "This device's Radient Vault key could not be read. " + _NATIVE_REENROLL
 NATIVE_EPOCH_GUIDANCE = "This device's Radient Vault activation is out of date. " + _NATIVE_REENROLL

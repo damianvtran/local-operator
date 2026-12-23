@@ -25,10 +25,14 @@ SECURITY & INTEROP CONTRACT (Spec §1.3 #1, §4.3, §5.1, §5.4):
 * Keys the local secret store and ``enrollment.json`` by Authority ``eid``
   (``vep_<32 hex>``); Team Bridge ``bep_...`` is demoted strictly to an
   unverified ``claimed_bridge_hint``.
+* Keeps an unfinished enrolment (device key in the encrypted store, ids in
+  ``enroll_pending.json``) until the intake expires, so a stopped command picks up
+  the SAME device instead of leaving one activated in Console that nothing holds.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import http.server
 import json
@@ -43,7 +47,7 @@ import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +142,65 @@ class GuidedEnrollmentAttempt:
     pk32: bytes
     issued_at: int
     expires_at: int
+
+
+#: The unfinished enrolment beside the other Vault records. Never holds the key itself.
+PENDING_NAME = "enroll_pending.json"
+
+
+@dataclass(frozen=True)
+class PendingEnrollment:
+    """An intake the Authority accepted and this device has not finished. Not secret."""
+
+    intake_id: str
+    key_fingerprint: str
+    ch_id: str
+    label: str
+    hint: str
+    expires_at: int
+
+
+def read_pending(config_dir: Path) -> PendingEnrollment | None:
+    """The unfinished enrolment whose key this device still holds, expired or not."""
+
+    data = eligibility._read_json(eligibility.vault_dir(config_dir) / PENDING_NAME)
+    if data is None:
+        return None
+    intake_id, fingerprint = data.get("intake_id"), data.get("key_fingerprint")
+    ch_id = data.get("ch_id")
+    label, hint, expires_at = data.get("label"), data.get("hint"), data.get("expires_at")
+    if (
+        not isinstance(intake_id, str)
+        or not wire.INTAKE_ID_RE.fullmatch(intake_id)
+        or not isinstance(fingerprint, str)
+        or not isinstance(ch_id, str)
+        or not isinstance(label, str)
+        or not isinstance(hint, str)
+        or type(expires_at) is not int
+    ):
+        return None
+    try:
+        seed = keys.load_seed(intake_id, config_dir)
+    except Exception:  # noqa: BLE001 - an unreadable key cannot finish this enrolment
+        return None
+    if seed is None or keys.fingerprint_for_seed(seed) != fingerprint:
+        return None  # `lop vault disconnect` removed the key: start over.
+    return PendingEnrollment(intake_id, fingerprint, ch_id, label, hint, expires_at)
+
+
+def _remember_pending(config_dir: Path, pending: PendingEnrollment, seed: bytes) -> None:
+    # Key first: a record without its key reads as "nothing to continue".
+    keys.store_seed(pending.intake_id, seed, config_dir)
+    eligibility._write_json(eligibility.vault_dir(config_dir) / PENDING_NAME, asdict(pending))
+
+
+def forget_pending(config_dir: Path, pending: PendingEnrollment) -> None:
+    """Drop a finished or dead intake and its key. Never touches an activated device's key."""
+
+    with contextlib.suppress(OSError):
+        (eligibility.vault_dir(config_dir) / PENDING_NAME).unlink(missing_ok=True)
+    with contextlib.suppress(Exception):
+        keys.delete_seed(pending.intake_id, config_dir)
 
 
 def _require_empty_guided_target(config_dir: Path) -> None:
@@ -856,8 +919,11 @@ def enroll_device(
     on_pending: Callable[[str, str, str, str], None] | None = None,
     seed_override: bytes | None = None,
     lop_nonce_override: bytes | None = None,
+    pending: PendingEnrollment | None = None,
 ) -> EnrolResult:
     """Run the complete Agent Delegate v2.1 device enrolment ceremony.
+
+    ``pending`` continues an earlier intake: no new key, sign-in or submission.
 
     Test/fixture DI parameters (``trust_anchor``, ``provider_profile``,
     ``browser_opener``, ``headless_check``, ``oidc_http_request``,
@@ -875,7 +941,6 @@ def enroll_device(
 
     validate_provider_profile(provider_profile)
     clean_label = sanitize_device_label(label)
-    claimed_hint = eligibility.read_claimed_bridge_hint(config_dir)
 
     try:
         anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
@@ -908,6 +973,56 @@ def enroll_device(
     except trust.TrustError as exc:
         raise EnrolError(exc.code, str(exc)) from None
 
+    resumed = pending is not None
+    if pending is None:
+        pending = _sign_in_and_submit(
+            config_dir,
+            client=client,
+            provider_profile=provider_profile,
+            anchor=anchor,
+            bootstrap=bootstrap,
+            clean_label=clean_label,
+            browser_opener=browser_opener,
+            oidc_http_request=oidc_http_request,
+            clock=clock,
+            oauth_timeout=oauth_timeout,
+            seed_override=seed_override,
+            lop_nonce_override=lop_nonce_override,
+        )
+    return _await_activation(
+        config_dir,
+        client=client,
+        anchor=anchor,
+        bootstrap=bootstrap,
+        pending=pending,
+        resumed=resumed,
+        clock=clock,
+        monotonic=monotonic,
+        sleep=sleep,
+        activation_timeout=activation_timeout,
+        poll_interval=poll_interval,
+        on_pending=on_pending,
+    )
+
+
+def _sign_in_and_submit(
+    config_dir: Path,
+    *,
+    client: VaultClient,
+    provider_profile: ProviderProfile,
+    anchor: trust.TrustAnchor,
+    bootstrap: trust.VerifiedBootstrap,
+    clean_label: str,
+    browser_opener: Callable[[str], bool] | None,
+    oidc_http_request: Callable[..., Any] | None,
+    clock: Callable[[], float],
+    oauth_timeout: float,
+    seed_override: bytes | None,
+    lop_nonce_override: bytes | None,
+) -> PendingEnrollment:
+    """Steps 2-5: a fresh key, the person's sign-in, and one accepted intake kept on disk."""
+
+    claimed_hint = eligibility.read_claimed_bridge_hint(config_dir)
     assert bootstrap.beacon is not None
     beacon = bootstrap.beacon
     if provider_profile.profile_id not in beacon.provider_profiles:
@@ -1064,149 +1179,195 @@ def enroll_device(
             f"Expected pending intake state, got {intake_receipt.state!r}.",
         )
 
-    # Store transient seed keyed by intake_id during activation wait; always clean up.
-    keys.store_seed(intake_receipt.intake_id, seed, config_dir)
-    try:
+    pending = PendingEnrollment(
+        intake_id=intake_receipt.intake_id,
+        key_fingerprint=fingerprint,
+        ch_id=crypto.b64url_encode(ch_id),
+        label=clean_label,
+        hint=claimed_hint,
+        expires_at=intake_receipt.exp_unix,
+    )
+    _remember_pending(config_dir, pending, seed)
+    return pending
+
+
+def _await_activation(
+    config_dir: Path,
+    *,
+    client: VaultClient,
+    anchor: trust.TrustAnchor,
+    bootstrap: trust.VerifiedBootstrap,
+    pending: PendingEnrollment,
+    resumed: bool,
+    clock: Callable[[], float],
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+    activation_timeout: float,
+    poll_interval: float,
+    on_pending: Callable[[str, str, str, str], None] | None,
+) -> EnrolResult:
+    """Wait for the person to activate ``pending``, then store the device.
+
+    A timeout, an interrupt or an outage leaves ``pending`` in place: the person may
+    still press Activate, and the next run must be able to collect that device.
+    """
+
+    seed = keys.load_seed(pending.intake_id, config_dir)
+    if seed is None:
+        raise EnrolError("invalid_seed", "The key for this enrolment is gone; run it again.")
+    pk32 = keys.public_key_from_seed(seed)
+
+    def announce() -> None:
         if on_pending is not None:
-            on_pending(intake_receipt.intake_id, fingerprint, clean_label, claimed_hint)
+            on_pending(pending.intake_id, pending.key_fingerprint, pending.label, pending.hint)
 
-        active_bootstrap = bootstrap
-        deadline = monotonic() + max(0.0, activation_timeout)
-        poll_errors = 0
+    # A continued intake may be active already, and its link is dead once it is: ask first.
+    announced = not resumed
+    if announced:
+        announce()
 
-        while True:
-            ts_poll = int(clock())
-            poll_sig = keys.sign_proof(
-                seed,
-                wire.enrol_status_req_sig_message(
-                    intake_id=intake_receipt.intake_id,
-                    pk32=pk32,
-                    ts_unix=ts_poll,
-                ),
-            )
-            poll_payload = {
-                "intake_id": intake_receipt.intake_id,
-                "pk": crypto.b64url_encode(pk32),
-                "ts": ts_poll,
-                "sig": poll_sig,
-            }
-            try:
-                status_body = client.agent_enrol_status(poll_payload)
-                poll_errors = 0
-            except Exception as exc:  # noqa: BLE001
-                http_status = getattr(exc, "status_code", None)
-                err_code = getattr(exc, "code", None)
-                if http_status in (401, 403, 404, 409) or err_code in (
-                    "endpoint_limit",
-                    "endpoint_revoked",
-                    "floor_unavailable",
-                ):
-                    raise EnrolError(
-                        str(err_code or f"http_{http_status}"),
-                        f"Vault enrolment status refused ({err_code or http_status}).",
-                    ) from None
-                poll_errors += 1
-                if poll_errors >= MAX_POLL_ERRORS:
-                    raise EnrolError(
-                        "enrol_status_unavailable",
-                        "Could not poll Vault enrolment status; try again later.",
-                    ) from None
-                if monotonic() >= deadline:
-                    raise EnrolError("enrol_timed_out", "Timed out waiting for Console activation.")
-                sleep(poll_interval)
-                continue
+    active_bootstrap = bootstrap
+    deadline = monotonic() + max(0.0, activation_timeout)
+    poll_errors = 0
 
-            if isinstance(status_body.get("bootstrap"), Mapping):
-                try:
-                    active_bootstrap = anchor.verify_bootstrap(
-                        status_body["bootstrap"],
-                        config_dir=config_dir,
-                        now=clock(),
-                    )
-                except trust.TrustError as exc:
-                    raise EnrolError(exc.code, str(exc)) from None
-
-            enrol_state = status_body.get("status")
-            receipt_raw = status_body.get("receipt")
-
-            if enrol_state == "active":
-                if not isinstance(receipt_raw, Mapping):
-                    raise EnrolError(
-                        "missing_endpoint_receipt",
-                        "Active enrolment response missing Authority-signed endpoint_receipt.",
-                    )
-                try:
-                    ep_receipt = anchor.verify_endpoint_receipt(
-                        receipt_raw,
-                        bootstrap=active_bootstrap,
-                        expected_pk32=pk32,
-                        config_dir=config_dir,
-                        now=clock(),
-                    )
-                except trust.TrustError as exc:
-                    raise EnrolError(exc.code, str(exc)) from None
-                if ep_receipt.state != "active":
-                    raise EnrolError(
-                        "unexpected_endpoint_state",
-                        f"Expected active endpoint_receipt, got {ep_receipt.state!r}.",
-                    )
-                keys.store_seed(ep_receipt.eid, seed, config_dir)
-                eligibility.set_local_stop(config_dir, False)
-                enrollment = eligibility.Enrollment(
-                    eid=ep_receipt.eid,
-                    tenant_id=ep_receipt.tenant,
-                    ae=ep_receipt.ae,
-                    row_rev=ep_receipt.row_rev,
-                    tm_inc=ep_receipt.tm_inc,
-                    generation=ep_receipt.generation,
-                    key_fingerprint=fingerprint,
-                    state=ep_receipt.state,
-                    label=clean_label,
-                    claimed_bridge_hint=claimed_hint,
-                    authority_time=ep_receipt.authority_time,
-                    krl_epoch=ep_receipt.krl_epoch,
-                    floor_serial=ep_receipt.floor_serial,
-                )
-                eligibility.write_enrollment(config_dir, enrollment)
-                # Invalidate any pre-enrolment closed eligibility.json so the newly
-                # enrolled Gen 2 endpoint is not masked for 6 hours (MAJOR-3).
-                eligibility.clear_eligibility(config_dir)
-                return EnrolResult(
-                    enrollment=enrollment,
-                    intake_id=intake_receipt.intake_id,
-                    receipt=ep_receipt,
-                )
-
-            if enrol_state in ("cancelled", "expired"):
+    while True:
+        ts_poll = int(clock())
+        poll_sig = keys.sign_proof(
+            seed,
+            wire.enrol_status_req_sig_message(
+                intake_id=pending.intake_id,
+                pk32=pk32,
+                ts_unix=ts_poll,
+            ),
+        )
+        poll_payload = {
+            "intake_id": pending.intake_id,
+            "pk": crypto.b64url_encode(pk32),
+            "ts": ts_poll,
+            "sig": poll_sig,
+        }
+        try:
+            status_body = client.agent_enrol_status(poll_payload)
+            poll_errors = 0
+        except Exception as exc:  # noqa: BLE001
+            http_status = getattr(exc, "status_code", None)
+            err_code = getattr(exc, "code", None)
+            if http_status in (401, 403, 404, 409) or err_code in (
+                "endpoint_limit",
+                "endpoint_revoked",
+                "floor_unavailable",
+            ):
                 raise EnrolError(
-                    f"enrol_{enrol_state}",
-                    f"Device enrolment was {enrol_state} before activation.",
-                )
-
-            if enrol_state != "pending":
+                    str(err_code or f"http_{http_status}"),
+                    f"Vault enrolment status refused ({err_code or http_status}).",
+                ) from None
+            poll_errors += 1
+            if poll_errors >= MAX_POLL_ERRORS:
                 raise EnrolError(
-                    "protocol_error",
-                    f"Unexpected enrolment status {enrol_state!r}.",
-                )
-
-            if isinstance(receipt_raw, Mapping):
-                try:
-                    anchor.verify_intake_receipt(
-                        receipt_raw,
-                        bootstrap=active_bootstrap,
-                        expected_ch_id=ch_id,
-                        expected_pk32=pk32,
-                        config_dir=config_dir,
-                        now=clock(),
-                    )
-                except trust.TrustError as exc:
-                    raise EnrolError(exc.code, str(exc)) from None
-
-            if monotonic() >= deadline or int(clock()) >= intake_receipt.exp_unix:
-                raise EnrolError(
-                    "enrol_timed_out",
-                    "Timed out waiting for activation in the Radient Console.",
-                )
+                    "enrol_status_unavailable",
+                    "Could not poll Vault enrolment status; try again later.",
+                ) from None
+            if monotonic() >= deadline:
+                raise EnrolError("enrol_timed_out", "Timed out waiting for Console activation.")
             sleep(poll_interval)
-    finally:
-        keys.delete_seed(intake_receipt.intake_id, config_dir)
+            continue
+
+        if isinstance(status_body.get("bootstrap"), Mapping):
+            try:
+                active_bootstrap = anchor.verify_bootstrap(
+                    status_body["bootstrap"],
+                    config_dir=config_dir,
+                    now=clock(),
+                )
+            except trust.TrustError as exc:
+                raise EnrolError(exc.code, str(exc)) from None
+
+        enrol_state = status_body.get("status")
+        receipt_raw = status_body.get("receipt")
+
+        if enrol_state == "active":
+            if not isinstance(receipt_raw, Mapping):
+                raise EnrolError(
+                    "missing_endpoint_receipt",
+                    "Active enrolment response missing Authority-signed endpoint_receipt.",
+                )
+            try:
+                ep_receipt = anchor.verify_endpoint_receipt(
+                    receipt_raw,
+                    bootstrap=active_bootstrap,
+                    expected_pk32=pk32,
+                    config_dir=config_dir,
+                    now=clock(),
+                )
+            except trust.TrustError as exc:
+                raise EnrolError(exc.code, str(exc)) from None
+            if ep_receipt.state != "active":
+                raise EnrolError(
+                    "unexpected_endpoint_state",
+                    f"Expected active endpoint_receipt, got {ep_receipt.state!r}.",
+                )
+            # A run stopped between here and the enrolment record already stored it.
+            if keys.load_seed(ep_receipt.eid, config_dir) != seed:
+                keys.store_seed(ep_receipt.eid, seed, config_dir)
+            eligibility.set_local_stop(config_dir, False)
+            enrollment = eligibility.Enrollment(
+                eid=ep_receipt.eid,
+                tenant_id=ep_receipt.tenant,
+                ae=ep_receipt.ae,
+                row_rev=ep_receipt.row_rev,
+                tm_inc=ep_receipt.tm_inc,
+                generation=ep_receipt.generation,
+                key_fingerprint=pending.key_fingerprint,
+                state=ep_receipt.state,
+                label=pending.label,
+                claimed_bridge_hint=pending.hint,
+                authority_time=ep_receipt.authority_time,
+                krl_epoch=ep_receipt.krl_epoch,
+                floor_serial=ep_receipt.floor_serial,
+            )
+            eligibility.write_enrollment(config_dir, enrollment)
+            # Invalidate any pre-enrolment closed eligibility.json so the newly
+            # enrolled Gen 2 endpoint is not masked for 6 hours (MAJOR-3).
+            eligibility.clear_eligibility(config_dir)
+            forget_pending(config_dir, pending)
+            return EnrolResult(
+                enrollment=enrollment,
+                intake_id=pending.intake_id,
+                receipt=ep_receipt,
+            )
+
+        if enrol_state in ("cancelled", "expired"):
+            forget_pending(config_dir, pending)
+            raise EnrolError(
+                f"enrol_{enrol_state}",
+                f"Device enrolment was {enrol_state} before activation.",
+            )
+
+        if enrol_state != "pending":
+            raise EnrolError(
+                "protocol_error",
+                f"Unexpected enrolment status {enrol_state!r}.",
+            )
+
+        if isinstance(receipt_raw, Mapping):
+            try:
+                anchor.verify_intake_receipt(
+                    receipt_raw,
+                    bootstrap=active_bootstrap,
+                    expected_ch_id=crypto.b64url_decode_strict(pending.ch_id),
+                    expected_pk32=pk32,
+                    config_dir=config_dir,
+                    now=clock(),
+                )
+            except trust.TrustError as exc:
+                raise EnrolError(exc.code, str(exc)) from None
+
+        if not announced:
+            announced = True
+            announce()
+        if monotonic() >= deadline or int(clock()) >= pending.expires_at:
+            raise EnrolError(
+                "enrol_timed_out",
+                "Timed out waiting for activation in the Radient Console.",
+            )
+        sleep(poll_interval)
