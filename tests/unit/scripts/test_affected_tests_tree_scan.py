@@ -877,7 +877,9 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: test_forge_node_env.py iterdir); none scans product code.
 #: 513 -> 514 with PR #5724: test_forge_requests_real_link.py walks its two-relay fixture
 #: folders under tmp_path; it never scans product code.
-_UNSEEN_WALKS = 514
+#: 514 -> 516 for the GitHub forge tests: test_forge_github_git.py and
+#: test_forge_two_forges.py walk fixture folders under tmp_path.
+_UNSEEN_WALKS = 516
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

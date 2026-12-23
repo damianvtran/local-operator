@@ -133,6 +133,9 @@ class ForgeJob:
         #: Set once the forge may have been changed: what happened is then reported as it is,
         #: even when the job was ended meanwhile.
         self.settled = False
+        #: Ends what the job holds at the forge. A thread inside a call there unwinds on its own
+        #: time, so a kill does not leave this to it.
+        self.on_kill: Callable[[], object] = lambda: None
         #: When the last upload byte arrived. A poll does not count.
         self._fed = 0.0
         self._download: Path | None = None
@@ -324,6 +327,7 @@ class ForgeJob:
                 self.touched = time.monotonic()
                 self._discard()
             self._cond.notify_all()
+        self.on_kill()
 
     def _wait_quiet(self, until: float) -> bool:
         with self._cond:

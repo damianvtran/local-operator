@@ -390,7 +390,10 @@ def test_a_github_worker_is_not_served_by_the_gitlab_code(owner, gitlab, project
         installation_id=1,
         kind="github",
     )
-    refused("forge_error", owner.call, "check", worker=github, repo="globex/app")
+    from local_operator.network.credentials.forge import github_tokens
+
+    with github_tokens.scope(github.name, "node-1"):
+        refused("forge_error", owner.call, "check", worker=github, repo="globex/app")
     assert gitlab.requests == []
 
 
@@ -871,6 +874,7 @@ def _tls_server(folder: Path, on_connect: Any = lambda: None) -> Iterator[tuple[
     class Handler(socketserver.BaseRequestHandler):
         def handle(self) -> None:
             on_connect()
+            seen = len(received)
             try:
                 with context.wrap_socket(self.request, server_side=True) as stream:
                     received.append(stream.recv(4096))
@@ -879,7 +883,10 @@ def _tls_server(folder: Path, on_connect: Any = lambda: None) -> Iterator[tuple[
                             received[-1] += stream.recv(4096)
                         stream.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}")
             except OSError:
-                pass  # the client hung up
+                # A client that stops at once may reset the connection before the handshake
+                # finishes; either way this connection carried no request bytes.
+                if len(received) == seen:
+                    received.append(b"")
 
     # Closing the server waits for its handlers, so ``received`` is complete afterwards.
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
@@ -915,7 +922,7 @@ def test_a_cut_during_the_handshake_stops_the_write(cut, monkeypatch, tmp_path) 
         monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "server.pem"))
         http = api.ForgeHttp(
             ForgeWorker(**{**vars(WORKER), "host": host}),
-            prefix="/api/v4",
+            base=f"https://{host}/api/v4",
             headers=lambda token: {"PRIVATE-TOKEN": token},
             read_token=lambda: TOKEN,
             before_write=recheck,

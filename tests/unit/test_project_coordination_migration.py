@@ -294,3 +294,89 @@ def test_the_startup_seam_applies_the_migration_once(tmp_path: Path) -> None:
     after_first = _bytes_by_id(tmp_path)
     run_startup_migrations(tmp_path)
     assert _bytes_by_id(tmp_path) == after_first
+
+
+def test_the_startup_gate_agrees_with_the_plan_row_by_row(tmp_path: Path) -> None:
+    """``rekind_due`` stands in front of the migration, so a row it wrongly calls
+    finished would never be re-kinded. Each fixture row, alone in a store, must be
+    due exactly when the validated plan demotes it."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    source = tmp_path / "source"
+    _fixture_store(source)
+    seen = set()
+    for path in sorted((source / "projects").glob("*.json")):
+        root = tmp_path / path.stem
+        _write_row(root, json.loads(path.read_text()))
+        write_state(root, {"session_id": COS})
+        plan = migrate_coordination_links(root, dry_run=True)
+        demotes = any(entry["decision"] == "demote" for entry in plan)
+        assert rekind_due(root) is demotes, path.read_text()
+        seen.add(demotes)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize(
+    ("changes", "due"),
+    [
+        ({"schema": "1"}, True),
+        ({"owner": 7}, True),
+        ({"updates": ["junk"]}, True),
+        ({"updates": [{"by": COS, "text": "a"}, {"by": None, "text": "b"}]}, True),
+        ({"sessions": [WORKER]}, False),
+        ({"schema": None}, False),
+    ],
+)
+def test_the_startup_gate_opens_when_a_row_is_unusual(
+    tmp_path: Path, changes: dict[str, object], due: bool
+) -> None:
+    """Unsure means "run the migration": only it may judge an odd row."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    assert rekind_due(tmp_path) is False  # no store yet
+    row = _row("0a0000000001", "odd", sessions=[COS, WORKER]) | changes
+    _write_row(tmp_path, {k: v for k, v in row.items() if v is not None or k == "owner"})
+    (tmp_path / "projects" / "torn.json").write_text('{"schema": 1, "sessions": ["' + COS)
+    assert rekind_due(tmp_path) is due
+
+
+def test_the_startup_gate_is_not_fooled_by_a_later_duplicate_schema_key(
+    tmp_path: Path,
+) -> None:
+    """``json.loads`` keeps the LAST duplicate key. A row that opens on
+    ``"schema": 2`` but repeats the key later as 1 is a schema-1 row the
+    migration may demote, so the opening-bytes shortcut must not trust it."""
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    row = _row("0a0000000001", "dup", sessions=[COS, WORKER], schema=1)
+    (tmp_path / "projects").mkdir(parents=True)
+    (tmp_path / "projects" / "0a0000000001.json").write_text('{"schema": 2, ' + json.dumps(row)[1:])
+    assert rekind_due(tmp_path) is True
+
+
+def test_the_startup_gate_sees_a_repeated_schema_key_across_the_head_boundary(
+    tmp_path: Path,
+) -> None:
+    """The repeated key's token may straddle the 128-byte head boundary: the
+    first read stops mid-token, so the scan of the rest must carry an overlap.
+    """
+    from local_operator.aida.state import write_state
+    from local_operator.coordination_rekind import rekind_due
+
+    write_state(tmp_path, {"session_id": COS})
+    row = _row("0a0000000001", "dup", sessions=[COS, WORKER], schema=1)
+    body = {k: v for k, v in row.items() if k != "schema"}
+    prefix = '{"schema": 2, "name": "'
+    tail = '", "schema": 1, ' + json.dumps(body)[1:]
+    pad = 124 - len(prefix) - 3  # the repeated key's token starts at byte 124
+    text = prefix + "x" * pad + tail
+    repeated_at = text.index('"schema"', len(prefix) - 1)
+    assert repeated_at < 128 < repeated_at + len('"schema"')
+    (tmp_path / "projects").mkdir(parents=True)
+    (tmp_path / "projects" / "0a0000000001.json").write_text(text)
+    assert rekind_due(tmp_path) is True

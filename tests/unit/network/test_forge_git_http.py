@@ -27,6 +27,9 @@ class _Forge(http.server.BaseHTTPRequestHandler):
     seen: list[tuple[str, str]]
     redirect_to = ""
 
+    def accepts(self, auth: str) -> bool:
+        return auth == "Basic " + base64.b64encode(f"oauth2:{TOKEN}".encode()).decode()
+
     def _serve(self) -> None:
         auth = self.headers.get("Authorization", "")
         type(self).seen.append((self.path, auth))
@@ -35,7 +38,7 @@ class _Forge(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", self.redirect_to + self.path)
             self.end_headers()
             return
-        if auth != "Basic " + base64.b64encode(f"oauth2:{TOKEN}".encode()).decode():
+        if not self.accepts(auth):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="forge"')
             self.end_headers()

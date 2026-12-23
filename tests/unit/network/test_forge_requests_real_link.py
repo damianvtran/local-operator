@@ -257,6 +257,32 @@ def test_git_fetches_and_pushes_by_the_rules_of_the_fake_gitlab(
             again = push("feature/y")
             assert again.returncode == 0, again.stderr
 
+            # A request from a person's branch would make that branch the bot's to push to.
+            theirs = ("commit", "-q", "--allow-empty", "-m", "theirs")
+            assert git("switch", "-q", "-c", "theirs", cwd=seed).returncode == 0
+            assert git(*person, *theirs, cwd=seed).returncode == 0
+            assert git("push", "-q", str(bare), "theirs", cwd=seed).returncode == 0
+            tip = git("rev-parse", "theirs", cwd=seed).stdout.strip()
+            project.branches |= {"theirs"}
+            project.tips["theirs"] = (tip, "A Person", "person@acme.example")
+            words = ("--source", "theirs", "--target", "main", "--title", "X")
+            opened = subprocess.run(
+                [sys.executable, "-m", f"{node_env.__package__}.agent_cli", "open", *words],
+                env={**session, "LOCAL_OPERATOR_CONFIG_DIR": str(node.root)},
+                cwd=work,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert opened.returncode == 1, opened.stdout
+            assert opened.stderr.startswith("[branch_not_ours] "), opened.stderr
+            assert git("fetch", "-q", "origin", "theirs", cwd=work, env=session).returncode == 0
+            assert git("switch", "-q", "--detach", tip, cwd=work).returncode == 0
+            commit()
+            taken = push("theirs")
+            assert taken.returncode != 0 and "[branch_not_ours]" in taken.stderr, taken.stderr
+            assert git("switch", "-q", "main", cwd=seed).returncode == 0
+
             assert (
                 git(*person, "commit", "-q", "--allow-empty", "-m", "y", cwd=seed).returncode == 0
             )

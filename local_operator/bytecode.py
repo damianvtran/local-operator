@@ -76,6 +76,7 @@ _PROBE_MODULES: tuple[str, ...] = (
     "local_operator.session.session",
     "local_operator.providers.clients",
     "local_operator.tools.builtin",
+    "local_operator.cli",
     "pydantic",
     "httpx",
     "httpcore",
@@ -101,6 +102,12 @@ _CHILD_TIMEOUT_S = 180.0
 #: streamed token, and it is the number the benchmark reports. Anything left out
 #: is compiled on first import by whoever needs it — the cost is not lost, only
 #: moved off the attach path, which is the entire point.
+#:
+#: The ``lop`` command itself IS here, although no runtime imports it: agents run
+#: ``lop`` from shells that inherit this environment, so without it every call
+#: compiled the 21,000-line ``cli.py`` again (0.4 s, and about 12 MB that a queued
+#: ``lop services heavy run`` then kept). Building the parser loads the modules its
+#: registrations need, so they are not listed by hand either.
 _CHILD_SOURCE = """
 import sys
 
@@ -129,6 +136,22 @@ try:
     warm_tokenizer()
 except Exception:
     pass
+try:
+    from local_operator import cli
+
+    cli.build_cli_parser()
+except Exception:
+    pass
+for name in (
+    "local_operator.config_migrations",
+    "local_operator.coordination_rekind",
+    "local_operator.heavy_cli",
+    "local_operator.heavy_parse",
+):
+    try:
+        __import__(name)
+    except Exception:
+        pass
 
 print(bytecode._compile_loaded_modules())
 """

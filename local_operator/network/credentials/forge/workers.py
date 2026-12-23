@@ -31,6 +31,8 @@ from local_operator.network.credentials.types import is_secret_key, secret_name_
 
 WORKERS_PATH: tuple[str, ...] = ("network", "credentials", "forge", "workers")
 WORKERS_SETTING = ".".join(WORKERS_PATH)
+#: GitHub workers run only while this is ``true``; GitLab workers do not read it.
+GITHUB_ENABLED_SETTING = "network.credentials.forge.github_enabled"
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
@@ -73,7 +75,12 @@ _cache: dict[Path, tuple[tuple[int, int, int], Any]] = {}
 
 
 def _raw_config(root: Path | None) -> Any:
-    """The configured value, ``None`` when unset.
+    """The configured workers, ``None`` when unset."""
+    return _section(root).get("workers")
+
+
+def _section(root: Path | None) -> dict[str, Any]:
+    """Everything under ``network.credentials.forge``.
 
     Remembered per file version (inode, size, mtime): the secret guard asks once per stored
     secret on every sync pass, and each parse of ``config.yml`` costs milliseconds. An edit
@@ -89,7 +96,7 @@ def _raw_config(root: Path | None) -> Any:
         stat = path.stat()
     except FileNotFoundError:
         _refuse_if_moved_aside(path)
-        return None
+        return {}
     except OSError as exc:
         raise ForgeConfigError(f"{CONFIG_FILE_NAME} could not be read") from exc
     version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -99,14 +106,18 @@ def _raw_config(root: Path | None) -> Any:
         return cached[1]
     try:
         settings_io.require_readable_config_path(path)
-        value = store.read_config(WORKERS_PATH, None, path.parent)
+        value = store.read_config(WORKERS_PATH[:-1], None, path.parent)
     except Exception as exc:  # noqa: BLE001 — an unreadable file must not read as "no workers"
         if _may_name_workers(path):
             raise ForgeConfigError(f"{CONFIG_FILE_NAME} could not be read") from exc
         value = None
     if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ForgeConfigError(f"{'.'.join(WORKERS_PATH[:-1])} must be a mapping")
+    if value.get("workers") is None:
         _refuse_if_moved_aside(path)
-    if value:
+    if value.get("workers"):
         with contextlib.suppress(OSError):
             _marker(path.parent).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _marker(path.parent).touch()
@@ -266,6 +277,28 @@ def load_workers(root: Path | None = None) -> dict[str, ForgeWorker]:
     return workers
 
 
+def is_kind_on(worker: ForgeWorker, root: Path | None = None) -> bool:
+    """Whether workers of this kind may run at all. Anything but a plain ``true`` is off."""
+    return worker.kind != "github" or _section(root).get("github_enabled") is True
+
+
+def github_owners(root: Path | None = None) -> frozenset[str] | None:
+    """The github.com owners that have a worker, lower-cased; ``None`` if that is unknown.
+
+    The personal GitHub lend leaves these out, switched on or not: a repository is reached
+    through its bot or not at all, never through the operator's own account instead.
+    """
+    try:
+        found = load_workers(root).values()
+    except ForgeConfigError:
+        return None
+    return frozenset(
+        worker.owner.lower()
+        for worker in found
+        if worker.kind == "github" and worker.host == "github.com"
+    )
+
+
 def worker_for_key(key: str, root: Path | None = None) -> ForgeWorker | None:
     """The worker behind a ``forge:<name>`` key, or ``None``."""
     return load_workers(root).get(forge_name_from_key(key)) if is_forge_key(key) else None
@@ -284,6 +317,12 @@ def require_configured(key: str, root: Path | None = None) -> ForgeWorker:
             "no_local_credential",
             f"no forge worker is configured here for {key!r}; add it under {WORKERS_SETTING} "
             "in config.yml first",
+        )
+    if not is_kind_on(worker, root):
+        raise MeshRefusal(
+            "no_local_credential",
+            f"GitHub workers are off on this device; set {GITHUB_ENABLED_SETTING} to true in "
+            "config.yml first",
         )
     return worker
 

@@ -1,4 +1,15 @@
 {
+  "wire.settings.network_forge.github_enabled.help": {
+    "role": "help text",
+    "tone": "plain, precise",
+    "note": "An on/off setting for the bot accounts on GitHub only; off by default. The setting is read-only here; the last sentence says where to edit it. config.yml is a file name. Explanatory copy wraps."
+  },
+  "wire.settings.network_forge.github_enabled.label": {
+    "role": "control label",
+    "tone": "plain, precise",
+    "maxCells": 29,
+    "note": "Whether bot accounts on GitHub are in use. GitHub is a product name. The TUI clips labels beyond this width."
+  },
   "wire.settings.network_forge.workers.help": {
     "role": "help text",
     "tone": "plain, precise",

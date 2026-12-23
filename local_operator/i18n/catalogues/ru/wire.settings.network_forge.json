@@ -1,4 +1,6 @@
 {
+  "wire.settings.network_forge.github_enabled.help": "Разрешить учётным записям GitHub-ботов этого устройства работать для других устройств. Изменяйте эту настройку в config.yml этого устройства.",
+  "wire.settings.network_forge.github_enabled.label": "Учётные записи GitHub-ботов",
   "wire.settings.network_forge.workers.help": "Учётные записи ботов, которые это устройство может использовать для операций Git и merge-реквестов от имени других устройств. Изменяйте их в config.yml этого устройства.",
   "wire.settings.network_forge.workers.label": "Учётные записи Git-ботов"
 }

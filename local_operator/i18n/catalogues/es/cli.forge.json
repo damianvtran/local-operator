@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "Cada commit nuevo debe tener al bot como autor y como committer, así que no se envió nada. {detail}",
   "cli.forge.refusal.branch_not_ours": "Esta rama pertenece a otra persona, así que no se envió nada. {detail}",
   "cli.forge.refusal.auto_merge_on": "El merge request abierto tiene activado el merge automático, así que no se cambió nada. {detail}",
+  "cli.forge.refusal.workflow_file": "Un commit modifica un archivo de workflow, así que no se envió nada. {detail}",
   "cli.forge.refusal.quick_action": "El texto contiene una línea que GitLab o GitHub ejecutaría como un comando, así que no se envió nada. {detail}",
   "cli.forge.refusal.not_ours": "El bot no abrió este merge request, así que no se cambió nada. {detail}",
   "cli.forge.refusal.too_large": "Esto supera un límite, así que se detuvo la operación. {detail}",

@@ -82,6 +82,8 @@ _BASE_BATCH = 65536
 #: Refused whether or not the forge protects them: these usually deploy.
 ALWAYS_PROTECTED = frozenset({"main", "master", "production"})
 
+WORKFLOWS = ".github/workflows"
+
 _HEADS = "refs/heads/"
 _FORBIDDEN_IN_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 #: Characters that show nothing although ``str.isprintable`` accepts them.
@@ -122,7 +124,7 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
         # Zero is a real case: a new branch on a commit the forge already has.
         if size != 0 or isinstance(size, bool):
             pack = ctx.job.receive(size, MAX_PACK_BYTES)
-    token = gitexec.git_token(worker, root)
+    token = gitexec.git_token(worker, root, repo)
     with open_mirror(ctx, repo) as git:
         tips = update(git, repo, token)
         updates = {ref: sha for ref, sha in updates.items() if tips.get(ref) != sha}
@@ -132,7 +134,10 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
         _unpack(git, ctx.job.dir / "quarantine", pack)
         bot = facts_mod.identity(worker, root)
         _check_history(git, updates, tips)
-        _check_authors(git, updates, bot)
+        new = _new_commits(git, updates)
+        _check_authors(git, list(new), bot)
+        if worker.kind == "github":
+            _check_workflows(git, new)
         # The forge's own facts last, as close to the push as they can be.
         _check_protected(updates, facts_mod.repository(worker, repo, root, names))
         made = {ref for ref, row in made_branches(git, tips).items() if row[1] == bot.email}
@@ -140,9 +145,12 @@ def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
             _check_branch(ctx, git, repo, ref, tips.get(ref, ""), bot, ref in made)
         remote: list[str] = []
         if not dry_run:
+            token = gitexec.git_token(worker, root, repo, write=True)
             remote, created = _push(ctx, git, repo, token, updates, tips)
-            new = {r: [sha, bot.email] for r, sha in updates.items() if r in made or r in created}
-            remember_branches(git, tips, new)
+            new_tips = {
+                r: [sha, bot.email] for r, sha in updates.items() if r in made or r in created
+            }
+            remember_branches(git, tips, new_tips)
     return {
         "updates": [
             {"ref": ref, "old": tips.get(ref, ""), "new": sha} for ref, sha in updates.items()
@@ -334,23 +342,32 @@ def _check_history(git: OwnerGit, updates: dict[str, str], tips: dict[str, str])
             )
 
 
-def _check_authors(git: OwnerGit, updates: dict[str, str], bot: BotIdentity) -> None:
-    """Every commit the forge does not have yet is by the bot, as author and as committer.
+def _new_commits(git: OwnerGit, updates: dict[str, str]) -> dict[str, list[str]]:
+    """Every commit the forge does not have yet, with its parents.
 
     "Have" means reachable from its branches and tags, so merging ``main`` with other people's
-    commits is fine. The raw commit is read instead of ``git log``'s rendering, which decodes
-    names by a charset the commit itself declares.
+    commits adds one commit and not theirs.
     """
-    new = git.lines(
+    rows = git.lines(
         "rev-list",
+        "--parents",
         f"--max-count={MAX_NEW_COMMITS + 1}",
         "--stdin",
         "--not",
         "--all",
         stdin=_stdin(updates.values()),
     )
-    if len(new) > MAX_NEW_COMMITS:
+    if len(rows) > MAX_NEW_COMMITS:
         raise ForgeRefusal("too_large", f"a push may add at most {MAX_NEW_COMMITS} commits")
+    return {row.split()[0]: row.split()[1:] for row in rows}
+
+
+def _check_authors(git: OwnerGit, new: list[str], bot: BotIdentity) -> None:
+    """Every new commit is by the bot, as author and as committer.
+
+    The raw commit is read instead of ``git log``'s rendering, which decodes names by a
+    charset the commit itself declares.
+    """
     if not new:
         return
     total = 0
@@ -394,6 +411,47 @@ def _check_authors(git: OwnerGit, updates: dict[str, str], bot: BotIdentity) -> 
     for at, sha in enumerate(new):
         _tree, name, email, committer, address = shown[5 * at : 5 * at + 5]
         _require_bot(sha, {"author": (name, email), "committer": (committer, address)}, bot)
+
+
+def _check_workflows(git: OwnerGit, new: dict[str, list[str]]) -> None:
+    """No new commit touches the workflows folder, whatever the branch looks like at the end.
+
+    GitHub runs the workflow files of a pushed branch with the repository's own secrets. It
+    refuses such a push too, from a token without ``workflows``; this does not depend on that.
+
+    A commit is compared with its parent by the folder's tree id, which changes with any file
+    in it. A merge must take the folder from one parent as a whole, and not from one that left
+    it alone while the other changed it: that would undo a change under the name of a merge.
+    """
+    folders: dict[str, str] = {}
+
+    def look_up(commits: Any) -> None:
+        missing = sorted(set(commits) - set(folders))
+        if missing:
+            asked = [f"{sha}:{WORKFLOWS}" for sha in missing]
+            found = git.lines("cat-file", "--batch-check", stdin=_stdin(asked))
+            for sha, line in zip(missing, found, strict=True):
+                folders[sha] = "" if line.endswith(" missing") else line.split()[0]
+
+    look_up([*new, *(parent for parents in new.values() for parent in parents)])
+    for sha, parents in new.items():
+        mine = folders[sha]
+        others = [parent for parent in parents if folders[parent] != mine]
+        if not others and (parents or not mine):
+            continue
+        same = [parent for parent in parents if folders[parent] == mine]
+        kept = bool(same)
+        for other in others if same else ():
+            base = git.run("merge-base", same[0], other, ok=(0, 1)).stdout.decode().split()
+            look_up(base)
+            kept = kept and folders[base[0]] != mine if base else False
+        if not kept:
+            raise ForgeRefusal(
+                "workflow_file",
+                f"{sha[:9]} changes {WORKFLOWS}. Workflow files are changed on the owner device. "
+                "Take that change out of the commit, then push.",
+                commit=sha,
+            )
 
 
 def _require_bot(sha: str, people: dict[str, tuple[bytes, bytes]], bot: BotIdentity) -> None:

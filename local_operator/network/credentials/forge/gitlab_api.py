@@ -8,7 +8,7 @@ or retries a pipeline, or changes a request's state, so no caller can reach one.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,6 +33,9 @@ _FULL_PAGE = 100
 
 #: The prefixes GitLab reads as "draft"; its API has no separate field to write.
 _DRAFT = re.compile(r"\s*(?:(?:\[draft\]|\(draft\)|draft:)\s*)+", re.IGNORECASE)
+
+#: Where GitLab's own word for a list differs from the verb's.
+_LISTS = {"diff": "diffs"}
 
 #: Tests point this at a local fake; ``None`` is httpx's own certificate-checking default.
 TRANSPORT: httpx.BaseTransport | None = None
@@ -84,7 +87,7 @@ def connect(
     """HTTPS to ``worker``'s GitLab. A caller that only reads cannot write by mistake."""
     return ForgeHttp(
         worker,
-        prefix="/api/v4",
+        base=f"https://{worker.host}/api/v4",
         headers=lambda token: {"PRIVATE-TOKEN": token},
         read_token=lambda: workers.read_secret(worker, root),
         before_write=before_write,
@@ -230,6 +233,23 @@ class Gitlab:
             if row.get("source_branch") == branch and row.get("source_project_id") == ours
         ]
 
+    def check(self) -> dict[str, Any]:
+        """What ``check`` reports; refused when the bot could not do its work here."""
+        bot_account(self.http, self.worker)
+        token = self.token_facts()
+        scopes = [str(scope) for scope in token.get("scopes") or []]
+        access, login = self.bot_access(), self.worker.login
+        problem = ""
+        if self.project.get("archived") is not False:
+            problem = f"{self.path} is archived"
+        elif access < DEVELOPER:
+            problem = f"{login} is not a Developer on {self.path}"
+        elif "api" not in scopes or token.get("active") is not True:
+            problem = f"the credential of {login} is not active with the api scope"
+        if problem:
+            raise ForgeRefusal("forge_error", problem)
+        return {"scopes": scopes, "expires": token.get("expires_at"), "access_level": access}
+
     def token_facts(self) -> dict[str, Any]:
         return _record(self.http.get("personal_access_tokens", "self"))
 
@@ -249,8 +269,14 @@ class Gitlab:
     def request(self, number: int) -> dict[str, Any]:
         return _record(self._on_project(self.http.get, "merge_requests", number))
 
-    def page(self, *segments: str | int, page: int, per_page: int) -> tuple[list[Any], int | None]:
-        return self._on_project(self.http.page, *segments, page=page, per_page=per_page)
+    def listing(
+        self, what: str, number: int, *, page: int, per_page: int
+    ) -> tuple[list[Any], int | None]:
+        """One page of ``what`` of a request, or of the jobs of pipeline ``number``."""
+        path: tuple[str | int, ...] = ("merge_requests", number, _LISTS.get(what, what))
+        if what == "jobs":
+            path = ("pipelines", number, "jobs")
+        return self._on_project(self.http.page, *path, page=page, per_page=per_page)
 
     def job(self, job_id: int) -> dict[str, Any]:
         return _record(self._on_project(self.http.get, "jobs", job_id))
@@ -278,7 +304,7 @@ class Gitlab:
         )
         return [row for row in rows if int(row.get("iid") or 0) > mark]
 
-    def newest_note(self, number: int) -> int:
+    def newest_note(self, number: int, _discussion: str = "") -> int:
         rows, _ = self._on_project(
             self.http.page,
             *self._notes(number),
@@ -324,8 +350,9 @@ class Gitlab:
         return self._on_project(partial(self.http.write, method), *segments, body=body)
 
     def create_request(
-        self, *, title: str, description: str, source: str, target: str
+        self, *, title: str, description: str, source: str, target: str, draft: bool
     ) -> dict[str, Any]:
+        """``draft`` is already in the title here (:meth:`draft_title`)."""
         body: dict[str, Any] = {
             "title": title,
             "description": description,
@@ -340,6 +367,22 @@ class Gitlab:
         """Title and description only, whatever a caller passes."""
         body = {key: changes[key] for key in ("title", "description") if key in changes}
         return self._write("PUT", "merge_requests", number, body=body)
+
+    def draft_title(self, title: str) -> str:
+        """GitLab keeps "draft" in the title, so a plain new title would mark it ready."""
+        return title if _DRAFT.match(title) else f"Draft: {title}"
+
+    def mark_ready(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        return self.update_request(int(row["iid"]), {"title": without_draft(str(row["title"]))})
+
+    def note_url(self, number: int, note: Mapping[str, Any]) -> str:
+        base = self.link(number)
+        return f"{base}#note_{note['id']}" if note.get("id") else base
+
+    def link(self, number: int | None) -> str:
+        """Where a person looks at a request, or at the list of them."""
+        base = f"https://{self.worker.host}/{self.path}/-/merge_requests"
+        return f"{base}/{number}" if number else base
 
     def create_note(self, number: int, text: str) -> dict[str, Any]:
         """A plain comment, not a thread: an open thread can block the request's merge."""

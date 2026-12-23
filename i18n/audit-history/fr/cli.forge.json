@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "cli.forge",
-  "history_sha256": "27248f23a49e8245df524edaa4340706f6d138a43b1f964dea3e56ed19a5ecc5",
+  "history_sha256": "f7a44cb8d3f25d581c7e6eb53f1b3081efc0d5a0b3bc6bd1dcd938bf05bb62df",
   "entries": [
     {
       "locale": "fr",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "Independent audit at a1b38a48b3: 15 new refusals, checked against the raise sites (no site yet for quick_action, not_ours). Fixed wrong_org: says this repository address, since the bot still works at a moved repository's new path. "
+    },
+    {
+      "locale": "fr",
+      "namespace": "cli.forge",
+      "source_sha256": "6e0fd39fc642ec75fb66daceba1c33952ce08db2f3027923939c0ca55a5364e1",
+      "context_sha256": "32c1d5302400bc5437531c65e30053e574850d42b87a55f05efc6b4989e2d057",
+      "target_sha256": "5c72c29f756dc0f2122863fba2b3cfe4a177cd07ff69c3dd634b6b5fab1beb4e",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 073660204e)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at 50da64e9ff: 1 new refusal, raised before the push for GitHub only. Meaning covers add, delete and rename; nothing was pushed holds. Placeholders and punctuation checked. No findings. 15 keys unchanged."
     }
   ]
 }
