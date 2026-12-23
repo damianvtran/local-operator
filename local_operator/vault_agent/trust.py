@@ -10,11 +10,12 @@ SECURITY INVARIANTS (Spec §4.3 & §5.4):
   and ``ae``). Any rollback or corrupt HWM file fails closed.
 * Withheld bootstrap/KRL/floor on an epoch bump fails closed — never downgrades
   to unsigned objects or Gen 1.
-* Production ``RELEASE_ROOT_PK`` is pinned per release from the 2026-12-06
-  offline Ed25519 root ceremony (public key only; zero secret material).
-  Explicit ``TrustAnchor(root_pk=None)`` still fails closed. Test/fixture
-  overrides are injected ONLY via explicit Python constructor DI
-  (``TrustAnchor(root_pk=...)``), never via CLI flags or environment variables.
+* Production ``RELEASE_ROOT_PKS`` is pinned per release (public keys only; zero
+  secret material). One signature from ANY pinned key is enough, and every
+  expiry, minimum and high-water rule applies whichever key signed. An empty set
+  (``TrustAnchor(root_pks=None)``) fails closed. Test/fixture overrides are
+  injected ONLY via explicit Python constructor DI (``TrustAnchor(root_pks=...)``),
+  never via CLI flags or environment variables.
 """
 
 from __future__ import annotations
@@ -40,11 +41,13 @@ from local_operator.vault_agent import crypto, wire
 if TYPE_CHECKING:
     from local_operator.vault_agent.eligibility import Enrollment
 
-#: Release-pinned 32-byte Ed25519 root public key from the 2026-12-06 production
-#: offline root ceremony (B-1; public key only, zero secret material).
-#: Explicit ``TrustAnchor(root_pk=None)`` continues to fail closed.
-RELEASE_ROOT_PK: Final[bytes | None] = bytes.fromhex(
-    "d03080aa3a393688fa2d07774177fcb8efbab37e0da523e172f8fdb414d9f3e8"
+#: Release-pinned 32-byte Ed25519 root public keys (public only, zero secret material).
+#: A set, so a replacement can overlap: a release that trusts both keys has to reach
+#: people before the first file signed by the new one does. Each key is fully trusted
+#: for every file, so list only keys in use and drop the old one after the switch.
+RELEASE_ROOT_PKS: Final[tuple[bytes, ...]] = (
+    # 2026-12-06 production root ceremony (B-1).
+    bytes.fromhex("d03080aa3a393688fa2d07774177fcb8efbab37e0da523e172f8fdb414d9f3e8"),
 )
 RELEASE_MIN_KRL_EPOCH: Final[int] = 1
 RELEASE_MIN_FLOOR_SERIAL: Final[int] = 1
@@ -73,6 +76,18 @@ HWM_SCHEMA: Final[int] = 1
 _HWM_ENVELOPE_SCHEMA: Final[int] = 2
 HWM_NAME: Final[str] = "trust_hwm.json"
 HWM_LOCK_NAME: Final[str] = ".trust_hwm.lock"
+
+#: No file in a bundle is signed by a root key this version has. That is what a version
+#: older than a key replacement sees, and also what someone who signed a whole set with
+#: their own key can cause: an unknown key can't be told from a forger's. So the words have
+#: to be right for both. They claim no cause as fact, name one safe step (`lop update`
+#: installs from PyPI, never from anything in the bundle), and say when to stop.
+UNKNOWN_ROOT_CODE: Final[str] = "trust_unknown_root"
+UNKNOWN_ROOT_MESSAGE: Final[str] = (
+    "This version of Local Operator may be too old for Vault. Run `lop update`, then try "
+    "again. If it's already up to date, stop using Vault on this computer and email "
+    "support@radienthq.com: Vault's security files may not be from Radient."
+)
 
 #: Ceiling on certificates accepted inside one bootstrap bundle (S-10).
 MAX_BOOTSTRAP_CERTS: Final[int] = 32
@@ -765,26 +780,31 @@ def check_and_advance_hwm(
 class TrustAnchor:
     """Root Ed25519 trust anchor and chain verifier for Agent Delegate v2.1.
 
-    Production code uses :meth:`default` (which binds :data:`RELEASE_ROOT_PK`).
-    Test/fixture code injects a fixture key explicitly via ``TrustAnchor(root_pk=...)``;
-    no CLI flag or environment variable ever overrides the root key.
+    Production code uses :meth:`default` (which binds :data:`RELEASE_ROOT_PKS`).
+    Test/fixture code injects fixture keys explicitly via ``TrustAnchor(root_pks=...)``;
+    no CLI flag or environment variable ever overrides the root keys.
     """
 
     def __init__(
         self,
-        root_pk: bytes | None = RELEASE_ROOT_PK,
+        root_pks: Sequence[bytes] | None = RELEASE_ROOT_PKS,
         *,
         min_krl_epoch: int = RELEASE_MIN_KRL_EPOCH,
         min_floor_serial: int = RELEASE_MIN_FLOOR_SERIAL,
         min_generation: int = RELEASE_MIN_GENERATION,
     ) -> None:
-        if root_pk is None:
+        if not root_pks:
             raise TrustError(
                 "trust_anchor_unconfigured",
                 "Radient Vault v2.1 root trust anchor is not pinned.",
             )
         try:
-            self.root_pk = crypto.validate_ed25519_public_key(root_pk)
+            # One bare key is a sequence too, of ints: refuse it rather than read it wrong.
+            if isinstance(root_pks, (bytes, bytearray)):
+                raise ValueError("expected a sequence of keys")
+            self.root_pks = tuple(crypto.validate_ed25519_public_key(pk) for pk in root_pks)
+            if len(set(self.root_pks)) != len(self.root_pks):
+                raise ValueError("duplicate root public key")
         except ValueError as exc:
             raise TrustError("trust_invalid_root", "Invalid Ed25519 root public key.") from exc
         self.min_krl_epoch = int(min_krl_epoch)
@@ -796,11 +816,21 @@ class TrustAnchor:
         """Production trust anchor bound to release-pinned constants (fails closed)."""
 
         return cls(
-            root_pk=RELEASE_ROOT_PK,
+            root_pks=RELEASE_ROOT_PKS,
             min_krl_epoch=RELEASE_MIN_KRL_EPOCH,
             min_floor_serial=RELEASE_MIN_FLOOR_SERIAL,
             min_generation=RELEASE_MIN_GENERATION,
         )
+
+    def _root_signed(self, message: bytes, sig: bytes) -> bool:
+        """Whether any pinned root key signed exactly ``message``.
+
+        The files carry no key id, and an added field would break strict decoders that
+        are already deployed, so each key is tried. Files are judged one at a time: a
+        bundle may mix signers while a replacement is being published.
+        """
+
+        return any(crypto.verify_ed25519_strict(pk, message, sig) for pk in self.root_pks)
 
     def verify_krl(
         self,
@@ -828,7 +858,7 @@ class TrustAnchor:
         except ValueError as exc:
             raise TrustError("trust_invalid_object", str(exc)) from exc
 
-        if not crypto.verify_ed25519_strict(self.root_pk, wire.krl_sig_message(body_hash), sig):
+        if not self._root_signed(wire.krl_sig_message(body_hash), sig):
             raise TrustError("trust_invalid_signature", "KRL root signature verification failed.")
 
         ts = int(time.time() if now is None else now)
@@ -881,7 +911,7 @@ class TrustAnchor:
         except ValueError as exc:
             raise TrustError("trust_invalid_object", str(exc)) from exc
 
-        if not crypto.verify_ed25519_strict(self.root_pk, wire.floor_sig_message(body_hash), sig):
+        if not self._root_signed(wire.floor_sig_message(body_hash), sig):
             raise TrustError(
                 "trust_invalid_signature", "Floor GF root signature verification failed."
             )
@@ -978,7 +1008,7 @@ class TrustAnchor:
         except ValueError as exc:
             raise TrustError("trust_invalid_object", str(exc)) from exc
 
-        if not crypto.verify_ed25519_strict(self.root_pk, wire.cert_sig_message(body_hash), sig):
+        if not self._root_signed(wire.cert_sig_message(body_hash), sig):
             raise TrustError(
                 "trust_invalid_signature", f"Purpose cert {kid!r} root signature invalid."
             )
@@ -1110,6 +1140,33 @@ class TrustAnchor:
             body_hash=body_hash,
         )
 
+    def _none_root_signed(self, raw_krl: Any, raw_floor: Any, raw_certs: Sequence[Any]) -> bool:
+        """Whether every root-signed file is well formed and no pinned key signed any of them.
+
+        This only picks the words of a refusal that has already been decided. A planned
+        replacement re-signs the whole set, so one file with a known signature, or one
+        that is malformed, means damage or tampering and stays a signature failure.
+
+        ``verify_*`` checks shape, then the signature, then dates and minimums, so
+        ``trust_invalid_signature`` is the only outcome that means "readable, but not
+        signed by us". Every other outcome counts against "unknown key".
+        """
+
+        nothing_revoked = KRL(0, 0, 0, 0, frozenset(), b"", b"")  # Read only after a signature.
+        checks: list[Callable[[], object]] = [
+            lambda: self.verify_krl(raw_krl),
+            lambda: self.verify_floor(raw_floor),
+            *(lambda raw=raw: self.verify_cert(raw, krl=nothing_revoked) for raw in raw_certs),
+        ]
+        for check in checks:
+            try:
+                check()
+            except TrustError as exc:
+                if exc.code == "trust_invalid_signature":
+                    continue
+            return False
+        return True
+
     def verify_bootstrap(
         self,
         bundle: Mapping[str, Any] | None,
@@ -1123,7 +1180,8 @@ class TrustAnchor:
         """Verify a complete bootstrap bundle (KRL + Floor + Certs + optional Beacon).
 
         Fails closed on missing/withheld KRL, Floor, or certs, any invalid
-        signature, any expired object, or any HWM rollback.
+        signature, any expired object, or any HWM rollback. A whole set signed by no
+        pinned root is refused just the same, with :data:`UNKNOWN_ROOT_CODE`.
         """
 
         if not isinstance(bundle, Mapping):
@@ -1146,7 +1204,15 @@ class TrustAnchor:
                 f"({len(raw_certs)} > {MAX_BOOTSTRAP_CERTS}).",
             )
         hwm = read_hwm(config_dir) if config_dir is not None else TrustHWM()
-        krl = self.verify_krl(raw_krl, now=now, hwm=hwm)
+        try:
+            krl = self.verify_krl(raw_krl, now=now, hwm=hwm)
+        except TrustError as exc:
+            # The KRL is checked first, so an unknown key always shows here first.
+            if exc.code == "trust_invalid_signature" and self._none_root_signed(
+                raw_krl, raw_floor, raw_certs
+            ):
+                raise TrustError(UNKNOWN_ROOT_CODE, UNKNOWN_ROOT_MESSAGE) from None
+            raise
         floor = self.verify_floor(raw_floor, now=now, hwm=hwm)
 
         verified_certs: dict[tuple[str, str], PurposeCert] = {}

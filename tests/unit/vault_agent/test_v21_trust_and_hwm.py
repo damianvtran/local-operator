@@ -3,30 +3,45 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from local_operator.vault_agent import trust, wire
+from local_operator.vault_agent import keys, trust, wire
 
 from ._v21_harness import EID_V2, NOW, TENANT_V2, VAULT_V2, FixtureAuthority
 
 
+@pytest.fixture(autouse=True, params=["only key", "first of two", "second of two"])
+def trusted_roots(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every rule in this file holds whichever trusted root key signed the files."""
+
+    other = keys.public_key_from_seed(secrets.token_bytes(32))
+    order: dict[str, Callable[[bytes], tuple[bytes, ...]]] = {
+        "only key": lambda own: (own,),
+        "first of two": lambda own: (own, other),
+        "second of two": lambda own: (other, own),
+    }
+    monkeypatch.setattr(
+        FixtureAuthority, "root_pks", property(lambda self: order[request.param](self.root_pk))
+    )
+
+
 def test_default_trust_anchor_pins_prod_root_and_unpinned_fails_closed() -> None:
-    """Production RELEASE_ROOT_PK is pinned (32 B Ed25519); unpinned still fails closed."""
+    """Production pins exactly the current root key; an unpinned anchor still fails closed."""
     expected_root_pk = bytes.fromhex(
         "d03080aa3a393688fa2d07774177fcb8efbab37e0da523e172f8fdb414d9f3e8"
     )
-    assert trust.RELEASE_ROOT_PK is not None
-    assert len(trust.RELEASE_ROOT_PK) == 32
-    assert trust.RELEASE_ROOT_PK == expected_root_pk
+    assert trust.RELEASE_ROOT_PKS == (expected_root_pk,)
 
     anchor = trust.TrustAnchor.default()
-    assert anchor.root_pk == expected_root_pk
+    assert anchor.root_pks == (expected_root_pk,)
 
     with pytest.raises(trust.TrustError) as exc:
-        trust.TrustAnchor(root_pk=None)
+        trust.TrustAnchor(root_pks=None)
     assert exc.value.code == "trust_anchor_unconfigured"
 
 
@@ -272,7 +287,7 @@ def test_beacon_enforces_generation_upper_bound_and_min_krl_floor(config_dir: Pa
     assert exc_gen.value.code == "trust_withheld_bootstrap"
 
     # Stale beacon krl_epoch < anchor.min_krl_epoch -> trust_hwm_rollback even when KRL is fresh.
-    pinned_krl_anchor = trust.TrustAnchor(root_pk=auth.root_pk, min_krl_epoch=5)
+    pinned_krl_anchor = trust.TrustAnchor(root_pks=auth.root_pks, min_krl_epoch=5)
     stale_beacon_krl = auth.make_bootstrap(krl_epoch=5, floor_serial=5, generation=2)
     stale_beacon_krl["beacon"] = auth.make_beacon(krl_epoch=2, floor_serial=5, generation=2)
     with pytest.raises(trust.TrustError) as exc_mk:
@@ -286,7 +301,7 @@ def test_beacon_enforces_generation_upper_bound_and_min_krl_floor(config_dir: Pa
     assert exc_mk.value.code == "trust_hwm_rollback"
 
     # Stale beacon floor_serial < anchor.min_floor_serial -> trust_hwm_rollback.
-    pinned_floor_anchor = trust.TrustAnchor(root_pk=auth.root_pk, min_floor_serial=7)
+    pinned_floor_anchor = trust.TrustAnchor(root_pks=auth.root_pks, min_floor_serial=7)
     stale_beacon_floor = auth.make_bootstrap(krl_epoch=5, floor_serial=7, generation=2)
     stale_beacon_floor["beacon"] = auth.make_beacon(krl_epoch=5, floor_serial=3, generation=2)
     with pytest.raises(trust.TrustError) as exc_mf:
@@ -371,3 +386,135 @@ def test_bootstrap_rejects_excessive_cert_count_and_oversized_response(config_di
     with pytest.raises(APIError) as exc_http:
         client.agent_bootstrap()
     assert exc_http.value.code == "payload_too_large"
+
+
+def test_root_key_set_rejects_empty_duplicate_and_invalid_keys() -> None:
+    auth = FixtureAuthority()
+    for empty in (None, []):
+        with pytest.raises(trust.TrustError) as exc:
+            trust.TrustAnchor(root_pks=empty)
+        assert exc.value.code == "trust_anchor_unconfigured"
+    for invalid in (
+        [auth.root_pk, auth.root_pk],
+        [b"\x01" * 31],
+        [bytes(32)],  # not a valid point on the curve
+        b"\x01" * 32,  # one bare key is not a key set
+    ):
+        with pytest.raises(trust.TrustError) as exc:
+            trust.TrustAnchor(root_pks=invalid)
+        assert exc.value.code == "trust_invalid_root"
+
+
+def test_bootstrap_accepts_any_key_and_a_mix_of_keys(config_dir: Path) -> None:
+    one, two = FixtureAuthority(), FixtureAuthority(root_seed=secrets.token_bytes(32))
+    anchor = trust.TrustAnchor(root_pks=(one.root_pk, two.root_pk))
+    for auth in (one, two):
+        anchor.verify_bootstrap(
+            auth.make_bootstrap(), config_dir=config_dir, now=NOW, persist_hwm=False
+        )
+    mixed = two.make_bootstrap()
+    mixed["krl"] = one.make_krl()
+    mixed["floor"] = two.make_floor()
+    mixed["certs"][0] = one.make_cert(
+        purpose="enrol-beacon",
+        kid="kid_beacon_01",
+        alg="ed25519",
+        pk_bytes=keys.public_key_from_seed(two.beacon_seed),
+        valid_until=NOW + 3600,
+        generation=2,
+    )
+    anchor.verify_bootstrap(mixed, config_dir=config_dir, now=NOW, require_beacon=True,
+                            persist_hwm=False)
+
+
+def test_unknown_root_says_to_update_but_partial_or_tampered_does_not(
+    config_dir: Path,
+) -> None:
+    one, stranger = FixtureAuthority(), FixtureAuthority(root_seed=secrets.token_bytes(32))
+    anchor = trust.TrustAnchor(root_pks=(one.root_pk,))
+    whole = stranger.make_bootstrap()
+    with pytest.raises(trust.TrustError) as exc:
+        anchor.verify_bootstrap(whole, config_dir=config_dir, now=NOW, persist_hwm=False)
+    assert exc.value.code == trust.UNKNOWN_ROOT_CODE
+    assert str(exc.value) == trust.UNKNOWN_ROOT_MESSAGE
+    with pytest.raises(trust.TrustError) as direct:
+        anchor.verify_krl(whole["krl"], now=NOW)
+    assert direct.value.code == "trust_invalid_signature"
+
+    # A known key signed another file in the set: damage or tampering, not a new root.
+    partial = stranger.make_bootstrap()
+    partial["floor"] = one.make_floor()
+    with pytest.raises(trust.TrustError) as exc_partial:
+        anchor.verify_bootstrap(partial, config_dir=config_dir, now=NOW, persist_hwm=False)
+    assert exc_partial.value.code == "trust_invalid_signature"
+
+    tampered = one.make_bootstrap()
+    tampered["krl"]["valid_until"] += 1
+    with pytest.raises(trust.TrustError) as exc_tampered:
+        anchor.verify_bootstrap(tampered, config_dir=config_dir, now=NOW, persist_hwm=False)
+    assert exc_tampered.value.code == "trust_invalid_signature"
+
+    malformed = one.make_bootstrap()
+    malformed["certs"][0]["purpose"] = "not-a-purpose"
+    with pytest.raises(trust.TrustError) as exc_bad:
+        anchor.verify_bootstrap(malformed, config_dir=config_dir, now=NOW, persist_hwm=False)
+    assert exc_bad.value.code == "trust_invalid_object"
+
+
+def test_two_keys_enforce_rollback_minimum_and_zero_grace_expiry(config_dir: Path) -> None:
+    one, two = FixtureAuthority(), FixtureAuthority(root_seed=secrets.token_bytes(32))
+    anchor = trust.TrustAnchor(root_pks=(one.root_pk, two.root_pk))
+    anchor.verify_bootstrap(
+        two.make_bootstrap(krl_epoch=2, floor_serial=2), config_dir=config_dir, now=NOW
+    )
+    with pytest.raises(trust.TrustError) as rollback:
+        anchor.verify_bootstrap(
+            one.make_bootstrap(krl_epoch=1, floor_serial=1),
+            config_dir=config_dir,
+            now=NOW,
+            require_beacon=True,
+        )
+    assert rollback.value.code == "trust_hwm_rollback"
+    expired = two.make_bootstrap(krl_epoch=2, floor_serial=2, valid_until=NOW + 100)
+    with pytest.raises(trust.TrustError) as exc:
+        anchor.verify_bootstrap(expired, config_dir=config_dir, now=NOW + 100, persist_hwm=False)
+    assert exc.value.code == "trust_expired"
+    beacon_signed_by_root = one.make_bootstrap()
+    bh = wire.beacon_body_hash(
+        beacon_seq=7,
+        not_before=NOW - 60,
+        valid_until=NOW + 600,
+        random32=bytes([0x99]) * 32,
+        provider_profiles=("google-enrol-v1", "microsoft-enrol-v1"),
+        krl_epoch=1,
+        floor_serial=1,
+        generation=2,
+        kid="kid_beacon_01",
+    )
+    beacon_signed_by_root["beacon"]["sig"] = keys.sign_proof(
+        one.root_seed, wire.beacon_sig_message(bh)
+    )
+    with pytest.raises(trust.TrustError) as wrong_signer:
+        anchor.verify_bootstrap(
+            beacon_signed_by_root, config_dir=config_dir, now=NOW, require_beacon=True,
+            persist_hwm=False,
+        )
+    assert wrong_signer.value.code == "trust_invalid_signature"
+
+
+def test_transfer_verifier_refuses_a_bridge_pin_equal_to_either_root(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.vault_agent.transfer_wire import BRIDGE_PIN, TransferError, Verifier
+
+    auth = FixtureAuthority()
+    assert BRIDGE_PIN is not None
+    import time
+
+    for roots in ((BRIDGE_PIN.pk,), (auth.root_pk, BRIDGE_PIN.pk)):
+        monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", roots)
+        with pytest.raises(TransferError):
+            Verifier(
+                auth.make_bootstrap(valid_until=int(time.time()) + 3600, include_beacon=False),
+                config_dir,
+            )
