@@ -3048,7 +3048,8 @@ def _note_ticket(path: Path, fields: Mapping[str, Any]) -> bool:
         return False
     try:
         data = json.dumps({**(_ticket_info(fd) or {}), **fields}).encode()
-        os.pwrite(fd, data, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
         os.ftruncate(fd, len(data))
         return True
     except OSError:
@@ -3059,7 +3060,8 @@ def _note_ticket(path: Path, fields: Mapping[str, Any]) -> bool:
 
 def _ticket_info(fd: int) -> dict[str, Any] | None:
     try:
-        info = json.loads(os.pread(fd, 8192, 0))
+        os.lseek(fd, 0, os.SEEK_SET)
+        info = json.loads(os.read(fd, 8192))
     except (OSError, ValueError):
         return None
     return info if isinstance(info, dict) else None
