@@ -838,20 +838,27 @@ def _new_journal(root: Path) -> None:
     ti.refresh_index(root, SID)
 
 
+def _delta_of(root: Path) -> Path:
+    """The delta file the current head names."""
+    store = _store_of(root)
+    assert store is not None
+    return ti._store_paths(ti._index_dir(root), SID, store)[1]
+
+
 def _damaged_frame(root: Path) -> None:
-    delta = next(ti._index_dir(root).glob(f"{SID}.delta.*"))
+    delta = _delta_of(root)
     data = bytearray(delta.read_bytes())
     data[-10] ^= 1
     delta.write_bytes(bytes(data))
 
 
 def _short_delta(root: Path) -> None:
-    delta = next(ti._index_dir(root).glob(f"{SID}.delta.*"))
+    delta = _delta_of(root)
     delta.write_bytes(delta.read_bytes()[:-5])
 
 
 def _torn_append(root: Path) -> None:
-    delta = next(ti._index_dir(root).glob(f"{SID}.delta.*"))
+    delta = _delta_of(root)
     delta.write_bytes(delta.read_bytes() + b"999 0000")
 
 
