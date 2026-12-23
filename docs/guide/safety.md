@@ -18,10 +18,11 @@
   An install that existed before that version, with no saved setting, keeps
   Ask, and so does a computer joined to a device network (`lop network`).
 - **Choosing the mode.** Type `/approvals ask` or `/approvals auto` for this
-  conversation (`/approvals default ask` or `/approvals default auto` saves it for new sessions), use the
-  **Approvals** control beside the model and effort pickers in the desktop
-  app (this session or the default), or start with `--yolo`. Auto you choose
-  also covers scheduled runs and teammates' replies.
+  conversation (`/approvals default ask` or `/approvals default auto` saves
+  it for new sessions), use the **Approvals** control beside the model and
+  effort pickers in the desktop app (this session or the default), or start
+  with `--yolo`. Auto you choose also covers scheduled runs and teammates'
+  replies.
 - **Visible receipts.** Every tool call leaves a card or one-line receipt in
   the transcript. There is no invisible action, and a peer message from
   another session is a distinct inbound card, never disguised as your turn.

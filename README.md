@@ -20,9 +20,9 @@ agents. One session plans its work, runs tools, browses and remembers what it
 did. Give it a team and it becomes a manager that delegates to
 tool-restricted workers, messages sibling sessions in other repos, schedules
 its own follow-ups and picks them back up after you close the terminal. It
-runs on your machine, asks before it writes or executes, draws on the ChatGPT,
-Claude, Kimi, Grok, Z.AI and Qwen subscriptions you already pay for, and is
-MIT licensed.
+runs on your machine, asks before it writes or executes when you set Ask,
+draws on the ChatGPT, Claude, Kimi, Grok, Z.AI and Qwen subscriptions you
+already pay for, and is MIT licensed.
 
 ## Get it
 
