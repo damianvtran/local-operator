@@ -1770,6 +1770,12 @@ class SessionProjection:
     #: twice. Approvals (``kind != "ask"``) are unaffected.
     asks: list[PendingAskWire] | None = None
     asks_open: int | None = None
+    #: Whether a paired phone's signed ask answer would count as the operator's here,
+    #: ``{"counts": bool, "reason": token}`` (``asks/answer_proof``). Stated by the
+    #: runtime that would verify it, only beside ``asks``; ``None`` with asks present
+    #: is a runtime that predates signed answers. Declared beside ``asks_open`` because
+    #: ``to_json`` emits it there, and the ``asdict`` parity test compares key order.
+    ask_proof: dict[str, Any] | None = None
     usage: dict[str, int] = field(default_factory=dict)  # input/output tokens
     # -- the spend + context glance (phase 1 of the mobile parity program) --
     # The session's spend, as the canonical store holds it: the SAME inputs the
@@ -1835,11 +1841,6 @@ class SessionProjection:
     #: Only a live runtime can state its effective identity. An empty team in
     #: that statement means unbound; omission is unknown (durable/older owner).
     effective_identity: dict[str, str] | None = None
-    #: Whether a paired phone's signed ask answer would count as the operator's here,
-    #: ``{"counts": bool, "reason": token}`` (``asks/answer_proof``). Stated by the
-    #: runtime that would verify it, only beside ``asks``; ``None`` with asks present
-    #: is a runtime that predates signed answers.
-    ask_proof: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         # Direct explicit dict literal rather than ``asdict(self)``: previously
