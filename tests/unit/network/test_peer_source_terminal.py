@@ -15,7 +15,10 @@ import pytest
 
 from local_operator.network import projection
 from local_operator.resume import SessionRow
-from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+from local_operator.server.utils.desktop_sessions import (
+    DesktopSessionBridge,
+    RemoteViewDenied,
+)
 from local_operator.session import transcript_index as ti
 from tests.unit.network.test_peer_source_contract import _bridge
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixture registration
@@ -290,9 +293,9 @@ async def test_real_revocation_during_availability_cannot_establish_failed_wave(
             order_ids=ids,
         )
         assert denied == wrong_answer
-        page = await bridge.history(journal_order=True, peer_journal_source=True)
-        assert page["journal_order_state"] == "unsupported"
-        assert "peer_journal_source" not in page and "journal_generation" not in page
+        # A page of rows is the owner's to refuse, and it does by name.
+        with pytest.raises(RemoteViewDenied):
+            await bridge.history(journal_order=True, peer_journal_source=True)
     finally:
         gate.set()
         await wrong.close()

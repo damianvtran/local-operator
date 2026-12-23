@@ -1232,6 +1232,8 @@ async def test_the_events_route_forwards_entry_ts_into_the_open_frame(remote_api
     seen: list[dict[str, Any]] = []
 
     class _RecordingBridge(SimpleNamespace):
+        awaits_owner = False
+
         def subscribe(self, **kwargs: Any) -> Any:
             return SimpleNamespace(id="sub", frontend_replace=kwargs.get("frontend_replace"))
 

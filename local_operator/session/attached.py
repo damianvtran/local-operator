@@ -1630,6 +1630,10 @@ class AttachedSession:
         #: shows the cold state for a refresh the user did not ask for. See
         #: ``_go_cold(refresh=True)``.
         self._refresh_callback: Callable[[], Any] | None = None
+        self._owner_view_callback: Callable[[bool], None] | None = None
+        #: The connection whose canonical sync this facade last finished; see
+        #: :attr:`owner_stream_live`.
+        self._synced_client: Any | None = None
         #: The device a MOVE took this conversation to, learned from the
         #: ``retiring`` frame's own reason (``MOVED_REASON``) — the disconnect
         #: handler's one output about where the viewer's conversation now
@@ -3528,6 +3532,18 @@ class AttachedSession:
     def is_cold(self) -> bool:
         """No fully synchronized runtime is attached to this viewer."""
         return self._client is None or not self._client.connected or not self._ready_for_events
+
+    @property
+    def owner_stream_live(self) -> bool:
+        """Whether the owner's stream that delivered this state is still open.
+
+        ``is_cold`` is the wrong question for "may these rows still be shown":
+        it is also True while a healthy connection re-syncs. This asks about the
+        CONNECTION, by identity, so a new dial does not vouch for an older one's
+        content until its own sync has replaced it.
+        """
+        client = self._client
+        return client is not None and client.connected and self._synced_client is client
 
     @property
     def verified_at(self) -> float | None:
@@ -6682,7 +6698,7 @@ class AttachedSession:
         built.append(client)
         try:
             await self._connect_client(client, record, deadline=deadline)
-        except BaseException:
+        except BaseException as error:
             # A cancel (the app cancelling its engage worker at a swap) or a
             # failure inside `connect` leaves a half-open socket that nothing
             # else references; closing it here rather than leaving it to GC
@@ -6691,6 +6707,10 @@ class AttachedSession:
             # a wait_for expiry cancels `connect` mid-flight, and the socket it
             # had already assigned is nobody else's to close.
             client.close()
+            # THE ONE DIAL EVERY BIND SHARES, so a refusal is reported once
+            # whoever asked: a read, a control call or the recovery loop.
+            if getattr(error, "view_denied", False):
+                self._note_owner_view(False)
             raise
         if self._disposed:
             # The facade was disposed while the socket was connecting. Holding
@@ -8369,9 +8389,11 @@ class AttachedSession:
         self._buffered_events[insert_at:insert_at] = seeded
         self._pending_observer_ids.update(map(id, seeded))
         self._ready_for_events = True
+        self._synced_client = self._client
         self._runtime_ready.set()
         self._drain_buffered_events()
         self._maybe_start_gate()
+        self._note_owner_view(True)
 
     def _dispose_source_domain(self) -> None:
         """Disown the retained source domain (any rebind, go-cold, dispose).
@@ -10273,6 +10295,23 @@ class AttachedSession:
         """
         self._refresh_callback = callback
 
+    def set_owner_view_callback(self, callback: Callable[[bool], None] | None) -> None:
+        """Told ``True`` when the owner's stream is synced, ``False`` when it refuses view.
+
+        For a front end that keeps its own copy of what this facade delivered
+        (the desktop bridge): these are the two moments that copy's standing
+        changes. A dropped connection is neither, and is not reported here.
+        """
+        self._owner_view_callback = callback
+
+    def _note_owner_view(self, live: bool) -> None:
+        if self._owner_view_callback is None or self._disposed:
+            return
+        try:
+            self._owner_view_callback(live)
+        except Exception:  # noqa: BLE001 — a front end's bookkeeping must not break a bind
+            logger.debug("owner view callback failed", exc_info=True)
+
     @property
     def moved_to(self) -> str:
         """The device a move took this conversation to, or ``""``.
@@ -10713,7 +10752,7 @@ class AttachedSession:
                 ):
                     try:
                         pending_sync = await self._dial(record)
-                    except (ConnectionError, OSError, TimeoutError):
+                    except (ConnectionError, OSError, TimeoutError) as error:
                         # ``_dial`` closes the client it built on every raise
                         # path and installs ``self._client`` only as its last
                         # statement, so a failed redial leaks no socket. What it
@@ -10732,6 +10771,15 @@ class AttachedSession:
                         # rule — a pass that did not bind leaves no trace of
                         # the runtime it tried.
                         self._discard_rejected_client()
+                        if getattr(error, "view_denied", False):
+                            # AN ANSWER, NOT AN OUTAGE: asking again for the rest
+                            # of the window repeats a question the owner settled.
+                            # Rebindable, so a later grant needs no restart.
+                            self._give_up_recovery(
+                                after=time.monotonic() - (cold_deadline - COLD_FALLBACK_S),
+                                because="its owner does not share it with this device",
+                            )
+                            return
                         await asyncio.sleep(paced(delay))
                         # ``_RECOVERY_DIAL_CAP_S``, not the 0.5 this loop shared
                         # with ``_bind_under_lock``: the ``continue`` below
