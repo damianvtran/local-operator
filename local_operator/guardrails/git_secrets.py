@@ -1035,6 +1035,13 @@ def _run_git(
             stderr=subprocess.DEVNULL,
         )
     except git_launcher.GitUnreadable as exc:
+        if "timed out" in str(exc):
+            raise _Unscannable(
+                f"the git settings read for {cwd} timed out while the machine was busy "
+                "(busy hold); this is not a repository setting",
+                "Wait for the machine to be less busy, then re-issue the identical command "
+                "once; Guard checks it afresh. Nothing in the repository needs to change.",
+            ) from exc
         raise _Unscannable(
             f"{cwd} has git settings this check cannot switch off, so it cannot "
             "read the changes to scan",

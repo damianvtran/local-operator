@@ -679,6 +679,21 @@ def test_secret_check_refuses_when_a_driver_cannot_be_switched_off(
     assert not marker.exists()
 
 
+def test_secret_check_reports_a_settings_read_timeout_as_a_busy_hold(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out settings read must not fault a setting that does not exist."""
+
+    def timeout(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=1)
+
+    monkeypatch.setattr(git_launcher.subprocess, "run", timeout)
+    refused = check_git_secret_leak("git add . && git commit -m x", cwd=str(repo))
+    assert refused is not None
+    assert "timed out" in refused[0] and "(busy hold)" in refused[0]
+    assert "remove the repository setting" not in refused[0]
+
+
 def test_inherited_variables_do_not_steer_a_read(
     home: Path, repo: Path, marker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
