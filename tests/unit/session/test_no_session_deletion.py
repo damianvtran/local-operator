@@ -223,20 +223,16 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Rearms only a successfully read JSON journal FILE; read_text/unlink reject directories.",
     ),
+    # One writer for a new backup and for the later update of one.
     (
-        "local_operator/profile_scope.py::update_profile_backup",
-        "<path>.replace",
-        "Publishes the generated backup JSON temp FILE; replace rejects directory targets.",
-    ),
-    (
-        "local_operator/profile_scope.py::save_profile_backup",
+        "local_operator/profile_scope.py::_write_backup",
         "os.replace",
-        "Publishes only the mkstemp .json regular FILE; replace rejects directory targets.",
+        "Publishes only this call's mkstemp regular FILE; replace rejects directory targets.",
     ),
     (
-        "local_operator/profile_scope.py::save_profile_backup",
+        "local_operator/profile_scope.py::_write_backup",
         "<path>.unlink",
-        "Cleans only this call's mkstemp .json FILE; unlink rejects directories.",
+        "Cleans only this call's mkstemp FILE; unlink rejects directories.",
     ),
     # ``spawn_stamp`` reads the filesystem clock off a marker it creates with
     # ``tempfile.mkstemp`` (no ``dir``: the temp dir) and removes it at once;

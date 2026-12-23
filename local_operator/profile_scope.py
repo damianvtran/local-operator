@@ -335,7 +335,9 @@ async def durable_write_decision(
 
 def profile_field_label(field: str) -> str:
     """One vocabulary shared by approval, receipt and diff."""
-    return {"effort": "model/effort", "action_class": "class"}.get(field, field)
+    return {"effort": "model/effort", "action_class": "class", "hosting": "provider"}.get(
+        field, field
+    )
 
 
 def profile_diff_summary(summary: str) -> str:
@@ -567,9 +569,6 @@ def save_profile_backup(
     transcript): the save still lands, the receipt just cannot offer a revert.
     Written atomically so a crash never leaves a half backup a revert would trust.
     """
-    import json
-    import os
-    import tempfile
     import time
     from pathlib import Path
 
@@ -579,32 +578,42 @@ def save_profile_backup(
     directory.mkdir(parents=True, exist_ok=True)
     backup_id = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
     body = dict(payload, backup_id=backup_id, created_at=time.time())
-    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".backup-", suffix=".json")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(body, stream, indent=2, sort_keys=True, default=str)
-        os.replace(tmp, directory / f"{backup_id}.json")
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    _write_backup(directory / f"{backup_id}.json", body)
     if on_saved is not None:
         on_saved(body)
     return backup_id
 
 
+def _write_backup(path: Any, body: dict[str, Any]) -> None:
+    """Replace ``path`` atomically, readable by this user only (``mkstemp``'s 0600).
+
+    One writer for the save and the later update: a plain ``write_text`` in the update
+    took the umask's mode and left the prior row readable by other accounts.
+    """
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    handle, tmp = tempfile.mkstemp(dir=path.parent, prefix=".backup-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(body, stream, indent=2, sort_keys=True, default=str)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def update_profile_backup(session_dir: str | None, backup_id: str, **fields: Any) -> None:
     """Record the post-save revision on an existing backup (best effort)."""
-    import json
     from pathlib import Path
 
     record = load_profile_backup(session_dir, backup_id)
     if record is None or not session_dir:
         return
     record.update(fields)
-    path = Path(session_dir) / PROFILE_BACKUPS_DIRNAME / f"{backup_id}.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True, default=str), encoding="utf-8")
-    tmp.replace(path)
+    _write_backup(Path(session_dir) / PROFILE_BACKUPS_DIRNAME / f"{backup_id}.json", record)
 
 
 def load_profile_backup(session_dir: str | None, backup_id: str) -> dict[str, Any] | None:
@@ -625,6 +634,91 @@ def load_profile_backup(session_dir: str | None, backup_id: str) -> dict[str, An
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
+
+
+def mesh_backup_home(config_dir: Any) -> str:
+    """The directory a MESH-replaced definition's backup lives under.
+
+    A mirror update runs in the relay, which belongs to no conversation, so there
+    is no session directory to keep the prior row in. It uses the same
+    :func:`save_profile_backup` format one level up, beside the provenance index.
+    """
+    from pathlib import Path
+
+    return str(Path(config_dir) / "network")
+
+
+def find_profile_backup(
+    session_dir: str | None, config_dir: Any, backup_id: str
+) -> dict[str, Any] | None:
+    """The backup a revert names: this conversation's own, else a mesh-replaced one.
+
+    WHY THE SECOND PLACE IS SAFE TO READ: it widens only WHERE a record is found.
+    The revert still checks the row's identity and revision against the record and
+    still goes through the same consent as any account write.
+    """
+    record = load_profile_backup(session_dir, backup_id)
+    if record is None and config_dir is not None:
+        record = load_profile_backup(mesh_backup_home(config_dir), backup_id)
+    return record
+
+
+def definition_backup_payload(
+    root: Any, kind: str, target_id: str, *, authorized_by: str
+) -> dict[str, Any]:
+    """The row on disk now, in the one backup shape ``op=revert`` reads.
+
+    For writers that are not the agent/team tools themselves (an approved
+    proposal, a mirror update), so none of them invents a second format.
+    """
+    if kind == "agent":
+        from local_operator.agent_profiles import profile_from_agent
+        from local_operator.agents import AgentRegistry
+        from local_operator.hub_sync.definition import definition_revision
+
+        registry = AgentRegistry(root, migrate=False)
+        row = registry.get_agent(target_id)
+        fields = dict(registry.definition_revision_fields(target_id))
+        fields["saver"] = profile_from_agent(registry, row).saver
+        return {
+            "kind": "agent",
+            "name": str(row.name),
+            "id": target_id,
+            "scope": "global",
+            "row": row.model_dump(mode="json"),
+            "instructions": registry.get_agent_system_prompt(target_id) or "",
+            "definition_fields": fields,
+            "base_revision": definition_revision("agent", target_id, fields),
+            "authorized_by": authorized_by,
+        }
+    from local_operator.teams import TeamRegistry
+
+    team = TeamRegistry(root).get_team(target_id)
+    return {
+        "kind": "team",
+        "name": team.name,
+        "id": target_id,
+        "scope": "global",
+        "row": team.model_dump(mode="json"),
+        "base_revision": team_revision(team),
+        "authorized_by": authorized_by,
+    }
+
+
+def definition_revision_on_disk(root: Any, kind: str, target_id: str) -> str:
+    """The revision ``op=revert`` compares a backup's ``saved_revision`` with."""
+    if kind == "agent":
+        from local_operator.agent_profiles import profile_from_agent
+        from local_operator.agents import AgentRegistry
+        from local_operator.hub_sync.definition import definition_revision
+
+        registry = AgentRegistry(root, migrate=False)
+        fields = dict(registry.definition_revision_fields(target_id))
+        fields["saver"] = profile_from_agent(registry, registry.get_agent(target_id)).saver
+        return definition_revision("agent", target_id, fields)
+    from local_operator.teams import TeamRegistry
+
+    return team_revision(TeamRegistry(root).get_team(target_id))
 
 
 def team_revision(team: Any) -> str:

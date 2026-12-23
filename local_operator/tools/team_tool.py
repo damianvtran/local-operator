@@ -36,7 +36,7 @@ from local_operator.hub_sync.definition import DefinitionRevisionMismatch
 from local_operator.profile_scope import (
     durable_write_decision,
     durable_write_refusal,
-    load_profile_backup,
+    find_profile_backup,
     profile_diff_summary,
     save_profile_backup,
     team_revision,
@@ -974,8 +974,10 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
     restore goes through the same consent seam as the save.
     """
     registry = _registry(context)
-    record = load_profile_backup(
-        getattr(context, "session_dir", None) if context is not None else None, backup_id
+    record = find_profile_backup(
+        getattr(context, "session_dir", None) if context is not None else None,
+        getattr(registry, "config_dir", None),
+        backup_id,
     )
     if registry is None or record is None or record.get("kind") != "team":
         return _error(tool_call_id, "team", f"no team backup {backup_id!r} in this conversation.")
