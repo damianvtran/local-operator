@@ -1476,6 +1476,107 @@ def test_a_differing_requester_is_declined_and_the_standby_keeps_waiting(
     assert item.proc.poll() is None
 
 
+#: Runs the REAL warm in a fresh interpreter, then builds a session the way an
+#: adopted runtime does, and reports what each half touched.
+_REAL_WARM_DRIVER = textwrap.dedent("""
+    import asyncio, json, os, sys
+
+    read, opened = set(), []
+    lookup = type(os.environ).__getitem__
+
+    def recorded(self, key):
+        read.add(key)
+        return lookup(self, key)
+
+    root = os.environ["LOCAL_OPERATOR_CONFIG_DIR"]
+
+    def audit(event, args):
+        if event in ("open", "sqlite3.connect") and str(args[0]).startswith(root):
+            opened.append(str(args[0]))
+
+    sys.addaudithook(audit)
+    type(os.environ).__getitem__ = recorded
+    from local_operator.session.runtime import standby
+
+    standby._warm()
+    type(os.environ).__getitem__ = lookup
+    compared = standby._warm_sensitive(dict.fromkeys(read, ""))
+    report = {
+        "opened": list(opened),
+        "uncompared": sorted(k for k in read - set(compared) if k.startswith("LOP_")),
+    }
+    warmed = set(sys.modules)
+
+    async def build():
+        from local_operator.session.runtime.serving import spawn_owned_session
+
+        handle = await spawn_owned_session(
+            asyncio.get_running_loop(), cwd=root, provider="test", model_id="test"
+        )
+        report["late"] = sorted(set(sys.modules) - warmed)
+        await handle.dispose()
+
+    asyncio.run(build())
+    print("REPORT" + json.dumps(report))
+    """)
+
+
+@pytest.fixture(scope="module")
+def real_warm(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    home = tmp_path_factory.mktemp("real-warm")
+    root = home / ".local-operator"
+    root.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CMUX_", "LOP_", "HERDR_"))}
+    env.update(HOME=str(home), LOCAL_OPERATOR_CONFIG_DIR=str(root))
+    done = subprocess.run(  # noqa: S603 — fixed argv, no shell
+        [sys.executable, "-c", _REAL_WARM_DRIVER],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("REPORT")]
+    assert lines, done.stderr[-2000:]
+    return json.loads(lines[0].removeprefix("REPORT"))
+
+
+def test_the_warm_covers_what_an_adopted_boot_imports(real_warm: dict[str, Any]) -> None:
+    """The heavy imports of a first session are paid by the spare, not by the switch.
+
+    Only the expensive ones are named: a new light module imported late is fine, and
+    one of these that construction stops needing passes too.
+    """
+    heavy = {
+        "local_operator.computer_use.tool",
+        "local_operator.hub_sync.skill_bundle_storage",
+        "local_operator.network.credentials.store",
+        "local_operator.plugins.manifest",
+        "local_operator.session.runtime.supplements",
+    }
+    assert heavy.isdisjoint(real_warm["late"]), heavy & set(real_warm["late"])
+
+
+def test_every_switch_the_warm_latches_is_compared(real_warm: dict[str, Any]) -> None:
+    """A ``LOP_*`` name read while warming may be latched, so adoption must compare it."""
+    assert real_warm["uncompared"] == []
+
+
+def test_the_warm_never_opens_the_config_root(real_warm: dict[str, Any]) -> None:
+    assert real_warm["opened"] == []
+
+
+def test_a_requester_with_another_latched_switch_is_declined(
+    root: Path, tmp_path: Path, started: dict[str, Any]
+) -> None:
+    item = _start(root, tmp_path, started)
+    item.ready()
+    for name in ("LOP_ASK_GATE", "LOP_NO_REPLY", "LOP_SUPPLEMENTS"):
+        reply = item.request(env={name: "0"})
+        assert reply is not None and reply["ok"] is False, (name, reply)
+        assert item.proc.poll() is None
+
+
 # ---------------------------------------------------------------------------
 # The supervisor (design 4.1): invariant P, the dead-end classes S1-S6/S8, and
 # the post-adoption trio, driven on a FAKE CLOCK with a stubbed fork.
