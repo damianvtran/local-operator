@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import time
+from pathlib import Path
 from typing import Any, TypedDict
 
 import pytest
@@ -271,7 +272,7 @@ def _share_github(mesh: Any) -> None:
 
 @pytest.mark.parametrize("checked_first", [True, False], ids=["failed-check", "owner-just-away"])
 def test_a_gh_login_lent_before_the_owner_was_updated_is_not_held(
-    mesh: Any, monkeypatch: pytest.MonkeyPatch, checked_first: bool
+    mesh: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checked_first: bool
 ) -> None:
     """The borrower's relay runs throughout; the owner is updated, then goes away.
 
@@ -354,9 +355,10 @@ def test_a_gh_login_lent_before_the_owner_was_updated_is_not_held(
 
     # The borrower restarts: nothing it kept on disk brings the login back.
     mesh.b.stop()
-    for path in mesh.b.root.rglob("*"):
-        if path.is_file():
-            assert login.encode() not in path.read_bytes(), path
+    kept = [path for path in tmp_path.rglob("*") if path.is_file()]
+    assert any(path.is_relative_to(mesh.b.root) for path in kept)
+    for path in kept:
+        assert login.encode() not in path.read_bytes(), path
     again = serve_shaped_relay(
         mesh.b.root,
         monkeypatch,
