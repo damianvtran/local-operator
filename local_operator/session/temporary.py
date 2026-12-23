@@ -608,6 +608,11 @@ def _mtime_ns(path: Path) -> int | None:
         return None
 
 
+def changes_stamp(config_dir: Path) -> int | None:
+    """:data:`CHANGES_NAME`'s mtime, or ``None`` before the first mark. One stat."""
+    return _mtime_ns(Path(config_dir) / "sessions" / CHANGES_NAME)
+
+
 def change_token(config_dir: Path) -> tuple[Any, ...]:
     """A value that moves when any temporary-chat LISTING fact moved.
 

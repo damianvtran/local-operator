@@ -28,6 +28,7 @@ from local_operator.mobile.tui_handle import (
     TuiSessionHandle,
     _DetailChangedDuringHydration,
 )
+from tests.discovery_record import record_settled
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 
 #: The generated formatter fixture, one directory up from the bundle it pins.
@@ -1611,6 +1612,8 @@ async def test_a_rebind_during_an_in_flight_push_is_owed_a_follow_up_push() -> N
         while server._push_task is not None and not server._push_task.done():
             await asyncio.wait_for(asyncio.shield(server._push_task), 10)
             await asyncio.sleep(0)  # let a follow-up's create_task land
+        # Nothing more will be pushed; now let what WAS pushed reach the file.
+        await record_settled(server)
 
         record = json.loads(server.record_path.read_text())
         assert (record["session_id"], record["conversation_name"], record["model_label"]) == (

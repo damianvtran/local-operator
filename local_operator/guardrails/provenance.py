@@ -54,6 +54,8 @@ import errno
 import fnmatch
 import functools
 import glob as _glob
+import hashlib
+import io
 import itertools
 import json
 import logging
@@ -64,11 +66,13 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 from local_operator import procstate
@@ -444,15 +448,183 @@ def legacy_lineage_cutoff(state_root: str | os.PathLike[str] | None = None) -> f
     return live if live is not None else registry_born
 
 
+@dataclass(frozen=True)
+class _LineageIndex:
+    """One parsed registry, plus what proves it still describes the file.
+
+    Never mutated after publication (an append builds a new one), so a reader
+    may iterate ``rows`` while another thread refreshes the cache.
+    """
+
+    #: First row per child, exactly as a fresh parse returns them.
+    rows: Mapping[str, dict[str, Any]]
+    #: Running SHA-256 over the ``size`` bytes ``rows`` was parsed from.
+    digest: Any
+    size: int
+    #: A fresh STRICT parse of those bytes would also succeed.
+    strict_ok: bool
+    #: ``fstat`` stamp of the descriptor the bytes came from, or ``None`` when a
+    #: later write could still carry the same stamp (see ``_LINEAGE_SETTLE_NS``).
+    stamp: tuple[int, ...] | None
+
+
+#: How far in the past a file's change time must lie before an unchanged stamp
+#: proves an unchanged file. A write landing in the same timestamp tick as our
+#: read leaves the stamp alone (git calls this "racily clean"); two seconds
+#: covers the coarsest filesystem clocks (FAT, HFS+).
+_LINEAGE_SETTLE_NS = 2_000_000_000
+#: One live registry per process; a few more only for state-root overrides.
+_LINEAGE_CACHE_MAX = 4
+_lineage_cache: dict[str, _LineageIndex] = {}
+_lineage_cache_lock = threading.Lock()
+
+
+def _parse_lineage_rows(data: bytes) -> tuple[dict[str, dict[str, Any]], bool]:
+    """``(first row per child, would strict accept it)`` for complete lines.
+
+    The same decoding, line splitting and skip rules as the uncached loop in
+    :func:`read_lineage`; ``strict_ok`` turns False wherever that loop raises.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    strict_ok = True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        strict_ok = False
+        text = data.decode("utf-8", errors="replace")
+    # ``newline=None`` is what a text-mode open does: ``\r`` and ``\r\n`` end a line.
+    for line in io.StringIO(text, newline=None):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            strict_ok = False
+            continue
+        child = row.get("child") if isinstance(row, dict) else None
+        if not isinstance(child, str) or not child:
+            strict_ok = False
+            continue
+        origin = row.get("origin")
+        if not _LINEAGE_SESSION_ID.fullmatch(child) or not isinstance(origin, str) or not origin:
+            strict_ok = False
+        if child not in out:
+            # Every row carries the same few keys and repeats a handful of
+            # origins and parents, and ``json`` allocates each afresh. Sharing
+            # them is most of what this index costs a process to keep.
+            out[child] = {
+                sys.intern(key): sys.intern(value) if type(value) is str else value
+                for key, value in row.items()
+            }
+    return out, strict_ok
+
+
+def _cached_lineage(path: Path, *, strict: bool) -> Mapping[str, dict[str, Any]] | None:
+    """The registry's rows without re-parsing known bytes; ``None`` = parse it afresh.
+
+    WHY. Every guarded shell call reads this registry several times, it only
+    ever grows, and one parse of the live file (42,500 rows, 4.9 MB, 2026-12-22)
+    holds the GIL for a few hundred milliseconds: the largest single cost the
+    harness added to a tool call.
+
+    WHY IT IS NOT A WEAKER ANSWER. The file is opened through the same
+    no-follow, regular-file-only open on EVERY call, so a link, a FIFO, a
+    permission change or a missing file is seen exactly when it was before.
+    Known rows are then reused in two cases only:
+
+    * ``strict`` (absence of a row affects authority): the whole file is read
+      and must hash to the bytes the rows came from. No timestamp is trusted.
+    * otherwise, an unchanged identity/size/mtime/ctime/mode stamp whose change
+      time was already old when we read it (``_LINEAGE_SETTLE_NS``).
+
+    A longer file reuses the rows only when its prefix hashes to the parsed
+    bytes, so an in-place edit that also grew the file is parsed from scratch;
+    the first row for a child still wins because the prefix's rows are kept.
+    ``None`` hands every other shape (any I/O error, an unterminated last line,
+    bytes strict must refuse) to the uncached loop, which owns those verdicts.
+    """
+    key = os.fspath(path)
+    now_ns = time.time_ns()
+    try:
+        with os.fdopen(open_regular_nofollow(path), "rb") as fh:
+            info = os.fstat(fh.fileno())
+            stamp = (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            )
+            known = _lineage_cache.get(key)
+            if not strict and known is not None and known.stamp == stamp:
+                return known.rows
+            data = fh.read()
+    except OSError:
+        return None
+    if data and not data.endswith(b"\n"):
+        return None
+    # Windows has no change time (``st_ctime`` is creation there) and ``utime`` can
+    # restore an mtime, so its stamp proves nothing: always compare the bytes.
+    settled = (
+        sys.platform != "win32"
+        and max(info.st_mtime_ns, info.st_ctime_ns) < now_ns - _LINEAGE_SETTLE_NS
+    )
+    # One parse at a time: a burst of parallel calls after a spawn should pay for
+    # the new rows once. Hashing releases the GIL; only the parse holds it.
+    with _lineage_cache_lock:
+        known = _lineage_cache.get(key)
+        digest = hashlib.sha256()
+        tail = data
+        if known is not None and len(data) >= known.size:
+            digest.update(memoryview(data)[: known.size])
+            if digest.digest() == known.digest.digest():
+                tail = data[known.size :]
+            else:
+                known, digest = None, hashlib.sha256()
+        else:
+            known = None
+        if known is None:
+            rows, strict_ok = _parse_lineage_rows(tail)
+        elif tail:
+            added, strict_ok = _parse_lineage_rows(tail)
+            # Known rows first: file order, and the first row for a child wins.
+            rows = dict(known.rows)
+            for child, row in added.items():
+                rows.setdefault(child, row)
+            strict_ok = strict_ok and known.strict_ok
+        else:
+            rows, strict_ok = known.rows, known.strict_ok
+        digest.update(tail)
+        index = _LineageIndex(
+            # Shared by every caller from here on, so nobody may add to it.
+            rows=rows if isinstance(rows, MappingProxyType) else MappingProxyType(rows),
+            digest=digest,
+            size=len(data),
+            strict_ok=strict_ok,
+            stamp=stamp if settled else None,
+        )
+        _lineage_cache.pop(key, None)
+        while len(_lineage_cache) >= _LINEAGE_CACHE_MAX:
+            _lineage_cache.pop(next(iter(_lineage_cache)))
+        _lineage_cache[key] = index
+    return index.rows if index.strict_ok or not strict else None
+
+
 def read_lineage(
     state_root: str | os.PathLike[str] | None = None, *, strict: bool = False
-) -> dict[str, dict[str, Any]]:
+) -> Mapping[str, dict[str, Any]]:
     """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it).
 
     A missing registry is normal before the first recorded spawn. Use ``strict``
     when absence of a row affects authority: read and parse errors must not look
     like an empty registry. Evidence collectors keep their best-effort default.
+
+    Rows already parsed from the same bytes are reused (:func:`_cached_lineage`);
+    the loop below stays the definition of what a parse accepts and raises.
+    Callers share the result and must not change a row.
     """
+    cached = _cached_lineage(lineage_path(state_root), strict=strict)
+    if cached is not None:
+        return cached
     out: dict[str, dict[str, Any]] = {}
     try:
         try:
