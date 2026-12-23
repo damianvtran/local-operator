@@ -80,7 +80,7 @@ def _settings(text: str) -> Iterator[tuple[str, str, str]]:
             yield section, found[2].casefold(), _value(found[3])
 
 
-def _is_git_dir(folder: str) -> bool:
+def is_git_dir(folder: str) -> bool:
     """Would git take ``folder`` itself for a repository? Links are not followed."""
     held = [n for n in ("HEAD", "objects", "commondir") if os.path.lexists(os.path.join(folder, n))]
     return "HEAD" in held and len(held) > 1
@@ -246,9 +246,9 @@ class _Check:
                 self.stay(dotgit)
                 if not os.path.isdir(dotgit) and (named := self.pointer(dotgit)):
                     return self.repository(named)
-                if _is_git_dir(dotgit):
+                if is_git_dir(dotgit):
                     return self.repository(dotgit)
-            if _is_git_dir(folder):
+            if is_git_dir(folder):
                 return self.repository(folder)
             parent = os.path.dirname(folder)
             if parent == folder or hostpath.is_root(folder):

@@ -5205,6 +5205,8 @@ class RuntimeServer:
                                     and _accepts_kw(subscribe, "inline_ui_provider_login")
                                 ):
                                     subscribe_kwargs["inline_ui_provider_login"] = True
+                            if _accepts_kw(subscribe, "has_viewers"):
+                                subscribe_kwargs["has_viewers"] = self._has_order_viewers
                             self._unsubscribe_events = await _maybe_await(
                                 subscribe(self._relay_event, **subscribe_kwargs)
                             )
@@ -12150,6 +12152,18 @@ class RuntimeServer:
                 return
         await event.wait()
         conn.aside_flushed.pop(req, None)
+
+    def _has_order_viewers(self) -> bool:
+        """Whether any connection receives journal-order events.
+
+        The recipient rule of :meth:`_relay_on_loop`, minus the per-moment
+        readiness: a viewer still joining counts. Asked from the session's loop,
+        so the table is snapshotted like every other cross-loop read of it.
+        """
+        return any(
+            conn.kind == "attach" and conn.wants_events and conn.journal_order
+            for conn in list(self._clients.values())
+        )
 
     def _relay_on_loop(self, data: dict[str, Any]) -> None:
         """Fan one serialized AgentEvent out to event-subscribed attach clients.

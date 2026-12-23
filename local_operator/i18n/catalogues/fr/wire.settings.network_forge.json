@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "Autoriser les comptes bot GitHub de cet appareil à travailler pour d’autres appareils. Modifiez ce paramètre dans le config.yml de cet appareil.",
+  "wire.settings.network_forge.github_enabled.label": "Comptes bot GitHub",
+  "wire.settings.network_forge.workers.help": "Comptes bot que cet appareil peut utiliser pour les opérations Git et les merge requests au nom d’autres appareils. Modifiez-les dans le config.yml de cet appareil.",
+  "wire.settings.network_forge.workers.label": "Comptes bot Git"
+}

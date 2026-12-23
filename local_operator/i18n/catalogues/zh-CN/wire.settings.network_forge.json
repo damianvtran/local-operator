@@ -1,0 +1,6 @@
+{
+  "wire.settings.network_forge.github_enabled.help": "允许本设备的GitHub机器人账号为其他设备工作。请在本设备的config.yml中编辑此设置。",
+  "wire.settings.network_forge.github_enabled.label": "GitHub机器人账号",
+  "wire.settings.network_forge.workers.help": "本设备代表其他设备执行Git操作和处理MR时可使用的机器人账号。请在本设备的config.yml中编辑。",
+  "wire.settings.network_forge.workers.label": "Git机器人账号"
+}

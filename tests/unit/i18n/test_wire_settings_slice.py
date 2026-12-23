@@ -47,6 +47,8 @@ from local_operator.i18n import catalogues, messages
 FIXTURES = Path(__file__).parent / "fixtures"
 PREAUTH = "wire.settings.network_preauth"
 PREAUTH_FIELDS = {"first_byte_timeout_s", "max_handshakes_per_source"}
+#: Git through another device's bot accounts, a child for the same reason.
+NETWORK_FORGE = "wire.settings.network_forge"
 #: The heavy-job memory scope switch (PR #5026) is its own child namespace, so
 #: the audited parent catalogue and its golden stay byte-identical to main.
 HEAVY_SCOPE = "wire.settings.heavy_jobs_scope"
@@ -87,6 +89,13 @@ def _live_slots() -> dict[str, str]:
                 record(
                     f"{HEAVY_SCOPE}.choice.{_snake(choice.value)}.description", choice.description
                 )
+            continue
+        if parent == "network.credentials.forge":
+            for kind, value in (("label", setting.label), ("help", setting.help)):
+                slot = f"{NETWORK_FORGE}.{field}.{kind}"
+                message = getattr(value, "message", None)
+                assert message is not None and message.code == slot
+                record(slot, value)
             continue
         if setting.key in RECOVERY_PROBE_KEYS:
             prefix = f"{RECOVERY_PROBE}.{_snake(setting.key)}"
@@ -142,6 +151,9 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
     child = json.loads(
         (FIXTURES / "wire_settings_network_preauth_en_golden.json").read_text(encoding="utf-8")
     )
+    forge = json.loads(
+        (FIXTURES / "wire_settings_network_forge_en_golden.json").read_text(encoding="utf-8")
+    )
     heavy = json.loads(
         (FIXTURES / "wire_settings_heavy_jobs_scope_en_golden.json").read_text(encoding="utf-8")
     )
@@ -155,11 +167,13 @@ def test_registry_copy_is_byte_identical_to_the_extraction_time_golden() -> None
         (FIXTURES / "wire_settings_voice_lock_en_golden.json").read_text(encoding="utf-8")
     )
     assert not (golden.keys() & child.keys())
+    assert not (golden.keys() & forge.keys())
     assert not (golden.keys() & heavy.keys())
     assert not (golden.keys() & recovery_probe.keys())
     assert not (golden.keys() & guard_work_safety.keys())
     assert not (golden.keys() & voice_lock.keys())
     golden.update(child)
+    golden.update(forge)
     golden.update(heavy)
     golden.update(recovery_probe)
     golden.update(guard_work_safety)
