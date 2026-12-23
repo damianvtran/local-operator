@@ -1186,7 +1186,10 @@ async def _send_to_person(
         execute_prepared_share,
         pair_ttl,
     )
-    from local_operator.vault_agent.share_consent import request_for_person, send_to_person
+    from local_operator.vault_agent.share_consent import (
+        request_for_person,
+        send_to_person,
+    )
 
     root, recipient = config_dir(), (params.recipient or "").strip()
     try:
