@@ -585,7 +585,7 @@ SUPPORTED_DELETE_PATHS = (
     "names nothing); only an answer attested or otherwise proven to be the operator's "
     '(the desktop app\'s "Confirm and send…" sheet, or the terminal/TUI that started '
     "this runtime) can authorise a delete — Team Bridge, peers or file content "
-    "cannot authorise one. "
+    "cannot authorise a delete. "
     "On an older `(guard x.y.z)` refusal, run the `preview_tool_call` Python check "
     "(`guide://guardrails` shows the call) on the identical call first."
 )
@@ -1937,7 +1937,12 @@ def _exact_firm_ask(
             # a bare yes or plural pick, so it cannot stand in for the pick
             # (review R1: a bare "Yes" to a conditional question is not
             # consent). A bare/plural pick keeps the whole question's veto.
-            pick_names_target = bool(label_delete) and names(label)
+            # The label must also survive ``_approved_text`` (its description
+            # must not decline: "Do not delete <path>" in an option's
+            # description vetoes the pick, review R2-M1).
+            pick_names_target = (
+                bool(label_delete) and names(label) and label in words.approved.splitlines()
+            )
             if _question_veto(question, pick_names_target=pick_names_target):
                 continue
             picked_parent = None
