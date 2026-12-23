@@ -59,10 +59,61 @@ def derived_vault(tenant: str, one: str, two: str, number: int = 0) -> str:
     return "vlt_" + hashlib.sha256(text + wire.n(number)).hexdigest()[:24]
 
 
+#: Every refusal agent-server's device, pair and revoke routes can give, copied from its code
+#: (radient-ml/agent-server 79e0292c: internal/errors/vault.go, org_mfa.go and
+#: enterprise_auth.go; internal/vault/session_devices.go; internal/vault/g2_agent_relay.go).
+#: The fixture answers only from here, so a test can't rest on an answer Radient never gives.
+SERVER_REFUSALS: dict[str, int] = {
+    "invalid_request": 400,
+    "identity_required": 401,
+    "assertion_invalid": 403,
+    "org_mfa_enrollment_required": 403,
+    "org_mfa_reauth_required": 403,
+    "sso_required": 403,
+    "vault_no_access": 403,
+    "not_found": 404,
+    "device_revoked": 409,
+    "device_stale": 409,
+    "endpoint_limit": 409,
+    "endpoint_paused": 409,
+    "op_conflict": 409,
+    "pair_unavailable": 409,
+    "roster_full": 409,
+    "team_not_ready": 409,
+    "payload_too_large": 413,
+    "identity_unsupported": 422,
+    "peer_identity_unsupported": 422,
+    "peer_not_in_team": 422,
+    "rate_limited": 429,
+    "outcome_unknown": 502,
+    "org_mfa_unavailable": 503,
+    "vault_unavailable": 503,
+}
+#: What the server adds to some of them.
+_DETAILS: dict[str, dict[str, Any]] = {
+    "assertion_invalid": {"reason": "proof_invalid"},
+    "rate_limited": {"retry_after_seconds": 45},
+    "sso_required": {
+        "tenant_id": TEAM,
+        "connection_id": "conn_1",
+        "org_name": "Acme",
+        "owner_backup_eligible": False,
+    },
+    "org_mfa_enrollment_required": {"tenant_id": TEAM, "org_name": "Acme"},
+    "org_mfa_reauth_required": {"tenant_id": TEAM, "org_name": "Acme"},
+}
+
+
+def refusal(code: str, **details: Any) -> tuple[int, dict[str, Any]]:
+    details = _DETAILS.get(code, {}) | details
+    return SERVER_REFUSALS[code], {"code": code} | ({"details": details} if details else {})
+
+
 class Refused(Exception):
-    def __init__(self, status: int, code: str, **details: Any) -> None:
+    def __init__(self, code: str, status: int | None = None, **details: Any) -> None:
+        """``status`` is only for the older item routes, which have their own codes."""
         super().__init__(code)
-        self.answer = (status, {"code": code} | ({"details": details} if details else {}))
+        self.answer = (status, {"code": code}) if status else refusal(code, **details)
 
 
 class FakeRadient:
@@ -76,6 +127,8 @@ class FakeRadient:
         #: Whose sign-ins a revoke ended.
         self.signed_out: list[str] = []
         self.old_server = False
+        #: Seconds this server's clock is ahead of the computer's.
+        self.skew = 0
         self.devices: dict[str, dict[str, Any]] = {}
         #: Each person's current membership; a device made under an older one is stale.
         self.tm_inc = dict.fromkeys(ACCOUNTS, 1)
@@ -127,7 +180,7 @@ class FakeRadient:
         if (failure := self.fail(path, body)) is not None:
             return failure
         if not person:
-            return 401, {"code": "unauthorized"}
+            return refusal("identity_required")
         try:
             return 200, self.change(path, self.serve(person, path, body))
         except Refused as refused:
@@ -184,7 +237,7 @@ class FakeRadient:
             return self.auth.make_bootstrap(valid_until=now + 3600, beacon_valid_until=now + 600)
         if path.startswith("/vaults/agent/device") or path == "/vaults/agent/pair":
             if self.old_server:
-                raise Refused(404, "not_found")
+                raise Refused("not_found")
             return {
                 "/vaults/agent/device": self._device,
                 "/vaults/agent/pair": self._pair,
@@ -207,17 +260,16 @@ class FakeRadient:
             "/vaults/agent/resolve": self._resolve,
         }
         if path not in operations:
-            raise Refused(404, "not_found")
+            raise Refused("not_found")
         return operations[path](person, body, now)
 
     # -- Vault session setup v1 ----------------------------------------------------
 
-    @staticmethod
-    def _signed(pk32: bytes, message: bytes, body: dict[str, Any], now: int) -> None:
-        if abs(now - body["ts"]) > 60 or not crypto.verify_ed25519_strict(
+    def _signed(self, pk32: bytes, message: bytes, body: dict[str, Any], now: int) -> None:
+        if abs(now + self.skew - body["ts"]) > 60 or not crypto.verify_ed25519_strict(
             pk32, message, crypto.b64url_decode_strict(body["sig"])
         ):
-            raise Refused(403, "proof_invalid")
+            raise Refused("assertion_invalid")
 
     def _device(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
         pk32 = crypto.b64url_decode_strict(body["pk"])
@@ -234,7 +286,7 @@ class FakeRadient:
             eid, {"person": person, "pk": pk32, "state": "active", "ae": 1, "row_rev": 1}
         )
         if device["state"] == "revoked":
-            raise Refused(409, "device_revoked")
+            raise Refused("device_revoked")
         if device.get("tm_inc", self.tm_inc[person]) != self.tm_inc[person]:
             device["row_rev"] += 1
         device["tm_inc"] = self.tm_inc[person]
@@ -263,7 +315,7 @@ class FakeRadient:
     def _pair(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
         device = self.devices.get(body["eid"])
         if device is None or device["person"] != person:
-            raise Refused(404, "not_found")
+            raise Refused("not_found")
         message = wire.pair_open_sig_message(
             tenant=body["tenant_id"],
             eid=body["eid"],
@@ -275,11 +327,11 @@ class FakeRadient:
         )
         self._signed(device["pk"], message, body, now)
         if device["state"] == "revoked":
-            raise Refused(403, "endpoint_revoked")
+            raise Refused("device_revoked")
         if device["tm_inc"] != self.tm_inc[person]:
-            raise Refused(409, "device_stale")
+            raise Refused("device_stale")
         if body["grant_id"] in self.grants:
-            raise Refused(409, "op_conflict")
+            raise Refused("op_conflict")
         if body["write"]:
             peer = next(name for name, a in ACCOUNTS.items() if a == body["peer_account_id"])
             vault_id = derived_vault(TEAM, PRINCIPALS[person], PRINCIPALS[peer])
@@ -288,7 +340,7 @@ class FakeRadient:
         else:
             vault_id, created = body["vault_id"], False
             if person not in self.vaults.get(vault_id, {"people": []})["people"]:
-                raise Refused(403, "pair_unavailable")
+                raise Refused("pair_unavailable")
             peer = next(p for p in self.vaults[vault_id]["people"] if p != person)
         grant = {
             "id": body["grant_id"],
@@ -313,19 +365,24 @@ class FakeRadient:
     def _revoke(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
         """agent-server's rule: with no record of the device, only a sign-out can find out.
 
-        ``by_hand`` is a device the Authority knows and agent-server has no record of.
+        ``by_hand`` is a device the Authority knows and agent-server has no record of. Every
+        sign-in ends first unless the body says ``this_device``, which ends only the caller's.
         """
+        if set(body) - {"tenant_id", "eid", "this_device", "confirm_sign_out"}:
+            raise Refused("invalid_request")
         device = self.devices.get(body["eid"])
+        if device is not None and device.get("tenant", TEAM) != body["tenant_id"]:
+            device = None
         recorded = device is not None and not device.get("by_hand")
         if recorded:
             known = device is not None and device["person"] == person
         else:
             known = body.get("confirm_sign_out") is True
         if not known:
-            raise Refused(404, "not_found", reason="device_not_recorded", signed_out=False)
-        self.signed_out.append(person)
+            raise Refused("not_found", reason="device_not_recorded", signed_out=False)
+        self.signed_out.append(f"{person} here" if body.get("this_device") is True else person)
         if device is None or device["person"] != person:
-            raise Refused(404, "not_found", signed_out=True)
+            raise Refused("not_found", signed_out=True)
         device["state"] = "revoked"
         return {"eid": body["eid"], "state": "revoked", "signed_out": True}
 
@@ -341,7 +398,7 @@ class FakeRadient:
             or grant["write"] is not (kind == "share")
             or self.devices[body["eid"]]["state"] != "active"
         ):
-            raise Refused(403, "delegation_required")
+            raise Refused("delegation_required", 403)
         return grant
 
     def _challenge(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
@@ -363,7 +420,7 @@ class FakeRadient:
     def _context(self, body: dict[str, Any]) -> dict[str, Any]:
         issued = self.issued[body["challenge"]]
         if issued["ledger"] != self.vaults[body["vault"]]["ledger"]:
-            raise Refused(403, "delegation_required")
+            raise Refused("delegation_required", 403)
         return {
             "tenant": TEAM,
             "vault": body["vault"],
@@ -416,7 +473,7 @@ class FakeRadient:
         self._use(body, "resolve")
         held = self.items.get(body["item"])
         if held is None or held["vault"] != body["vault"]:
-            raise Refused(404, "not_found")
+            raise Refused("not_found")
         public = crypto.b64url_decode_strict(body["rk"])
         digest_for = partial(wire.resolve_req_digest, rk_sec1=public)
         digest = digest_for(
@@ -473,6 +530,30 @@ def make_home(home: Path, person: str, url: str, *, bridge: bool = True) -> Path
     if bridge:
         turn_bridge_on(root, person, url)
     return root
+
+
+def sign_in(root: Path, person: str) -> None:
+    """The person runs ``lop login radient`` again."""
+
+    _store_sign_in(root, person, authorized_at=time.time_ns())
+
+
+def refresh_token(root: Path, person: str) -> None:
+    """The app refreshes the bearer, as it does about every hour. Not a new sign-in."""
+
+    _store_sign_in(root, person, expires=int(time.time() * 1000) + 7_200_000)
+
+
+def _store_sign_in(root: Path, person: str, **changes: Any) -> None:
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(root / "auth.db", config_dir=root)
+    try:
+        held = store.list_credentials("radient")
+        row = dict(held[0].data) if held else {"type": "oauth", "account_id": ACCOUNTS[person]}
+        store.upsert_credential("radient", row | {"access": bearer(person)} | changes)
+    finally:
+        store.close()
 
 
 def set_bridge_switch(root: Path, on: bool) -> None:

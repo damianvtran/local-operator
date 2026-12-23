@@ -47,6 +47,6 @@ files or commits; credentials go only into the secret store. Report resolution a
 Local Operator sets this computer up by itself after sign-in; there is nothing to run. If signed out, run `lop login radient` (your
 operator only completes the browser sign-in). Stop if Vault is locally disabled, unavailable or unknown, and report the exact refusal.
 - A lost computer: your operator can run `lop vault revoke vep_…` (the id is in the email). It signs them out everywhere.
-- `lop vault revoke` alone removes this computer. A removed one never sets itself up again; `lop vault enroll` brings it back.
+- `lop vault revoke` alone removes this computer and signs it out. A removed one never sets itself up again; `lop vault enroll` brings it back.
 - A shared vault needs access your operator approves in Console Agent access. `awaiting_sync`: `lop vault connect --sync`.
   Native `can_share: false` does not rule out a write grant. Never auto-grant or bypass approval.

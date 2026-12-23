@@ -1191,11 +1191,16 @@ def revoke(
 
     Without that, whoever holds a stolen sign-in could add a new device at once. So
     removing any other device signs the person out everywhere, this computer included.
+    Removing this one, proven by its own key, ends only this computer's sign-in.
     Only narrows access, so it needs no device key: the key may be on a lost laptop.
     """
 
     from local_operator.vault_agent import auto, eligibility, wire
-    from local_operator.vault_agent.resolve import _code, default_client_factory
+    from local_operator.vault_agent.resolve import (
+        SIGN_IN_CODES,
+        _code,
+        default_client_factory,
+    )
 
     out, err = out or sys.stdout, err or sys.stderr
 
@@ -1226,10 +1231,13 @@ def revoke(
         say("That isn't a Vault device id. It looks like vep_ and 32 letters and digits.", err)
         return EXIT_NOT_CONNECTED
     here = current is not None and target == current.eid
-    if here:
+    # Only the device's own key proves this is that computer; an id can be copied. A wrong
+    # "this device" would leave a thief's sign-in open.
+    mine = here and current is not None and _holds_key(root, current)
+    if mine:
         say(
-            "Removing this computer from Radient Vault. This signs you out of Radient here, and "
-            "everywhere else if you have signed in again since Vault was set up.",
+            "Removing this computer from Radient Vault. This signs you out of Radient on this "
+            "computer.",
             out,
         )
     else:
@@ -1246,7 +1254,13 @@ def revoke(
         "You aren't signed in to Radient here. Run `lop login radient`, then run this again to "
         "make sure the device is removed."
     )
-    signed_out_now = "You're signed out of Radient here. Sign in again with `lop login radient`."
+    signed_out_now = (
+        "You're signed out of Radient on this computer. Sign in again with `lop login radient`."
+        if mine
+        else "You're signed out of Radient everywhere, on this computer too. Sign in again with "
+        "`lop login radient`."
+    )
+    in_console = f"Check it in Console Devices: {CONSOLE_ORIGIN}{DEVICES_PATH}"
     try:
         client = (client_factory or default_client_factory)(root)
     except Exception:  # noqa: BLE001 - an unreadable sign-in reads as signed out
@@ -1261,87 +1275,109 @@ def revoke(
 
     def failed(exc: BaseException) -> int:
         """Say what an unclear or refused answer means. No upstream text is shown."""
-        status, _, details = _code(exc)
-        if status == 401:
+        status, code, details = _code(exc)
+        if details.get("signed_out") is True:
+            # Sign-ins end first, so the device itself may still be there.
+            say(f"Radient didn't confirm that the device is removed. {signed_out_now}", err)
+            say("Then run the same command again; repeating it is safe.", err)
+        elif status == 401:
             say(signed_out, err)
-        elif status in (404, 405):
+        elif status == 403 and code in SIGN_IN_CODES:
             say(
-                "Radient can't remove devices from here yet. Remove it in Console Devices: "
-                f"{CONSOLE_ORIGIN}{DEVICES_PATH}",
+                "The device isn't removed yet: your Team needs a new sign-in first. Run `lop "
+                "login radient` (choose Continue with SSO if your Team uses it, and have your "
+                "two-step code ready), then run the same command again.",
                 err,
             )
+        elif status == 429:
+            say("Too many tries. Wait a few minutes, then run the same command again.", err)
+        elif status in (404, 405):
+            say(f"Radient can't remove devices from here yet. {in_console}", err)
+        elif status is not None and status < 500:
+            say(f"Radient didn't accept this, so nothing was removed. {in_console}", err)
         else:
             say(
                 "Radient didn't confirm that the device is removed. Run the same command "
                 "again; repeating it is safe.",
                 err,
             )
-            if details.get("signed_out") is True:
-                say(signed_out_now, err)
         return EXIT_NOT_CONNECTED
 
     answer: dict[str, Any] | None = None
-    teams = _revoke_teams(root, current if here else None)
+    blocked: BaseException | None = None
+    unrecorded: list[str] = []
+    teams = [current.tenant_id] if mine and current is not None else _revoke_teams(root, current)
     for tenant in teams:
         try:
-            answer = client.agent_device_revoke(tenant_id=tenant, eid=target)
+            answer = client.agent_device_revoke(tenant_id=tenant, eid=target, this_device=mine)
             break
         except Exception as exc:  # noqa: BLE001 - classified in ``failed``
-            _, code, details = _code(exc)
-            # Without this reason a 404 is a server that has no such route.
-            if code != "not_found" or details.get("reason") != "device_not_recorded":
-                return failed(exc)
-    if answer is None and teams:
+            status, code, details = _code(exc)
+            if code == "not_found" and details.get("reason") == "device_not_recorded":
+                unrecorded.append(tenant)
+            elif status == 403 and code in SIGN_IN_CODES:
+                blocked = exc  # This Team wants a new sign-in; another may have the device.
+            elif code not in ("vault_no_access", "team_not_ready", "identity_unsupported"):
+                return failed(exc)  # Those three: this person has no devices in that Team.
+    if answer is None and blocked is not None:
+        return failed(blocked)
+    if answer is None and len(unrecorded) != 1:
+        # A confirmed call ends this sign-in whether or not the Team was right, so it is
+        # never a guess between Teams.
+        say(f"Radient has no record of {target}, and nothing has changed. {in_console}", err)
+        return EXIT_NOT_CONNECTED
+    if answer is None:
         # A typo, someone else's id, or a device added by hand. Radient can only find out by
-        # signing the person out first, so every Team was asked without that, and there is
-        # one try with it: afterwards this sign-in is over.
+        # signing the person out first.
         say(
             f"Radient has no record of {target}, and nothing has changed. Check the id first. If "
-            "it is your device, going on signs you out of Radient everywhere and then removes it.",
+            "it is your device, going on signs you out of Radient "
+            + ("on this computer" if mine else "everywhere")
+            + " and then removes it.",
             out,
         )
-        if not agreed("Sign out everywhere and remove it? [y/N] "):
+        if not agreed("Sign out and remove it? [y/N] "):
             return EXIT_NOT_CONNECTED
         try:
             answer = client.agent_device_revoke(
-                tenant_id=teams[0], eid=target, confirm_sign_out=True
+                tenant_id=unrecorded[0], eid=target, this_device=mine, confirm_sign_out=True
             )
         except Exception as exc:  # noqa: BLE001 - classified in ``failed``
             status, code, details = _code(exc)
             if status != 404 or code != "not_found":
                 return failed(exc)
-            say(
-                "That isn't your Vault device, so nothing was removed. Check the id in the email "
-                f"or in Console Devices: {CONSOLE_ORIGIN}{DEVICES_PATH}",
-                err,
-            )
             if details.get("signed_out") is True:
                 say(signed_out_now, err)
+            say(f"Radient couldn't find {target}, so nothing was removed. {in_console}", err)
             return EXIT_NOT_CONNECTED
-    if answer is None:
-        say(
-            "You aren't in a Team that has Vault. Check the device in Console Devices: "
-            f"{CONSOLE_ORIGIN}{DEVICES_PATH}",
-            err,
-        )
-        return EXIT_NOT_CONNECTED
     if answer.get("eid") != target or answer.get("state") != "revoked":
         say("Radient's answer wasn't clear. Run the same command again to be sure.", err)
         return EXIT_NOT_CONNECTED
     say(f"Removed {target} from Radient Vault.", out)
-    code = EXIT_OK
+    exit_code = EXIT_OK
     if here:
         try:
             eligibility.clear_device_access(root)
         except Exception:  # noqa: BLE001 - the device is gone; its useless key may remain
             say("Its key is still on this computer. Run `lop vault disconnect` to erase it.", err)
-            code = EXIT_NOT_CONNECTED
+            exit_code = EXIT_NOT_CONNECTED
         say("It won't set itself up again. To use Vault here later, run `lop vault enroll`.", out)
+    # What the server says happened, not what was asked for.
     if answer.get("signed_out") is True:
         say(signed_out_now, out)
-    elif not here:
+    else:
         say("You're still signed in to Radient on this computer.", out)
-    return code
+    return exit_code
+
+
+def _holds_key(root: Path, enrollment: Any) -> bool:
+    from local_operator.vault_agent import keys
+
+    try:
+        seed = keys.load_seed(enrollment.eid, root)
+    except Exception:  # noqa: BLE001 - an unreadable key proves nothing
+        return False
+    return seed is not None and keys.fingerprint_for_seed(seed) == enrollment.key_fingerprint
 
 
 def enroll(

@@ -203,10 +203,21 @@ def _sanitize_error_code(raw: Any) -> str | None:
     return None
 
 
+#: A 403 with one of these means "sign in again", never "no" and never "try later".
+SIGN_IN_CODES = frozenset(
+    {"sso_required", "org_mfa_enrollment_required", "org_mfa_reauth_required"}
+)
+SSO_REQUIRED = (
+    "The user's Team requires its single sign-on. Ask the user to run `lop login radient` and "
+    "choose Continue with SSO on the sign-in page, then to ask again."
+)
+
+
 def _code(exc: BaseException) -> tuple[int | None, str | None, dict[str, Any]]:
     details = getattr(exc, "details", None)
     return (
-        getattr(exc, "status_code", None),
+        # The Team list is read by Team Bridge's client, whose errors say ``http_status``.
+        getattr(exc, "status_code", None) or getattr(exc, "http_status", None),
         _sanitize_error_code(getattr(exc, "code", None)),
         details if isinstance(details, dict) else {},
     )
@@ -227,6 +238,8 @@ def refusal_for(
     """
 
     status, code, details = _code(exc)
+    if status == 403 and code == "sso_required":
+        return VaultAgentRefusal(code, SSO_REQUIRED)
     if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
         from local_operator.providers.failover import org_mfa_guidance
         from local_operator.providers.oauth.callback_server import (

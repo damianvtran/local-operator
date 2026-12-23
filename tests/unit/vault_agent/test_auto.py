@@ -41,6 +41,7 @@ from ._clickfree import (
     ACCOUNTS,
     LABELS,
     PRINCIPALS,
+    SERVER_REFUSALS,
     TEAM,
     VECTORS,
     FakeRadient,
@@ -49,7 +50,10 @@ from ._clickfree import (
     derived_vault,
     home_env,
     make_home,
+    refresh_token,
+    refusal,
     set_bridge_switch,
+    sign_in,
     start,
     turn_bridge_on,
 )
@@ -527,32 +531,110 @@ def test_a_readmitted_person_sends_with_the_same_device(radient, ready) -> None:
     assert enrollment is not None and enrollment.tm_inc == 2
 
 
-@pytest.mark.parametrize(
-    "status,code,expected,pairs",
-    [
-        (409, "device_stale", "device_stale", 2),
-        (403, "endpoint_revoked", "device_revoked", 1),
-        (409, "team_not_ready", "team_not_ready", 1),
-        (404, "peer_not_in_team", "peer_not_in_team", 1),
-        (409, "peer_identity_unsupported", "peer_identity_unsupported", 1),
-        (429, "rate_limited", "rate_limited", 1),
-        (404, "not_found", "pair_unsupported", 1),
-        (401, "unauthorized", "identity_required", 1),
-        (503, "vault_unavailable", "unavailable", None),
-        (409, "roster_full", "roster_full", 1),
-    ],
-)
-def test_every_refusal_says_what_to_do_and_never_adds_a_device(
-    radient, ready, status, code, expected, pairs
-) -> None:
-    radient.fail = lambda path, body: (status, {"code": code}) if path == PAIR else None
+#: Codes that become another name here. Every other refusal keeps its own.
+_SHOWN_AS = {
+    "assertion_invalid": "clock_wrong",
+    "invalid_request": "refused",
+    "payload_too_large": "refused",
+    "not_found": "pair_unsupported",
+    "op_conflict": "unavailable",
+    "outcome_unknown": "unavailable",
+    "org_mfa_unavailable": "unavailable",
+    "vault_unavailable": "unavailable",
+}
+_SIGN_IN = ["sso_required", "org_mfa_enrollment_required", "org_mfa_reauth_required"]
+
+
+@pytest.mark.parametrize("code", SERVER_REFUSALS)
+def test_every_refusal_says_what_to_do_and_never_adds_a_device(radient, ready, code) -> None:
+    """Each answer the real server can give to ``pair_open``, on a send and on a save."""
+
+    radient.fail = lambda path, body: refusal(code) if path == PAIR else None
     result = _send()
+    expected = _SHOWN_AS.get(code, code)
     assert result.is_error and result.details["code"] == expected, result.text
-    assert pairs is None or radient.count(PAIR) == pairs
     # Only ``device_stale`` may send this key again, and only once.
     assert radient.count(DEVICE) == (2 if code == "device_stale" else 1)
-    assert any(word in result.text for word in ("ry again", "sk ", "tell them")), result.text
-    assert code not in result.text and _value() not in result.text
+    if SERVER_REFUSALS[code] < 500:  # The HTTP client may repeat a call after an outage.
+        # A used ``grant_id`` is retried once with a new one, as the contract asks.
+        assert radient.count(PAIR) == (2 if code in ("device_stale", "op_conflict") else 1)
+    saved = _take(OTHER)
+    assert saved.is_error, saved.text
+    outage = SERVER_REFUSALS[code] >= 500 or code in ("op_conflict", "device_stale")
+    for text in (result.text, saved.text):
+        says = ("ry again", "sk ", "tell them", "ign in again", "send it again")
+        assert any(word in text for word in says), text
+        assert code not in text and _value() not in text
+        assert text.count("Nothing was sent") <= 1, text
+        # "Try again later" is only true of an outage.
+        assert ("didn't answer" in text) is outage, text
+        assert ("lop login radient" in text) is (code in [*_SIGN_IN, "identity_required"]), text
+
+
+@pytest.mark.parametrize("code", _SIGN_IN)
+def test_a_team_that_wants_a_new_sign_in_is_asked_once_until_there_is_one(
+    radient, alice, capfd, caplog, code
+) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    caplog.set_level(logging.INFO)
+    radient.fail = lambda path, body: refusal(code) if path == DEVICE else None
+    start(alice)
+    assert radient.count(DEVICE) == 1
+    # Neither time, a restart, a refreshed token nor another caller's ``force`` is a sign-in.
+    refresh_token(alice, "alice")
+    start(alice)
+    much_later = time.time() + 30 * 86_400
+    for force in (False, True):
+        assert not auto.ensure_device(alice, force=force, clock=lambda: much_later)
+    assert radient.count(DEVICE) == 1
+    assert capfd.readouterr() == ("", "") and "vault" not in caplog.text.lower()
+    # A send and a save say how. Both ask Radient again: the person may have just done it.
+    for result in (_send(), _take(OTHER)):
+        assert result.is_error and "lop login radient" in result.text, result.text
+        assert ("Continue with SSO" in result.text) is (code == "sso_required"), result.text
+        assert "didn't answer" not in result.text and "few minutes" not in result.text
+    # The background stays quiet after those too, and finishes by itself after a sign-in.
+    asked = radient.count(DEVICE)
+    start(alice)
+    assert radient.count(DEVICE) == asked
+    radient.fail = lambda path, body: None
+    sign_in(alice, "alice")
+    start(alice)
+    assert radient.count(DEVICE) == asked + 1 and eligibility.gate(alice) is not None
+
+
+@pytest.mark.parametrize("code", _SIGN_IN)
+def test_a_set_up_computer_hears_about_the_sign_in_too(radient, ready, code) -> None:
+    """The Team list and the status check refuse the same way as setup does."""
+
+    radient.fail = lambda path, body: (
+        refusal(code) if path.startswith("/messaging/directory") else None
+    )
+    refused = [_send()]
+    radient.fail = lambda path, body: refusal(code) if path == STATUS else None
+    eligibility.refresh(ready, boundary="timer", force=True)
+    refused += [_send(), _take(_ours(radient))]
+    for result in refused:
+        assert result.is_error and "lop login radient" in result.text, result.text
+        assert "didn't answer" not in result.text and "minute" not in result.text
+    assert radient.count(PAIR) == 0 and _value() not in "".join(r.text for r in refused)
+    radient.fail = lambda path, body: None
+    sent = _send()
+    assert not sent.is_error, sent.text
+
+
+def test_a_wrong_clock_is_named_during_setup(radient, alice, capfd) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    radient.skew = 3600
+    start(alice)
+    assert radient.count(DEVICE) == 1 and radient.devices == {}
+    assert capfd.readouterr() == ("", "")
+    for result in (_send(), _take(OTHER)):
+        assert result.details["code"] == "clock_wrong", result.text
+        assert "clock is wrong" in result.text and "didn't answer" not in result.text
+    radient.skew = 0
+    sent = _send()
+    assert not sent.is_error, sent.text
 
 
 @pytest.mark.parametrize(
@@ -783,7 +865,47 @@ def test_revoking_this_computer_erases_its_key(radient, ready) -> None:
     code, text = _revoke(ready)
     assert code == 0 and radient.devices[enrollment.eid]["state"] == "revoked", text
     assert keys.load_seed(enrollment.eid, ready) is None
-    assert "signed out of Radient here" in text and "`lop vault enroll`" in text
+    assert "signed out of Radient on this computer" in text and "`lop vault enroll`" in text
+    # Only this computer's sign-in ended, and nothing says otherwise.
+    assert _sent(radient, "this_device") == [True] and radient.signed_out == ["alice here"]
+    assert "everywhere" not in text
+
+
+@pytest.mark.parametrize("key", ["missing", "another"])
+def test_an_id_without_its_key_is_not_this_computer(radient, ready, monkeypatch, key) -> None:
+    """A copied record must not leave a stolen sign-in open."""
+
+    enrollment = eligibility.read_enrollment(ready)
+    assert enrollment is not None
+    keys.delete_seed(enrollment.eid, ready)
+    if key == "another":
+        other, _ = keys.load_or_create_seed(enrollment.eid, ready)
+        assert keys.fingerprint_for_seed(other) != enrollment.key_fingerprint
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    code, text = _revoke(ready)
+    assert code != 0 and "signs you out of Radient everywhere" in text and "--yes" in text
+    assert radient.count(REVOKE) == 0
+    code, text = _revoke(ready, yes=True)
+    assert code == 0 and "signed out of Radient everywhere" in text, text
+    assert _sent(radient, "this_device") == [False] and radient.signed_out == ["alice"]
+
+
+def test_revoke_reports_the_sign_out_radient_reports(radient, ready) -> None:
+    radient.change = lambda path, body: (body | {"signed_out": False} if path == REVOKE else body)
+    code, text = _revoke(ready)
+    assert code == 0 and "still signed in to Radient on this computer" in text
+    assert "You're signed out" not in text
+
+
+@pytest.mark.parametrize("code", SERVER_REFUSALS)
+def test_every_refused_revoke_says_what_happened(radient, ready, code) -> None:
+    radient.fail = lambda path, body: refusal(code) if path == REVOKE else None
+    exit_code, text = _revoke(ready)
+    assert exit_code != 0 and "Removed" not in text and code not in text, text
+    signs_in = code in [*_SIGN_IN, "identity_required"]
+    assert ("lop login radient" in text) is signs_in, text
+    assert ("didn't confirm" in text) is (SERVER_REFUSALS[code] >= 500), text
+    assert radient.signed_out == [] and "You're signed out" not in text
 
 
 def test_a_lost_revoke_answer_still_stops_setup(radient, ready) -> None:
@@ -808,6 +930,7 @@ def test_revoking_another_device_warns_first_and_needs_a_yes(radient, ready, mon
     code, text = _revoke(ready, lost, yes=True)
     assert code == 0 and radient.devices[lost]["state"] == "revoked"
     assert text.index("everywhere") < text.index("Removed")
+    assert _sent(radient, "this_device") == [False] and radient.signed_out == ["alice"]
     # This computer's own device is untouched.
     assert eligibility.gate(ready) is not None and LABELS["bob"] == "Ola"
 
@@ -818,9 +941,15 @@ def _by_hand(radient: FakeRadient, eid: str, person: str) -> None:
     radient.devices[eid] = {"person": person, "state": "active", "by_hand": True}
 
 
-def _confirmed(radient: FakeRadient) -> list[bool]:
+def _sent(radient: FakeRadient, field: str) -> list[bool]:
+    """That field of each revoke request, in order."""
+
     sent = [json.loads(body) for body in radient.wire if '"eid"' in body and '"sig"' not in body]
-    return [body.get("confirm_sign_out", False) for body in sent]
+    return [body.get(field, False) for body in sent]
+
+
+def _confirmed(radient: FakeRadient) -> list[bool]:
+    return _sent(radient, "confirm_sign_out")
 
 
 def test_a_device_radient_has_no_record_of_needs_its_own_yes(radient, ready) -> None:
@@ -861,20 +990,48 @@ def test_someone_elses_device_is_never_removed(radient, ready, whose) -> None:
         _by_hand(radient, theirs, "bob")
         radient.devices[theirs]["by_hand"] = whose == "by_hand"
     code, text = _revoke(ready, theirs, yes=True)
-    assert code != 0 and "That isn't your Vault device, so nothing was removed" in text
+    assert code != 0 and f"Radient couldn't find {theirs}, so nothing was removed" in text
+    assert "Console Devices: https://" in text and "isn't your" not in text
     assert whose == "nobody" or radient.devices[theirs]["state"] == "active"
     # Said only when it happened.
-    assert ("You're signed out of Radient here" in text) is (radient.signed_out == ["alice"])
-    assert (radient.signed_out == []) is (whose == "recorded")
+    assert ("You're signed out of Radient everywhere" in text) is (radient.signed_out != [])
 
 
-def test_every_team_is_asked_before_anyone_is_signed_out(radient, ready) -> None:
+def test_a_device_in_another_team_is_found_before_anyone_is_signed_out(radient, ready) -> None:
     radient.second_team = True
     hub_enrol.on_boundary(ready, "sign-in", force=True, background=False)
-    _revoke(ready, "vep_" + "7" * 32, yes=True)
-    assert _confirmed(radient) == [False, False, True]
-    teams = [json.loads(body)["tenant_id"] for body in radient.wire if "vep_" + "7" * 32 in body]
-    assert len(set(teams[:2])) == 2
+    lost = "vep_" + "7" * 32
+    other = VECTORS["derived"]["other_tenant"]
+    radient.devices[lost] = {"person": "alice", "state": "active", "tenant": other}
+    code, text = _revoke(ready, lost, yes=True)
+    assert code == 0 and radient.devices[lost]["state"] == "revoked", text
+    assert _confirmed(radient) == [False, False] and radient.signed_out == ["alice"]
+
+
+def test_a_device_no_team_knows_signs_nobody_out(radient, ready) -> None:
+    """Only one Team can be right, and a confirmed call signs out before it knows."""
+
+    radient.second_team = True
+    hub_enrol.on_boundary(ready, "sign-in", force=True, background=False)
+    code, text = _revoke(ready, "vep_" + "7" * 32, yes=True)
+    assert code != 0 and "nothing has changed" in text and "Console Devices: https://" in text
+    assert _confirmed(radient) == [False, False] and radient.signed_out == []
+
+
+def test_a_team_that_wants_a_sign_in_does_not_hide_the_one_with_the_device(radient, ready) -> None:
+    radient.second_team = True
+    hub_enrol.on_boundary(ready, "sign-in", force=True, background=False)
+    lost = "vep_" + "7" * 32
+    other = VECTORS["derived"]["other_tenant"]
+    radient.devices[lost] = {"person": "alice", "state": "active", "tenant": other}
+    radient.fail = lambda path, body: (
+        refusal("sso_required") if path == REVOKE and body["tenant_id"] == TEAM else None
+    )
+    code, text = _revoke(ready, lost, yes=True)
+    assert code == 0 and radient.devices[lost]["state"] == "revoked", text
+    # Unknown elsewhere: the blocked Team may be the one, so ask for the sign-in, not a yes.
+    code, text = _revoke(ready, "vep_" + "8" * 32, yes=True)
+    assert code != 0 and "Continue with SSO" in text and _confirmed(radient) == [False] * 4
 
 
 def test_a_server_that_cannot_remove_devices_is_not_a_wrong_id(radient, ready) -> None:

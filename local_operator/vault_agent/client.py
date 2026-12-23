@@ -650,15 +650,23 @@ class VaultClient:
         )
 
     def agent_device_revoke(
-        self, *, tenant_id: str, eid: str, confirm_sign_out: bool = False
+        self,
+        *,
+        tenant_id: str,
+        eid: str,
+        this_device: bool = False,
+        confirm_sign_out: bool = False,
     ) -> dict[str, Any]:
         """``POST /v1/vaults/agent/device/revoke``. Not device-signed: the key may be lost.
 
-        ``confirm_sign_out`` is the person's yes to being signed out everywhere for a
-        device Radient has no record of. Sent only when true.
+        ``this_device`` ends only this sign-in; without it the server ends every one.
+        ``confirm_sign_out`` is the person's yes to being signed out for a device Radient
+        has no record of. Each is sent only when true.
         """
 
         body: dict[str, Any] = {"tenant_id": tenant_id, "eid": eid}
+        if this_device:
+            body["this_device"] = True
         if confirm_sign_out:
             body["confirm_sign_out"] = True
         return self._call(

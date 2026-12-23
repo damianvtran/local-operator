@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import threading
 import time
@@ -48,6 +49,7 @@ from .resolve import (
     NATIVE_EPOCH_GUIDANCE,
     NATIVE_KEY_UNREADABLE,
     NATIVE_NOT_CONNECTED,
+    SIGN_IN_CODES,
     VaultAgentRefusal,
     _code,
     _format_unix_rfc3339,
@@ -86,12 +88,27 @@ _TOLD_ON_USE = frozenset(
         "endpoint_limit",
         "roster_full",
         "vault_unavailable",
+        "clock_wrong",
+        "identity_required",
+        *SIGN_IN_CODES,
     }
 )
 
 REMOVED = (
     "This computer's Vault access was removed, so it won't set itself up again. If the user "
     "wants it back, ask them to run `lop vault enroll`."
+)
+SIGN_IN_AGAIN = (
+    "Radient needs the user to sign in again on this computer. Ask them to run `lop login "
+    "radient` (and choose Continue with SSO if their Team uses it), then to ask again."
+)
+CLOCK_WRONG = (
+    "This computer's clock is wrong, so Radient Vault refused the request. Ask the user to set "
+    "the date and time automatically, then to ask again."
+)
+_REFUSED = (
+    "Radient Vault didn't accept this request. Ask the user to update Local Operator "
+    "(`lop update`), then to ask again."
 )
 PAIR_UNSUPPORTED = (
     "Nothing was sent: Radient can't open a vault for two people yet. If this tool offers "
@@ -155,6 +172,23 @@ def remember_revoked(config_dir: Path, tenant: str, fingerprint: str) -> None:
     _remember(config_dir, tenant, revoked=True, fingerprint=fingerprint)
 
 
+def _sign_in_marker(config_dir: Path) -> str:
+    """Changes when someone signs in to Radient here, and not when a token is refreshed."""
+
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(config_dir / "auth.db", config_dir=config_dir)
+    try:
+        rows = [
+            (row.id, row.created_at, row.data.get("authorized_at"))
+            for row in store.list_credentials("radient")
+            if row.credential_type == "oauth"
+        ]
+    finally:
+        store.close()
+    return hashlib.sha256(repr(sorted(rows, key=repr)).encode()).hexdigest()
+
+
 def _setup_key_name(tenant: str, account: str) -> str:
     # Kept under this name until the device has its id, so every retry uses one key.
     return "setup_" + hashlib.sha256(wire.s(tenant) + wire.s(account)).hexdigest()[:32]
@@ -179,7 +213,9 @@ def ensure_device(
     """
 
     try:
-        return _ensure(Path(config_dir), force, read, person_factory, clock, trust_anchor)
+        return _ensure(
+            Path(config_dir), force, read, person_factory, clock, trust_anchor, asked=False
+        )
     except Exception as exc:  # noqa: BLE001 - background work never fails its caller
         # The type only: an upstream message is not ours to write to the log.
         logger.debug("vault device setup skipped (%s)", type(exc).__name__)
@@ -193,6 +229,8 @@ def _ensure(
     person_factory: Callable[[Path, TeamRead | None], Person | None],
     clock: Callable[[], float],
     trust_anchor: trust.TrustAnchor | None,
+    *,
+    asked: bool,
 ) -> bool:
     if _team_to_set_up(config_dir) is None:
         return False  # The usual answer, without a lock or a network call.
@@ -203,7 +241,12 @@ def _ensure(
             return False
         tenant, account = found
         row = _read_teams(config_dir).get(tenant, {})
-        if not force and clock() < float(row.get("retry_at") or 0):
+        if not asked and row.get("sign_in"):
+            # Radient wants a new sign-in. Until there is one every answer is the same, and
+            # ``force`` also comes from callers that are not a sign-in.
+            if row["sign_in"] == _sign_in_marker(config_dir):
+                return False
+        elif not (force or asked) and clock() < float(row.get("retry_at") or 0):
             return False
         person = person_factory(config_dir, read)
         if person is None or person.account_id != account:
@@ -235,7 +278,7 @@ def set_up_for_use(
     if _several_teams(config_dir):
         raise bridge_off(config_dir, sending=sending)
     try:
-        added = _ensure(config_dir, True, None, person_factory, clock, trust_anchor)
+        added = _ensure(config_dir, True, None, person_factory, clock, trust_anchor, asked=True)
     except Exception as exc:  # noqa: BLE001 - classified; no upstream text is repeated
         raise _setup_refusal(config_dir, exc, sending) from None
     if not added and not _recheck_due(config_dir):
@@ -246,7 +289,7 @@ def set_up_for_use(
     if seen.state == "error" and not eligibility.is_open(config_dir):
         raise VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
     if seen.state == "signed_out":
-        raise VaultAgentRefusal("identity_required", SIGNED_OUT)
+        raise VaultAgentRefusal("identity_required", _said(SIGN_IN_AGAIN, sending))
 
 
 def _recheck_due(config_dir: Path) -> bool:
@@ -267,7 +310,12 @@ def _recheck_due(config_dir: Path) -> bool:
     ):
         return False
     data = eligibility._read_json(eligibility.vault_dir(config_dir) / eligibility.ELIGIBILITY_NAME)
-    return data is None or bool(data.get("last_error_at")) or data.get("eligible") is True
+    return (
+        data is None
+        or bool(data.get("last_error_at"))
+        or data.get("eligible") is True
+        or data.get("sign_in_required") is True
+    )
 
 
 def needs_a_send(config_dir: Path) -> bool:
@@ -373,7 +421,7 @@ def _set_up(
                 "under Vaults > Devices in Radient Console, then try again.",
             )
     except Exception as exc:
-        status, code, _ = _code(exc)
+        status, code, details = _code(exc)
         if code in _REVOKED_CODES:
             remember_revoked(config_dir, tenant, keys.fingerprint_for_seed(seed))
         else:
@@ -386,17 +434,22 @@ def _set_up(
                 wait = _RETRY_MAX_SECONDS
             elif is_ambiguous_transport_error(exc) or (status or 0) >= 500:
                 code = "vault_unavailable"  # An outage, whatever it was called.
+            elif code == "assertion_invalid":
+                code = "clock_wrong"  # We signed it with our own key a moment ago.
+            elif status == 429:
+                wait = max(wait, _retry_after(details))
             _remember(
                 config_dir,
                 tenant,
                 failures=failures + 1,
                 retry_at=clock() + wait,
                 refusal=code if code in _TOLD_ON_USE else "",
+                sign_in=_sign_in_marker(config_dir) if code in SIGN_IN_CODES else "",
             )
         raise
     _publish(config_dir, receipt, seed, label, lifecycle, person)
     keys.delete_seed(name, config_dir)
-    _remember(config_dir, tenant, failures=0, retry_at=0, refusal="")
+    _remember(config_dir, tenant, failures=0, retry_at=0, refusal="", sign_in="")
     return True
 
 
@@ -747,15 +800,20 @@ _REFUSALS: dict[str, tuple[str, str]] = {
         "The user's Team already has the most people Vault allows, so no one can be added. Ask a "
         "Team owner to remove people who have left the Team, then try again.",
     ),
-    "rate_limited": (
-        "Too many Vault sends in a short time. Nothing was sent. Wait an hour, then try again.",
-        "Too many Vault requests in a short time. Wait an hour, then try again.",
-    ),
 }
 TEMPORARY = (
     "Radient Vault didn't answer. Nothing was sent. Try again in a few minutes.",
     "Radient Vault didn't answer. Try again in a few minutes.",
 )
+
+
+def _said(text: str, sending: bool) -> str:
+    return f"Nothing was sent. {text}" if sending else text
+
+
+def _retry_after(details: Mapping[str, Any]) -> int:
+    seconds = details.get("retry_after_seconds")
+    return seconds if type(seconds) is int and 0 < seconds <= 86_400 else 0
 
 
 def _refusal(
@@ -769,39 +827,44 @@ def _refusal(
             remember_revoked(config_dir, gate.tenant_id, gate.key_fingerprint)
         except OSError:
             logger.debug("vault: revoke not recorded")
-        return VaultAgentRefusal("device_revoked", REMOVED)
-    if code in _REFUSALS:
-        return VaultAgentRefusal(code, _REFUSALS[code][0 if sending else 1])
-    if status in (404, 405):  # A server without this contract, or with it switched off.
-        if sending:
-            return VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED)
+    if status in (404, 405) and code not in _REFUSALS and not sending:
         return VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
-    if status is None or status >= 500 or code in ("op_conflict", "outcome_unknown"):
-        return VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
-    # Sign-in, Team MFA, a paused device and the clock already have a clear next step.
-    known = refusal_for(config_dir, exc, operation="share" if sending else "resolve", native=True)
-    if known.code in ("identity_required", "proof_invalid", "endpoint_paused") or (
-        known.code.startswith("org_mfa_")
-    ):
-        return known
-    return VaultAgentRefusal(known.code, TEMPORARY[0 if sending else 1])
+    return _setup_refusal(config_dir, exc, sending)
 
 
 def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> VaultAgentRefusal:
+    """What a refused setup or pair call means. Only an outage is called temporary."""
+
     if isinstance(exc, VaultAgentRefusal):
         return exc  # Ours already: it says what to do.
-    status, code, _ = _code(exc)
+    status, code, details = _code(exc)
     if code in _REVOKED_CODES:
         return VaultAgentRefusal("device_revoked", REMOVED)
     if code in _REFUSALS:
         return VaultAgentRefusal(code, _REFUSALS[code][0 if sending else 1])
-    if status in (404, 405):
+    if status is None or status >= 500 or code in ("op_conflict", "device_stale"):
+        return VaultAgentRefusal(
+            code if code == "device_stale" else "unavailable", TEMPORARY[0 if sending else 1]
+        )
+    if status in (404, 405):  # A server without this contract, or with it switched off.
         return VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED if sending else GATE_CLOSED)
-    if status == 401 or (code or "").startswith("org_mfa_"):
-        return refusal_for(
+    if status == 401:
+        return VaultAgentRefusal("identity_required", _said(SIGN_IN_AGAIN, sending))
+    if code == "assertion_invalid":
+        return VaultAgentRefusal("clock_wrong", _said(CLOCK_WRONG, sending))
+    if status == 429:
+        minutes = math.ceil(_retry_after(details) / 60) or 60
+        when = "a minute" if minutes == 1 else f"{minutes} minutes"
+        return VaultAgentRefusal(
+            "rate_limited",
+            _said(f"Too many Vault requests in a short time. Try again in {when}.", sending),
+        )
+    if code in SIGN_IN_CODES or code == "endpoint_paused":
+        known = refusal_for(
             config_dir, exc, operation="share" if sending else "resolve", native=True
         )
-    return VaultAgentRefusal("unavailable", TEMPORARY[0 if sending else 1])
+        return VaultAgentRefusal(known.code, _said(str(known), sending))
+    return VaultAgentRefusal("refused", _said(_REFUSED, sending))
 
 
 def bridge_off(config_dir: Path, *, sending: bool) -> VaultAgentRefusal:

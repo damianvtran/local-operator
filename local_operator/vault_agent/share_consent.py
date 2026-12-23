@@ -346,6 +346,16 @@ def _ask_the_user(command: str) -> VaultAgentRefusal:
     )
 
 
+def _needs_sign_in(exc: BaseException) -> bool:
+    status, code, _ = resolve._code(exc)
+    return status == 403 and code in resolve.SIGN_IN_CODES
+
+
+def _sign_in(exc: BaseException) -> VaultAgentRefusal:
+    known = resolve.refusal_for(config_dir(), exc, operation="share", native=True)
+    return VaultAgentRefusal(known.code, f"Nothing was sent. {known}")
+
+
 def _not_stored(name: str) -> VaultAgentRefusal:
     return VaultAgentRefusal(
         "secret_not_found",
@@ -387,7 +397,9 @@ async def request_for_person(
         request = await _verify(context, draft, recipient)
     except SecretNotFound:
         raise _not_stored(name) from None
-    except _DirectoryUnavailable:
+    except _DirectoryUnavailable as exc:
+        if exc.__cause__ is not None and _needs_sign_in(exc.__cause__):
+            raise _sign_in(exc.__cause__) from None
         raise VaultAgentRefusal(
             "directory_unavailable",
             "Nothing was sent: the Team's member list couldn't be read. Try again in a minute.",
@@ -462,6 +474,8 @@ async def send_to_person(
             ) from None
         if exc.code == "unavailable":
             raise VaultAgentRefusal(exc.code, auto.TEMPORARY[0]) from None
+        if exc.code in resolve.SIGN_IN_CODES or exc.code == "identity_required":
+            raise VaultAgentRefusal(exc.code, f"Nothing was sent. {exc}") from None
         if isinstance(exc, ChallengeRefused) or exc.code in _CHANGED_CODES:
             raise VaultAgentRefusal(
                 exc.code,
