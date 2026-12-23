@@ -30,6 +30,7 @@ from __future__ import annotations
 import os
 import plistlib
 import sys
+import time
 from pathlib import Path
 from typing import cast
 
@@ -583,6 +584,65 @@ def test_a_wake_persist_leaves_a_missing_process_type_to_the_update(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
+def test_a_wake_persist_restores_a_process_type_an_older_session_stripped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key comes back without waiting for an update, at most once per interval.
+
+    A session on a build that predates the key strips it whenever it saves a wake.
+    Until something restores it, launchd throttles every session the supervisor
+    wakes.
+    """
+    from local_operator.wakes import install as mod
+
+    if _supervisor_kind() != "launchctl":
+        pytest.skip("launchd repair is only meaningful on darwin with launchctl")
+
+    config = tmp_path / "config"
+    monkeypatch.setattr(mod, "_launchd_is_addressable", lambda: True)
+    monkeypatch.setattr(mod, "_shared_label_refusal", lambda _config: None)
+    would_end_sessions = False
+    monkeypatch.setattr(mod, "_reload_would_end_sessions", lambda *_: would_end_sessions)
+    monkeypatch.setattr(mod, "_launchctl", _FakeLaunchctl({"print": (0, _PRINT_RUNNING)}))
+    plist = tmp_path / "agents" / f"{LABEL}.plist"
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(mod, "plist_path", lambda: plist)
+    reloads: list[Path] = []
+
+    def reload_job(*, label: str, path: Path, runner: object) -> object:
+        reloads.append(path)
+        return mod.launchd.JobReload(label=label, outcome="reloaded")
+
+    monkeypatch.setattr(mod.launchd, "reload_job", reload_job)
+
+    def strip(age_s: float) -> None:
+        older = {k: v for k, v in render_plist(config).items() if k != "ProcessType"}
+        plist.write_bytes(plistlib.dumps(older))
+        stamp = time.time() - age_s
+        os.utime(plist, (stamp, stamp))
+
+    def persist() -> bool:
+        assert mod.ensure_supervisor_installed(config).installed
+        return "ProcessType" in plistlib.loads(plist.read_bytes())
+
+    # An old strip is repaired, once; the next persist finds nothing to do.
+    strip(mod.PROCESS_TYPE_RESTORE_S + 1)
+    assert persist()
+    assert persist()
+    assert reloads == [plist]
+
+    # The older session strips it again: no answer until the interval has passed.
+    strip(0)
+    assert not persist()
+    assert reloads == [plist]
+
+    # Never at the price of the sessions the running supervisor would sweep.
+    would_end_sessions = True
+    strip(mod.PROCESS_TYPE_RESTORE_S + 1)
+    assert not persist()
+    assert reloads == [plist]
+
+
 def test_the_plist_carries_the_bounded_self_heal(tmp_path: Path) -> None:
     """``StartInterval`` SOFTENS the self-retirement invariant, deliberately.
 
