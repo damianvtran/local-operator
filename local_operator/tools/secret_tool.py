@@ -80,7 +80,7 @@ class SecretParams(BaseModel):
         default=None,
         description=(
             "vault_resolve: vlt_ id or console link. "
-            "vault_share: target vlt_ id (optional if 1 write vault)."
+            "vault_share: only for a vault the user names."
         ),
     )
     item_id: str | None = Field(
@@ -99,9 +99,7 @@ class SecretParams(BaseModel):
     )
     ttl_seconds: int | None = Field(
         default=None,
-        description=(
-            "vault_share: expiry seconds (0 = durable, 60..2592000; defaults to grant cap)."
-        ),
+        description=("vault_share: expiry seconds. To a recipient: 60..604800, default 7 days."),
     )
     save_as: str | None = Field(
         default=None,
@@ -157,10 +155,10 @@ _VAULT_CLAUSE = (
     "Radient Vault or the user keeps there for other machines. Session only: bash "
     '$RADIENT_VAULT_<NAME> or eval secrets["RADIENT_VAULT_<NAME>"] (also _USERNAME '
     "when present), never shown. If a teammate's internal DM brings one for you, keep it "
-    "unread with save_as and confirm on that DM. vault_share: on the user's request, "
-    "blind-share an existing credential by source_secret (NEVER value) to an approved vault; "
-    "set recipient; an approval card may appear. Attach only the "
-    "returned IDs via bridge vault_items; no access grant. See guide://radient-vault. "
+    "unread with save_as and confirm on that DM. vault_share: when the user asks to send a "
+    "teammate a stored credential, pass source_secret (NEVER value) and recipient; needs no "
+    "vault_id, setup or approval. If refused, do what it says. Then DM the "
+    "returned IDs via bridge vault_items. See guide://radient-vault. "
     "Everything else: store/retrieve."
 )
 
@@ -208,7 +206,7 @@ def _describe_secret_approval(args: dict[str, Any], _cwd: str) -> str:
     op = str(args.get("op") or "")
     if op == "vault_share":
         src = str(args.get("source_secret") or "").strip() or "?"
-        vid = str(args.get("vault_id") or "").strip() or "default"
+        vid = str(args.get("vault_id") or args.get("recipient") or "").strip() or "default"
         label = str(args.get("name") or "").strip() or "?"
         ttl = args.get("ttl_seconds")
         if ttl is None:
@@ -306,7 +304,8 @@ def with_transfer_schema(tool: AgentTool, context: ToolContext) -> AgentTool:
     # (harness/owner_turn.decide_transfer), so the model is told to pass the
     # canonical selectors, not to make the owner type a command.
     description = tool.description + (
-        " transfer: when the local owner plainly asks to send/share/give a stored"
+        " transfer: only if vault_share isn't offered or says it can't yet, when the local"
+        " owner plainly asks to send/share/give a stored"
         " credential to a teammate’s agent (e.g. ‘send Ben the OpenAI key’). Pass the"
         " stored name and the teammate’s exact directory display label only (no value);"
         " the host verifies the owner’s request, no card. Only after a successful send,"
@@ -1163,6 +1162,93 @@ def _vault_share_confirmation_card(prepared: Any, audience: Any = None) -> str:
     return "\n".join(lines)
 
 
+async def _send_to_person(
+    tool_call_id: str,
+    params: SecretParams,
+    context: ToolContext | None,
+    register_redaction: Any,
+) -> ToolResult:
+    """``vault_share`` to a teammate with no vault named: no card, no Console.
+
+    The operator's own message is the only approval, so it is verified before anything is
+    opened. Every refusal says nothing was sent and what to do next.
+    """
+    import asyncio
+    import time
+
+    from local_operator.paths import config_dir
+    from local_operator.tools.builtin import _error, _text
+    from local_operator.vault_agent.resolve import VaultAgentRefusal
+    from local_operator.vault_agent.share import (
+        ShareChallenge,
+        SharedItem,
+        draft_share,
+        execute_prepared_share,
+        pair_ttl,
+    )
+    from local_operator.vault_agent.share_consent import request_for_person, send_to_person
+
+    root, recipient = config_dir(), (params.recipient or "").strip()
+    try:
+        ttl = pair_ttl(params.ttl_seconds)
+        draft, _ = await asyncio.to_thread(
+            draft_share,
+            root,
+            source_secret=params.source_secret or "",
+            name=params.name or params.source_secret or "",
+            kind=params.kind or "other",
+            source_username_secret=params.source_username_secret,
+            username=params.username,
+            # No session credentials: the request is matched to the stored record, so that
+            # record is what goes, even when this session holds a value of the same name.
+        )
+        request = await request_for_person(context, draft, recipient)
+
+        def send(challenge: ShareChallenge) -> SharedItem:
+            return execute_prepared_share(
+                root,
+                challenge.prepared,
+                register_redaction=register_redaction,
+                # The request was matched to one record; a swap since then refuses.
+                secret_reader=request.read_pinned,
+                challenge=challenge,
+            )
+
+        shared, ready = await send_to_person(request, draft, ttl, send)
+    except VaultAgentRefusal as exc:
+        return _error(
+            tool_call_id, "secret", str(exc), details={"op": "vault_share", "code": exc.code}
+        )
+    expires = (shared.expires_at or "")[:10] or time.strftime(
+        "%Y-%m-%d", time.gmtime(time.time() + ttl)
+    )
+    lines = [
+        f"Stored {draft.source_secret} for {recipient}. Only the user and {recipient} can open it. "
+        f"It expires on {expires}.",
+        f"Not delivered yet: now send {recipient} an internal `bridge` `dm` saying what it is for, "
+        "with this reference and never the value:",
+        f'  vault_items=[{{"vault_id": "{shared.vault_id}", "item_id": "{shared.item_id}"}}]',
+    ]
+    if not ready:
+        lines.append(
+            f"{recipient}'s Local Operator isn't set up for Vault yet. It sets itself up once it "
+            f"is updated and signed in to Radient. Tell the user, and say it in the DM, with the "
+            f"expiry date ({expires}): after that the user has to ask you to send it again."
+        )
+    return _text(
+        tool_call_id,
+        "secret",
+        "\n".join(lines),
+        details={
+            "op": "vault_share",
+            "vault_id": shared.vault_id,
+            "item_id": shared.item_id,
+            "expires_at": shared.expires_at,
+            "recipient_ready": ready,
+        },
+    )
+
+
 async def _op_vault_share(
     tool_call_id: str, params: SecretParams, context: ToolContext | None
 ) -> ToolResult:
@@ -1220,6 +1306,9 @@ async def _op_vault_share(
             register_fn(secret_value)
 
     register_redaction = _register_redaction if callable(register_fn) else None
+
+    if (params.recipient or "").strip() and not (params.vault_id or "").strip():
+        return await _send_to_person(tool_call_id, params, context, register_redaction)
 
     try:
         prepared = await asyncio.to_thread(

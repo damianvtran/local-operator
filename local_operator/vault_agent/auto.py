@@ -1,0 +1,624 @@
+"""Vault without clicks: this device sets itself up, and opens two-person vaults.
+
+Contract: Vault session setup v1. Two calls, both signed by the device key and made
+with the signed-in person's own Radient session:
+
+* :func:`ensure_device` adds this device to the person's Team. It runs in the
+  background after sign-in and at start. It never prompts, opens nothing, and says
+  nothing: on an older server, while signed out or without a Team it does nothing.
+* :func:`open_pair` gets a one-hour grant for the vault two people share, and returns
+  it to the caller. A grant is never written to disk.
+
+NEVER A SECOND DEVICE. The key is stored before the first request, so a lost answer or
+a crash repeats the same key, and the Authority answers a repeated key with the same
+device.
+
+NEVER UNDO A REMOVAL. A person who revoked, stopped or disconnected this device must not
+find it back after a restart. A revoke is remembered per Team and key. Any other trace
+of an earlier device without its key, or a record that can't be read, also means "do
+nothing": only ``lop vault enroll`` brings a removed device back. This keeps an honest
+app from undoing a revoke; the server's own revoke is the security control.
+
+The ``pair_open`` answer is NOT signed. Everything it says is checked against what this
+device asked for, and the share or resolve that follows is still held to the
+Authority-signed challenge.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from . import eligibility, keys, trust, wire
+from .client import VaultClient
+from .resolve import (
+    LOCAL_STOPPED,
+    NATIVE_APPROVAL_GUIDANCE,
+    NATIVE_EPOCH_GUIDANCE,
+    NATIVE_KEY_UNREADABLE,
+    NATIVE_NOT_CONNECTED,
+    VaultAgentRefusal,
+    _code,
+    _format_unix_rfc3339,
+    default_client_factory,
+    is_ambiguous_transport_error,
+    refusal_for,
+)
+
+if TYPE_CHECKING:
+    from local_operator.hub_org.eligibility import TeamRead
+
+logger = logging.getLogger(__name__)
+
+STATE_NAME = "auto_setup.json"
+LOCK_NAME = ".auto_setup.lock"
+_SETUP_LOCK = threading.Lock()
+
+#: Wait after a failed background setup: 5 minutes, doubling to 6 hours. An older server
+#: (404) goes straight to the longest wait.
+_RETRY_SECONDS = 5 * 60
+_RETRY_MAX_SECONDS = 6 * 3600
+
+#: The contract's limits for a two-person vault: a one-hour grant and seven-day items.
+PAIR_GRANT_SECONDS = 3600
+PAIR_ITEM_TTL_SECONDS = 7 * 24 * 3600
+#: The server allows this much clock difference on every signed request.
+_CLOCK_SKEW_SECONDS = 60
+
+_REVOKED_CODES = frozenset({"device_revoked", "endpoint_revoked"})
+
+REMOVED = (
+    "This computer's Vault access was removed, so it won't set itself up again. If the user "
+    "wants it back, ask them to run `lop vault enroll`."
+)
+PAIR_UNSUPPORTED = (
+    "Nothing was sent: Radient can't open a vault for two people yet. If this tool offers "
+    "op='transfer', use that for the same request. If the user already shares a vault with that "
+    "person, pass its vault_id. Otherwise tell them to try again after Radient updates."
+)
+_PROTOCOL = (
+    "Radient Vault's answer didn't match what this computer asked for, so it stopped. Ask the "
+    "user to update Local Operator (`lop update`), then try again."
+)
+
+
+@dataclass(frozen=True)
+class Person:
+    """The signed-in person: their client, and the account the device is signed up to."""
+
+    client: VaultClient = field(repr=False)
+    account_id: str
+    #: Raises when the sign-in this came from has since changed.
+    require_current: Callable[[], None] = field(default=lambda: None, repr=False)
+
+
+def signed_in_person(config_dir: Path, read: TeamRead | None = None) -> Person | None:
+    if read is not None:
+        client, account = read.client(), read.login.account
+        return Person(VaultClient.for_person(client), account, read.require_current)
+    from local_operator.hub_org.eligibility import person_client
+
+    resolved = person_client(config_dir)
+    if resolved is None or not resolved[1]:
+        return None
+    return Person(VaultClient.for_person(resolved[0]), resolved[1])
+
+
+# -- what this computer remembers ------------------------------------------------
+
+
+def _read_teams(config_dir: Path) -> dict[str, dict[str, Any]]:
+    path = eligibility.vault_dir(config_dir) / STATE_NAME
+    if not os.path.lexists(path):
+        return {}
+    teams = (eligibility._read_json(path) or {}).get("teams")
+    if not isinstance(teams, dict) or not all(isinstance(row, dict) for row in teams.values()):
+        # It may have recorded a revoke, so it is not the same as having no record.
+        raise OSError("Unreadable Vault setup record")
+    return teams
+
+
+def _remember(config_dir: Path, tenant: str, **changes: Any) -> None:
+    from .trust import _file_lock
+
+    # Its own short lock: a revoke is recorded from paths that don't hold the setup lock.
+    with _file_lock(eligibility.vault_dir(config_dir) / f"{LOCK_NAME}.state"):
+        teams = _read_teams(config_dir)
+        teams[tenant] = {**teams.get(tenant, {}), **changes}
+        eligibility._write_json(eligibility.vault_dir(config_dir) / STATE_NAME, {"teams": teams})
+
+
+def remember_revoked(config_dir: Path, tenant: str, fingerprint: str) -> None:
+    """Never set this Team's device up again by itself."""
+    _remember(config_dir, tenant, revoked=True, fingerprint=fingerprint)
+
+
+def _setup_key_name(tenant: str, account: str) -> str:
+    # Kept under this name until the device has its id, so every retry uses one key.
+    return "setup_" + hashlib.sha256(wire.s(tenant) + wire.s(account)).hexdigest()[:32]
+
+
+# -- setting this device up ------------------------------------------------------
+
+
+def ensure_device(
+    config_dir: Path,
+    *,
+    force: bool = False,
+    read: TeamRead | None = None,
+    person_factory: Callable[[Path, TeamRead | None], Person | None] = signed_in_person,
+    clock: Callable[[], float] = time.time,
+    trust_anchor: trust.TrustAnchor | None = None,
+) -> bool:
+    """Set this device up if it never was. Never raises, prompts or reports.
+
+    ``force`` (a fresh sign-in) skips the wait after a failure, never a removal.
+    Returns whether a device was added, for the caller that refreshes the gate.
+    """
+
+    config_dir = Path(config_dir)
+    try:
+        if _team_to_set_up(config_dir) is None:
+            return False  # The usual answer, without a lock or a network call.
+        with _SETUP_LOCK, trust._file_lock(eligibility.vault_dir(config_dir) / LOCK_NAME):
+            # Asked again: another process may have finished while this one waited.
+            found = _team_to_set_up(config_dir)
+            if found is None:
+                return False
+            tenant, account = found
+            row = _read_teams(config_dir).get(tenant, {})
+            if not force and clock() < float(row.get("retry_at") or 0):
+                return False
+            person = person_factory(config_dir, read)
+            if person is None or person.account_id != account:
+                return False
+            return _set_up(config_dir, tenant, person, row, clock, trust_anchor)
+    except Exception as exc:  # noqa: BLE001 - background work never fails its caller
+        # The type only: an upstream message is not ours to write to the log.
+        logger.debug("vault device setup skipped (%s)", type(exc).__name__)
+        return False
+
+
+def _team_to_set_up(config_dir: Path) -> tuple[str, str] | None:
+    """``(team, account)`` that still needs a device here, from local facts only."""
+
+    from local_operator.hub_org.eligibility import eligible_orgs
+
+    owner = eligibility._owner(config_dir)
+    if owner is None or owner.tenant_id not in {o.tenant_id for o in eligible_orgs(config_dir)}:
+        return None
+    if eligibility.is_locally_stopped(config_dir):
+        return None
+    # Raises when unreadable: an unknown state is not an empty one.
+    hwm, enrollment, _ = eligibility._read_enrollment_state(config_dir)
+    if enrollment is not None or eligibility._legacy_enrollment_present(config_dir):
+        return None  # Set up already, by hand or by this module.
+    if _read_teams(config_dir).get(owner.tenant_id, {}).get("revoked"):
+        return None
+    with eligibility._grant_lock(config_dir):
+        lifecycle = eligibility._read_device_revision(config_dir)
+    if hwm.endpoint_row_revs or lifecycle:
+        # There was a device here, or someone stopped or disconnected it. Only our own
+        # unfinished setup still holds its key; a disconnect erases every key.
+        name = _setup_key_name(owner.tenant_id, owner.account_id)
+        if keys.load_seed(name, config_dir) is None:
+            return None
+    return owner.tenant_id, owner.account_id
+
+
+def _set_up(
+    config_dir: Path,
+    tenant: str,
+    person: Person,
+    row: Mapping[str, Any],
+    clock: Callable[[], float],
+    anchor: trust.TrustAnchor | None,
+) -> bool:
+    from .enroll import sanitize_device_label
+
+    with eligibility._grant_lock(config_dir):
+        lifecycle = eligibility._read_device_revision(config_dir)
+    name = _setup_key_name(tenant, person.account_id)
+    seed, _ = keys.load_or_create_seed(name, config_dir)
+    label = sanitize_device_label(None)
+    try:
+        receipt = _enrol(config_dir, tenant, person, seed, label, clock, anchor)
+        if receipt.state != "active":
+            raise VaultAgentRefusal(f"device_{receipt.state}", "The device is not active.")
+    except Exception as exc:
+        status, code, _ = _code(exc)
+        if code in _REVOKED_CODES:
+            remember_revoked(config_dir, tenant, keys.fingerprint_for_seed(seed))
+        else:
+            failures = min(int(row.get("failures") or 0), 16)
+            wait = min(_RETRY_SECONDS * 2**failures, _RETRY_MAX_SECONDS)
+            if status == 404:
+                wait = _RETRY_MAX_SECONDS
+            _remember(config_dir, tenant, failures=failures + 1, retry_at=clock() + wait)
+        raise
+    _publish(config_dir, receipt, seed, label, lifecycle, person)
+    keys.delete_seed(name, config_dir)
+    _remember(config_dir, tenant, failures=0, retry_at=0)
+    return True
+
+
+def _enrol(
+    config_dir: Path,
+    tenant: str,
+    person: Person,
+    seed: bytes,
+    label: str,
+    clock: Callable[[], float],
+    trust_anchor: trust.TrustAnchor | None,
+) -> trust.VerifiedEndpointReceipt:
+    """One ``device_enrol`` call and its Authority-signed receipt."""
+
+    pk32 = keys.public_key_from_seed(seed)
+    ts = int(clock())
+    message = wire.device_enrol_sig_message(
+        tenant=tenant, account_id=person.account_id, pk32=pk32, label=label, ts_unix=ts
+    )
+    body = person.client.agent_device_enrol(
+        {
+            "tenant_id": tenant,
+            "pk": wire.b64url(pk32),
+            "label": label,
+            "ts": ts,
+            "sig": keys.sign_proof(seed, message),
+        }
+    )
+    raw = body.get("receipt")
+    if not isinstance(raw, Mapping):
+        raise VaultAgentRefusal("protocol_error", _PROTOCOL)
+    anchor = trust_anchor if trust_anchor is not None else trust.TrustAnchor.default()
+    # Not persisted here: pinning this device to Gen 2 before it has a Gen 2 identity
+    # would close access it may still have.
+    bootstrap = anchor.verify_bootstrap(
+        person.client.agent_bootstrap(),
+        config_dir=config_dir,
+        now=clock(),
+        required_purposes=("intake-receipt",),
+        persist_hwm=False,
+    )
+    receipt = anchor.verify_endpoint_receipt(
+        raw,
+        bootstrap=bootstrap,
+        expected_pk32=pk32,
+        expected_tenant=tenant,
+        now=clock(),
+        session_setup=True,
+    )
+    if receipt.generation != eligibility._NATIVE_ENROLLMENT_GENERATION:
+        raise VaultAgentRefusal("protocol_error", _PROTOCOL)
+    return receipt
+
+
+def _publish(
+    config_dir: Path,
+    receipt: trust.VerifiedEndpointReceipt,
+    seed: bytes,
+    label: str,
+    lifecycle: int,
+    person: Person,
+) -> None:
+    """Store the verified device, unless it was stopped or disconnected meanwhile."""
+
+    # Disconnect holds this same lock for its whole sweep, so it can't be overtaken.
+    with eligibility._signer_lifecycle_lock(config_dir):
+        with eligibility._grant_lock(config_dir):
+            current = eligibility._read_device_revision(config_dir)
+        if current != lifecycle or eligibility.is_locally_stopped(config_dir):
+            raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
+        person.require_current()
+        held = keys.load_seed(receipt.eid, config_dir)
+        if held is None:
+            keys.store_seed(receipt.eid, seed, config_dir)
+        elif held != seed:
+            raise VaultAgentRefusal("key_unreadable", NATIVE_KEY_UNREADABLE)
+        trust.check_and_advance_hwm(
+            config_dir,
+            krl_epoch=receipt.krl_epoch,
+            floor_serial=receipt.floor_serial,
+            generation=receipt.generation,
+            eid=receipt.eid,
+            row_rev=receipt.row_rev,
+            ae=receipt.ae,
+        )
+        eligibility.write_enrollment(
+            config_dir,
+            eligibility.Enrollment(
+                eid=receipt.eid,
+                tenant_id=receipt.tenant,
+                ae=receipt.ae,
+                row_rev=receipt.row_rev,
+                tm_inc=receipt.tm_inc,
+                generation=receipt.generation,
+                key_fingerprint=wire.key_fingerprint(receipt.pk32),
+                state=receipt.state,
+                label=label,
+                claimed_bridge_hint=eligibility.read_claimed_bridge_hint(config_dir),
+                authority_time=receipt.authority_time,
+                krl_epoch=receipt.krl_epoch,
+                floor_serial=receipt.floor_serial,
+            ),
+        )
+    eligibility.clear_eligibility(config_dir)
+
+
+def _bring_up_to_date(
+    config_dir: Path,
+    gate: eligibility.Gate,
+    seed: bytes,
+    person_factory: Callable[[Path, TeamRead | None], Person | None],
+    clock: Callable[[], float],
+    trust_anchor: trust.TrustAnchor | None,
+) -> eligibility.Gate:
+    """After ``device_stale``: the same key again, for a person re-admitted to the Team.
+
+    The Authority answers ``device_stale`` only for a live device whose signature it has
+    verified, so this can't bring back a revoked one.
+    """
+
+    person = person_factory(config_dir, None)
+    if person is None:
+        raise VaultAgentRefusal("identity_required", SIGNED_OUT)
+    enrollment = eligibility.read_enrollment(config_dir)
+    if enrollment is None or enrollment.eid != gate.endpoint_id:
+        raise VaultAgentRefusal("trust_endpoint_epoch_mismatch", NATIVE_EPOCH_GUIDANCE)
+    with eligibility._grant_lock(config_dir):
+        lifecycle = eligibility._read_device_revision(config_dir)
+    receipt = _enrol(
+        config_dir, gate.tenant_id, person, seed, enrollment.label, clock, trust_anchor
+    )
+    if receipt.eid != gate.endpoint_id or receipt.state != "active":
+        raise VaultAgentRefusal("trust_endpoint_epoch_mismatch", NATIVE_EPOCH_GUIDANCE)
+    _publish(config_dir, receipt, seed, enrollment.label, lifecycle, person)
+    eligibility.refresh(config_dir, boundary="vault-setup", force=True)
+    return replace(gate, ae=receipt.ae, row_rev=receipt.row_rev, tm_inc=receipt.tm_inc)
+
+
+# -- opening a two-person vault ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OpenPair:
+    """A two-person vault this device may use for an hour. Lives in memory only."""
+
+    gate: eligibility.Gate
+    grant: eligibility.Grant
+    peer_has_device: bool
+
+    @property
+    def vault_id(self) -> str:
+        return self.grant.vault_ids[0]
+
+
+SIGNED_OUT = (
+    "The user is not signed in to Radient on this computer. Ask them to run `lop login radient`, "
+    "then try again."
+)
+
+
+def open_pair(
+    config_dir: Path,
+    gate: eligibility.Gate,
+    *,
+    peer_account_id: str = "",
+    vault_id: str = "",
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+    person_factory: Callable[[Path, TeamRead | None], Person | None] = signed_in_person,
+    clock: Callable[[], float] = time.time,
+    trust_anchor: trust.TrustAnchor | None = None,
+) -> OpenPair:
+    """Open the vault this person shares with one teammate, for an hour.
+
+    To send, pass ``peer_account_id``; the server finds or creates the vault. The caller
+    must already hold the person's own verified request for that teammate. To receive,
+    pass ``vault_id``; nothing is ever created.
+    """
+
+    if bool(peer_account_id) == bool(vault_id):
+        raise ValueError("open_pair takes a teammate or a vault, not both")
+    config_dir = Path(config_dir)
+    if eligibility.is_locally_stopped(config_dir):
+        raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
+    if not gate.is_gen2:
+        raise VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED)
+    if vault_id and not eligibility._NATIVE_VAULT_ID.fullmatch(vault_id):
+        raise VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
+    try:
+        seed = keys.load_seed(gate.endpoint_id, config_dir)
+    except Exception:  # noqa: BLE001 - a damaged key or store
+        seed = None
+    if seed is None or keys.fingerprint_for_seed(seed) != gate.key_fingerprint:
+        raise VaultAgentRefusal("key_unreadable", NATIVE_KEY_UNREADABLE)
+    try:
+        client = client_factory(config_dir)
+    except Exception:  # noqa: BLE001 - an unreadable sign-in reads as signed out
+        client = None
+    if client is None:
+        raise VaultAgentRefusal("identity_required", SIGNED_OUT)
+
+    sending = bool(peer_account_id)
+    for last in (False, True):
+        # Single use, so a repeat always takes a new one.
+        grant_id = f"vdl_{os.urandom(16).hex()}"
+        ts = int(clock())
+        fields: dict[str, Any] = {
+            "eid": gate.endpoint_id,
+            "grant_id": grant_id,
+            "peer_account_id": peer_account_id,
+            "vault_id": vault_id,
+            "write": sending,
+        }
+        message = wire.pair_open_sig_message(tenant=gate.tenant_id, ts_unix=ts, **fields)
+        payload = {
+            "tenant_id": gate.tenant_id,
+            **fields,
+            "ts": ts,
+            "sig": keys.sign_proof(seed, message),
+        }
+        try:
+            body = client.agent_pair_open(payload)
+        except Exception as exc:  # noqa: BLE001 - classified; no upstream text is repeated
+            code = _code(exc)[1]
+            if not last and code == "device_stale":
+                try:
+                    gate = _bring_up_to_date(
+                        config_dir, gate, seed, person_factory, clock, trust_anchor
+                    )
+                except trust.TrustError as stale:
+                    raise VaultAgentRefusal(stale.code, str(stale)) from None
+                except VaultAgentRefusal:
+                    raise
+                except Exception as stale:  # noqa: BLE001 - classified like the call itself
+                    raise _refusal(config_dir, gate, stale, sending) from None
+                continue
+            if not last and (code == "op_conflict" or is_ambiguous_transport_error(exc)):
+                continue  # At worst an unused one-hour grant is left behind.
+            raise _refusal(config_dir, gate, exc, sending) from None
+        return _checked(body, gate, grant_id, vault_id, sending, clock())
+    raise AssertionError("unreachable")
+
+
+def _checked(
+    body: Mapping[str, Any],
+    gate: eligibility.Gate,
+    grant_id: str,
+    asked_vault: str,
+    sending: bool,
+    now: float,
+) -> OpenPair:
+    """Refuse an answer that is not exactly the grant this device asked for.
+
+    Nothing here is signed. Without these checks a confused or hostile relay could swap
+    in another grant or vault, and the credential would go there.
+    """
+
+    vault, row, ready = body.get("vault_id"), body.get("grant"), body.get("peer_has_device")
+    if not isinstance(row, Mapping) or type(ready) is not bool:
+        raise VaultAgentRefusal("protocol_error", _PROTOCOL)
+    expires, cap = row.get("expires_at"), row.get("max_ttl")
+    if (
+        not isinstance(vault, str)
+        or not eligibility._NATIVE_VAULT_ID.fullmatch(vault)
+        or (asked_vault and vault != asked_vault)
+        or row.get("vaults") != [vault]
+        or row.get("id") != grant_id
+        or row.get("eid") != gate.endpoint_id
+        or row.get("fingerprint") != gate.key_fingerprint
+        or row.get("write") is not sending
+        or type(expires) is not int
+        or not now < expires <= now + PAIR_GRANT_SECONDS + _CLOCK_SKEW_SECONDS
+        or type(cap) is not int
+        or not (eligibility.MIN_ITEM_TTL_SECONDS <= cap <= PAIR_ITEM_TTL_SECONDS)
+    ):
+        raise VaultAgentRefusal("protocol_error", _PROTOCOL)
+    if (row.get("ae"), row.get("tm_inc")) != (gate.ae, gate.tm_inc):
+        raise VaultAgentRefusal("trust_endpoint_epoch_mismatch", NATIVE_EPOCH_GUIDANCE)
+    return OpenPair(
+        gate=gate,
+        grant=eligibility.Grant(
+            delegation_id=grant_id,
+            expires_at=_format_unix_rfc3339(expires) or "",
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            key_fingerprint=gate.key_fingerprint,
+            vault_ids=(vault,),
+            write=sending,
+            max_share_ttl_seconds=cap if sending else 0,
+            ae=gate.ae,
+            tm_inc=gate.tm_inc,
+            generation=gate.generation,
+        ),
+        peer_has_device=ready,
+    )
+
+
+#: ``(sending, receiving)`` in plain words, each with the next step.
+_REFUSALS: dict[str, tuple[str, str]] = {
+    "team_not_ready": (
+        "Vault is still being set up for the user or this teammate. Nothing was sent. Try again "
+        "in a few minutes.",
+        "Vault is still being set up for the user's Team. Try again in a few minutes.",
+    ),
+    "peer_not_in_team": (
+        "That person isn't an active member of the user's Team, so nothing was sent. Ask a Team "
+        "owner to add them, then try again.",
+        "The person who sent this is no longer in the user's Team. Ask them to send it again "
+        "after a Team owner adds them back.",
+    ),
+    "peer_identity_unsupported": (
+        "Vault needs both people to sign in to Radient with Google or Microsoft, and one of them "
+        "doesn't. Nothing was sent. Ask them to link a Google or Microsoft account in Radient, "
+        "then try again.",
+        "Vault needs both people to sign in to Radient with Google or Microsoft, and one of them "
+        "doesn't. Ask them to link one, then try again.",
+    ),
+    "pair_unavailable": (
+        "The vault between these two people can't be used: it may be frozen. Nothing was sent. "
+        "Ask a Team owner to check Vaults in Radient Console.",
+        "This item isn't in a vault made for a direct send, or that vault changed. Ask the "
+        "sender to send it again. If it is in a shared vault: " + NATIVE_APPROVAL_GUIDANCE,
+    ),
+    "vault_no_access": (
+        "The user's Team can't use Vault now, so nothing was sent. Ask a Team owner to check the "
+        "Team plan and that Vault is on.",
+        "The user's Team can't use Vault now. Ask a Team owner to check the Team plan and that "
+        "Vault is on.",
+    ),
+    "rate_limited": (
+        "Too many Vault sends in a short time. Nothing was sent. Wait an hour, then try again.",
+        "Too many Vault requests in a short time. Wait an hour, then try again.",
+    ),
+}
+_TEMPORARY = (
+    "Radient Vault didn't answer. Nothing was sent. Try again in a few minutes.",
+    "Radient Vault didn't answer. Try again in a few minutes.",
+)
+
+
+def _refusal(
+    config_dir: Path, gate: eligibility.Gate, exc: BaseException, sending: bool
+) -> VaultAgentRefusal:
+    status, code, _ = _code(exc)
+    if code in _REVOKED_CODES:
+        # Remember it even though the answer is unsigned: at worst this computer waits
+        # for its owner. The device record itself is left alone.
+        try:
+            remember_revoked(config_dir, gate.tenant_id, gate.key_fingerprint)
+        except OSError:
+            logger.debug("vault: revoke not recorded")
+        return VaultAgentRefusal("device_revoked", REMOVED)
+    if code in _REFUSALS:
+        return VaultAgentRefusal(code, _REFUSALS[code][0 if sending else 1])
+    if status in (404, 405):  # A server without this contract, or with it switched off.
+        if sending:
+            return VaultAgentRefusal("pair_unsupported", PAIR_UNSUPPORTED)
+        return VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
+    if status is None or status >= 500 or code in ("op_conflict", "outcome_unknown"):
+        return VaultAgentRefusal("unavailable", _TEMPORARY[0 if sending else 1])
+    # Sign-in, Team MFA, a paused device and the clock already have a clear next step.
+    known = refusal_for(config_dir, exc, operation="share" if sending else "resolve", native=True)
+    if known.code in ("identity_required", "proof_invalid", "endpoint_paused") or (
+        known.code.startswith("org_mfa_")
+    ):
+        return known
+    return VaultAgentRefusal(known.code, _TEMPORARY[0 if sending else 1])
+
+
+__all__ = [
+    "OpenPair",
+    "Person",
+    "ensure_device",
+    "open_pair",
+    "remember_revoked",
+    "signed_in_person",
+]

@@ -28,6 +28,13 @@ card. Gen 1 has no such proof, so it always gets the card.
 
 RESIDUAL: someone the vault's owner adds during or after the share can read the
 item, as they could any item already there.
+
+SENDING TO A PERSON, WITH NO VAULT NAMED (``request_for_person``, ``send_to_person``).
+Nobody picks or approves a vault here, so the operator's verified message is the only
+approval there is. It is checked BEFORE the first call that could create a vault or a
+grant, and there is no card to fall back to: anything unproven refuses and says what to
+ask in chat. The order above still holds, and the vault must also be one nobody was ever
+added to (ledger 1 in the Authority-signed challenge).
 """
 
 from __future__ import annotations
@@ -35,25 +42,34 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from local_operator.harness.owner_turn import OwnerTurnWitness, TransferSnapshot
+from local_operator.harness.owner_turn import (
+    OwnerTurnWitness,
+    TransferSnapshot,
+    transfer_command,
+)
 from local_operator.harness.types import ToolContext
 from local_operator.paths import config_dir
 from local_operator.secrets.access import open_store
+from local_operator.secrets.errors import SecretNotFound
 from local_operator.secrets.store import SecretRevision, is_reserved_secret_name
 from local_operator.team_bridge.host import admission_refusal, outbound_tool_fence
 
-from . import resolve
+from . import auto, resolve
 from .client import VaultClient
+from .resolve import VaultAgentRefusal
 from .share import (
     ChallengeRefused,
     PreparedShare,
     ShareChallenge,
     SharedItem,
+    ShareDraft,
+    bind_share,
     open_share,
 )
 from .transfer import _labels, _Outbox, _recipient, owner_request_plausible
@@ -88,6 +104,8 @@ class OwnerRequest:
     """A verified request for this credential and person. Not yet a verdict on the vault."""
 
     recipient: str
+    #: The recipient's account id, from the directory the request was checked against.
+    account: str
     #: Account ids of the operator and the recipient: the only allowed readers.
     allowed: frozenset[str]
     #: ``{account id: label}`` from the directory. For the card, never for a decision.
@@ -172,8 +190,12 @@ async def owner_request(
         return None
 
 
+class _DirectoryUnavailable(Exception):
+    """The Team's member list could not be read whole, so no name in it is certain."""
+
+
 async def _verify(
-    context: ToolContext, prepared: PreparedShare, recipient: str
+    context: ToolContext, prepared: ShareDraft, recipient: str
 ) -> OwnerRequest | None:
     name = prepared.source_secret
     selectors = {"name": name, "recipient": recipient}
@@ -192,7 +214,10 @@ async def _verify(
     # be the one whose vault receives the credential.
     require(owner.tenant_id == prepared.gate.tenant_id)
 
-    members = await _directory(runtime.client, owner)
+    try:
+        members = await _directory(runtime.client, owner)
+    except Exception as exc:  # noqa: BLE001 - the type is all a caller may learn
+        raise _DirectoryUnavailable from exc
     sender = SimpleNamespace(team=owner.tenant_id, account=owner.account_id, bep=owner.endpoint_id)
     account, _ = _recipient(members, cast(Party, sender), recipient)
 
@@ -215,6 +240,8 @@ async def _verify(
     require(revision.kind == "string")
     command = f"send {name} to {recipient}'s agent"
     witness = ask(command, snapshot)
+    if not (isinstance(witness, OwnerTurnWitness) and witness.ok):
+        return None
 
     def check() -> None:
         require(
@@ -243,6 +270,7 @@ async def _verify(
     check()
     return OwnerRequest(
         recipient=recipient,
+        account=account,
         allowed=frozenset((owner.account_id, account)),
         labels={
             row["account_id"]: row["display_label"]
@@ -255,10 +283,171 @@ async def _verify(
     )
 
 
+async def request_for_person(
+    context: ToolContext | None, draft: ShareDraft, recipient: str
+) -> OwnerRequest:
+    """The operator's own request for this send, or a refusal that says what to ask.
+
+    A turn started by a peer, Team Bridge, a wake, a monitor or a subagent ends here,
+    whatever its text says: ``_verify`` asks the session who typed, not the model.
+    """
+    name = draft.source_secret
+    if draft.source_username_secret is not None:
+        raise VaultAgentRefusal(
+            "one_credential",
+            "One request sends one credential, so nothing was sent. Pass a username that isn't "
+            "secret as `username`, or ask the user to request the second credential separately.",
+        )
+    command = f"send {name} to {recipient}'s agent"
+    if transfer_command(command) != ("transfer", name, recipient):
+        # No reply could match these, so asking for one would only go in circles.
+        raise VaultAgentRefusal(
+            "name_not_supported",
+            "Nothing was sent. The credential's name must be letters, digits and underscores, and "
+            "the teammate's display name only words. Ask the user to store the credential under "
+            "such a name, or to use a vault they already share with that person (pass vault_id).",
+        )
+    ask = VaultAgentRefusal(
+        "ask_the_user",
+        "Nothing was sent: the user's latest message has to name both the credential and the "
+        f'person. Ask them in chat to reply: "{command}". Then call this again.',
+    )
+    runtime = context.bridge_runtime if context is not None else None
+    if context is None or runtime is None:
+        raise VaultAgentRefusal(
+            "bridge_off",
+            "Nothing was sent: Team Bridge is off in this session. Ask the user to turn it on in "
+            "Local Operator's Team Bridge settings, then to ask again in a new session.",
+        )
+    if not callable(getattr(context.variables, "register_redaction", None)):
+        raise ask
+    if runtime.owner is None or runtime.owner.tenant_id != draft.gate.tenant_id:
+        raise VaultAgentRefusal(
+            "wrong_team",
+            "Nothing was sent: this computer's Vault device belongs to a different Team than Team "
+            "Bridge. Ask the user to run `lop vault enroll` for the Team they use now.",
+        )
+    try:
+        request = await _verify(context, draft, recipient)
+    except SecretNotFound:
+        raise VaultAgentRefusal(
+            "secret_not_found",
+            f"Nothing was sent: no stored credential is named {name}. Check op='list', then ask "
+            "the user which one they mean. One held for this session only has to be stored first: "
+            f"they can run `lop secret set {name}` in a terminal.",
+        ) from None
+    except _DirectoryUnavailable:
+        raise VaultAgentRefusal(
+            "directory_unavailable",
+            "Nothing was sent: the Team's member list couldn't be read. Try again in a minute.",
+        ) from None
+    except TransferError as exc:
+        if str(exc) == "recipient_unavailable":
+            raise VaultAgentRefusal(
+                "recipient_unavailable",
+                f"Nothing was sent: no one teammate named exactly {recipient} can receive it. "
+                "Check the name with `bridge` `directory`. If it is right, ask them to turn on "
+                "Team Bridge in Local Operator, then try again.",
+            ) from None
+        raise VaultAgentRefusal(
+            "bridge_unavailable",
+            "Nothing was sent: Team Bridge can't act for the user in this session now. Ask them "
+            "to check Team Bridge is on and signed in, then to ask again in a new session.",
+        ) from None
+    except Exception as exc:  # noqa: BLE001 - closed copy; the type only
+        logger.debug("vault_share: request not verified (%s)", type(exc).__name__)
+        raise VaultAgentRefusal(
+            "not_checked",
+            "Nothing was sent: the user's request couldn't be checked on this computer. Try "
+            "again in a minute.",
+        ) from None
+    if request is None:
+        raise ask
+    return request
+
+
+#: Refusals of a grant this call opened itself. Their usual advice is about approving a
+#: vault in Console, which is not how this vault works.
+_CHANGED_CODES = frozenset(
+    {"delegation_required", "challenge_expired", "not_found", "vault_not_found", "no_access"}
+)
+_UNCERTAIN_CODES = frozenset(
+    {
+        "outcome_unknown",
+        "possibly_released",
+        "already_committed",
+        "op_aborted",
+        "op_not_recorded",
+    }
+)
+
+
+async def send_to_person(
+    request: OwnerRequest,
+    draft: ShareDraft,
+    ttl_seconds: int,
+    send: Callable[[ShareChallenge], SharedItem],
+) -> tuple[SharedItem, bool]:
+    """``(item, whether the recipient's device is ready)``, or a refusal.
+
+    Takes the verified ``OwnerRequest`` rather than an account id, so no caller can open
+    a vault for someone the operator did not name.
+    """
+    pair = await asyncio.to_thread(
+        partial(auto.open_pair, config_dir(), draft.gate, peer_account_id=request.account)
+    )
+    prepared = bind_share(
+        replace(draft, gate=pair.gate),
+        pair.grant,
+        vault_id=pair.vault_id,
+        ttl_seconds=min(ttl_seconds, pair.grant.max_share_ttl_seconds),
+    )
+    try:
+        outcome = await share_on_request(request, prepared, send, pair=True)
+    except VaultAgentRefusal as exc:
+        if exc.code in _UNCERTAIN_CODES:
+            raise VaultAgentRefusal(
+                exc.code,
+                "Radient Vault didn't confirm the upload, so there is nothing to pass on. If a "
+                "copy was stored, only these two people can open it, and it expires by itself. "
+                "Don't retry. Tell the user, and ask them to repeat the request if they still "
+                "want to send it.",
+            ) from None
+        if isinstance(exc, ChallengeRefused) or exc.code in _CHANGED_CODES:
+            raise VaultAgentRefusal(
+                exc.code,
+                "Nothing was sent: access to the vault changed while sending. Try once more. If "
+                "that fails too, tell the user it wasn't sent.",
+            ) from None
+        raise
+    if isinstance(outcome, SharedItem):
+        return outcome, pair.peer_has_device
+    if outcome.exact:
+        raise VaultAgentRefusal(
+            "request_used",
+            "Nothing was sent: that request was already used. If the user wants to send it again, "
+            "ask them to say so in a new message.",
+        )
+    if outcome.proven:
+        raise VaultAgentRefusal(
+            "readers_changed",
+            "Nothing was sent: the vault isn't open to exactly the user and "
+            f"{request.recipient}. Try once more. If that fails too, tell the user it wasn't "
+            "sent.",
+        )
+    raise VaultAgentRefusal(
+        "readers_unknown",
+        "Nothing was sent: Radient couldn't confirm who can open the vault. Try again in a few "
+        "minutes.",
+    )
+
+
 async def share_on_request(
     request: OwnerRequest,
     prepared: PreparedShare,
     send: Callable[[ShareChallenge], SharedItem],
+    *,
+    pair: bool = False,
 ) -> SharedItem | Audience:
     """Share with no card, or say what the card must tell the operator.
 
@@ -271,6 +460,10 @@ async def share_on_request(
     refused: ChallengeRefused | None = None
     for _ in range(2):
         challenge = await asyncio.to_thread(open_share, base, prepared)
+        if pair and challenge.verified.ledger != 1:
+            # Signed by the Authority: every member change moves it past 1, so this vault
+            # is not the untouched two-person one the unsigned answer said it was.
+            return Audience(request.recipient, recipient_can_read=False, proven=True)
         audience = await asyncio.to_thread(_audience, request, prepared, challenge.client)
         if not audience.exact or not request.spend():
             return audience
@@ -377,4 +570,12 @@ def _unproven(
         return Audience(request.recipient, reason=NOT_CHECKED)
 
 
-__all__ = ["Audience", "OwnerRequest", "owner_request", "share_on_request", "spend_for_card"]
+__all__ = [
+    "Audience",
+    "OwnerRequest",
+    "owner_request",
+    "request_for_person",
+    "send_to_person",
+    "share_on_request",
+    "spend_for_card",
+]

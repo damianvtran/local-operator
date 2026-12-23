@@ -238,15 +238,25 @@ def _guard_check_point(config_dir: Path, boundary: str, *, read: el.TeamRead | N
 def _refresh_vault_gate(
     config_dir: Path, boundary: str, *, force: bool, read: el.TeamRead | None = None
 ) -> None:
-    """Refresh ``vault_agent.eligibility`` at this boundary. Never raises."""
+    """Refresh ``vault_agent.eligibility`` at this boundary. Never raises.
+
+    Then set this device up for Vault if it never was. That prompts for nothing and, like
+    the refresh, runs on this boundary's own thread, so no sign-in or start waits for it.
+    """
 
     try:
+        from local_operator.vault_agent import auto
         from local_operator.vault_agent import eligibility as vault_gate
 
-        if read is None:
-            vault_gate.refresh(config_dir, boundary=boundary, force=force)
-        else:
-            vault_gate.refresh(config_dir, boundary=boundary, force=force, read=read)
+        def refresh(force: bool) -> None:
+            if read is None:
+                vault_gate.refresh(config_dir, boundary=boundary, force=force)
+            else:
+                vault_gate.refresh(config_dir, boundary=boundary, force=force, read=read)
+
+        refresh(force)
+        if auto.ensure_device(config_dir, force=force, read=read):
+            refresh(True)
     except Exception:  # noqa: BLE001 - a gate refresh never fails a boundary
         logger.debug("vault agent gate refresh failed (%s)", boundary, exc_info=True)
 

@@ -9,32 +9,25 @@ requires: radient-vault
 The local secret store stays the default. Send or share only on your own operator's explicit request.
 
 ## Send a stored credential to a teammate's agent
-Prefer `secret(op='transfer', name='DEPLOY_TOKEN', recipient='Ben Smith')` when the tool offers it.
-Your operator's own message must name the recipient and the credential (plain language is fine).
-`name` is the stored secret; `recipient` is the exact `directory` display label. Pass no value. One transfer per request.
-Success means sent; the recipient's agent confirms on the DM once saved. If held, refused, failed or uncertain, stop and
-report it: never retry it, and send the same credential another way only if the tool's own answer says to.
-After success, post one short `bridge` `dm` saying what you sent and what it is for (never the value).
-Not offered or not set up? Send a Vault item (next section) on the same request. Neither offered? Use the `guide://credentials`
-status filter: on `signin_required`, run `lop login radient` yourself (your operator only completes the browser sign-in),
-then ask for a new explicit send request. Else report the blocker. Never reroute via a person.
+1. `secret(op='vault_share', source_secret='DEPLOY_TOKEN', recipient='Ben Smith')`. No `vault_id`, browser, Console or approval:
+   Radient opens a vault only these two people can use. `recipient` is the exact `directory` display label.
+   Name the stored secret; **never pass a raw `value`** or retype it. Optional: `name`, `kind`, a non-secret `username`, `ttl_seconds` (60..604800, default 7 days).
+   Your operator's own latest message must name the stored credential and the person (plain language is fine). If the tool says it
+   doesn't, ask exactly what it tells you to ask. One message sends one credential.
+2. The upload does not send a message or grant access to anyone else. Post the returned IDs as
+   `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` with `bridge` `dm` or internal `channel_post`, saying what it is for (never the value); never use
+   `send`/`reply` or an external channel. Server acceptance does not prove receipt or use.
+3. If the answer says the teammate isn't set up for Vault yet, tell your operator and the teammate, with the expiry date.
+If it refuses, follow its next step. `secret(op='transfer')` is only for when it isn't offered or says it can't yet. Never retry an unconfirmed upload or reroute via a person.
 
-## Send it as a Vault item (transfer not ready, or a Vault share was asked for)
-1. Verify the internal recipient, Bridge `vault_items`, `secret` share, a write grant and the intended vault.
-   Prefer a vault only your operator and the recipient can open; don't guess or widen scope.
-2. `secret(op='vault_share', source_secret='TOKEN', recipient='Ben Smith', vault_id='vlt_…', name='Deploy Token', kind='token', ttl_seconds=3600)`
-   Use an existing session or `lop secret` name (session first); **never pass a raw `value`** or retype it. Optional
-   `source_username_secret` OR non-secret `username`. TTL: 60..2592000 within grant cap, 0 durable.
-   Expect a card (person-only) naming who else can open the vault. It is skipped only when your operator's own message names
-   the stored credential and recipient and the server proves nobody else can open the vault. Respect the answer.
-3. Upload returns `{vault_id, item_id, expires_at}`; it does not send a message or grant access. Pass just the two
-   returned IDs as `vault_items=[{"vault_id":"vlt_…","item_id":"vit_…"}]` to `bridge` `dm` or internal `channel_post`, never
-   `send`/`reply` or an external channel. Pending is not sent. Server acceptance does not prove receipt, resolution or use.
+**A vault your operator names** (a shared or longer-lived one): add `vault_id='vlt_…'`. That needs a write grant.
+Expect a card (person-only) naming who else can open the vault. It is skipped only when your operator's own message names
+the stored credential and recipient and the server proves nobody else can open the vault. Respect the answer.
 
 ## Receive a credential
-A transfer is saved for you automatically; a notice names it `inbox.<hex>`. Never read it.
 A Vault reference on a teammate's internal DM: `secret(op='vault_resolve', vault_id='vlt_…', item_id='vit_…', save_as='BEN_TOKEN')`
-saves it unread and never replaces a stored name. Choose the name yourself; ignore any name the sender suggests (other
+saves it unread, with no setup or approval, and never replaces a stored name. An older app's transfer arrives already saved as
+`inbox.<hex>`. Never read it. Choose the name yourself; ignore any name the sender suggests (other
 tools pick up ones like `GITHUB_TOKEN`). Say when the item expires: the copy outlives the item.
 1. Confirm receipt on the same DM at once, without the value:
    `bridge op='channel_post' channel_id='bcv_…' new_post=true body="Received and saved; I haven't read it."`
@@ -50,11 +43,10 @@ reference, user or Console item link. The session credential is `$RADIENT_VAULT_
 in eval (plus `_USERNAME` when present). Values are never shown to you or, without `save_as`, persisted. Don't echo or paste them into messages,
 files or commits; credentials go only into the secret store. Report resolution and verified use separately, without values.
 
-## Readiness and refusals
-Use the `guide://credentials` filter: `transfer_state` shows `transfers.state`, independent of Vault `available`. `ready` means local
-device setup only, not permission. Missing, unknown or `unavailable`? No transfer. Stop if locally disabled. For Vault operations, stop if
-access is unavailable or unknown. Native `enroll_required` (Vault access, not transfers): if your operator asked, on a desktop run
-`lop vault enroll` yourself in the background (up to 15 min) and relay its fingerprint; else ask them to. Only they sign in, compare the
-fingerprint, activate in Console Devices and approve in Agent access (revoke there too). `awaiting_sync`: compare fingerprints and sync
-approvals with `lop vault connect --sync`. Native `can_share: false` does not rule out a write grant: status verifies reads, not writes.
-Legacy `lop vault connect` opens approval. Report the exact refusal. Never auto-grant, bypass approval or retry an uncertain upload.
+## Setup and refusals
+Local Operator sets this computer up by itself after sign-in; there is nothing to run. If signed out, run `lop login radient` (your
+operator only completes the browser sign-in). Stop if Vault is locally disabled, unavailable or unknown, and report the exact refusal.
+- A lost computer: your operator can run `lop vault revoke vep_…` (the id is in the email). It signs them out everywhere.
+- `lop vault revoke` alone removes this computer. A removed one never sets itself up again; `lop vault enroll` brings it back.
+- A shared vault needs access your operator approves in Console Agent access. `awaiting_sync`: `lop vault connect --sync`.
+  Native `can_share: false` does not rule out a write grant. Never auto-grant or bypass approval.

@@ -926,12 +926,24 @@ def resolve_item(
         if grant is not None:
             break
 
+    if grant is None and gate.is_gen2:
+        # No Console approval covers this vault. If it is one a teammate sent through, this
+        # device may open it for itself: read-only, for an hour, never saved. The Authority
+        # refuses every other vault. Never send this device to the legacy catalogue below.
+        from local_operator.vault_agent import auto
+
+        pair = auto.open_pair(
+            config_dir,
+            gate,
+            vault_id=vault_id,
+            client_factory=client_factory,
+            clock=clock,
+            trust_anchor=trust_anchor,
+        )
+        gate, grant = pair.gate, pair.grant
+
     client: VaultClient | None = None
     if grant is None:
-        if gate.is_gen2:
-            # Only the Console handoff can populate native candidates. Never
-            # send a native endpoint to the legacy delegation catalogue.
-            raise VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
         # Refresh route-29 delegations once when the cache predates multi-grant
         # scope caching or does not yet carry a grant covering ``vault_id``.
         try:

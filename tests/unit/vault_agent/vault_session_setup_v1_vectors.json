@@ -1,0 +1,173 @@
+{
+  "schema": "radient-vault-session-setup-vectors/v1",
+  "note": "Synthetic. Written by vault-session-setup-v1-vectors.gen.py, independently of the Go encoder. Device key: RFC 8032 section 7.1 TEST 1. Authority receipt key: TEST 2.",
+  "tenant": "11111111-2222-4333-8444-555555555555",
+  "device_pk_b64u": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+  "device_pk_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "authority_pk_b64u": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+  "authority_pk_hex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+  "people": {
+    "alice": {
+      "account_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "google_sub": "100000000000000000001",
+      "account_digest": "1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2",
+      "principal": "09ac371a55203a8d1755ee0c48dda752f0d80b7628b9033a20c83637d009aa21"
+    },
+    "bob": {
+      "account_id": "bbbbbbbb-0000-4000-8000-000000000002",
+      "google_sub": "100000000000000000002",
+      "account_digest": "f9bd73a548ec1351df42aeb3644fcfcabd035185873bc510e983c8abffbd49d2",
+      "principal": "9a036cbd4f5eadf76379946f0dc8e8f07e625f421817f8f8c0efe49b3f5e3c1c"
+    }
+  },
+  "derived": {
+    "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+    "eid_other_tenant": "vep_0c1dd57bd962ae5eb82f16d9e5d889c1",
+    "other_tenant": "99999999-2222-4333-8444-555555555555",
+    "vault_ids": [
+      "vlt_2fd1a9f1dd47251e2fd594f5",
+      "vlt_289ce46bd7abcd0a37d2e25b",
+      "vlt_c0b80aa2a0cd0c1dd5b504c9",
+      "vlt_7de9d7d81f363ca86409aa1b"
+    ],
+    "vault_ids_other_tenant": [
+      "vlt_8f872eac60a2da9a2243e856",
+      "vlt_99ce089affb5f7b61c7b70c8",
+      "vlt_94269af39d59719280fac409",
+      "vlt_846472de64e15944d25c807a"
+    ]
+  },
+  "device_enrol": {
+    "name": "device_enrol",
+    "message_hex": "010000001d72616469656e742d7661756c742d6465766963652d656e726f6c2d7631010000002431313131313131312d323232322d343333332d383434342d353535353535353535353535010000002461616161616161612d303030302d343030302d383030302d3030303030303030303030310400000020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0100000011416c696365e2809973204d6163426f6f6b0200000000713fb300",
+    "sig_b64u": "pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ",
+    "http_body": {
+      "tenant_id": "11111111-2222-4333-8444-555555555555",
+      "pk": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "label": "Alice\u2019s MacBook",
+      "ts": 1900000000,
+      "sig": "pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ"
+    },
+    "frame": "{\"v\":2,\"m\":\"device_enrol\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\":1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}"
+  },
+  "pair_open": [
+    {
+      "name": "send",
+      "message_hex": "010000001a72616469656e742d7661756c742d706169722d6f70656e2d7631010000002431313131313131312d323232322d343333332d383434342d35353535353535353535353501000000247665705f6561373935323036653431306266613030346334653163343838363435626163010000002476646c5f6131613161316131613161316131613161316131613161316131613161316131010000002462626262626262622d303030302d343030302d383030302d303030303030303030303032010000000003010200000000713fb300",
+      "sig_b64u": "-CGkVP1c8Ef20KUZW1pZBg5of7BZpBJPg1ccG__fifT-gidlUqRKh273_DmblPnll9390bd53IGuoGxFDmsDDA",
+      "http_body": {
+        "tenant_id": "11111111-2222-4333-8444-555555555555",
+        "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+        "grant_id": "vdl_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "peer_account_id": "bbbbbbbb-0000-4000-8000-000000000002",
+        "vault_id": "",
+        "write": true,
+        "ts": 1900000000,
+        "sig": "-CGkVP1c8Ef20KUZW1pZBg5of7BZpBJPg1ccG__fifT-gidlUqRKh273_DmblPnll9390bd53IGuoGxFDmsDDA"
+      },
+      "frame": "{\"v\":2,\"m\":\"pair_open\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"grant_id\":\"vdl_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"peer_account_id\":\"bbbbbbbb-0000-4000-8000-000000000002\",\"vault_id\":\"\",\"write\":true,\"ts\":1900000000,\"sig\":\"-CGkVP1c8Ef20KUZW1pZBg5of7BZpBJPg1ccG__fifT-gidlUqRKh273_DmblPnll9390bd53IGuoGxFDmsDDA\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\",\"peer_digest\":\"f9bd73a548ec1351df42aeb3644fcfcabd035185873bc510e983c8abffbd49d2\",\"name_b64\":\"QWxpY2UgYW5kIEJvYg\"}}"
+    },
+    {
+      "name": "receive",
+      "message_hex": "010000001a72616469656e742d7661756c742d706169722d6f70656e2d7631010000002431313131313131312d323232322d343333332d383434342d35353535353535353535353501000000247665705f6561373935323036653431306266613030346334653163343838363435626163010000002476646c5f62326232623262326232623262326232623262326232623262326232623262320100000000010000001c766c745f32666431613966316464343732353165326664353934663503000200000000713fb300",
+      "sig_b64u": "zEBRruC4cxx7hQsnSnTcmf9u1j9Qa1giPl08M1NqE73KJVTMlAt-PqhY1aLjnCl3Gx0AFpaaQaADntd3ZSOBBw",
+      "http_body": {
+        "tenant_id": "11111111-2222-4333-8444-555555555555",
+        "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+        "grant_id": "vdl_b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "peer_account_id": "",
+        "vault_id": "vlt_2fd1a9f1dd47251e2fd594f5",
+        "write": false,
+        "ts": 1900000000,
+        "sig": "zEBRruC4cxx7hQsnSnTcmf9u1j9Qa1giPl08M1NqE73KJVTMlAt-PqhY1aLjnCl3Gx0AFpaaQaADntd3ZSOBBw"
+      },
+      "frame": "{\"v\":2,\"m\":\"pair_open\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"grant_id\":\"vdl_b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\"peer_account_id\":\"\",\"vault_id\":\"vlt_2fd1a9f1dd47251e2fd594f5\",\"write\":false,\"ts\":1900000000,\"sig\":\"zEBRruC4cxx7hQsnSnTcmf9u1j9Qa1giPl08M1NqE73KJVTMlAt-PqhY1aLjnCl3Gx0AFpaaQaADntd3ZSOBBw\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\",\"peer_digest\":\"f9bd73a548ec1351df42aeb3644fcfcabd035185873bc510e983c8abffbd49d2\",\"name_b64\":\"\"}}"
+    }
+  ],
+  "device_revoke": {
+    "http_body": {
+      "tenant_id": "11111111-2222-4333-8444-555555555555",
+      "eid": "vep_ea795206e410bfa004c4e1c488645bac"
+    },
+    "frame": "{\"v\":2,\"m\":\"device_revoke\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}",
+    "response": "{\"ok\":true,\"res\":{\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"state\":\"revoked\"}}"
+  },
+  "receipts": [
+    {
+      "name": "active",
+      "message_hex": "010000001f72616469656e742d7661756c742d6465766963652d726563656970742d7631010000002431313131313131312d323232322d343333332d383434342d35353535353535353535353501000000247665705f656137393532303665343130626661303034633465316334383836343562616301000000066163746976650200000000000000010200000000000000010200000000000000010400000020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0200000000000000020200000000000000010200000000000000010200000000713fb301010000000d696e74616b652d746573742d31",
+      "receipt": {
+        "tenant": "11111111-2222-4333-8444-555555555555",
+        "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+        "state": "active",
+        "ae": 1,
+        "row_rev": 1,
+        "tm_inc": 1,
+        "pk": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "generation": 2,
+        "floor_serial": 1,
+        "krl_epoch": 1,
+        "authority_time": 1900000001,
+        "kid": "intake-test-1",
+        "sig": "iyhkDF1q4C_4FmsPOsvCkOnrf42WY5ZH-RtcTbeMiFlgQa9zesxvoVOOunfCeVTKS-xQsomRuR1-9l3RDMbyBA"
+      }
+    },
+    {
+      "name": "paused",
+      "message_hex": "010000001f72616469656e742d7661756c742d6465766963652d726563656970742d7631010000002431313131313131312d323232322d343333332d383434342d35353535353535353535353501000000247665705f656137393532303665343130626661303034633465316334383836343562616301000000067061757365640200000000000000020200000000000000020200000000000000010400000020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0200000000000000020200000000000000010200000000000000010200000000713fb301010000000d696e74616b652d746573742d31",
+      "receipt": {
+        "tenant": "11111111-2222-4333-8444-555555555555",
+        "eid": "vep_ea795206e410bfa004c4e1c488645bac",
+        "state": "paused",
+        "ae": 2,
+        "row_rev": 2,
+        "tm_inc": 1,
+        "pk": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "generation": 2,
+        "floor_serial": 1,
+        "krl_epoch": 1,
+        "authority_time": 1900000001,
+        "kid": "intake-test-1",
+        "sig": "KqW4BBQUDETZmXh4WeBN_WjD0pFyGpHzdj_Vr9IDV411Cp_noufkbGO6Og8IzNXxDy7j09aUD3ddcToAPGy0DA"
+      }
+    }
+  ],
+  "responses": {
+    "device_enrol": "{\"ok\":true,\"res\":{\"receipt\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"state\":\"active\",\"ae\":1,\"row_rev\":1,\"tm_inc\":1,\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"generation\":2,\"floor_serial\":1,\"krl_epoch\":1,\"authority_time\":1900000001,\"kid\":\"intake-test-1\",\"sig\":\"iyhkDF1q4C_4FmsPOsvCkOnrf42WY5ZH-RtcTbeMiFlgQa9zesxvoVOOunfCeVTKS-xQsomRuR1-9l3RDMbyBA\"},\"created\":true}}",
+    "pair_open": "{\"ok\":true,\"res\":{\"vault_id\":\"vlt_2fd1a9f1dd47251e2fd594f5\",\"created\":true,\"peer_has_device\":false,\"grant\":{\"id\":\"vdl_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"ae\":1,\"tm_inc\":1,\"fingerprint\":\"18e1d0fe43fd1e7fed445079b2bb27d6a9bc8f575247baafe0be84d3fe3edf9f\",\"vaults\":[\"vlt_2fd1a9f1dd47251e2fd594f5\"],\"write\":true,\"max_ttl\":604800,\"expires_at\":1900003600}}}"
+  },
+  "must_reject_frames": [
+    {
+      "name": "console_handle",
+      "frame": "{\"v\":2,\"m\":\"device_enrol\",\"sh\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\":1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}"
+    },
+    {
+      "name": "padded_base64",
+      "frame": "{\"v\":2,\"m\":\"device_enrol\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo=\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\":1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}"
+    },
+    {
+      "name": "whitespace",
+      "frame": "{\"v\":2,\"m\":\"device_enrol\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\": 1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}"
+    },
+    {
+      "name": "missing_private_digest",
+      "frame": "{\"v\":2,\"m\":\"device_enrol\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\":1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\"}}"
+    },
+    {
+      "name": "uppercase_digest",
+      "frame": "{\"v\":2,\"m\":\"device_enrol\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"pk\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"label\":\"QWxpY2XigJlzIE1hY0Jvb2s\",\"ts\":1900000000,\"sig\":\"pqztXHKKsXB7yoFaAT9a2FXZYBaCzlVHuU0vnHa40vcF49TU1Zk3NT1Iz3P27XbBMQRRp8Lsl5GVgsGrSFmSDQ\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"account_digest\":\"1E8ADAC69A6C273E4860C097139E565AFB18F5CA7842A93697EA21650DD218E2\"}}"
+    },
+    {
+      "name": "write_as_number",
+      "frame": "{\"v\":2,\"m\":\"pair_open\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"grant_id\":\"vdl_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"peer_account_id\":\"bbbbbbbb-0000-4000-8000-000000000002\",\"vault_id\":\"\",\"write\":1,\"ts\":1900000000,\"sig\":\"-CGkVP1c8Ef20KUZW1pZBg5of7BZpBJPg1ccG__fifT-gidlUqRKh273_DmblPnll9390bd53IGuoGxFDmsDDA\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\",\"peer_digest\":\"f9bd73a548ec1351df42aeb3644fcfcabd035185873bc510e983c8abffbd49d2\",\"name_b64\":\"QWxpY2UgYW5kIEJvYg\"}}"
+    },
+    {
+      "name": "duplicate_key",
+      "frame": "{\"v\":2,\"m\":\"device_revoke\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\"}}"
+    },
+    {
+      "name": "unknown_field",
+      "frame": "{\"v\":2,\"m\":\"device_revoke\",\"r\":{\"tenant\":\"11111111-2222-4333-8444-555555555555\",\"eid\":\"vep_ea795206e410bfa004c4e1c488645bac\",\"account_digest\":\"1e8adac69a6c273e4860c097139e565afb18f5ca7842a93697ea21650dd218e2\",\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000001\"}}"
+    }
+  ]
+}

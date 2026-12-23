@@ -624,3 +624,38 @@ class VaultClient:
             action="check Vault operation status",
             max_response_bytes=8_192,
         )
+
+    # -- Vault session setup v1 (no browser, no Console) ----------------------
+
+    def agent_device_enrol(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/device`` (device-signed; idempotent per key)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/device",
+            json_body=payload,
+            action="set up this device for Vault",
+            max_response_bytes=4_096,
+        )
+
+    def agent_pair_open(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/pair`` (device-signed; one vault, one hour)."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/pair",
+            json_body=payload,
+            action="open a two-person Vault",
+            max_response_bytes=4_096,
+        )
+
+    def agent_device_revoke(self, *, tenant_id: str, eid: str) -> dict[str, Any]:
+        """``POST /v1/vaults/agent/device/revoke``. Not device-signed: the key may be lost."""
+
+        return self._call(
+            "POST",
+            "/vaults/agent/device/revoke",
+            json_body={"tenant_id": tenant_id, "eid": eid},
+            action="remove a Vault device",
+            max_response_bytes=4_096,
+        )

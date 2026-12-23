@@ -652,7 +652,8 @@ def test_native_runtime_without_candidates_never_requests_legacy_list(
         resolve.resolve_item(
             config_dir, vault_id=VAULT_V2, item_id=ITEM_V2, client_factory=client_factory
         )
-    assert read.value.code == "not_connected"
+    # A read first asks whether this is a vault for two people, as the signed-in person.
+    assert read.value.code == "identity_required" and calls == [config_dir]
     with pytest.raises(resolve.VaultAgentRefusal) as write:
         share.prepare_share(
             config_dir,
@@ -662,7 +663,7 @@ def test_native_runtime_without_candidates_never_requests_legacy_list(
             client_factory=client_factory,
         )
     assert write.value.code == "not_connected"
-    assert calls == []
+    assert calls == [config_dir]
 
 
 def test_share_ambiguous_transport_checks_op_status_and_maps_closed_v21_errors(

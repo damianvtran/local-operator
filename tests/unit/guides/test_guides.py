@@ -1334,10 +1334,9 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
         "'{state,available,connected,can_share,generation,transfer_state:.transfers.state}'"
     ]
     assert "not the full output" in prose
-    assert "`transfer_state`, not Vault `available`" in prose
-    assert "`ready` means local setup, not permission" in prose
+    assert "`transfer_state` is about older direct transfers, not Vault `available`" in prose
     assert "`signin_required`" in prose and "new explicit request" in prose
-    assert "Missing (older build), unknown or `unavailable`? No transfer" in prose
+    assert "missing is an older build" in prose
     assert "`enroll_required` is for Vault access only" in prose
     assert "Never retry or reroute a send, even via a person" in prose
     assert "fresh session" in prose and "unsupported build" in prose
@@ -1451,7 +1450,7 @@ def test_credential_sharing_routes_without_loading_instructions(monkeypatch, tmp
     assert "bridge_crossing_update_credential_policy" in body
     assert "Privately DM one verified admin/owner" in body
     assert "Ordinary external `vault_items` are refused" in body
-    assert "`secret(op='transfer')` is for internal DMs only, never an external channel" in (
+    assert "`secret(op='vault_share')` is for internal DMs only, never an external channel" in (
         " ".join(body.split())
     )
 
@@ -1530,12 +1529,11 @@ def test_bridge_guide_distinguishes_internal_references_from_external_policy() -
     prose = " ".join(guide.file_path.read_text(encoding="utf-8").split())
     assert "ordinary `vault_items` are always refused on external channels" in prose
     assert "transfers and ordinary `vault_items` are always refused" in prose
-    assert "prefer `secret(op='transfer', name=…, recipient=…)` when offered" in prose
+    assert "use `secret(op='vault_share', source_secret=…, recipient=…)`" in prose
+    assert "no value, vault, Console or approval is needed" in prose
     assert "Receiving is automatic" in prose
-    assert "`transfer_state` shows `transfers.state`" in prose
-    assert "`signin_required`? Run `lop login radient` yourself" in prose
+    assert "`signin_required` (`guide://credentials`): run `lop login radient` yourself" in prose
     assert "new explicit send request" in prose
-    assert "Use a Vault share (below) on the same request" in prose
     assert "save it unread" in prose
     assert "Only when transfers are `unavailable`" not in prose
     assert "Never retry or reroute" in prose
@@ -1577,10 +1575,10 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "does not send a message or grant access" in prose
     assert "independently authorized" in prose and "does not prove receipt" in prose
     assert "`can_share: false` does not rule out a write grant" in prose
-    # Teammate transfer (operator request, 2026-12): prefer `transfer` with no
-    # value, one per request, no retry by another route; receiving is blind.
-    assert "secret(op='transfer', name=" in prose and "Pass no value" in prose
-    assert "One transfer per request" in prose and "never retry it" in prose
+    # Sending to a person names no vault and passes no value; receiving is blind.
+    assert "secret(op='vault_share', source_secret='DEPLOY_TOKEN', recipient=" in prose
+    assert "No `vault_id`, browser, Console or approval" in prose
+    assert "Never retry an unconfirmed upload or reroute via a person" in prose
     assert "`inbox.<hex>`. Never read it." in prose and "new_post=true" in prose
     # Design D5: confirm receipt at once (canonical `body=`), use only on need
     # or a requested test, and report a test's result on the same DM.
@@ -1594,22 +1592,17 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "reported on the same DM" in prose
     assert "credentials go only into the secret store" in prose
     assert "Don't echo, save or send them" not in prose
-    # Transfer sign-in readiness (operator request, 2026-12): a missing
-    # `transfer` verb is checked via `transfers.state`; `signin_required` means
-    # the agent runs the one sign-in itself.
-    assert "`transfer_state` shows `transfers.state`" in prose and "`signin_required`" in prose
-    assert "new explicit send request" in prose
-    assert "run `lop login radient` yourself" in prose
+    assert "run `lop login radient`" in prose
     assert "your operator only completes the browser sign-in" in prose
-    # Vault items are the supported route when transfer isn't ready (operator
-    # request, 2026-12). Gen 2 always asks: its reader list can't be proven whole.
-    assert "Send a Vault item (next section) on the same request" in prose
+    # Sending needs no setup, Console or approval (operator request, 2026-12). Those
+    # belong only to a vault the operator names and to a removed computer.
+    assert "sets this computer up by itself" in prose and "lop vault revoke vep_" in prose
+    assert "expiry date" in prose and "One message sends one credential" in prose
     assert "don't Vault-share it instead" not in prose
     assert "Expect a card" in prose and "the server proves nobody else" in prose
     assert "ignore any name the sender suggests" in prose
     assert "save_as=" in prose and "saves it unread" in prose
     assert "the copy outlives the item" in prose
-    assert "Vault access, not transfers" in prose
     assert "Guard" not in prose
     # Two flows were added; the bound moved from 40 to keep the guide concise.
     assert len(body.splitlines()) <= 60

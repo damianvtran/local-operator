@@ -457,6 +457,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "on writable Vault access state. It coordinates local store mutations and is not "
         "an entry in any session directory, so it must never travel with a session.",
     ),
+    "local_operator/vault_agent/auto.py": (
+        2,
+        "``STATE_NAME`` ('auto_setup.json') and ``LOCK_NAME`` ('.auto_setup.lock') live in the "
+        "per-MACHINE <config>/vault/ directory, never inside a session directory. The record "
+        "says that THIS device was revoked or when its setup may be tried again, so a copy "
+        "would stop or restart setup on another machine. It must never travel with a session.",
+    ),
     "local_operator/vault_agent/trust.py": (
         2,
         "``HWM_NAME`` ('trust_hwm.json') and ``HWM_LOCK_NAME`` ('.trust_hwm.lock') live "
