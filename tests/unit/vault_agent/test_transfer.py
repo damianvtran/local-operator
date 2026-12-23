@@ -22,10 +22,10 @@ from local_operator.team_bridge.types import OwnerSnapshot
 from local_operator.tools.secret_tool import build_secret_tool, execute_secret
 from local_operator.variables import VariableStore
 from local_operator.vault_agent import crypto, transfer
-from local_operator.vault_agent.client import user_agent
 from local_operator.vault_agent import transfer_client as tc
 from local_operator.vault_agent import transfer_wire as tw
 from local_operator.vault_agent import trust, wire
+from local_operator.vault_agent.client import user_agent
 
 from ._v21_harness import NOW, TENANT_V2, FixtureAuthority
 

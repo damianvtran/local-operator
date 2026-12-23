@@ -7,6 +7,7 @@ import secrets
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -394,12 +395,13 @@ def test_root_key_set_rejects_empty_duplicate_and_invalid_keys() -> None:
         with pytest.raises(trust.TrustError) as exc:
             trust.TrustAnchor(root_pks=empty)
         assert exc.value.code == "trust_anchor_unconfigured"
-    for invalid in (
+    invalid_sets: list[Any] = [
         [auth.root_pk, auth.root_pk],
         [b"\x01" * 31],
         [bytes(32)],  # not a valid point on the curve
         b"\x01" * 32,  # one bare key is not a key set
-    ):
+    ]
+    for invalid in invalid_sets:
         with pytest.raises(trust.TrustError) as exc:
             trust.TrustAnchor(root_pks=invalid)
         assert exc.value.code == "trust_invalid_root"
@@ -496,8 +498,7 @@ def test_two_keys_enforce_rollback_minimum_and_zero_grace_expiry(config_dir: Pat
     )
     with pytest.raises(trust.TrustError) as wrong_signer:
         anchor.verify_bootstrap(
-            beacon_signed_by_root, config_dir=config_dir, now=NOW, require_beacon=True,
-            persist_hwm=False,
+            beacon_signed_by_root, now=NOW, require_beacon=True, persist_hwm=False
         )
     assert wrong_signer.value.code == "trust_invalid_signature"
 
@@ -505,7 +506,11 @@ def test_two_keys_enforce_rollback_minimum_and_zero_grace_expiry(config_dir: Pat
 def test_transfer_verifier_refuses_a_bridge_pin_equal_to_either_root(
     config_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from local_operator.vault_agent.transfer_wire import BRIDGE_PIN, TransferError, Verifier
+    from local_operator.vault_agent.transfer_wire import (
+        BRIDGE_PIN,
+        TransferError,
+        Verifier,
+    )
 
     auth = FixtureAuthority()
     assert BRIDGE_PIN is not None

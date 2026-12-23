@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import secrets
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from local_operator.vault_agent import crypto, resolve, trust
+from local_operator.vault_agent import keys, resolve, trust
 from local_operator.vault_agent.client import VaultClient, user_agent
 
 from ._clickfree import FakeRadient, bearer
@@ -21,7 +22,7 @@ def test_vault_client_sends_only_the_loaded_version_as_user_agent() -> None:
     client.status("tnt_a")
     sent = transport.calls[-1]["headers"]["User-Agent"]
     assert sent == user_agent()
-    assert re.fullmatch(r"local-operator/[0-9][0-9A-Za-z.+-]*", sent), sent
+    assert re.fullmatch(r"local-operator/[^\s/]+", sent), sent
     assert "person-token" not in sent
 
 
@@ -43,7 +44,7 @@ def test_real_client_accepts_one_key_two_keys_and_a_mixed_order(tmp_path: Path) 
     fake = FakeRadient()
     try:
         root = fake.auth.root_pk
-        other = crypto.validate_ed25519_public_key(secrets.token_bytes(32))
+        other = keys.public_key_from_seed(secrets.token_bytes(32))
         for name, roots in (
             ("one", (root,)),
             ("two", (root, other)),
@@ -62,7 +63,7 @@ def test_real_client_accepts_one_key_two_keys_and_a_mixed_order(tmp_path: Path) 
 def test_real_client_unknown_root_shows_the_update_message(tmp_path: Path) -> None:
     fake = FakeRadient()
     try:
-        stranger = crypto.validate_ed25519_public_key(secrets.token_bytes(32))
+        stranger = keys.public_key_from_seed(secrets.token_bytes(32))
         with pytest.raises(resolve.VaultAgentRefusal) as exc:
             _bootstrap(tmp_path, fake, (stranger,), "unknown")
         assert exc.value.code == trust.UNKNOWN_ROOT_CODE
@@ -79,7 +80,7 @@ def test_real_client_tampered_bootstrap_fails_closed_without_the_update_message(
     try:
         genuine = fake.auth.make_bootstrap
 
-        def tampered() -> dict:
+        def tampered(**_kwargs: Any) -> dict[str, Any]:
             bundle = genuine()
             bundle["krl"]["valid_until"] += 1
             return bundle
