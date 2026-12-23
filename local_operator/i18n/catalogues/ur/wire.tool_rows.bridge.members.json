@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "گفتگو میں رکن شامل نہیں کر سکا",
+  "wire.tool_rows.bridge.members.add.running": "گفتگو میں رکن شامل کر رہا ہے",
+  "wire.tool_rows.bridge.members.add.settled": "گفتگو میں رکن شامل کیا",
+  "wire.tool_rows.bridge.members.add.unchanged": "پہلے سے گفتگو میں ہے",
+  "wire.tool_rows.bridge.members.remove.failed": "گفتگو سے رکن نہیں ہٹا سکا",
+  "wire.tool_rows.bridge.members.remove.running": "گفتگو سے رکن ہٹا رہا ہے",
+  "wire.tool_rows.bridge.members.remove.settled": "گفتگو سے رکن ہٹایا",
+  "wire.tool_rows.bridge.members.remove.unchanged": "پہلے سے گفتگو میں نہیں ہے"
+}

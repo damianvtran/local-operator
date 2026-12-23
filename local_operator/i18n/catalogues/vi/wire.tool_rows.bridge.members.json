@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "Không thể thêm thành viên vào cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.add.running": "Đang thêm thành viên vào cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.add.settled": "Đã thêm thành viên vào cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.add.unchanged": "Đã có trong cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.remove.failed": "Không thể xóa thành viên khỏi cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.remove.running": "Đang xóa thành viên khỏi cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.remove.settled": "Đã xóa thành viên khỏi cuộc trò chuyện",
+  "wire.tool_rows.bridge.members.remove.unchanged": "Không có trong cuộc trò chuyện"
+}
