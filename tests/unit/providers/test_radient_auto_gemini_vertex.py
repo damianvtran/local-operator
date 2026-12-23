@@ -738,7 +738,7 @@ async def test_never_emits_dual_extra_content_and_reasoning_details_on_same_mess
             }
         ]
     )
-    spec = _compat_spec("radient", "auto")
+    spec = _compat_spec("radient", "google/gemini-4-neon")
     events = await _run_stream(sse, spec)
     msg = _message_from_compat_stream(events)
     scope = credential_scope(_RADIENT_API_KEY, None)

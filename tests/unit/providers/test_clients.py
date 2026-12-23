@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import unicodedata
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -7269,13 +7270,23 @@ def test_client_for_spec_routes_preferences_only_to_openrouter_routed_specs() ->
     assert isinstance(openrouter, OpenAICompatClient)
     assert openrouter._openrouter_provider_preferences == prefs
 
-    # Radient fronts OpenRouter, so the same routing object applies there.
-    radient = client_for_spec(
-        _spec(provider="radient", model_id="deepseek/deepseek-chat"),
-        openrouter_provider_preferences=prefs,
-    )
+    # Radient fronts OpenRouter, so its named models put the same object on the
+    # wire. Its `auto` route rejects any `provider` object, so there the client
+    # still HOLDS the preferences but the body never carries them: a limit it
+    # cannot honour (`max_price` here) is refused instead.
+    named_spec = _spec(provider="radient", model_id="deepseek/deepseek-chat")
+    radient = client_for_spec(named_spec, openrouter_provider_preferences=prefs)
     assert isinstance(radient, OpenAICompatClient)
     assert radient._openrouter_provider_preferences == prefs
+    named_body = radient._build_body(ChatRequest(model=named_spec, messages=[Message.user("hi")]))
+    assert named_body["provider"] == prefs
+
+    auto_spec = _spec(provider="radient", model_id="auto")
+    auto = client_for_spec(auto_spec, openrouter_provider_preferences=prefs)
+    assert isinstance(auto, OpenAICompatClient)
+    assert auto._openrouter_provider_preferences == prefs
+    with pytest.raises(ProviderError, match="providers.openrouter.max_price"):
+        auto._build_body(ChatRequest(model=auto_spec, messages=[Message.user("hi")]))
 
     # Every other compat provider must never see the key it wouldn't understand.
     kimi = client_for_spec(
@@ -7301,6 +7312,124 @@ def test_client_for_spec_routes_preferences_only_to_openrouter_routed_specs() ->
     stored = openrouter._openrouter_provider_preferences
     assert stored is not None
     assert stored["max_price"] == {"prompt": 1}
+
+
+async def _wire_bodies_with_preferences(
+    spec: ModelSpec, preferences: dict[str, Any]
+) -> tuple[list[dict[str, Any]], ProviderError | None]:
+    """Stream once through the client ``client_for_spec`` builds; return what was sent."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            content=_sse([{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = client_for_spec(
+            spec, http_client=http, openrouter_provider_preferences=preferences
+        )
+        try:
+            await _collect(
+                client.stream(ChatRequest(model=spec, messages=[Message.user("hi")]), "sk-test")
+            )
+        except ProviderError as error:
+            return bodies, error
+    return bodies, None
+
+
+_EVERY_PROVIDER_PREFERENCE: dict[str, Any] = {
+    "sort": "throughput",
+    "order": ["Azure"],
+    "only": ["Azure"],
+    "ignore": ["DeepInfra"],
+    "data_collection": "deny",
+    "quantizations": ["fp8"],
+    "allow_fallbacks": False,
+    "require_parameters": True,
+    "zdr": True,
+    "enforce_distillable_text": True,
+    "max_price": {"prompt": 1},
+    "preferred_min_throughput": 50,
+    "preferred_max_latency": 3,
+}
+
+
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+@pytest.mark.parametrize(
+    "preferences",
+    [
+        {"sort": "throughput"},
+        {"order": ["Azure"]},
+        {"allow_fallbacks": False},
+        {"data_collection": "allow"},
+        {"preferred_min_throughput": 50},
+        {"preferred_max_latency": 3},
+        {"sort": "price", "order": ["Azure"], "preferred_max_latency": 3},
+    ],
+)
+async def test_radient_auto_is_sent_no_routing_hints(
+    provider: str, preferences: dict[str, Any]
+) -> None:
+    """Radient's ``auto`` answers 400 to any non-empty ``provider`` object."""
+    bodies, error = await _wire_bodies_with_preferences(_spec(provider, "auto"), preferences)
+    assert error is None
+    assert len(bodies) == 1
+    assert "provider" not in bodies[0]
+
+
+@pytest.mark.parametrize("provider", ["radient", "radient-key"])
+@pytest.mark.parametrize(
+    ("preferences", "named"),
+    [
+        ({"zdr": True}, ["zdr"]),
+        ({"data_collection": "deny"}, ["data_collection"]),
+        ({"only": ["Azure"]}, ["only"]),
+        ({"ignore": ["DeepInfra"]}, ["ignore"]),
+        ({"max_price": {"prompt": 1}}, ["max_price"]),
+        ({"quantizations": ["fp8"]}, ["quantizations"]),
+        ({"require_parameters": True}, ["require_parameters"]),
+        ({"enforce_distillable_text": True}, ["enforce_distillable_text"]),
+        ({"a_future_setting": 1}, ["a_future_setting"]),
+        # Neither limits anything alone; together they mean the same as `only`.
+        ({"order": ["Azure"], "allow_fallbacks": False}, ["allow_fallbacks", "order"]),
+        ({"sort": "price", "zdr": True, "max_price": {"prompt": 1}}, ["max_price", "zdr"]),
+    ],
+)
+async def test_radient_auto_refuses_a_limit_it_cannot_honour(
+    provider: str, preferences: dict[str, Any], named: list[str]
+) -> None:
+    """A dropped limit is invisible, so nothing is sent and the setting is named."""
+    bodies, error = await _wire_bodies_with_preferences(_spec(provider, "auto"), preferences)
+    assert bodies == []
+    assert error is not None
+    assert (error.kind, error.retryable, error.request_sent) == ("request", False, False)
+    assert not error.fail_closed
+    assert re.findall(r"providers\.openrouter\.(\w+)", str(error)) == named
+    assert "/model" in str(error) and "/settings" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [
+        ("radient", "anthropic/claude-sonnet-5.5"),
+        ("radient-key", "deepseek/deepseek-chat"),
+        ("openrouter", "deepseek/deepseek-chat"),
+        ("openrouter", "openrouter/auto"),
+        ("openrouter", "auto"),
+    ],
+)
+async def test_every_other_route_still_sends_the_whole_preference_object(
+    provider: str, model_id: str
+) -> None:
+    bodies, error = await _wire_bodies_with_preferences(
+        _spec(provider, model_id), _EVERY_PROVIDER_PREFERENCE
+    )
+    assert error is None
+    assert [body["provider"] for body in bodies] == [_EVERY_PROVIDER_PREFERENCE]
 
 
 @pytest.mark.parametrize(

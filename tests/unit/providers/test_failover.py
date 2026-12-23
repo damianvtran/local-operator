@@ -599,6 +599,95 @@ async def test_vertex_http_429_waits_or_falls_back(
         assert sleeps == expected_sleeps
 
 
+@pytest.mark.parametrize("primary", ["openrouter/z-ai/glm-5", "anthropic/claude-opus-4-6"])
+@pytest.mark.parametrize("radient", ["radient", "radient-key"])
+@pytest.mark.parametrize(
+    ("preferences", "refused"),
+    [
+        ({"sort": "throughput"}, False),
+        ({"zdr": True}, True),
+        ({"sort": "throughput", "max_price": {"prompt": 1}}, True),
+    ],
+)
+async def test_failover_to_radient_auto_with_openrouter_preferences(
+    primary: str, radient: str, preferences: dict[str, Any], refused: bool
+) -> None:
+    """A hint is left out of the fallback request; a limit skips to the NEXT backup."""
+    from local_operator.providers.clients import client_for_spec
+
+    built: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if primary.endswith(body["model"]):
+            return httpx.Response(401, json={"error": {"message": "primary key rejected"}})
+        payload = {"choices": [{"delta": {"content": body["model"]}, "finish_reason": "stop"}]}
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    primary_provider, _, primary_model = primary.partition("/")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+
+        async def client_for(spec: ModelSpec) -> Any:
+            built.append(spec.provider)
+            return client_for_spec(
+                spec, http_client=http, openrouter_provider_preferences=preferences
+            )
+
+        events = await _collect(
+            stream_with_failover(
+                _request(primary_provider, primary_model),
+                FakeAuth({primary_provider: ["p-key"], radient: ["r-key"], "kimi": ["k-key"]}),
+                {"retry": {"fallbackChains": {"default": [f"{radient}/auto", "kimi/kimi-k2"]}}},
+                client_for,
+            )
+        )
+
+    answered = "kimi-k2" if refused else "auto"
+    assert [e.delta for e in events if isinstance(e, StreamTextDelta)] == [answered]
+    # Radient WAS tried: the refusal is its own attempt, not a target never reached.
+    assert built == [primary_provider, radient] + (["kimi"] if refused else [])
+    assert [body["model"] for body in sent] == [primary_model, answered]
+    assert "provider" not in sent[-1]
+
+
+async def test_primary_radient_auto_refusal_stops_with_its_own_message() -> None:
+    """The user's own model refused: say why, rather than quietly using another."""
+    from local_operator.providers.clients import client_for_spec
+
+    built: list[str] = []
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(400)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+
+        async def client_for(spec: ModelSpec) -> Any:
+            built.append(spec.provider)
+            return client_for_spec(
+                spec, http_client=http, openrouter_provider_preferences={"zdr": True}
+            )
+
+        with pytest.raises(ProviderError, match="providers.openrouter.zdr"):
+            await _collect(
+                stream_with_failover(
+                    _request("radient", "auto"),
+                    FakeAuth({"radient": ["r-key"], "kimi": ["k-key"]}),
+                    {"retry": {"fallbackChains": {"default": ["kimi/kimi-k2"]}}},
+                    client_for,
+                )
+            )
+    assert built == ["radient"]
+    assert sent == []
+
+
 async def test_vertex_429_after_visible_output_never_replays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
