@@ -2993,9 +2993,11 @@ without understanding what the other half is for.
 applies one rule to every author, so GitHub shows "Review required", `BLOCKED` and
 "the base branch policy prohibits the merge" on a core contributor's PR too. That
 block exists for everyone else. Look the PR's author up in the core contributor
-list in `.github/CODEOWNERS`: if they are on it, the PR's agent rounds are clean
-and the required checks are green, merge with `--admin`. Do not ask anyone for an
-approval.
+list in `.github/CODEOWNERS` **on `main`**, never on the PR's branch, because a PR
+can edit that file and add its own author: `git fetch origin main && git show
+origin/main:.github/CODEOWNERS`. If the author is on it, the PR's agent rounds are
+clean and the required checks are green, merge; when only the missing approval
+blocks the merge, use `--admin`. Do not ask anyone for an approval.
 
 **Tier 1 — the PR is a core contributor's.** `.github/CODEOWNERS` lists them:
 `damianvtran`, `bbqben`, `olafagbemi`, `sherman-tsui` and `SanaKetabchi`. Their PRs
@@ -3120,9 +3122,9 @@ Three things this does not license:
   contributors' reviewed work, not for waving through an outsider's.
 
 An agent acting for an outside contributor prepares the PR, records the review
-rounds, and asks on the PR for an approving review. A core contributor or their
-agent reviews it and submits the approval, and only then does the normal merge go
-through.
+rounds, and asks for an approving review in a plain PR comment, with no `@`-tag and
+no reviewer added. A core contributor or their agent reviews it and submits the
+approval, and only then does the normal merge go through.
 
 **No automatic review requests: never notify a human by opening a PR.**
 `.github/CODEOWNERS` declares nothing as of 2026-09-16, so GitHub requests

@@ -3,11 +3,15 @@
 # CORE CONTRIBUTORS (this is the list agents check before merging):
 #   damianvtran, bbqben, olafagbemi, sherman-tsui, SanaKetabchi
 #
+# Read this list from `main`, never from the PR's branch: a PR can edit this file
+# and add its own author (`git show origin/main:.github/CODEOWNERS` after a fetch).
+#
 # GitHub's "Review required" block is meant for everyone who is NOT on this list.
 # It still appears on a core contributor's PR, because the ruleset cannot tell
 # authors apart. If the PR's author is on the list, its agent review rounds are
-# clean and the required checks are green, the contributor's agent merges it with
-# `gh pr merge --admin`; no human approval is needed. A PR from anyone else needs
+# clean and the required checks are green, the contributor's agent merges it, with
+# `gh pr merge --admin` when only the approval is missing; no human approval is
+# needed. A PR from anyone else needs
 # an approving review from someone on this list, or from their agent, and is never
 # merged with `--admin`. Full rule: AGENTS.md, "Who may merge: two tiers".
 #
@@ -58,8 +62,9 @@
 # difference since 2026-09-16: the ruleset's `required_approving_review_count: 1`
 # is satisfied by an approving review from *any* collaborator with write access
 # other than the author — self-approval is refused — not only from those five,
-# because no code owners are declared any more. Ask the
-# five by preference. `sebkow` and `jcobhams` also hold write access but are
+# because no code owners are declared any more. AGENTS.md asks for more than
+# GitHub does: on an outside contributor's PR the approval must come from one of
+# the five, or from their agent. `sebkow` and `jcobhams` also hold write access but are
 # deliberately NOT in that set: ownership here means "can approve on behalf of
 # the project", which is narrower than commit access. Verify a handle before
 # relying on it with `gh api repos/damianvtran/local-operator/collaborators`,
