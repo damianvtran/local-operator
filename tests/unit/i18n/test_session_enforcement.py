@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 PATH = "local_operator/session/session.py"
-PRAGMAS = 27  # +7 model-facing artifact/visual gate prompts (#5323)
+PRAGMAS = 28  # +7 model-facing artifact/visual gate prompts (#5323), +1 unrun-command lines (#5654)
 
 
 def test_session_is_pragma_clean_and_activated(i18n_check) -> None:

@@ -240,6 +240,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the handle's own outcome sentence folded into the ack frame, not a peer code",
     ),
+    # The local spare process's own decline/retire code, off its socketpair reply:
+    # never a mesh peer's. ``standby.py`` is scanned at all only because its warm-import
+    # list names ``local_operator.network.credentials.store`` (#5676). Both reads end in
+    # ``logger`` lines and the refill schedule; ``_Standby.decline_reason`` has no reader.
+    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
+        2,
+        "the local spare's own retire/decline code, logged and used to pick a retry delay",
+    ),
     # The same ``ask_dismiss`` token, read once more with the SAME ``str(... or "")``
     # coercion the ``_dispatch`` arm forwards with, so the app-signature attestation
     # (``asks.app_attest``) binds exactly what the session will receive. It is a
@@ -247,6 +255,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/session/runtime/server.py", "_ask_answer_stamp", "reason"): (
         1,
         "ask_dismiss closed-set token bound into the app attestation key, never rendered",
+    ),
+    # Not a mesh surface: the module joined the scan when its warm-import list named
+    # ``local_operator.network.credentials.store`` (#5676). Both reads are older.
+    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
+        2,
+        "the token this device's own spare runtime sends when it declines or retires "
+        "(``_refusal``: ``other-venv``, ``tree-moved``); it goes to this process's log "
+        "and the refill schedule, never to a person's screen and never from a peer",
     ),
     # ``lop wake``'s booking reason — likewise prose, and not a mesh value at all.
     ("local_operator/cli.py", "wake_command", "reason"): (2, "the wake booking's own prose"),

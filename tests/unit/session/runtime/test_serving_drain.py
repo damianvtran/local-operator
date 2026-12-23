@@ -625,6 +625,7 @@ class WakeHost:
 
     retire_wakes_to_inbox = Session.retire_wakes_to_inbox
     resume_wakes_from_inbox = Session.resume_wakes_from_inbox
+    _release_held_wakes = Session._release_held_wakes
     _spool_wake_to_inbox = Session._spool_wake_to_inbox
     _spool_wake_fire = Session._spool_wake_fire
     _queue_wake_rearm = Session._queue_wake_rearm
@@ -1804,6 +1805,79 @@ async def test_an_abandoned_drain_gives_wake_delivery_back(tmp_path: Path) -> No
     assert handle.end_drain() is True
     assert session._wake_deliver_hook == before, "an abandoned move restores wake delivery"
     assert session._wake_deliver_hook != session._spool_wake_to_inbox
+    await session.dispose()
+
+
+async def _until(condition: Any, *, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.01)
+
+
+def _wake_rows(session: Session) -> list[Any]:
+    return [
+        row
+        for row in session.transcript.entries()
+        if row.payload.get("custom_type") == "wake_prompt"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_drain_fires_the_one_shot_it_was_holding(tmp_path: Path) -> None:
+    """The fire the drain swallowed, not only the ones after it.
+
+    A one-shot due while an idle session is held open by background work is held
+    in the scheduler for a successor. Abandoning the handover restored the hook
+    but left that hold, so the wake waited for as long as the process lived while
+    every later wake fired (session d6251175335b, 2026-12-22: 12 h). Driven through
+    the real drain, timer and scheduler, because the defect was between them.
+    """
+    handle, session, stream = _delivery_host(tmp_path)
+    assert handle.begin_drain("runtime-retired") is True
+    due = int(time.time() * 1000)
+    await session._wake.update([WakeSchedule(id="w1", message="check the pilot", next_due_at=due)])
+    await _until(lambda: session._wake.pending_ids() == {"w1"})
+    assert stream.requests == [], "precondition: a leaving runtime opened no turn"
+
+    assert handle.end_drain() is True
+
+    await _until(lambda: len(stream.requests) == 1 and not session._wake.schedules)
+    assert "check the pilot" in str(_wake_rows(session)[0].payload)
+
+    # Exactly once, and the next one-shot is an ordinary wake again.
+    await session._wake.update([WakeSchedule(id="w2", message="next check", next_due_at=due)])
+    await _until(lambda: len(stream.requests) == 2 and not session._wake.schedules)
+    assert len(_wake_rows(session)) == 2
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_hold_registered_after_the_abandon_is_released_too(tmp_path: Path) -> None:
+    """A turn-end spool awaits its writes, so it can hold a wake after the release ran."""
+    handle, session, stream = _delivery_host(tmp_path)
+    assert handle.begin_drain("runtime-retired") is True
+    assert handle.end_drain() is True
+    await asyncio.sleep(0)  # the abandon's own release has run and found nothing
+
+    assert session._queue_wake_rearm(_final_due("late hold")) is True
+
+    await _until(lambda: len(stream.requests) == 1 and not session._wake.schedules)
+    assert "late hold" in str(_wake_rows(session)[0].payload)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_drain_still_in_force_keeps_its_hold(tmp_path: Path) -> None:
+    """Negative control: only an ABANDONED departure gives the wake back."""
+    handle, session, stream = _delivery_host(tmp_path)
+    assert handle.begin_drain("runtime-retired") is True
+    await session._wake.update([WakeSchedule(id="w1", message="owed", next_due_at=1)])
+    await _until(lambda: session._wake.pending_ids() == {"w1"})
+    await asyncio.sleep(0.1)
+    assert session._wake.pending_ids() == {"w1"}
+    assert stream.requests == []
+    assert await session.hand_wakes_to_successor() == 1
     await session.dispose()
 
 

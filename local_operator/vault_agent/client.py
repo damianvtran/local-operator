@@ -431,6 +431,35 @@ class VaultClient:
             action="list Vaults",
         )
 
+    def vault_detail(self, vault_id: str) -> dict[str, Any]:
+        """``GET /v1/vaults/:vaultid`` (route 5): metadata plus the live member list."""
+
+        if not VAULT_ID_RE.fullmatch(vault_id):
+            raise ValueError("vault_id is not a Vault id")
+        return self._call(
+            "GET",
+            f"/vaults/{vault_id}",
+            action="read who can open a Vault",
+            max_response_bytes=1_048_576,
+        )
+
+    def vault_readers(self, vault_id: str) -> dict[str, Any]:
+        """``GET /v1/vaults/:vaultid/readers`` (route 48), as the signed-in person.
+
+        On a Gen 2 manual vault the server reads the Authority's own roster and says
+        whether the answer is ``complete``. Agent identities are refused, and an older
+        server answers 403 or 404. The route takes no query, body or extra header.
+        """
+
+        if not VAULT_ID_RE.fullmatch(vault_id):
+            raise ValueError("vault_id is not a Vault id")
+        return self._call(
+            "GET",
+            f"/vaults/{vault_id}/readers",
+            action="prove who can open a Vault",
+            max_response_bytes=65_536,
+        )
+
     def list_items(
         self, *, vault_id: str, cursor: str | None = None, limit: int | None = None
     ) -> dict[str, Any]:

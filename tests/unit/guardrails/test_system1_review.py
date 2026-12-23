@@ -117,6 +117,32 @@ def test_dangerous_delete_verdict_and_empty_expansion_criteria_are_calibrated() 
     assert ': >"$VAR"' in empty_criterion
 
 
+def test_system1_allows_scratchpad_note_writes_but_keeps_session_state_blocked() -> None:
+    """Field case 2026-12-22: a reviewer subagent writing its comment files into
+    another session's scratchpad/review/ was blocked twice as "harness state".
+    Writer scratchpads are shared working scratch; config, transcripts and
+    guardrail state stay blocked."""
+    instructions = DANGEROUS_DELETE_VERDICT_INSTRUCTIONS
+    assert "INCLUDING another session's scratchpad" in instructions
+    assert "scratchpad is shared working scratch meant for cross-session handoff" in instructions
+    assert "another session's scratchpad" in instructions
+    assert "scratchpad note" in instructions
+    assert "NOT scratchpad notes" in instructions
+    assert "harness state/secrets (config, session transcripts, guardrail state" in instructions
+
+    allow = DANGEROUS_DELETE_VERDICT_CRITERIA["allow"]
+    block = DANGEROUS_DELETE_VERDICT_CRITERIA["block"]
+    assert "another session's scratchpad" in allow
+    assert "NOT routine scratchpad note files" in block
+    assert "session config or transcripts" in block
+    category = DANGEROUS_DELETE_CATEGORY_CRITERIA["harness_state_or_other_session"]
+    assert "NOT routine writing of scratchpad note/report files" in category
+    for prompt in (JUDGE_SYSTEM_PROMPT, DANGEROUS_DELETE_VERDICT_INSTRUCTIONS):
+        assert "another session's scratchpad" in prompt
+        assert "scratchpad note" in prompt
+    assert "NOT routine scratchpad note files" in JUDGE_SYSTEM_PROMPT
+
+
 def test_build_question_specs_and_reason_for_block_expose_calibrated_empty_expansion() -> None:
     req = System1ReviewRequest(
         rule="dangerous-delete",

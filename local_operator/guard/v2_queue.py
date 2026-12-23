@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from . import ingest
+from . import ingest, team_names
 from ._sqlite import open_store
 
 V2_QUEUE_SCHEMA_VERSION: Final = 1
@@ -67,6 +67,42 @@ _DDL: Final = (
     " ON queued_records (account_id, tenant_id, install_id, state, family, id)",
     "CREATE INDEX queued_records_session ON queued_records (session_id)",
 )
+
+
+# Optional LOCAL sidecar for a decision's bound team name (C4 step 3a).
+#
+# It lives in the SAME queue file but is deliberately NOT part of ``_DDL`` and
+# does not bump ``V2_QUEUE_SCHEMA_VERSION``: an older client (``.13``-``.16``)
+# opens this file by ``user_version`` alone, ignores any table it does not know
+# and keeps deleting ``queued_records`` rows by id. It is created lazily, only by
+# an ENABLED write (never in 3a), so no shipped path changes a member's queue
+# bytes. Keying on ``queued_records.id`` -- an AUTOINCREMENT rowid SQLite never
+# reuses -- is what makes an orphan harmless: an older client that deletes the
+# parent row cannot cause a later row to inherit its name. There is deliberately
+# no grant-stamp backfill: a row that predates a grant simply has no sidecar row.
+_TEAM_NAME_SIDECAR_DDL: Final = (
+    "CREATE TABLE IF NOT EXISTS queued_record_team_names ("
+    " queued_id INTEGER PRIMARY KEY,"
+    " account_id TEXT NOT NULL,"
+    " tenant_id TEXT NOT NULL,"
+    " install_id TEXT NOT NULL,"
+    " team_id TEXT NOT NULL,"
+    " policy_gen INTEGER NOT NULL,"
+    " grant_handle TEXT NOT NULL,"
+    " team_name TEXT NOT NULL,"
+    " created_at REAL NOT NULL"
+    ")"
+)
+_SIDECAR_TABLE: Final = "queued_record_team_names"
+
+
+@dataclass(frozen=True)
+class QueuedTeamName:
+    """A sidecar row, already matched against its parent row's binding."""
+
+    queued_id: int
+    team_name: str
+    grant_handle: str
 
 
 @dataclass(frozen=True)
@@ -266,6 +302,164 @@ class GuardV2Queue:
         finally:
             conn.close()
 
+    # -- team-name sidecar (disabled in 3a: no shipped caller can reach a write) --
+
+    @staticmethod
+    def _has_sidecar(conn: Any) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (_SIDECAR_TABLE,),
+            ).fetchone()
+            is not None
+        )
+
+    def _sweep_sidecar(self, conn: Any) -> None:
+        """Drop sidecar rows whose parent is gone or no longer pending (inside the caller's txn).
+
+        A no-op unless the optional table exists, so a queue that never held a
+        name is never touched by this build.
+        """
+
+        if self._has_sidecar(conn):
+            conn.execute(
+                f"DELETE FROM {_SIDECAR_TABLE} WHERE NOT EXISTS ("  # noqa: S608 -- constant
+                f" SELECT 1 FROM queued_records q WHERE q.id = {_SIDECAR_TABLE}.queued_id"
+                " AND q.state = 'pending')"
+            )
+
+    def put_team_name(
+        self,
+        row_id: int,
+        *,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        team_id: str,
+        policy_gen: int,
+        grant_handle: str,
+        team_name: str,
+    ) -> bool:
+        """Bind ``team_name`` to ONE pending decision row; ``False`` when anything disagrees.
+
+        Atomic with the parent: the INSERT selects from ``queued_records`` and
+        only matches while that row is still pending, still a decision, and
+        still pinned to exactly this account/tenant/install/team/work generation.
+        Refuses outright while names are disabled (always, in 3a) or when the name
+        or grant handle is outside the v1 grammar, so the sidecar can never hold
+        text the signer would have to second-guess.
+        """
+
+        if not team_names.names_enabled():
+            return False
+        if not team_names.valid_team_name(team_name) or not team_names.valid_grant_handle(
+            grant_handle
+        ):
+            return False
+        if not self.exists():
+            return False
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(_TEAM_NAME_SIDECAR_DDL)
+            cur = conn.execute(
+                f"INSERT OR REPLACE INTO {_SIDECAR_TABLE}"  # noqa: S608 -- constant
+                " (queued_id, account_id, tenant_id, install_id, team_id, policy_gen,"
+                "  grant_handle, team_name, created_at)"
+                " SELECT id, account_id, tenant_id, install_id, team_id, policy_gen, ?, ?, ?"
+                " FROM queued_records WHERE id = ? AND state = 'pending' AND family = ?"
+                " AND account_id = ? AND tenant_id = ? AND install_id = ? AND team_id = ?"
+                " AND policy_gen = ?",
+                (
+                    grant_handle,
+                    team_name,
+                    self._clock(),
+                    int(row_id),
+                    FAMILY_DECISIONS,
+                    account_id,
+                    tenant_id,
+                    install_id,
+                    team_id,
+                    int(policy_gen),
+                ),
+            )
+            conn.execute("COMMIT")
+            return cur.rowcount == 1
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def team_names_for(self, rows: Sequence[QueuedV2Row]) -> dict[int, QueuedTeamName]:
+        """Sidecar names for ``rows``, only where the binding still equals the row's own.
+
+        Read-only: never creates the table or the file. Missing table, missing
+        row, or any mismatch (account/tenant/install/team/work generation) is
+        simply absent, which the signer treats as "no name".
+        """
+
+        if not team_names.names_enabled() or not rows or not self.exists():
+            return {}
+        conn = self._connect()
+        try:
+            if not self._has_sidecar(conn):
+                return {}
+            found: dict[int, QueuedTeamName] = {}
+            for row in rows:
+                if row.family != FAMILY_DECISIONS:
+                    continue
+                hit = conn.execute(
+                    f"SELECT team_name, grant_handle FROM {_SIDECAR_TABLE}"  # noqa: S608
+                    " WHERE queued_id = ? AND account_id = ? AND tenant_id = ?"
+                    " AND install_id = ? AND team_id = ? AND policy_gen = ?",
+                    (
+                        row.id,
+                        row.account_id,
+                        row.tenant_id,
+                        row.install_id,
+                        row.team_id,
+                        row.policy_gen,
+                    ),
+                ).fetchone()
+                if hit is not None:
+                    found[row.id] = QueuedTeamName(
+                        row.id, str(hit["team_name"]), str(hit["grant_handle"])
+                    )
+            return found
+        finally:
+            conn.close()
+
+    def purge_team_names(self, account_id: str, tenant_id: str) -> int:
+        """Names-only cut: drop every sidecar name for ONE destination; the rows stay queued.
+
+        Always allowed (narrowing never needs the enabled gate) and a no-op on a
+        queue that never held a name. A sender re-reads the sidecar under the
+        dispatch gate, so a signature parked with a name is re-signed without it.
+        """
+
+        if not self.exists():
+            return 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            removed = 0
+            if self._has_sidecar(conn):
+                removed = conn.execute(
+                    f"DELETE FROM {_SIDECAR_TABLE}"  # noqa: S608 -- constant table name
+                    " WHERE account_id = ? AND tenant_id = ?",
+                    (account_id, tenant_id),
+                ).rowcount
+            conn.execute("COMMIT")
+            return removed
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def destinations(self) -> list[tuple[str, str, str]]:
         """Distinct ``(account_id, tenant_id, install_id)`` tuples with pending rows."""
 
@@ -351,6 +545,7 @@ class GuardV2Queue:
                 "UPDATE queued_records SET state = 'sent' WHERE id = ? AND state = 'pending'",
                 [(i,) for i in ids],
             ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return moved
         except BaseException:
@@ -370,6 +565,7 @@ class GuardV2Queue:
             removed = conn.executemany(
                 "DELETE FROM queued_records WHERE id = ?", [(i,) for i in ids]
             ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -452,6 +648,7 @@ class GuardV2Queue:
                     " WHERE account_id = ? AND tenant_id = ? AND state = 'pending'",
                     (account_id, tenant_id),
                 ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -473,6 +670,7 @@ class GuardV2Queue:
                 "DELETE FROM queued_records WHERE tenant_id = ? AND state = 'pending'",
                 (tenant_id,),
             ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -563,6 +761,7 @@ class GuardV2Queue:
                 "DELETE FROM queued_records WHERE session_id = ? AND state = 'pending'",
                 (session_id,),
             ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -581,6 +780,7 @@ class GuardV2Queue:
         try:
             conn.execute("BEGIN IMMEDIATE")
             removed = conn.execute("DELETE FROM queued_records").rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -604,6 +804,7 @@ class GuardV2Queue:
                 "DELETE FROM queued_records WHERE state = 'sent' OR day < ?",
                 (cutoff,),
             ).rowcount
+            self._sweep_sidecar(conn)
             conn.execute("COMMIT")
             return removed
         except BaseException:
@@ -620,6 +821,7 @@ __all__ = [
     "FAMILY_TASK_TIME",
     "FAMILY_TRACES",
     "MAX_PENDING_PER_DEST",
+    "QueuedTeamName",
     "QueuedV2Row",
     "V2_BATCH_FAMILIES",
     "V2_FAMILIES",

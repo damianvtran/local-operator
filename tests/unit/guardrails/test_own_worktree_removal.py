@@ -28,7 +28,7 @@ from __future__ import annotations
 import os
 import py_compile
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -1118,6 +1118,172 @@ def test_plain_worktree_remove_allows_generated_secret_names(
     assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+
+
+def _merged_change_for(wt: Path, number: int = 3436) -> prov.ForgeChange:
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wt, text=True).strip()
+    return prov.ForgeChange(number, "merged", "2026-12-20", head, "main")
+
+
+def test_internal_ignored_directory_symlink_is_safe_but_external_is_not(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "tree"
+    (root / ".venv" / "lib").mkdir(parents=True)
+    (root / ".venv" / "lib64").symlink_to("lib")
+    assert prov._internal_tree_directory_link(str(root), str(root / ".venv" / "lib"))
+    assert not prov._internal_tree_directory_link(str(root), str(root))
+    assert prov._registered_plain_disk_payload(str(root), set(), own=lambda: False) == "clean"
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / ".git" / "objects").mkdir(parents=True)
+    assert not prov._internal_tree_directory_link(str(root), str(root / ".git" / "objects"))
+    assert not prov._internal_tree_directory_link(str(root), str(outside))
+    (root / ".venv" / "external").symlink_to(outside)
+    assert (
+        prov._registered_plain_disk_payload(str(root), set(), own=lambda: False)
+        == "unverified local payload"
+    )
+
+
+@pytest.mark.parametrize("name", ["heavy-scope", "mcp-3337", "q4-denied-rows"])
+def test_finished_foreign_venv_lib64_cleanup_with_unreadable_pid(
+    home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    repo, wt = _merged_helm_wt(home, monkeypatch, name, ".venv/\n")
+    (wt / ".venv" / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
+    (wt / ".venv" / "lib64").symlink_to("lib")
+    monkeypatch.setattr(prov, "_cwd_unreadable", {3076: ()})
+    command = f"git -C {repo} worktree remove {wt}"
+    verdict = classify_bash(command, cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
+    assert "pid 3076" in verdict.targets[0].reason
+    ctx = CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+
+
+def _pnpm_field_wt(
+    home: Path, monkeypatch: pytest.MonkeyPatch, name: str = "field-ui"
+) -> tuple[Path, Path]:
+    repo, wt = _merged_helm_wt(home, monkeypatch, name, "node_modules/\n")
+    modules = wt / "node_modules"
+    modules.mkdir()
+    (modules / ".modules.yaml").write_text("layoutVersion: 5\n")
+    package = modules / ".pnpm" / "dotenv-cli@8.0.0" / "node_modules" / "dotenv-cli"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"name": "dotenv-cli"}\n')
+    (package / ".env").write_text("SYNTHETIC=1\n")
+    (modules / "dotenv-cli").symlink_to(".pnpm/dotenv-cli@8.0.0/node_modules/dotenv-cli")
+    return repo, wt
+
+
+def test_finished_foreign_pnpm_payload_allowed_only_when_merged_and_clean(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _pnpm_field_wt(home, monkeypatch, "temporary-chats")
+    monkeypatch.setattr(prov, "_cwd_unreadable", {3076: ()})
+    command = f"git -C {repo} worktree remove {wt}"
+    ctx = CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+
+    # Without a merged-PR head, a foreign installed tree remains held.
+    unmerged = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert unmerged.risk is Risk.HIGH, [t.reason for t in unmerged.targets]
+
+    merged_change = _merged_change_for(wt)
+    monkeypatch.setattr(prov, "_gh_prs", lambda repo, branch: [merged_change])
+    monkeypatch.setattr(prov, "_gh_open_prs", lambda repo, branch: [])
+    verdict = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
+    assert "pid 3076" in verdict.targets[0].reason
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+
+    (wt / "draft.txt").write_text("uncommitted\n")
+    dirty = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert dirty.risk is Risk.HIGH, [t.reason for t in dirty.targets]
+    (wt / "draft.txt").unlink()
+    (wt / "README.md").write_text("post-merge local commit\n")
+    _git("add", "README.md", cwd=wt)
+    _git("commit", "-qm", "local commit after merge", cwd=wt)
+    moved = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert moved.risk is Risk.HIGH, [t.reason for t in moved.targets]
+
+
+def test_finished_foreign_payload_preview_agrees_across_command_spellings(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _merged_helm_wt(home, monkeypatch, "preview-parity", ".venv/\n")
+    (wt / ".venv" / "lib").mkdir(parents=True)
+    (wt / ".venv" / "lib64").symlink_to("lib")
+    merged_change = _merged_change_for(wt)
+    monkeypatch.setattr(prov, "_gh_prs", lambda r, b: [merged_change])
+    monkeypatch.setattr(prov, "_gh_open_prs", lambda r, b: [])
+    for command, cwd in (
+        (f"git -C {repo} worktree remove {wt}", repo),
+        (f"git worktree remove {wt}", home),
+    ):
+        verdict = classify_bash(
+            command, cwd=str(cwd), env=_env(home), scratchpad=None, session_id=S2
+        )
+        assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
+        ctx = CallContext(cwd=str(cwd), env=_env(home), scratchpad=None, session_id=S2)
+        preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+        assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+
+
+def test_finished_foreign_directory_links_stay_high_after_merged_proof(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _merged_helm_wt(home, monkeypatch, "field-links", ".venv/\nexternal-root\n")
+    (wt / ".venv" / "lib").mkdir(parents=True)
+    (wt / ".venv" / "lib64").symlink_to("lib")
+    outside = home / "outside-dir"
+    outside.mkdir()
+    other_git = home / "other-repo" / ".git"
+    other_git.mkdir(parents=True)
+    merged_change = _merged_change_for(wt)
+    monkeypatch.setattr(prov, "_gh_prs", lambda r, b: [merged_change])
+    monkeypatch.setattr(prov, "_gh_open_prs", lambda r, b: [])
+    command = f"git -C {repo} worktree remove {wt}"
+    ctx = CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+
+    for link in (wt / "external-root", wt / ".venv" / "external", wt / ".venv" / "to-git"):
+        link.symlink_to(outside if link.name != "to-git" else other_git)
+        verdict = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+        assert verdict.risk is Risk.HIGH, [t.reason for t in verdict.targets]
+        preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+        assert preview.action != "allow"
+        link.unlink()
+
+
+def test_finished_foreign_payload_rechecks_head_after_origin_proof(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _pnpm_field_wt(home, monkeypatch, "field-ui-race")
+    merged_change = _merged_change_for(wt)
+    monkeypatch.setattr(prov, "_gh_prs", lambda r, b: [merged_change])
+    monkeypatch.setattr(prov, "_gh_open_prs", lambda r, b: [])
+    original_git_net = prov._git_net
+    moved = False
+
+    def racing_git_net(args: Sequence[str], cwd: str, *, timeout: float) -> str | None:
+        nonlocal moved
+        out = original_git_net(args, cwd, timeout=timeout)
+        if not moved:
+            moved = True
+            (wt / "race.txt").write_text("new local commit\n")
+            _git("add", "race.txt", cwd=wt)
+            _git("commit", "-qm", "race after merge", cwd=wt)
+        return out
+
+    monkeypatch.setattr(prov, "_git_net", racing_git_net)
+    command = f"git -C {repo} worktree remove {wt}"
+    verdict = classify_bash(command, cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+    assert moved
+    assert verdict.risk is Risk.HIGH, [t.reason for t in verdict.targets]
+    assert "Git HEAD changed during verification" in verdict.targets[0].reason
 
 
 def test_venv_site_packages_relaxes_only_secret_name_matches(tmp_path: Path) -> None:

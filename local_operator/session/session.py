@@ -24171,6 +24171,22 @@ class Session:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
+    def owner_turn_entries(self) -> tuple[tuple[str, str], ...]:
+        """Host-only: ``(session id, row id)`` for each row :meth:`owner_turn_witness` would judge.
+
+        This session's, then each live parent's: a card a subagent raises is answered
+        by the same person whose message the parent may still be holding.
+        """
+        entries: list[tuple[str, str]] = []
+        seen: set[int] = set()
+        session: Any = self
+        while session is not None and id(session) not in seen:
+            seen.add(id(session))
+            if session._run_owner_entry_ids:
+                entries.append((str(session._session_id), session._run_owner_entry_ids[-1]))
+            session = session._parent_session
+        return tuple(entries)
+
     def _plugin_setup_authority(
         self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
     ) -> str:
@@ -34562,6 +34578,7 @@ class Session:
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,
+            owner_turn_entries=self.owner_turn_entries,
             register_profile_action=self._profile_actions.register,
             ask_user=self._ask_user,
             # THE QUEUED-ASK DOOR (design §2.1). ``None`` on the blocking path
@@ -52398,7 +52415,13 @@ class Session:
         The saved slot is CLEARED on the way out, so a later retire while
         serving starts from the hook as it stands NOW rather than at whatever
         it was before the previous drain.
+
+        THE FIRES THE DRAIN ALREADY SWALLOWED COME BACK TOO, whichever hook is in
+        force: restoring the hook only covers fires after this point, and a
+        retiring one is held in the scheduler rather than spooled, so the
+        abandon's inbox drain cannot return it.
         """
+        self._release_held_wakes()
         try:
             if self._wake_deliver_hook != self._spool_wake_to_inbox:
                 return False
@@ -52414,6 +52437,20 @@ class Session:
         except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
             logger.debug("could not restore wake delivery after an abandoned drain", exc_info=True)
             return False
+
+    def _release_held_wakes(self) -> None:
+        """Let this runtime fire the wakes it was holding for a successor.
+
+        Spawned, not awaited: both callers are synchronous, and
+        ``WakeScheduler.release_pending`` waits for the pump's write lock, which
+        ``_queue_wake_rearm`` may be running under. Never raises.
+        """
+        try:
+            scheduler = getattr(self, "_wake", None)
+            if scheduler is not None:
+                self._spawn_background(scheduler.release_pending())
+        except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
+            logger.warning("could not release the wakes held for a successor", exc_info=True)
 
     async def _spool_parked_wake(
         self, wake_message: CustomMessage, *, for_successor: bool = False
@@ -52712,6 +52749,12 @@ class Session:
             "session runtime: wake %s re-armed for the successor (its fire retired the schedule)",
             due.schedule.id,
         )
+        # The departure can be abandoned while a fire is still on its way here (a
+        # turn-end spool awaits its writes), after the abandon's own release has
+        # run. Such a hold has no successor either. Absent on partial hosts, which
+        # only ever hold for a real departure.
+        if not getattr(self, "_leaving_deliveries", True):
+            self._release_held_wakes()
         return True
 
     async def hand_wakes_to_successor(self) -> int:

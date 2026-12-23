@@ -1596,6 +1596,39 @@ class WakeScheduler:
             logger.info("wake scheduler: handed %d pending wake(s) to the successor", handed)
             return handed
 
+    async def release_pending(self) -> int:
+        """Give held handles back to THIS timer: no successor is coming.
+
+        The counterpart of :meth:`handover_pending` for a departure that was
+        ABANDONED (``ServingSessionHandle.end_drain``). A hold is only right while
+        a successor is on its way; a runtime that keeps serving is the only owner
+        left, so a row still held would wait for as long as the process lives
+        (measured 2026-12-22: 12 h, while every later wake in the same session
+        fired on time).
+
+        UNDER THE WRITE LOCK, so it must not be called from a deliver hook: a pump
+        may be mid-delivery when the drain is abandoned, and it assigns
+        ``_schedules`` from its own snapshot when it finishes. Waiting for it also
+        picks up a hold that pump was still about to register.
+
+        Nothing is persisted here: the owned view is unchanged, and the pump that
+        registered the hold already wrote it. The rows are due now, so ``_arm``
+        fires them on the next tick. Returns how many were released.
+        """
+        async with self._write_lock:
+            if self._disposed or not self._held:
+                return 0
+            # ``schedules`` applies the held-row-wins rule, so an id is never live twice.
+            rows = list(self.schedules)
+            released = len(self._held)
+            self._held.clear()
+            self._held_reasons.clear()
+            self._schedules = rows
+            self._arm()
+            self._notify_change()
+            logger.info("wake scheduler: released %d held wake(s) to this runtime", released)
+            return released
+
     def dispose(self) -> None:
         """Cancel the armed timer AND every in-flight tick task. asyncio has
         no ``unref``, so this is the only thing that stops a pending wake

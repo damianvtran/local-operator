@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "cli.network_member",
+  "history_sha256": "a3635d633d3ddf82363a827a6fc43af9d3706a69b29523ac8fc579883cd60a2e",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "8b4a08471e1bc75276bee041b5b2f163b555cf64e851fbede4e1ecfd7d842e7f",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt for PR #4954 (fix/mesh-view-loss-fence, head 06be16d2b73): new namespace cli.network_member with 3 keys (caps_unconfirmed, view_revoke_incomplete, view_revoke_unverified) authored in English by the PR; this pass adds the zh-CN catalogue. No key has arguments or placeholders — the only literal is the named permission 'View', kept Latin in every locale. Source i18n/glossary.md and i18n/style-guides/zh-CN.md. zh-CN: 中继 (glossary), 授权 for grant (as cli.network_join.flag_attestation 池授权), 变更 for change, 撤回 for withdraw, 确认 for confirm, 验证 for verify, 正在运行的中继, 当前版本, 重启 (as wire.sessions_remote_stop.relay_restart); full-width Chinese punctuation, ；（；） inside the sentence, no space between Chinese and Latin runs so 'View授权'; 'View' kept Latin as the named permission. The new English namespace changed the carried set for this locale, so until an independent i18n-auditor appends a passed receipt against this source hash the zh-CN locale is not shipped (per-locale gate) and generate.py --check reports the shipped artifacts stale; regenerated artifacts were not committed by this translator pass. No rendered, pseudo or native audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "cli.network_member",
+      "source_sha256": "72ac94f4ac86521af6814e0fb6b774a2493c1981b47f02b0a57c309911042d46",
+      "context_sha256": "1fc77455ccb9359d0548d9d8b30ea9c04b0fc99bfbb6cd872baa851d559d6e2c",
+      "target_sha256": "8b4a08471e1bc75276bee041b5b2f163b555cf64e851fbede4e1ecfd7d842e7f",
+      "translator": {
+        "agent": "i18n-translator (lopdev team subagent, session 0c93c96fccbd); did not author the English source (added by PR #4954 fix/mesh-view-loss-fence, head 06be16d2b73)",
+        "session": "0c93c96fccbd",
+        "model": "radient/auto",
+        "fallback": "none observed",
+        "date": "2026-12-22"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (lopdev team subagent, independent; did not author the translations or the en source)",
+        "session": "673e7b007e65",
+        "model": "radient/auto",
+        "fallback": "none observed in this session",
+        "date": "2026-12-22",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "Independent audit 2026-12-22 of 3/3 keys vs en 72ac94f4ac86 + sidecar: 中继, 授权, 请-directives, 'View' Latin, full-width ；。; no placeholders/ICU; 0 blocker/major/minor/nit."
+    }
+  ]
+}

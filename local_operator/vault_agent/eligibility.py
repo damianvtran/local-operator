@@ -1252,7 +1252,11 @@ _NATIVE_GRANT_FIELDS = frozenset(
     }
 )
 NATIVE_GRANT_LIMIT = 16
-_NATIVE_GRANT_MAX_AGE = 86_400
+#: The longest agent-access approval this device accepts. The Authority still caps
+#: them at 24 h today; the operator decided on 30 days (2026-12-22) and that server
+#: change is separate. A longer row rejects the whole list, so this must never be
+#: below the server's own maximum.
+NATIVE_GRANT_MAX_AGE = 30 * 86_400
 _NATIVE_GRANT_MIN_AGE = 180
 _NATIVE_TIME_MAX = 4_102_444_800
 
@@ -1296,7 +1300,7 @@ def decode_native_grants(raw: Any, *, gate: Gate, now: float) -> list[Grant]:
             or type(expires) is not int
             or not 1 <= created <= now + 30
             or not now < expires <= _NATIVE_TIME_MAX
-            or not _NATIVE_GRANT_MIN_AGE <= expires - created <= _NATIVE_GRANT_MAX_AGE
+            or not _NATIVE_GRANT_MIN_AGE <= expires - created <= NATIVE_GRANT_MAX_AGE
         ):
             raise ValueError("invalid native grant binding or scope")
         ids.add(did)

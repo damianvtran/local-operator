@@ -813,6 +813,28 @@ class SourceProjectionViews:
         return out
 
 
+def _views_after_append(
+    previous: "TranscriptIndex", facts: list[dict[str, Any]], cut: int
+) -> SourceProjectionViews | None:
+    """``previous``'s views extended to ``facts``, or ``None`` when it is no append.
+
+    ``facts`` keeps ``previous``'s first ``cut`` entries and holds freshly derived
+    ones after that. An incremental refresh always RE-READS its open window, so
+    ``cut`` is normally short of the old table's end while every re-read fact is
+    equal to the one it replaces. Rebuilding the views for that walked every row of
+    the session in Python on every append (~65 ms of GIL per 90k rows, in the
+    server and in each session's runtime). Comparing the window costs the window.
+
+    The old, equal facts are put back into ``facts`` so the table and the views keep
+    naming the same objects.
+    """
+    old = previous.source_projection_facts
+    if not previous._origins_complete or facts[cut : len(old)] != old[cut:]:
+        return None
+    facts[cut : len(old)] = old[cut:]
+    return previous.source_views.extend_append_only(facts[len(old) :], origins_complete=True)
+
+
 def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
     """Extract IDs/flags before rail classification drops semantic information.
 
@@ -926,14 +948,20 @@ def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
     return fact
 
 
-def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, Any]) -> bool:
-    """Cache structure/origins are validated, not silently repaired/truncated."""
+def valid_source_projection_facts(
+    facts: Any, scan: ScanState, rows: dict[str, Any], *, first_seq: int = 0
+) -> bool:
+    """Cache structure/origins are validated, not silently repaired/truncated.
+
+    ``first_seq`` judges a SUFFIX of the table by the same rules: ``facts`` then
+    starts at that ordinal and ``rows`` holds only the ids it introduces.
+    """
     # ``ScanState.rows`` is NOT cross-checked against ``len(facts)``: documents
     # written before the total was recorded on the incremental path hold a
     # suffix-only count, and rejecting them would force a rescan of every such
     # cache. Contiguous fact ordinals plus last-ID origins validate the complete
     # table without mistaking a valid append for corruption.
-    if not isinstance(facts, list) or not 0 <= scan.window_rows <= len(facts):
+    if not isinstance(facts, list) or not 0 <= scan.window_rows <= first_seq + len(facts):
         return False
     allowed = {
         "id",
@@ -957,7 +985,7 @@ def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, A
     }
     flag_enums = {"injection", "hidden", "ask", "incomplete", "opaque_causal", "global_unknown"}
     last = {}
-    for seq, fact in enumerate(facts):
+    for seq, fact in enumerate(facts, first_seq):
         if (
             not isinstance(fact, dict)
             or set(fact) - allowed
@@ -1458,11 +1486,21 @@ _STAGED_GRACE_S = 3600.0
 _ParseMemo = tuple[tuple[int, int, int], Any, "dict[str, Any] | None", dict[str, Any]]
 _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 _PARSED_SESSIONS = 4
-#: Approximate in-memory byte budget for ``_PARSED`` (always keeps at least 1
-#: entry so a single large active session still hits memo).
+#: What ``_PARSED`` RESTS at, by :func:`_estimate_index_bytes` (always keeps at
+#: least 1 entry so a single large active session still hits memo).
 _PARSED_MAX_BYTES = 128 * 1024 * 1024
+#: What it may hold while every entry is IN USE. One session of 278k rows (seen live)
+#: is over the resting budget by itself, so each refresh of any other session evicted
+#: it and its next append decoded the whole index again: seconds of GIL, and a larger
+#: peak than keeping it. Above this the oldest goes even if it is in use.
+_PARSED_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+#: An entry untouched this long is not in use, and is dropped if over the resting budget.
+_PARSED_IDLE_S = 120.0
 _PARSED_SIZES: dict[str, int] = {}
+_PARSED_USED: dict[str, float] = {}
 _PARSED_BYTES = 0
+#: The one pending trim, armed only while over the resting budget.
+_PARSED_TRIM: threading.Timer | None = None
 
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
@@ -2036,7 +2074,7 @@ def _read_indexed(
     with _PARSED_LOCK:
         memo = _PARSED.get(str(path))
         if memo is not None and memo[0] == identity:
-            _PARSED.move_to_end(str(path))
+            _touch_parsed_locked(str(path))
     if memo is not None and memo[0] == identity:
         raw = {**memo[3], "_publication_identity": identity}
         # The same version gate ``_index_from_raw`` applies: a memo made under
@@ -2044,6 +2082,15 @@ def _read_indexed(
         if raw.get("version") != TRANSCRIPT_INDEX_VERSION:
             return raw, None
         return raw, _detached(memo[1], identity)
+    if memo is not None:
+        caught_up = _catch_up(path, memo)
+        if caught_up is not None:
+            # Always kept, even for a read-only caller: it replaces this path's own
+            # entry and shares almost every object with it, so nothing extra stays.
+            index, small = caught_up
+            receipt = small["_publication_identity"]
+            _remember_parse(path, receipt, index, small)
+            return small, _detached(index, receipt)
     supplied = _PREVIOUS_INDEX.get()
     if (
         supplied is not None
@@ -2066,6 +2113,136 @@ def _read_indexed(
         if isinstance(receipt, tuple) and len(receipt) == 3:
             _remember_parse(path, receipt, index, raw)
     return raw, index
+
+
+def _catch_up(path: Path, memo: _ParseMemo) -> tuple[TranscriptIndex, dict[str, Any]] | None:
+    """The publication on disk, derived from an older parse plus the frames since it.
+
+    WHY. A live session has two writers: its runtime republishes after every durable
+    row, and the desktop server refreshes the same index for the page it shows. Each
+    publication replaces the head, so each one invalidated the other process's memo
+    and cost it a decode of the WHOLE document: ~1 s of CPU per 90k rows, with
+    ``json.loads`` never releasing the GIL. In the server that was the event loop's
+    longest pause. The snapshot has not moved, though, and the delta is append-only,
+    so the bytes this process has not seen are just the new frames.
+
+    ``None`` is "decode the document", and covers everything but that one case:
+    another snapshot or lineage, a shorter delta, damage, or a frame that does not
+    apply cleanly. The checks are :func:`_index_from_raw`'s, made on the new part
+    only; the part before it passed them when it was parsed.
+    """
+    _identity, base, store, _small = memo
+    if store is None or not base._origins_complete or not base.journal_generation:
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            stamp = os.fstat(handle.fileno())
+            if stamp.st_size > 256 * 1024:
+                return None  # a whole document, not a head
+            head = json.loads(handle.read())
+        new_store = head["store"]
+        same = ("snapshot", "delta", "snapshot_bytes", "encoding")
+        if (
+            head["version"] != TRANSCRIPT_INDEX_VERSION
+            or head["journal_generation"] != base.journal_generation
+            or any(new_store.get(key) != store.get(key) for key in same)
+            or new_store["length"] < store["length"]
+            or new_store["frames"] < store["frames"]
+        ):
+            return None
+        data = b""
+        if new_store["length"] > store["length"]:
+            with _store_paths(path.parent, path.stem, store)[1].open("rb") as handle:
+                handle.seek(store["length"])
+                data = handle.read(new_store["length"] - store["length"])
+            if len(data) != new_store["length"] - store["length"]:
+                return None
+        index = _apply_frames(base, head, _frames(data, new_store["frames"] - store["frames"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return None
+    if index is None:
+        return None
+    head["_publication_identity"] = (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns)
+    return index, head
+
+
+_FRAME_TYPES: dict[str, Callable[[Any], Any]] = {
+    "checkpoints": Checkpoint.from_payload,
+    "messages": MessageDoc.from_payload,
+    "runs": RunRecord.from_payload,
+    "condensed_runs": CondensedRunSummary.from_payload,
+    "source_projection_facts": lambda fact: fact,
+}
+
+
+def _apply_frames(
+    base: TranscriptIndex, head: dict[str, Any], frames: list[dict[str, Any]]
+) -> TranscriptIndex | None:
+    """``base`` with ``frames`` and the head's fields applied; ``base`` is untouched."""
+    scan = ScanState.from_payload(head["scan"])
+    size = head["sig"]["size"]
+    if scan is None or type(size) is not int or not isinstance(head["coverage"], dict):
+        return None
+    tail_facts = _valid_tail_facts(head["tail_facts"], size)
+    if tail_facts is None:
+        return None
+    # Fold the frames into ONE cut and suffix per section, so a long gap between
+    # reads copies the history once rather than once per frame.
+    lists: dict[str, list[Any]] = {}
+    facts_cut = 0
+    for section, typed in _FRAME_TYPES.items():
+        old = getattr(base, section)
+        cut, tail = len(old), []
+        for frame in frames:
+            keep = int(frame["keep"][section])
+            if not 0 <= keep <= cut + len(tail):
+                return None
+            tail = tail[: max(0, keep - cut)] + frame["tail"][section]
+            cut = min(cut, keep)
+        items = [typed(item) for item in tail]
+        if any(item is None for item in items):
+            return None
+        lists[section] = old[:cut] + items
+        facts_cut = cut  # the facts table is the last section
+    facts = lists["source_projection_facts"]
+    # The two id maps follow from the facts and the frames' spans: an id's row is its
+    # LAST ordinal. Any id a frame dropped must come back in the suffix, because its
+    # row would otherwise be an earlier one that no frame names.
+    rows, ranges = dict(base.journal_rows), dict(base.journal_ranges)
+    for fact in base.source_projection_facts[facts_cut:]:
+        if fact["id"] and rows.get(fact["id"], -1) >= facts_cut:
+            del rows[fact["id"]]
+            ranges.pop(fact["id"], None)
+            if fact["id"] in base.source_views.duplicates:
+                return None
+    new_rows = {fact["id"]: fact["seq"] for fact in facts[facts_cut:] if fact["id"]}
+    spans: dict[str, Any] = {}
+    for frame in frames:
+        spans.update(frame["tail"]["journal_ranges"])
+    if not valid_source_projection_facts(facts[facts_cut:], scan, new_rows, first_seq=facts_cut):
+        return None
+    for id_, seq in new_rows.items():
+        if not _valid_byte_range(spans[id_], size):
+            return None
+        rows[id_], ranges[id_] = seq, (spans[id_][0], spans[id_][1])
+    views = _views_after_append(base, facts, facts_cut)
+    naming = head.get("naming")
+    return TranscriptIndex(
+        checkpoints=lists["checkpoints"],
+        messages=lists["messages"],
+        runs=lists["runs"],
+        condensed_runs=lists["condensed_runs"],
+        sig=head["sig"],
+        coverage=head["coverage"],
+        naming=naming if isinstance(naming, dict) else {},
+        scan=scan if scan.rows == len(facts) else replace(scan, rows=len(facts)),
+        tail_facts=tail_facts,
+        journal_generation=base.journal_generation,
+        journal_rows=rows,
+        journal_ranges=ranges,
+        source_projection_facts=facts,
+        _precomputed_views=(facts, rows, views) if views is not None else None,
+    )
 
 
 def _read_head_only(path: Path) -> dict[str, Any] | None:
@@ -2121,18 +2298,58 @@ def _remember_parse(
     path_key = str(path)
     est_bytes = _estimate_index_bytes(index)
     with _PARSED_LOCK:
-        prev_size = _PARSED_SIZES.pop(path_key, 0)
-        _PARSED_BYTES = max(0, _PARSED_BYTES - prev_size)
+        _drop_parsed_locked(path_key)
         _PARSED[path_key] = (identity, _detached(index, identity), store, small)
         _PARSED_SIZES[path_key] = est_bytes
         _PARSED_BYTES += est_bytes
+        _touch_parsed_locked(path_key)
+        _trim_parsed_locked()
+
+
+def _touch_parsed_locked(path_key: str) -> None:
+    """Mark one entry as in use now. Call with ``_PARSED_LOCK`` held."""
+    if path_key in _PARSED:
         _PARSED.move_to_end(path_key)
-        while len(_PARSED) > _PARSED_SESSIONS or (
-            len(_PARSED) > 1 and _PARSED_BYTES > _PARSED_MAX_BYTES
-        ):
-            evicted_key, _ = _PARSED.popitem(last=False)
-            evicted_size = _PARSED_SIZES.pop(evicted_key, 0)
-            _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_size)
+        _PARSED_USED[path_key] = time.monotonic()
+
+
+def _drop_parsed_locked(path_key: str) -> None:
+    """Forget one entry and its weight. Call with ``_PARSED_LOCK`` held."""
+    global _PARSED_BYTES
+    _PARSED.pop(path_key, None)
+    _PARSED_USED.pop(path_key, None)
+    _PARSED_BYTES = max(0, _PARSED_BYTES - _PARSED_SIZES.pop(path_key, 0))
+
+
+def _trim_parsed_locked() -> None:
+    """Evict oldest first down to the budgets. Call with ``_PARSED_LOCK`` held.
+
+    Only what is held ABOVE the resting budget depends on time, so a runtime that
+    keeps just its own session never drops it for being quiet and never arms a timer.
+    """
+    global _PARSED_TRIM
+    while len(_PARSED) > 1:
+        oldest = next(iter(_PARSED))
+        idle = time.monotonic() - _PARSED_USED.get(oldest, 0.0)
+        if len(_PARSED) <= _PARSED_SESSIONS:
+            if _PARSED_BYTES <= _PARSED_MAX_BYTES:
+                break
+            if _PARSED_BYTES <= _PARSED_IN_USE_MAX_BYTES and idle < _PARSED_IDLE_S:
+                # Nothing may refresh again, so the release cannot wait for one.
+                if _PARSED_TRIM is None:
+                    _PARSED_TRIM = threading.Timer(_PARSED_IDLE_S - idle, _trim_parsed_when_idle)
+                    _PARSED_TRIM.name = "transcript-index-trim"
+                    _PARSED_TRIM.daemon = True
+                    _PARSED_TRIM.start()
+                break
+        _drop_parsed_locked(oldest)
+
+
+def _trim_parsed_when_idle() -> None:
+    global _PARSED_TRIM
+    with _PARSED_LOCK:
+        _PARSED_TRIM = None
+        _trim_parsed_locked()
 
 
 @contextmanager
@@ -2821,11 +3038,7 @@ def evict_transcript_index_cache(
                 grand_total -= bucket.total_bytes
                 key = str(index_path(config_dir, sid))
                 with _PARSED_LOCK:
-                    if key in _PARSED:
-                        _PARSED.pop(key, None)
-                        evicted_sz = _PARSED_SIZES.pop(key, 0)
-                        global _PARSED_BYTES
-                        _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_sz)
+                    _drop_parsed_locked(key)
     return removed
 
 
@@ -5364,17 +5577,8 @@ def _scan_incremental(
     wm_off, wm_rows = _watermark_for(
         new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
     )
-    precomputed_inc = (
-        (
-            source_facts,
-            journal_rows,
-            previous.source_views.extend_append_only(
-                source_facts[facts_cut:], origins_complete=True
-            ),
-        )
-        if origins_hint is True and facts_cut == len(prev_facts)
-        else None
-    )
+    views = _views_after_append(previous, source_facts, facts_cut) if origins_hint else None
+    precomputed_inc = (source_facts, journal_rows, views) if views is not None else None
     inc_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
     return TranscriptIndex(
         checkpoints=checkpoints,
@@ -5892,6 +6096,20 @@ def hold_paint(config_dir: str | Path, session_id: str) -> Callable[[], None]:
     return release
 
 
+def hold_pick(config_dir: str | Path, session_id: str) -> Callable[[], None]:
+    """Make background scans give way to a settings pick; returns the release.
+
+    Under a key of its own (no session id contains a colon), not the session's: a
+    paint hold also defers the START of its own session's scan for up to
+    :data:`_PAINT_HOLD_CEILING_S`, which is right for a first frame and wrong for a
+    pick, whose attempt may start a runtime. This way every scan treats a pick as
+    another conversation's open: at most :data:`_YIELD_BUDGET_S` before it starts and
+    the same while it runs, and nothing at all once the hold is
+    :data:`_YIELD_HOLD_STALE_S` old.
+    """
+    return hold_paint(config_dir, f"pick:{session_id}")
+
+
 # ---------------------------------------------------------------------------
 # Yielding to other opens: a background scan never starves another first frame
 # ---------------------------------------------------------------------------
@@ -6224,6 +6442,17 @@ def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
     )
 
 
+def _touch_resident(key: tuple[str, str]) -> None:
+    """Mark a session served from ``_RESIDENT`` as in use (loop thread only).
+
+    Its parse memo too: a page polling a quiet session never reads that memo, which
+    would otherwise look idle and be dropped just before the session's next append.
+    """
+    _RESIDENT.move_to_end(key)
+    with _PARSED_LOCK:
+        _touch_parsed_locked(str(index_path(*key)))
+
+
 def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float | None) -> None:
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
@@ -6460,7 +6689,7 @@ def fresh_resident(config_dir: str | Path, session_id: str) -> TranscriptIndex |
         stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
     )
     if st is not None and _sig_matches(index.sig, st) and cache_stable:
-        _RESIDENT.move_to_end(key)
+        _touch_resident(key)
         return index
     return None
 
@@ -6874,7 +7103,7 @@ async def checkpoints_view(
             or (stamp is not None and cache_st is not None and stamp == cache_st.st_mtime)
         )
         if st is not None and _sig_matches(resident_index.sig, st) and cache_stable:
-            _RESIDENT.move_to_end(key)
+            _touch_resident(key)
             return _manifest_state(session_id, "ready", resident_index, _mtime_or_none(cache_st))
     from local_operator.session import index_read_model
 
@@ -7059,7 +7288,7 @@ def _reset_for_tests() -> None:
     :data:`_RESIDENT_SESSIONS` entries alive across them, so a suite must be
     able to start clean.
     """
-    global _PARSED_BYTES, _RESIDENT_BYTES
+    global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _RESIDENT.clear()
@@ -7069,7 +7298,11 @@ def _reset_for_tests() -> None:
     with _PARSED_LOCK:
         _PARSED.clear()
         _PARSED_SIZES.clear()
+        _PARSED_USED.clear()
         _PARSED_BYTES = 0
+        if _PARSED_TRIM is not None:
+            _PARSED_TRIM.cancel()
+            _PARSED_TRIM = None
     _FAILURES.clear()
     _PAINT_HOLDS.clear()
     _PAINT_HOLD_SINCE.clear()
