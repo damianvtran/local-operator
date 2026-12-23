@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from local_operator.harness.types import Message
+from local_operator.session import journal_order
 from local_operator.session import transcript_index as ti
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.transcript import Transcript
@@ -77,6 +78,9 @@ async def test_rejected_commit_proof_requests_one_authoritative_reconcile(
 ):
     ti._reset_for_tests()
     session_id = "order-recovery-fixture"
+    # The resident refresh is what this test gates; a session keeps one only once
+    # a peer-cycle reader has asked for the whole index.
+    journal_order.want_full_index(tmp_path, session_id)
     transcript = Transcript(tmp_path / "sessions" / session_id)
     await transcript.append_custom("subagent_roster", {"revision": 1})
     await transcript.append_custom("subagent_roster", {"revision": 2})
