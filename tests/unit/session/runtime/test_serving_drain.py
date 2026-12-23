@@ -2031,6 +2031,102 @@ async def test_a_stop_after_the_hold_is_honoured(tmp_path: Path) -> None:
     await session.dispose()
 
 
+async def _arrive(session: Session, arrival: str) -> None:
+    if arrival == "monitor":
+        session._send_monitor_message(_monitor_update("held news"), busy=False)
+    elif arrival == "answer":
+        await session.deliver_ask_messages(
+            [
+                CustomMessage(
+                    custom_type="ask_response",
+                    attribution="user",
+                    details={"ask_id": "a1", "status": "answered", "text": "held news"},
+                )
+            ]
+        )
+    else:
+        await session._on_job_completed("held news", "held news", _settled("held news"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["no-move", "abandoned", "completed"])
+@pytest.mark.parametrize(("arrival", "turns"), [("monitor", 1), ("answer", 1), ("job", 0)])
+async def test_a_stopped_turn_does_not_silence_what_arrives_during_a_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrival: str, turns: int, outcome: str
+) -> None:
+    """The stop flags outlive the turn they stopped, until the next one opens.
+
+    New work gets its turn anyway, with or without a move. Only the echo of the
+    stopped work (a job result) does not.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    handle, session, stream = _delivery_host(tmp_path)
+    await handle.abort()
+    assert session._deliberate_stop_noted and session._abort_requested, "precondition"
+
+    if outcome != "no-move":
+        assert handle.begin_drain("runtime-retired") is True
+    await _arrive(session, arrival)
+    await _until_held(handle, session, "held news")
+    if outcome == "abandoned":
+        assert stream.requests == [], "precondition: a leaving runtime opened no turn"
+        assert handle.end_drain() is True
+        await process_module._keep_loaded_build(handle, object(), "new", 0, publish_failure=False)
+    elif outcome == "completed":
+        await session.dispose()
+        handle, session, stream = _delivery_host(tmp_path)
+        await process_module._drain_inbox_into(handle)
+    await _until(lambda: len(stream.requests) >= turns and not handle.is_busy())
+    await process_module._drain_inbox_into(handle)
+    await asyncio.sleep(0.05)
+    assert len(stream.requests) == turns
+    assert _requests_naming(stream, "held news") == turns
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_session_stopped_during_a_move_is_not_reopened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopping the SESSION is not stopping a turn: nothing new is handed on."""
+    from local_operator.wakes.spooled import spool_owes_turn
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    handle, session, stream = _delivery_host(tmp_path)
+    handle.on_stop_requested = lambda: None  # the process's exit, driven below
+    assert handle.begin_drain("runtime-retired") is True
+    handle.request_stop()
+    await _arrive(session, "monitor")
+    await _until_held(handle, session, "held news")
+    await session.dispose()
+    assert stream.requests == []
+    assert spool_owes_turn(session.transcript.directory) is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_handoff_write_still_owes_the_turn_if_the_session_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.session.runtime import inbox
+
+    def refuse(*_args: Any, **_kwargs: Any) -> bool:
+        raise OSError("disk full")
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    handle, session, stream = _delivery_host(tmp_path)
+    assert handle.begin_drain("runtime-retired") is True
+    with monkeypatch.context() as broken:
+        broken.setattr(inbox, "append_for_successor", refuse)
+        await _arrive(session, "monitor")
+        await _until_held(handle, session, "held news")
+    assert peek_inbox(session.transcript.directory) == []
+    assert handle.end_drain() is True
+    await process_module._keep_loaded_build(handle, object(), "new", 0, publish_failure=False)
+    await _until(lambda: len(stream.requests) == 1 and not handle.is_busy())
+    assert _requests_naming(stream, "held news") == 1
+    await session.dispose()
+
+
 @pytest.mark.asyncio
 async def test_leaving_again_before_the_turn_opens_still_owes_it(tmp_path: Path) -> None:
     handle, session, stream = _delivery_host(tmp_path)

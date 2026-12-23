@@ -7802,6 +7802,8 @@ class Session:
         #: the same clean-exit ordering, so the dispose rung always runs and
         #: would otherwise relabel a user's own cancel as an error.
         self._deliberate_stop_noted: bool = False
+        #: ``lop stop`` / ``/stop`` on the whole session (``note_session_stop``).
+        self._session_stop_noted: bool = False
         # The loop's held end owns billing, but a later post-turn compaction owns
         # occupancy. Carry that newer level to the boundary without rewriting the
         # usage objects that lifetime cost and analytics still need.
@@ -26033,6 +26035,15 @@ class Session:
         self._cut_off_cause = cause
         self._cut_off_detail = detail
 
+    def note_session_stop(self) -> None:
+        """The user is ending the SESSION, not just its turn: hand on no new work.
+
+        ``note_deliberate_stop`` cannot say this. It also covers a turn stop, after
+        which work that arrives is still owed a turn. Never cleared: the process
+        exits.
+        """
+        self._session_stop_noted = True
+
     def note_deliberate_stop(self) -> None:
         """Record positive evidence that THIS turn is a user's own stop.
 
@@ -38448,15 +38459,23 @@ class Session:
             if getattr(job, "consumed", False):
                 return
         epoch = self._abort_epoch
-        if self._is_stopped_work_residue([message]):
-            # The echo of work the user stopped, not a new instruction.
-            if self._abort_requested:
-                return
-            epoch = epoch if handoff_epoch is None else handoff_epoch
-        if handoff_epoch is not None:
-            await self._spool_held_job_result(message, epoch)
+        # The echo of work the user stopped is not a new instruction. Anything
+        # else is, exactly as it is with no departure in progress: the stop flags
+        # stay set until the next turn opens, so they cannot refuse it.
+        if self._is_stopped_work_residue([message]) and (
+            self._abort_requested
+            or (
+                handoff_epoch is not None
+                and (self._deliberate_stop_noted or handoff_epoch != epoch)
+            )
+        ):
             return
-        # Tracked, so a turn that already carries the row settles it.
+        if handoff_epoch is not None:
+            # The user is ending the session itself: a successor would reopen it.
+            if self._session_stop_noted or await self._spool_held_job_result(message):
+                return
+        # Tracked, so a turn that already carries the row settles it. A row whose
+        # inbox write failed lands here too: this runtime may still be staying.
         self.track_held_job_results([message.id])
         self._held_for_this_runtime[message.id] = (message, epoch)
         if not self._leaving_deliveries:
@@ -38502,13 +38521,11 @@ class Session:
         if self._held_job_handoff_epoch is None:
             self._held_job_handoff_epoch = self._abort_epoch
 
-    async def _spool_held_job_result(
-        self, message: CustomMessage, handoff_epoch: int | None
-    ) -> None:
-        # A stop before registration prevents publication; a stop after
-        # registration snapshots the exact ID even if the append has not landed.
-        if handoff_epoch != self._abort_epoch or self._one_shot_exit or self._deliberate_stop_noted:
-            return
+    async def _spool_held_job_result(self, message: CustomMessage) -> bool:
+        """Reference the row in the inbox. False if that write failed."""
+        # The caller refuses what a stop already covered. A stop after the
+        # registration below snapshots the exact ID even if the append has not
+        # landed.
         from local_operator.session.runtime.inbox import (
             SOURCE_HELD_JOB_RESULT,
             InboxLine,
@@ -38518,10 +38535,10 @@ class Session:
 
         directory = self._transcript.directory
         if directory is None:
-            return
+            return False
         self.track_held_job_results([message.id])
         if message.id not in self._tracked_held_job_results:
-            return
+            return True  # some turn already read it
         # Persist only the reference. Job text, presentation and ID already
         # belong to the transcript, even if compaction moves it out of context.
         line = InboxLine(
@@ -38535,11 +38552,12 @@ class Session:
             if await await_spool_write(
                 append_for_successor, self._config_dir, directory, line, cwd=str(self._cwd)
             ):
-                return
+                return True
         except Exception:  # noqa: BLE001 — the transcript card is still durable
             logger.warning("could not hand off held job result %s", message.id, exc_info=True)
-            return
+            return False
         logger.warning("could not hand off held job result %s", message.id)
+        return False
 
     def held_job_result_settled(self, row_id: str) -> bool:
         return any(

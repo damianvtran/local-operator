@@ -4232,6 +4232,9 @@ class ServingSessionHandle(SessionHandle):
         now requires positive evidence for ``interrupted``) would have to guess.
         """
         self._note_deliberate_stop()
+        note_session_stop = getattr(self._session, "note_session_stop", None)
+        if not self._exit_committed and callable(note_session_stop):
+            note_session_stop()
         self._goal_stopping = True
         self._goal_continuations_open = False
         self._deny_pending_gates()
