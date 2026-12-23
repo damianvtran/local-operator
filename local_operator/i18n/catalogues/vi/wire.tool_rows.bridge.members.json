@@ -6,5 +6,5 @@
   "wire.tool_rows.bridge.members.remove.failed": "Không thể xóa thành viên khỏi cuộc trò chuyện",
   "wire.tool_rows.bridge.members.remove.running": "Đang xóa thành viên khỏi cuộc trò chuyện",
   "wire.tool_rows.bridge.members.remove.settled": "Đã xóa thành viên khỏi cuộc trò chuyện",
-  "wire.tool_rows.bridge.members.remove.unchanged": "Không có trong cuộc trò chuyện"
+  "wire.tool_rows.bridge.members.remove.unchanged": "Đã không còn trong cuộc trò chuyện"
 }
