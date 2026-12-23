@@ -5183,6 +5183,12 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only <config>/vault/local_stop.json on local resume or disconnect",
     ),
     # -- Radient Vault Transfer Inbox device metadata -------------------------
+    (
+        "local_operator/vault_agent/auto.py::_sweep_torn_writes",
+        "<path>.unlink",
+        "Removes only <config>/vault/.auto_setup.json.*.tmp files a crash left half-written, "
+        "under the lock every writer of that record holds",
+    ),
     # ``vault_agent/transfer_runtime.py`` persists non-secret Transfer Inbox v1
     # device bindings solely at the fixed config path
     # ``<config>/vault/transfer_devices.json`` (never a session ID or transcript).
