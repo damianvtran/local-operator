@@ -27,6 +27,7 @@ from typing import NamedTuple
 
 from local_operator.guardrails import hostpath, native_shell
 from local_operator.guardrails.resolve import (
+    _ANSI_RE,
     _APPEND_RE,
     _ASSIGN_RE,
     _COMPOUND_CLOSER_OF,
@@ -36,9 +37,7 @@ from local_operator.guardrails.resolve import (
     _SHELL_C_WORDS,
     Expanded,
     _decode_ansi_c,
-    _drop_unopened_closers,
     _fd_redirect_merge,
-    _Part,
     _peel_wrappers,
     _PipeFlow,
     _RawWord,
@@ -46,7 +45,6 @@ from local_operator.guardrails.resolve import (
     _shell_call,
     _strip_grouping,
     _strip_trailing_redirects,
-    _subshell_edges,
     lex,
     scan,
 )
@@ -66,6 +64,8 @@ _OPENER_RE = re.compile(
     r"|(?:!|time(?:\s+-p)?|do|then|else|elif)(?=\s))"
 )
 _CLOSER_RE = re.compile(r"\s*(\}|fi|done|esac)(?=[\s)]|$)")
+#: What stands between two words when the second is the file of a redirect.
+_REDIRECT_TO_RE = re.compile(r"[<>][-|&]?\s*\Z")
 #: How far out a closer looks for its opener. Only text bash rejects needs more.
 _MAX_UNMATCHED = 64
 _SUBSTITUTION_RE = re.compile(r"[$<>]\(|`")
@@ -87,47 +87,62 @@ def _opening(text: str) -> tuple[list[str], int]:
     return found, at
 
 
+def _ending(text: str) -> tuple[int, list[str]]:
+    """Where the command in ``text`` ends, and the closers from the first ``)`` after it.
+
+    Bash takes redirects after a closer, and then more closers: ``ls > a) > b) fi``. A
+    ``)`` with anything else behind it closes nothing, it ends a ``case`` pattern.
+    """
+    end, closers = len(text), list[str]()
+    if ")" not in text:
+        return end, closers
+    spans: list[tuple[int, int]] = []
+    scan(text, spans=spans, decode=_decoded)
+    opened = last = 0
+    for start, stop in spans:
+        word = text[start:stop]
+        if word == ")" and not opened:
+            end = end if closers else start
+            closers.append(word)
+        elif closers and word in _CLOSER_OF.values():
+            closers.append(word)
+        elif not (closers and _REDIRECT_TO_RE.search(text[last:start])):
+            end, closers = len(text), []
+            opened += (word == "(") - (word == ")")
+        last = stop
+    return end, closers
+
+
 def bare_command(text: str) -> str:
     """``text`` without the grouping around it: ``(git add .) 2>&1`` is ``git add .``.
 
     Also without ``NAME=$(…)`` in front, whose words are not this command's.
     """
-    bare = _strip_grouping(text[_opening(text)[1] :])
+    text = text[_opening(text)[1] :]
+    end, closers = _ending(text)
+    bare = _strip_grouping(text[:end])
     if _ASSIGN_RE.match(bare) and _SUBSTITUTION_RE.search(bare):
         spans: list[tuple[int, int]] = []
-        scan(bare, spans=spans)
+        scan(bare, spans=spans, decode=_decoded)
         at = 0
-        for start, end in spans:
-            if not _ASSIGN_RE.match(bare[start:end]):
+        for start, stop in spans:
+            if not _ASSIGN_RE.match(bare[start:stop]):
                 break
-            at = end
+            at = stop
         bare = bare[at:].lstrip()
     ends = _strip_trailing_redirects(bare)
     inner = _strip_grouping(ends)
-    return bare if inner == ends else inner
+    return bare if inner == ends and not closers else inner
 
 
 def _closers(text: str) -> list[str]:
-    """The closers in a piece. The lexer cuts before each, so words lead and ``)`` ends it."""
+    """Every closer in a piece. The lexer cuts before a word that is one, so those lead."""
     found: list[str] = []
     at = _opening(text)[1]
     while (head := _CLOSER_RE.match(text, at)) is not None:
         found.append(head[1])
         at = head.end()
-    ends = _strip_trailing_redirects(text[at:])
-    return found + [")"] * _subshell_edges(ends)[1]
-
-
-def _ungrouped(words: list[_RawWord]) -> list[_RawWord]:
-    """``words`` without the ``)`` that ends a group before a redirect: ``bash) <<< x``."""
-    last = words[-1].parts[-1] if words and words[-1].parts else None
-    if last is None or last.kind != "bare":
-        return words
-    text = _drop_unopened_closers(last.text, {")": "("})[0]
-    if text == last.text:
-        return words
-    kept = [*words[-1].parts[:-1], *([_Part("bare", text)] if text else [])]
-    return [*words[:-1], *([_RawWord(kept, words[-1].broken)] if kept else [])]
+    return found + _ending(text[at:])[1]
 
 
 class Script(NamedTuple):
@@ -199,6 +214,8 @@ class NestedScripts:
         )
         self._back_to = here if split_off or (fed and not openers) else None
         for closer in _closers(text):
+            if closer == ")" and self._open and self._open[-1].closer == "esac":
+                continue  # a pattern on a line of its own
             if not any(entry.closer == closer for entry in self._open[-_MAX_UNMATCHED:]):
                 continue
             while (ended := self._open.pop()).closer != closer:
@@ -222,6 +239,8 @@ class NestedScripts:
             return [Script(self._file(index, words, 0), here=True)] if words.raw else []
         if name in _SHELL_C_WORDS:
             call = _shell_call([self._text(word) for word in words.raw])
+            if call.checks_only:
+                return []
             if call.script is not None:
                 return [Script(self._text(words.raw[call.script]))]
             if call.wants_c:
@@ -244,7 +263,7 @@ class NestedScripts:
         text = self._lines[index][0]
         if not _SUBSTITUTION_RE.search(text):
             return []
-        words, redirects = scan(text)
+        words, redirects = scan(text, decode=_decoded)
         return [
             part.text
             for word in (*words, *(target for _op, target in redirects))
@@ -255,10 +274,9 @@ class NestedScripts:
     # -- words -----------------------------------------------------------------
     def _words(self, index: int) -> _Words:
         line = self._lines[index][0]
-        raw, _redirects = scan(bare_command(line))
-        raw = _ungrouped(raw)
+        raw, _redirects = scan(bare_command(line), decode=_decoded)
         # From the whole line: ``(cd x && bash) <<< '…'`` feeds the group.
-        redirects = scan(line)[1] if "<<<" in line else []
+        redirects = scan(line, decode=_decoded)[1] if "<<<" in line else []
         names = ["".join(part.text for part in word.parts) for word in raw]
         at = 0
         while at < len(raw) and (
@@ -346,7 +364,7 @@ def _echoed(args: Sequence[str]) -> str:
         end = "" if "n" in args[at] else end
         at += 1
     text = " ".join(args[at:])
-    return _readable(_decode_ansi_c(text) if escapes else text) + end
+    return _readable(_decoded(text) if escapes else text) + end
 
 
 def _formatted(args: Sequence[str]) -> str:
@@ -354,7 +372,7 @@ def _formatted(args: Sequence[str]) -> str:
     args = args[args[:1] == ["--"] :]
     if not args or args[0].startswith("-v"):  # ``-v NAME`` prints nothing
         return ""
-    literals = [_decode_ansi_c(part) for part in _CONVERSION_RE.split(args[0])]
+    literals = [_decoded(part) for part in _CONVERSION_RE.split(args[0])]
     conversions = _CONVERSION_RE.findall(args[0])
     values, at = args[1:], 0
     room = _MAX_PRINTF_GROWTH * sum(len(arg) + 1 for arg in args)
@@ -367,12 +385,30 @@ def _formatted(args: Sequence[str]) -> str:
                 out.append("%")
             elif at < len(values):
                 value = values[at]
-                out.append(_decode_ansi_c(value) if conversion[-1] == "b" else value)
+                out.append(_decoded(value) if conversion[-1] == "b" else value)
                 at += 1
             out.append(literal)
         room -= len(args[0]) + 1
         if at == started or at >= len(values) or room < 0:
             return _readable("".join(out))
+
+
+def _decoded(body: str) -> str:
+    """An escaped text as the rating reads it, but never an error.
+
+    One number that is no character must not hide the rest of the command. Bash drops
+    the largest; what it writes for the others is in no name or command here.
+    """
+
+    def one(escape: re.Match[str]) -> str:
+        try:
+            text = _decode_ansi_c(escape[0])
+        except (OverflowError, ValueError):
+            return ""
+        # Half of a character pair cannot be passed to a program or a file call.
+        return "\ufffd" if "\ud800" <= text <= "\udfff" else text
+
+    return _ANSI_RE.sub(one, body)
 
 
 def _readable(text: str) -> str:

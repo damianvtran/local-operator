@@ -57,7 +57,11 @@ from local_operator.guardrails.repository_reach import (
     is_git_dir,
     leaves_host,
 )
-from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote
+from local_operator.guardrails.resolve import (
+    _MAX_PEEL_DEPTH,
+    _REDIRECT_TOKEN_RE,
+    _unquote,
+)
 from local_operator.tools.search_guard import _peel, _words
 
 #: Built-in guardrail rule identifier surfaced in refusal messages and logs.
@@ -599,6 +603,22 @@ def _resolve_path(raw: str, base_cwd: str, home: str | None) -> str | None:
     return os.path.normpath(os.path.join(base_cwd, cleaned))
 
 
+#: A name that means one file or folder: no pattern, variable, ``~`` or ``:`` notation.
+_PLAIN_PATH_RE = re.compile(r"[\w./@+=,% -]+")
+
+
+def _without_redirects(args: Sequence[str]) -> list[str]:
+    """``-A 2>/dev/null > log`` names no path: only ``-A`` is left."""
+    kept: list[str] = []
+    takes_next = False
+    for arg in args:
+        redirect = _REDIRECT_TOKEN_RE.match(arg)
+        if redirect is None and not takes_next:
+            kept.append(arg)
+        takes_next = redirect is not None and redirect["bare"] is not None
+    return kept
+
+
 def _is_git_program(program: str) -> bool:
     return os.path.basename(program).lower() in ("git", "git.exe")
 
@@ -617,6 +637,41 @@ def _matching_init_dir(target_dir: str, init_dirs: set[str]) -> str | None:
         except ValueError:
             continue
     return best
+
+
+class _Unnamed(str):
+    """The shell's folder after a ``cd`` whose target cannot be read (``cd "$tmp"``).
+
+    Still the folder before it, the best guess for what follows. ``git init`` settles
+    that the guess is wrong: ``fresh`` is a new repository there is nothing to read of.
+    Any other path made from this one is a plain ``str`` again.
+    """
+
+    fresh = False
+
+
+def _change_folder(target: str, here: str, home: str | None) -> str:
+    """Where ``cd target`` leads from ``here``."""
+    if _unquote(target) == "-":
+        return str(here)  # back out of an unnamed folder; not followed otherwise
+    there = _resolve_path(target, here, home)
+    if there is None:
+        return _Unnamed(here)
+    raw = _unquote(target)
+    relative = raw[:1] not in ("~", "$") and not os.path.isabs(raw)
+    if _is_fresh(here) and relative and there.startswith(here + "/"):
+        return _fresh(there)  # further into the new repository
+    return there
+
+
+def _fresh(folder: str) -> str:
+    new = _Unnamed(folder)
+    new.fresh = True
+    return new
+
+
+def _is_fresh(folder: str) -> bool:
+    return isinstance(folder, _Unnamed) and folder.fresh
 
 
 @dataclass
@@ -713,7 +768,7 @@ def _extract_git_actions(
 ) -> list[_GitAction]:
     """Extract all ``git commit`` / ``git push`` actions with their resolved repo dirs."""
     earlier = _Earlier() if _earlier is None else _earlier
-    cur_dir = os.path.normpath(cwd)
+    cur_dir = cwd if isinstance(cwd, _Unnamed) else os.path.normpath(cwd)
     earlier.cwd = cur_dir
     if depth > _MAX_PEEL_DEPTH:
         return []
@@ -744,10 +799,11 @@ def _extract_git_actions(
             if target_tok is None:
                 if home is not None:
                     cur_dir = os.path.normpath(home)
-            elif _unquote(target_tok) != "-":
-                resolved = _resolve_path(target_tok, cur_dir, home)
-                if resolved is not None:
-                    cur_dir = resolved
+            else:
+                cur_dir = _change_folder(target_tok, cur_dir, home)
+            continue
+        if program == "popd":
+            cur_dir = str(cur_dir)
             continue
 
         if not _is_git_program(program):
@@ -812,6 +868,8 @@ def _extract_git_actions(
         subcmd = tokens[idx]
         sub_args = tokens[idx + 1 :]
         folder = work_tree or repo_dir
+        if _is_fresh(repo_dir) and git_dir is None and work_tree is None:
+            continue
 
         if subcmd == "init":
             is_bare = False
@@ -858,22 +916,26 @@ def _extract_git_actions(
                     if init_dir_arg is not None
                     else (work_tree or repo_dir)
                 )
-                if init_target is not None:
+                if init_target == cur_dir and isinstance(cur_dir, _Unnamed):
+                    cur_dir = _fresh(cur_dir)
+                elif init_target is not None:
                     earlier.init(os.path.normpath(init_target))
             continue
 
         if subcmd == "add":
             staged = earlier.add(earlier.index_of(repo_dir, git_dir), folder)
-            after_dd = False
-            for arg in sub_args:
+            after_dd = everything = False
+            named: list[str] = []
+            for arg in _without_redirects(sub_args):
                 if after_dd:
+                    named.append(arg)
                     staged.paths.append(arg)
                     continue
                 if arg == "--":
                     after_dd = True
                     continue
                 if arg in ("-A", "--all"):
-                    staged.all = True
+                    everything = True
                 elif arg in ("-u", "--update"):
                     staged.update = True
                 elif arg in ("-f", "--force"):
@@ -881,13 +943,19 @@ def _extract_git_actions(
                 elif arg.startswith("-"):
                     if not arg.startswith("--"):
                         short = arg[1:]
-                        staged.all = staged.all or "A" in short
+                        everything = everything or "A" in short
                         staged.update = staged.update or "u" in short
                         staged.force = staged.force or "f" in short
                 elif arg in (".", "./"):
+                    named.append(arg)
                     staged.dot = True
                 else:
+                    named.append(arg)
                     staged.paths.append(arg)
+            # ``-A sub`` stages ``sub`` alone. Any other kind of name may still mean
+            # the whole repository.
+            if everything and not (named and all(map(_PLAIN_PATH_RE.fullmatch, named))):
+                staged.all = True
             continue
 
         if subcmd == "commit":

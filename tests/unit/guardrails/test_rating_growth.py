@@ -102,6 +102,8 @@ print(len(set(_extract_git_actions(sys.stdin.read(), {cwd!r}, {cwd!r}))))
         pytest.param("sh <<E\ngit push\nE\n" * 12_000, 1, id="heredocs"),
         pytest.param("(cd a; " * 20_000 + "git push" + ")" * 20_000, 1, id="nested-subshells"),
         pytest.param("(" * 60_000 + "git push" + ")" * 60_000, 1, id="double-parentheses"),
+        pytest.param("(" * 20_000 + "git push" + " > f)" * 20_000, 1, id="redirected-groups"),
+        pytest.param("git push" + " > f )" * 20_000 + " x", 1, id="closers-of-nothing"),
         pytest.param(
             "{ " + "echo 'git push';" * 6_000 + "} | { " + "sh;" * 30_000 + " }",
             1,

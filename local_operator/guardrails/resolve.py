@@ -864,11 +864,7 @@ def _decode_ansi_c(body: str) -> str:
     def one(m: re.Match[str]) -> str:
         tok = m.group(1)
         if tok[0] in "xuU" and len(tok) > 1:
-            code = int(tok[1:], 16)
-            # Past the last character ``chr`` raises, and a surrogate cannot be
-            # passed to a program or a file call.
-            valid = code < 0xD800 or 0xE000 <= code <= 0x10FFFF
-            return chr(code) if valid else "\\" + tok
+            return chr(int(tok[1:], 16))
         if tok[0] in "01234567":
             return chr(int(tok, 8) & 0xFF)
         return _ANSI_ESCAPES.get(tok, "\\" + tok)
@@ -890,7 +886,11 @@ def _ansi_c_end(text: str, i: int) -> int:
 
 
 def scan(
-    segment: str, *, heredoc: bool = False, spans: list[tuple[int, int]] | None = None
+    segment: str,
+    *,
+    heredoc: bool = False,
+    spans: list[tuple[int, int]] | None = None,
+    decode: Callable[[str], str] = _decode_ansi_c,
 ) -> tuple[list[_RawWord], list[tuple[str, _RawWord]]]:
     """Split a segment, or tokenize expansion-active heredoc data.
 
@@ -900,6 +900,9 @@ def scan(
     Heredoc data has literal quotes/operators/comments but the SAME dollar,
     backtick and escape rules below. Reuse those readers, not another shell
     scanner that could disagree about private-variable references (R19-1).
+
+    ``decode`` reads a ``$'…'`` body. The default raises on a number that is no
+    character, and the rating relies on that: it answers HIGH for what it cannot read.
     """
     words: list[_RawWord] = []
     redirects: list[tuple[str, _RawWord]] = []
@@ -1033,7 +1036,7 @@ def scan(
                 cur.broken = True
                 i = n
             else:
-                cur.add("sq", _decode_ansi_c(segment[i + 2 : end]))
+                cur.add("sq", decode(segment[i + 2 : end]))
                 i = end + 1
             continue
         if not heredoc and ch == "$" and segment[i + 1 : i + 2] == '"':
@@ -5235,6 +5238,8 @@ class _ShellCall(NamedTuple):
     script: int | None = None
     #: The script file, which leaves standard input to the script.
     file: int | None = None
+    #: ``-n``: it reads the script for mistakes and runs none of it.
+    checks_only: bool = False
 
 
 def _shell_call(args: Sequence[str]) -> _ShellCall:
@@ -5246,7 +5251,7 @@ def _shell_call(args: Sequence[str]) -> _ShellCall:
     ``+O`` and any cluster containing ``o``/``O`` (``-euo pipefail``) consume the
     next word as their value (S2-2).
     """
-    wants_c = reads_stdin = False
+    wants_c = reads_stdin = checks_only = False
     i = 0
     while i < len(args):
         t = args[i]
@@ -5267,16 +5272,18 @@ def _shell_call(args: Sequence[str]) -> _ShellCall:
             cluster = t[1:]
             wants_c = wants_c or "c" in cluster
             reads_stdin = reads_stdin or (t[0] == "-" and "s" in cluster)
+            if "n" in cluster or ("o" in cluster and args[i + 1 : i + 2] == ["noexec"]):
+                checks_only = t[0] == "-"
             # ``-o pipefail``/``-euo pipefail``: the option name is a value.
             i += 2 if ("o" in cluster or "O" in cluster) else 1
             continue
         break
     at = i if i < len(args) else None
     if wants_c:
-        return _ShellCall(True, script=at)
+        return _ShellCall(True, script=at, checks_only=checks_only)
     if at is not None and args[at] == "-":  # ends the options, as ``--`` does
         at = at + 1 if at + 1 < len(args) else None
-    return _ShellCall(file=None if reads_stdin else at)
+    return _ShellCall(file=None if reads_stdin else at, checks_only=checks_only)
 
 
 def _stage_program(stage: str) -> str | None:

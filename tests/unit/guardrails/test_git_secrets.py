@@ -2459,6 +2459,10 @@ def test_two_shells_that_enter_the_same_folder(leaky: Path, name: str) -> None:
         "echo 'git commit -m x' | (cd sub && cat)",
         "msg=$(echo 'git commit -m x'); echo \"$msg\"",
         "echo '$(git commit -m x)'",
+        "bash -n <<'E'\ngit commit -m x\nE\n",
+        "sh -n -c 'git commit -m x'",
+        "bash -nc 'git commit -m x'",
+        "echo 'git commit -m x' | bash -o noexec",
         "powershell -c 'Write-Output \"git commit -m x\"'",
         "cmd //c 'echo git commit -m x'",
     ],
@@ -2504,6 +2508,26 @@ def test_a_script_that_cannot_be_read_is_left_alone(leaky: Path, command: str) -
         ("((cd sub && git push); git commit)", "sub ."),
         ("((x + 1)); (cd sub; git push); git commit", "sub ."),
         ("for ((i=0; i<3; i++)); do (cd sub; git push); done; git commit", "sub ."),
+        # A redirect behind the last command, behind the ``)``, or both.
+        ("(cd sub && make > /dev/null); git commit", "."),
+        ("(cd sub && npm test 2>&1) && git commit", "."),
+        ("(cd sub && make >/dev/null 2>&1); git commit", "."),
+        ("(cd sub && make >> f); git commit", "."),
+        ("(cd sub && make &> f); git commit", "."),
+        ("(cd sub && make < f); git commit", "."),
+        ("(cd sub && make <<'E'); git commit\nx\nE\n", "."),
+        ("(cd sub && make > f) 2>&1 | cat; git commit", "."),
+        ("(cd a; (cd b; ls) > f); git push", "."),
+        ("(cd a; (cd b; ls > f) > g); git push", "."),
+        ("(cd a; (cd b; ls > f) > g; git push); git commit", "a ."),
+        ("(cd a; (cd b; git push > f)); git commit", "a/b ."),
+        ("{ cd a; (cd b; ls > f); git push; } > g; git commit", "a a"),
+        ("if true; then (cd sub; git push > f) fi; git commit", "sub ."),
+        ("(cd sub && echo ')' > f); git commit", "."),
+        ("(cd sub && echo '> f)'; git push); git commit", "sub ."),
+        ("(cd sub && a=(1 2) > f; git push); git commit", "sub ."),
+        ("(cd sub; case $x in a) ls > f;; esac; git push); git commit", "sub ."),
+        ("(cd sub; case $x in\na)\nls > f;;\nesac; git push); git commit", "sub ."),
         ("(echo 'cd sub'; echo 'git push') | bash; git commit", "sub ."),
         ("printf 'git -C %s push\\n' sub in | bash", "sub in"),
         ("echo -e 'cd sub\\ngit push' | bash", "sub"),
@@ -2524,6 +2548,82 @@ def test_a_folder_that_only_looks_like_a_repository_has_no_index(leaky: Path) ->
     (odd / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     command = "bash -c 'cd sub/odd && git add ../.env' && git commit -m x"
     assert _refused(command, leaky / "unstaged")
+
+
+@pytest.mark.parametrize("command", ["bash -n +n -c '{0}'", "bash -c '{0}' -n", "bash +n -c '{0}'"])
+def test_a_shell_that_does_run_its_script_is_scanned(command: str) -> None:
+    assert len(_extract_git_actions(command.format("git push"), "/work", None)) == 1
+
+
+@pytest.fixture(scope="module")
+def env_at_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A repository with an untracked secret file at its root, and a clean ``sub``."""
+    repo = _init_push_repo(tmp_path_factory.mktemp("root"), "repo")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / ".env").write_text("NAME=demo\n", encoding="utf-8")
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("add", "refused"),
+    [
+        ("cd sub && git add -A . && cd ..", False),
+        ("git add -A sub", False),
+        ("git add --all -- sub/a.txt", False),
+        ("git add -vA sub 2>/dev/null", False),
+        ("git add -A sub > /dev/null 2>&1", False),
+        ("git add -A sub .env", True),
+        ("git add -A .", True),
+        ("cd sub && git add -A && cd ..", True),
+        ("cd sub && git add -A .. && cd ..", True),
+        # None of these names a path, or one that is known not to be the root.
+        ("git add -A 2>/dev/null", True),
+        ("git add -A > /dev/null 2>&1", True),
+        ("git add 2>/dev/null -A", True),
+        ("git add -A &>/dev/null", True),
+        ("git add -A :/", True),
+        ("git add -A '*'", True),
+        ("git add -A {.env,sub}", True),
+        ('git add -A "$DIR"', True),
+    ],
+)
+def test_add_all_with_a_path_stages_that_path(env_at_root: Path, add: str, refused: bool) -> None:
+    assert _refused(f"{add} && git commit -m x", env_at_root) is refused
+
+
+_NEW_REPO = 'cd "$tmp"\ngit init -q\ngit add .\ngit commit -m x'
+
+
+@pytest.mark.parametrize("shell", ["{0}", "({0})", "bash <<'E'\n{0}\nE\n", "bash -c '{0}'"])
+def test_a_new_repository_in_an_unknown_folder_is_not_this_one(
+    env_at_root: Path, shell: str
+) -> None:
+    for script in (_NEW_REPO, _NEW_REPO.replace("git add", "mkdir a; cd a\ngit add")):
+        assert not _refused(shell.format(script), env_at_root)
+    # Without the ``git init`` it may well be this one, whoever runs it.
+    assert _refused(shell.format(_NEW_REPO.replace("git init -q", "ls")), env_at_root)
+
+
+@pytest.mark.parametrize("back", ["cd -", 'cd "$OLDPWD"', "popd", "cd {0}", "cd {0}/sub && cd .."])
+def test_leaving_the_new_repository_ends_the_exception(env_at_root: Path, back: str) -> None:
+    after = f"{back.format(env_at_root)}\ngit add .\ngit commit -m x"
+    assert _refused(f"{_NEW_REPO}\n{after}", env_at_root)
+    assert _refused(f"({_NEW_REPO})\ngit add .\ngit commit -m x", env_at_root)
+
+
+@pytest.mark.parametrize("escape", ["\\UFFFFFFFF", "\\U00110000", "\\U7fffffff", "\\ud800"])
+def test_an_escape_that_is_no_character_hides_nothing(leaky: Path, escape: str) -> None:
+    for command in (
+        "git commit -m $'x{0}'",
+        "echo $'{0}'; bash -c 'git commit -m x'",
+        "bash <<E\necho $'{0}'\ngit commit -m x\nE\n",
+        "echo -e 'git commit -m x{0}' | bash",
+        "printf 'git commit -m x{0}' | sh",
+        "(cd $'sub{0}'; ls); git commit -m x",
+        "out=$(echo $'{0}'); git commit -m x",
+    ):
+        assert _refused(command.format(escape), leaky / "staged"), command
 
 
 def test_nesting_is_followed_to_a_fixed_depth() -> None:
