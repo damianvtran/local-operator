@@ -119,8 +119,7 @@ def test_bare_yes_to_a_carve_out_question_does_not_consent_for_the_spared_siblin
     """A bare Yes must not consent for a path the question explicitly spares."""
     state = home / ".local-operator"
     question = (
-        f"Delete {state / X} and {state / Y}? "
-        f"Do not touch {state / Y} if it is still in use."
+        f"Delete {state / X} and {state / Y}? " f"Do not touch {state / Y} if it is still in use."
     )
     _ask_log(
         home,
