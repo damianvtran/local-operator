@@ -443,3 +443,47 @@ async def test_failed_handover_retains_ownership(tmp_path: pathlib.Path) -> None
     assert await scheduler.handover_pending() == 1, "retry succeeds once"
     assert scheduler.pending_ids() == frozenset(), "released only after the write landed"
     assert await scheduler.handover_pending() == 0, "idempotent afterwards"
+
+
+# ---------------------------------------------------------------------------
+# An abandoned departure: the hold goes back to this runtime's own timer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_release_waits_for_the_pump_that_is_still_holding() -> None:
+    """The drain can be abandoned while a pump is mid-delivery. Released outside the
+    write lock, the row would be overwritten by that pump's own snapshot and lost."""
+    delivering, resume = asyncio.Event(), asyncio.Event()
+    delivered: list[str] = []
+    abandoned = False
+
+    async def deliver(due: Any) -> None:
+        if abandoned:
+            delivered.append(due.schedule.id)
+            return
+        delivering.set()
+        await resume.wait()
+        assert scheduler.hold_pending(due.schedule)
+
+    scheduler = WakeScheduler(now=lambda: 1, deliver=deliver, persist=lambda rows: None)
+    scheduler._schedules = [
+        WakeSchedule(id="w1", message="owed", next_due_at=1, created_at=1),
+        WakeSchedule(id="w2", message="later", next_due_at=10**9, created_at=2),
+    ]
+    pump = asyncio.create_task(scheduler.pump())
+    await delivering.wait()
+    abandoned = True
+    release = asyncio.create_task(scheduler.release_pending())
+    await asyncio.sleep(0)
+    resume.set()
+    await pump
+
+    assert await release == 1
+    assert scheduler.pending_ids() == frozenset()
+    assert [row.id for row in scheduler.armed_schedules] == ["w1", "w2"]
+    assert await scheduler.pump() == 1
+    assert delivered == ["w1"], "the released row fires here, once"
+    assert [row.id for row in scheduler.schedules] == ["w2"]
+    assert await scheduler.release_pending() == 0, "idempotent"
+    scheduler.dispose()

@@ -167,6 +167,10 @@ _SCHEDULES_READERS: dict[str, dict[str, str]] = {
         "_rebuild_wake_index_entry": "full-list writer (the index the supervisor reads)",
         "arm_ask_wake": "full-list writer (the ask deadline row)",
         "cancel_pending_patience": "full-list writer (patience's cancel)",
+        "_release_held_wakes": (
+            "an engine path: an abandoned drain hands its held rows back to this "
+            "runtime's timer through ``release_pending``; it renders nothing"
+        ),
         "hand_wakes_to_successor": (
             "full-list writer (the placement handoff): probes ``handover_pending``, "
             "which persists the owned list"
@@ -253,6 +257,7 @@ _OWNED_LIST_ATTRS = frozenset(
         "held_schedules",
         "hold_pending",
         "handover_pending",
+        "release_pending",
         "pending_ids",
     }
 )
