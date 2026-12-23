@@ -1,0 +1,21 @@
+{
+  "network.move_tree.travelled": "{count, plural, one {Se movió # subagente} many {Se movieron # de subagentes} other {Se movieron # subagentes}} con esta conversación a {device}.",
+  "network.move_tree.left_id_exists": "{count, plural, one {# subagente se queda} many {# de subagentes se quedan} other {# subagentes se quedan}} en {device} porque el destino ya tiene una sesión con el mismo ID: {sessions}.",
+  "network.move_tree.left_missing_transcript": "{count, plural, one {# subagente se queda} many {# de subagentes se quedan} other {# subagentes se quedan}} en {device} porque la transcripción falta o no se puede leer: {sessions}.",
+  "network.move_tree.left_too_large": "{count, plural, one {# subagente se queda} many {# de subagentes se quedan} other {# subagentes se quedan}} en {device} por superar el límite de {limit} por subagente en un movimiento: {sessions}.",
+  "network.move_tree.left_not_owned": "{count, plural, one {# subagente se queda} many {# de subagentes se quedan} other {# subagentes se quedan}} en {device} porque ese dispositivo no es su propietario o porque ya hay otro movimiento suyo en curso: {sessions}.",
+  "network.move_tree.member_running": "El subagente {session} sigue en ejecución ({cause}), así que no se cambió nada. Espera a que termine o pon el movimiento en cola con --queue.",
+  "network.move_tree.member_busy": "El subagente {session} se abrió mientras se copiaban los datos del movimiento, así que no se movió nada. Vuelve a intentarlo cuando esté inactivo.",
+  "network.move_tree.member_changed": "El subagente {session} cambió mientras se copiaban los datos del movimiento, así que no se movió nada. Vuelve a intentarlo.",
+  "network.move_tree.member_digest": "La copia del subagente {session} en el destino no coincide con lo que envió este dispositivo, así que no se movió nada y este dispositivo aún tiene la conversación y sus subagentes.",
+  "network.move_tree.unknown_member": "El destino informó del subagente {session}, que este movimiento no había ofrecido, así que no se movió nada.",
+  "network.move_tree.refused_destination_too_old": "{device} usa una versión de lop demasiado antigua para recibir los subagentes de esta conversación ({count, plural, one {# subagente} many {# de subagentes} other {# subagentes}}), así que no se movió nada. Actualiza lop en {device} y vuelve a mover la conversación.",
+  "network.move_tree.refused_keep_unsupported": "Esta conversación tiene {count, plural, one {# subagente} many {# de subagentes} other {# subagentes}} y una copia (--keep) aún no puede incluir subagentes, así que no se copió nada. Muévela sin --keep.",
+  "network.move_tree.refused_recall_unsupported": "Esta conversación tiene {count, plural, one {# subagente} many {# de subagentes} other {# subagentes}} y traerla aquí (--to local) aún no permite incluir subagentes, así que no se movió nada. En su lugar, ejecuta el movimiento en {device} e indica este dispositivo con --to.",
+  "network.move_tree.missing_map": "El destino no comunicó el hash de todos los subagentes que copió, así que no se movió nada y este dispositivo aún tiene la conversación y sus subagentes.",
+  "network.move_tree.will_travel": "{count, plural, one {# subagente se moverá} many {# de subagentes se moverán} other {# subagentes se moverán}} con esta conversación a {device}.",
+  "network.move_tree.not_adopted": "{count, plural, one {# subagente llegó} many {# de subagentes llegaron} other {# subagentes llegaron}} a {device}, pero su apertura allí falló; la copia verificada se conserva en la carpeta de preparación (staging) de ese dispositivo: {sessions}.",
+  "network.move_tree.member_too_large": "el subagente {session} supera el límite de {limit} por subagente en un movimiento",
+  "network.move_tree.answer_too_large": "Los registros de los subagentes de esta conversación ({count, plural, one {# subagente} many {# de subagentes} other {# subagentes}}) ocupan {size}, más de los {limit} que puede enviar un movimiento, así que no se movió nada. Elimina los subagentes terminados que ya no necesites y vuelve a mover la conversación.",
+  "network.move_tree.replica_conversation_only": "Esto recupera solo la conversación. Los subagentes que tuviera no se incluyen."
+}

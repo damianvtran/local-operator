@@ -1,0 +1,21 @@
+{
+  "network.move_tree.travelled": "{count, plural, one {# ذیلی ایجنٹ اس گفتگو کے ساتھ {device} پر منتقل ہوا۔} other {# ذیلی ایجنٹس اس گفتگو کے ساتھ {device} پر منتقل ہوئے۔}}",
+  "network.move_tree.left_id_exists": "{count, plural, one {# ذیلی ایجنٹ {device} پر ہی رہے گا} other {# ذیلی ایجنٹس {device} پر ہی رہیں گے}} کیونکہ منزل پر اسی id والا سیشن پہلے سے موجود ہے: {sessions}۔",
+  "network.move_tree.left_missing_transcript": "{count, plural, one {# ذیلی ایجنٹ {device} پر ہی رہے گا} other {# ذیلی ایجنٹس {device} پر ہی رہیں گے}} کیونکہ ٹرانسکرپٹ موجود نہیں یا پڑھا نہیں جا سکتا: {sessions}۔",
+  "network.move_tree.left_too_large": "{count, plural, one {# ذیلی ایجنٹ {device} پر ہی رہے گا} other {# ذیلی ایجنٹس {device} پر ہی رہیں گے}} کیونکہ سائز منتقلی کی {limit} فی ذیلی ایجنٹ حد سے زیادہ ہے: {sessions}۔",
+  "network.move_tree.left_not_owned": "{count, plural, one {# ذیلی ایجنٹ {device} پر ہی رہے گا} other {# ذیلی ایجنٹس {device} پر ہی رہیں گے}} کیونکہ ملکیت اُس ڈیوائس کے پاس نہیں، یا اسی ذیلی ایجنٹ کی کوئی اور منتقلی پہلے سے جاری ہے: {sessions}۔",
+  "network.move_tree.member_running": "ذیلی ایجنٹ {session} ابھی چل رہا ہے ({cause})، اس لیے کچھ تبدیل نہیں کیا گیا۔ اس کے ختم ہونے کا انتظار کریں، یا --queue کے ساتھ منتقلی کو قطار میں لگائیں۔",
+  "network.move_tree.member_busy": "منتقلی کا ڈیٹا کاپی ہونے کے دوران ذیلی ایجنٹ {session} کھولا گیا، اس لیے کچھ منتقل نہیں ہوا۔ اس کے فارغ ہونے پر دوبارہ کوشش کریں۔",
+  "network.move_tree.member_changed": "منتقلی کا ڈیٹا کاپی ہونے کے دوران ذیلی ایجنٹ {session} بدل گیا، اس لیے کچھ منتقل نہیں ہوا۔ دوبارہ کوشش کریں۔",
+  "network.move_tree.member_digest": "منزل پر ذیلی ایجنٹ {session} کی کاپی اس ڈیوائس کے بھیجے ہوئے ڈیٹا سے میل نہیں کھاتی، اس لیے کچھ منتقل نہیں ہوا اور گفتگو اور اس کے ذیلی ایجنٹس اب بھی اسی ڈیوائس پر ہیں۔",
+  "network.move_tree.unknown_member": "منزل نے ذیلی ایجنٹ {session} کی اطلاع دی جو اس منتقلی میں پیش ہی نہیں کیا گیا تھا، اس لیے کچھ منتقل نہیں ہوا۔",
+  "network.move_tree.refused_destination_too_old": "{device} پر lop کا پرانا ورژن ہے جو اس گفتگو کے {count, plural, one {# ذیلی ایجنٹ} other {# ذیلی ایجنٹس}} وصول نہیں کر سکتا، اس لیے کچھ منتقل نہیں ہوا۔ {device} پر lop اپ ڈیٹ کریں، پھر دوبارہ منتقل کریں۔",
+  "network.move_tree.refused_keep_unsupported": "{count, plural, one {اس گفتگو کا # ذیلی ایجنٹ ہے} other {اس گفتگو کے # ذیلی ایجنٹس ہیں}}، اور کاپی (--keep) میں ذیلی ایجنٹس ابھی شامل نہیں ہو سکتے، اس لیے کچھ کاپی نہیں ہوا۔ اسے --keep کے بغیر منتقل کریں۔",
+  "network.move_tree.refused_recall_unsupported": "{count, plural, one {اس گفتگو کا # ذیلی ایجنٹ ہے} other {اس گفتگو کے # ذیلی ایجنٹس ہیں}}، اور اسے یہاں واپس لانے (--to local) میں ذیلی ایجنٹس ابھی شامل نہیں ہو سکتے، اس لیے کچھ منتقل نہیں ہوا۔ اس کے بجائے منتقلی کی کمانڈ {device} پر چلائیں اور --to میں اس موجودہ ڈیوائس کا نام دیں۔",
+  "network.move_tree.missing_map": "منزل نے اپنے کاپی کیے ہوئے ہر ذیلی ایجنٹ کا ہیش نہیں بتایا، اس لیے کچھ منتقل نہیں ہوا اور گفتگو اور اس کے ذیلی ایجنٹس اب بھی اسی ڈیوائس پر ہیں۔",
+  "network.move_tree.will_travel": "{count, plural, one {# ذیلی ایجنٹ اس گفتگو کے ساتھ {device} پر منتقل ہوگا۔} other {# ذیلی ایجنٹس اس گفتگو کے ساتھ {device} پر منتقل ہوں گے۔}}",
+  "network.move_tree.not_adopted": "{count, plural, one {# ذیلی ایجنٹ {device} پر پہنچ گیا لیکن وہاں کھولا نہیں جا سکا} other {# ذیلی ایجنٹس {device} پر پہنچ گئے لیکن وہاں کھولے نہیں جا سکے}}؛ تصدیق شدہ کاپی اُس ڈیوائس کے اسٹیجنگ فولڈر میں محفوظ ہے: {sessions}۔",
+  "network.move_tree.member_too_large": "ذیلی ایجنٹ {session} کا سائز منتقلی کی {limit} فی ذیلی ایجنٹ حد سے زیادہ ہے",
+  "network.move_tree.answer_too_large": "اس گفتگو کے {count, plural, one {# ذیلی ایجنٹ} other {# ذیلی ایجنٹس}} کے ریکارڈز کا سائز {size} ہے، جو ایک منتقلی میں بھیجی جا سکنے والی حد {limit} سے زیادہ ہے، اس لیے کچھ منتقل نہیں ہوا۔ وہ مکمل ہو چکے ذیلی ایجنٹس حذف کریں جن کی اب ضرورت نہیں، پھر دوبارہ منتقل کریں۔",
+  "network.move_tree.replica_conversation_only": "اس سے صرف گفتگو بحال ہوتی ہے۔ اگر اس کے ذیلی ایجنٹس تھے تو وہ شامل نہیں ہیں۔"
+}
