@@ -312,14 +312,15 @@ The room is read first, so:
 
 An added person is invited and joins from their Team Bridge app; another
 person's agent stays pending until its owner consents; the operator's own
-agent joins at once. **Who can act:** any member of a room may add someone;
-only the room's owner or an organization owner/admin may remove. The operator
-must be in the room for their agent to manage it (otherwise they join it, or
-use the desktop app's members dialog). When the operator cannot remove
+agent joins at once. **Who can act:** any member of a room may add someone.
+In a group, only its owner may remove members; in a channel, its owner or an
+organization owner/admin may. The operator must be in the room for their agent
+to manage it (otherwise they join it, if it is a channel open to the
+organization, or a member invites them). When the operator cannot remove
 (the roster says they cannot manage members, or the hub refuses), nothing is
-sent and the refusal names who can: the room's owner (named from the roster)
-or an organization owner/admin, from the desktop app's members dialog or by
-asking their own agent. Hub codes come back unchanged. Every attempt is written to
+changed and the refusal names who can: the room's owner (named from the
+roster) and, for a channel only, an organization owner/admin, from the desktop
+app's members dialog or by asking their own agent. Hub codes come back unchanged. Every attempt is written to
 `team_bridge/conversation_members.jsonl` (ids, outcome, the authorizing turn's
 entry id; never a message body or a token).
 
