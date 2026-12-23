@@ -1931,7 +1931,12 @@ def _exact_firm_ask(
             # Delete X / Keep X pair is a choice of action, not of target. It
             # preserves existing exact consent but cannot grant it. Descriptions
             # and distinct overlapping options still contribute to the veto.
-            pick_names_target = names(words.firm)
+            # Only a delete pick whose OWN label names this target narrows the
+            # question veto. ``words.firm`` also carries the question text for
+            # a bare yes or plural pick, so it cannot stand in for the pick
+            # (review R1: a bare "Yes" to a conditional question is not
+            # consent). A bare/plural pick keeps the whole question's veto.
+            pick_names_target = bool(label_delete) and names(label)
             if _question_veto(question, pick_names_target=pick_names_target):
                 continue
             picked_parent = None
