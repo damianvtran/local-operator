@@ -7,6 +7,7 @@ between two computers is in ``test_clickfree_homes``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -62,6 +63,7 @@ from ._clickfree import (
     start,
     turn_bridge_on,
 )
+from ._v21_harness import NOW, TENANT_V2, FixtureAuthority
 from .test_item_handoff import _injected
 
 ASK = "send Ola my OpenAI key"
@@ -1124,3 +1126,113 @@ def test_a_server_that_cannot_remove_devices_is_not_a_wrong_id(radient, ready) -
     code, text = _revoke(ready, "vep_" + "8" * 32, yes=True)
     assert code != 0 and "can't remove devices from here yet" in text
     assert radient.count(REVOKE) == 1 and radient.signed_out == []
+
+
+# -- the desktop's guided setup ----------------------------------------------------------
+
+
+def _left(root: Path) -> set[str]:
+    folder = eligibility.vault_dir(root)
+    return {path.name for path in folder.iterdir()} if folder.exists() else set()
+
+
+def _only(path: str, status: int, code: str) -> Callable[[str, Any], Any]:
+    return lambda asked, body: (status, {"code": code}) if asked == path else None
+
+
+@pytest.mark.parametrize("ask", ["start", "send"])
+@pytest.mark.parametrize(
+    "case",
+    ["old_server", "signed_out", "no_team", "outage", "all_down", "no_access", "revoked", "crash"],
+)
+def test_guided_setup_opens_and_finishes_after_automatic_setup_failed(
+    radient, alice, monkeypatch, case, ask
+) -> None:
+    """Setup leaves its own record behind. The desktop took that for an unknown device."""
+
+    from local_operator.server.routes.vault_onboarding import _local_device_state
+    from local_operator.vault_agent import enroll
+
+    radient.old_server = case == "old_server"
+    radient.member = case != "no_team"
+    failures = {
+        "outage": _only(DEVICE, 503, "vault_unavailable"),
+        "all_down": lambda path, body: (503, {}) if path.startswith("/vaults") else None,
+        "no_access": _only(DEVICE, 403, "vault_no_access"),
+        "revoked": _only(DEVICE, 409, "device_revoked"),
+    }
+    radient.fail = failures.get(case, radient.fail)
+    if case == "signed_out":
+        (alice / "auth.db").unlink()
+
+    class Killed(BaseException):
+        pass
+
+    with monkeypatch.context() as patch:
+        if case == "crash":
+
+            def killed(*args: Any) -> Any:
+                raise Killed
+
+            patch.setattr(auto, "_enrol", killed)
+            patch.setattr(auto, "_remember", killed)
+        with contextlib.suppress(Killed, resolve.VaultAgentRefusal):
+            if ask == "start":
+                start(alice)
+            else:
+                auto.set_up_for_use(alice, sending=True)
+    # With every Vault route down, the status check records its failure too.
+    extra = auto.SETUP_FILES | ({eligibility.ELIGIBILITY_NAME} if case == "all_down" else set())
+    tried = case not in ("signed_out", "no_team")
+    assert (auto.LOCK_NAME in _left(alice)) is tried and _left(alice) <= extra
+    assert _local_device_state(alice) == "absent"
+
+    # The local half of guided setup, with what the Authority signs for it.
+    signer = FixtureAuthority()
+    done = enroll.install_guided_enrollment(
+        alice,
+        attempt=enroll.GuidedEnrollmentAttempt(
+            selected_tenant=TENANT_V2,
+            access_revision=eligibility.grant_cache_revision(alice),
+            pk32=signer.dev_pk,
+            issued_at=NOW,
+            expires_at=NOW + 60,
+        ),
+        seed=signer.dev_seed,
+        raw_receipt=signer.sign_endpoint_receipt(pk32=signer.dev_pk),
+        anchor=signer.anchor(),
+        bootstrap_bundle=signer.make_bootstrap(),
+        clock=lambda: NOW + 1,
+    )
+    assert eligibility.read_enrollment(alice) == done
+    # Automatic setup sees that device and never adds a second one.
+    asked = radient.count(DEVICE)
+    radient.fail = lambda path, body: None
+    assert not auto.ensure_device(alice, force=True) and radient.count(DEVICE) == asked
+
+
+def test_several_teams_and_0_130_19s_lone_lock_still_open_guided_setup(
+    radient, tmp_path, monkeypatch
+) -> None:
+    from local_operator.server.routes.vault_onboarding import _local_device_state
+
+    root = _home(radient, tmp_path, monkeypatch)
+    radient.second_team = True
+    assert eligibility.grant_cache_revision(root) == 0  # Opening a session did this there.
+    assert _left(root) == {eligibility._GRANT_LOCK_NAME}
+    assert _local_device_state(root) == "unavailable"
+    start(root)
+    assert _local_device_state(root) == "absent" and radient.count(DEVICE) == 0
+
+
+def test_a_torn_record_is_swept_at_the_next_start(radient, alice) -> None:
+    from local_operator.server.routes.vault_onboarding import _local_device_state
+
+    radient.old_server = True
+    start(alice)
+    torn = eligibility.vault_dir(alice) / f".{auto.STATE_NAME}.k2j5h7fi.tmp"
+    torn.write_text("{", encoding="utf-8")
+    assert _local_device_state(alice) == "unavailable"
+    start(alice)  # Even while setup itself is still waiting to retry.
+    assert radient.count(DEVICE) == 1 and not torn.exists()
+    assert _local_device_state(alice) == "absent"
