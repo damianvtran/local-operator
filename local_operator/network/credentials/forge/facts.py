@@ -10,7 +10,7 @@ AN ANSWER THAT IS MISSING, INCOMPLETE OR OF THE WRONG TYPE REFUSES. A rule that 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -51,12 +51,41 @@ class BotIdentity:
     email: str
 
 
+@dataclass(frozen=True)
+class BranchTip:
+    """The commit a branch points at on the forge, and who committed it."""
+
+    sha: str
+    committer_name: str
+    committer_email: str
+
+
+def require_bot_branch(*, ref: str, tip: BranchTip | None, bot: BotIdentity, made: bool) -> None:
+    """Refuse a branch that is somebody else's: ``branch_not_ours``.
+
+    A branch is the bot's when the bot committed its tip, or when it ``made`` the branch and
+    nobody has moved it since (``mirror.was_made_by_bot``). Pushing to a branch and opening a
+    request from it both ask here: a request of the bot's on a person's branch would otherwise
+    make that branch the bot's to push to. ``None`` is a branch that does not exist yet.
+    """
+    if tip is None or made or (tip.committer_name, tip.committer_email) == (bot.name, bot.email):
+        return
+    name = ref.removeprefix("refs/heads/")
+    raise ForgeRefusal(
+        "branch_not_ours",
+        f"{name} belongs to somebody else. Push to a branch of your own.",
+        branch=name,
+    )
+
+
 class ForgeFacts(Protocol):
     """``root`` is the relay's config folder, where the worker's secret is stored. A relay may
     run on another folder than this process's default one, so it is always passed on.
     """
 
-    def repository(self, worker: ForgeWorker, repo: str, *, root: Path) -> RepoFacts: ...
+    def repository(
+        self, worker: ForgeWorker, repo: str, *, root: Path, branches: Sequence[str] = ()
+    ) -> RepoFacts: ...
 
     def open_requests(
         self, worker: ForgeWorker, repo: str, branch: str, *, root: Path
@@ -97,14 +126,23 @@ def _is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def repository(worker: ForgeWorker, repo: str, root: Path) -> RepoFacts:
+def repository(
+    worker: ForgeWorker, repo: str, root: Path, branches: Sequence[str] = ()
+) -> RepoFacts:
     """The repository's facts, or a refusal. ``wrong_org`` when it now lives elsewhere.
 
     An old path keeps working on the forge after a move (it redirects), so a repository that
     left this worker's owner would otherwise still be served under its old name.
+
+    ``branches`` are about to be pushed to: a forge that can say of one branch whether it is
+    protected adds the protected ones among them to ``protected``.
     """
     what = "the repository's settings"
-    found = _ask(worker, what, lambda source: source.repository(worker, repo, root=root))
+    found = _ask(
+        worker,
+        what,
+        lambda source: source.repository(worker, repo, root=root, branches=branches),
+    )
     if (
         not isinstance(found, RepoFacts)
         or not _is_text(found.canonical_path)

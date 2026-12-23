@@ -1262,9 +1262,22 @@ values:
 Every worker starts off. Turn one on for a device with
 `lop network credential share forge:acme --with <device>` and off with
 `lop network credential revoke forge:acme --from <device>`, which also ends what is
-running. A mistake in any entry stops all workers, and `share` says what to fix. The
+running. The other device uses the bot only if the lending device may prompt sessions
+there. A mistake in any entry stops all workers, and `share` says what to fix. The
 secret a worker names is never copied, offered or shared, not even by an explicit
-`secret:` share.
+`secret:` share. While the worker settings cannot be read, no secret is newly shared;
+copies made before stay.
+
+On the borrowing device, git reaches a covered owner only through the bot, also while the
+lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
+`git@HOST:OWNER/REPO`. An https address with a user name, or with the host in other
+letters, is refused with the address to use. Not caught, so they use that device's own
+login: ssh with a user other than `git`, ssh with the host in other letters, and an owner
+in unusual mixed case. A Python kernel that is already running learns of a new bot when it
+restarts.
+
+If the lending device's relay is killed outright (SIGKILL), a git command it had started
+runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
 
 ## What a remote node can and cannot inherit
 

@@ -870,6 +870,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "list.remove on the in-memory _listeners callback registry; no filesystem path",
     ),
     (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs._next",
+        "<path>.remove",
+        "deque.remove: takes the job that runs next out of its worker's in-memory queue; "
+        "no filesystem path",
+    ),
+    (
+        "local_operator/network/credentials/forge/jobs.py::ForgeJobs._work",
+        "<path>.remove",
+        "list.remove: takes an ended job out of its worker's in-memory running list; "
+        "no filesystem path",
+    ),
+    (
         # `/sound remove <id>` (C4): `custom_sounds.remove` is the custom-sound
         # store's own entry point, already classified above. It takes an id the
         # store validates by regex and resolves to a FILE under

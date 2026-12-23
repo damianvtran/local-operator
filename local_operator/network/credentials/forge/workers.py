@@ -10,6 +10,7 @@ file could drop the entry that says which secret must never be copied.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import threading
 import unicodedata
@@ -87,10 +88,7 @@ def _raw_config(root: Path | None) -> Any:
     try:
         stat = path.stat()
     except FileNotFoundError:
-        # Any reader that meets a broken config.yml moves it to ``config.yml.bad.<time>`` and
-        # goes on with defaults. That must not turn a worker's secret into an ordinary one.
-        if any(path.parent.glob(f"{CONFIG_FILE_NAME}.bad.*")):
-            raise ForgeConfigError(f"{CONFIG_FILE_NAME} was damaged and moved aside") from None
+        _refuse_if_moved_aside(path)
         return None
     except OSError as exc:
         raise ForgeConfigError(f"{CONFIG_FILE_NAME} could not be read") from exc
@@ -103,10 +101,59 @@ def _raw_config(root: Path | None) -> Any:
         settings_io.require_readable_config_path(path)
         value = store.read_config(WORKERS_PATH, None, path.parent)
     except Exception as exc:  # noqa: BLE001 — an unreadable file must not read as "no workers"
-        raise ForgeConfigError(f"{CONFIG_FILE_NAME} could not be read") from exc
+        if _may_name_workers(path):
+            raise ForgeConfigError(f"{CONFIG_FILE_NAME} could not be read") from exc
+        value = None
+    if value is None:
+        _refuse_if_moved_aside(path)
+    if value:
+        with contextlib.suppress(OSError):
+            _marker(path.parent).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _marker(path.parent).touch()
     with _cache_lock:
         _cache[path] = (version, value)
     return value
+
+
+def _marker(folder: Path) -> Path:
+    """Is here once this device had a worker, so that damage to the settings cannot hide it."""
+    return folder / "network" / "forge" / "configured"
+
+
+def _may_name_workers(path: Path) -> bool:
+    """Whether a damaged settings file may have configured a worker.
+
+    A device that never had one must not be held to the rules for one.
+    """
+    try:
+        named = b"forge" in path.read_bytes().replace(b"\0", b"")  # also as UTF-16
+    except OSError:
+        return True
+    return named or _marker(path.parent).exists()
+
+
+def _refuse_if_moved_aside(path: Path) -> None:
+    """Any reader that meets a broken config.yml moves it to ``config.yml.bad.<time>`` and goes on
+    with defaults. That must not turn a worker's secret into an ordinary one."""
+    if any(_may_name_workers(bad) for bad in path.parent.glob(f"{path.name}.bad.*")):
+        raise ForgeConfigError(
+            f"{path.name} was damaged and moved aside. Restore its workers, or delete the "
+            f"{path.name}.bad file if there are none"
+        )
+
+
+def normal_host(raw: str) -> str:
+    """``raw`` in its one spelling, or ``""``: lower case, and no port when it is the usual one.
+
+    Another port is another server, so it stays, and matches only a worker configured with it.
+    """
+    host = raw.lower()
+    if not _HOST.fullmatch(host) or ".." in host:
+        return ""
+    name, _, port = host.partition(":")
+    if port and not 0 < int(port) < 65536:
+        return ""
+    return f"{name}:{int(port)}" if port and int(port) != 443 else name
 
 
 def _positive_int(value: Any) -> int | None:
@@ -149,8 +196,8 @@ def _parse(name: Any, raw: Any) -> ForgeWorker:
             raise bad(f"{field_name} must be a positive number")
         return value
 
-    host = text("host").lower()
-    if not _HOST.fullmatch(host) or ".." in host:
+    host = normal_host(text("host"))
+    if not host:
         raise bad("host must be a bare host name such as gitlab.example")
     owner = text("owner")
     if not all(_SEGMENT.fullmatch(part) for part in owner.split("/")):
@@ -167,7 +214,7 @@ def _parse(name: Any, raw: Any) -> ForgeWorker:
     app_id, installation_id = number("app_id"), number("installation_id")
     if (app_id is None) != (installation_id is None):
         raise bad("app_id and installation_id go together")
-    if app_id is None and host == "github.com":
+    if app_id is None and host.partition(":")[0] == "github.com":
         raise bad("a GitHub worker needs app_id and installation_id")
     if app_id is not None and "/" in owner:
         raise bad("owner must be one GitHub organization")
@@ -241,17 +288,6 @@ def require_configured(key: str, root: Path | None = None) -> ForgeWorker:
     return worker
 
 
-def worker_for_repo(host: str, path: str, root: Path | None = None) -> ForgeWorker | None:
-    """The one worker that covers ``path`` on ``host``, or ``None``. Never a fallback.
-
-    A lookup, not a check: pass the path through ``gate.canonical_repo`` before using it.
-    """
-    for worker in load_workers(root).values():
-        if worker.host == host.lower() and _is_within(path, worker.owner):
-            return worker
-    return None
-
-
 def _is_within(path: str, owner: str) -> bool:
     """Whether ``path`` is ``owner`` or below it. Forges compare owner names without case."""
     return f"{path.lower()}/".startswith(f"{owner.lower()}/")
@@ -297,30 +333,43 @@ def _fold(name: str) -> str:
     return unicodedata.normalize("NFKC", name).strip().casefold()
 
 
-def is_worker_secret(name: str, root: Path | None = None) -> bool:
-    """Whether the stored secret ``name`` belongs to a worker, so it must never leave here.
+def _names_secret(name: str, root: Path | None) -> bool | None:
+    """Whether a worker names the stored secret ``name``; ``None`` when that cannot be told.
 
     Compared without case: names are typed by people, and withholding one key too many is
-    the safe error. For the same reason a configuration too damaged to say which secrets it
-    names answers ``True`` for all of them; entries damaged elsewhere still name theirs.
+    the safe error. An entry damaged elsewhere still names its secret.
     """
     try:
         raw = _raw_config(root)
     except ForgeConfigError:
-        return True
+        return None
     if raw is None:
         return False
     if not isinstance(raw, dict):
+        return None
+    found: list[Any] = [
+        entry.get("secret") if isinstance(entry, dict) else None for entry in raw.values()
+    ]
+    named = [secret for secret in found if isinstance(secret, str) and secret.strip()]
+    if _fold(name) in map(_fold, named):
         return True
-    names: set[str] = set()
-    for entry in raw.values():
-        secret = entry.get("secret") if isinstance(entry, dict) else None
-        if not isinstance(secret, str) or not secret.strip():
-            return True
-        names.add(_fold(secret))
-    return _fold(name) in names
+    return False if len(named) == len(found) else None
+
+
+def is_worker_secret(name: str, root: Path | None = None) -> bool:
+    """Whether the stored secret ``name`` is, or could be, a worker's: it is not shared then."""
+    return _names_secret(name, root) is not False
 
 
 def is_worker_secret_key(key: str, root: Path | None = None) -> bool:
     """:func:`is_worker_secret` for a placement key; ``False`` for every other key family."""
     return is_secret_key(key) and is_worker_secret(secret_name_from_key(key), root)
+
+
+def worker_secret_state(key: str, root: Path | None = None) -> bool | None:
+    """For a placement key: a worker's secret, not one, or ``None`` when that cannot be told.
+
+    For deciding about copies that are already out. A mistake in ``config.yml`` is no reason to
+    delete an ordinary secret from other devices; a secret that a worker names is.
+    """
+    return _names_secret(secret_name_from_key(key), root) if is_secret_key(key) else False

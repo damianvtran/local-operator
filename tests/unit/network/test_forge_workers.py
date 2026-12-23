@@ -208,7 +208,14 @@ def _switch(mesh: Any, on: bool, name: str = "acme", device: str = "") -> None:
     key = workers.forge_key(name)
     with placement_mod.mutate(mesh.network_id, mesh.a.root, self_device=mesh.owner) as document:
         if on and document.entry(key) is None:
-            document.declare(key, owner_device=mesh.owner, kind="forge-worker", by=mesh.owner)
+            kind, _provider, label = offers.shape_for_key(key, mesh.a.root)
+            document.declare(
+                key,
+                owner_device=mesh.owner,
+                kind=kind,
+                identity_label=label,
+                by=mesh.owner,
+            )
         target = device or mesh.borrower
         if on:
             document.grant(key, target, scope="device", by=mesh.owner)
@@ -249,7 +256,10 @@ def test_an_open_worker_is_described_without_its_secret_and_the_other_stays_unkn
 ) -> None:
     _switch(mesh, True)
     expected = {k: v for k, v in ACME.items() if k != "secret"} | {"name": "acme", "kind": "gitlab"}
-    assert _raw(mesh, kind="forge_describe") == {"kind": "forge", "workers": [expected]}
+    assert _raw(mesh, kind="forge_describe", key="forge:acme") == {
+        "kind": "forge",
+        "workers": [expected],
+    }
     assert _raw(mesh, kind="forge_describe", key="forge:globex")["code"] == "access_off"
     # "Off" and "no such worker" are one answer, apart from the name the borrower itself sent.
     off = _raw(mesh, kind="forge_describe", key="forge:globex")["message"]
@@ -618,6 +628,12 @@ MALFORMED: dict[str, Any] = {
     "half an app": {"acme": {**ACME, "app_id": 1}},
     "github with a token": {"acme": {**ACME, "host": "github.com"}},
     "lent another way": {"acme": {**ACME, "secret": "github_token"}},
+    "github with a token on a port": {"acme": {**ACME, "host": "github.com:443"}},
+    "port out of range": {"acme": {**ACME, "host": "gitlab.example:70000"}},
+    "overlap on the usual port": {
+        "acme": ACME,
+        "same": {**ACME, "host": "gitlab.example:0443"},
+    },
     "overlap": {"acme": ACME, "sub": {**ACME, "owner": "ACME/team"}},
 }
 
@@ -638,7 +654,7 @@ def test_a_malformed_entry_stops_every_worker_and_shares_nothing(tmp_path: Path,
 def test_a_malformed_configuration_tells_the_borrower_only_that(mesh: Any) -> None:
     _switch(mesh, True)
     _configure(mesh.a.root, MALFORMED["unknown field"])
-    assert _raw(mesh, kind="forge_describe")["code"] == "access_off"
+    assert _raw(mesh, kind="forge_describe", key="forge:acme")["code"] == "forge_error"
     refused = _start(mesh)
     assert refused["code"] == "forge_error" and "hots" not in json.dumps(refused)
     # A device without the switch is not told even that.
@@ -653,6 +669,25 @@ def test_a_damaged_config_file_does_not_free_the_secret(tmp_path: Path) -> None:
     ConfigManager(tmp_path)  # any reader moves the damaged file aside
     assert not (tmp_path / "config.yml").exists()
     assert workers.is_worker_secret(SECRET_NAME, tmp_path)
+
+
+def test_defaults_written_after_the_damage_do_not_free_the_secret(tmp_path: Path) -> None:
+    _configure(tmp_path, {"acme": ACME})
+    (tmp_path / "config.yml").write_text("network: {credentials: {forge: [", encoding="utf-8")
+    ConfigManager(tmp_path)
+    (tmp_path / "config.yml").write_text("values: {}\n", encoding="utf-8")
+    assert workers.is_worker_secret(SECRET_NAME, tmp_path)
+    with pytest.raises(ForgeConfigError, match="moved aside"):
+        workers.load_workers(tmp_path)
+    _configure(tmp_path, {})  # which says that there are none
+    assert not workers.is_worker_secret(SECRET_NAME, tmp_path)
+
+
+def test_a_device_without_workers_is_not_held_to_their_rules(tmp_path: Path) -> None:
+    (tmp_path / "config.yml").write_text("values: [unclosed", encoding="utf-8")
+    assert not workers.is_worker_secret("ORDINARY", tmp_path)
+    ConfigManager(tmp_path)
+    assert not workers.is_worker_secret("ORDINARY", tmp_path)
 
 
 def test_no_settings_writer_can_change_the_workers(tmp_path: Path) -> None:
@@ -728,8 +763,22 @@ def test_a_repository_inside_the_owner_gets_one_spelling(tmp_path: Path) -> None
     assert gate.canonical_repo(configured["globex"], "globex/app") == "globex/app"
     with pytest.raises(ForgeRefusal):
         gate.canonical_repo(configured["globex"], "globex/app/more")
-    assert workers.worker_for_repo("GitLab.example", "Acme/app", tmp_path) == configured["acme"]
-    assert workers.worker_for_repo("github.example", "acme/app", tmp_path) is None
+
+
+def test_the_usual_port_is_no_port_and_another_must_be_configured(tmp_path: Path) -> None:
+    _configure(tmp_path, {"acme": {**ACME, "host": "GitLab.example:443"}})
+    assert workers.load_workers(tmp_path)["acme"].host == "gitlab.example"
+    _configure(tmp_path, {"acme": {**ACME, "host": "gitlab.example:8443"}})
+    assert workers.load_workers(tmp_path)["acme"].host == "gitlab.example:8443"
+
+
+def test_work_that_began_ends_with_the_right_to_borrow(mesh: Any) -> None:
+    _switch(mesh, True)
+    assert gate.is_open(mesh.a, mesh.network_id, mesh.borrower, "acme")
+    with store.mutate(mesh.network_id, mesh.a.root) as mine:
+        relay.set_member_capabilities(mine, device_id=mesh.borrower, revoke=["broker_credential"])
+        store.save(mine, mesh.a.root)
+    assert not gate.is_open(mesh.a, mesh.network_id, mesh.borrower, "acme")
 
 
 def test_the_refusal_codes_are_closed() -> None:

@@ -152,6 +152,14 @@ def listing(git: OwnerGit, repo: str, token: str) -> dict[str, str]:
     return {row[1]: row[0] for row in rows if len(row) == 2 and not row[1].endswith("^{}")}
 
 
+def _made_rows(mirror: Path) -> dict[str, Any]:
+    try:
+        rows = json.loads(mirror.with_suffix(_MADE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return rows if isinstance(rows, dict) else {}
+
+
 def made_branches(git: OwnerGit, tips: dict[str, str]) -> dict[str, list[str]]:
     """Branches this worker made on the forge and moved last: ``{ref: [tip, bot email]}``.
 
@@ -159,12 +167,7 @@ def made_branches(git: OwnerGit, tips: dict[str, str]) -> dict[str, list[str]]:
     cannot tell whose branch it is. A branch that is gone, or that anyone else has moved since,
     is forgotten here, on every fetch and push. Kept beside the mirror, which may be evicted.
     """
-    try:
-        rows = json.loads(git.mirror.with_suffix(_MADE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(rows, dict):
-        return {}
+    rows = _made_rows(git.mirror)
     kept = {
         ref: row
         for ref, row in rows.items()
@@ -173,6 +176,17 @@ def made_branches(git: OwnerGit, tips: dict[str, str]) -> dict[str, list[str]]:
     if kept != rows:
         atomic_write_text(git.mirror.with_suffix(_MADE), json.dumps(kept), mode=0o600)
     return kept
+
+
+def was_made_by_bot(ctx: Any, repo: str, ref: str, sha: str) -> bool:
+    """Whether the bot made ``ref`` and it is still at ``sha``, its tip on the forge now.
+
+    ``repo`` is the canonical path. Only reads, and answers ``False`` when nothing is recorded.
+    """
+    row = _made_rows(mirror_path(ctx.server.root, ctx.worker, repo)).get(ref)
+    if not sha or not isinstance(row, list) or len(row) != 2 or row[0] != sha:
+        return False
+    return row[1] == facts_mod.identity(ctx.worker, ctx.server.root).email
 
 
 def remember_branches(git: OwnerGit, tips: dict[str, str], new: dict[str, list[str]]) -> None:

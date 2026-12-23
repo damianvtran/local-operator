@@ -34,7 +34,8 @@ def is_open(server: Any, network_id: str, device_id: str, name: str) -> bool:
     """Whether the switch for ``name`` is on for ``device_id``, read from disk now.
 
     Every condition is re-read because an operation can outlast any of them: the holder row,
-    a denial a revoke recorded before it reached that row, membership, and the panic latch.
+    a denial a revoke recorded before it reached that row, membership, the right to use lent
+    credentials at all, and the panic latch.
     Anything unreadable is off.
     """
     from local_operator.network.credentials import consent
@@ -54,6 +55,10 @@ def is_open(server: Any, network_id: str, device_id: str, name: str) -> bool:
         if record is None or record.trust != "active":
             return False
         if not _member_is_active(root, network_id, device_id):
+            return False
+        # New frames need this right to get here; work that has begun loses it here too.
+        member = record.member(device_id)
+        if member is None or not member.has("broker_credential"):
             return False
         entry = PlacementDocument.load(network_id, root, self_device=self_device).entry(key)
         # A row this device does not own is a peer's claim, whatever holders it lists.

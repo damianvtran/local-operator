@@ -8,14 +8,17 @@ Only the relay link, the switch and the forge's web API are stand-ins.
 from __future__ import annotations
 
 import base64
+import http.server
 import json
 import os
 import shlex
 import socketserver
+import ssl
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,16 +74,24 @@ class FakeFacts:
     bot: Any = facts.BotIdentity(*BOT)
     fail: set[str] = field(default_factory=set)
     roots: list[Path] = field(default_factory=list)
+    #: Protected only by the forge's answer about that one branch, not by a listed rule.
+    protected_by_name: set[str] = field(default_factory=set)
+    asked: list[tuple[str, ...]] = field(default_factory=list)
 
     def _answer(self, name: str, value: Any) -> Any:
         if name in self.fail:
             raise ConnectionError(f"could not connect with {TOKEN}")
         return value
 
-    def repository(self, worker: ForgeWorker, repo: str, *, root: Path) -> facts.RepoFacts:
+    def repository(
+        self, worker: ForgeWorker, repo: str, *, root: Path, branches: Sequence[str] = ()
+    ) -> facts.RepoFacts:
         self.roots.append(root)
+        self.asked.append(tuple(branches))
+        named = tuple(name for name in branches if name in self.protected_by_name)
         return self._answer(
-            "repository", facts.RepoFacts(self.canonical_path, self.default_branch, self.protected)
+            "repository",
+            facts.RepoFacts(self.canonical_path, self.default_branch, self.protected + named),
         )
 
     def open_requests(
@@ -338,11 +349,13 @@ class Rig:
 
 
 DRIVER = """
-import json, socket, sys
+import json, socket, sys, time
 from local_operator.network.credentials.forge import node_env, remote_helper
 from local_operator.network.credentials.forge.errors import ForgeRefusal
 
 def ask(key, kind, fields=None, *, root=None, timeout=60.0):
+    if kind == "forge_cancel":
+        time.sleep(0.3)  # a real relay takes time, in which a second signal can arrive
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect({socket!r})
         frame = {{"key": key, "kind": kind, "body": dict(fields or {{}})}}
@@ -376,3 +389,44 @@ def install(rig: Rig, monkeypatch: Any) -> None:
     path = rig.node_root / "network" / "forge-node"
     path.mkdir(parents=True)
     (path / "view.json").write_text(json.dumps(view))
+
+
+def tls_forge(folder: Path) -> tuple[str, list[str], Callable[[], None]]:
+    """An HTTPS server that knows nothing and writes down what it is asked.
+
+    Returns its ``host:port``, the requested paths, and what stops it. ``folder`` gets its
+    certificate as ``cert.pem``.
+    """
+    cert, key = folder / "cert.pem", folder / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+        + ["-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"]
+        + ["-keyout", str(key), "-out", str(cert)],
+        check=True,
+        capture_output=True,
+    )
+    asked: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            asked.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("localhost", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=False
+    )
+    thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    return f"localhost:{server.server_port}", asked, stop

@@ -125,12 +125,61 @@ def test_the_queue_is_bounded(jobs: ForgeJobs) -> None:
 
     running = [_start(jobs, hold) for _ in range(jobs_mod.THREADS_PER_WORKER)]
     Rig.until(lambda: all(jobs.poll(job, DEVICE)["state"] == "running" for job in running))
-    for _ in range(jobs_mod.MAX_QUEUED):
-        _start(jobs, hold)
+    for number in range(jobs_mod.MAX_QUEUED):
+        jobs.start(WORKER, f"{number:064x}", "verb", hold, "")
     with pytest.raises(ForgeRefusal) as refused:
         _start(jobs, hold)
     assert refused.value.code == "forge_error"
     release.set()
+
+
+def test_one_device_cannot_fill_the_queues(jobs: ForgeJobs) -> None:
+    """Over all workers, and another device is served before its backlog."""
+    release, order = threading.Event(), []
+    second = replace(WORKER, name="second")
+
+    def hold(job: ForgeJob) -> dict[str, Any]:
+        release.wait(10)
+        order.append(job.device_id)
+        return {}
+
+    running = [_start(jobs, hold) for _ in range(jobs_mod.THREADS_PER_WORKER)]
+    running += [
+        jobs.start(second, DEVICE, "verb", hold, "")["job"]
+        for _ in range(jobs_mod.THREADS_PER_WORKER)
+    ]
+    Rig.until(lambda: all(jobs.poll(job, DEVICE)["state"] == "running" for job in running))
+    for number in range(jobs_mod.MAX_WAITING_PER_DEVICE):
+        jobs.start((WORKER, second)[number % 2], DEVICE, "verb", hold, "")
+    for worker in (WORKER, second):
+        with pytest.raises(ForgeRefusal) as refused:
+            jobs.start(worker, DEVICE, "verb", hold, "")
+        assert refused.value.code == "forge_error"
+    other = "e" * 64
+    job = jobs.start(WORKER, other, "verb", hold, "")["job"]
+    release.set()
+    Rig.until(lambda: jobs.poll(job, other)["state"] == "done")
+    # Behind at most what was running, never behind the four that wait for the same worker.
+    Rig.until(lambda: len(order) == 13)
+    assert order.index(other) <= 2 * jobs_mod.THREADS_PER_WORKER + 4
+
+
+def test_one_device_cannot_push_out_anothers_download(jobs: ForgeJobs) -> None:
+    def offer(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "file"
+        path.write_bytes(b"data")
+        return {"size": job.serve(path)}
+
+    other = "e" * 64
+    kept = jobs.start(WORKER, other, "verb", offer, "")["job"]
+    Rig.until(lambda: jobs.poll(kept, other)["state"] == "done")
+    mine = []
+    for _ in range(jobs_mod.MAX_DOWNLOADS + 4):
+        mine.append(_start(jobs, offer))
+        _finish(jobs, mine[-1])
+    assert jobs.chunk_get(kept, other, 0, 9)["eof"]
+    with pytest.raises(ForgeRefusal):
+        jobs.poll(mine[0], DEVICE)
 
 
 def test_a_job_is_visible_only_to_the_device_that_started_it(jobs: ForgeJobs) -> None:
@@ -264,16 +313,57 @@ def test_a_poll_does_not_keep_a_stalled_upload_alive(
     assert not folder.exists()
 
 
-def test_a_device_has_a_limited_number_of_unfinished_uploads(jobs: ForgeJobs) -> None:
+def test_one_upload_too_many_waits_for_its_turn(jobs: ForgeJobs) -> None:
     held = [_receiving(jobs, 3)[0] for _ in range(jobs_mod.MAX_UPLOADS_PER_DEVICE)]
-    refused, _ = _receiving(jobs, 3)
-    assert _finish(jobs, refused)["error"]["code"] == "forge_error"
+    got: list[bytes] = []
+
+    def take(job: ForgeJob) -> dict[str, Any]:
+        got.append(job.receive(3, 9).read_bytes())
+        return {}
+
+    extra = _start(jobs, take)
+    Rig.until(lambda: jobs._jobs[extra].state == "waiting")
+    view = jobs.poll(extra, DEVICE)
+    assert (view["state"], view["receiving"]) == ("running", False)
+    with pytest.raises(ForgeRefusal):  # and it cannot be forced
+        jobs.chunk_put(extra, DEVICE, 0, b"xyz")
+    # Another device is not held up by it.
     other = jobs.start(WORKER, "e" * 64, "verb", lambda job: {"n": str(job.receive(3, 9))}, "")
     Rig.until(lambda: jobs.poll(other["job"], "e" * 64)["receiving"])
+
     jobs.chunk_put(held[0], DEVICE, 0, b"abc")
     _finish(jobs, held[0])
-    again, _ = _receiving(jobs, 3)
-    assert jobs.poll(again, DEVICE)["receiving"]
+    Rig.until(lambda: jobs.poll(extra, DEVICE)["receiving"])
+    jobs.chunk_put(extra, DEVICE, 0, b"xyz")
+    assert _finish(jobs, extra)["state"] == "done" and got == [b"xyz"]
+    jobs.cancel(held[1], DEVICE)
+
+
+def test_a_job_nobody_asks_about_is_ended(jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs_mod, "ABANDONED_S", 0.5)
+    asked, left = _start(jobs, _hang), _start(jobs, _hang)
+    group = _running_group(jobs, left)
+
+    def gone() -> bool:
+        assert jobs.poll(asked, DEVICE)["state"] == "running"
+        return _group_gone(group)
+
+    Rig.until(gone, timeout=4.0)
+    assert "given up" in _finish(jobs, left)["error"]["message"]
+    jobs.cancel(asked, DEVICE)
+
+
+def test_a_waiting_upload_nobody_asks_about_is_ended(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(jobs_mod.MAX_UPLOADS_PER_DEVICE):
+        _receiving(jobs, 3)
+    extra = _start(jobs, lambda job: {"n": str(job.receive(3, 9))})
+    Rig.until(lambda: jobs._jobs[extra].state == "waiting")
+    monkeypatch.setattr(jobs_mod, "ABANDONED_S", 0.05)
+    time.sleep(0.1)
+    _start(jobs, lambda job: {})  # any traffic sweeps, and so does an idle thread
+    assert jobs._jobs[extra].state == "failed"
 
 
 def test_ending_an_upload_leaves_nothing_behind(jobs: ForgeJobs) -> None:

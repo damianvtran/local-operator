@@ -216,22 +216,6 @@ def _answer(server: Any, link: Any, frame: dict[str, Any]) -> dict[str, Any]:
     kind = frame.get("kind")
     if kind not in FORGE_KINDS:
         raise ForgeRefusal("forge_error", "the owner device does not know this request")
-    if kind == "forge_describe" and not frame.get("key"):
-        try:
-            configured = workers.load_workers(server.root)
-        except ForgeConfigError as exc:
-            # Which switches are on cannot be told apart here, so nothing is said to anyone.
-            logger.warning("forge: %s", exc.message)
-            configured = {}
-        views = [
-            workers.public_view(worker)
-            for name, worker in sorted(configured.items())
-            if gate.is_open(server, network_id, device_id, name)
-        ]
-        if not views:
-            raise gate.access_off(server, "")
-        return {"workers": views}
-
     worker = _open_worker(server, network_id, device_id, frame.get("key"))
     if kind == "forge_describe":
         return {"workers": [workers.public_view(worker)]}
