@@ -1025,7 +1025,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # ``local_operator.network`` reference, and the base file held none). The reads
     # below predate that and none is a mesh value: the browser file transfer's own
     # intake/refusal rows carry locally composed reasons (``too_large``,
-    # ``max_depth``, per-file verdicts), and ``execute_bash`` prints the ABORT
+    # ``max_depth``, per-file verdicts), and ``_execute_bash`` prints the ABORT
     # SIGNAL's own ``reason`` — authored in this process by the canceller for the
     # tool result's abort line, never a peer's prose.
     ("local_operator/tools/builtin.py", "_browser_download", "reason"): (
@@ -1066,12 +1066,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "retention, written by this process's browser tool or subagent runner, "
         "never a mesh value",
     ),
-    ("local_operator/tools/builtin.py", "execute_bash", "reason"): (
+    ("local_operator/tools/builtin.py", "_execute_bash", "reason"): (
         3,
         "``AbortSignal.reason``: the abort's own reason, authored in this process by "
         "the canceller for the abort line of the tool result, never a peer's prose; "
         "the third read is _scoped_start_abort_line, the local canceller's own reason "
         "for a call aborted during a failed scoped start, not a mesh- or peer-supplied code",
+    ),
+    ("local_operator/tools/builtin.py", "_queue_as_job", "reason"): (
+        1,
+        "``HeavyClass.reason``: the label ``heavy_lease.is_heavy`` composes in this "
+        "process from the command's own text or its ``memory_mb``, printed so the QUEUED "
+        "line says why the command counts as heavy; never a mesh- or peer-supplied code",
     ),
     # The todo store's own blocked-item reason, read by ``todo_fingerprint`` to
     # build the guardrail's latch fingerprint: authored on this device by the
