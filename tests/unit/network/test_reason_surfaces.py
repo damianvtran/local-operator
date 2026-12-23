@@ -102,6 +102,10 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "local abort-signal reason in an abort notice, never a mesh peer code",
     ),
+    ("local_operator/network/credentials/forge/agent_cli.py", "locate", "reason"): (
+        1,
+        "node_env.lend_ignored's English sentence for a local ignored lend, never a peer code",
+    ),
     ("local_operator/tools/eval.py", "_execute_readonly_eval", "reason"): (
         2,
         "local abort-signal reason in an abort notice, never a mesh peer code",

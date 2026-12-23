@@ -355,7 +355,8 @@ def _audit(
         server.audit.record(
             AuditEvent(
                 event="credential.forge",
-                outcome="ok" if outcome == "ok" else "refused",
+                # "unknown": the forge may have done it, so it is neither.
+                outcome=outcome if outcome in ("ok", "unknown") else "refused",
                 network_id=network_id,
                 actor=device_id,
                 actor_kind="device",
