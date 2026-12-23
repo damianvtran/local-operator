@@ -1026,6 +1026,9 @@ OP_LATCHES: dict[str, bool] = {
     "channels": True,
     "channel_create": False,
     "channel_rename": True,  # Owner mutation returning hub-controlled canonical text.
+    # Owner membership writes: an unrecognised receipt shape fails closed (latches).
+    "channel_member_add": True,
+    "channel_member_remove": True,
     "channel_post": False,
     "channel_history": True,
     "channel_members": True,

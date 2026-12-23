@@ -2620,7 +2620,7 @@ def _bridge_target(
     op: str, args: Mapping[str, object], details: Mapping[str, Any]
 ) -> dict[str, str | None]:
     """``{kind, label}``: what the row is ABOUT, in the contract's label order."""
-    if op == "channel_members":
+    if op in ("channel_members", "channel_member_add", "channel_member_remove"):
         # This receipt is deliberately opaque about the room on every outcome.
         # Do not dress it with a model-supplied name or details from old replays.
         return {"kind": "channel", "label": None}
@@ -2688,6 +2688,12 @@ def _bridge_outcome(op: str, details: Mapping[str, Any]) -> tuple[str | None, st
             return "skipped", "duplicate"
         if details.get("destination_type") == "peer_inbox":
             return "inbox_only", None
+        if op in ("channel_member_add", "channel_member_remove") and details.get("state") in (
+            "already_member",
+            "not_in_room",
+        ):
+            # A repeat ask sent nothing: the row must not read "Added"/"Removed".
+            return "unchanged", None
         state = details.get("recipient_state")
         if op == "dm" and isinstance(state, str) and state and state != "active":
             return "awaiting_acceptance", None
@@ -2764,6 +2770,8 @@ BRIDGE_KNOWN_OPS = frozenset(
         "shared_conversations",
         "shared_history",
         "channel_rename",
+        "channel_member_add",
+        "channel_member_remove",
     }
 )
 

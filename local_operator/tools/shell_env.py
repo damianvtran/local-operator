@@ -172,9 +172,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import yaml
-
-from local_operator.config import CONFIG_FILE_NAME, ConfigManager
+from local_operator.config import CONFIG_FILE_NAME, ConfigManager, _parse_config_stream
 from local_operator.paths import config_dir
 
 logger = logging.getLogger(__name__)
@@ -461,16 +459,25 @@ def _config_file_is_unreadable(path: Any) -> bool:
     The parse here is a VALIDITY question, not a value read: PyYAML answering
     "this is not a mapping" is the same answer ``ConfigManager`` acts on when it
     quarantines the file, asked before that quarantine can take the policy away.
+
+    It reads through the SAME stat-memoised parse every ``ConfigManager`` uses
+    (``config._parse_config_stream``) instead of an uncached ``yaml.safe_load``
+    over the whole file. This probe runs on every tool call (the guardrail
+    checkpoint) and four times on a bash call, and the pure-Python YAML parse
+    cost ~7-8 ms of event-loop CPU each time on a seeded config (audit
+    2026-12-23) — the largest per-call cost in a turn. The memo is keyed on the
+    open descriptor's fstat identity, so an edited file is parsed again on the
+    next call, and a malformed file is never cached, so its failure answer
+    cannot go stale either. The loader is the C scanner when libyaml is present
+    and the pure-Python one otherwise; both construct from the same SAFE tag
+    set, so "readable as a mapping" is unchanged.
     """
     try:
         if not path.exists():
             return False
-        text = path.read_text(encoding="utf-8")
+        with open(path, "r", encoding="utf-8") as stream:
+            parsed = _parse_config_stream(path, stream)
     except Exception:  # noqa: BLE001 — unreadable is the answer, not an exception
-        return True
-    try:
-        parsed = yaml.safe_load(text)
-    except Exception:  # noqa: BLE001 — unparseable is the answer
         return True
     return parsed is not None and not isinstance(parsed, dict)
 

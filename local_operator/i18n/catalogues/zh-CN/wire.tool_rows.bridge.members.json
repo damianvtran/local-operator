@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "无法向对话添加成员",
+  "wire.tool_rows.bridge.members.add.running": "正在向对话添加成员",
+  "wire.tool_rows.bridge.members.add.settled": "已向对话添加成员",
+  "wire.tool_rows.bridge.members.add.unchanged": "已在对话中",
+  "wire.tool_rows.bridge.members.remove.failed": "无法从对话移除成员",
+  "wire.tool_rows.bridge.members.remove.running": "正在从对话移除成员",
+  "wire.tool_rows.bridge.members.remove.settled": "已从对话移除成员",
+  "wire.tool_rows.bridge.members.remove.unchanged": "已不在对话中"
+}

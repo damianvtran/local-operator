@@ -305,3 +305,52 @@ def test_replay_warning_is_deduped_per_process(caplog) -> None:
             normalise_replay_tool_names(history, TOOLS)
     warnings = [r for r in caplog.records if "replay tool name" in r.message]
     assert len(warnings) == 1
+
+
+def test_the_candidate_set_is_built_once_for_the_whole_history(monkeypatch) -> None:
+    """The per-call candidate rebuild is gone: one build, one pass over the tools.
+
+    ``normalise_replay_tool_names`` used to call ``near_miss_tool`` for every
+    historical assistant call, and that rebuilt and filtered the whole tool
+    list each time — O(history tool calls x tool count) per provider round, on
+    the event loop. The tool list may now be a one-shot iterable: iterating it
+    again (or rebuilding the set) fails the test.
+    """
+    import local_operator.harness.tool_names as tool_names_module
+    from local_operator.harness.tool_names import normalise_replay_tool_names
+
+    builds: list[object] = []
+    real = tool_names_module._candidate_names
+
+    def counting_build(tools):  # type: ignore[no-untyped-def]
+        builds.append(tools)
+        return real(tools)
+
+    monkeypatch.setattr(tool_names_module, "_candidate_names", counting_build)
+
+    class OneShotTools:
+        def __init__(self) -> None:
+            self.used = False
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            if self.used:
+                raise AssertionError("the tool list was iterated a second time")
+            self.used = True
+            return iter(TOOLS)
+
+    history = [Message.user("go")]
+    for index in range(40):
+        history.append(
+            Message(
+                role="assistant",
+                content=[TextContent(text="a")],
+                tool_calls=[ToolCall(id=f"c{index}", name="bashLecture", arguments={})],
+            )
+        )
+    out = normalise_replay_tool_names(history, OneShotTools())
+    assert len(builds) == 1, "the candidate set was rebuilt for the history"
+    assert all(
+        message.tool_calls[0].name == "bash"
+        for message in out
+        if message.role == "assistant" and message.tool_calls
+    )
