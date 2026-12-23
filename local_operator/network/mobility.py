@@ -694,6 +694,10 @@ class SessionMoveResult(TypedDict):
     #: outcome never comes back on an offload (see :class:`MoveResumeRequested`). A
     #: recall carries ``engagement`` (the outcome) instead.
     resume_requested: NotRequired["MoveResumeRequested"]
+    #: TREE MOVES ONLY (``network/tree_move.py``), absent otherwise: the destination's
+    #: account of the subagent tree — ``carried`` (child ids promoted here) and
+    #: ``left`` (``{"session_id", "reason"}`` rows this device declined).
+    subagents: NotRequired[dict[str, Any]]
 
 
 class MoveResumeRequested(TypedDict):
@@ -2552,6 +2556,54 @@ def _destination_move(
             _move_refusal(session_id, code, str(refusal), phase_reached="prepared"),
             "",
         )
+    # THE SUBAGENT TREE (``network/tree_move.py``): every child the source offered is
+    # staged under its own id BEFORE the parent's digest and ready, so the ready frame
+    # can name every member's bytes and the owner commits the tree as one. Gated on
+    # the key's presence: a childless session or an older source sends none, and the
+    # frames below stay byte-identical to a parent-only move. ``--keep`` never carries
+    # a tree (the source refuses that combination in PR1).
+    from local_operator.network import tree_move
+
+    tree_move_active = not keep and tree_move.MEMBERS_KEY in prepared
+    member_digests: dict[str, str] = {}
+    members_left: list[dict[str, str]] = []
+    if tree_move_active:
+        try:
+            member_digests, members_left = tree_move.stage_members(
+                server,
+                session_id,
+                prepared,
+                transport=transport,
+                owner_device=owner_device,
+                owner_name=owner_name,
+                network_id=transport.link.network_id,
+                lease_epoch=lease_epoch,
+                unattended=unattended,
+                parent_team=team_identity,
+            )
+        except Exception as failure:  # noqa: BLE001 — every member failure is one rollback
+            # NOTHING HAS COMMITTED (the owner commits only on ``ready``): stage_members
+            # already swept every child it touched, so this sweeps the parent and tells
+            # the owner, exactly like a failed parent copy.
+            member_code = str(getattr(failure, "code", "") or "refused")
+            logger.warning(
+                "mobility: staging the subagents of %s failed", session_id, exc_info=True
+            )
+            _report_destination_rollback(transport, session_id, lease_epoch, member_code)
+            _roll_back_destination(server, session_id, staging)
+            return (
+                None,
+                _move_refusal(
+                    session_id,
+                    member_code,
+                    f"a subagent of {session_id} could not be copied ({failure}). "
+                    f"{owner_name or owner_device} still has the conversation and every "
+                    "subagent; nothing was moved.",
+                    phase_reached="prepared",
+                    changed=False,
+                ),
+                "",
+            )
     # THE DESTINATION'S OWN CONTENT DIGEST, computed from the bytes it actually
     # holds over the same function the owner uses (``sync.copy_content_digest``),
     # and the value the owner commits on (review round 1, M-2). Computed HERE,
@@ -2648,6 +2700,23 @@ def _destination_move(
         # Outside every digest like ``source_cwd``. A ``--keep`` copy mints a NEW id,
         # which no carried row links, so only a real move carries projects.
         ready["projects"] = carried_projects
+    if member_digests:
+        # WHICH CHILDREN TRAVEL WITH THIS PARENT, durable beside the parent's own
+        # marker: crash recovery (``_finish_from_tombstone``) reads it to promote the
+        # children before the parent, as the live path does.
+        ready[tree_move.JOURNAL_MEMBERS_KEY] = dict(member_digests)
+        # The roster rides the PREPARE frame, already filtered by the source; the
+        # sync copy set keeps excluding it for every copy (replica, --keep, fork).
+        # Filtered again to what was actually staged, ``session_dir`` rewritten to
+        # this store, and written into STAGING so the parent appears with it.
+        tree_move.write_roster(
+            staging,
+            tree_move.filter_roster(
+                prepared.get(tree_move.ROSTER_KEY),
+                list(member_digests),
+                Path(server.root) / "sessions",
+            ),
+        )
     (staging / "ready.json").write_text(json.dumps(ready, sort_keys=True), encoding="utf-8")
     if not keep:
         # From HERE the id is in transit on this device too, so an engage here
@@ -2691,6 +2760,16 @@ def _destination_move(
                     # The canonical path -> artifact-digests mapping of what THIS
                     # device verified; the owner commits only if it equals its own.
                     **({"workset_digest": workset_digest_value} if workset_digest_value else {}),
+                    # EVERY MEMBER'S DIGEST, parent included, of the bytes staged HERE;
+                    # a child declined here is absent and named under LEFT_KEY.
+                    **(
+                        {
+                            tree_move.DIGESTS_KEY: {session_id: content_digest, **member_digests},
+                            tree_move.LEFT_KEY: members_left,
+                        }
+                        if tree_move_active
+                        else {}
+                    ),
                 }
             )
         except Moved as refusal:
@@ -2740,6 +2819,9 @@ def _destination_move(
                     "",
                 )
             clear_handoff_entry(server.root, session_id)
+            # A genuine refusal inside the ack: the owner kept the whole tree, so every
+            # child staging goes with the parent's.
+            tree_move.roll_back_members(server, member_digests)
             _roll_back_destination(server, session_id, staging)
             return None, _move_refusal(session_id, refusal.code, refusal.message), ""
         # THE OWNER HAS COMMITTED. ``handing_off`` is reported here rather than at
@@ -2752,6 +2834,15 @@ def _destination_move(
     # copy damaged between the two moments is never presented as a session (M-2's
     # destination half, and the structural form of M-5's "never a partial copy").
     verification_refusal = _verify_staging(server, target_id, staging, ready)
+    landed_members: list[str] = []
+    if verification_refusal is None and member_digests:
+        # CHILDREN BEFORE THE PARENT: verified, promoted, and the parent's staged roster
+        # trimmed to what landed — so the parent never lists a child that is not here.
+        # A child that fails verification refuses the parent too, keeping EVERY staging
+        # dir and entry (the owner has committed; those bytes may be the only copy).
+        landed_members, verification_refusal = tree_move.adopt_members(
+            server, staging, member_digests
+        )
     if verification_refusal is not None:
         code, damaged = verification_refusal
         # The owner may have deleted its copy already, so keep the staging bytes.
@@ -2931,6 +3022,11 @@ def _destination_move(
         receipt["engagement"] = engagement
     if arrival_workset is not None:
         receipt["working_set"] = arrival_workset
+    if tree_move_active:
+        # THE DESTINATION'S FACTS about the tree (additive, tree moves only): which
+        # children landed here and which it declined. The source's own receipt names
+        # the children IT left behind; together they account for every member.
+        receipt["subagents"] = {"carried": landed_members, "left": members_left}
     return (
         cast(SessionMoveResult, receipt),
         None,
@@ -3224,6 +3320,31 @@ def _finish_from_tombstone(
             ),
             "",
         )
+    from local_operator.network import tree_move
+
+    members = ready.get(tree_move.JOURNAL_MEMBERS_KEY)
+    if isinstance(members, dict) and members:
+        # THE TREE'S CRASH WINDOW (``tree_move``): the parent's tombstone is the commit
+        # point for every child it listed, so the children are verified and promoted
+        # BEFORE the parent here exactly as on the live path. A child already adopted
+        # by its own per-id reconcile counts as landed; a damaged one refuses and keeps
+        # every staging dir, like the parent's own re-hash above.
+        _landed, member_refusal = tree_move.adopt_members(
+            server, checked, {str(key): str(value or "") for key, value in members.items()}
+        )
+        if member_refusal is not None:
+            code, damaged = member_refusal
+            return (
+                None,
+                _move_refusal(
+                    session_id,
+                    code,
+                    f"{damaged} (the copies are still under {staging.parent})",
+                    phase_reached="handing_off",
+                    changed=True,
+                ),
+                "",
+            )
     promote_outcome = _promote(server, staging, session_id)
     if not promote_outcome.ok:
         return (
