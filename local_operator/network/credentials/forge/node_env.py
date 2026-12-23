@@ -636,9 +636,12 @@ def _prefixes(view: Mapping[str, Any]) -> Iterator[str]:
     name, _, port = host.partition(":")
     for owner in _spellings(view):
         yield f"https://{host}/{owner}/"
+        yield f"https://{host}//{owner}/"
         if not port:
             yield f"https://{host}:443/{owner}/"
             yield f"http://{host}/{owner}/"
+            yield f"http://{host}:80/{owner}/"
+            yield f"http://{host}//{owner}/"
         for user in ("git@", ""):
             yield f"{user}{name}:{owner}/"
             yield f"{user}{name}:/{owner}/"
@@ -681,6 +684,30 @@ def _quoted(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def lend_ignored(root: Path | None, network_id: str, device: str) -> str:
+    """Why a lending device's worker is ignored here, or ``""`` when it may lend.
+
+    A device without ``prompt`` on this device's own membership record is ignored, so the
+    worker is not routed. This is shown to a person in listings instead of failing silently.
+    """
+    if may_lend(root, network_id, device):
+        return ""
+    from local_operator.network.credentials.sync import _network_record
+
+    record = _network_record(root, network_id)
+    if record is None or getattr(record, "trust", "") != "active":
+        return "this network is not active here, so the lend is ignored"
+    member = record.member(device) if device else None
+    if member is None or not member.active:
+        return "the lending device is not a member of this network here, so the lend is ignored"
+    if not member.has("prompt"):
+        return (
+            "the lending device has no prompt right on this device, so its git settings are "
+            "ignored and git would use this device's own login"
+        )
+    return "the lending device is not allowed to lend a bot to this device here"
+
+
 def _launchers(root: Path) -> Path:
     """The folder with the commands a session gets, and nothing else (it goes first on PATH)."""
     from local_operator.interpreter import python_argv
@@ -699,6 +726,7 @@ def _launchers(root: Path) -> Path:
             "#!/bin/sh\n"
             f"LOCAL_OPERATOR_CONFIG_DIR={shlex.quote(str(root))}\n"
             "export LOCAL_OPERATOR_CONFIG_DIR\n"
+            "PYTHONUTF8=1\nexport PYTHONUTF8\n"
             f'exec {shlex.join(python_argv("-m", name))} "$@"\n',
             mode=0o700,
         )

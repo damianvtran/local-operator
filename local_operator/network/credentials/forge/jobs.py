@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 THREADS_PER_WORKER = 2
 MAX_QUEUED = 64
 #: One device may not use up what the others need, so these count per device, over all workers.
-MAX_WAITING_PER_DEVICE = 8
+MAX_WAITING_PER_DEVICE = 32
 MAX_UPLOADS_PER_DEVICE = 4
 #: A borrower polls every second, and goes on for half a minute when the link drops. A job nobody
 #: has asked about for this long is ended: its borrower was stopped and could not say so.
@@ -124,6 +124,9 @@ class ForgeJob:
         #: When the last upload byte arrived. A poll does not count.
         self._fed = 0.0
         self._download: Path | None = None
+        self._download_released = False
+        self._setup_done = False
+        self._pending: tuple[dict[str, Any] | None, ForgeRefusal | None] | None = None
         self._files = 0
 
     # -- for handlers --------------------------------------------------------
@@ -292,7 +295,7 @@ class ForgeJob:
             self._kill_event.set()
             if self._proc is not None and self._proc.returncode is None:
                 _signal_group(self._proc.pid, force=False)
-            if self.state in ("waiting", "receiving"):  # no thread is there to finish it
+            if self.state in ("waiting", "waiting_download", "receiving"):  # no thread to finish
                 self.state = "failed"
                 self.touched = time.monotonic()
                 self._discard()
@@ -334,7 +337,11 @@ class ForgeJob:
         with self._cond:
             view: dict[str, Any] = {
                 "job": self.id,
-                "state": "running" if self.state in ("waiting", "receiving") else self.state,
+                "state": (
+                    "running"
+                    if self.state in ("waiting", "waiting_download", "receiving")
+                    else self.state
+                ),
                 "receiving": self.state == "receiving",
                 "received": self._received,
             }
@@ -352,6 +359,10 @@ class ForgeJob:
                 self.state = "failed"
                 self._discard()
                 return
+            if self._setup_done:
+                result, error = self._pending or (None, None)
+                self._finish(result, error)
+                return
             self.state = "running"
             self._deadline = time.monotonic() + JOB_DEADLINE_S
         result: dict[str, Any] | None = None
@@ -368,10 +379,34 @@ class ForgeJob:
             logger.warning("forge job %s failed: %s", self.verb, type(exc).__name__)
             error = ForgeRefusal("forge_error", "the owner device could not run this operation")
         with self._cond:
-            self.result, self.error = result, error
-            self.state = "done" if error is None else "failed"
-            self.touched = time.monotonic()
-        if self.state == "failed" or self._killed is not None or self._download is None:
+            self._pending = (result, error)
+            self._setup_done = True
+        self._finish(result, error)
+
+    def _finish(self, result: dict[str, Any] | None, error: ForgeRefusal | None) -> None:
+        defer = False
+        with self._jobs._cond:  # jobs -> job lock order everywhere
+            with self._cond:
+                self.result, self.error = result, error
+                if error is None and self._download is not None:
+                    if self._jobs.downloads_used(self) < MAX_DOWNLOADS:
+                        self.state = "done"
+                        self.touched = time.monotonic()
+                    elif self._killed is not None:
+                        self.state = "failed"
+                        self.touched = time.monotonic()
+                    else:
+                        self.state = "waiting_download"
+                        self.touched = time.monotonic()
+                        defer = True
+                else:
+                    self.state = "done" if error is None else "failed"
+                    self.touched = time.monotonic()
+            if defer:
+                self._jobs._cond.notify_all()
+        if not defer and (
+            self.error is not None or self._killed is not None or self._download is None
+        ):
             self._discard()
 
     def _await_upload(self, size: int) -> None:
@@ -397,6 +432,7 @@ class ForgeJob:
     def _discard(self) -> None:
         with self._cond:  # the job's thread and a cancel can both get here
             self._download = None
+            self._download_released = True
             shutil.rmtree(self._dir, ignore_errors=True)
 
 
@@ -420,6 +456,7 @@ class _Lane:
         self.running: list[ForgeJob] = []
         self.threads = 0
         self.idle = 0
+        self.last_device = ""
 
 
 class ForgeJobs:
@@ -460,7 +497,8 @@ class ForgeJobs:
                 ):
                     return {"job": job.id}
             waiting = sum(
-                job.device_id == device_id and job.state in ("queued", "waiting")
+                job.device_id == device_id
+                and job.state in ("queued", "waiting", "waiting_download")
                 for job in self._jobs.values()
             )
             if waiting >= MAX_WAITING_PER_DEVICE:
@@ -534,12 +572,33 @@ class ForgeJobs:
                 data = handle.read(min(limit, SYNC_CHUNK_BYTES))
         except OSError as exc:
             raise ForgeRefusal("forge_error", "the download is no longer available") from exc
+        eof = offset + len(data) >= size
+        if eof:
+            with self._cond:
+                job._download_released = True
+                self._cond.notify_all()
         return {
             "data": base64.b64encode(data).decode("ascii"),
             "offset": offset,
             "size": size,
-            "eof": offset + len(data) >= size,
+            "eof": eof,
         }
+
+    def downloads_used(self, job: ForgeJob) -> int:
+        """Downloads held by ``job``'s device, excluding ``job`` itself. Holds the lock."""
+        return sum(
+            1
+            for other in self._jobs.values()
+            if other.device_id == job.device_id
+            and other.id != job.id
+            and other.state == "done"
+            and other._download is not None
+            and not other._download_released
+        )
+
+    def download_slot(self, job: ForgeJob) -> bool:
+        """Whether a waiting download may be admitted now. Holds the lock."""
+        return self.downloads_used(job) < MAX_DOWNLOADS
 
     def cancel(self, job_id: str, device_id: str) -> dict[str, Any]:
         """End a job, or release a finished one's files."""
@@ -619,26 +678,55 @@ class ForgeJobs:
         for job in self._jobs.values():
             if job.state == "receiving" and now - job._fed > UPLOAD_IDLE_S:
                 job._kill(ForgeRefusal("forge_error", "the upload stopped part-way"))
-            elif job.state in ("queued", "waiting"):  # a running one looks for itself
+            elif job.state in ("queued", "waiting", "waiting_download"):  # running ones self-check
                 job._end_if_abandoned()
         finished = sorted(
             (job for job in self._jobs.values() if job.state in ("done", "failed")),
             key=lambda job: job.touched,
             reverse=True,
         )
-        kept: collections.Counter[tuple[str, bool]] = collections.Counter()
+        downloads: collections.Counter[str] = collections.Counter()
+        answers: collections.Counter[str] = collections.Counter()
         for job in finished:
-            holds = job._download is not None
-            kept[job.device_id, holds] += 1
-            limit = MAX_DOWNLOADS if holds else MAX_ANSWERS
-            if now - job.touched > FINISHED_TTL_S or kept[job.device_id, holds] > limit:
-                del self._jobs[job.id]
-                job._discard()
+            expired = now - job.touched > FINISHED_TTL_S
+            if job._download is not None:
+                downloads[job.device_id] += 1
+                over = downloads[job.device_id] > MAX_DOWNLOADS
+                # A download touched in the last minute may still be in flight; never drop it.
+                old = now - job.touched > ABANDONED_S
+                if expired or (over and old):
+                    del self._jobs[job.id]
+                    job._discard()
+            else:
+                answers[job.device_id] += 1
+                if expired or answers[job.device_id] > MAX_ANSWERS:
+                    del self._jobs[job.id]
+                    job._discard()
 
-    def _next(self, lane: _Lane) -> ForgeJob:
-        """The oldest waiting job, of a device with nothing running here if there is one."""
+    def _next(self, lane: _Lane) -> ForgeJob | None:
+        """The oldest runnable job whose device has nothing running here; when a device already
+        holds a thread, another device's job goes first. A waiting download also needs a slot."""
         busy = {job.device_id for job in lane.running}
-        job = next((job for job in lane.queue if job.device_id not in busy), lane.queue[0])
+
+        def runnable(job: ForgeJob) -> bool:
+            if (
+                job._setup_done
+                and job._download is not None
+                and not job._download_released
+                and not self.download_slot(job)
+            ):
+                return False
+            return True
+
+        ready = [j for j in lane.queue if runnable(j)]
+        if not ready:
+            return None
+        free = [j for j in ready if j.device_id not in busy]
+        candidates = free or ready
+        # Round-robin: after one device's job, another queued device goes next even if the
+        # first device's jobs are fast enough that none is running at that instant.
+        job = next((j for j in candidates if j.device_id != lane.last_device), candidates[0])
+        lane.last_device = job.device_id
         lane.queue.remove(job)
         lane.running.append(job)
         return job
@@ -649,18 +737,21 @@ class ForgeJobs:
                 lane.idle += 1
                 try:
                     until = time.monotonic() + _IDLE_THREAD_S
-                    while not lane.queue and not self._closed:
+                    job = None
+                    while not self._closed:
                         self._sweep()
+                        job = self._next(lane)
+                        if job is not None:
+                            break
                         left = until - time.monotonic()
                         # The last thread stays while finished jobs still hold files.
                         if left <= 0 and (lane.threads > 1 or not self._jobs):
                             break
                         self._cond.wait(min(5.0, UPLOAD_IDLE_S))
-                    if not lane.queue:
+                    if job is None:
                         lane.threads -= 1
                         self._cond.notify_all()
                         return
-                    job = self._next(lane)
                 finally:
                     lane.idle -= 1
             try:
@@ -668,6 +759,9 @@ class ForgeJobs:
             finally:
                 with self._cond:
                     lane.running.remove(job)
+                    if job.state == "waiting_download" and job not in lane.queue:
+                        lane.queue.append(job)
+                    self._cond.notify_all()
 
 
 def _is_offset(value: Any) -> bool:

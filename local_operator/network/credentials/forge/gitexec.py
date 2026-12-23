@@ -27,6 +27,17 @@ MAX_PACK_BYTES = 256 * 1024 * 1024
 NETWORK_TIMEOUT_S = 1200.0
 LOCAL_TIMEOUT_S = 600.0
 
+#: Every owner git process gets these limits, not only pushes: a node can push large compressible
+#: files and fetch them back. Values are git's own documented knobs (git-config):
+#: pack.windowMemory 32 MiB per thread x 2 threads = 64 MiB; pack.deltaCacheSize 32 MiB total;
+#: core.deltaBaseCacheLimit 16 MiB per thread = 32 MiB; core.bigFileThreshold 32 MiB means
+#: larger objects stream and are never delta-compressed; core.packedGitLimit 128 MiB mapped at
+#: once in 16 MiB windows. Worst case from those docs is roughly 256 MiB of working buffers
+#: plus fixed process overhead, instead of multi-gigabyte defaults (32 TiB mapping, 512 MiB
+#: big-file threshold, 256 MiB delta cache). Ordinary repositories stay usable because 32 MiB
+#: still deltas normal source/binary files and the two threads keep packing moving.
+OWNER_GIT_THREADS = 2
+
 ALLOWED_PROTOCOLS: tuple[str, ...] = ("https",)
 
 _TOKEN_ENV = "LOP_FORGE_TOKEN"
@@ -132,6 +143,14 @@ def _config(worker: ForgeWorker, *, auth: bool) -> list[tuple[str, str]]:
         ("protocol.allow", "never"),
         *((f"protocol.{name}.allow", "always") for name in ALLOWED_PROTOCOLS),
         ("credential.helper", ""),
+        # Memory caps for every command (pack-objects in fetch and repack, index-pack, etc.).
+        ("pack.threads", str(OWNER_GIT_THREADS)),
+        ("pack.windowMemory", "32m"),
+        ("pack.deltaCacheSize", "32m"),
+        ("core.deltaBaseCacheLimit", "16m"),
+        ("core.bigFileThreshold", "32m"),
+        ("core.packedGitLimit", "128m"),
+        ("core.packedGitWindowSize", "16m"),
     ]
     if auth:
         entries.append((f"credential.{remote_base(worker)}.helper", _CREDENTIAL_HELPER))
@@ -163,13 +182,6 @@ def git_environment(
         GIT_NO_LAZY_FETCH="1",
     )
     entries = _config(worker, auth=bool(token))
-    if quarantine is not None:
-        entries += [
-            ("pack.threads", "2"),
-            ("pack.windowMemory", "256m"),
-            # Larger objects of the forge are copied as they are, never loaded to compare.
-            ("core.bigFileThreshold", str(MAX_OBJECT_BYTES)),
-        ]
     env["GIT_CONFIG_COUNT"] = str(len(entries))
     for index, (key, value) in enumerate(entries):
         env[f"GIT_CONFIG_KEY_{index}"] = key
@@ -204,6 +216,7 @@ class OwnerGit:
         ok: Sequence[int] = (0,),
         what: str = "",
         repo: bool = True,
+        timeout: float | None = None,
     ) -> Any:
         env = git_environment(
             self.worker,
@@ -219,7 +232,7 @@ class OwnerGit:
             cwd=self.job.dir,
             stdin=stdin,
             stdout=stdout,
-            timeout=NETWORK_TIMEOUT_S if token else LOCAL_TIMEOUT_S,
+            timeout=timeout or (NETWORK_TIMEOUT_S if token else LOCAL_TIMEOUT_S),
             limited=self.quarantine is not None,
         )
         if done.returncode not in ok:

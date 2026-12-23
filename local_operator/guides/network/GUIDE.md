@@ -1263,7 +1263,8 @@ Every worker starts off. Turn one on for a device with
 `lop network credential share forge:acme --with <device>` and off with
 `lop network credential revoke forge:acme --from <device>`, which also ends what is
 running. The other device uses the bot only if the lending device may prompt sessions
-there. A mistake in any entry stops all workers, and `share` says what to fix. The
+there; `lop network credentials` shows a lend from another device as ignored and why
+when that right is missing. A mistake in any entry stops all workers, and `share` says what to fix. The
 secret a worker names is never copied, offered or shared, not even by an explicit
 `secret:` share. While the worker settings cannot be read, no secret is newly shared;
 copies made before stay.
@@ -1278,6 +1279,9 @@ restarts.
 
 If the lending device's relay is killed outright (SIGKILL), a git command it had started
 runs on until it is done or times out; a normal stop, a revoke and `panic` end it.
+
+A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
+objects. A push with a delta chain deeper than 100 objects is refused.
 
 ## What a remote node can and cannot inherit
 

@@ -14,6 +14,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, TextIO
@@ -260,9 +262,13 @@ def _scratch() -> Iterator[Path]:
 
 def _git(*args: str, text: str | None = None, stdin: Any = None, stdout: Any = None) -> str:
     """Git in the repository git called us from (``GIT_DIR`` is set by it)."""
+    cmd = ["git", *args]
+    if os.name != "nt":
+        # Git speaks bytes; keep non-Latin names exact even in a Latin-1 locale.
+        cmd = [part.encode("utf-8", "surrogateescape") for part in cmd]
     done = subprocess.run(
-        ["git", *args],
-        input=None if text is None else text.encode(),
+        cmd,
+        input=None if text is None else text.encode("utf-8", "surrogateescape"),
         stdin=(stdin or subprocess.DEVNULL) if text is None else None,
         stdout=stdout or subprocess.PIPE,
         check=False,
@@ -288,6 +294,18 @@ def main(argv: list[str] | None = None) -> int:
         # Git speaks bytes. In any locale, a name must come out as it went in.
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8", errors="surrogateescape", newline="\n")
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if os.name != "nt":
+        # A signal to git alone closes our stdin, but run_job may be waiting on the owner.
+        parent = os.getppid()
+
+        def watch_parent() -> None:
+            while os.getppid() == parent:
+                time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=watch_parent, name="parent-watch", daemon=True).start()
     activate_resolved_locale()
     try:
         if len(argv) < 2:
