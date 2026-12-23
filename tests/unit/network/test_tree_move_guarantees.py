@@ -262,6 +262,24 @@ def test_an_unreadable_registry_is_not_an_empty_one(pair: Devices) -> None:  # n
     with pytest.raises(tree_move.TreeRefused) as refused:
         tree_move.read_tree(root, SESSION)
     assert refused.value.code == "records_unreadable"
+    assert str(path) in refused.value.sentence and "Make sure lop can read it" in str(refused.value)
+
+
+@pytest.mark.parametrize("bad", [b'{"child": "aaaa0000', b"\xff\xfe", b"", b'{"child": "x"}'])
+def test_a_damaged_registry_line_is_named_and_deleting_it_unblocks_the_move(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, bad: bytes  # noqa: F811
+) -> None:
+    server_a = pair[0]
+    _tree(server_a)
+    path = lineage_path(server_a.root)
+    first, *rest = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(first + bad + b"\n" + b"".join(rest))
+    refused = _offload(pair, monkeypatch)
+    assert refused["code"] == "records_unreadable", refused
+    assert f"Line 2 of {path} is damaged" in refused["message"]
+    # Exactly the advice in the sentence.
+    path.write_bytes(first + b"".join(rest))
+    assert _offload(pair, monkeypatch)["ok"] is True
 
 
 def test_the_destination_rolls_back_a_child_whose_marker_names_nobody_here(

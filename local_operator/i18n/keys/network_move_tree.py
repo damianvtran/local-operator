@@ -80,8 +80,12 @@ def parent_conflict(*, session: str) -> Msg:
     return Msg("network.move_tree.parent_conflict", {"session": session})
 
 
-def records_unreadable() -> Msg:
-    return Msg("network.move_tree.records_unreadable", {})
+def records_unopenable(*, path: str) -> Msg:
+    return Msg("network.move_tree.records_unopenable", {"path": path})
+
+
+def records_unreadable(*, line: str, file: str) -> Msg:
+    return Msg("network.move_tree.records_unreadable", {"line": line, "file": file})
 
 
 def refused_destination_too_old(*, device: str, count: int | float) -> Msg:

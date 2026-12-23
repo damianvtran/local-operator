@@ -112,7 +112,7 @@
   "network.move_tree.records_unreadable": {
     "role": "Peer session move receipt or refusal",
     "tone": "Plain and explicit",
-    "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+    "note": "{line} is a line number, already formatted; {file} is a full file path. Both are shown as they are. \"Delete the line\" means only that line, not the file."
   },
   "network.move_tree.parent_conflict": {
     "role": "Peer session move receipt or refusal",
@@ -123,5 +123,10 @@
     "role": "Peer session move receipt or refusal",
     "tone": "Plain and explicit",
     "note": "{session} and {sessions} are opaque session ids; {device} is a device name; keep --keep, --queue, --to and --to local verbatim."
+  },
+  "network.move_tree.records_unopenable": {
+    "role": "Peer session move receipt or refusal",
+    "tone": "Plain and explicit",
+    "note": "{path} is the full path of a file or a folder, shown as it is; keep the wording true for both. \"lop\" is the program name."
   }
 }

@@ -173,6 +173,31 @@ class Tree:
     unproven: list[str]
 
 
+def _unopenable(path: Path) -> TreeRefused:
+    return TreeRefused(REASON_RECORDS_UNREADABLE, _t_refusal("records_unopenable", path=str(path)))
+
+
+def _registry_refusal(path: Path) -> TreeRefused:
+    """Name the first line ``provenance.read_lineage(strict=True)`` rejects, or the file.
+
+    Each line is put through that same reader's own parse, so the line named here is
+    the one that blocks the move and deleting it is enough.
+    """
+    from local_operator.guardrails import provenance
+
+    try:
+        lines = path.read_bytes().splitlines(keepends=True)
+    except OSError:
+        return _unopenable(path)
+    for number, line in enumerate(lines, start=1):
+        if not provenance._parse_lineage_rows(line)[1]:  # noqa: SLF001
+            return TreeRefused(
+                REASON_RECORDS_UNREADABLE,
+                _t_refusal("records_unreadable", line=str(number), file=str(path)),
+            )
+    return _unopenable(path)
+
+
 def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str, str]]:
     """``child -> every parent its OWN records name``, damaged markers, and the disowned.
 
@@ -192,9 +217,7 @@ def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str
     try:
         registry = provenance.read_lineage(root, strict=True)
     except Exception as unreadable:  # noqa: BLE001 - unreadable must never read as empty
-        raise TreeRefused(
-            REASON_RECORDS_UNREADABLE, _t_refusal("records_unreadable")
-        ) from unreadable
+        raise _registry_refusal(provenance.lineage_path(root)) from unreadable
     parents: dict[str, set[str]] = {}
     damaged: set[str] = set()
     disowned: dict[str, str] = {}
@@ -203,9 +226,7 @@ def _proven_parents(root: Path) -> tuple[dict[str, set[str]], set[str], dict[str
     except FileNotFoundError:
         folders = []  # no store yet, so no children
     except OSError as unreadable:
-        raise TreeRefused(
-            REASON_RECORDS_UNREADABLE, _t_refusal("records_unreadable")
-        ) from unreadable
+        raise _unopenable(Path(root) / "sessions") from unreadable
     for entry in folders:
         if not _CHILD_ID.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False):
             continue
