@@ -37,7 +37,7 @@
   "cli.services_heavy.first_none": "chưa đưa lên đầu hàng: không có tác vụ đang chờ nào khớp với {target}. `lop services heavy status` liệt kê các tác vụ đang chờ",
   "cli.services_heavy.first_busy": "chưa đưa lên đầu hàng: hiện không thể thay đổi hàng đợi.",
   "cli.services_heavy.first_waits": "Tác vụ này chờ theo thứ tự đến.",
-  "cli.services_heavy.waiter": "  đang chờ, thứ {place}: {job}, id {id}, đã chờ {age}, sẽ thôi chờ sau {left}",
-  "cli.services_heavy.waiter_no_limit": "  đang chờ, thứ {place}: {job}, id {id}, đã chờ {age}",
+  "cli.services_heavy.waiter": "  đang chờ, vị trí {place}: {job}, id {id}, đã chờ {age}, sẽ thôi chờ sau {left}",
+  "cli.services_heavy.waiter_no_limit": "  đang chờ, vị trí {place}: {job}, id {id}, đã chờ {age}",
   "cli.services_heavy.waiter_first": "    đã đưa lên đầu hàng: {reason} (bởi {by})"
 }
