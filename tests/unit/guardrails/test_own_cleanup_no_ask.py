@@ -281,7 +281,9 @@ def test_ignored_hold_text_sends_no_one_to_ask_about_their_own_tree() -> None:
     text = cleanup_hold_text(Verdict(Risk.HIGH, [target]))
     assert "operator's decision" not in text
     assert "no operator question" in text and "paths you did not create" in text
-    assert "`preview_tool_call` the identical call before asking" in text
+    assert "run the `preview_tool_call` Python check" in text
+    assert "the identical call before asking" in text
     assert "re-issue it once, not ask" in text
-    assert "`preview_tool_call` the identical call first" in SUPPORTED_DELETE_PATHS
+    assert "`preview_tool_call` Python check" in SUPPORTED_DELETE_PATHS
+    assert "on the identical call first" in SUPPORTED_DELETE_PATHS
     assert "Team Bridge" in SUPPORTED_DELETE_PATHS and "cannot" in SUPPORTED_DELETE_PATHS
