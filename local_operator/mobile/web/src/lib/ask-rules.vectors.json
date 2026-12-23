@@ -930,16 +930,6 @@
       "expect": {"icon": "check_device", "tone": "green", "state": "answered_terminal", "remainingMs": null}
     },
     {
-      "name": "answered by a paired phone that signed it",
-      "row": {
-        "status": "answered",
-        "delivered": true,
-        "answered_by": {"surface": "phone", "proof": "device-signature"}
-      },
-      "now": 1000000,
-      "expect": {"icon": "check_device", "tone": "green", "state": "answered_phone", "remainingMs": null}
-    },
-    {
       "name": "answered by another phone or the web (the wire cannot tell: both are 'remote')",
       "row": {
         "status": "answered",

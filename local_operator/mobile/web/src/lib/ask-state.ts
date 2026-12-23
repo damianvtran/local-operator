@@ -14,6 +14,8 @@
  * (docs/mobile.md, "Signed ask answers"). `remote` is every other phone and relay-page
  * answer, so for those "another phone" and "the web" are not distinguishable from the
  * wire; a client knows only whether IT sent the answer (`answeredHere`).
+ * `phone` is not in the shared vectors yet (`ask-state.test.ts` covers it): the app owns
+ * that file and gets the case with the change that lets a phone sign.
  */
 
 export type AskStateIcon =
