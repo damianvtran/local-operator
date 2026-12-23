@@ -5747,6 +5747,51 @@ class _AttachmentProfileReadError(OSError):
     """Strict profile resolution could not read a definition, before applying it."""
 
 
+def _refuse_held_arrival(session: Any, *, delivery: bool = False) -> None:
+    """Start no turn in a session that came from another device while its team is held.
+
+    The runtime's prompt admission already refuses one, but wakes and peer
+    deliveries open turns without that check. Such a turn would run with neither
+    the team's brief nor its limits (a read-only manager's shell confinement, the
+    roster's delegation ceiling). So a session that ARRIVED with a team refuses
+    every opener, with the same reason and the same one step.
+
+    ``delivery``: a peer's message, refused for a session merely CREATED here for
+    a peer too. Its scheduled wakes still run with the ``<attachment-notice>``:
+    that opening is what files the unattended notice the peer's operator reads.
+    Sessions started on this device are untouched, and team follow has its own
+    gate and copy. Module-level, like :func:`_team_follow_in_memory`, so the
+    dispatch gate can read it off any owner it is bound to.
+    """
+    if (
+        not getattr(session, "_unresolved_team", "")
+        or session.active_team is not None
+        or getattr(session, "_team_follow_state", None) is not None
+    ):
+        return
+    from local_operator.network.move_team import arrived_with_team, placed_by_peer
+
+    directory = getattr(session._transcript, "directory", None)
+    held = placed_by_peer if delivery else arrived_with_team
+    if directory is None or not held(directory):
+        return
+    if session._pending_moved_team is not None:
+        # Its definitions may have landed since: the same proof-only retry the
+        # prompt route makes at idle admission.
+        session._retry_bound_team_for_admission()
+        if session.active_team is not None:
+            return
+    if not delivery and session._unresolved_team_notice is not None:
+        # Nobody is told by the refusal itself when a wake opened the turn.
+        session._queue_team_restore_update(session._unresolved_team_notice)
+    from local_operator.session.errors import AttachmentUnavailable
+
+    raise AttachmentUnavailable(
+        detail=session.attachment_refusal_detail,
+        team_restore_copy=session._unresolved_team_restore_copy,
+    )
+
+
 def _team_follow_in_memory(session: Any) -> bool:
     """Whether a session life already holds team-follow state (a receipt or a refusal).
 
@@ -13715,7 +13760,7 @@ class Session:
                 # A move this device admitted is HELD like a local choice, not
                 # raised: an unopenable conversation also puts the refusal's own
                 # remedy (``/team <name>`` in it) and the move back out of
-                # reach. It runs no turn meanwhile (:meth:`_deny_held_placed_team`).
+                # reach. It runs no turn meanwhile (:func:`_refuse_held_arrival`).
                 self._unresolved_team = stored.team
                 observation = self._remember_team_restore_refusal(
                     stored.team, refusal_cause(refusal), revision=refusal.restore_revision
@@ -14025,41 +14070,6 @@ class Session:
             # pending line is over and there is no update to announce.
             self.attachment_restore_notice = ""
 
-    def _deny_held_placed_team(self) -> None:
-        """Run nothing in a session another device placed here while its team is held.
-
-        The runtime's prompt admission already refuses it, but wakes and peer
-        deliveries start turns without that check. Such a turn would run with
-        neither the team's brief nor its limits (a read-only manager's shell
-        confinement, the roster's delegation ceiling), so every route refuses
-        with the same reason and the same one step. Sessions started on this
-        device keep their existing behaviour: a wake runs with the
-        ``<attachment-notice>``. Team follow has its own gate and copy.
-        """
-        if (
-            not getattr(self, "_unresolved_team", "")
-            or self.active_team is not None
-            or self._team_follow_state is not None
-        ):
-            return
-        from local_operator.network.move_team import placed_by_peer
-
-        directory = getattr(self._transcript, "directory", None)
-        if directory is None or not placed_by_peer(directory):
-            return
-        if self._pending_moved_team is not None:
-            # Its definitions may have landed since: the same proof-only retry
-            # the prompt route makes at idle admission.
-            self._retry_bound_team_for_admission()
-            if self.active_team is not None:
-                return
-        from local_operator.session.errors import AttachmentUnavailable
-
-        raise AttachmentUnavailable(
-            detail=self.attachment_refusal_detail,
-            team_restore_copy=self._unresolved_team_restore_copy,
-        )
-
     def _require_team_follow_handoff(self) -> None:
         """Design §5 execution gate for a team-follow binding: deny without ordering.
 
@@ -14069,7 +14079,7 @@ class Session:
         does not ship, so managed work is DENIED; an attach or sync success
         never stands in for it. Unmanaged sessions return immediately.
         """
-        self._deny_held_placed_team()
+        _refuse_held_arrival(self)
         directory = getattr(self._transcript, "directory", None)
         from local_operator.network.move_team import managed_binding
 
@@ -14110,7 +14120,7 @@ class Session:
         with the flag off it refuses rather than running unmanaged. Unmanaged
         sessions return without importing the follow module.
         """
-        self._deny_held_placed_team()
+        _refuse_held_arrival(self)
         directory = getattr(self._transcript, "directory", None)
         from local_operator.network.move_team import managed_binding
 
@@ -17703,10 +17713,11 @@ class Session:
 
         require_session_writable(self._config_dir, self._session_id)
         if wake or mode == "steer":
-            # A wake is acknowledged before its turn starts, so refusing only in
-            # the turn would answer "delivered" for a message nothing ran or
-            # kept. A quiet drop is still recorded for the next turn.
-            self._deny_held_placed_team()
+            # Held to the prompt route's rule: no turn without the team. A wake
+            # is acknowledged before its turn starts, so refusing only in the
+            # turn would answer "delivered" for a message nothing ran or kept.
+            # A quiet drop is still recorded for the next turn.
+            _refuse_held_arrival(self, delivery=True)
         from local_operator.mobile.peer_send import valid_peer_message_id
 
         incoming = message_id if valid_peer_message_id(message_id) else None

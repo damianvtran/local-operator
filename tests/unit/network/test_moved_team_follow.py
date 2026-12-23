@@ -198,7 +198,9 @@ async def _assert_works(devices: Devices, tmp_path: Path) -> None:
         await session.dispose()
 
 
-async def _assert_held(devices: Devices, tmp_path: Path, *reasons: str) -> None:
+async def _assert_held(
+    devices: Devices, tmp_path: Path, *reasons: str, arrived: bool = True
+) -> None:
     """It opens for reading; neither route runs a turn, and both say the same thing."""
     before = (
         (devices.directory / LOCAL_BINDING_NAME).read_bytes()
@@ -208,13 +210,15 @@ async def _assert_held(devices: Devices, tmp_path: Path, *reasons: str) -> None:
     session, stream = _open(devices.here)
     try:
         assert session.active_team is None
+        assert session.attachment_restore_notice
         for route in (_send(session, tmp_path), _mailbox(session, stream, tmp_path)):
             with pytest.raises(AttachmentUnavailable) as refused:
                 await route
             for reason in reasons:
                 assert reason in str(refused.value)
-        with pytest.raises(AttachmentUnavailable):
-            await session.prompt("a direct turn")
+        if arrived:  # Nor does an opener that skips both, such as a wake.
+            with pytest.raises(AttachmentUnavailable):
+                await session.prompt("a direct turn")
         assert stream.requests == []
     finally:
         await session.dispose()
@@ -350,7 +354,7 @@ async def test_a_session_created_here_for_a_peer_follows_an_edit(
 
     WIDENED["member-tools"][0](devices.source)
     devices.sync()
-    await _assert_held(devices, tmp_path, WIDENED["member-tools"][1])
+    await _assert_held(devices, tmp_path, WIDENED["member-tools"][1], arrived=False)
 
 
 @pytest.mark.asyncio

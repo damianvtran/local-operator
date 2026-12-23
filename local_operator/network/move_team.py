@@ -1250,6 +1250,13 @@ def placed_by_peer(directory: Path) -> bool:
     return origin is not None and bool(origin.get("source_device"))
 
 
+def arrived_with_team(directory: Path) -> bool:
+    """Whether this session moved here with a team this device admitted."""
+    directory = Path(directory)
+    origin = _own_mesh_origin(directory.parent.parent, directory)
+    return origin is not None and isinstance(origin.get(KEY), dict)
+
+
 def _local_roster_subset(expected: dict[str, Any], current: Team) -> Team | None:
     """Authenticate a flat roster's historical slots, then take a subset.
 
