@@ -10683,6 +10683,14 @@ async def _pilot_send(
         # the receipt (``prompt_and_wait`` raises with ``outcome.error`` in it).
         payload.update(ok=False, outcome="failed", code="turn_failed", error=str(exc))
         return payload, [f"{session_id} on {peer} ran the turn and it failed:", str(exc)]
+    except ValueError as exc:
+        # The owner's TYPED refusal, exactly as the mailbox route reports it
+        # (:func:`_pilot_mailbox`): no turn ran, and the reason is the answer.
+        raise _PeerAnswer(
+            _peer_answer_code(str(getattr(exc, "code", "") or "message_refused")),
+            f"{peer} refused the message: {exc}",
+            peer_words=str(exc),
+        ) from exc
     except ConnectionError as exc:
         payload.update(ok=False, outcome="lost", code="session_unreachable", error=str(exc))
         return payload, [

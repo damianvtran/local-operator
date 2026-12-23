@@ -14,6 +14,7 @@ for a session that is mid-handoff.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -21,7 +22,7 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -2153,8 +2154,11 @@ async def test_recall_requires_the_source_team_definition(
 ) -> None:
     """Drive real relay recall and inspect runtime attachment in-process."""
     from local_operator.agents import AgentRegistry
-    from local_operator.network.move_team import TeamIdentityRefused, _digest
+    from local_operator.network.move_team import LOCAL_BINDING_NAME, _digest
+    from local_operator.session.errors import AttachmentUnavailable
     from local_operator.session.goal import GoalState
+    from local_operator.session.runtime.server import RuntimeServer
+    from local_operator.session.runtime.serving import ServingSessionHandle
     from local_operator.session.session import Session
     from local_operator.session.transcript import Transcript
     from local_operator.teams import TeamEditFields, TeamRegistry
@@ -2240,8 +2244,59 @@ async def test_recall_requires_the_source_team_definition(
             # different team at construction after the protocol already agreed.
             assert matching_team is not None
             registry.update_team(matching_team.id, TeamEditFields(manager="scout"))
-            with pytest.raises(TeamIdentityRefused, match="identity-test"):
-                open_session(receiver.root, moved_dir)
+            binding = moved_dir / LOCAL_BINDING_NAME
+            recorded = binding.read_bytes()
+
+            async def refused_by_both_routes(session: Session) -> None:
+                server = RuntimeServer(
+                    ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(moved_dir))
+                )
+                server.set_record_started(True)  # It has history: peers may message it.
+                prompt = {"text": "sent", "command_id": str(uuid.uuid4()), "wait_complete": True}
+                mailbox = {"text": "mailed", "mode": "mailbox", "wake": True}
+                for op, frame in (("prompt", prompt), ("peer_message", mailbox)):
+                    # An error reply, never a delivery receipt: the sender is told.
+                    with pytest.raises(AttachmentUnavailable) as refused:
+                        await server._dispatch(op, {"op": op, **frame})
+                    assert "has a different manager role" in str(refused.value)
+                    assert "run /team identity-test in this session" in str(refused.value)
+
+            # It opens for reading, with nothing of the changed team in effect.
+            held, held_goal = open_session(receiver.root, moved_dir)
+            try:
+                assert held.active_team is None and held.active_agent == ""
+                assert attachment(held, held_goal) == ("", "", False)
+                assert held_goal.agent_brief == "" and not held._deferral_pins
+                await refused_by_both_routes(held)
+                assert cast(Any, held._stream_fn).requests == []
+            finally:
+                await held.dispose()
+            assert binding.read_bytes() == recorded
+
+            # Undoing the edit is enough: no new move, and no step to take.
+            registry.update_team(matching_team.id, TeamEditFields(manager="manager"))
+            restored, restored_goal = open_session(receiver.root, moved_dir)
+            try:
+                assert attachment(restored, restored_goal) == before
+            finally:
+                await restored.dispose()
+
+            # So is accepting it here, by the step the refusal names.
+            registry.update_team(matching_team.id, TeamEditFields(manager="scout"))
+            accepted, accepted_goal = open_session(receiver.root, moved_dir)
+            try:
+                handle = ServingSessionHandle(
+                    accepted, asyncio.get_running_loop(), cwd=str(moved_dir)
+                )
+                reply = await handle.run_slash_authoritative(
+                    "team", "identity-test", locality="local"
+                )
+                assert reply["data"]["type"] == "team_attached", reply
+                assert attachment(accepted, accepted_goal)[1:] == ("scout", True)
+                await accepted.prompt("usable again")
+                assert cast(Any, accepted._stream_fn).requests, "a turn runs again"
+            finally:
+                await accepted.dispose()
             assert attachment(existing, existing_goal) == before
         else:
             assert observed[0] is False, observed
