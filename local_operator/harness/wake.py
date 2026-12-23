@@ -1390,7 +1390,10 @@ class WakeScheduler:
         to its stale active row. So a held id keeps the held row's one-shot SHAPE
         (due-now, no bounds) and takes only the caller's CONTENT (message,
         notify): an edit rewords it in place, still held, and its occurrence is
-        never repeated or discarded. A held id the caller DROPS was cancelled:
+        never repeated or discarded. UNLESS THE CALLER MOVED IT LATER: then the
+        hold goes and the incoming row is an ordinary wake at that time. A stale
+        pre-fire copy cannot look like that: a hold is due from the moment it fired.
+        A held id the caller DROPS was cancelled:
         the hold goes, and the row is reported to ``on_removed`` so the spool and
         any queued delivery it left behind are purged like any other cancel.
         """
@@ -1428,6 +1431,11 @@ class WakeScheduler:
             if held_id not in kept_ids:
                 removed.append(self._held.pop(held_id))
                 self._held_reasons.pop(held_id, None)
+        for row in incoming:
+            held = self._held.get(row.id)
+            if held is not None and row.next_due_at > held.next_due_at:
+                del self._held[row.id]
+                self._held_reasons.pop(row.id, None)
         # Runnable rows are the incoming ones that are NOT held; each held id
         # the caller kept is re-affirmed in place (content from the caller,
         # one-shot shape from the hold), so nothing resets it to a stale
@@ -1483,7 +1491,10 @@ class WakeScheduler:
             for schedule in due:
                 occurrence = schedule.fired_count + 1
                 if schedule.every_ms is None:
-                    planned_total: int | None = 1
+                    # A one-shot that has fired before is the last run of a
+                    # bounded repeat, re-armed without its bounds by a departing
+                    # runtime: its count is known, its total is not ("3/1").
+                    planned_total: int | None = None if schedule.fired_count else 1
                 else:
                     planned_total = schedule.limit
                 record = self._loaded.pop(schedule.id, None)
@@ -1611,9 +1622,10 @@ class WakeScheduler:
         ``_schedules`` from its own snapshot when it finishes. Waiting for it also
         picks up a hold that pump was still about to register.
 
-        Nothing is persisted here: the owned view is unchanged, and the pump that
-        registered the hold already wrote it. The rows are due now, so ``_arm``
-        fires them on the next tick. Returns how many were released.
+        Nothing is persisted here. A hold a pump registered was written by that
+        pump; one registered at a turn's end was not, and is only durable once the
+        pump that fires it persists. The rows are due now, so ``_arm`` fires them on
+        the next tick. Returns how many were released.
         """
         async with self._write_lock:
             if self._disposed or not self._held:
