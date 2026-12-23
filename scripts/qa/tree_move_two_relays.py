@@ -149,13 +149,15 @@ def require(cond: Any, detail: str) -> None:
         raise RigError(detail)
 
 
-def until(label: str, check: Callable[[], Any], timeout: float = TIMEOUT) -> Any:
+def until(
+    label: str, check: Callable[[], Any], timeout: float = TIMEOUT, interval: float = 0.2
+) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = check()
         if result:
             return result
-        time.sleep(0.2)
+        time.sleep(interval)
     raise RigError(f"{label} did not settle within {timeout:.0f}s")
 
 
@@ -1977,7 +1979,15 @@ def stop_all_sessions(dev: Device) -> int:
     rows = live()
     for row in rows:
         dev.lop("stop", str(row["session_id"]), "--json", ok=False)
-    until(f"{dev.name} has no live session process", lambda: not live())
+    # Each poll is a fresh CLI process, and ``lop stop`` exits once the signal is sent.
+    # On a loaded host that takes far longer than a quiet one, so wait generously and
+    # poll slowly rather than spawning a process every fifth of a second.
+    until(
+        f"{dev.name} has no live session process",
+        lambda: not live(),
+        timeout=4 * TIMEOUT,
+        interval=1.0,
+    )
     return len(rows)
 
 
