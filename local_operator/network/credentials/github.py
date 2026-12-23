@@ -1647,13 +1647,15 @@ _BASE64_RUN = re.compile(rb"[A-Za-z0-9+/_-]{54,}")
 _LINE_WRAP = re.compile(rb"[ \t]*\r?\n[ \t]*")
 _JSON_ESCAPE = re.compile(rb'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))')
 _JSON_SHORT = dict(zip(b'"\\/bfnrt', b'"\\/\b\f\n\r\t'))
-#: Bounds of one scan. A value that is not fully decoded within them is not copied.
+#: Bounds of one scan. A value that is not fully decoded within them is not copied. A
+#: Kubernetes Secret holding a kubeconfig is four base64 layers around PEM keys, and a
+#: chance escape in decoded bytes costs a round too, so the rounds leave ample room.
 SCAN_MAX_BYTES = 16 * 1024 * 1024
-SCAN_ROUNDS = 8
+SCAN_ROUNDS = 32
 
 
-def carries_oauth_token(value: bytes) -> bool:
-    """Whether a GitHub OAuth token (``gho_``) is inside a stored value, or may be.
+def oauth_token_scan(value: bytes) -> str:
+    """``"found"`` when a GitHub OAuth token (``gho_``) is inside a stored value, else ``""``.
 
     That is the kind a ``gh`` login holds. Nothing here ever stores one, but a person can
     paste one under any name and a mirrored MCP server can then declare ``ref:<that
@@ -1661,18 +1663,20 @@ def carries_oauth_token(value: bytes) -> bool:
 
     Undone, in any order and nesting: percent-encoding, JSON string escapes, and base64
     or base64url, line-wrapped or not. That is what URLs, headers and config files use;
-    a value disguised on purpose is out of scope. True as well when a bound stops the
-    scan: what was not read is not vouched for.
+    a value disguised on purpose is out of scope. ``"unfinished"`` when a bound stops the
+    scan: what was not read is not vouched for, so callers refuse that as well.
     """
     for _ in range(SCAN_ROUNDS):
-        if len(value) > SCAN_MAX_BYTES or _OAUTH_TOKEN.search(value):
-            return True
+        if len(value) > SCAN_MAX_BYTES:
+            break
+        if _OAUTH_TOKEN.search(value):
+            return "found"
         plainer = _JSON_ESCAPE.sub(_json_character, unquote_to_bytes(value))
         # Base64 only once the text around it is plain, so the two do not multiply.
         value = plainer if plainer != value else _decoded_base64(value)
         if not value:
-            return False
-    return True
+            return ""
+    return "unfinished"
 
 
 def _json_character(escape: "re.Match[bytes]") -> bytes:
@@ -1828,9 +1832,18 @@ def limited_token_step(source: str) -> str:
     )
 
 
-def oauth_copy_refusal(name: str) -> str:
-    """Why the secret ``name`` is not copied, for :func:`carries_oauth_token`; no step."""
-    return _token_reason("not_limited", name)
+def oauth_copy_refusal(name: str, scan: str) -> tuple[str, str]:
+    """``(code, why)`` the secret ``name`` is not copied, for :func:`oauth_token_scan`; no step.
+
+    An unfinished scan says nothing about what the secret is, so it is refused as a value
+    that cannot be copied and not as a token of the wrong kind.
+    """
+    if scan == "found":
+        return CODE_TOKEN_NOT_LIMITED, _token_reason("not_limited", name)
+    return "no_value", (
+        f"'{name}' could not be fully checked for a GitHub login token, because it is too "
+        "large or too deeply encoded; nothing was copied"
+    )
 
 
 def limited_token_required_message() -> str:

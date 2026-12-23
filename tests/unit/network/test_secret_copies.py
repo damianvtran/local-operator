@@ -846,7 +846,7 @@ def test_wrapped_base64_hides_no_token_at_any_offset(newline: str) -> None:
     for offset in range(120):
         text = _b64("." * offset + _OAUTH + "." * 40)
         lines = newline.join(text[n : n + 76] for n in range(0, len(text), 76))
-        assert github_mod.carries_oauth_token(f"data:{newline}{lines}".encode()), offset
+        assert github_mod.oauth_token_scan(f"data:{newline}{lines}".encode()) == "found", offset
 
 
 def _certificate() -> bytes:
@@ -888,7 +888,62 @@ def test_ordinary_values_are_not_taken_for_a_token() -> None:
     from local_operator.network.credentials import github as github_mod
 
     for name, value in _ordinary_values().items():
-        assert not github_mod.carries_oauth_token(value), name
+        assert github_mod.oauth_token_scan(value) == "", name
+
+
+def _kubeconfig(user: str) -> str:
+    """A made-up kubeconfig: six clusters, their certificates and keys, then ``user``."""
+    pem = _b64(_certificate().decode())
+    clusters = "".join(
+        f"- name: c{n}\n  cluster:\n    server: https://c{n}.test:6443\n"
+        f"    certificate-authority-data: {pem}\n"
+        for n in range(6)
+    )
+    keys = f"    client-certificate-data: {pem}\n    client-key-data: {pem}\n"
+    return (
+        f"apiVersion: v1\nkind: Config\nclusters:\n{clusters}"
+        f"users:\n- name: u\n  user:\n{keys}{user}"
+    )
+
+
+def _kubernetes_secret(kubeconfig: str) -> str:
+    data = _b64(kubeconfig)
+    return f"apiVersion: v1\nkind: Secret\ntype: Opaque\ndata:\n  kubeconfig: {data}\n"
+
+
+def test_a_kubeconfig_is_copied_and_a_token_inside_one_is_found() -> None:
+    """Base64 of a Secret, of a kubeconfig, of PEM: ordinary, and several layers deep."""
+    from local_operator.network.credentials import github as github_mod
+
+    # Fresh keys each time: how many rounds a value needs depends on its random bytes.
+    for _ in range(10):
+        config = _kubeconfig("    token: made-up\n")
+        assert github_mod.oauth_token_scan(_b64(config).encode()) == ""
+        assert github_mod.oauth_token_scan(_b64(_kubernetes_secret(config)).encode()) == ""
+    # At the depth of the certificates, the innermost layer such a value has.
+    config = _kubeconfig(f"    auth-data: {_b64(_b64(f'user:{_OAUTH}'))}\n")
+    assert github_mod.oauth_token_scan(_b64(config).encode()) == "found"
+    assert github_mod.oauth_token_scan(_b64(_kubernetes_secret(config)).encode()) == "found"
+
+
+def test_an_unfinished_scan_says_so_and_names_no_token_step(
+    token_mesh: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    mesh = token_mesh
+    key = "secret:MY_LARGE_VALUE"
+    mesh.store_a.set("MY_LARGE_VALUE", b"." * 1001, description="")
+    monkeypatch.setattr(github_mod, "SCAN_MAX_BYTES", 1000)
+    capsys.readouterr()
+    assert _lop_network("credential", "share", key, "--with", mesh.b.identity.name) != 0
+    captured = capsys.readouterr()
+    _grant_row(mesh, key)
+    detail = _ask_copy(mesh, key)
+    assert detail["kind"] == "error" and detail["code"] == "no_value"
+    for said in (captured.out + captured.err, detail["message"]):
+        assert "could not be fully checked" in said
+        assert "limited" not in said and "github.com" not in said
 
 
 def test_a_scan_that_cannot_finish_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -897,9 +952,9 @@ def test_a_scan_that_cannot_finish_refuses(monkeypatch: pytest.MonkeyPatch) -> N
     text = "nothing here " * 8
     for _ in range(github_mod.SCAN_ROUNDS + 1):
         text = _b64(text)
-    assert github_mod.carries_oauth_token(text.encode()), "nested past the last round"
+    assert github_mod.oauth_token_scan(text.encode()) == "unfinished", "past the last round"
     monkeypatch.setattr(github_mod, "SCAN_MAX_BYTES", 1000)
-    assert github_mod.carries_oauth_token(b"." * 1001)
+    assert github_mod.oauth_token_scan(b"." * 1001) == "unfinished"
 
 
 def test_a_token_in_the_description_is_not_copied_either(token_mesh: Any) -> None:
