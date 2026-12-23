@@ -25,6 +25,58 @@ def events_header(*, path: str) -> Msg:
     return Msg("cli.services_heavy.events_header", {"path": path})
 
 
+def first(*, most: str) -> Msg:
+    return Msg("cli.services_heavy.first", {"most": most})
+
+
+def first_already(*, job: str) -> Msg:
+    return Msg("cli.services_heavy.first_already", {"job": job})
+
+
+def first_blank() -> Msg:
+    return Msg("cli.services_heavy.first_blank", {})
+
+
+def first_busy() -> Msg:
+    return Msg("cli.services_heavy.first_busy", {})
+
+
+def first_full(*, jobs: str) -> Msg:
+    return Msg("cli.services_heavy.first_full", {"jobs": jobs})
+
+
+def first_moved(*, job: str) -> Msg:
+    return Msg("cli.services_heavy.first_moved", {"job": job})
+
+
+def first_none(*, target: str) -> Msg:
+    return Msg("cli.services_heavy.first_none", {"target": target})
+
+
+def first_old(*, job: str) -> Msg:
+    return Msg("cli.services_heavy.first_old", {"job": job})
+
+
+def first_reason() -> Msg:
+    return Msg("cli.services_heavy.first_reason", {})
+
+
+def first_several(*, target: str, jobs: str) -> Msg:
+    return Msg("cli.services_heavy.first_several", {"target": target, "jobs": jobs})
+
+
+def first_target() -> Msg:
+    return Msg("cli.services_heavy.first_target", {})
+
+
+def first_verb(*, most: str) -> Msg:
+    return Msg("cli.services_heavy.first_verb", {"most": most})
+
+
+def first_waits() -> Msg:
+    return Msg("cli.services_heavy.first_waits", {})
+
+
 def heavy() -> Msg:
     return Msg("cli.services_heavy.heavy", {})
 
@@ -113,3 +165,21 @@ def uncontained_no_slot(*, reason: str) -> Msg:
 
 def wait() -> Msg:
     return Msg("cli.services_heavy.wait", {})
+
+
+def waiter(*, place: str, job: str, id: str, age: str, left: str) -> Msg:
+    return Msg(
+        "cli.services_heavy.waiter",
+        {"place": place, "job": job, "id": id, "age": age, "left": left},
+    )
+
+
+def waiter_first(*, reason: str, by: str) -> Msg:
+    return Msg("cli.services_heavy.waiter_first", {"reason": reason, "by": by})
+
+
+def waiter_no_limit(*, place: str, job: str, id: str, age: str) -> Msg:
+    return Msg(
+        "cli.services_heavy.waiter_no_limit",
+        {"place": place, "job": job, "id": id, "age": age},
+    )

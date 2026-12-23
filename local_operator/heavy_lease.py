@@ -122,6 +122,9 @@ script was holding.
   nor be blocked by a lane slot, ignores ``queue/``, and lists lane holders in
   its status because they are ordinary ``slot-N.json`` records. It does not
   stand in line, so until every session is updated it can still overtake.
+* FIRST. A production fix may go ahead of everyone waiting (:func:`put_first`),
+  never of a running job. "First" is part of the ticket's NAME, so the build that
+  introduced tickets already sorts it first.
 
 USING AND DISABLING IT
 ----------------------
@@ -261,6 +264,14 @@ _IDLE_POLL_SECONDS = 1.0
 #: above any stall seen at load 300+, and only liveness hangs on it.
 _TICKET_STALE_SECONDS = 60.0
 _TICKET_TOUCH_SECONDS = 5.0
+#: How many jobs may wait as first at once, and how many may start in a row while
+#: an ordinary job waits. Without the second bound a run of "urgent" jobs would
+#: keep everyone else out until their wait limit ended.
+FIRST_MAX = 2
+#: How long :func:`put_first` tries for its lock, which is held for a file rename.
+_FIRST_LOCK_SECONDS = 5.0
+#: Characters of a reason kept: it is printed on one-line status rows.
+_FIRST_REASON_CHARS = 200
 #: After this long without the admission lock the waiter at the head falls back
 #: to the slot files alone: a stopped process holding it must not stop the host.
 _ADMISSION_STUCK_SECONDS = 30.0
@@ -363,6 +374,8 @@ class Holder:
     #: The memory the holder may use (its cap, or ``heavy run``'s declared
     #: budget); None when unknown, as in every record an older lop wrote.
     memory_mb: int | None = None
+    #: Why this job went first in line (:func:`put_first`); ``""`` if it did not.
+    first: str = ""
 
     def who(self) -> str:
         """``<session>/<pid>`` when the session is known, else ``pid N``.
@@ -2581,6 +2594,7 @@ def try_acquire(
     label: str | None = None,
     owner: tuple[str, str] | None = None,
     lane: bool = False,
+    first: str = "",
 ) -> Lease | None:
     """Take a free slot without waiting, or return None when all are held.
 
@@ -2638,6 +2652,7 @@ def try_acquire(
             "pgid": None,
             # What the lane's arithmetic charges this holder (:func:`_fits`).
             "memory_mb": memory_mb,
+            "first": first,
         }
         _write_record(record_path, record)
         audit = {
@@ -2648,7 +2663,14 @@ def try_acquire(
             "label": label,
             "memory_mb": memory_mb,
         }
-        heavy_audit.record(directory, "take", slot=slot, waited_s=round(waited_s, 3), **audit)
+        heavy_audit.record(
+            directory,
+            "take",
+            slot=slot,
+            waited_s=round(waited_s, 3),
+            first=first or None,
+            **audit,
+        )
         return Lease(slot, fd, record_path, record, audit)
     return None
 
@@ -2773,6 +2795,7 @@ def read_holders(directory: Path, slots: int | None = None) -> list[Holder]:
                     and memory_mb > 0
                     else None
                 ),
+                first=str(raw.get("first") or ""),
             )
         )
     return holders
@@ -2851,18 +2874,40 @@ def refusal_message(
 
 
 def queued_line(
-    holders: Iterable[Holder], waited: float, place: tuple[int, int] | None = None
+    holders: Iterable[Holder],
+    waited: float,
+    place: tuple[int, int] | None = None,
+    limit_s: float | None = None,
 ) -> str:
-    """The waiter's line; ``place`` is ``(position, line length)`` when known."""
+    """The waiter's line; ``place`` is ``(position, line length)`` when known.
+
+    ``limit_s`` is the whole wait allowed. Its end is on the line because it was
+    invisible: a production push was 13 minutes from giving up unnoticed.
+    """
     line = f"queued behind {describe_holders(holders)}, waited {int(waited)}s"
-    return line + (f", {place[0]} of {place[1]} in line" if place is not None else "")
+    if place is not None:
+        line += f", {place[0]} of {place[1]} in line"
+    if limit_s is not None:
+        line += f", gives up in {short_age(limit_s - waited)}"
+    return line
+
+
+def short_age(seconds: float) -> str:
+    """``40s`` below two minutes, else whole minutes: ``48m``."""
+    seconds = max(0, int(seconds))
+    return f"{seconds}s" if seconds < 120 else f"{seconds // 60}m"
 
 
 # -- the line ---------------------------------------------------------------
 
 #: ``wait-<arrival ns>-<pid>-<random>.<s|l>``: arrival order is name order, and the
-#: suffix says small or large without opening the file.
+#: suffix says small or large without opening the file. A job put first has
+#: :data:`_FIRST_NS` taken off its arrival, which sorts it before every ordinary
+#: ticket and keeps arrival order among those put first.
 _TICKET_NAME = re.compile(r"wait-(\d{20})-(\d+)-([0-9a-f]{8})\.([sl])")
+_FIRST_NS = 10**18
+#: A name's arrival below this (2017) was shifted; true until 2049.
+_FIRST_BELOW_NS = 15 * 10**17
 
 
 @dataclass(frozen=True)
@@ -2873,6 +2918,46 @@ class Waiting:
     pid: int
     arrived_at: float
     small: bool
+    first: bool = False
+    #: What the ticket says about its job (:meth:`Ticket.note`); None for an empty
+    #: ticket, which the build before :func:`put_first` writes. Its owner looks for
+    #: itself under a fixed name, so it must never be renamed.
+    info: Mapping[str, Any] | None = None
+
+    @property
+    def token(self) -> str:
+        """The part of the name that never changes, unlike the arrival."""
+        return self.name.split("-", 2)[2]
+
+    @property
+    def id(self) -> str:
+        """The short id ``lop services heavy first`` accepts."""
+        return self.token.split("-", 1)[1].split(".", 1)[0]
+
+    def _text(self, key: str) -> str:
+        return str((self.info or {}).get(key) or "")
+
+    @property
+    def label(self) -> str:
+        return self._text("label")
+
+    @property
+    def reason(self) -> str:
+        return self._text("reason") if self.first else ""
+
+    @property
+    def put_by(self) -> str:
+        return self._text("by") if self.first else ""
+
+    @property
+    def until(self) -> float | None:
+        """When its own wait limit ends, as an epoch time; None if unknown."""
+        value = (self.info or {}).get("until")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def who(self) -> str:
+        session = self._text("session")
+        return f"{session}/{self.pid}" if session else f"pid {self.pid}"
 
 
 class Ticket:
@@ -2894,6 +2979,35 @@ class Ticket:
     def name(self) -> str:
         return self.path.name
 
+    @property
+    def token(self) -> str:
+        return self.name.split("-", 2)[2]
+
+    @property
+    def id(self) -> str:
+        return self.token.split("-", 1)[1].split(".", 1)[0]
+
+    def locate(self) -> Path:
+        """Where the ticket is now: :func:`put_first` may have renamed it."""
+        if not self.path.exists():
+            for found in self.path.parent.glob(f"wait-*-{self.token}"):
+                self.path = found
+        return self.path
+
+    def reason(self) -> str:
+        """Why it was put first; ``""`` when it was not."""
+        path = self.locate()
+        if not path.name.startswith("wait-") or int(path.name.split("-", 2)[1]) >= _FIRST_BELOW_NS:
+            return ""
+        try:
+            return str(json.loads(path.read_text()).get("reason") or "")
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def note(self, **fields: Any) -> None:
+        """Add ``fields`` to what the ticket tells others; best effort."""
+        _note_ticket(self.locate(), fields)
+
     def touch(self) -> None:
         """Refresh the heartbeat (:data:`_TICKET_STALE_SECONDS`), at most every few seconds."""
         now = time.monotonic()
@@ -2901,7 +3015,7 @@ class Ticket:
             return
         self._touched = now
         try:
-            os.utime(self.path)
+            os.utime(self._fd)  # the file, whatever its name is by now
         except OSError:
             pass
 
@@ -2910,9 +3024,9 @@ class Ticket:
         if fd is None:
             return
         try:
-            self.path.unlink()
+            self.locate().unlink()
         except OSError:
-            pass
+            pass  # renamed this instant: unlocked below, so the next look removes it
         try:
             os.close(fd)
         except OSError:
@@ -2922,11 +3036,41 @@ class Ticket:
         self.close()  # a dropped waiter must not hold up the line
 
 
-def join_line(directory: Path, *, small: bool = False) -> Ticket | None:
+def _note_ticket(path: Path, fields: Mapping[str, Any]) -> bool:
+    """Merge ``fields`` into the ticket at ``path``, in place.
+
+    Never through a rename: the owner's lock is on this very file. A reader that
+    meets a half-written one takes it for an empty ticket, once.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        data = json.dumps({**(_ticket_info(fd) or {}), **fields}).encode()
+        os.pwrite(fd, data, 0)
+        os.ftruncate(fd, len(data))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _ticket_info(fd: int) -> dict[str, Any] | None:
+    try:
+        info = json.loads(os.pread(fd, 8192, 0))
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def join_line(directory: Path, *, small: bool = False, **info: Any) -> Ticket | None:
     """Take the last place in line; None when the directory cannot hold one.
 
-    Without a ticket the caller races for a slot as every waiter used to, which
-    is unfair but never wrong.
+    ``info`` is what the ticket tells others about the job (``label``,
+    ``session``, ``until``). Without a ticket the caller races for a slot as
+    every waiter used to, which is unfair but never wrong.
     """
     if fcntl is None:
         return None
@@ -2941,6 +3085,7 @@ def join_line(directory: Path, *, small: bool = False) -> Ticket | None:
         flags = os.O_RDONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(pending, flags, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _note_ticket(pending, info)
         os.rename(pending, line / name)
     except OSError:
         if fd is not None:
@@ -2954,7 +3099,12 @@ def join_line(directory: Path, *, small: bool = False) -> Ticket | None:
 
 
 def waiting_line(directory: Path) -> list[Waiting]:
-    """Everyone still waiting, first arrival first; removes dead waiters' files."""
+    """Everyone still waiting, in the order they will start; removes dead waiters' files.
+
+    Jobs put first, then the others, each by arrival. The one exception keeps the
+    line fair: once :data:`FIRST_MAX` first jobs have started past the longest
+    waiting ordinary job, that one is next.
+    """
     line: list[Waiting] = []
     if fcntl is None:
         return line
@@ -2979,12 +3129,16 @@ def waiting_line(directory: Path) -> list[Waiting]:
         except OSError:
             try:
                 if os.fstat(fd).st_mtime >= stale_before:
+                    arrived = int(match.group(1))
+                    first = arrived < _FIRST_NS
                     line.append(
                         Waiting(
                             name,
                             int(match.group(2)),
-                            int(match.group(1)) / 1e9,
+                            (arrived + (_FIRST_NS if first else 0)) / 1e9,
                             match.group(4) == "s",
+                            first,
+                            _ticket_info(fd),
                         )
                     )
             except OSError:
@@ -2996,7 +3150,117 @@ def waiting_line(directory: Path) -> list[Waiting]:
                 pass
         finally:
             os.close(fd)
+    if line and line[0].first:
+        starts = _first_starts(directory)
+        owed = next((other for other in line if not other.first), None)
+        # Not an empty ticket: its build keeps waiting behind the first job, which
+        # would then wait for it, and neither would start.
+        if owed is not None and owed.info is not None and len(starts) >= FIRST_MAX:
+            if owed.arrived_at < starts[-FIRST_MAX]:
+                line = [owed, *(other for other in line if other is not owed)]
     return line
+
+
+# -- going first ------------------------------------------------------------
+
+
+def _first_starts(directory: Path) -> list[float]:
+    """When first jobs last started with no ordinary one from the line in between."""
+    try:
+        raw = json.loads((directory / "queue" / "first-starts").read_text())["starts"]
+        return [float(value) for value in raw]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _note_start(directory: Path, first: bool) -> None:
+    """Keep :func:`_first_starts` true after a start from the head of the line."""
+    path = directory / "queue" / "first-starts"
+    try:
+        if first:
+            starts = [*_first_starts(directory), time.time()][-FIRST_MAX:]
+            _write_record(path, {"starts": starts})
+        else:
+            path.unlink()
+    except OSError:
+        pass
+
+
+def clean_reason(reason: str) -> str:
+    """``reason`` as one printable line; ``""`` when it says nothing."""
+    line = " ".join(reason.split())
+    return "".join(c for c in line if c.isprintable()).strip()[:_FIRST_REASON_CHARS]
+
+
+@dataclass(frozen=True)
+class Moved:
+    """What :func:`put_first` did; ``waiting`` are the jobs the outcome is about."""
+
+    #: ``moved``; ``already`` first; ``none`` or ``several`` waiting jobs match;
+    #: ``full``, :data:`FIRST_MAX` are first already; ``old``, its lop cannot
+    #: be moved; ``busy``, the lock could not be had.
+    outcome: str
+    waiting: tuple[Waiting, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome in ("moved", "already")
+
+
+def put_first(directory: Path, target: str, reason: str, *, by: str = "") -> Moved:
+    """Move the waiting job ``target`` (pid or ticket id) ahead of the ordinary line.
+
+    For production fixes and incidents. It only reorders the line: a running job
+    is never touched. The reason goes on the ticket, so status shows it, and on
+    the audit trail (``first``), so it can be asked about later.
+    """
+    if not clean_reason(reason):
+        raise ValueError("a job is only put first for a stated reason")
+    deadline = time.monotonic() + _FIRST_LOCK_SECONDS
+    while True:
+        # Its own lock, not the admission lock: that one is held through memory
+        # probes, and only two simultaneous moves can break the FIRST_MAX count.
+        with _admission(directory, "first.lock") as alone:
+            if alone:
+                return _put_first(directory, target, clean_reason(reason), by)
+        if time.monotonic() >= deadline:
+            return Moved("busy")
+        time.sleep(0.05)
+
+
+def _put_first(directory: Path, target: str, reason: str, by: str) -> Moved:
+    line = waiting_line(directory)
+    found = tuple(other for other in line if target in (str(other.pid), other.id))
+    if len(found) != 1:
+        return Moved("several" if found else "none", found)
+    job = found[0]
+    if job.first:
+        return Moved("already", found)
+    if job.info is None:
+        return Moved("old", found)
+    ahead = tuple(other for other in line if other.first)
+    if len(ahead) >= FIRST_MAX:
+        return Moved("full", ahead)
+    path = directory / "queue" / job.name
+    name = f"wait-{int(job.name.split('-', 2)[1]) - _FIRST_NS:020d}-{job.token}"
+    # The reason before the name: nothing is first without one.
+    if not _note_ticket(path, {"reason": reason, "by": by}):
+        return Moved("none")
+    try:
+        os.rename(path, path.with_name(name))
+    except OSError:
+        return Moved("none")  # it started, or gave up, meanwhile
+    heavy_audit.record(
+        directory,
+        "first",
+        pid=job.pid,
+        session=str(job.info.get("session") or "") or None,
+        label=job.label or None,
+        waited_s=round(max(0.0, time.time() - job.arrived_at), 3),
+        reason=reason,
+        by=by or None,
+    )
+    return Moved("moved", found)
 
 
 # -- admission --------------------------------------------------------------
@@ -3075,7 +3339,7 @@ def _slot_locked(directory: Path, slot: int) -> bool:
 
 
 @contextmanager
-def _admission(directory: Path) -> Iterator[bool]:
+def _admission(directory: Path, lock: str = "admit.lock") -> Iterator[bool]:
     """Yield True while this process alone decides who starts, False if another does.
 
     Reading the holders, measuring memory and taking a slot must be one step:
@@ -3088,7 +3352,7 @@ def _admission(directory: Path) -> Iterator[bool]:
     try:
         directory.mkdir(parents=True, exist_ok=True)
         fd = os.open(
-            directory / "admit.lock",
+            directory / lock,
             os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
             0o600,
         )
@@ -3143,8 +3407,9 @@ def _try_admit(
     line = waiting_line(directory)
     place: tuple[int, int] | None = None
     ahead: list[Waiting] = []
+    first = False
     if ticket is not None:
-        ahead = [other for other in line if other.name < ticket.name]
+        ahead, first = _ahead(line, ticket)
         place = (len(ahead) + 1, max(len(line), len(ahead) + 1))
     small_turn = small_mb is not None and not any(other.small for other in ahead)
     if ahead and not small_turn:
@@ -3172,6 +3437,8 @@ def _try_admit(
         if not ahead and room and (open_slot or measure_mb is None):
             lease = take(False, memory_mb)
             if lease is not None:
+                if ticket is not None:
+                    _note_start(directory, first)
                 return _Try(lease=lease, place=place)
         if not small_turn or not alone:
             return _Try(place=place, soon=not ahead and room)
@@ -3182,7 +3449,24 @@ def _try_admit(
                 return _Try(place=place)
         if not _fits(small_mb, holders):
             return _Try(place=place)
-        return _Try(lease=take(True, small_mb), place=place)
+        lease = take(True, small_mb)
+        if lease is not None and not ahead and not first:
+            _note_start(directory, False)
+        return _Try(lease=lease, place=place)
+
+
+def _ahead(line: list[Waiting], ticket: Ticket) -> tuple[list[Waiting], bool]:
+    """Who starts before ``ticket``, and whether it was put first.
+
+    Found by token, not by name: :func:`put_first` renames a ticket from another
+    process, and an owner comparing its old name would wait behind itself.
+    """
+    for index, other in enumerate(line):
+        if other.token == ticket.token:
+            return line[:index], other.first
+    # Not in line: this process was stopped so long that its ticket went stale.
+    name = ticket.locate().name
+    return [other for other in line if other.name < name], False
 
 
 @dataclass(frozen=True)
@@ -3192,6 +3476,8 @@ class Queued:
     ticket: Ticket
     holders: tuple[Holder, ...]
     place: tuple[int, int] | None
+    #: What is left of the wait limit, in seconds.
+    gives_up_in: float | None = None
 
 
 def _drop_late_lease(work: Any) -> None:
@@ -3218,6 +3504,7 @@ async def acquire(
     ticket: Ticket | None = None,
     foreground_seconds: float | None = None,
     measure_mb: Callable[[], int | None] | None = None,
+    on_joined: Callable[[Ticket | None], None] | None = None,
 ) -> Lease | InheritedLease | Refusal | Queued | None:
     """Wait in line, up to ``wait_seconds`` from arrival, for a slot.
 
@@ -3232,7 +3519,9 @@ async def acquire(
     same wait later by passing its ``ticket``, with its place and its waited
     time intact. ``measure_mb`` replaces ``memory_mb`` with a cap measured when a
     full slot is free: under the admission lock, so the record other waiters
-    charge is the cap the job runs with.
+    charge is the cap the job runs with. ``on_joined`` is called on a thread
+    with the new ticket (None when the line could not be joined), before the
+    first attempt: ``heavy run --first`` moves itself there.
 
     Re-entrant: when this process verifiably runs under an ancestor's slot
     (:func:`inherited_lease`, read from ``environ``, default this process's
@@ -3256,7 +3545,25 @@ async def acquire(
             return Refusal(nested_in_lane_message(reason), (inherited.holder,))
         record_nested(directory, inherited, session_id=session_id, label=label)
         return inherited
-    ticket = ticket or join_line(directory, small=small_mb is not None)
+    if ticket is None:
+        ticket = join_line(
+            directory,
+            small=small_mb is not None,
+            label=label[:PREVIEW_CHARS],
+            session=session_id,
+            until=time.time() + wait_seconds,
+        )
+        if on_joined is not None:
+            try:
+                await asyncio.to_thread(on_joined, ticket)
+            except BaseException:
+                if ticket is not None:
+                    ticket.close()
+                raise
+    else:
+        # A resumed wait can have another limit (every job slot was taken).
+        waited = time.monotonic() - ticket.started
+        ticket.note(until=time.time() + wait_seconds - waited)
     arrived = ticket.started if ticket is not None else time.monotonic()
     resumed = time.monotonic()
     # Once per wait, not once per 0.25 s poll (see try_acquire's ``owner``).
@@ -3273,6 +3580,7 @@ async def acquire(
             label=label,
             owner=owner,
             lane=lane,
+            first=ticket.reason() if ticket is not None else "",
         )
 
     last_note = -1.0
@@ -3333,10 +3641,15 @@ async def acquire(
                 left = min(left, foreground_seconds - (time.monotonic() - resumed))
                 if left <= 0:
                     keep_place = True
-                    return Queued(ticket, tuple(read_holders(directory)), tried.place)
+                    return Queued(
+                        ticket,
+                        tuple(read_holders(directory)),
+                        tried.place,
+                        wait_seconds - waited,
+                    )
             if on_wait is not None and waited - last_note >= 1.0:
                 last_note = waited
-                on_wait(queued_line(read_holders(directory), waited, tried.place))
+                on_wait(queued_line(read_holders(directory), waited, tried.place, wait_seconds))
             pause = _POLL_SECONDS if tried.soon else _IDLE_POLL_SECONDS
             await sleep(min(pause, max(0.01, left)))
     finally:
@@ -3360,14 +3673,18 @@ def status_line(directory: Path, slots: int, now: float | None = None) -> str:
     holder taken under a larger count must not vanish from the report (PR
     #4104 R5). When they disagree the row says so: ``2 held (1 slot now)``.
     Small jobs in the lane are counted apart, since they use up no slot. The
-    line's length and its oldest wait follow when anyone is waiting.
+    line's length and its oldest wait follow when anyone is waiting, then the
+    waiting jobs that were put first, and why.
     """
     now = time.time() if now is None else now
     line = waiting_line(directory)
     tail = ""
     if line:
-        oldest = max(0, int((now - line[0].arrived_at) // 60))
+        oldest = max(0, int((now - min(other.arrived_at for other in line)) // 60))
         tail = f"; {len(line)} waiting (longest {oldest}m)"
+        for other in line:
+            if other.first:
+                tail += f"; first in line: {other.who()} {other.label} ({other.reason})"
     holders = read_holders(directory)
     if not holders:
         return f"heavy jobs: 0/{slots} slots in use" + tail
@@ -3376,7 +3693,8 @@ def status_line(directory: Path, slots: int, now: float | None = None) -> str:
         age = max(0.0, now - holder.started_at)
         long = ", long" if age >= LONG_HOLD_SECONDS else ""
         kind = ", small" if holder.slot >= _LANE_BASE else ""
-        parts.append(f"{holder.who()} {holder.command} ({int(age // 60)}m{kind}{long})")
+        first = f", put first: {holder.first}" if holder.first else ""
+        parts.append(f"{holder.who()} {holder.command} ({int(age // 60)}m{kind}{long}{first})")
     full = [holder for holder in holders if holder.slot < _LANE_BASE]
     small = len(holders) - len(full)
     if len(full) <= slots and all(holder.slot < slots for holder in full):

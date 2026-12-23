@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import pytest
 
-from local_operator import heavy_lease
+from local_operator import heavy_audit, heavy_lease
 from local_operator.harness.jobs import AsyncJobManager
 from local_operator.harness.types import ToolContext, ToolResult
 from local_operator.tools import builtin
@@ -577,6 +577,8 @@ def test_a_queued_call_returns_a_job_that_starts_by_itself(
         assert time.monotonic() - began < 30
         text = _text(result)
         assert not result.is_error and "QUEUED, not started yet" in text and "1 of 1" in text
+        (waiting,) = heavy_lease.waiting_line(lease_env)
+        assert f"heavy first {waiting.id} " in text and "It gives up in 59m" in text
         assert result.details is not None and result.details["heavy_job_queued"] is True
         job = jobs.get(result.details["job_id"])
         assert job is not None and job.status == "running" and not job.output_tail
@@ -815,3 +817,154 @@ def test_a_slot_freed_mid_attempt_is_not_taken_with_a_stale_cap(
     lease = asyncio.run(run())
     assert freed and heavy_lease.read_holders(tmp_path)[0].memory_mb == 9216
     lease.release()
+
+
+# -- put first --------------------------------------------------------------
+
+
+def _wait(directory: Path, label: str = "job", *, small: bool = False) -> heavy_lease.Ticket:
+    ticket = heavy_lease.join_line(
+        directory, small=small, label=label, session="", until=time.time() + 600
+    )
+    assert ticket is not None
+    return ticket
+
+
+def _put_first(directory: Path, ticket: heavy_lease.Ticket, reason: str = "prod fix") -> str:
+    return heavy_lease.put_first(directory, ticket.id, reason, by="terminal").outcome
+
+
+def _labels(directory: Path) -> list[str]:
+    return [waiting.label for waiting in heavy_lease.waiting_line(directory)]
+
+
+def _run_next(directory: Path, tickets: dict[str, heavy_lease.Ticket]) -> str:
+    """Let everyone try once, last arrival first; the one admitted runs and ends."""
+    for label in reversed(list(tickets)):
+        ticket = tickets[label]
+        tried = heavy_lease._try_admit(
+            directory,
+            1,
+            ticket,
+            lambda lane, cap: heavy_lease.try_acquire(
+                directory, 1, lane=lane, memory_mb=cap, first=ticket.reason()
+            ),
+            memory_mb=4000,
+            small_mb=None,
+        )
+        if tried.lease is not None:
+            tried.lease.release()
+            ticket.close()
+            del tickets[label]
+            return label
+    raise AssertionError("nobody was admitted")
+
+
+def test_a_job_put_first_goes_ahead_of_the_line_but_not_of_a_running_job(
+    tmp_path: Path, host: Host
+) -> None:
+    running = _large(tmp_path)
+    tickets = {name: _wait(tmp_path, name) for name in ("a", "b", "c")}
+    assert _put_first(tmp_path, tickets["c"]) == "moved"
+    assert _put_first(tmp_path, tickets["b"]) == "moved"
+    assert running.held
+    # Moved second but arrived earlier: those put first keep arrival order.
+    assert _labels(tmp_path) == ["b", "c", "a"]
+    with pytest.raises(AssertionError, match="nobody"):
+        _run_next(tmp_path, tickets)
+    running.release()
+    assert [_run_next(tmp_path, tickets) for _ in range(3)] == ["b", "c", "a"]
+    assert [name for name in os.listdir(tmp_path / "queue") if name.startswith("wait-")] == []
+    rows = [e for e in heavy_audit.tail(tmp_path, 50) if e["event"] in ("first", "take")]
+    assert [(e["event"], e.get("reason"), e.get("by")) for e in rows if e["event"] == "first"] == [
+        ("first", "prod fix", "terminal")
+    ] * 2
+    assert [e.get("first") for e in rows if e["event"] == "take"] == [
+        None,
+        "prod fix",
+        "prod fix",
+        None,
+    ]
+
+
+def test_only_a_few_jobs_can_wait_as_first(tmp_path: Path, host: Host) -> None:
+    tickets = [_wait(tmp_path, str(n)) for n in range(heavy_lease.FIRST_MAX + 2)]
+    for ticket in tickets[1 : heavy_lease.FIRST_MAX + 1]:
+        assert _put_first(tmp_path, ticket) == "moved"
+    assert _put_first(tmp_path, tickets[1]) == "already"
+    assert _put_first(tmp_path, tickets[-1]) == "full"
+    assert _labels(tmp_path) == ["1", "2", "0", "3"]
+    tickets[1].close()
+    assert _put_first(tmp_path, tickets[-1]) == "moved"
+
+
+def test_a_stream_of_first_jobs_does_not_keep_an_ordinary_job_out(
+    tmp_path: Path, host: Host
+) -> None:
+    tickets = {"ordinary-1": _wait(tmp_path, "ordinary-1")}
+    tickets["ordinary-2"] = _wait(tmp_path, "ordinary-2")
+    order = []
+    for n in range(6):
+        name = f"urgent-{n}"
+        tickets[name] = _wait(tmp_path, name)
+        assert _put_first(tmp_path, tickets[name]) == "moved"
+        order.append(_run_next(tmp_path, tickets))
+    assert order == [
+        "urgent-0",
+        "urgent-1",
+        "ordinary-1",
+        "urgent-2",
+        "urgent-3",
+        "ordinary-2",
+    ]
+
+
+def test_yesterdays_first_jobs_do_not_delay_todays(tmp_path: Path, host: Host) -> None:
+    """The turn is owed to a job that was passed, not to whoever waits later."""
+    for n in range(heavy_lease.FIRST_MAX):
+        tickets = {"urgent": _wait(tmp_path, "urgent")}
+        assert _put_first(tmp_path, tickets["urgent"]) == "moved"
+        assert _run_next(tmp_path, tickets) == "urgent"
+    tickets = {name: _wait(tmp_path, name) for name in ("ordinary", "urgent")}
+    assert _put_first(tmp_path, tickets["urgent"]) == "moved"
+    assert _run_next(tmp_path, tickets) == "urgent"
+
+
+def test_a_ticket_of_the_previous_build_is_not_moved(tmp_path: Path, host: Host) -> None:
+    """It is empty, and its owner would wait behind its own renamed file."""
+    old = heavy_lease.join_line(tmp_path)
+    assert old is not None
+    old.path.write_text("")
+    assert _put_first(tmp_path, old) == "old"
+    assert old.path.exists()
+
+
+def test_a_pid_with_several_waiting_jobs_needs_the_id(tmp_path: Path, host: Host) -> None:
+    tickets = [_wait(tmp_path, "a"), _wait(tmp_path, "b")]
+    moved = heavy_lease.put_first(tmp_path, str(os.getpid()), "prod fix")
+    assert (moved.outcome, len(moved.waiting)) == ("several", 2)
+    assert heavy_lease.put_first(tmp_path, "0", "prod fix").outcome == "none"
+    with pytest.raises(ValueError):
+        heavy_lease.put_first(tmp_path, tickets[1].id, " \n")
+    assert _labels(tmp_path) == ["a", "b"]
+
+
+def test_a_moved_ticket_stays_alive_and_leaves_nothing_behind(tmp_path: Path, host: Host) -> None:
+    ticket = _wait(tmp_path)
+    before = ticket.path
+    assert _put_first(tmp_path, ticket) == "moved"
+    assert not before.exists()
+    (moved,) = (tmp_path / "queue").glob("wait-*")
+    os.utime(moved, (1, 1))
+    ticket._touched = 0.0
+    ticket.touch()
+    assert [w.first for w in heavy_lease.waiting_line(tmp_path)] == [True]
+    ticket.close()
+    assert list((tmp_path / "queue").glob("wait-*")) == []
+
+
+def test_a_waiter_says_when_it_gives_up() -> None:
+    assert heavy_lease.queued_line([], 780, (2, 5), 3600).endswith(
+        "waited 780s, 2 of 5 in line, gives up in 47m"
+    )
+    assert heavy_lease.queued_line([], 3570, None, 3600).endswith("gives up in 30s")

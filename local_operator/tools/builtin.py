@@ -3585,6 +3585,8 @@ def _queue_as_job(
         hold(job_id)
     if removal is not None:
         removal.deferred = True
+    left = queued.gives_up_in
+    limit = f"It gives up in {heavy_lease.short_age(left)} if not started. " if left else ""
     place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
     hint = (
         ""
@@ -3602,7 +3604,9 @@ def _queue_as_job(
         "admitted, on the files as they are then, and its result auto-delivers. Do other "
         "work; do not run it again, unless this session is cut off or restarted before "
         "the result: then it may not have run. "
-        f"jobs(op='cancel') withdraws it.{hint}\ncommand: {params.command}",
+        f"jobs(op='cancel') withdraws it. {limit}Only for a production fix or incident, "
+        f'`lop services heavy first {queued.ticket.id} "<reason>"` puts it first in line.'
+        f"{hint}\ncommand: {params.command}",
         details={"job_id": job_id, "backgrounded": True, "heavy_job_queued": True},
     )
 

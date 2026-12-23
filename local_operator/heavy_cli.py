@@ -1,4 +1,4 @@
-"""``lop services heavy {wait,run,status}``: the heavy-job slot from a shell.
+"""``lop services heavy {wait,run,first,status}``: the heavy-job slot from a shell.
 
 WHY THIS EXISTS. The machine-wide heavy-job lease (:mod:`local_operator.heavy_lease`,
 PR #4104) queues heavy builds and test runs that go through the agent's ``bash``
@@ -6,7 +6,7 @@ tool. Everything else had no first-class way to take part: sessions and agents o
 mesh nodes coordinated the slot by hand with peer messages ("slot granted" /
 "slot released"), or by polling ``pgrep -f`` loops, which match the waiter's own
 shell and parents and so never see the slot free (the delivery guide forbids
-them). These three verbs give a shell, a script or an operator the same queue:
+them). These verbs give a shell, a script or an operator the same queue:
 
 * ``wait``   blocks until a slot is FREE and returns WITHOUT taking it, for a
   caller that only needs to know the machine is quiet;
@@ -15,7 +15,11 @@ them). These three verbs give a shell, a script or an operator the same queue:
   systemd user scope until the scope's cgroup is gone, else until its process
   group is empty (:mod:`local_operator.heavy_scope`) -- normally, on
   SIGINT/SIGTERM/SIGHUP, or killed;
-* ``status`` prints the ``lop services status`` row plus one line per holder.
+* ``first``  moves one job that is already waiting ahead of the others, for a
+  production fix or incident; ``run --first`` does it for the job it starts. Both
+  need a reason, which status and the audit log show;
+* ``status`` prints the ``lop services status`` row plus one line per holder and
+  per waiting job, with the time its own wait limit leaves it.
 
 CONSTRAINTS. Locking semantics belong to ``heavy_lease`` and are reused, never
 re-implemented: ``run`` acquires through :func:`heavy_lease.acquire` exactly as
@@ -183,7 +187,7 @@ def wait_command(
             return EXIT_TIMED_OUT
         if last_note is None or waited - last_note >= NOTE_EVERY_SECONDS:
             last_note = waited
-            print(heavy_lease.queued_line(holders, waited), file=out, flush=True)
+            print(heavy_lease.queued_line(holders, waited, limit_s=bound), file=out, flush=True)
         sleep(min(_POLL_SECONDS, max(0.01, bound - waited)))
 
 
@@ -201,6 +205,7 @@ def run_command(
     clock: Callable[[], float] = time.time,
     require_scope: bool = False,
     runtime_max: int | None = None,
+    first: str | None = None,
 ) -> int:
     """Run ``argv`` holding a heavy-job slot; release it once the run is provably over.
 
@@ -214,6 +219,10 @@ def run_command(
     whole seconds, already range-checked by the parser) is the scope's
     RuntimeMaxSec and wins over any other source; a run stopped at it exits
     :data:`heavy_scope.EXIT_RUNTIME_EXCEEDED` (80).
+
+    ``first`` (``--first REASON``) puts the job ahead of the ordinary line. When
+    that is refused (:data:`heavy_lease.FIRST_MAX` are first already) it says so and
+    waits in arrival order, so an urgent job never loses its place by asking.
 
     ``start_by`` (epoch seconds, ``--start-by``) is the latest the child may be
     spawned. It is checked AFTER the queue wait and immediately before
@@ -310,6 +319,15 @@ def run_command(
                     last_note[:] = [now]
                     print(line, file=out, flush=True)
 
+            def _put_first(ticket: heavy_lease.Ticket | None) -> None:
+                assert first is not None
+                moved = (
+                    heavy_lease.put_first(heavy_lease.lease_dir(), ticket.id, first, by=_asked_by())
+                    if ticket is not None
+                    else heavy_lease.Moved("none")
+                )
+                print(_moved_line(moved, waits=True), file=out, flush=True)
+
             result = asyncio.run(
                 heavy_lease.acquire(
                     heavy_lease.lease_dir(),
@@ -324,6 +342,7 @@ def run_command(
                     memory_mb=declared.memory_budget_mb,
                     on_wait=_on_wait,
                     aborted=lambda: bool(received),
+                    on_joined=_put_first if first is not None else None,
                 )
             )
             if result is None:
@@ -466,8 +485,65 @@ def _age(seconds: float) -> str:
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
+def _asked_by() -> str:
+    """Who put a job first, for the audit log: the session, or a terminal."""
+    return os.environ.get("LOCAL_OPERATOR_SESSION_ID") or "terminal"
+
+
+def _waiter_name(waiter: heavy_lease.Waiting) -> str:
+    return f"{waiter.who()} {waiter.label}".strip()
+
+
+def _moved_line(moved: heavy_lease.Moved, target: str = "", *, waits: bool = False) -> str:
+    """The outcome of a request to go first, as one line.
+
+    ``waits`` is ``run --first``: the job is in line whatever the outcome, so a
+    refusal says it now waits in arrival order.
+    """
+    from local_operator.i18n.keys import cli_services_heavy as copy
+    from local_operator.i18n.text import tr
+
+    names = "; ".join(_waiter_name(waiter) for waiter in moved.waiting)
+    if moved.outcome == "moved":
+        line = copy.first_moved(job=names)
+    elif moved.outcome == "already":
+        line = copy.first_already(job=names)
+    elif moved.outcome == "full":
+        reasons = "; ".join(f"{_waiter_name(w)} ({w.reason})" for w in moved.waiting)
+        line = copy.first_full(jobs=reasons)
+    elif moved.outcome == "several":
+        ids = "; ".join(f"{waiter.id} {_waiter_name(waiter)}" for waiter in moved.waiting)
+        line = copy.first_several(target=target, jobs=ids)
+    elif moved.outcome == "old":
+        line = copy.first_old(job=names)
+    elif moved.outcome == "none" and not waits:
+        line = copy.first_none(target=target)
+    else:
+        line = copy.first_busy()
+    text = tr("cli.services_heavy")
+    return text(line) + (" " + text(copy.first_waits()) if waits and not moved.ok else "")
+
+
+def first_command(target: str, reason: str, *, out: TextIO | None = None) -> int:
+    """Move the waiting job ``target`` (pid, or id from ``status``) to the front.
+
+    0 when it is first now; :data:`EXIT_TIMED_OUT` when it may work later (others
+    are first already); 1 when it cannot.
+    """
+    out = out if out is not None else sys.stdout
+    off = _queue_off_line()
+    if off is not None:
+        print(off, file=out)
+        return 0
+    moved = heavy_lease.put_first(heavy_lease.lease_dir(), target, reason, by=_asked_by())
+    print(_moved_line(moved, target), file=out)
+    if moved.ok:
+        return 0
+    return EXIT_TIMED_OUT if moved.outcome in ("full", "busy") else 1
+
+
 def status_command(*, out: TextIO | None = None, now: float | None = None) -> int:
-    """The ``lop services status`` heavy-jobs row, then one line per holder."""
+    """The ``lop services status`` heavy-jobs row, then each holder and each waiting job."""
     from local_operator.i18n.keys import cli_services_heavy as copy
     from local_operator.i18n.text import tr
 
@@ -489,6 +565,24 @@ def status_command(*, out: TextIO | None = None, now: float | None = None) -> in
             command=holder.command or "?",
         )
         print(text(line), file=out)
+    for place, waiter in enumerate(heavy_lease.waiting_line(directory), 1):
+        fields = {
+            "place": str(place),
+            "job": _waiter_name(waiter),
+            "id": waiter.id,
+            "age": _age(now - waiter.arrived_at),
+        }
+        # No limit on record: a job of the build that wrote empty tickets.
+        print(
+            text(
+                copy.waiter(**fields, left=_age(waiter.until - now))
+                if waiter.until is not None
+                else copy.waiter_no_limit(**fields)
+            ),
+            file=out,
+        )
+        if waiter.first:
+            print(text(copy.waiter_first(reason=waiter.reason, by=waiter.put_by or "?")), file=out)
     # The audit trail's tail (local_operator/heavy_audit.py), so "did those two
     # jobs serialize?" is answerable here without opening the file. The holder
     # line above already gives pid/session/age; the matching ``take`` line
