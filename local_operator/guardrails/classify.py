@@ -3697,6 +3697,31 @@ def _rank_target(
                         f"{own[0]}; {scratch}; {_changes_phrase(path)}; {facts}",
                     )
             if own is not None and state == "dirty":
+                # A forced removal of an own worktree whose only changes are
+                # tracked deletions can be the interrupted cleanup itself. Give
+                # it the same narrow proof as the exact route even when the
+                # command also deletes finished branches (so the literal-only
+                # fast path is unavailable). Ordinary tracked/untracked work
+                # still falls through to the judge below.
+                if (
+                    target.forced
+                    and relation != "kin"
+                    and not notes
+                    and not _finished_route_barred(path, prot)
+                ):
+                    from local_operator.guardrails import provenance as prov
+
+                    interrupted = prov.worktree_state(
+                        path,
+                        own=True,
+                        session_id=session_id,
+                        hidden_blocks=target.forced,
+                        interrupted_cleanup=True,
+                    )
+                    if interrupted == "deletions-only":
+                        strict = _exact_linked_cleanup(target, path, prot, session_id, foreign)
+                        if strict is not None and strict.risk is Risk.LOW:
+                            return strict
                 # Real tracked/untracked work in an OWN tree: the judge decides
                 # with the ledger row and the exact entries (``build_delete_case``
                 # lists both); the reason names them for the agent too.
@@ -5005,7 +5030,10 @@ def _exact_linked_cleanup(
             )
         reason = "a finished, merged linked git worktree"
     else:
-        if not prov.pushed_worktree_head(path, identity.head, identity.ref):
+        if not (
+            prov.pushed_worktree_head(path, identity.head, identity.ref)
+            or prov.merged_pr_head_on_origin(path, identity.head, activity)
+        ):
             return hold("HEAD is not confirmed on origin; verify the remote or push your commits")
         reason = f"{own[0]}; HEAD preserved on origin"
 

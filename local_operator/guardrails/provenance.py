@@ -5564,8 +5564,31 @@ def _interrupted_cleanup_state(
     ):
         return "dirty"
     allowed = (" D ", "!! ") if delegated_deletions else (" D ", "D  ", "!! ")
+    verified_shed_dirs: set[str] = set()
     for row in rows:
         if not row:
+            continue
+        if row[:3] == "?? ":
+            # An interrupted removal can delete tracked .gitignore files before
+            # Git removes the worktree, exposing an own regenerable directory
+            # (for example .venv/) as untracked. Shed only a known regenerable
+            # own entry with no nested repository; ordinary untracked work
+            # still holds the tree.
+            if delegated_deletions or not own_regenerable:
+                return "dirty"
+            entry = _cleanup_status_path(row)
+            if entry is None:
+                return "unknown"
+            physical = os.path.join(real, entry)
+            if not _regenerable(os.path.basename(entry)):
+                return "dirty"
+            try:
+                st = os.lstat(physical)
+            except OSError:
+                return "unknown"
+            if not stat.S_ISDIR(st.st_mode) or not _no_repository_below(physical):
+                return "dirty"
+            verified_shed_dirs.add(physical)
             continue
         if row[:3] not in allowed:
             return "dirty"
@@ -5613,7 +5636,13 @@ def _interrupted_cleanup_state(
             continue
         return "dirty"
     if (
-        _nested_repository(real, worktrees=True, linked_root=True, bare_repos=delegated_deletions)
+        _nested_repository(
+            real,
+            worktrees=True,
+            linked_root=True,
+            bare_repos=delegated_deletions,
+            skip_dirs=verified_shed_dirs,
+        )
         is not None
     ):
         return "dirty"
@@ -7045,6 +7074,27 @@ def finished_foreign_worktree(
     return FinishedForeign("safe", facts_out, state, activity)
 
 
+def merged_pr_head_on_origin(real: str, head: str, activity: WorktreeActivity) -> bool:
+    """Prove HEAD is the recorded head of a merged PR/MR into origin's default branch."""
+    if activity.pr_state != "none" or not activity.merged_heads:
+        return False
+    bases = {base for pr_head, base in activity.merged_heads if pr_head == head}
+    if not bases:
+        return False
+    advert = _git_net(
+        ["-c", "core.sshCommand=ssh -o BatchMode=yes", "ls-remote", "--symref", "origin", "HEAD"],
+        real,
+        timeout=_LS_REMOTE_TIMEOUT_S,
+    )
+    if advert is None:
+        return False
+    for line in advert.splitlines():
+        left, _, name = line.partition("\t")
+        if left.startswith("ref: refs/heads/") and name == "HEAD":
+            return left.removeprefix("ref: refs/heads/") in bases
+    return False
+
+
 def pushed_worktree_head(real: str, head: str, ref: str | None) -> bool:
     """Prove an owned HEAD survives on origin, never just a stale local ref."""
     refs = ["HEAD"]
@@ -7122,6 +7172,7 @@ def _nested_repository(
     worktrees: bool = False,
     linked_root: bool = False,
     bare_repos: bool = False,
+    skip_dirs: set[str] | None = None,
 ) -> str | None:
     """Why ``real`` may hold a repository of its own (not a linked worktree), or ``None``.
 
@@ -7190,6 +7241,8 @@ def _nested_repository(
                 continue
             if dev != root_dev:
                 return f"mount point at {entry.path}"
+            if skip_dirs and entry.path in skip_dirs:
+                continue
             stack.append(entry.path)
     return None
 
