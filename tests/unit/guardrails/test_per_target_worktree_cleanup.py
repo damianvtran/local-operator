@@ -123,6 +123,10 @@ async def test_nine_path_loop_refuses_only_the_ineligible_tree(stable_home: Path
     assert "Nothing was run." in text
     assert "Diagnostic only: 8 other resolved worktree paths ranked LOW" in text
     assert f"{trees[0]}, " in text
+    assert (
+        "Submitting a separate literal call that names only those LOW paths is a new "
+        "action, not a reroute; Guard checks it afresh"
+    ) in text
     assert "without the refused" not in text
     clean_cmd = _loop(repo_, NAMES)
     clean, dispatched = await _run(real_home, clean_cmd, session_id=ME)
@@ -202,6 +206,10 @@ async def test_one_high_row_excludes_path_from_low_diagnostic(stable_home: Path)
     flagged, diagnostic = text.split("Diagnostic only:", 1)
     assert str(mixed) in flagged and str(mixed) not in diagnostic
     assert f"1 other resolved worktree path ranked LOW in every row ({low})" in diagnostic
+    assert (
+        "Submitting a separate literal call that names only those LOW paths is a new "
+        "action, not a reroute; Guard checks it afresh"
+    ) in diagnostic
     assert "without the refused" not in text
 
 
