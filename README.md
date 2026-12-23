@@ -339,9 +339,9 @@ More → [installation options, configuration, credentials and shell environment
 
 ## Safety model
 
-- **Approval-gated by default**: reads run; writes, commands and scheduled
-  wakes ask first, showing the exact command. `/approvals auto` or `--yolo`
-  opt out explicitly.
+- **You choose Ask or Auto**: in Ask mode writes and commands show the exact
+  command and wait. On a new install, requests you type run without asking;
+  scheduled runs and teammates' replies still wait. See [Safety](docs/guide/safety.md).
 - **Visible receipts** for every tool call; peer messages arrive as distinct cards.
 - **Roles cannot escalate**, and neither can anything they delegate to.
 - **Loopback only**: peer messaging, the mobile daemon and the browser bridge

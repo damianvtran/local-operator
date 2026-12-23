@@ -31,9 +31,11 @@
   Anthropic cache window, skills and MCP tools load only when used, and
   agents wait for events instead of polling. The result: a long session
   doesn't re-pay for its history every few minutes.
-- **Approval-gated by default.** Reads run; writes and shell commands show the
-  exact command and ask. Opting out is an explicit act: `/approvals auto` or
-  `--yolo`. Every tool call leaves a visible receipt in the transcript.
+- **Ask or Auto, your choice.** Reads run. In Ask mode, writes and shell
+  commands show the exact command and wait. On a new install, requests you
+  type on that computer run without asking, while scheduled runs and replies to
+  a teammate's message still wait; see [Safety](safety.md). Every tool call
+  leaves a visible receipt in the transcript.
 - **Reach beyond the terminal.** Watch and steer sessions from your phone,
   and drive the Chromium browser you already use, with your real logins,
   through the published browser extension. The
