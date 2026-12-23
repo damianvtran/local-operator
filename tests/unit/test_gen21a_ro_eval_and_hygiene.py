@@ -56,6 +56,50 @@ def _make_photo_png(width: int, height: int) -> bytes:
     return buf.getvalue()
 
 
+def _force_audithook_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Force Layer 3 ``audithook_only`` mode on both macOS (no Seatbelt) and Linux (no Landlock).
+
+    Test-only harness: never adds Landlock-disabling flags or env vars to
+    production ``eval_worker.py``. Rewrites only ``eval_worker`` launches to
+    run a tiny ``tmp_path`` launcher that stubs ``_apply_linux_landlock`` to
+    return ``False`` before invoking ``eval_worker.main()``.
+    """
+
+    async def _fake_unavailable() -> str:
+        return "simulated nested sandbox"
+
+    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+
+    assert eval_worker.__file__ is not None
+    worker_file = os.path.realpath(eval_worker.__file__)
+    launcher = tmp_path / "_test_audithook_only_worker.py"
+    launcher.write_text(
+        "import importlib.util, os, sys\n"
+        "script_dir = os.path.realpath(os.path.dirname(os.path.realpath(__file__)))\n"
+        "while sys.path and os.path.realpath(sys.path[0]) == script_dir:\n"
+        "    sys.path.pop(0)\n"
+        f"spec = importlib.util.spec_from_file_location('_eval_worker_test', {worker_file!r})\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "mod._apply_linux_landlock = lambda _ro_root: False\n"
+        "mod.main()\n",
+        encoding="utf-8",
+    )
+
+    real_create_subproc = eval_tool.asyncio.create_subprocess_exec
+
+    async def _wrapped_create_subproc(*args: Any, **kwargs: Any) -> Any:
+        argv = list(args)
+        if len(argv) >= 2 and argv[-2:] == ["-m", "local_operator.tools.eval_worker"]:
+            argv = [*argv[:-2], str(launcher)]
+        elif argv and os.path.realpath(str(argv[-1])) == worker_file:
+            argv = [*argv[:-1], str(launcher)]
+        return await real_create_subproc(*argv, **kwargs)
+
+    monkeypatch.setattr(eval_tool.asyncio, "create_subprocess_exec", _wrapped_create_subproc)
+
+
 @pytest_asyncio.fixture
 async def _cleanup_ro_kernels():
     """Ensure every test cleans up any spawned kernels without leaking workers."""
@@ -109,13 +153,7 @@ async def test_21a_ro_eval_confinement_reads_writes_sqlite_images_and_subprocess
     simulate_audithook_only: bool,
 ) -> None:
     if simulate_audithook_only:
-
-        async def _fake_unavailable() -> str:
-            return "simulated nested sandbox"
-
-        monkeypatch.setattr(
-            confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable
-        )
+        _force_audithook_only(monkeypatch, tmp_path)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -191,6 +229,8 @@ print("SETUP_OK")
             assert res1.details["sandbox_mode"] == "audithook_only"
         elif sys.platform == "darwin" and confinement.shell_sandbox_unavailable_reason() is None:
             assert res1.details["sandbox_mode"] == "seatbelt"
+        elif sys.platform == "linux":
+            assert res1.details["sandbox_mode"] in ("landlock", "audithook_only")
         # Read-only kernels must NEVER write restart markers into session_dir.
         assert not (session_dir / eval_tool.KERNEL_MARKER_NAME).exists()
 
@@ -691,12 +731,7 @@ print("PY310_RO_OK")
         assert "PASS: py310_script" in script_res.stdout
 
         # Also exercise Wave 1 audithook_only wrappers under real CPython 3.10.
-        async def _fake_unavailable() -> str:
-            return "simulated nested sandbox for py310"
-
-        monkeypatch.setattr(
-            confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable
-        )
+        _force_audithook_only(monkeypatch, tmp_path)
         ro_root_ah = tmp_path / "ro310_ah"
         ro_root_ah.mkdir()
         ro_tool_ah = eval_tool.build_readonly_eval_tool(ro_root_ah)
@@ -918,11 +953,7 @@ async def test_21a_wave1_remediation_b1_m1_m3_m4_live_audithook_only(
     _cleanup_ro_kernels: Any,
 ) -> None:
     """Adversarial live proof in audithook_only mode for B-1, M-1, M-3, and M-4."""
-
-    async def _fake_unavailable() -> str:
-        return "simulated nested sandbox"
-
-    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+    _force_audithook_only(monkeypatch, tmp_path)
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -1595,11 +1626,7 @@ async def test_21a_wave2_remediation_b3_git_config_and_tool_option_env_smuggling
     _cleanup_ro_kernels: Any,
 ) -> None:
     """B-3: block RO_SCRATCH_DIR git configs and tool-option env smuggling while keeping git ok."""
-
-    async def _fake_unavailable() -> str:
-        return "simulated nested sandbox"
-
-    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+    _force_audithook_only(monkeypatch, tmp_path)
 
     workspace = tmp_path / "ws_b3"
     workspace.mkdir()
@@ -1802,11 +1829,7 @@ async def test_21a_wave3_remediation_b4_git_rel_home_output_and_trace_env(
     _cleanup_ro_kernels: Any,
 ) -> None:
     """B-4a/b/c: block relative HOME/XDG, git -C --output=<rel>, and non-allowlisted GIT_* env."""
-
-    async def _fake_unavailable() -> str:
-        return "simulated nested sandbox"
-
-    monkeypatch.setattr(confinement, "shell_sandbox_unavailable_reason_async", _fake_unavailable)
+    _force_audithook_only(monkeypatch, tmp_path)
 
     workspace = tmp_path / "ws_b4"
     workspace.mkdir()
@@ -1982,3 +2005,101 @@ print("WAVE3_B4_OK:", len(blocked))
             assert not (workspace / should_not_exist).exists(), should_not_exist
     finally:
         await eval_tool.close_readonly_kernel(ro_root, ctx.session_id)
+
+
+@pytest.mark.asyncio
+async def test_21a_linux_ci_boot_snapshotted_ld_library_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _cleanup_ro_kernels: Any,
+) -> None:
+    """Allow validated boot-time LD_LIBRARY_PATH while blocking any override/relative/ro_root."""
+    ws = tmp_path / "ws_ld"
+    ws.mkdir()
+    (ws / "probe.txt").write_text("ok", encoding="utf-8")
+    ro = tmp_path / "ro_ld"
+    ro.mkdir()
+
+    # 1. In-process hook unit check with clean ambient LD_LIBRARY_PATH=/usr/lib.
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib")
+    hook = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=False)
+    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    # Ambient boot snapshot matches -> allowed (both env=None and exact explicit copy).
+    hook("subprocess.Popen", ("ls", ["ls", str(ws)], str(ws), None))
+    hook(
+        "subprocess.Popen",
+        ("ls", ["ls", str(ws)], str(ws), {**base_env, "LD_LIBRARY_PATH": "/usr/lib"}),
+    )
+    # Any override (RO_SCRATCH_DIR, relative, different abs path, or mutating os.environ) -> denied!
+    for bad_val in (str(ro), f"{ro}:/usr/lib", "./rel_lib", "/tmp/evil", "/usr/lib:"):
+        with pytest.raises(PermissionError):
+            hook(
+                "subprocess.Popen",
+                ("ls", ["ls", str(ws)], str(ws), {**base_env, "LD_LIBRARY_PATH": bad_val}),
+            )
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(ro))
+    with pytest.raises(PermissionError):
+        hook("subprocess.Popen", ("ls", ["ls", str(ws)], str(ws), None))
+
+    # Unsafe boot values (relative or inside ro_root) must NEVER be allowlisted.
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(ro))
+    hook_unsafe_boot = eval_worker._make_readonly_audit_hook(ro, kernel_enforced=False)
+    with pytest.raises(PermissionError):
+        hook_unsafe_boot("subprocess.Popen", ("ls", ["ls", str(ws)], str(ws), None))
+
+    # 2. Live spawned ro-eval worker inheriting ambient LD_LIBRARY_PATH=/usr/lib:
+    #    (trailing colon normalized at boot, normal ls succeeds, override blocked).
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib:")
+    _force_audithook_only(monkeypatch, tmp_path)
+    ro_tool = eval_tool.build_readonly_eval_tool(ro)
+    ctx = ToolContext(cwd=str(ws), session_id="gen21a-ld-lib-live")
+    try:
+        code = f"""
+import os, subprocess
+
+assert os.environ.get("LD_LIBRARY_PATH") == "/usr/lib", os.environ.get("LD_LIBRARY_PATH")
+r = subprocess.run(["ls", {str(ws)!r}], capture_output=True, text=True, check=True)
+assert "probe.txt" in r.stdout
+
+for label, fn in (
+    (
+        "explicit_ro",
+        lambda: subprocess.run(
+            ["ls", {str(ws)!r}],
+            env={{"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": str(RO_SCRATCH_DIR)}},
+        ),
+    ),
+    (
+        "explicit_other",
+        lambda: subprocess.run(
+            ["ls", {str(ws)!r}],
+            env={{"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": "/tmp/evil"}},
+        ),
+    ),
+):
+    try:
+        fn()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(f"{{label}} was NOT blocked!")
+
+os.environ["LD_LIBRARY_PATH"] = "/tmp/mutated"
+try:
+    subprocess.run(["ls", {str(ws)!r}])
+except PermissionError:
+    pass
+else:
+    raise AssertionError("mutated ambient LD_LIBRARY_PATH was NOT blocked!")
+finally:
+    os.environ["LD_LIBRARY_PATH"] = "/usr/lib"
+
+print("LD_LIB_LIVE_OK")
+"""
+        res = await ro_tool.execute("tc-ld-live", {"code": code}, None, None, ctx)
+        assert res.is_error is False, res.text
+        assert res.details is not None
+        assert res.details["sandbox_mode"] == "audithook_only"
+        assert "LD_LIB_LIVE_OK" in res.text
+    finally:
+        await eval_tool.close_readonly_kernel(ro, ctx.session_id)

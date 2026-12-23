@@ -3068,15 +3068,25 @@ _RO_REALPATH_ALIAS_EXTRAS: frozenset[str] = frozenset(
 _RO_DANGEROUS_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
     {
         "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
         "LD_AUDIT",
         "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FRAMEWORK_PATH",
         "BASH_ENV",
         "ENV",
         "PYTHONSTARTUP",
         "IFS",
+    }
+)
+
+# Shared-library search paths legitimately inherited on Linux/Conda/Nix/CI
+# (e.g. setup-python's LD_LIBRARY_PATH). Permitted ONLY when matching the
+# validated boot-time snapshot (every entry absolute and strictly outside
+# RO_SCRATCH_DIR); any added, modified, relative, or RO_SCRATCH_DIR value
+# is rejected.
+_RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
     }
 )
 
@@ -3512,6 +3522,31 @@ class _RoPathConfinement:
         self.deny(err_msg, db_str)
 
 
+def _extract_safe_boot_lib_path(confinement: _RoPathConfinement, raw_value: str) -> str | None:
+    """Validate an ambient shared-library search path at ro-worker boot.
+
+    Returns the normalized ``os.pathsep``-joined path if at least one entry is
+    present and every non-empty entry is an absolute path strictly outside
+    ``RO_SCRATCH_DIR``; otherwise returns ``None``.
+    """
+    if not raw_value:
+        return None
+    non_empty = [entry for entry in raw_value.split(os.pathsep) if entry]
+    if not non_empty:
+        return None
+    for entry in non_empty:
+        if not os.path.isabs(entry):
+            return None
+        if confinement.is_within_ro_root(
+            entry,
+            allow_devnull=False,
+            follow_final_symlink=True,
+            allow_root_itself=True,
+        ):
+            return None
+    return os.pathsep.join(non_empty)
+
+
 def _make_readonly_audit_hook(
     ro_root: pathlib.Path, *, kernel_enforced: bool
 ) -> Callable[[str, tuple[Any, ...]], None]:
@@ -3560,6 +3595,18 @@ def _make_readonly_audit_hook(
     # can allow that exact git-config-free directory while blocking
     # RO_SCRATCH_DIR/config/git/* or any redirected XDG_CONFIG_HOME in ro_root.
     default_ro_xdg_config_real = os.path.realpath(os.path.join(ro_root_real, "config"))
+
+    # Snapshot validated boot-time shared-library search paths (e.g. Linux
+    # setup-python/Conda/Nix LD_LIBRARY_PATH) BEFORE user code runs. Only exact
+    # matches to these validated boot values (with no empty cwd-searching
+    # segments) are permitted in subprocess checks.
+    boot_lib_path_env: dict[str, str] = {}
+    for _k, _v in list(os.environ.items()):
+        _ku = _k.upper()
+        if _ku in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and _v:
+            _safe = _extract_safe_boot_lib_path(confinement, _v)
+            if _safe is not None and _safe == _v:
+                boot_lib_path_env[_ku] = _v
 
     def _check_path_or_fd(
         raw_target: Any,
@@ -3625,6 +3672,11 @@ def _make_readonly_audit_hook(
                 ku = k_str.upper()
                 if ku in _RO_DANGEROUS_SUBPROCESS_ENV_KEYS and (v_str != "" or ku == "IFS"):
                     _deny(f"read-only eval: forbidden subprocess environment variable {k_str!r}")
+                if ku in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and v_str != "":
+                    if boot_lib_path_env.get(ku) != v_str:
+                        _deny(
+                            f"read-only eval: forbidden subprocess environment variable {k_str!r}"
+                        )
                 if not kernel_enforced and ku in _RO_TOOL_OPTION_ENV_KEYS and v_str != "":
                     _deny(
                         "read-only eval: forbidden subprocess option environment variable "
@@ -5366,6 +5418,18 @@ def _configure_readonly_sandbox() -> pathlib.Path | None:
         _READONLY_SANDBOX_MODE = "seatbelt"
     else:
         _READONLY_SANDBOX_MODE = "audithook_only"
+    # Sanitize boot-time shared-library search paths unconditionally in ro mode:
+    # keep validated absolute paths outside RO_SCRATCH_DIR (stripping empty
+    # cwd-searching segments) and drop any relative or RO_SCRATCH_DIR value so
+    # it is never snapshotted or inherited by child processes.
+    boot_confinement = _RoPathConfinement(ro_root)
+    for key, val in list(os.environ.items()):
+        if key.upper() in _RO_BOOT_SNAPSHOTTED_LIB_PATH_ENV_KEYS and val:
+            safe_val = _extract_safe_boot_lib_path(boot_confinement, val)
+            if safe_val is None:
+                os.environ.pop(key, None)
+            elif safe_val != val:
+                os.environ[key] = safe_val
     if not kernel_enforced:
         # Strip inherited interactive pager/editor, non-allowlisted GIT_*, and
         # tool-option env vars before user code runs so ambient laptop settings
