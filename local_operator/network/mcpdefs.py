@@ -96,16 +96,17 @@ its placeholder re-reads as literal text, and ``state`` lists no ref for it
 (only valid reference names appear there), so a local edit on the pod is the
 v1 remedy.
 
-THE CONFLICT POLICY (definitions', adopted whole)
-=================================================
+THE CONFLICT POLICY (definitions', except for a changed mirror)
+===============================================================
 
 Per name: the provenance index records origin/source digest/landed digest/at.
 *Authored wins* — a name with no index entry is never overwritten. *A mirror
 follows its own origin only* — an edited mirror (its disk digest no longer
 matches ``landed``) or one whose name was mirrored from another device is a
-conflict reported by name. *Idempotent* — a second apply of the same bundle is
-``unchanged`` and writes nothing. *A deleted mirror is re-installed* — the
-sync's job is that the server works there. *Deletions are not propagated* in
+conflict reported by name; the agent and team rows let the operator's device
+replace one after a backup, which these rows do not have. *Idempotent* — a second
+apply of the same bundle is ``unchanged`` and writes nothing. *A deleted mirror is
+re-installed* — the sync's job is that the server works there. *Deletions are not propagated* in
 v1: a delete is indistinguishable from a partial view, so removals stay an
 operator act on either side, visible in ``state``. Last-writer-wins is
 deliberately NOT the policy, for the same reason definitions gives.

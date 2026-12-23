@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
@@ -95,14 +96,42 @@ class _BoundAction:
     state: ProfileActionState = "available"
 
 
+def agent_row_fields(registry: Any, target_id: str, names: Iterable[str]) -> dict[str, Any]:
+    """The named agent row fields as they are stored, in the backup's own JSON form."""
+    row = registry.get_agent(target_id).model_dump(mode="json")
+    return {name: row.get(name) for name in names}
+
+
+def _write_agent_row_fields(registry: Any, target_id: str, values: dict[str, Any]) -> None:
+    from local_operator.agents import AgentData
+
+    row = registry.get_agent(target_id).model_dump()
+    # A whole-row save, because an edit reads ``None`` as "leave it": an unset
+    # temperature could not be put back that way.
+    registry.save_agent(AgentData.model_validate({**row, **values}))
+
+
 def restore_bound_profile(
-    root: Path, profile_kind: str, target_id: str, expected: dict[str, Any], inverse: dict[str, Any]
+    root: Path,
+    profile_kind: str,
+    target_id: str,
+    expected: dict[str, Any],
+    inverse: dict[str, Any],
+    *,
+    row_fields: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     """The shared CAS/inverse core for a granted tool revert or owner gesture.
 
     Authority is the caller's responsibility. This layer restores only authored
     fields, under the same write boundary as competing supported writers, and
     rolls metadata/briefs back together on an ordinary fault.
+
+    ``row_fields`` is ``(expected, inverse)`` for agent row fields the signed image does
+    not carry (the provider and the sampling settings a mirror update replaced). They
+    get the same compare, write, verify and rollback as the image, in one transaction:
+    a model restored without its provider is a pair no device ever had. They are not
+    added to the image itself, because that would change the commitment of every
+    proposal already filed.
     """
     from local_operator.agents import AgentRegistry
     from local_operator.profile_approval import (
@@ -124,16 +153,27 @@ def restore_bound_profile(
         registry = (
             AgentRegistry(root, migrate=False) if profile_kind == "agent" else TeamRegistry(root)
         )
+        fields_before, fields_after = row_fields or ({}, {})
+        if fields_before and fields_before != agent_row_fields(registry, target_id, fields_before):
+            raise DefinitionTransactionConflict("the saved profile changed; nothing was restored")
+
+        def put(image: Any, fields: dict[str, Any]) -> None:
+            write_image(root, profile_kind, target_id, image, registry=registry)
+            if fields:
+                _write_agent_row_fields(registry, target_id, fields)
+
         with atomic_edit(
             root,
             owner=registry,
             read=lambda: snapshot(root, profile_kind, target_id),
-            restore=lambda image: write_image(
-                root, profile_kind, target_id, image, registry=registry
-            ),
+            restore=lambda image: put(image, fields_before),
         ):
-            write_image(root, profile_kind, target_id, inverse, registry=registry)
-            if commitment(snapshot(root, profile_kind, target_id)) != commitment(inverse):
+            put(inverse, fields_after)
+            if commitment(snapshot(root, profile_kind, target_id)) != commitment(inverse) or (
+                fields_after
+                and agent_row_fields(AgentRegistry(root, migrate=False), target_id, fields_after)
+                != fields_after
+            ):
                 raise DefinitionTransactionConflict("revert did not restore its bound snapshot")
 
 

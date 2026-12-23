@@ -34,6 +34,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypeVar
 
 from local_operator.hub_sync import apply_origin
@@ -94,6 +95,25 @@ SESSION_START_CHECK_THROTTLE_S = 120.0
 #: First tick after an upgrade marks items available but applies nothing
 #: (``first_run_grace``, B9 risk 3): an org-agent burst must not auto-merge blind.
 GRACE_FILE = ".first_run_done"
+
+
+#: ``skipped_reason`` for a row that a paired device keeps up to date over the mesh.
+MESH_MIRROR_SKIP = "mirrored-from-peer"
+
+
+def _mesh_rows(config_dir: Any) -> dict[tuple[str, str], str]:
+    """``(kind, local id) -> origin`` for rows a paired device keeps up to date here.
+
+    Local files only. Unreadable reads as "none", which is the runner's behaviour on
+    a device that is in no network.
+    """
+    try:
+        from local_operator.network.definitions import rows_kept_by_an_active_origin
+
+        return rows_kept_by_an_active_origin(Path(config_dir))
+    except Exception:  # noqa: BLE001 - the mesh must never cost a device its hub updates
+        logger.debug("could not read the mesh mirror records", exc_info=True)
+        return {}
 
 
 @dataclass
@@ -447,6 +467,7 @@ class HubSyncRunner:
                 # pushes -- `_push_due` sits below this return).
                 report.skipped = "policy-unreadable"
                 return report
+            mesh_rows: dict[tuple[str, str], str] | None = None
             for c in checks:
                 # UP-TO-DATE items still carry an AGREEMENT (QN7): an L == R
                 # check with a live revision is where the origin's lineage
@@ -466,6 +487,20 @@ class HubSyncRunner:
                     continue
                 if policy is not None and not policy.subscribe:
                     continue
+                # ONE AUTOMATIC WRITER PER ROW. A row another device of this network
+                # keeps up to date (a mesh mirror) already has its writer: that
+                # device takes the hub update itself and the mirror carries it here.
+                # Both writing the same row froze it for weeks, because each read
+                # the other's text as a local edit. The item is still checked, so an
+                # update still SHOWS, and a pull the user asks for does not come
+                # through this loop. The mirrored text stays while that device is
+                # offline; once it leaves the network this link updates again.
+                if c.verdict == "available" and c.kind in ("agent", "team"):
+                    if mesh_rows is None:
+                        mesh_rows = await self._offload(_mesh_rows, ctx.config_dir)
+                    if (c.kind, c.local_id) in mesh_rows:
+                        report.reports.append(self._kept_by_mesh(c))
+                        continue
                 # A SUBSCRIBED-BUT-ABSENT SKILL IS CHECKED, NEVER INSTALLED
                 # unattended. Installing is an explicit pull: writing a copy the
                 # operator never asked for is the same class of surprise as
@@ -833,6 +868,21 @@ class HubSyncRunner:
         except OSError:
             return False
         return True
+
+    def _kept_by_mesh(self, c: Any) -> ItemMergeReport:
+        """The skip for a row another device keeps up to date; said once per item."""
+        key = (f"{c.kind}:{c.local_id}", MESH_MIRROR_SKIP)
+        if key not in self._reported:
+            self._reported.add(key)
+            logger.info(
+                "hub update for %s %r left to the device it is mirrored from; that device "
+                "takes the update and it arrives here with the mirror",
+                c.kind,
+                c.name,
+            )
+        return ItemMergeReport(
+            c.kind, c.local_id, c.name, c.hub_id, "skipped", skipped_reason=MESH_MIRROR_SKIP
+        )
 
     def _summarise_failure(self, c: Any, cls: str) -> None:
         """One WARNING per item per class (B3.3), never a stream of them."""
