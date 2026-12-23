@@ -1222,7 +1222,7 @@ async def test_radient_meta_malformed_format_neither_persists_nor_falls_through(
     """S-1 / MAJOR #3: Malformed Meta blocks on a Meta-routed Radient turn must
     not persist into native_replay and must never fall through to generic
     aggregator replay even when openrouter_provider_preferences pins only=["meta"]."""
-    spec = _spec("radient", "auto")
+    spec = _spec("radient", "meta/muse-ember-1.1")
     sse = _sse(
         [
             {
@@ -1273,7 +1273,7 @@ async def test_radient_meta_evicted_or_rejected_item_never_falls_through_with_on
     """S-1 / MAJOR #3 replay guard: An evicted/rejected Meta-attributed item
     must NEVER fall through to generic aggregator replay even when
     openrouter_provider_preferences resolves effective_single_upstream == 'meta'."""
-    spec = _spec("radient", "auto")
+    spec = _spec("radient", "meta/muse-ember-1.1")
     # 1. Rejected radient_routed_provider == "meta" item carrying non-canonical format
     rejected_routed_item = {
         "served_provider": "meta",
@@ -1595,7 +1595,7 @@ async def test_radient_meta_cut_or_malformed_sse_stream_fails_closed(
     """S-2 / MAJOR #2: Truncated EOF streams (missing finish_reason or [DONE]),
     corrupted/non-object SSE frames, and conflicting finish reasons must fail
     closed and drop Meta reasoning_details and phase."""
-    spec = _spec("radient", "auto")
+    spec = _spec("radient", "meta/muse-ember-1.1")
     events1, _ = await _run_turn(raw_sse, spec, response_headers=_META_HEADERS)
     msg1 = _message_from_stream(events1)
     assert _SENTINEL not in json.dumps(msg1.provider_payload or {}), name
@@ -1675,7 +1675,7 @@ class _RawHeaderStub:
 @pytest.mark.parametrize("status_code", [201, 202, 302])
 async def test_radient_meta_non_200_http_status_fails_closed(status_code: int) -> None:
     """S-3: X-Radient-Routed-* headers authorize Meta replay ONLY on HTTP 200."""
-    spec = _spec("radient", "auto")
+    spec = _spec("radient", "meta/muse-ember-1.1")
     sse = _sse(
         [
             {
@@ -1817,7 +1817,7 @@ async def test_radient_meta_duplicate_json_key_in_sse_frame_poisons_verification
     parsed = json.loads(raw_frame)
     assert parsed["choices"][0]["finish_reason"] == "stop"
 
-    spec = _spec("radient", "auto")
+    spec = _spec("radient", "meta/muse-ember-1.1")
     raw_sse = f"data: {raw_frame}\n\ndata: [DONE]\n\n".encode("utf-8")
     events1, _ = await _run_turn(raw_sse, spec, response_headers=_META_HEADERS)
     msg1 = _message_from_stream(events1)

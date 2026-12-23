@@ -23,6 +23,7 @@ import yaml
 
 import local_operator.config as config_mod
 from local_operator.config import ConfigManager
+from local_operator.tools import shell_env
 
 
 @pytest.fixture(autouse=True)
@@ -147,3 +148,106 @@ def test_a_patched_resolver_is_honoured_over_an_earlier_cache(
     config_mod._package_version()  # prime with the real resolver
     monkeypatch.setattr(config_mod, "version", lambda _name: "0.0.1-patched")
     assert config_mod._package_version() == "0.0.1-patched"
+
+
+# ---------------------------------------------------------------------------
+# The readability probe shares the memo (audit 2026-12-23, F1)
+# ---------------------------------------------------------------------------
+#
+# ``_config_file_is_unreadable`` is what the guardrail checkpoint calls on
+# every tool call and the bash readers call four times per call. It used to
+# re-read the file and run ``yaml.safe_load`` (the pure-Python scanner) each
+# time — ~7-8 ms of event-loop CPU on a seeded config. These pin that it now
+# rides the same stat-memoised parse as ``ConfigManager`` while keeping the
+# exact fail-closed answer matrix.
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("", False),  # empty says nothing: readable, no policy to lose
+        ("null\n", False),  # YAML null is the same "nothing"
+        ("values:\n  hosting: test\n", False),  # a mapping is readable
+        ("- a\n- b\n", True),  # a list is not a config mapping
+        ("just a scalar\n", True),  # nor is a scalar
+        ("values: [unclosed\n", True),  # malformed YAML
+    ],
+)
+def test_the_readability_probe_keeps_its_answer_for_every_shape(
+    tmp_path: Path, content: str, expected: bool
+) -> None:
+    path = tmp_path / "config.yml"
+    path.write_text(content, encoding="utf-8")
+    assert shell_env._config_file_is_unreadable(path) is expected
+
+
+def test_the_readability_probe_treats_missing_and_binary_as_before(tmp_path: Path) -> None:
+    assert shell_env._config_file_is_unreadable(tmp_path / "absent.yml") is False
+    binary = tmp_path / "binary.yml"
+    binary.write_bytes(b"\xff\xfe\x00\x01")
+    assert shell_env._config_file_is_unreadable(binary) is True
+
+
+def test_the_readability_probe_reads_through_the_parse_memo_and_sees_edits(
+    tmp_path: Path, parses: list[str]
+) -> None:
+    """Repeated probes parse once; every edit is still observed on the next call.
+
+    The probe runs per tool call, so a per-call parse is the cost this removes;
+    a stale memo would be worse than the cost, so the same test pins that the
+    memo's fstat key still invalidates on an in-place rewrite and that a
+    malformed file is never cached.
+    """
+    path = tmp_path / "config.yml"
+    path.write_text("values:\n  hosting: m1\n", encoding="utf-8")
+    assert shell_env._config_file_is_unreadable(path) is False
+    assert len(parses) == 1
+    # ConfigManager shares the memo the probe just filled.
+    assert ConfigManager(tmp_path).get_config_value("hosting") == "m1"
+    for _ in range(5):
+        assert shell_env._config_file_is_unreadable(path) is False
+    assert len(parses) == 1, "repeated readability probes re-parsed config.yml"
+
+    # Same inode, same size, rewritten in place: the next call must see it.
+    text = path.read_text(encoding="utf-8")
+    with open(path, "r+", encoding="utf-8") as handle:
+        handle.write(text.replace("m1", "m2"))
+    assert shell_env._config_file_is_unreadable(path) is False
+    assert len(parses) == 2
+
+    # A malformed replacement is unreadable, is not cached, and its repair is
+    # seen on the next call.
+    path.write_text("values: [broken\n", encoding="utf-8")
+    assert shell_env._config_file_is_unreadable(path) is True
+    assert len(parses) == 3
+    path.write_text("values:\n  hosting: m3\n", encoding="utf-8")
+    assert shell_env._config_file_is_unreadable(path) is False
+    assert len(parses) == 4
+
+
+def test_a_bash_call_reader_sequence_parses_the_config_once(
+    tmp_path: Path, parses: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guardrail + bash readers share one parse, and a repeat parses none.
+
+    Four callers used to run four uncached pure-Python YAML parses per bash
+    call (the guardrail checkpoint's ``read_settings`` plus the three bash
+    readers) on top of the memoised ``ConfigManager``. With the probe on the
+    memo the whole sequence is one parse, and an unchanged repeat is zero.
+    """
+    from local_operator.guardrails.check import read_settings
+    from local_operator.tools import builtin
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.yml").write_text("values: {}\n", encoding="utf-8")
+
+    def one_bash_calls_readers() -> None:
+        read_settings()
+        builtin._search_interception_config()
+        builtin._query_budget_config()
+        builtin._auto_background_seconds()
+
+    one_bash_calls_readers()
+    assert len(parses) == 1
+    one_bash_calls_readers()
+    assert len(parses) == 1, "an unchanged config was parsed again by the readers"

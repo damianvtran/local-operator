@@ -1411,13 +1411,11 @@ def _render(action: str, payload: dict[str, Any], *, show_removed: bool = False)
                 # exactly where they are; the CLI's field is named so the heuristic cannot
                 # eat the one fact this listing exists to convey.
                 # ``label`` before ``kind`` (lend honesty, agent review round 1 M1):
-                # ``kind`` stays the wire type, ``label`` names the serving arm, so an
-                # agent relaying this view says "gh CLI login (full account)" rather
-                # than ``github-app`` — the same choice the CLI listing makes.
+                # ``kind`` stays the wire type, ``label`` names what is really lent, so
+                # an agent relaying this view says what the CLI listing says.
                 shown_kind = row.get("label") or row.get("kind")
                 lines.append(f"  {row.get('credential_name')}  {shown_kind}  owner: {owner}")
-                if row.get("source") == readiness_mod.GITHUB_SOURCE_GH:
-                    lines.append(f"      {readiness_mod.GITHUB_BROAD_TOKEN_NOTE}")
+                lines.extend(f"      {note}" for note in row.get("lend_notes") or [])
         # THE SAME BLOCK THE CLI PRINTS, through the one renderer
         # (``readiness.shareable_lines``): the device-level ledger of what this device
         # could offer — the shareability preflight design §2 added, so an agent asked

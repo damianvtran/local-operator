@@ -136,11 +136,11 @@ from contextlib import contextmanager
 from copy import copy as _shallow_copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
-from local_operator.session import open_trace
+from local_operator.session import batched_json, open_trace
 from local_operator.session.condensed_projection import (
     MAX_CONDENSED_SINGLE_RUN_ROWS,
     CondensedRunSummary,
@@ -401,7 +401,8 @@ _HYDRATION_DECODE_BYTES_PER_S = 64 << 20
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+# ``slots`` on the per-row records: see ``condensed_projection.CondenseRecord``.
+@dataclass(frozen=True, slots=True)
 class MessageDoc:
     """One searchable message row (user/assistant/injected)."""
 
@@ -453,7 +454,7 @@ class MessageDoc:
             return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Checkpoint:
     """One rail checkpoint: the user's row, or a turn's closing row."""
 
@@ -497,7 +498,7 @@ class Checkpoint:
             return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RunRecord:
     """One RUN of a conversation: the rows between one opening and the next.
 
@@ -1349,6 +1350,11 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
     tail_facts = _valid_tail_facts(raw.get("tail_facts"), size)
     if tail_facts is None:
         return None
+    # A scan shares these strings between rows and tables; JSON gives every use its
+    # own copy. Every process that opens the session holds them, so share again.
+    kinds: dict[str, str] = {}
+    for fact in facts:
+        fact["source_class"] = kinds.setdefault(fact["source_class"], fact["source_class"])
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1364,7 +1370,10 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
         source_projection_facts=facts,
-        journal_ranges={id_: tuple(span) for id_, span in raw_ranges.items()},
+        journal_ranges={
+            (row_id if row_id == id_ else id_): tuple(span)
+            for row_id, (id_, span) in zip(raw_rows, raw_ranges.items(), strict=True)
+        },
         journal_rows=(
             {
                 str(key): value
@@ -1452,6 +1461,8 @@ _STORE_MIN_BYTES = 1 << 20
 #: (``first_seq`` for runs) and an incremental refresh keeps a PREFIX of each and
 #: re-derives the rest — exactly the shape a ``(keep, tail)`` frame encodes.
 _LIST_SECTIONS = ("checkpoints", "messages", "runs", "condensed_runs", "source_projection_facts")
+#: The snapshot sections that grow with the session, written and read in batches.
+_BATCHED_SECTIONS = (*_LIST_SECTIONS, "journal_rows", "journal_ranges")
 
 #: Store file ids are writer-minted uuid hex; anything else in a head is refused
 #: rather than joined into a path.
@@ -1610,29 +1621,29 @@ def _assemble(directory: Path, session_id: str, head: dict[str, Any]) -> dict[st
     snapshot_path, delta_path = _store_paths(directory, session_id, store)
     raw_bytes = snapshot_path.read_bytes()
     encoding = store.get("encoding")
+    pieces: Iterable[bytes]
     if encoding == "zstd":
         if _zstd_decoder is None:
             raise ValueError("zstd decoder unavailable for snapshot")
-        try:
-            raw_bytes = _zstd_decoder.decompress(raw_bytes)
-        except Exception as exc:  # noqa: BLE001 — zstd.ZstdError differs by backend
-            raise ValueError("corrupt zstd snapshot") from exc
+        pieces = batched_json.decompress(raw_bytes, _zstd_decoder)
     elif encoding == "gzip":
         try:
-            raw_bytes = gzip.decompress(raw_bytes)
+            pieces = (gzip.decompress(raw_bytes),)
         except (OSError, EOFError, zlib.error) as exc:
             raise ValueError("corrupt gzip snapshot") from exc
     elif encoding == "zlib":
         try:
-            raw_bytes = zlib.decompress(raw_bytes)
+            pieces = (zlib.decompress(raw_bytes),)
         except zlib.error as exc:
             raise ValueError("corrupt zlib snapshot") from exc
-    elif encoding not in (None, "", "plain", "json"):
+    elif encoding in (None, "", "plain", "json"):
+        pieces = (raw_bytes,)
+    else:
         raise ValueError(f"unsupported snapshot encoding: {encoding!r}")
     try:
-        document = json.loads(raw_bytes)
-    except UnicodeDecodeError:
-        document = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        document = batched_json.decode(pieces)
+    except Exception as exc:  # noqa: BLE001 — zstd.ZstdError differs by backend
+        raise ValueError("corrupt snapshot") from exc
     # No version gate here: ``_read_raw`` is version-agnostic by contract (naming
     # survives a bump), and the head's fields — version included — overwrite the
     # snapshot's below, so ``_index_from_raw`` judges the HEAD's version.
@@ -1955,30 +1966,33 @@ def _publish_store(
                 _write_durable(delta_path, record)
                 new_store.update(frames=1, length=len(record))
                 return _head(index, new_store), new_store, True, True
-    document = _document(index)
     compact = index._origins_complete
+    snapshot_doc = _document_parts(index)
     if compact:
         # Omit journal_rows when provably derivable from source_projection_facts.
-        snapshot_doc = dict(document)
         snapshot_doc.pop("journal_rows", None)
-    else:
-        snapshot_doc = document
-    body = json.dumps(snapshot_doc, separators=(",", ":")).encode("utf-8")
-    if len(body) < _STORE_MIN_BYTES:
-        return document, None, store is not None, False
+    # Encoded and compressed piece by piece: one ``json.dumps`` of a long session
+    # held the GIL for its whole length and held the text twice.
     if _zstd is not None:
-        compressed = _zstd.compress(body, level=1)
+        compressor: Any = _zstd.ZstdCompressor(level=1)
         encoding = "zstd"
     else:
-        compressed = zlib.compress(body, 1)
+        compressor = zlib.compressobj(1)
         encoding = "zlib"
+    size, packed = 0, []
+    for piece in batched_json.encode(snapshot_doc, _BATCHED_SECTIONS):
+        size += len(piece)
+        packed.append(compressor.compress(piece))
+    if size < _STORE_MIN_BYTES:
+        return _document(index), None, store is not None, False
+    packed.append(compressor.flush())
     # Keep snapshot_bytes as the uncompressed JSON byte count so paint-hold
     # hydration pricing and delta-compaction fraction stay honest.
-    new_store = _new_store(len(body), encoding=encoding, compact=1 if compact else 0)
+    new_store = _new_store(size, encoding=encoding, compact=1 if compact else 0)
     snapshot_path, _delta_path = _store_paths(directory, session_id, new_store)
     staged = snapshot_path.with_name(f"{snapshot_path.name}.{os.getpid()}.tmp")
     try:
-        _write_durable(staged, compressed)
+        _write_durable(staged, b"".join(packed))
         staged.replace(snapshot_path)
     finally:
         staged.unlink(missing_ok=True)
@@ -2571,6 +2585,14 @@ def _previous_if_current(
 def _document(index: TranscriptIndex) -> dict[str, Any]:
     """The canonical document, in base's key order (the head reader depends on it)."""
     return {
+        key: list(value) if isinstance(value, map) else value
+        for key, value in _document_parts(index).items()
+    }
+
+
+def _document_parts(index: TranscriptIndex) -> dict[str, Any]:
+    """:func:`_document`, with the converted sections still lazy (one pass each)."""
+    return {
         # The LIVE constant, not ``index.version``: a cache must be stamped
         # with the version this build writes, and reading it back compares
         # against the same live constant (see ``_index_from_raw``).
@@ -2589,10 +2611,10 @@ def _document(index: TranscriptIndex) -> dict[str, Any]:
         "scan": index.scan.to_payload(),
         "journal_generation": index.journal_generation,
         "coverage": index.coverage,
-        "checkpoints": [c.to_payload() for c in index.checkpoints],
-        "messages": [m.to_payload() for m in index.messages],
-        "runs": [r.to_payload() for r in index.runs],
-        "condensed_runs": [c.to_payload() for c in index.condensed_runs],
+        "checkpoints": map(Checkpoint.to_payload, index.checkpoints),
+        "messages": map(MessageDoc.to_payload, index.messages),
+        "runs": map(RunRecord.to_payload, index.runs),
+        "condensed_runs": map(CondensedRunSummary.to_payload, index.condensed_runs),
         "tail_facts": index.tail_facts,
         "naming": index.naming,
         "journal_rows": index.journal_rows,
@@ -3127,7 +3149,7 @@ def preserved_naming(raw: dict[str, Any] | None, user_checkpoint_ids: set[str]) 
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Row:
     """One journal row, classified to exactly what the derivation needs."""
 

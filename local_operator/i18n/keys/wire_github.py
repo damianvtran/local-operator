@@ -29,8 +29,27 @@ def age_unknown() -> Msg:
     return Msg("wire.github.age_unknown", {})
 
 
+def borrower_limited_required(*, owner: str, url: str, command: str) -> Msg:
+    return Msg(
+        "wire.github.borrower_limited_required",
+        {"owner": owner, "url": url, "command": command},
+    )
+
+
 def borrower_overflow(*, owner: str, detail: str) -> Msg:
     return Msg("wire.github.borrower_overflow", {"owner": owner, "detail": detail})
+
+
+def borrower_token_not_limited(*, owner: str) -> Msg:
+    return Msg("wire.github.borrower_token_not_limited", {"owner": owner})
+
+
+def borrower_token_unusable(*, owner: str) -> Msg:
+    return Msg("wire.github.borrower_token_unusable", {"owner": owner})
+
+
+def borrower_token_unverified(*, owner: str) -> Msg:
+    return Msg("wire.github.borrower_token_unverified", {"owner": owner})
 
 
 def borrower_unset(*, owner: str, detail: str) -> Msg:
@@ -59,6 +78,26 @@ def exclude_typo(*, repo: str, which: str) -> Msg:
 
 def exclude_unchecked(*, repo: str, which: str, failure: str) -> Msg:
     return Msg("wire.github.exclude_unchecked", {"repo": repo, "which": which, "failure": failure})
+
+
+def expiry_none() -> Msg:
+    return Msg("wire.github.expiry_none", {})
+
+
+def expiry_on(*, date: str) -> Msg:
+    return Msg("wire.github.expiry_on", {"date": date})
+
+
+def expiry_past(*, date: str) -> Msg:
+    return Msg("wire.github.expiry_past", {"date": date})
+
+
+def expiry_soon(*, date: str, count: int | float) -> Msg:
+    return Msg("wire.github.expiry_soon", {"date": date, "count": count})
+
+
+def expiry_unknown() -> Msg:
+    return Msg("wire.github.expiry_unknown", {})
 
 
 def failure_auth() -> Msg:
@@ -107,6 +146,30 @@ def include_unchanged(*, repo: str) -> Msg:
 
 def include_unchecked(*, repo: str, which: str, failure: str) -> Msg:
     return Msg("wire.github.include_unchecked", {"repo": repo, "which": which, "failure": failure})
+
+
+def label_app() -> Msg:
+    return Msg("wire.github.label_app", {})
+
+
+def label_gh() -> Msg:
+    return Msg("wire.github.label_gh", {})
+
+
+def label_token() -> Msg:
+    return Msg("wire.github.label_token", {})
+
+
+def label_token_not_lent() -> Msg:
+    return Msg("wire.github.label_token_not_lent", {})
+
+
+def label_token_unchecked() -> Msg:
+    return Msg("wire.github.label_token_unchecked", {})
+
+
+def label_with_expiry(*, label: str, expiry: str) -> Msg:
+    return Msg("wire.github.label_with_expiry", {"label": label, "expiry": expiry})
 
 
 def more(*, count: int | float, command: str) -> Msg:
@@ -191,6 +254,14 @@ def readiness_unavailable(*, failure: str) -> Msg:
     return Msg("wire.github.readiness_unavailable", {"failure": failure})
 
 
+def ready_borrows(*, owner: str, label: str) -> Msg:
+    return Msg("wire.github.ready_borrows", {"owner": owner, "label": label})
+
+
+def ready_lends(*, label: str) -> Msg:
+    return Msg("wire.github.ready_lends", {"label": label})
+
+
 def reason_excluded_local(*, count: int | float) -> Msg:
     return Msg("wire.github.reason_excluded_local", {"count": count})
 
@@ -211,12 +282,32 @@ def reason_no_repos_remote() -> Msg:
     return Msg("wire.github.reason_no_repos_remote", {})
 
 
+def reason_only_gh() -> Msg:
+    return Msg("wire.github.reason_only_gh", {})
+
+
+def reason_token_not_limited(*, name: str) -> Msg:
+    return Msg("wire.github.reason_token_not_limited", {"name": name})
+
+
+def reason_token_rejected(*, name: str) -> Msg:
+    return Msg("wire.github.reason_token_rejected", {"name": name})
+
+
+def reason_token_unverified(*, name: str) -> Msg:
+    return Msg("wire.github.reason_token_unverified", {"name": name})
+
+
 def reason_unavailable_local(*, failure: str) -> Msg:
     return Msg("wire.github.reason_unavailable_local", {"failure": failure})
 
 
 def reason_unavailable_remote(*, failure: str) -> Msg:
     return Msg("wire.github.reason_unavailable_remote", {"failure": failure})
+
+
+def reason_with_expiry(*, reason: str, expiry: str) -> Msg:
+    return Msg("wire.github.reason_with_expiry", {"reason": reason, "expiry": expiry})
 
 
 def refusal_detail(*, reason: str, remedy: str) -> Msg:
@@ -255,6 +346,10 @@ def share_empty(*, reason: str, remedy: str) -> Msg:
     return Msg("wire.github.share_empty", {"reason": reason, "remedy": remedy})
 
 
+def share_token_reach() -> Msg:
+    return Msg("wire.github.share_token_reach", {})
+
+
 def source_enumerated(*, ago: str) -> Msg:
     return Msg("wire.github.source_enumerated", {"ago": ago})
 
@@ -265,6 +360,18 @@ def source_explicit() -> Msg:
 
 def source_last_good(*, ago: str, failure: str) -> Msg:
     return Msg("wire.github.source_last_good", {"ago": ago, "failure": failure})
+
+
+def step_create(*, url: str, command: str) -> Msg:
+    return Msg("wire.github.step_create", {"url": url, "command": command})
+
+
+def step_replace(*, url: str, command: str) -> Msg:
+    return Msg("wire.github.step_replace", {"url": url, "command": command})
+
+
+def step_replace_on(*, owner: str, url: str, command: str) -> Msg:
+    return Msg("wire.github.step_replace_on", {"owner": owner, "url": url, "command": command})
 
 
 def ttl(*, count: int | float) -> Msg:

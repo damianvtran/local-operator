@@ -442,11 +442,12 @@ async def test_late_vault_status_cannot_publish(headless_tui_env, monkeypatch, c
     assert vault.is_open(root) is (change == "none")
 
 
-@pytest.mark.parametrize("mode", ["corrupt", "endpoint", "orphan", "clean"])
+@pytest.mark.parametrize("mode", ["corrupt", "endpoint", "orphan", "clean", "0.130.19"])
 async def test_activation_preserves_ambiguous_device_state(headless_tui_env, monkeypatch, mode):
     from fastapi.responses import Response
 
     from local_operator.hub_org import eligibility as el
+    from local_operator.vault_agent import auto
     from local_operator.vault_agent import eligibility as vault
     from tests.unit.server.test_desktop_vault_onboarding import ACCOUNT, GUIDED, PATH
     from tests.unit.server.test_desktop_vault_onboarding import TENANT as team
@@ -479,19 +480,37 @@ async def test_activation_preserves_ambiguous_device_state(headless_tui_env, mon
             (directory / vault.ELIGIBILITY_NAME).write_bytes(b"{")
         elif mode == "endpoint":
             vault._write_closed(root, endpoint_id="vep_existing", tenant_id=team)
-        elif mode == "orphan":
+        elif mode in ("orphan", "0.130.19"):
             assert vault.grant_cache_revision(root) == 0
-        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        if mode == "0.130.19":  # What that version left when it could not add a device.
+            for name in (auto.LOCK_NAME, auto.STATE_LOCK_NAME):
+                (directory / name).touch()
+            row = {"failures": 1, "refusal": "", "retry_at": time.time() + 3600, "sign_in": ""}
+            vault._write_json(directory / auto.STATE_NAME, {"teams": {team: row}})
+
+        def device_files():
+            return {
+                p.name: p.read_bytes()
+                for p in directory.iterdir()
+                if p.name not in auto.SETUP_FILES
+            }
+
+        before = device_files()
         worker = await start()
         await asyncio.to_thread(worker.join, 5)
         assert not worker.is_alive() and [org.tenant_id for org in el.eligible_orgs(root)] == [team]
+        # Automatic setup really tried, and today's server has no route for it.
+        assert auto.SETUP_FILES <= {p.name for p in directory.iterdir()}
         result = await client.get(PATH, params={"view": "guided", "expected_account_id": ACCOUNT})
         assert result.status_code == 200, result.text
         state = result.json()["result"]
-        assert state["state"] == ("guided_readiness" if mode == "clean" else "unavailable")
-        assert state["guided_admissible"] is (mode == "clean")
-        assert calls == ["profile"] + (["guided"] if mode == "clean" else [])
-        assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
+        # An empty lock alone is unknown, but setup has since found no device here. That is
+        # also exactly what 0.130.19 left behind, so the two can't be told apart.
+        opens = mode in ("orphan", "clean", "0.130.19")
+        assert state["state"] == ("guided_readiness" if opens else "unavailable")
+        assert state["guided_admissible"] is opens
+        assert calls == ["profile"] + (["guided"] if opens else [])
+        assert device_files() == before
 
 
 async def test_status_reads_the_trial_block(headless_tui_env, monkeypatch) -> None:

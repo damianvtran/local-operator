@@ -127,14 +127,14 @@ def offline_hold_s(root: Path | None = None) -> float:
 
 
 def github_token_hold_s(root: Path | None = None) -> float:
-    """``network.credentials.github_token_hold_s``: the hold for a lent PAT or ``gh`` token.
+    """``network.credentials.github_token_hold_s``: the hold for a lent GitHub token.
 
-    WHY A SEPARATE CAP (review #3947 M1, 2026-11-14): a PAT or a ``gh`` login has no
+    WHY A SEPARATE CAP (review #3947 M1, 2026-11-14): a PAT has no
     revoke endpoint, so a lost node that never hears ``lop network panic`` can keep
     using one for the whole hold — only revoking it at GitHub ends it. The operator
     chose the full 24 h for personal tokens too ("Full 24 h for personal tokens too",
     Damian, 2026-11-14), so this DEFAULTS TO :func:`offline_hold_s`; the setting
-    exists so that residual can be narrowed for those two arms alone without new
+    exists so that residual can be narrowed for the token arm alone without new
     plumbing. Lowering it affects LATER grants only: a grant already lent keeps the
     hold it was stated with (the revoke receipt reports that one, #3947 R2-m2). Read
     on the OWNER, where the token lives and the hold is stated

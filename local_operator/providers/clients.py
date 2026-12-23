@@ -2818,6 +2818,20 @@ _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radi
 # and explicit ``radient/google/gemini-*`` routes.
 _RADIENT_REPLAY_PROVIDERS = frozenset({"radient", "radient-key"})
 _RADIENT_VERTEX_SERVED_PROVIDERS = frozenset({"vertexai", "Google Vertex"})
+# Settings that, each on its own, only say which hosts to prefer. OpenRouter documents
+# the two ``preferred_*`` thresholds as never preventing a request from running, unlike
+# ``max_price``. Radient's ``auto`` route picks its own host, so losing one breaks no
+# limit the user set. Everything NOT listed here is refused there, so a new preference
+# fails closed by default.
+_RADIENT_AUTO_DROPPABLE_PREFERENCES = frozenset(
+    {
+        "sort",
+        "order",
+        "allow_fallbacks",
+        "preferred_min_throughput",
+        "preferred_max_latency",
+    }
+)
 # Synthetic Vertex sentinel stamped server-side only; ``agent-server`` rejects
 # literal client-supplied values with HTTP 400 ``invalid_thought_signature``.
 _SKIP_THOUGHT_SIGNATURE_SENTINEL = "skip_thought_signature_validator"
@@ -4045,6 +4059,46 @@ def _charge_google_thought_signature(sig: str, envelope: _StreamOutputEnvelope) 
     envelope.charge(encoded)
 
 
+def _provider_preferences_for(
+    model: ModelSpec, preferences: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """The configured routing preferences that ``model``'s route can carry.
+
+    Radient's ``auto`` route answers HTTP 400 ``unsupported_request_field`` to any
+    non-empty ``provider`` object; its named models accept one. So on ``auto`` a
+    plain routing hint is left out, and a setting that limits cost, where data goes
+    or what comes back is REFUSED: sending the request without it would break a limit
+    the user set, with nothing to show for it.
+
+    Raised while building the body, not in ``client_for_spec``, so the refusal belongs
+    to this route's own attempt: a failover walk then moves on to the next target.
+    """
+    if model.provider not in _RADIENT_REPLAY_PROVIDERS or model.model_id != "auto":
+        return preferences
+    refused = {
+        key
+        for key, value in preferences.items()
+        if key not in _RADIENT_AUTO_DROPPABLE_PREFERENCES
+        # "allow" permits rather than restricts, so losing it breaks no promise.
+        and not (key == "data_collection" and value == "allow")
+    }
+    # Together these two mean "these hosts and no others", the same limit as ``only``.
+    if preferences.get("order") and preferences.get("allow_fallbacks") is False:
+        refused |= {"order", "allow_fallbacks"}
+    if refused:
+        names = ", ".join(f"providers.openrouter.{key}" for key in sorted(refused))
+        raise ProviderError(
+            None,
+            f"Radient's auto route cannot honour {names}. The request was not sent, "
+            "because it would have ignored what you set. Choose a named model instead "
+            "of auto with /model, or clear it in /settings under OpenRouter.",
+            kind="request",
+            retryable=False,
+            request_sent=False,
+        )
+    return {}
+
+
 def _can_replay_radient_vertex_extra_content(model: ModelSpec, item: Mapping[str, Any]) -> bool:
     """Whether ``item`` may re-attach Vertex Gemini ``extra_content`` on ``model``."""
     if model.provider not in _RADIENT_REPLAY_PROVIDERS:
@@ -4937,7 +4991,13 @@ class OpenAICompatClient:
         # Together AI does not honour OpenRouter's `provider` routing preferences
         # (Radient together.go: forwarding them names OpenRouter hosts to a
         # single-host vendor).
-        user_prefs = {} if is_together else (self._openrouter_provider_preferences or {})
+        user_prefs = (
+            {}
+            if is_together
+            else _provider_preferences_for(
+                request.model, self._openrouter_provider_preferences or {}
+            )
+        )
         provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
         user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
         user_has_fallbacks = "allow_fallbacks" in user_prefs
@@ -10919,7 +10979,8 @@ def client_for_spec(
     (``providers.anthropic.subagent_cache_ttl_1h_min_context_tokens``).
     ``openrouter_provider_preferences`` is the resolved ``providers.openrouter``
     routing block (see ``model.configure._openrouter_provider_preferences``);
-    it only reaches clients serving an OpenRouter-routed spec. Like
+    it only reaches clients serving an OpenRouter-routed spec, and Radient's
+    ``auto`` route never puts it on the wire (``_provider_preferences_for``). Like
     ``openai_api`` both are per-provider settings resolved by the caller
     (``SessionStreamFn._client_for``) so this function stays settings-free.
     """
@@ -11018,9 +11079,11 @@ def client_for_spec(
         from local_operator.providers.oauth.kimi import kimi_common_headers
 
         extra_headers = kimi_common_headers()
-    # Radient fronts OpenRouter, so the same routing object applies to both;
-    # every other compat provider gets None and its body never grows a
-    # `provider` key it would not understand.
+    # Radient fronts OpenRouter, so its named models take the same routing object.
+    # Its `auto` route takes none, but still gets the preferences here: the body
+    # build needs them to refuse a limit it cannot honour. Every other compat
+    # provider gets None and its body never grows a `provider` key it would not
+    # understand.
     routed_preferences = (
         openrouter_provider_preferences
         if spec.provider in ("openrouter", "radient", "radient-key")

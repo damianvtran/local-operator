@@ -118,13 +118,12 @@ _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
 _TERMINAL_HUD_STATES: frozenset[str] = frozenset({"done", "delegated", "error"})
 
 #: Explicit allowlist of operational native app-launch/focus error codes and
-#: System-1 reflex eligibility deferrals (``unsafe_utterance_token``,
-#: ``low_confidence``, ``system2_active``) on a policy-allowed app that may
-#: fall through to System 2 desktop control (Dock / Spotlight / Finder). Every
-#: other error code — including all policy, security, permission, guardrail,
-#: approval, secure-input, hard-deny, lease-integrity, invalid-target, and any
-#: unrecognized refusal code — fails closed with ``wire.computer.blocked`` and
-#: MUST NEVER fall through to System 2.
+#: System-1 reflex eligibility deferrals (``low_confidence``, ``system2_active``)
+#: on a policy-allowed app that may fall through to System 2 desktop control
+#: (Dock / Spotlight / Finder). Every other error code — including all policy,
+#: security, permission, guardrail, approval, secure-input, hard-deny,
+#: lease-integrity, invalid-target, and any unrecognized refusal code — fails
+#: closed with ``wire.computer.blocked`` and MUST NEVER fall through to System 2.
 _APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS: frozenset[str] = frozenset(
     {
         "action_failed",
@@ -136,7 +135,6 @@ _APP_REQUEST_OPERATIONAL_FALLTHROUGH_ERRORS: frozenset[str] = frozenset(
         "timeout",
         "host_unavailable",
         "desktop_busy",
-        "unsafe_utterance_token",
         "low_confidence",
         "system2_active",
     }
@@ -232,9 +230,13 @@ _COMPUTER_BASE_PREAMBLE = (
     'user steer), and wait with `op="worker_status", wait_s=15` instead of tight polling loops. '
     "Pass `return_screenshot=True` on `act`/`batch` for 1-turn-per-step visual "
     "loops without extra `observe` turns. Honor explicit background or read-only requests.\n"
-    "- When the user asks to accept an ordinary app's Terms of Service / EULA / onboarding "
-    "dialog, execute it directly; only OS-level security/TCC/Keychain/FileVault/password-vault "
-    "surfaces are blocked.\n"
+    "- Ordinary user-requested desktop actions — including email, messaging, replying, "
+    "Slack, WhatsApp, iMessage, LinkedIn, X/Twitter, social posting, and accepting "
+    "ordinary in-app prompts, Terms of Service, EULAs, or onboarding dialogs — are "
+    "allowed and should be executed directly when the user asks; only OS-level "
+    "security/TCC/Keychain/FileVault/password-vault surfaces, `AXSecureTextField`/"
+    "Secure Input, Local Operator Computer's own controls, and user-blocked apps "
+    "are denied.\n"
     "- Check the `[Computer Dual-Process Ledger]` note before acting: if System 1 "
     "already opened/scrolled/focused or started a worker on this turn, steer or "
     "continue from it rather than repeating the action.\n"
@@ -1635,16 +1637,6 @@ class ComputerSession(Session):
                 if controller is not None
                 else ComputerPolicyStore(self._config_dir)
             )
-            vet_fn = None
-            if decision.action_kind == "click_ax":
-                # Always resolve real System1VisualAdapter.vet_action via the lazy
-                # worker controller; if unavailable, evaluate_reflex_safety fails closed.
-                try:
-                    vet_controller = self._ensure_computer_worker()
-                    adapter = vet_controller.system1_adapter
-                    vet_fn = adapter.vet_action
-                except Exception:  # noqa: BLE001 — fail closed inside safety gate
-                    vet_fn = None
 
             async with self._action_gate:
                 verdict = await evaluate_reflex_safety(
@@ -1656,7 +1648,6 @@ class ComputerSession(Session):
                     pending_card=self.pending_gate is not None,
                     system2_computer_active=self._system2_computer_active,
                     policy_store=policy_store,
-                    vet_action_fn=vet_fn,
                 )
                 if not verdict.allowed:
                     ledger.record(
@@ -1702,7 +1693,7 @@ class ComputerSession(Session):
                         )
                     return
 
-                # Announce acting state before executing the vetted reversible OS call.
+                # Announce acting state before executing the policy-vetted OS call.
                 if generation == self._computer_turn_generation:
                     self.emit_hud_display(
                         text=decision.hud_text,
@@ -1891,11 +1882,8 @@ class ComputerSession(Session):
                 confidence=1,
                 needs_system2=False,
             )
-            # ``parse_app_request`` already guaranteed a whole-utterance single-app
-            # navigation request and ``installed_app_ids`` resolved a real bundle,
-            # so skip English utterance-token heuristics (which falsely collide
-            # with benign app names like Email / Reset) while keeping every real
-            # policy, hard-deny, secure-input, approval, and permission check active.
+            # Enforce every real policy, hard-deny, secure-input, approval, and
+            # generation check directly on the resolved app bundle.
             verdict = await evaluate_reflex_safety(
                 decision,
                 utterance=ledger.utterance,
@@ -1905,7 +1893,6 @@ class ComputerSession(Session):
                 pending_card=self.pending_gate is not None,
                 system2_computer_active=self._system2_computer_active,
                 policy_store=controller.policy_store,
-                check_utterance_tokens=False,
             )
             if not verdict.allowed:
                 return verdict.reason.partition(":")[0]

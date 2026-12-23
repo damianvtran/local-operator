@@ -869,7 +869,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: shared credential is never written to disk: tests/unit/vault_agent/test_auto.py:743
 #: lists `ready / "vault"`; tests/unit/vault_agent/test_clickfree_homes.py:104 walks the
 #: two made-up homes and :107 lists one home's `vault`. None scans product code.
-_UNSEEN_WALKS = 507
+#: 507 -> 509 with #5710 (2026-12-23): tests/unit/server/test_desktop_vault_onboarding.py:903
+#: and tests/unit/vault_agent/test_auto.py:1136 list one made-up home's `vault` folder, under
+#: `tmp_path`, to check what a failed setup leaves there. Neither scans product code.
+_UNSEEN_WALKS = 509
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

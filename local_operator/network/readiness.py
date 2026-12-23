@@ -110,20 +110,10 @@ CAPABILITY_SERVE_DAEMON = "serve_daemon"
 #: operator met that refusal on lop-remote-node-2 with ``ready`` reporting the
 #: peer fine: the report names the owner's decision before anyone hits it.
 CAPABILITY_MODEL_SWITCH = "model_switch"
-#: (k) THIS device's GitHub lend is served from a gh CLI login (lend honesty,
-#: 2026-11-19). The gh arm is the account's full user token; the only thing
-#: holding a borrower to the designated repositories is the git-side fence. The
-#: operator kept that login on purpose (node2), so this is a WARN that states the
-#: exposure, never a refusal and never a gate.
-CAPABILITY_GITHUB_BROAD_TOKEN = "github_broad_token"
-
-#: The gh arm's spelling, mirrored from ``credentials.github.SOURCE_GH`` so the
-#: renderer needs no import of the credentials module at module load; a unit test
-#: pins the two together.
-GITHUB_SOURCE_GH = "gh"
-
-#: The one sentence both surfaces print (``ready`` row detail, credentials ledger).
-GITHUB_BROAD_TOKEN_NOTE = "a broad user token (gh CLI login) sits behind a git-only repo fence"
+#: (k) what THIS device lends or borrows for GitHub: the kind of credential and
+#: when it expires. A warn when the lend is refused or its token is about to end;
+#: never a gate, because the rest of the peer works without it.
+CAPABILITY_GITHUB_LEND = "github_lend"
 #: (k) the operator's custom instructions: did this peer keep its own copy over
 #: another device's (``definitions._apply_operator_instructions_locked``)? Added
 #: 2026-11-11 (PR #3829 review round 1, R1-2): that refusal used to show only in
@@ -210,7 +200,7 @@ NON_GATING_EQUIPMENT: frozenset[str] = frozenset(
         CAPABILITY_SERVE_DAEMON,
         # A gh-served GitHub lend is the operator's deliberate choice; the row
         # names the broad token, it never fails onboarding.
-        CAPABILITY_GITHUB_BROAD_TOKEN,
+        CAPABILITY_GITHUB_LEND,
         # Turns on the borrowed model still run; only switching is refused, and
         # widening the share is the owner's access decision, never a gate here.
         CAPABILITY_MODEL_SWITCH,
@@ -446,6 +436,50 @@ def operator_fact() -> dict[str, Any]:
     }
 
 
+def probe_signer(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
+    """:func:`_can_sign_here`'s answer, RAISING when the question could not be answered.
+
+    "No" and "could not look" are the same to a caller about to sign, and opposite to one
+    deciding whether this host is the operator's or a node (``mirror_authority``): a
+    locked keychain or a missing key agent must not turn the operator's own device into a
+    node. ``False`` here means the backend itself said this host has no such key.
+    """
+    from local_operator.operator.keychain import SECURE_ENCLAVE, choose_backend
+    from local_operator.operator.trust import load_anchor
+    from local_operator.paths import config_dir
+
+    loaded = load_anchor()
+    anchor = loaded.anchor if loaded.usable else None
+    backend_name = anchor.backend if anchor else "auto"
+    if expected_key_id is None and anchor is not None:
+        expected_key_id = str(anchor.key_id or "")
+    if backend_name == SECURE_ENCLAVE and sys.platform != "darwin":
+        # A key in a Mac's Secure Enclave cannot be on this host, and asking for it here
+        # fails like a broken install. That is an answer, not an unknown: without this
+        # every Linux node under a Mac's anchor would stop following it.
+        return False
+    backend: Any = choose_backend(backend_name, config_root=config_root or config_dir())
+    signer: Any = backend.load()
+    if signer is None:
+        key_file = getattr(backend, "path", None)
+        if key_file is not None and os.path.lexists(key_file):
+            # The file backend also answers ``None`` for a key it may not read.
+            raise PermissionError("the operator key file is there but could not be read")
+        return False
+    try:
+        held = str(getattr(getattr(signer, "handle", None), "key_id", "") or "")
+    finally:
+        try:
+            signer.close()
+        except Exception:  # noqa: BLE001 — closing a probe is best-effort
+            pass
+    if expected_key_id is None:
+        return True
+    # An empty expectation (an anchor without a key id) matches nothing: fail
+    # closed rather than let any key stand in for an unnamed one.
+    return bool(expected_key_id) and held == expected_key_id
+
+
 def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
     """Whether THIS host holds the ANCHOR's private half, probed without prompting.
 
@@ -466,30 +500,7 @@ def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | No
     any loadable key answers (the pre-anchor "has a key at all" reading).
     """
     try:
-        from local_operator.operator.keychain import choose_backend
-        from local_operator.operator.trust import load_anchor
-        from local_operator.paths import config_dir
-
-        loaded = load_anchor()
-        anchor = loaded.anchor if loaded.usable else None
-        backend_name = anchor.backend if anchor else "auto"
-        if expected_key_id is None and anchor is not None:
-            expected_key_id = str(anchor.key_id or "")
-        signer: Any = choose_backend(backend_name, config_root=config_root or config_dir()).load()
-        if signer is None:
-            return False
-        try:
-            held = str(getattr(getattr(signer, "handle", None), "key_id", "") or "")
-        finally:
-            try:
-                signer.close()
-            except Exception:  # noqa: BLE001 — closing a probe is best-effort
-                pass
-        if expected_key_id is None:
-            return True
-        # An empty expectation (an anchor without a key id) matches nothing: fail
-        # closed rather than let any key stand in for an unnamed one.
-        return bool(expected_key_id) and held == expected_key_id
+        return probe_signer(expected_key_id, config_root=config_root)
     except Exception:  # noqa: BLE001 — see above: "cannot sign", not a crash
         return False
 
@@ -945,13 +956,17 @@ def github_fact(root: Path, home: Path | None = None) -> dict[str, Any]:
         "has_local": source
         in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH),
     }
-    if source in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH):
-        _designation_fact(fact, root, source, home)
+    if source in github_mod.LENDABLE_SOURCES:
+        _designation_fact(fact, root, source)
     if source == github_mod.SOURCE_APP:
         fact["permissions"] = dict(github_mod.GITHUB_PERMISSIONS)
         fact["origin"] = _secret_mesh_origin(root, github_mod.APP_SECRET_NAME)
     elif source == github_mod.SOURCE_TOKEN:
         fact["origin"] = _secret_mesh_origin(root, github_mod.TOKEN_SECRET_NAME)
+        # When it expires, as GitHub said at the last check: a date, not a secret.
+        expires = github_mod.token_check(root).get("expires", "")
+        if expires:
+            fact["expires"] = expires
     held = _github_held_fact(root)
     if held:
         fact["held"] = held
@@ -996,9 +1011,7 @@ def _github_held_fact(root: Path) -> dict[str, Any] | None:
 READINESS_REPOSITORY_SAMPLE = 50
 
 
-def _designation_fact(
-    fact: dict[str, Any], root: Path, source: str, home: Path | None = None
-) -> None:
+def _designation_fact(fact: dict[str, Any], root: Path, source: str) -> None:
     """The effective GitHub designation, from the owner's CACHE only.
 
     ``allow_fetch=False``: readiness never calls GitHub. ``repositories_origin``
@@ -1011,7 +1024,7 @@ def _designation_fact(
     from local_operator.network.credentials import github as github_mod
 
     try:
-        designated = github_mod.designation(root, source=source, allow_fetch=False, home=home)
+        designated = github_mod.designation(root, source=source, allow_fetch=False)
     except Exception:  # noqa: BLE001 — an unreadable list is "not stated"
         fact["repositories"] = None
         return
@@ -1778,10 +1791,9 @@ def shareable_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:
                 f"  {row.get('provider')}  {row.get('label') or row.get('kind')}  "
                 f"login held — share: {row.get('remedy') or ''}"
             )
-            if row.get("source") == GITHUB_SOURCE_GH:
-                # The same caution the ``ready`` row gives (lend honesty,
-                # 2026-11-19), at the place a share is decided.
-                lines.append(f"      {GITHUB_BROAD_TOKEN_NOTE}")
+            # Why it would not be lent, or when its token expires (``lend_lines``),
+            # at the place a share is decided.
+            lines.extend(f"      {note}" for note in row.get("lend_notes") or [])
             # ONE CAUTION LINE, RADIENT ONLY (design review round 1, D1): the org
             # login is the family's person-scoped account — it can publish and
             # delete teams and agents — and its row was otherwise word-for-word the
@@ -3682,45 +3694,123 @@ def local_serve_daemon_rows(root: Path, *, device_id: str = "") -> list[dict[str
     ]
 
 
-def local_github_source_rows(
-    root: Path, *, device_id: str = "", home: Path | None = None
-) -> list[dict[str, Any]]:
-    """A WARN row when THIS device's GitHub ladder resolves to the gh arm, else nothing.
+def local_github_source_rows(root: Path, *, device_id: str = "") -> list[dict[str, Any]]:
+    """What THIS device lends or borrows for GitHub, one row per share it is part of.
 
-    Lend honesty (2026-11-19): the App and token arms are scoped credentials, but
-    the gh arm serves the account's full user token, and the only boundary a
-    borrower meets is the git-side designated-repository fence. Non-gating
-    (``NON_GATING_EQUIPMENT``), so it reads ``warn`` and never changes the verdict.
-    Empty for every other answer — including an unreadable ladder — so a device
-    not served by gh keeps its report byte-for-byte. Names only; no token is read.
+    Empty for a device in no GitHub share, whatever logins it has: a ``gh`` login
+    nobody asked it to lend is not a finding. Non-gating, so a warn never changes
+    the verdict. Metadata and the last check only: no token is read, nothing dialled.
     """
-    from local_operator.network.credentials import github as github_mod
-
     try:
-        source = github_mod.resolve_source(root, home=home)
-    except Exception:  # noqa: BLE001 — a broken ladder read states nothing here
+        return _github_lend_rows(root, device_id=device_id)
+    except Exception:  # noqa: BLE001 — a broken ladder or placement read states nothing here
         return []
-    if source != github_mod.SOURCE_GH:
-        return []
-    return [
-        _capability_row(
-            device_id=device_id,
-            device_name=THIS_DEVICE_LABEL,
-            capability=CAPABILITY_GITHUB_BROAD_TOKEN,
-            ok=False,
-            code=CAPABILITY_GITHUB_BROAD_TOKEN,
-            detail=(
-                f"GitHub is served from the {github_mod.GH_SOURCE_LABEL}: "
-                f"{GITHUB_BROAD_TOKEN_NOTE}"
-            ),
-            remedies=(
-                "store a fine-grained token (GITHUB_TOKEN) or a GitHub App key to serve "
-                "a narrower credential instead",
-            ),
-            source=SOURCE_LOCAL,
-            observed={"source": source, "label": github_mod.GH_SOURCE_LABEL},
+
+
+def _label_with_expiry(label: str, expiry: str) -> str:
+    """``label`` and its expiry as one phrase; the joining punctuation is translated."""
+    if not expiry:
+        return label
+    return _github_text(_github_strings.label_with_expiry(label=label, expiry=expiry))
+
+
+def _github_lend_rows(root: Path, *, device_id: str) -> list[dict[str, Any]]:
+    from local_operator.network import store
+    from local_operator.network.credentials import github as github_mod
+    from local_operator.network.credentials import mcp_state
+    from local_operator.network.credentials.messages import github_refusal_sentence
+    from local_operator.network.credentials.placement import PlacementDocument
+    from local_operator.network.credentials.state import PlacementState
+
+    rows: list[dict[str, Any]] = []
+
+    def add(detail: str, *, ok: bool, step: str = "", observed: dict[str, Any]) -> None:
+        rows.append(
+            _capability_row(
+                device_id=device_id,
+                device_name=THIS_DEVICE_LABEL,
+                capability=CAPABILITY_GITHUB_LEND,
+                ok=ok,
+                code="" if ok else CAPABILITY_GITHUB_LEND,
+                detail=detail,
+                remedies=(step,) if step else (),
+                source=SOURCE_LOCAL,
+                observed=observed,
+            )
         )
-    ]
+
+    lending = False
+    for record in store.list_networks(root):
+        me = record.self_device_id
+        entry = PlacementDocument.load(record.network_id, root).entry(github_mod.GITHUB_KEY)
+        if entry is None:
+            continue
+        if entry.owner_device == me:
+            # One row however many networks share it: it is one credential.
+            lending = lending or any(holder.device != me for holder in entry.holders)
+            continue
+        if not entry.is_holder(me):
+            continue
+        owner = _safe_text(entry.owner_device_name or entry.owner_device, limit=120)
+        evidence = mcp_state.load(record.network_id, root).get(github_mod.GITHUB_KEY) or {}
+        code = str(evidence.get("code") or "")
+        if code in github_mod.NOT_LENDABLE_CODES:
+            # The last ask was refused; the sentence already ends in the step.
+            add(
+                github_refusal_sentence(code, owner),
+                ok=False,
+                observed={"refusal": code},
+            )
+            continue
+        source, expires = PlacementState.load(record.network_id, root).last_lent(
+            github_mod.GITHUB_KEY
+        )
+        if source:
+            words, attention = (
+                github_mod.expiry_words(expires)
+                if source == github_mod.SOURCE_TOKEN
+                else ("", False)
+            )
+            label = github_mod.lent_label(source)
+            add(
+                _github_text(
+                    _github_strings.ready_borrows(
+                        owner=owner, label=_label_with_expiry(label, words)
+                    )
+                ),
+                ok=not attention,
+                step=github_mod.replace_on_step(owner) if attention else "",
+                observed={"source": source, "expires": expires},
+            )
+    if not lending:
+        return rows
+    source = github_mod.resolve_source(root)
+    if source not in (*github_mod.LENDABLE_SOURCES, github_mod.SOURCE_GH):
+        return rows
+    observed = {"source": source, "label": github_mod.source_label(source, root)}
+    reason = github_mod.not_lent_reason(source, root)
+    words, attention = "", False
+    if source == github_mod.SOURCE_TOKEN:
+        observed["expires"] = github_mod.token_check(root).get("expires", "")
+        words, attention = github_mod.expiry_words(observed["expires"])
+    if reason:
+        detail = (
+            _github_text(_github_strings.reason_with_expiry(reason=reason, expiry=words))
+            if words
+            else reason
+        )
+    else:
+        detail = _github_text(
+            _github_strings.ready_lends(label=_label_with_expiry(observed["label"], words))
+        )
+    due = bool(reason) or attention
+    add(
+        detail,
+        ok=not due,
+        step=github_mod.limited_token_step(source) if due else "",
+        observed=observed,
+    )
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -4470,6 +4560,12 @@ def _github_push_clause(
                     "but this device holds no GitHub credential to lend: a push there "
                     f"would be refused until one is set up here — {github_mod.no_source_arms()}"
                 )
+            reason = github_mod.not_lent_reason(source_here, viewer.root if viewer else None)
+            if reason:
+                return (
+                    f"the share for github names this device as {peer_label}'s source, "
+                    f"but a push there would be refused. {reason}"
+                )
             covered = _github_scope_clause(local or {}, peer_label, "this device")
         else:
             covered = (
@@ -4511,7 +4607,8 @@ def _github_push_clause(
     return (
         f"{peer_label} holds no GitHub credential and no share of one, so a push "
         "there would be refused: `lop network credential share github --with "
-        f"{peer_label}` from the device that holds a GitHub login, or set one up there"
+        f"{peer_label}` from a device with a limited GitHub token or a GitHub App, or set "
+        "a GitHub credential up there"
     )
 
 
@@ -4974,11 +5071,10 @@ def _github_push_covered(
             # ladder is refused at ``no_source`` on every borrow, so a holder entry
             # alone is not a credential the peer can use.
             _, source_here = _viewer_github_source(viewer)
-            if source_here in (
-                github_mod.SOURCE_APP,
-                github_mod.SOURCE_TOKEN,
-                github_mod.SOURCE_GH,
-            ):
+            if source_here and source_here not in (SOURCE_UNKNOWN, github_mod.SOURCE_UNREADABLE):
+                # A gh login, or a token the last check turned down, funds nothing.
+                if github_mod.not_lent_reason(source_here, viewer.root):
+                    return False, "unfunded_here", owner
                 return True, "share_here", owner
             if not source_here:
                 return False, "unfunded_here", owner
@@ -4999,8 +5095,8 @@ def _github_share_remedy(viewer: Any, peer_label: str) -> str:
     _, source_here = _viewer_github_source(viewer)
     where = (
         "on this device"
-        if source_here in (github_mod.SOURCE_APP, github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH)
-        else "on a device signed in to GitHub"
+        if source_here in github_mod.LENDABLE_SOURCES
+        else "on a device with a limited GitHub token or a GitHub App"
     )
     return (
         f"{where}, run `lop network credential share github --with {peer_label}` so "
@@ -5225,8 +5321,8 @@ def tooling_row(
         if push_how == "unfunded_here":
             # The share already stands; what is missing is something for it to lend.
             remedies.append(
-                f"on this device, set up a GitHub credential to lend to {peer_label}: "
-                + github_mod.no_source_arms()
+                # The step for what is here now: a first token, or a replacement.
+                github_mod.limited_token_step(_viewer_github_source(viewer)[1])
             )
         elif push_how == "unreadable_here":
             remedies.append(

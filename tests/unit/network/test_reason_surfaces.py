@@ -133,6 +133,15 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "owner refusal token forwarded in the machine result, not rendered",
     ),
+    # Parsing a broker refusal, not rendering one. ``reason`` is kept only when it is one
+    # of this project's own tokens (``BROKER_ERROR_REASONS``, or the GitHub tag bound to
+    # the code) and is ``""`` otherwise, so no peer text passes. Consumers compare it to
+    # choose a sentence; the sentences never contain it. It is written out only as a
+    # code in the ``credential.*`` audit rows, which ``lop network log`` shows as JSON.
+    ("local_operator/network/credentials/types.py", "BrokerError.from_detail", "reason"): (
+        3,
+        "allowlist check on the wire token while parsing; compared, never put in a sentence",
+    ),
     # Exact executed-step discriminator for retaining signed intent; compared
     # internally, never rendered as a reason or substituted for signature proof.
     ("local_operator/network/approvals.py", "_sweep_namespace", "detail"): (
@@ -632,6 +641,20 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # sentence (``push_to_peer``) or the conflict the peer recorded for this exact
     # revision (``_instructions_to_send``) into its per-peer result, which the CLI
     # line above renders. Relayed, never composed from a token.
+    # Kept in the sender's own index to tell "still the same refusal" from a new one.
+    # What a person reads is ``row_conflict_notice``, which quotes a peer's sentence
+    # only through ``_describe_rows`` above.
+    ("local_operator/network/definitions.py", "note_refusals", "reason"): (
+        1,
+        "the peer's row-refusal sentence, stored to dedupe the one-time notice",
+    ),
+    # The hub subscription runner joined this scan only because it asks the mesh which
+    # rows a paired device keeps up to date. Both reads are the HUB's skip codes for an
+    # unattended push, saved on the item; no peer or relay writes them.
+    ("local_operator/hub_sync/runner.py", "HubSyncRunner._push_due", "reason"): (
+        2,
+        "hub push skip codes persisted on the item, not mesh reasons",
+    ),
     ("local_operator/network/definitions.py", "push_to_peer", "reason"): (
         2,
         "the peer's custom-instructions and subagent-tiers apply sentences, relayed "

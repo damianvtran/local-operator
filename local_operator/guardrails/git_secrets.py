@@ -1063,9 +1063,12 @@ def _run_git(
 ) -> bytes | None:
     """Run one stream-capped read-only git command.
 
-    Raises :class:`_Unscannable` when git cannot start or its settings cannot be
+    Raises :class:`_BusyGitRead` when the settings read timed out, and
+    :class:`_Unscannable` when git cannot start or its settings cannot be
     switched off, so a refused read is never mistaken for an empty diff.
-    Fail-open on other errors/timeouts.
+    Returns ``None`` on other errors and timeouts, marking a timeout in
+    ``timed_out``. Scan callers use :func:`_run_git_or_busy_hold`, which
+    retries a timed-out read once and then refuses with the busy hold.
 
     Uses ``-c core.quotePath=false -c diff.mnemonicPrefix=false -c
     diff.relative=false -c diff.noprefix=false`` so non-ASCII paths and diff
@@ -1121,7 +1124,7 @@ def _run_git(
         )
     except git_launcher.GitUnreadable as exc:
         if "timed out" in str(exc):
-            raise _Unscannable(
+            raise _BusyGitRead(
                 f"the git settings read for {cwd} timed out while the machine was busy "
                 "(busy hold); this is not a repository setting",
                 "Wait for the machine to be less busy, then re-issue the identical command "
@@ -1215,28 +1218,72 @@ class _Unscannable(Exception):
     """
 
 
+class _BusyGitRead(_Unscannable):
+    """A git read timed out while the machine was busy; a retry may succeed."""
+
+
+def _run_git_or_busy_hold(
+    args: Sequence[str],
+    *,
+    cwd: str,
+    git_dir: str | None = None,
+    work_tree: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = GIT_SUBPROCESS_TIMEOUT_S,
+    fail_on_truncation: bool = False,
+    failures: list[int] | None = None,
+    busy: str = "the changes to scan could not be read",
+) -> bytes | None:
+    """Run one scan-time git read, retrying a timed-out read once.
+
+    A read cut short by the timeout returns ``None``, the same result as a real
+    git error, so callers cannot tell a busy machine from a negative answer.
+    Treating a timeout as an error sent commit scans into whole-file fallbacks
+    that re-flagged unchanged lines, or skipped the scan silently. Retry once;
+    if the retry also times out, refuse with the transient ``(busy hold)``.
+    Real git errors still return ``None`` so existing error fallbacks run.
+    """
+    for attempt in range(2):
+        timed_out: list[bool] = []
+        try:
+            result = _run_git(
+                args,
+                cwd=cwd,
+                git_dir=git_dir,
+                work_tree=work_tree,
+                env=env,
+                timeout=timeout,
+                fail_on_truncation=fail_on_truncation,
+                failures=failures,
+                timed_out=timed_out,
+            )
+        except _BusyGitRead:
+            if attempt == 0:
+                continue
+            raise
+        if not timed_out:
+            return result
+    raise _Unscannable(
+        f"the git read for {cwd} timed out while the machine was busy " f"(busy hold); {busy}",
+        "Wait for the machine to be less busy, then re-issue the identical command "
+        "once; Guard checks it afresh. Nothing in the repository needs to change.",
+    )
+
+
 def _refuse_unnamed_bare(
     action: _GitAction, effective_cwd: str, env: Mapping[str, str] | None
 ) -> None:
     """Raise when git finds a repository here only because it is laid out as a bare one."""
 
     def found(*settings: str) -> bool:
-        timed_out: list[bool] = []
-        probe = _run_git(
+        probe = _run_git_or_busy_hold(
             [*settings, "rev-parse", "--git-dir"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
-            timed_out=timed_out,
+            busy="the repository layout could not be checked",
         )
-        if timed_out:
-            raise _Unscannable(
-                f"the git read for {effective_cwd} timed out while the machine was busy "
-                "(busy hold); the repository layout could not be checked",
-                "Wait for the machine to be less busy, then re-issue the identical command "
-                "once; Guard checks it afresh. Nothing in the repository needs to change.",
-            )
         return probe is not None
 
     if not found() and found("-c", "safe.bareRepository=all"):
@@ -1257,12 +1304,13 @@ def _refuse_missing_objects(
 
     This check does not download, so an object only the remote holds ends the read.
     """
-    if failures and _run_git(
+    if failures and _run_git_or_busy_hold(
         ["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
         cwd=effective_cwd,
         git_dir=action.git_dir,
         work_tree=action.work_tree,
         env=env,
+        busy="the clone configuration could not be read",
     ):
         read = "git diff HEAD" if action.op == "commit" else "git log -p HEAD --not --remotes"
         raise _Unscannable(
@@ -1402,7 +1450,7 @@ def _worktree_context_loader(
         if line_no <= 1:
             return ""
         if not top:
-            out = _run_git(
+            out = _run_git_or_busy_hold(
                 ["rev-parse", "--show-toplevel"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -1446,7 +1494,7 @@ def _object_context_loader(
         if line_no <= 1:
             return ""
         if rel_path not in cache:
-            raw = _run_git(
+            raw = _run_git_or_busy_hold(
                 ["show", object_spec(rel_path)],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2109,7 +2157,7 @@ def _expand_pathspec_targets(
             # falling back to a bounded walk when ``-f`` was passed.
             if not action.staged_by_earlier_add_force:
                 rel_dir = os.path.relpath(str(cand), base_dir)
-                listed = _run_git(
+                listed = _run_git_or_busy_hold(
                     ["ls-files", "--others", "--modified", "--exclude-standard", "--", rel_dir],
                     cwd=base_dir,
                     git_dir=action.git_dir,
@@ -2180,7 +2228,7 @@ def _read_remote_merge_parents(
     3. Full ``rev-list --max-count=1 <sha>^{commit} --not --remotes`` fallback
        with an extended timeout for older non-tip commits on non-default remotes.
     """
-    mh_out = _run_git(
+    mh_out = _run_git_or_busy_hold(
         ["rev-parse", "--git-path", "MERGE_HEAD"],
         cwd=effective_cwd,
         git_dir=action.git_dir,
@@ -2215,7 +2263,7 @@ def _read_remote_merge_parents(
         # reachability check: ``git rev-list <tree_sha> --not --remotes`` exits
         # 0 with empty stdout on non-commit objects, which would otherwise look
         # falsely remote-reachable.
-        commit_out = _run_git(
+        commit_out = _run_git_or_busy_hold(
             ["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
@@ -2232,7 +2280,7 @@ def _read_remote_merge_parents(
 
         # Tier 1: fast ancestor check against default remote HEAD.
         if (
-            _run_git(
+            _run_git_or_busy_hold(
                 ["merge-base", "--is-ancestor", commit_ref, "refs/remotes/origin/HEAD"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2248,7 +2296,7 @@ def _read_remote_merge_parents(
         # (loaded lazily at most once per call; fail closed on truncation).
         if not remote_tips_loaded:
             remote_tips_loaded = True
-            tips_out = _run_git(
+            tips_out = _run_git_or_busy_hold(
                 ["for-each-ref", "--format=%(objectname)", "refs/remotes/"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2272,7 +2320,7 @@ def _read_remote_merge_parents(
 
         # Tier 3: fallback graph walk for older non-tip commits on non-default
         # remote branches, with an extended timeout for large ref sets.
-        unpushed = _run_git(
+        unpushed = _run_git_or_busy_hold(
             ["rev-list", "--max-count=1", commit_ref, "--not", "--remotes"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
@@ -2301,7 +2349,7 @@ def _scan_staged_remote_merge(
     # Include ``T`` (typechange) so replacing a tracked symlink (e.g. ``.env``
     # or ``link.py``) with a regular file is never silently skipped.
     staged_vs_head = _parse_null_paths(
-        _run_git(
+        _run_git_or_busy_hold(
             ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=ACMRT", "-z"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
@@ -2317,7 +2365,7 @@ def _scan_staged_remote_merge(
     changed_sets: list[set[str]] = []
     for parent in remote_merge_parents:
         status_vs_p = _parse_null_name_status(
-            _run_git(
+            _run_git_or_busy_hold(
                 [
                     "diff",
                     "--cached",
@@ -2369,7 +2417,7 @@ def _scan_staged_remote_merge(
         # ``:(top,literal)`` keeps repo-root-relative paths from ``--name-only``
         # valid when ``effective_cwd`` is a subdirectory and disables globbing.
         pathspecs = [f":(top,literal){path}" for path in chunk]
-        head_diff = _run_git(
+        head_diff = _run_git_or_busy_hold(
             [
                 "diff",
                 "--cached",
@@ -2405,7 +2453,7 @@ def _scan_staged_remote_merge(
         for parent in remote_merge_parents:
             surviving_paths = list(dict.fromkeys(path for path, _, _ in suspicious))
             p_pathspecs = [f":(top,literal){path}" for path in surviving_paths]
-            p_diff = _run_git(
+            p_diff = _run_git_or_busy_hold(
                 [
                     "diff",
                     "--cached",
@@ -2437,7 +2485,7 @@ def _scan_staged_remote_merge(
                 # per-file so a big diff never drops secrets in smaller files.
                 p_added_keys = set()
                 for path in surviving_paths:
-                    single_diff = _run_git(
+                    single_diff = _run_git_or_busy_hold(
                         [
                             "diff",
                             "--cached",
@@ -2518,26 +2566,28 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         )
     failures: list[int] = []
     if not handled_remote_merge:
-        staged_names = _run_git(
+        staged_names = _run_git_or_busy_hold(
             ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
             failures=failures,
+            busy="the staged changes to scan could not be read",
         )
         if staged_names is None:
             _refuse_unnamed_bare(action, effective_cwd, env)
             _refuse_missing_objects(action, effective_cwd, env, failures)
-            # Not an initialized git repo yet (or git timed out): when preceded by
-            # ``git init`` or carrying same-command ``git add`` / commit pathspecs,
-            # walk the working tree directly; otherwise fail-open cleanly.
+            # Not an initialized git repo yet: when preceded by ``git init`` or
+            # carrying same-command ``git add`` / commit pathspecs, walk the
+            # working tree directly; otherwise fail-open cleanly. A timed-out
+            # read is refused above and never reaches this fallback.
             if not (action.preceded_by_init or has_same_cmd_targets):
                 return []
             return _scan_uninitialized_commit_action(action, effective_cwd)
         _scan_filenames(staged_names, findings)
         if len(findings) < MAX_FINDINGS_REPORTED:
-            staged_diff = _run_git(
+            staged_diff = _run_git_or_busy_hold(
                 ["diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2561,7 +2611,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         or action.staged_by_earlier_add_update
     ) and len(findings) < MAX_FINDINGS_REPORTED:
         # ``dirty``: edits inside a submodule are not part of this commit.
-        wt_names = _run_git(
+        wt_names = _run_git_or_busy_hold(
             ["diff", "--name-only", "--diff-filter=ACMRT", "--ignore-submodules=dirty"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
@@ -2572,7 +2622,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         if wt_names:
             _scan_filenames(wt_names, findings)
         if len(findings) < MAX_FINDINGS_REPORTED:
-            wt_diff = _run_git(
+            wt_diff = _run_git_or_busy_hold(
                 ["diff", "--unified=0", "--no-color", "--ignore-submodules=dirty"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2596,7 +2646,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
     ) < MAX_FINDINGS_REPORTED:
         scan_root = effective_cwd
         if action.staged_by_earlier_add_all and not action.work_tree:
-            top_out = _run_git(
+            top_out = _run_git_or_busy_hold(
                 ["rev-parse", "--show-toplevel"],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2610,7 +2660,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
         ls_args = ["ls-files", "--others"]
         if not action.staged_by_earlier_add_force:
             ls_args.append("--exclude-standard")
-        untracked = _run_git(
+        untracked = _run_git_or_busy_hold(
             ls_args,
             cwd=scan_root,
             git_dir=action.git_dir,
@@ -2662,7 +2712,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
             # commit; full-scanning them made an unrelated change fail on an old
             # line. Scan working-tree additions for those tracked paths and keep
             # the full scan for untracked paths.
-            tracked_out = _run_git(
+            tracked_out = _run_git_or_busy_hold(
                 ["ls-files", "-z", "--", *expanded],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,
@@ -2683,7 +2733,7 @@ def _scan_commit_action(action: _GitAction, env: Mapping[str, str] | None) -> li
                 if len(findings) >= MAX_FINDINGS_REPORTED:
                     break
             if diff_paths and len(findings) < MAX_FINDINGS_REPORTED:
-                wt_diff = _run_git(
+                wt_diff = _run_git_or_busy_hold(
                     [
                         "diff",
                         "HEAD",
@@ -2726,7 +2776,7 @@ def _collect_push_commits(action: _GitAction, env: Mapping[str, str] | None) -> 
     seen: set[str] = set()
 
     def _add_from(ref_args: Sequence[str]) -> bool:
-        out = _run_git(
+        out = _run_git_or_busy_hold(
             ["rev-list", f"--max-count={MAX_PUSH_COMMITS}", *ref_args, "--not", "--remotes"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
@@ -2782,7 +2832,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
     findings: list[SecretFinding] = []
     failures: list[int] = []
     # Check added/modified filenames across outgoing commits (catches binary keystores too).
-    names_out = _run_git(
+    names_out = _run_git_or_busy_hold(
         ["show", "--format=", "--name-only", "--diff-filter=ACMRT", *commits],
         cwd=effective_cwd,
         git_dir=action.git_dir,
@@ -2798,7 +2848,7 @@ def _scan_push_action(action: _GitAction, env: Mapping[str, str] | None) -> list
         # in the same push may have moved or closed the call containing the
         # added line, so the worktree/index cannot supply its context.
         for commit in commits:
-            diff_out = _run_git(
+            diff_out = _run_git_or_busy_hold(
                 ["show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", commit],
                 cwd=effective_cwd,
                 git_dir=action.git_dir,

@@ -1,0 +1,10 @@
+{
+  "wire.tool_rows.bridge.members.add.failed": "Не удалось добавить участника в разговор",
+  "wire.tool_rows.bridge.members.add.running": "Добавляет участника в разговор",
+  "wire.tool_rows.bridge.members.add.settled": "Добавил участника в разговор",
+  "wire.tool_rows.bridge.members.add.unchanged": "Уже участвует в разговоре",
+  "wire.tool_rows.bridge.members.remove.failed": "Не удалось удалить участника из разговора",
+  "wire.tool_rows.bridge.members.remove.running": "Удаляет участника из разговора",
+  "wire.tool_rows.bridge.members.remove.settled": "Удалил участника из разговора",
+  "wire.tool_rows.bridge.members.remove.unchanged": "Уже не участвует в разговоре"
+}

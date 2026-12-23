@@ -752,7 +752,7 @@ def test_held_is_in_the_closed_vocabulary_and_survives_a_load(tmp_path: Any) -> 
 def test_the_owner_states_the_personal_token_cap_on_the_grant(
     owner: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """The cap reaches the wire: a PAT/``gh`` grant's ``hold_until_ms`` honours it."""
+    """The cap reaches the wire: a token grant's ``hold_until_ms`` honours it."""
     (owner.root / "config.yml").write_text(
         yaml.safe_dump({"values": {"network": {"credentials": {"github_token_hold_s": 1800}}}}),
         encoding="utf-8",
@@ -760,6 +760,7 @@ def test_the_owner_states_the_personal_token_cap_on_the_grant(
     before = int(time.time() * 1000)
     grant = owner.broker._grant_from_owner_token(  # noqa: SLF001
         token="ghp_SYNTHETIC_cap",
+        expires=github_mod.EXPIRES_NEVER,
         key=github_mod.GITHUB_KEY,
         provider="",
         common={},
@@ -1048,3 +1049,19 @@ def test_a_busy_owner_bridges_the_parents_current_lease(
         ("child", "parent")
     ], rows
     assert rows[0]["cause"] == "busy", rows
+
+
+def test_a_token_that_expires_inside_the_hold_ends_it(owner: Any) -> None:  # noqa: F811
+    """The hold never outlives the date GitHub gave: past it the token cannot work."""
+    ends = int(time.time()) + 3600
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ends))
+    grant = owner.broker._grant_from_owner_token(  # noqa: SLF001
+        token="synthetic",
+        expires=github_mod._expires_from_header(stamp),  # noqa: SLF001
+        key=github_mod.GITHUB_KEY,
+        provider="",
+        common={},
+        repositories=["octo/synthetic"],
+    )
+    assert grant.hold_until_ms == ends * 1000
+    assert not github_mod.is_installation_grant(grant)

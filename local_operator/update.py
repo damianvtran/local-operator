@@ -3715,9 +3715,26 @@ def _generation_env(generation: Path) -> dict[str, str]:
     built with ``bin`` would have been one whose scripts every reader looked for
     in ``Scripts`` and found nothing — the silent half-layout this module's own
     ``_console_script_names`` comment calls the failure nobody reproduces.
+
+    ``UV_COMPILE_BYTECODE`` MAKES A GENERATION SHIP ITS BYTECODE. uv leaves it
+    out by default, so the first sessions on every new build each compiled the
+    whole import graph themselves, all at once, because a release is exactly
+    when the fleet restarts. Measured on a loaded host (n=3 each, medians): a
+    runtime that compiled its own imports took 20.9 s to bind and published at
+    315 MB, against 8.5 s and 258 MB for one that read a ``.pyc``. An explicit
+    value in the environment still wins. It costs about 130 MB of disk per build.
+
+    ``PYTHONPYCACHEPREFIX`` IS DROPPED, because uv's compiler honours it. The
+    desktop app sets it for everything it starts, so an update begun there would
+    write every ``.pyc`` into the app's shared cache and none into the build: no
+    gain for the build, and files that pruning the build never reclaims. A
+    runtime that itself runs under the prefix still reads that cache instead of
+    these files, and keeps the warm-up in :mod:`local_operator.bytecode`.
     """
+    inherited = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
     return {
-        **os.environ,
+        "UV_COMPILE_BYTECODE": "1",
+        **inherited,
         "UV_TOOL_DIR": str(generation / "tools"),
         "UV_TOOL_BIN_DIR": str(generation / _interpreter_dir()),
     }

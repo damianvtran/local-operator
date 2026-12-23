@@ -2809,3 +2809,174 @@ def test_nested_commands_reach_the_repository_on_windows(
     assert read(_then(elsewhere, shell.format("cd repo && git commit -m x")), work) == [
         ("commit", repo, False)
     ]
+
+
+def test_timed_out_staged_names_without_git_add_is_busy_hold_not_silent_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timed-out staged listing must never let a plain ``git commit`` pass unscanned."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(
+        'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n', encoding="utf-8"
+    )
+    _git(repo, "add", "leak.py")  # staged before the command; no `git add` in it
+
+    real = git_secrets_mod._run_git
+    timed_out_calls = 0
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        nonlocal timed_out_calls
+        if list(args) == ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"]:
+            timed_out_calls += 1
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git commit -m x", cwd=str(repo))
+
+    assert refused is not None, "a timed-out staged listing must not pass unscanned"
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert timed_out_calls == 2  # retried once before refusing
+
+
+@pytest.mark.parametrize(
+    "read_args",
+    [
+        ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
+        ["diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff"],
+        ["ls-files", "-z", "--"],
+        ["diff", "HEAD", "--unified=0", "--no-color", "--no-ext-diff", "--"],
+    ],
+    ids=["staged-names", "staged-diff", "tracked-ls-files", "commit-path-diff"],
+)
+def test_timed_out_commit_scan_read_retries_once_then_busy_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_args: list[str]
+) -> None:
+    """A slow scan read must not fall back to a whole-file scan or skip the change."""
+    repo = _init_repo(tmp_path / "repo")
+    fixture = repo / "fixture.py"
+    old_fixture = 'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n'
+    fixture.write_text(old_fixture, encoding="utf-8")
+    _git(repo, "add", "fixture.py")
+    _git(repo, "commit", "-q", "-m", "old fixture")
+    # Only a non-secret line changes; the old fixture line stays unchanged in history.
+    fixture.write_text(old_fixture + "new = 1\n", encoding="utf-8")
+
+    real = git_secrets_mod._run_git
+    timed_out_calls: list[list[str]] = []
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        if list(args[: len(read_args)]) == read_args:
+            timed_out_calls.append(list(args))
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git add fixture.py && git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert "fixture.py:" not in refused[0]  # no unchanged-line whole-file finding
+    assert len(timed_out_calls) == 2  # the read is retried once before refusing
+
+
+def test_timed_out_commit_all_read_is_busy_hold_not_silent_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``git commit -a`` with a timed-out worktree listing must refuse, not skip."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "app.py").write_text("safe = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "app.py").write_text(
+        'safe = 1\nwandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n',
+        encoding="utf-8",
+    )
+
+    real = git_secrets_mod._run_git
+
+    def slow(args: Any, **kwargs: Any) -> bytes | None:
+        if args and args[0] == "diff" and "--ignore-submodules=dirty" in args:
+            timed_out = kwargs.get("timed_out")
+            if timed_out is not None:
+                timed_out.append(True)
+            return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow)
+        refused = check_git_secret_leak("git commit -a -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "(busy hold)" in refused[0] and "timed out" in refused[0]
+    assert "app.py:" not in refused[0]
+
+
+def test_timed_out_commit_scan_read_retry_succeeds_and_scans_normally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One transient timeout is retried once and the real staged leak is reported."""
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "leak.py").write_text(
+        'header = 1\nwandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "leak.py")
+
+    real = git_secrets_mod._run_git
+    calls = 0
+
+    def slow_first(args: Any, **kwargs: Any) -> bytes | None:
+        nonlocal calls
+        if list(args) == ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"]:
+            calls += 1
+            if calls == 1:
+                timed_out = kwargs.get("timed_out")
+                if timed_out is not None:
+                    timed_out.append(True)
+                return None
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", slow_first)
+        refused = check_git_secret_leak("git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert calls == 2
+    assert "leak.py:2" in refused[0]
+
+
+def test_real_git_error_still_uses_whole_file_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real git error (not a timeout) keeps the whole-file fallback for tracked paths."""
+    repo = _init_repo(tmp_path / "repo")
+    fixture = repo / "fixture.py"
+    old_fixture = 'wandb_api_key = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"\n'
+    fixture.write_text(old_fixture, encoding="utf-8")
+    _git(repo, "add", "fixture.py")
+    _git(repo, "commit", "-q", "-m", "old fixture")
+    fixture.write_text(old_fixture + "new = 1\n", encoding="utf-8")
+
+    real = git_secrets_mod._run_git
+
+    def fail_head_diff(args: Any, **kwargs: Any) -> bytes | None:
+        if list(args[:2]) == ["diff", "HEAD"]:
+            return None  # a real git error, not a timeout
+        return real(args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(git_secrets_mod, "_run_git", fail_head_diff)
+        refused = check_git_secret_leak("git add fixture.py && git commit -m x", cwd=str(repo))
+
+    assert refused is not None
+    assert "fixture.py:1" in refused[0]
+    assert "busy hold" not in refused[0]
