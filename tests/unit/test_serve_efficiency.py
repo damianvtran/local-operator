@@ -914,6 +914,9 @@ def test_roster_and_transcript_index_caches_respect_byte_budgets(
     ti._reset_for_tests()
     monkeypatch.setattr(ti, "_RESIDENT_MAX_BYTES", 5000)
     monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", 5000)
+    # The bound that holds at once. What is in use may sit between the two budgets until
+    # it goes idle (test_transcript_index_store.py covers that release).
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", 5000)
     for sid in ("330000000001", "330000000002"):
         _write_basic_journal(tmp_path, sid, extra_rows=25)
         idx = ti.refresh_index(tmp_path, sid)
