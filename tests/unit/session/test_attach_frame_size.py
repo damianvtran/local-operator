@@ -86,6 +86,8 @@ from local_operator.session.frontend_state import (
     FrontendUsage,
     JobState,
     McpServerState,
+    PendingAskState,
+    PendingGateState,
     TodoItemState,
     TodoPhaseState,
     _bound_goal_record_in_place,
@@ -7654,3 +7656,301 @@ def test_the_live_refresh_keeps_adr_0009_routing_facts_off_the_attach_frame() ->
 
     # Only the routing facts moved: nothing the frame carries changed.
     assert store.mutate(attention={**raw, "origin": "phone", "needs_user": False}) is None
+
+
+# ---------------------------------------------------------------------------
+# One measurement decides the residual attach bounds (audit 2026-12-23)
+# ---------------------------------------------------------------------------
+#
+# ``sync_wire_payload`` used to re-serialise the whole ~1-MiB payload for every
+# conditional bound: the goal record, the model catalogue, the peer-cycle
+# whole-frame yield, the channels/usage/gates/asks yields. Each is a no-op
+# under the line, so an ordinary fitting frame paid up to seven full
+# ``json.dumps`` calls just to learn it fits. The tests below pin the
+# single-measurement fit path structurally and pin that the measurement that
+# gates the residual bounds happens AFTER the per-job pass (which can grow a
+# frame via the ellipsis expansion) rather than before it.
+
+
+#: One ask row, the shape the attach snapshot carries; it rides an ordinary
+#: frame and is the first residual field to give way when the frame is full.
+_SMALL_ASK = {
+    "ask_id": "a-0001",
+    "created_at": 1_700_000_000_000,
+    "expires_at": 1_700_003_600_000,
+    "timeout_s": 3600,
+    "urgent": False,
+    "status": "open",
+    "delivered": False,
+    "questions": [
+        {
+            "id": "q0",
+            "question": "what now?",
+            "options": [{"label": "yes", "description": "do it"}],
+            "multi": False,
+            "secret": False,
+            "persist": False,
+            "recommended": None,
+        }
+    ],
+}
+
+
+#: One plain approval gate, the shape the attach snapshot carries.
+_SMALL_GATE = {
+    "request_id": "gate-0001",
+    "kind": "approval",
+    "title": "bash",
+    "detail": "run it",
+    "question_index": 0,
+    "question_total": 1,
+}
+
+
+def _full_fitting_sync_state() -> FrontendSessionState:
+    """A compact snapshot with every conditionally-bounded field populated.
+
+    Deliberately has NO goal record: the goal bound is the one conditional
+    bound before the per-job pass and is measured separately when present.
+    Every other residual bound has its field here, so a fit path that still
+    re-measured per bound would be caught by the call count.
+    """
+    return FrontendSessionState(
+        session_id="s1",
+        epoch="e1",
+        conversation_title="full frame",
+        goal="ship it",
+        goal_status="active",
+        active_agent="coder",
+        active_team="lopdev",
+        selected_model=FrontendModelSpec(provider="openai", model_id="gpt-4o"),
+        effective_model=FrontendModelSpec(provider="anthropic", model_id="claude"),
+        last_usage=FrontendUsage(input_tokens=10, output_tokens=5),
+        usage_components=[
+            FrontendUsage.model_validate(_receipt(index).model_dump(mode="json"))
+            for index in range(3)
+        ],
+        live_events=[
+            {"type": "tool_execution_start", "tool_call_id": "call-1", "tool_name": "read"}
+        ],
+        jobs=[
+            JobState(
+                id="j1",
+                type="task",
+                label="child",
+                status="running",
+                prompt="do the thing",
+                result_text="done",
+                launch_message_id="subagent-launch:resumed-1",
+                launch_prompts={"subagent-launch:attempt-1": "go"},
+            )
+        ],
+        model_catalogue=[_catalogue_row(index) for index in range(3)],
+        peer_cycle_display=_busy_peer_cycle_display(output_text="sent"),
+        spend_channels=_busy_spend_channels(3),
+        pending_gates=[PendingGateState.model_validate(_SMALL_GATE)],
+        pending_gates_total=1,
+        asks=[PendingAskState.model_validate(_SMALL_ASK)],
+        asks_open=1,
+        todos=[TodoPhaseState(name="phase", items=[TodoItemState(text="t", status="pending")])],
+        mcp_servers=[McpServerState(name="srv", status="connected")],
+    )
+
+
+def _sync_measurements(
+    monkeypatch: pytest.MonkeyPatch, state: FrontendSessionState
+) -> tuple[dict[str, Any], list[int]]:
+    """``sync_wire_payload(state)`` with every ``_frame_line_bytes`` call recorded."""
+    import local_operator.session.frontend_state as frontend_state_module
+
+    sizes: list[int] = []
+    real = frontend_state_module._frame_line_bytes
+
+    def counting(payload: dict[str, Any]) -> int:
+        size = real(payload)
+        sizes.append(size)
+        return size
+
+    monkeypatch.setattr(frontend_state_module, "_frame_line_bytes", counting)
+    try:
+        payload = sync_wire_payload(FrontendStateStore(state).subscribe(lambda _update: None).sync)
+    finally:
+        monkeypatch.setattr(frontend_state_module, "_frame_line_bytes", real)
+    return payload, sizes
+
+
+def test_a_fitting_full_sync_frame_is_measured_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every residual bound on a fitting frame is decided by ONE measurement.
+
+    Before this, all seven conditional residual bounds serialised the whole
+    payload to discover it was already under the line. A representative
+    multi-field snapshot must now trigger exactly one ``_frame_line_bytes``
+    call, and that call's size is the one the socket gets.
+    """
+    import local_operator.session.frontend_state as frontend_state_module
+
+    payload, sizes = _sync_measurements(monkeypatch, _full_fitting_sync_state())
+    assert len(sizes) == 1, f"fit path measured the frame {len(sizes)} times: {sizes}"
+    assert sizes[0] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    assert _line_bytes({"op": "frontend_sync", "data": payload}) <= _MAX_LINE_BYTES
+
+    snapshot = payload["snapshot"]
+    # None of the conditional bounds fired: every field they would yield stays.
+    assert len(snapshot["model_catalogue"]) == 3
+    assert snapshot["model_catalogue_truncated"] is False
+    assert snapshot["asks_open"] == 1
+    assert len(snapshot["asks"]) == 1
+    assert snapshot["pending_gates_total"] == 1
+    assert snapshot["peer_cycle_display"] is not None
+    assert snapshot["spend_channels"] is not None
+    assert len(snapshot["usage_components"]) == 3
+
+
+def test_a_fitting_goal_record_costs_one_pre_job_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A goal record is the one pre-job conditional bound, so it costs a check.
+
+    The goal record can only be decided before the per-job pass (the ordering
+    the existing yield tests pin), so a frame that carries one is measured
+    once there and once after the pass. A goal-less session pays only the
+    post-pass measurement (the test above).
+    """
+    import local_operator.session.frontend_state as frontend_state_module
+
+    state = _full_fitting_sync_state().model_copy(
+        update={
+            "goal_history": [_goal_history_row(0)],
+            "goal_judge": {
+                "state": "continuing",
+                "run": 3,
+                "verdict": "continue",
+                "reason": "r" * 40,
+            },
+        }
+    )
+    payload, sizes = _sync_measurements(monkeypatch, state)
+    assert len(sizes) == 2, f"goal-carrying fit path measured {len(sizes)} times: {sizes}"
+    assert sizes[0] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    assert sizes[1] <= frontend_state_module._MODEL_CATALOGUE_LINE_LIMIT
+    snapshot = payload["snapshot"]
+    assert len(snapshot["goal_history"]) == 1
+    assert snapshot["goal_judge"] is not None
+    assert not snapshot.get("goal_history_truncated")
+
+
+def _growing_job_sync_state(*, grow: bool) -> FrontendSessionState:
+    """A goal-carrying frame whose per-job pass can only GROW it by clipping.
+
+    Every clip is 1 character past its wire cap, and ``value[:limit] + "\u2026"``
+    serialises the ellipsis as six wire bytes under the default
+    ``ensure_ascii`` — one more than the ASCII character it replaced. Eight
+    clipped launch prompts plus the three clipped job text fields grow the
+    frame by 55 bytes, while eliding the empty row facts removes 26: a net
+    growth through the per-job pass.
+    """
+    from local_operator.session.frontend_state import (
+        JOB_ERROR_WIRE_CHARS,
+        JOB_LAUNCH_PROMPT_WIRE_CHARS,
+        JOB_PROMPT_WIRE_CHARS,
+        JOB_RESULT_WIRE_CHARS,
+    )
+
+    bump = int(grow)
+    return FrontendSessionState(
+        session_id="s1",
+        epoch="e1",
+        cwd="/tmp",
+        goal_judge={
+            "state": "continuing",
+            "run": 1,
+            "verdict": "continue",
+            "reason": "r",
+        },
+        jobs=[
+            JobState(
+                id="j1",
+                type="task",
+                label="child",
+                status="running",
+                result_text="x" * (JOB_RESULT_WIRE_CHARS + bump),
+                prompt="p" * (JOB_PROMPT_WIRE_CHARS + bump),
+                error_text="e" * (JOB_ERROR_WIRE_CHARS + bump),
+                launch_message_id="subagent-launch:resumed-1",
+                launch_prompts={
+                    f"attempt-{index}": "q" * (JOB_LAUNCH_PROMPT_WIRE_CHARS + bump)
+                    for index in range(8)
+                },
+                requested_model_label="openai/gpt-4o",
+                cut_off_cause="max_steps",
+            )
+        ],
+        asks=[PendingAskState.model_validate(_SMALL_ASK)],
+        asks_open=1,
+    )
+
+
+def test_a_frame_that_fits_before_the_job_pass_is_re_measured_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-job pass can grow a frame, so the fit verdict must be post-jobs.
+
+    The control frame's caps are exactly met (nothing is clipped, the pass
+    only elides empties and shrinks); the growing frame is one character over
+    every cap. The line is set from the measured control size so the growing
+    frame FITS before the pass and is OVER after it. If the residual bounds
+    were skipped on the pre-pass measurement, ``asks`` would stay on a frame
+    the socket cannot carry; the post-pass measurement must yield it instead.
+    """
+    import local_operator.session.frontend_state as frontend_state_module
+
+    _, base_sizes = _sync_measurements(monkeypatch, _growing_job_sync_state(grow=False))
+    limit = base_sizes[0] + 20
+    monkeypatch.setattr(frontend_state_module, "_MODEL_CATALOGUE_LINE_LIMIT", limit)
+
+    control_payload, control_sizes = _sync_measurements(
+        monkeypatch, _growing_job_sync_state(grow=False)
+    )
+    assert control_sizes[0] <= limit
+    assert control_sizes[1] <= limit
+    assert control_payload["snapshot"]["asks"] is not None
+
+    grown_payload, grown_sizes = _sync_measurements(monkeypatch, _growing_job_sync_state(grow=True))
+    assert grown_sizes[0] <= limit < grown_sizes[1], (
+        "fixture no longer straddles the line around the per-job pass: "
+        f"pre-jobs {grown_sizes[0]}, post-jobs {grown_sizes[1]}, limit {limit}"
+    )
+    # The pre-jobs measurement fit, so the goal record (the only pre-job
+    # conditional bound) stayed; the post-jobs overflow ran the residual asks
+    # yield, which is what the old single pre-jobs check would have skipped.
+    assert grown_payload["snapshot"]["goal_judge"] is not None
+    assert grown_payload["snapshot"].get("asks") is None
+
+
+def test_frame_line_measurements_count_escaped_wire_bytes() -> None:
+    """Dropping ``.encode()`` from the length helpers must not undercount UTF-8.
+
+    ``json.dumps`` escapes non-ASCII to ``\\uXXXX`` under its default
+    ``ensure_ascii=True``, so the string's LENGTH is the byte count the socket
+    writes — the invariant the helpers rely on. A frame carrying multibyte
+    text is the falsifier: its character length is NOT its wire length.
+    """
+    from local_operator.session.frontend_state import _frame_line_bytes
+    from local_operator.session.runtime.server import (
+        _frame_line_bytes as runtime_line_bytes,
+    )
+
+    frame = {"op": "event", "data": {"text": "\u754c\u2026\u00e9"}}
+    encoded = json.dumps(frame).encode()
+    expected = len(encoded) + 1
+    assert len(json.dumps(frame)) < expected, "the fixture must be non-ASCII to falsify"
+
+    assert runtime_line_bytes(frame) == expected
+    assert runtime_line_bytes(frame, payload=encoded) == expected
+
+    payload = {"snapshot": {"conversation_title": "\u754c\u2026\u00e9"}}
+    assert _frame_line_bytes(payload) == (
+        len(json.dumps({"op": "result", "req": 9_999_999_999, "data": payload}).encode()) + 1
+    )
+    report = oversized_frame_report(frame, expected - 1)
+    assert report is not None and f"{expected:,} bytes" in report
