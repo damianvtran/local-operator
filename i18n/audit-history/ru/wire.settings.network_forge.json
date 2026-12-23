@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "wire.settings.network_forge",
+  "history_sha256": "35fe9e32b91547d728734a08fb0dc6f8929286c242460d61da7ebeddd034d367",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "wire.settings.network_forge",
+      "source_sha256": "04319358b02822b358f35840dbb5a727a78791f0f421e1b3c63339680cb69b27",
+      "context_sha256": "e2f5b989e14b609a5239c2391e5a0d61348817eb69f39a79ee5f7918e6758aab",
+      "target_sha256": "fb967f0d0efab58cf614c5a773fce75cd8eb892208023001e910be8905c42237",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 2d044d2b26, 5376993f9e, moved in 5c4c7f0349)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2 keys moved from wire.settings, byte-identical to the texts audited at 4a3c9ada07 (unmerged). Meaning, on-behalf-of direction, terms, config.yml and label width checked. No findings."
+    }
+  ]
+}
