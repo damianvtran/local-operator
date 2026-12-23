@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "network.move_tree",
+  "history_sha256": "73923c480fc0aa4296a93a4184ac13d5e5c3a7e229e98073052036dc4662b8f8",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "network.move_tree",
+      "source_sha256": "620cb83cffc1b4d443bc8f02ff276a1b90627b6721d460279ba6f5da3d79a5b8",
+      "context_sha256": "2bef3bbb9d9751d07fc8b3186b0840f261d34b4495463a31dd1a686a0e0601ee",
+      "target_sha256": "68b6d9ede5ae4696214f351174a463810b61c6c6c0dacb74c5213aeb3668ea6f",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or the original translation and wrote no value in this locale",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Independent audit of all 25 keys, PR #5715. No changes. NIT: 由此对话 in left_unproven reads awkwardly at first; meaning is right. 来源记录 keeps records apart from 会话记录."
+    }
+  ]
+}

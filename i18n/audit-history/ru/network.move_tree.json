@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "network.move_tree",
+  "history_sha256": "a87b1e6503d8d48166b4e78ec8cb30715de69f984913d313e99a35a5ed02532e",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "network.move_tree",
+      "source_sha256": "620cb83cffc1b4d443bc8f02ff276a1b90627b6721d460279ba6f5da3d79a5b8",
+      "context_sha256": "2bef3bbb9d9751d07fc8b3186b0840f261d34b4495463a31dd1a686a0e0601ee",
+      "target_sha256": "afccb7e5c10c00cf2b263075ffbf77a24184d343009c128262d3b2f14741cc4a",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or the original translation; wrote the corrections named in the note",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 3,
+        "unresolved_blocker_major": 0,
+        "minor": 3,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 25 keys, PR #5715. 3 MINOR fixed: \"на одного субагента\" (left_too_large, member_too_large); refused_recall_unsupported now names the device in use. The auditor wrote these fixes; no second reader."
+    }
+  ]
+}

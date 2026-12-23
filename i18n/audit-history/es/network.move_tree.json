@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "network.move_tree",
+  "history_sha256": "d1a8782291c22945f0eabdd43928f72c12d48a9685b0c9e57737fed8eff5a27a",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "network.move_tree",
+      "source_sha256": "620cb83cffc1b4d443bc8f02ff276a1b90627b6721d460279ba6f5da3d79a5b8",
+      "context_sha256": "2bef3bbb9d9751d07fc8b3186b0840f261d34b4495463a31dd1a686a0e0601ee",
+      "target_sha256": "637ae62b8e15cace55fcb14f18c19aa85de62ed3aca3155e494267ac78d7711c",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or the original translation and wrote no value in this locale",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 25 keys, PR #5715. No findings, no changes."
+    }
+  ]
+}
