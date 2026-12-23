@@ -4787,6 +4787,13 @@ class ServingSessionHandle(SessionHandle):
             newest = max(source[1] for source in sources.values())
             if newest < journal_order.SMALL_JOURNAL_BYTES:
                 return await resident_order()
+            if has_viewers is None:
+                # This host did not say whether anyone is watching: do not start
+                # a builder child on its behalf (a viewer that attaches later
+                # numbers its page from its own read).
+                for id_ in sources:
+                    pending.pop(id_, None)
+                return None
             await keeper.build_now()
             return await asyncio.to_thread(order.lookup, sources)
 

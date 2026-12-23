@@ -174,6 +174,22 @@ async def test_a_rewritten_journal_is_never_numbered_from_the_old_index(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_a_same_size_in_place_rewrite_is_not_numbered(tmp_path):
+    transcript = await _journal(tmp_path)
+    ti.refresh_index(tmp_path, SID)
+    order = journal_order.JournalOrder(tmp_path, SID)
+    assert order.lookup({}) is not None  # The cursor now sits at the published end.
+    content = transcript.path.read_bytes()
+    rewritten = content.replace(b"row 1", b"row X", 1)
+    assert len(rewritten) == len(content) and rewritten != content
+    transcript.path.write_bytes(rewritten)
+    st = transcript.path.stat()
+    os.utime(transcript.path, (st.st_atime, st.st_mtime + 10))
+    assert order.lookup({}) is None  # The same cursor's re-check refuses it.
+    assert journal_order.JournalOrder(tmp_path, SID).lookup({}) is None
+
+
+@pytest.mark.asyncio
 async def test_a_shrunken_journal_reconciles_instead_of_looping(tmp_path, monkeypatch):
     transcript = await _journal(tmp_path)
     ti.refresh_index(tmp_path, SID)
@@ -305,12 +321,125 @@ async def test_a_quiet_session_publishes_once_and_never_during_a_burst(tmp_path,
         await transcript.append_message(Message.user("one more"))
         await go_idle()
         assert len(runs) == 2
-        monkeypatch.setattr(journal_order, "LARGE_JOURNAL_BYTES", size)
-        await transcript.append_message(Message.user("a short tail on a large journal"))
-        await go_idle()
-        assert len(runs) == 2
     finally:
         keeper.close()
+
+
+def test_a_large_journal_with_a_tiny_tail_is_owed_publication(tmp_path, monkeypatch):
+    # The old 128 MB tail gate is gone: a one-row tail is published at any size.
+    large = 128 << 20
+    fake = SimpleNamespace(stat=lambda: SimpleNamespace(st_ino=7, st_size=large + 7))
+    monkeypatch.setattr(ti, "_journal_path", lambda root, sid: fake)
+    monkeypatch.setattr(
+        ti,
+        "_read_resume_head",
+        lambda root, sid: (
+            {"size": large, "mtime": 1.0, "inode": 7, "last_id": "row"},
+            ti.ScanState(rows=4, offset=large, window_offset=0, window_rows=0),
+            "generation",
+            1,
+        ),
+    )
+    assert journal_order.IndexKeeper(tmp_path, SID)._publication_owed() is True
+
+
+def test_builder_child_gets_a_curated_environment_and_owns_its_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-not-a-secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-not-a-secret")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+    env = journal_order._builder_env()
+    assert "OPENAI_API_KEY" not in env and "GITHUB_TOKEN" not in env
+    assert env.get("LANG") == "C.UTF-8"
+
+
+@pytest.mark.asyncio
+async def test_builder_spawn_passes_the_curated_env_and_detaches(tmp_path, monkeypatch):
+    from local_operator.procstate import is_windows
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-not-a-secret")
+    captured: dict[str, object] = {}
+
+    class FakeProcess:
+        returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        async def wait(self):
+            self.returncode = 0
+            return 0
+
+    async def fake_exec(*argv, **kwargs):
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(journal_order.asyncio, "create_subprocess_exec", fake_exec)
+    keeper = journal_order.IndexKeeper(tmp_path, SID)
+    try:
+        await keeper._run_child()
+    finally:
+        keeper.close()
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert "OPENAI_API_KEY" not in kwargs["env"]
+    if is_windows():
+        assert "creationflags" in kwargs
+    else:
+        assert kwargs["start_new_session"] is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_builder_child_is_terminated_and_reaped(tmp_path, monkeypatch):
+    class FakeProcess:
+        returncode = None
+
+        def __init__(self):
+            self.waiting = asyncio.Event()
+            self.terminated = False
+            self.reaped = False
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+
+        async def wait(self):
+            self.waiting.set()
+            if not self.terminated:
+                await asyncio.Event().wait()
+            self.reaped = True
+            return self.returncode
+
+    proc = FakeProcess()
+
+    async def fake_exec(*argv, **kwargs):
+        return proc
+
+    monkeypatch.setattr(journal_order.asyncio, "create_subprocess_exec", fake_exec)
+    keeper = journal_order.IndexKeeper(tmp_path, SID)
+    try:
+        task = asyncio.create_task(keeper._run_child())
+        await asyncio.wait_for(proc.waiting.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        keeper.close()
+    assert proc.terminated and proc.reaped
+
+
+@pytest.mark.asyncio
+async def test_no_viewer_answer_means_no_child_for_a_large_journal(tmp_path, monkeypatch):
+    transcript = await _journal(tmp_path)
+    monkeypatch.setattr(journal_order, "SMALL_JOURNAL_BYTES", 1)
+    built = _forbid_build(monkeypatch)
+    frames = []
+    unsubscribe = _handle(transcript).subscribe_events(frames.append)
+    try:
+        await transcript.append_message(Message.user("nobody said who is watching"))
+        await asyncio.sleep(0.1)
+    finally:
+        unsubscribe()
+    assert built == [] and frames == []
 
 
 def test_only_a_viewer_that_receives_order_events_counts():

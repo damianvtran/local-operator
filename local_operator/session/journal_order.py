@@ -49,20 +49,46 @@ Source = tuple[int, int, float]
 #: and a fraction of a second, less than starting an interpreter.
 SMALL_JOURNAL_BYTES = 4 << 20
 
-#: Journals up to this size publish whenever they go quiet with ANY unindexed row.
-#: One new message is enough to stop a reader using the published read model
-#: (``index_read_model._prefix_tail``), and its catch-up costs nearly the same for
-#: any tail, because the cost is the index and not the tail: 1.7-1.8 s of CPU at
-#: 40 MB and 3.6-3.8 s at 100 MB for tails of 1 and 4 MB, against 0.15 and 0.31 s
-#: when nothing is missing. An unattended session must not leave that to whoever
-#: opens it. A build at those sizes took 3.9-5.7 s of CPU and 230-286 MB.
-LARGE_JOURNAL_BYTES = 128 << 20
-#: Above it a build is a process of many hundred MB, so it waits for a tail this long.
-LARGE_JOURNAL_TAIL_BYTES = 16 << 20
+#: Every journal publishes whenever it goes quiet with ANY unindexed row, whatever
+#: its size. One new message is enough to stop a reader using the published read
+#: model (``index_read_model._prefix_tail``), and its catch-up costs nearly the
+#: same for any tail, because the cost is the index and not the tail: 1.7-1.8 s of
+#: CPU at 40 MB and 3.6-3.8 s at 100 MB for tails of 1 and 4 MB, against 0.15 and
+#: 0.31 s when nothing is missing. An unattended session must not leave that to
+#: whoever first opens it. A build at those sizes took 3.9-5.7 s of CPU and
+#: 230-286 MB; the one-builder lock and the 60 s idle period bound larger ones.
 #: Quiet this long counts as idle.
 _IDLE_S = 60.0
 #: After a build that failed or was skipped, wait this long before another.
 _RETRY_S = 60.0
+#: How long a terminated builder child is given to exit and be reaped.
+_REAP_TIMEOUT_S = 2.0
+
+#: What a local index build may see of this process's environment: locale, temp,
+#: Windows system directories and the same Python's import path. Provider keys,
+#: tokens and everything else are omitted rather than copied into the child.
+_BUILDER_ENV_KEYS = frozenset(
+    {
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+    }
+)
+
+
+def _builder_env() -> dict[str, str]:
+    """The child's complete environment, built from a closed allowlist."""
+    return {key: value for key, value in os.environ.items() if key in _BUILDER_ENV_KEYS}
+
 
 _FULL_INDEX_WANTED: set[tuple[str, str]] = set()
 
@@ -108,10 +134,11 @@ class JournalOrder:
     def __init__(self, root: str | Path, session_id: str) -> None:
         self._root = root
         self._session_id = session_id
-        #: ``(inode, generation, offset, rows)``: every line before ``offset`` is
-        #: counted, so a long run after the last publication is not re-read for
-        #: each new row.
-        self._cursor: tuple[int, str, int, int] | None = None
+        #: ``(inode, generation, offset, rows, size, mtime)``: every line before
+        #: ``offset`` is counted, so a long run after the last publication is not
+        #: re-read for each new row. The last two fields detect an in-place rewrite
+        #: between lookups, which keeps the inode and may keep the size.
+        self._cursor: tuple[int, str, int, int, int, float] | None = None
 
     def lookup(self, sources: Mapping[str, Source]) -> OrderAnswer | None:
         """Numbers for the ids in ``sources``; ``None`` without a usable index.
@@ -127,19 +154,36 @@ class JournalOrder:
         path = ti._journal_path(self._root, self._session_id)
         try:
             with path.open("rb") as handle:
-                inode = os.fstat(handle.fileno()).st_ino
+                first_stat = os.fstat(handle.fileno())
+                inode = first_stat.st_ino
                 cursor = self._cursor
+                if cursor is not None and cursor[:2] == (inode, generation):
+                    was_size, was_mtime = cursor[4], cursor[5]
+                    if first_stat.st_size < was_size or (
+                        first_stat.st_size == was_size and first_stat.st_mtime != was_mtime
+                    ):
+                        # Rewritten in place since the last lookup: the cached counts
+                        # no longer describe this prefix, so refuse and rebuild.
+                        self._cursor = None
+                        return None
                 if cursor is None or cursor[:2] != (inode, generation):
                     if (
                         not generation
                         or sig.get("inode") != inode
+                        or sig.get("size") != scan.offset
+                        or first_stat.st_size < scan.offset
+                        or (
+                            first_stat.st_size == scan.offset
+                            and first_stat.st_mtime != sig.get("mtime")
+                        )
                         or not ti._verify_tail(path, scan.offset, str(sig.get("last_id", "")))
                     ):
                         return None
                     covered = [id_ for id_, source in sources.items() if source[1] <= scan.offset]
                     start = _step_back(handle, scan.offset, scan.rows, covered)
-                    cursor = (inode, generation, *start)
-                _inode, _generation, offset, number = cursor
+                    cursor = (inode, generation, *start, first_stat.st_size, first_stat.st_mtime)
+                assert cursor is not None
+                _, _, offset, number, _, _ = cursor
                 # Rows still to be asked about lie beyond everything asked now, so
                 # the next lookup may start where the newest of these ends.
                 asked_end = max((source[1] for source in sources.values()), default=offset)
@@ -163,7 +207,7 @@ class JournalOrder:
         if st.st_size < offset:
             self._cursor = None
             return None
-        self._cursor = (inode, generation, *resume)
+        self._cursor = (inode, generation, *resume, st.st_size, st.st_mtime)
         return OrderAnswer(generation, (inode, st.st_size, st.st_mtime), rows)
 
 
@@ -203,12 +247,12 @@ class IndexKeeper:
     runs. CPython keeps that memory, so doing it here would leave the runtime at
     its peak for good; a child gives all of it back when it exits.
 
-    TWO OCCASIONS ONLY. The session goes quiet with rows the published index lacks
-    (see :data:`LARGE_JOURNAL_BYTES`); that happens once per quiet spell, and not at
-    all while a server has the session open, because the server publishes sooner.
-    Or a viewer needs a number and no published index describes the file
-    (:meth:`build_now`). Never during a run, and never on closing: a reader can
-    catch up, and a child must not outlive its runtime.
+    TWO OCCASIONS ONLY. The session goes quiet with any rows the published index
+    lacks; that happens once per quiet spell, and not at all while a server has the
+    session open, because the server publishes sooner. Or a viewer needs a number
+    and no published index describes the file (:meth:`build_now`). Never during a
+    run, and never on closing: a reader can catch up, and a child must not outlive
+    its runtime.
     """
 
     def __init__(self, root: str | Path, session_id: str) -> None:
@@ -249,8 +293,7 @@ class IndexKeeper:
         head = ti._read_resume_head(self._root, self._session_id)
         if head is None or head[0].get("inode") != st.st_ino:
             return True
-        tail = st.st_size - head[1].offset
-        return tail >= (LARGE_JOURNAL_TAIL_BYTES if st.st_size > LARGE_JOURNAL_BYTES else 1)
+        return st.st_size != head[1].offset
 
     async def build_now(self) -> None:
         """Publish an index for the file as it is, for a caller that waits on it.
@@ -271,6 +314,11 @@ class IndexKeeper:
             raise
 
     async def _run_child(self) -> None:
+        from local_operator.procstate import detached_popen_kwargs
+
+        # Curated environment and its own session: a local index build needs no
+        # provider credential, and a Ctrl-C or group kill aimed at the runtime
+        # must not reach a child that publishes atomically in the background.
         process = await asyncio.create_subprocess_exec(
             *python_argv("-m", "local_operator.session.index_builder"),
             str(self._root),
@@ -278,15 +326,21 @@ class IndexKeeper:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            env=_builder_env(),
+            **detached_popen_kwargs(),
         )
         try:
             code = await process.wait()
-        finally:
-            # Safe at any point: a publication is written beside the old one and
-            # moved into place, so a stopped build leaves the previous index.
+        except asyncio.CancelledError:
+            # A cancelled build is stopped and reaped here: a publication is
+            # written beside the old one and moved into place, so a stopped build
+            # leaves the previous index, and a slow child must not stay a zombie.
             if process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.terminate()
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(process.wait(), _REAP_TIMEOUT_S)
+            raise
         if code != 0:
             raise IndexBuildError(f"index builder exited {code}")
 
