@@ -57,10 +57,7 @@ from local_operator.guardrails.repository_reach import (
     is_git_dir,
     leaves_host,
 )
-from local_operator.guardrails.resolve import (
-    _MAX_PEEL_DEPTH,
-    _unquote,
-)
+from local_operator.guardrails.resolve import _MAX_PEEL_DEPTH, _unquote
 from local_operator.tools.search_guard import _peel, _words
 
 #: Built-in guardrail rule identifier surfaced in refusal messages and logs.
