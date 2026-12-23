@@ -561,17 +561,54 @@ class WorkScopeStore:
         ``TeamRegistry``, verified org provenance matches the saved source
         (neither moved nor degraded on corrupt baseline), and ``policy_gen``
         matches ``expected_policy_gen`` when supplied.
+
+        The arity is frozen: its callers unpack exactly these three values.
+        Anything that needs the verified source too uses :meth:`team_binding`.
         """
 
+        eligible, gen, name, _source = self._team_eligibility(
+            account_id, tenant_id, team_id, expected_policy_gen=expected_policy_gen
+        )
+        return eligible, gen, name
+
+    def team_binding(
+        self,
+        account_id: str,
+        tenant_id: str,
+        team_id: str,
+        *,
+        expected_policy_gen: int | None = None,
+    ) -> tuple[bool, int, str, str]:
+        """Sibling of :meth:`is_team_eligible` returning ``(eligible, gen, name, source)``.
+
+        ``source`` is the VERIFIED provenance (``TEAM_SOURCE_ORG`` only when the
+        signed owner record says this org owns the team), empty when ineligible.
+        Team-name attribution needs the source because a local-only team is never
+        eligible for a name. It shares one implementation with
+        :meth:`is_team_eligible` so the two can never disagree about eligibility.
+        """
+
+        return self._team_eligibility(
+            account_id, tenant_id, team_id, expected_policy_gen=expected_policy_gen
+        )
+
+    def _team_eligibility(
+        self,
+        account_id: str,
+        tenant_id: str,
+        team_id: str,
+        *,
+        expected_policy_gen: int | None = None,
+    ) -> tuple[bool, int, str, str]:
         if not account_id or not tenant_id or not team_id:
-            return False, 0, ""
+            return False, 0, "", ""
         pol = self.policy(account_id, tenant_id)
         if pol.paused:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
         if expected_policy_gen is not None and pol.policy_gen != expected_policy_gen:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
         if team_id not in pol.selected_team_ids:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
 
         saved_source: str | None = None
         conn = self._connect()
@@ -586,24 +623,24 @@ class WorkScopeStore:
         finally:
             conn.close()
         if saved_source not in TEAM_SOURCES:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
 
         live_by_id = {t.id: t for t in _local_teams(self._config_dir)}
         team = live_by_id.get(team_id)
         if team is None:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
         owners, unreadable_ids, damaged = _load_verified_team_org_owners(self._config_dir)
         if damaged or team_id in unreadable_ids:
-            return False, pol.policy_gen, ""
+            return False, pol.policy_gen, "", ""
         owner = owners.get(team_id)
         if saved_source == TEAM_SOURCE_ORG:
             if owner != tenant_id:
-                return False, pol.policy_gen, ""
+                return False, pol.policy_gen, "", ""
         else:
             # Local-only selection must not silently remain bound if an org claimed it.
             if owner is not None:
-                return False, pol.policy_gen, ""
-        return True, pol.policy_gen, (team.label or team.name)
+                return False, pol.policy_gen, "", ""
+        return True, pol.policy_gen, (team.label or team.name), saved_source
 
     def local_checker_config(self) -> LocalCheckerConfig:
         if not self.exists():
