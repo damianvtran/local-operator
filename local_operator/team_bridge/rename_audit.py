@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 RENAME_AUDIT_FILENAME = "conversation_renames.jsonl"
+MEMBER_AUDIT_FILENAME = "conversation_members.jsonl"
 
 
 class RenameAuditUnavailable(OSError):
@@ -76,7 +77,56 @@ def record(
         row["canonical_name"] = canonical_name
     if http_status is not None:
         row["http_status"] = http_status
-    path = rename_audit_path(config_dir)
+    _append(rename_audit_path(config_dir), row, what="rename")
+
+
+def member_audit_path(config_dir: Path | str) -> Path:
+    """``<config_dir>/team_bridge/conversation_members.jsonl``."""
+
+    return Path(config_dir) / "team_bridge" / MEMBER_AUDIT_FILENAME
+
+
+def record_member(
+    *,
+    config_dir: Path | str,
+    session_id: str,
+    op: str,
+    conversation_id: str | None,
+    account_id: str | None,
+    endpoint_id: str | None,
+    outcome: str,
+    reason: str = "",
+    authorized_by_entry_id: str = "",
+    http_status: int | None = None,
+) -> None:
+    """Append one room-membership row (``channel_member_add``/``_remove``).
+
+    Same discipline as :func:`record`, in its own file: add/remove also act AS
+    THE OWNER (the hub sees the owner's account, never the agent), so this is
+    the only record that an agent made the change and which operator row
+    allowed it. Only well-formed ids are recorded (the caller passes ``None``
+    for free model text). Raises :class:`RenameAuditUnavailable` on failure, so
+    an unrecordable membership change is never sent.
+    """
+
+    row: dict[str, Any] = {
+        "ts_ms": int(time.time() * 1000),
+        "op": op,
+        "acted_as": "owner",
+        "session_id": session_id,
+        "conversation_id": conversation_id,
+        "account_id": account_id,
+        "endpoint_id": endpoint_id,
+        "outcome": outcome,
+        "reason": reason or None,
+        "authorized_by_entry_id": authorized_by_entry_id or None,
+    }
+    if http_status is not None:
+        row["http_status"] = http_status
+    _append(member_audit_path(config_dir), row, what="membership change")
+
+
+def _append(path: Path, row: dict[str, Any], *, what: str) -> None:
     directory = path.parent
     try:
         # Tighten only a directory this writer creates: ``team_bridge`` is shared
@@ -97,9 +147,17 @@ def record(
             handle.write(line + "\n")
     except OSError as error:
         raise RenameAuditUnavailable(
-            "the rename could not be recorded in the local audit log, so nothing was "
+            f"the {what} could not be recorded in the local audit log, so nothing was "
             f"sent ({error.__class__.__name__})"
         ) from error
 
 
-__all__ = ["RENAME_AUDIT_FILENAME", "RenameAuditUnavailable", "rename_audit_path", "record"]
+__all__ = [
+    "MEMBER_AUDIT_FILENAME",
+    "RENAME_AUDIT_FILENAME",
+    "RenameAuditUnavailable",
+    "member_audit_path",
+    "record",
+    "record_member",
+    "rename_audit_path",
+]

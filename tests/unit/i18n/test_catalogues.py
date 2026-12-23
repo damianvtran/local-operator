@@ -233,6 +233,9 @@ def test_shipped_wire_namespaces_exist() -> None:
         "wire.tool_rows.bridge.skipped",
         # The private roster row has complete phrases and its own audit hash.
         "wire.tool_rows.bridge.roster",
+        # Room-membership rows (channel_member_add/_remove): complete phrases in
+        # their own child namespace, so the roster/bridge hashes do not move.
+        "wire.tool_rows.bridge.members",
         # The sessions tool's own operator-visible stop receipts (agent review
         # round 1 R2). Its own namespace, the `wire.host_speed` shape: the
         # receipts are new copy, and adding them to a namespace fr/hi/vi CARRY

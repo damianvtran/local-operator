@@ -35,7 +35,7 @@ share|revoke`` remain as adjustment surfaces, never prerequisites):
   host-local), so the v1 scope-surface caution is spent.
 * ``github-app`` — **yes when the adapter resolves a source** (§3): the
   candidate gate is the source ladder (``resolve_source``: the App secret, a
-  ``GITHUB_TOKEN``-class secret, or the ``gh`` login), and the ladder widens
+  ``GITHUB_TOKEN`` secret; a ``gh`` login is never lent), and the ladder decides
   which devices grow the row, not this default. The "one App covers every
   designated repository" concern is bounded by the repository allow-list and the
   helper's path check.
@@ -311,7 +311,7 @@ def shape_for_key(key: str, config: Path) -> tuple[str, str, str]:
     if github_mod.is_github_key(key):
         # github has no store row, so its shape is the key's own name. The
         # identity label stays empty on purpose: the row is served from whichever
-        # ladder arm resolves (§3.2) — an App, a token, or a gh login — and a
+        # ladder arm resolves (§3.2) — an App or a token — and a
         # label naming one of them would become display data that is wrong the
         # moment the device's sources change.
         return github_mod.GITHUB_KIND, github_mod.GITHUB_KEY, ""
@@ -390,11 +390,11 @@ def credential_here(key: str, config: Path) -> bool:
         finally:
             close_quietly(store)
     if github_mod.is_github_key(key):
-        # "Does this device hold it" for github is whether any ladder arm
-        # resolves (§3.2) — the App secret, a ``GITHUB_TOKEN``-class secret, or
-        # the gh CLI's own login — read read-only, the same guard as every
-        # other candidate (never constructs a store, never creates one). An
-        # UNREADABLE store is not a promise: ``source_present`` folds it to no
+        # "Does this device hold it" for github is whether it has something it
+        # may LEND (§3.2) — the App secret or a ``GITHUB_TOKEN`` secret, never a
+        # gh login — read read-only, the same guard as every other candidate
+        # (never constructs a store, never creates one). An UNREADABLE store is
+        # not a promise: ``source_present`` folds it to no
         # (M1 — a share must not claim what the serve path would refuse).
         return github_mod.source_present(config)
     if is_mcp_key(key):
@@ -553,6 +553,7 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
             }
         )
 
+    from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import sync as sync_mod
 
     marks_state = sync_mod.SyncState.load(network_id) if network_id else None
@@ -560,9 +561,12 @@ def enumerate_candidates(config: Path, *, network_id: str = "") -> list[dict[str
         key = credential_key_for_secret(name)
         if marks_state is not None and marks_state.mark_for(key) == sync_mod.MARK_LOCAL_ONLY:
             continue
+        if (
+            github_mod.is_token_secret_key(key)
+            and github_mod.token_check(config).get("result") == "not_limited"
+        ):
+            continue  # the copy would be refused (``sync.owner_copy``), so it is not offered
         rows.append({"key": key, "kind": "store-secret", "label": ""})
-
-    from local_operator.network.credentials import github as github_mod
 
     if github_mod.source_present(config):
         # A ladder arm resolves, so there is something to serve: the row has no

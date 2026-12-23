@@ -15,6 +15,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, StrictBool, model_validator
 
+from local_operator.async_http import tls_options
 from local_operator.config import ConfigManager
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.providers.auth_store import (
@@ -1467,7 +1468,9 @@ async def agent_statuses(body: RadientRequest, auth: DesktopAuth) -> dict[str, A
                 ) from error
         statuses[agent_id][key] = bool(content.strip())
 
-    async with httpx.AsyncClient(timeout=STATUS_BATCH_TIMEOUT, follow_redirects=False) as client:
+    async with httpx.AsyncClient(
+        timeout=STATUS_BATCH_TIMEOUT, follow_redirects=False, **tls_options()
+    ) as client:
         reads = [
             asyncio.create_task(read(client, agent_id, suffix, key))
             for agent_id in ids
@@ -1743,7 +1746,9 @@ async def radient(
         )
         hub = base_url()
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            async with httpx.AsyncClient(
+                timeout=30, follow_redirects=False, **tls_options()
+            ) as client:
                 async with client.stream(
                     method,
                     hub + path,

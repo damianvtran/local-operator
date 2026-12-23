@@ -5312,7 +5312,18 @@ def sync_wire_payload(
         # would ride is over the line. Before the per-job pass and therefore
         # before the catalogue's residual search, so the bytes it yields are
         # available to the fields below rather than spent twice.
-        _bound_goal_record_in_place(payload, snapshot)
+        #
+        # It is the ONLY conditional bound before the per-job pass, so only a
+        # frame that actually carries a goal record is measured here (the same
+        # presence check the helper makes). Ordinary sessions have no goal
+        # record and pay only the one measurement after the per-job pass.
+        has_goal_record = bool(snapshot.get("goal_history")) or isinstance(
+            snapshot.get("goal_judge"), dict
+        )
+        if has_goal_record and _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            # Already measured over the line: hand that verdict in so the
+            # helper does not serialise the same frame a second time.
+            _bound_goal_record_in_place(payload, snapshot, over_limit=True)
         jobs = snapshot.get("jobs")
         if isinstance(jobs, list):
             # Share one text budget across the roster so the frame does not grow
@@ -5341,26 +5352,40 @@ def sync_wire_payload(
             for job in jobs:
                 if isinstance(job, dict):
                     _elide_row_facts_in_place(job)
-        # LAST, after every other field has been bounded: this budget is what
-        # the socket line has LEFT, so it can only be measured once nothing
-        # else will shrink. See MODEL_CATALOGUE_FLOOR_ROWS for why the
-        # catalogue takes a residual budget where jobs take a fixed one.
-        _bound_model_catalogue_in_place(payload, snapshot)
-        _bound_peer_cycle_display_in_place(snapshot, payload=payload)
-        _yield_spend_channels_when_the_frame_has_no_room(payload, snapshot)
-        # The diagnostic receipt tail gives way BEFORE the ask list, never
-        # after it: the receipts are a capped newest-wins diagnostic copy whose
-        # authoritative totals live elsewhere, while an ask is the one thing on
-        # this frame the user must act on. The trim was appended after the ask
-        # yield when it was added (#3251) and that order dropped a ~1.5 KB ask
-        # to save bytes the receipt tail then gave up anyway: a busy owner's
-        # frame (315 jobs, a 257 KB display page, a 58 KB in-flight seed)
-        # shipped with `asks`/`asks_open` yielded beside the ask-kind
-        # `pending_gate` mirror, so the desktop drew the legacy dock for a
-        # remote ask instead of the Asks panel.
-        _bound_usage_diagnostics_in_place(payload, snapshot)
-        _yield_pending_gates_when_the_frame_has_no_room(snapshot, payload)
-        _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+        # ONE measurement decides whether ANY residual bound below can do
+        # anything. Each is a no-op while the frame is under the line, and each
+        # re-serialises the whole payload to discover that — up to seven full
+        # ``json.dumps`` calls of an up-to-1-MiB attach frame on the ordinary
+        # fit path. It must come AFTER the per-job pass, which is NOT guaranteed
+        # byte-non-increasing: clipping a string appends "\u2026" (six wire
+        # bytes under the default ``ensure_ascii``) and the launch-prompt
+        # placeholder can be longer than the tiny text it replaces. So a frame
+        # that fit before that pass can be over the line after it; only the
+        # post-pass frame is safe to decide the residual bounds on. Over the
+        # line, the full ordered sequence below still runs unchanged.
+        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            # LAST, after every other field has been bounded: this budget is
+            # what the socket line has LEFT, so it can only be measured once
+            # nothing else will shrink. See MODEL_CATALOGUE_FLOOR_ROWS for why
+            # the catalogue takes a residual budget where jobs take a fixed one.
+            # The verdict above is this helper's entry check: hand it in so the
+            # same over-limit frame is not serialised twice.
+            _bound_model_catalogue_in_place(payload, snapshot, over_limit=True)
+            _bound_peer_cycle_display_in_place(snapshot, payload=payload)
+            _yield_spend_channels_when_the_frame_has_no_room(payload, snapshot)
+            # The diagnostic receipt tail gives way BEFORE the ask list, never
+            # after it: the receipts are a capped newest-wins diagnostic copy
+            # whose authoritative totals live elsewhere, while an ask is the
+            # one thing on this frame the user must act on. The trim was
+            # appended after the ask yield when it was added (#3251) and that
+            # order dropped a ~1.5 KB ask to save bytes the receipt tail then
+            # gave up anyway: a busy owner's frame (315 jobs, a 257 KB display
+            # page, a 58 KB in-flight seed) shipped with `asks`/`asks_open`
+            # yielded beside the ask-kind `pending_gate` mirror, so the desktop
+            # drew the legacy dock for a remote ask instead of the Asks panel.
+            _bound_usage_diagnostics_in_place(payload, snapshot)
+            _yield_pending_gates_when_the_frame_has_no_room(snapshot, payload)
+            _yield_asks_when_the_frame_has_no_room(snapshot, payload)
         wire_sidecar = (
             sync.snapshot._live_inline_ui_provider
             if sync.snapshot._live_inline_ui_provider is not None
@@ -5613,7 +5638,12 @@ def _yield_asks_when_the_frame_has_no_room(
     snapshot.pop("asks_open", None)
 
 
-def _bound_model_catalogue_in_place(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
+def _bound_model_catalogue_in_place(
+    payload: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    over_limit: bool | None = None,
+) -> None:
     """Clip ``model_catalogue`` to whatever the frame has left, honestly.
 
     Measures the frame as it will actually be sent and spends the remainder on
@@ -5630,6 +5660,12 @@ def _bound_model_catalogue_in_place(payload: dict[str, Any], snapshot: dict[str,
     dropped. A silently short catalogue is the failure mode this closes, and a
     complete list that claims to be partial is the same lie inverted -- it
     sends the user hunting for a model that was never omitted.
+
+    ``over_limit`` lets ``sync_wire_payload`` hand in the post-job-pass
+    measurement it already took to decide whether to enter the residual
+    bounds at all, so this helper does not serialise the same over-limit
+    frame a second time before starting its binary search. Omitting it
+    measures here, for direct callers and tests.
     """
     rows = snapshot.get("model_catalogue")
     if not isinstance(rows, list) or not rows:
@@ -5641,7 +5677,9 @@ def _bound_model_catalogue_in_place(payload: dict[str, Any], snapshot: dict[str,
     # so any arithmetic that reconstructs the total from its parts is a second
     # model of the serializer that drifts from the real one. The size of the
     # thing being sent is the only quantity the socket cares about.
-    if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+    if over_limit is None:
+        over_limit = _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT
+    if not over_limit:
         return
     # Binary search for the longest prefix that fits. The runtime's order is the
     # picker's order, so a prefix keeps the most relevant rows rather than an
@@ -5689,8 +5727,13 @@ def _frame_line_bytes(payload: dict[str, Any]) -> int:
     boundary-parked fixture flipped sides; the overshoot was always reachable.
     The reply's ``req`` is a per-connection int sequence, so a 10-digit id
     bounds any attach that will outlive this reserve.
+
+    The ``len`` is a CHARACTER count, which is exactly the UTF-8 byte count
+    because the default ``json.dumps`` (``ensure_ascii=True``) escapes every
+    non-ASCII code point to an ASCII ``\\uXXXX`` sequence. Do not pass
+    ``ensure_ascii=False`` here without restoring ``.encode()``.
     """
-    return len(json.dumps({"op": "result", "req": 9_999_999_999, "data": payload}).encode()) + 1
+    return len(json.dumps({"op": "result", "req": 9_999_999_999, "data": payload})) + 1
 
 
 # A hot proof is optional display acceleration, not the original transcript.
@@ -5743,7 +5786,12 @@ def _bound_peer_cycle_display_in_place(
         fields.pop("peer_cycle_display", None)
 
 
-def _bound_goal_record_in_place(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
+def _bound_goal_record_in_place(
+    payload: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    over_limit: bool | None = None,
+) -> None:
     """Yield the goal record's PAYLOAD when the frame it would ride is over the line.
 
     ``goal_history`` is bounded at ENTRY by the record (a swept list of clipped
@@ -5785,12 +5833,19 @@ def _bound_goal_record_in_place(payload: dict[str, Any], snapshot: dict[str, Any
     yields even though the frame still would not fit. The alternative — yielding
     it after the catalogue has fitted itself — clips the catalogue to make room
     for a record that is then thrown away, which loses both.
+
+    ``over_limit`` lets ``sync_wire_payload`` hand in the verdict of the
+    measurement it already took to decide whether to call this at all — the
+    helper then does not serialise the same frame a second time. Omitting it
+    measures here, which is what direct callers and the tests do.
     """
     history = snapshot.get("goal_history")
     judge = snapshot.get("goal_judge")
     if not history and not isinstance(judge, dict):
         return
-    if _frame_line_bytes(payload) <= _MODEL_CATALOGUE_LINE_LIMIT:
+    if over_limit is None:
+        over_limit = _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT
+    if not over_limit:
         return
     if isinstance(history, list) and history:
         snapshot["goal_history"] = []
@@ -6661,7 +6716,10 @@ def oversized_frame_report(frame: dict[str, Any], cap_bytes: int) -> str | None:
     answer. Cheap: it serializes only when the frame is already known not to
     fit, so the common path pays one length check.
     """
-    encoded = len(json.dumps(frame).encode()) + 1  # the socket writes a "\n" too
+    # ``json.dumps``'s default ``ensure_ascii=True`` makes the serialized string
+    # pure ASCII, so its character count IS its UTF-8 byte count; no ``.encode``
+    # is allocated just to take the length. The +1 is the socket's "\n".
+    encoded = len(json.dumps(frame)) + 1
     if encoded <= cap_bytes:
         return None
     fields = largest_frame_fields(frame)

@@ -69,7 +69,18 @@ def basis(tool: Any, args: dict[str, Any], outcome: Any) -> Basis | None:
     """Require executor identity and typed facts from the final decision branch."""
     from local_operator.tools import builtin
 
-    if not outcome.blocked or outcome.destructive or args.get("background"):
+    if not outcome.blocked or args.get("background"):
+        return None
+    if outcome.destructive:
+        # A built-in dangerous-delete block has no independent caller shape to
+        # prove its premise mistaken (the blocked shell command IS destructive),
+        # so capture it with the correction basis: only an unambiguous direct
+        # member correction about this very block can make it reportable.
+        if outcome.rule and not outcome.report_basis and outcome.risk != "rule":
+            from local_operator.guardrails.check import DANGEROUS_DELETE_RULE
+
+            if outcome.rule == DANGEROUS_DELETE_RULE:
+                return "correction"
         return None
     if outcome.report_basis == "verb" and tool.name == "eval":
         from local_operator.tools.eval import execute_eval

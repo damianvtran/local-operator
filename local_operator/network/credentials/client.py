@@ -131,10 +131,16 @@ def _retire_code(verdict: str) -> str:
     return verdict
 
 
+#: ``github.CODE_TOKEN_UNVERIFIED``, spelled here to keep that import lazy.
+_UNVERIFIED = "github_token_unverified"
+
 #: Outcomes that are not an owner answer about permission either, so they neither
-#: serve nor drop a held grant: a local broker fault, a busy owner, a quota rest.
+#: serve nor drop a held grant: a local broker fault, a busy owner, a quota rest, and a
+#: GitHub token check that did not finish. That last one refuses the ask it answers; the
+#: leases GitHub already confirmed run to their own end and are not extended by it, and
+#: any other is dropped (:meth:`GrantCache.drop_unsourced`).
 _TRANSIENT_REFUSALS: frozenset[str] = frozenset(
-    {"internal", "rate_limited", "owner_busy", "quota_blocked", "unsupported"}
+    {"internal", "rate_limited", "owner_busy", "quota_blocked", "unsupported", _UNVERIFIED}
 )
 
 #: The report kinds that ask the owner for a forced refresh (``owner.py``'s
@@ -204,7 +210,11 @@ def _renewal_from_reply(reply: Any) -> tuple[Grant, Any] | None:
         grant = Grant.from_detail(raw)
     except Exception:  # noqa: BLE001 — a garbled renewal is no renewal
         return None
-    if not grant.access_token:
+    from local_operator.network.credentials.github import may_be_gh_login
+
+    if not grant.access_token or may_be_gh_login(grant):
+        # The second has no hold to extend, and a session that dropped it must not get it
+        # back from a relay that fetched it before the owner was updated.
         return None
     from local_operator.network.credentials.held_policy import Stamp
 
@@ -420,6 +430,18 @@ class GrantCache:
                 self._policy_fences.pop(pair, None)
                 self._reuse.pop(pair, None)
             return dropped
+
+    def drop_unsourced(self, key: str) -> None:
+        """Forget the grants for ``key`` whose owner did not say what it lent.
+
+        Every owner that checks its token names the source (``Grant.lent_source``), so
+        a grant without one came from an earlier version and may be a ``gh`` login.
+        """
+        with self._lock:
+            for pair in [p for p, g in self._grants.items() if p[0] == key and not g.lent_source]:
+                del self._grants[pair]
+                self._policy_fences.pop(pair, None)
+                self._reuse.pop(pair, None)
 
     def find_by_token(self, key: str, bearer: str) -> tuple[str, str] | None:
         """The ``(key, session_id)`` a bearer belongs to, for attributing a failure.
@@ -804,6 +826,8 @@ class MeshCredentialClient:
                 current = time.time() if now is None else now
                 elapsed_ms = int(max(0.0, current - stamp) * 1000.0)
                 ttl = max(0, owner_ms - elapsed_ms)
+        if status == "rate_limited" and row.get("reason") == _UNVERIFIED:
+            status = _UNVERIFIED
         return BrokerError(
             code=status,
             key=key,
@@ -841,10 +865,13 @@ class MeshCredentialClient:
         # A new relay and an older session can share this document. Preserve
         # the old transient status on DISK as well as on the wire; otherwise the
         # older process could still interpret a normalized code as a new fence.
+        # An unfinished token check is recorded the same way: under its own code the
+        # document would read it as a withdrawal and fence every session's lease.
+        transient = error.code in ("owner_busy", _UNVERIFIED)
         self.state.observe(
             key,
-            "rate_limited" if error.code == "owner_busy" else error.code,
-            reason="owner_busy" if error.code == "owner_busy" else "",
+            "rate_limited" if transient else error.code,
+            reason=error.code if transient else "",
             owner_device=error.owner_device or self.owner_of(key),
             retry_after_ms=ttl,
             # WHAT THE OWNER SAID, IF ANYTHING (review round 2, M2): ``ttl`` above
@@ -936,6 +963,8 @@ class MeshCredentialClient:
             grant_expires_at_ms=grant.grant_expires_at_ms,
             hold_until_ms=grant.hold_until_ms,
             held_offline=grant.held_offline,
+            lent_source=grant.lent_source,
+            lent_expires=grant.lent_expires,
         )
         # THE DURABLE HALF OF A SUCCESSFUL BORROW. The grant itself lives only in
         # memory (``GrantCache``), so without this row a restarted session has no
@@ -1048,7 +1077,7 @@ class MeshCredentialClient:
         if not (
             is_github_key(key)
             and isinstance(outcome, BrokerError)
-            and outcome.code in _BUSY_REFUSALS
+            and (outcome.code in _BUSY_REFUSALS or outcome.code == _UNVERIFIED)
         ):
             return outcome
         # ``rate_limited`` reaches here too (the owner relay's slot-full refusal is a
@@ -1390,7 +1419,7 @@ class MeshCredentialClient:
             # The same only-when-present rule for the selection inputs.
             extra.update(_selection_fields(affinity, demote_credential_ids))
             # GitHub's whole source bound must answer before this control hop
-            # closes, while preserving the existing 10s gh-unusable distinction.
+            # closes, so a slow owner read is reported as busy and not as silence.
             # Other provider/MCP callers retain their existing short budget.
             from local_operator.network.credentials.github_source import (
                 SOURCE_TIMEOUT_S,
@@ -1954,10 +1983,11 @@ class MeshCredentialClient:
         a share revoke or a lost membership DELETEs it at once
         (:meth:`_revoke_dropped_github`). The token's own expiry still wins inside
         :meth:`Grant.hold_end_ms`: an App installation token (1 h) or an MCP access
-        token (the server's ``expires_in``) ends the hold early; a PAT or ``gh``
-        token rides the full hold. An MCP refresh token never leaves the owner, and
-        an MCP 401 drops the slot before it re-asks (``BrokeredBearerAuth``), so a
-        bearer the server refused is never served from the hold again.
+        token (the server's ``expires_in``) ends the hold early; a PAT rides the
+        full hold, or until its own expiry when the owner knows it. An MCP refresh
+        token never leaves the owner, and an MCP 401 drops the slot before it re-asks
+        (``BrokeredBearerAuth``), so a bearer the server refused is never served from
+        the hold again.
         DEVICE-BOUND providers stay excluded: their login cannot be brokered at all.
 
         Every offline serve is counted in a ``credential.held_served`` receipt and
@@ -1972,7 +2002,11 @@ class MeshCredentialClient:
             note_resolution(self.root, key, refusal)
             return refusal
         if refusal.code not in _HOLD_SERVES_REFUSALS:
-            if refusal.code not in _TRANSIENT_REFUSALS:
+            if refusal.code == _UNVERIFIED:
+                # Only an owner under the limited-token rule answers this, and only its
+                # own grants are ones GitHub confirmed.
+                self.grants.drop_unsourced(key)
+            elif refusal.code not in _TRANSIENT_REFUSALS:
                 self.grants.drop(key)
             return refusal
         if refusal.code in _BUSY_REFUSALS and not force_refresh:

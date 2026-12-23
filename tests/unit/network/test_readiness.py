@@ -2166,7 +2166,9 @@ def test_tooling_login_gap_without_a_share_leads_with_the_share_verb(
     assert _GITHUB_SHARE in remedies[0], remedies
     # Design D5: the double has no ladder to read, so the device is named by what
     # it needs, not as "the device that holds a GitHub login".
-    assert remedies[0].startswith("on a device signed in to GitHub, run `"), remedies
+    assert remedies[0].startswith(
+        "on a device with a limited GitHub token or a GitHub App, run `"
+    ), remedies
     assert remedies[-1].startswith("optional: on cloud-node-1, `gh auth login`"), remedies
     assert "not what makes pushes or PR writes work" in remedies[-1]
 
@@ -2235,10 +2237,8 @@ def test_tooling_green_on_a_share_from_here_needs_this_device_to_lend(tmp_path: 
     # The git row of the same report says the same thing.
     assert "holds no GitHub credential to lend" in git["detail"]
     remedies = tooling["remedies"]
-    assert remedies[0] == (
-        "on this device, set up a GitHub credential to lend to cloud-node-1: "
-        + github_mod.no_source_arms()
-    ), remedies
+    # The one step that fixes it, the same one the refusal and the listing name.
+    assert remedies[0] == github_mod.limited_token_step(""), remedies
     assert not any(_GITHUB_SHARE in remedy for remedy in remedies), remedies
     assert remedies[-1].startswith("optional: on cloud-node-1, `gh auth login`")
 

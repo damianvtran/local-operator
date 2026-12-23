@@ -328,11 +328,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session sync/move.",
     ),
     "local_operator/team_bridge/rename_audit.py": (
-        1,
-        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
-        "config-level audit under <config>/team_bridge/, not a session-directory "
-        "entry. It records this host's owner-acting attempts and must not travel "
-        "as session data; session copying does not copy the owner's account audit.",
+        2,
+        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') and "
+        "``MEMBER_AUDIT_FILENAME`` ('conversation_members.jsonl', room add/remove) are "
+        "the owner's config-level audits under <config>/team_bridge/, not "
+        "session-directory entries. They record this host's owner-acting attempts and "
+        "must not travel as session data; session copying does not copy the owner's "
+        "account audit.",
     ),
     "local_operator/network/nat64.py": (
         1,
@@ -1527,7 +1529,7 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "device-local store files beside ``sessions/``, never session entries",
     ),
     "local_operator/network/credentials/github.py": (
-        7,
+        9,
         "``SELF_REVOKE_BELT_THREAD_NAME`` and ``REVOKE_NOW_THREAD_NAME``: thread names, "
         "not sync paths — the names the revoke belt and revoke-now worker threads run "
         "under so an overrun teardown names them; identifiers, never a file anywhere. "
@@ -1543,7 +1545,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``sessions/<id>/``, so no sync path reaches it; "
         "``NARROWING_STATE_NAME`` and ``OWNER_DESIGNATION_MARKER`` are also "
         "device-local ordering/explicit-clear records beneath ``<config>/network/``, "
-        "outside every session copy tree, and must never travel to peers",
+        "outside every session copy tree, and must never travel to peers; "
+        "``TOKEN_CHECK_NAME`` is a fourth such device-local record (what the owner's last "
+        "check of its stored token said, for display; no secret in it); "
+        "``LIMITED_TOKEN_PREFIX`` is the prefix GitHub gives a fine-grained token, compared "
+        "with a value and never a path",
     ),
     "local_operator/network/file_put.py": (
         2,

@@ -12,7 +12,7 @@ THE OPERATOR'S REQUEST (verbatim): "check how auth failures on remote are handle
 if something expires on a remote device is it able to refresh from local ... so that
 remote sessions can use those to refresh on their own while valid".
 
-What is pinned here, all on the existing loopback owner rig (a real broker whose gh
+What is pinned here, all on the existing loopback owner rig (a real broker whose
 source read is slowed past its deadline, synthetic ids and tokens only):
 
 * ``owner_busy`` after the lease expired serves the held grant through the tool door
@@ -78,25 +78,41 @@ def _expire_lease(client: Any) -> Any:
     return held
 
 
+#: Both kinds of credential an owner can lend are held to every fence here.
+_BOTH_SOURCES = pytest.mark.parametrize(
+    "borrower", [github_mod.SOURCE_TOKEN, github_mod.SOURCE_APP], indirect=True
+)
+
+
 @pytest.fixture
 def slow_source(borrower: Any, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
-    """The owner's gh read now overruns its deadline: the owner answers owner_busy."""
+    """The owner's source read now overruns its deadline: the owner answers owner_busy.
+
+    Slowed at ``resolve_source`` on the source lane's own thread, the first thing every
+    serve does whatever it lends. The fixture then ASKS the owner and requires the busy
+    answer: an owner that is quietly answering would serve each cell a fresh grant, and
+    the cells below would be about nothing.
+    """
     from local_operator.network.credentials import github_source
-    from tests.unit.network.test_github_source_ladder import GHO
+    from tests.unit.network.test_github_source_ladder import _ask
 
     b = borrower
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(b.rig.env.root))
     assert _tool_token(b.client), "the initial borrow failed"
     release = threading.Event()
+    real = github_mod.resolve_source
 
-    def stuck() -> str:
-        release.wait(5)
-        return GHO
+    def stuck(*args: Any, **kwargs: Any) -> str:
+        if threading.current_thread().name == "mesh-github-source":
+            release.wait(5)
+        return real(*args, **kwargs)
 
     b.rig.broker._github_source.invalidate()
-    monkeypatch.setattr(github_mod, "read_gh_token", stuck)
+    monkeypatch.setattr(github_mod, "resolve_source", stuck)
     monkeypatch.setattr(github_source, "SOURCE_TIMEOUT_S", 0.04)
     try:
+        wire = _ask(b.rig, for_session="busy-control")
+        assert wire.get("reason") == "owner_busy", "the owner is not busy: the slow read is unused"
         yield b
     finally:
         release.set()
@@ -105,6 +121,7 @@ def slow_source(borrower: Any, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa:
             thread.join(2)
 
 
+@_BOTH_SOURCES
 def test_owner_busy_after_expiry_keeps_gh_token_through_the_tool_door(slow_source: Any) -> None:
     b = slow_source
     from tests.unit.network.test_github_source_ladder import _ask
@@ -177,6 +194,7 @@ def test_rate_limited_on_a_current_lease_is_the_plain_lease_without_a_retry(
 # -- invariants: (a) hold_end, (b) revoked/denied/stale/panic/membership, (c) deny --
 
 
+@_BOTH_SOURCES
 def test_busy_never_serves_past_hold_end(slow_source: Any) -> None:
     b = slow_source
     held = _expire_lease(b.client)
@@ -196,6 +214,7 @@ def _deny(client: Any, *, network: bool) -> None:
             policy.deny(document, client.owner_of("github"), "github", "consent_withdrawn")
 
 
+@_BOTH_SOURCES
 @pytest.mark.parametrize(
     "ending", ["policy-deny", "network-generation", "panic", "membership", "revoke"]
 )
@@ -228,6 +247,7 @@ def test_busy_never_serves_a_fenced_grant(slow_source: Any, ending: str) -> None
         assert served.code == "consent_withdrawn" and _deny_code(b.client) == "consent_withdrawn"
 
 
+@_BOTH_SOURCES
 def test_forced_refresh_is_never_answered_from_the_hold(slow_source: Any) -> None:
     from local_operator.network.credentials.types import BrokerError
 

@@ -615,9 +615,15 @@ def _frame_line_bytes(frame: dict[str, Any], *, payload: bytes | None = None) ->
     on the per-client repaint path — measured at 2.3 ms for a 188 KB frame on
     this host, against 1.3 us for a small one. Reusing the bytes keeps the rule
     in ONE place without paying for it twice.
+
+    Without ``payload`` the count is taken from the ``json.dumps`` string
+    itself: with its default ``ensure_ascii=True`` the serialization is pure
+    ASCII, so its character count is exactly its UTF-8 byte count and no
+    ``.encode()`` is allocated just to be measured. Do not pass
+    ``ensure_ascii=False`` without restoring the encoded-byte count.
     """
     if payload is None:
-        payload = json.dumps(frame).encode()
+        return len(json.dumps(frame)) + 1
     return len(payload) + 1
 
 

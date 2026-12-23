@@ -29,7 +29,13 @@ from urllib.parse import urlsplit
 
 from local_operator.i18n.keys import wire_github as _github_strings
 from local_operator.i18n.text import tr as _github_tr
-from local_operator.network.credentials.github import GITHUB_KEY, no_source_arms
+from local_operator.network.credentials.github import (
+    GITHUB_KEY,
+    SAVE_TOKEN_COMMAND,
+    limited_token_url,
+    no_source_arms,
+    replace_on_step,
+)
 from local_operator.network.credentials.types import (
     CAUSE_GRANT,
     CAUSE_OWNER_LOGIN,
@@ -143,6 +149,11 @@ def render_owner_wait_expired(
     )
 
 
+def github_refusal_sentence(code: str, owner: str) -> str:
+    """A remembered GitHub refusal, for a surface that kept only its code."""
+    return render_broker_error(BrokerError(code=code), key=GITHUB_KEY, owner_name=owner)
+
+
 def render_broker_error(
     error: BrokerError,
     *,
@@ -248,26 +259,29 @@ def render_broker_error(
             f"Check that the App installation on {owner} covers the designated "
             "repositories; nothing was lent."
         )
+    # THE LIMITED-CREDENTIAL REFUSALS, each ending in the one step that repairs it on
+    # the owner. ``github_gh_unusable`` comes only from an owner older than the rule;
+    # the same step repairs it there, because a stored token outranks a gh login in
+    # every build that has the ladder.
+    if error.code in ("github_limited_token_required", "github_gh_unusable"):
+        return _github_text(
+            _github_strings.borrower_limited_required(
+                owner=owner, url=limited_token_url(), command=SAVE_TOKEN_COMMAND
+            )
+        )
+    if error.code == "github_token_not_limited":
+        reason = _github_text(_github_strings.borrower_token_not_limited(owner=owner))
+        return f"{reason} {replace_on_step(owner)}"
     if error.code == "github_token_unusable":
-        return (
-            f"{owner} could not use the GITHUB_TOKEN-class credential it stores, so "
-            f"nothing was lent: re-store the token on {owner} (the network guide has "
-            "the ladder), or set up the stronger GitHub App there."
-        )
-    if error.code == "github_gh_unusable":
-        return (
-            f"{owner} could not use the login its gh CLI stores, so nothing was lent: "
-            f"the owner needs to sign in again with the gh CLI (the network guide has "
-            "the ladder). Push and PR-write through the mesh are unavailable until "
-            "that source works or another one is configured; public clones and "
-            "non-GitHub work are unaffected."
-        )
+        reason = _github_text(_github_strings.borrower_token_unusable(owner=owner))
+        return f"{reason} {replace_on_step(owner)}"
+    if error.code == "github_token_unverified":
+        return _github_text(_github_strings.borrower_token_unverified(owner=owner))
     if error.code == "github_store_unreadable":
         return (
             f"{owner}'s encrypted secret store could not be read, so no GitHub "
-            "credential could be resolved there: nothing was lent, and no wider source "
-            f"is served while the store is unreadable (repair or restore it on {owner} "
-            "— the network guide has the ladder)."
+            "credential could be resolved there: nothing was lent (repair or restore it on "
+            f"{owner} — the network guide has the ladder)."
         )
 
     if error.code == "owner_offline":
