@@ -5891,10 +5891,16 @@ class AgentLoop:
 
                 # ---- outer loop tail: yield boundary ----------------------
                 before_yield = config.on_before_yield
+                yielded = None
                 if before_yield is not None:
-                    outcome = before_yield()
-                    if inspect.isawaitable(outcome):
-                        await outcome
+                    yielded = before_yield()
+                    if inspect.isawaitable(yielded):
+                        yielded = await yielded
+                    if yielded == "cut":
+                        yield AgentEndEvent(
+                            messages=new_messages, aborted=True, generation=generation
+                        )
+                        return
 
                 late = await self._collect_yield_injections(config)
                 if late:
@@ -5935,6 +5941,13 @@ class AgentLoop:
                     # consumed by another producer re-entering first.
                     count, charged_at = reentries.get(source, (0, work_calls))
                     count = 1 if work_calls > charged_at else count + 1
+                    if yielded == "waited":
+                        # The run had gone idle, so nobody is keeping it spinning:
+                        # this re-entry is free and every count starts again. An
+                        # hour's wait for a queued command dropped the ninth
+                        # message a person typed (PR #5654 round 4, M6).
+                        reentries.clear()
+                        count = 0
                     reentries[source] = (count, work_calls)
                     if count > budget:
                         # The continuation guard: a producer that never stops

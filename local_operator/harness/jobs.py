@@ -967,6 +967,17 @@ def _guard_note_job_settled(job: AsyncJob) -> None:
     note_job_settled(job)
 
 
+def take_unrun_commands(session: Any) -> list[str]:
+    """``session.take_unrun_commands()`` for a host about to dispose it.
+
+    Hosts are typed on ``SessionProtocol`` and driven by partial test doubles, so
+    a session without the method, or a mock of it, has nothing to report.
+    """
+    take = getattr(session, "take_unrun_commands", None)
+    lines = take() if callable(take) else []
+    return lines if isinstance(lines, list) else []
+
+
 class AsyncJobManager:
     """Registers and tracks background jobs with registrant-scoped delivery.
 
@@ -1045,6 +1056,9 @@ class AsyncJobManager:
         # the TUI repaint. Created lazily (most jobs are never waited on) and
         # dropped by the retention sweep with the job row.
         self._settled_events: dict[str, asyncio.Event] = {}
+        #: Jobs a host that ends with its turn must not leave behind, and whether
+        #: each has started its command (:meth:`hold_turn_for`).
+        self._turn_holds: dict[str, bool] = {}
 
     # -- queries ------------------------------------------------------------
 
@@ -1683,6 +1697,32 @@ class AsyncJobManager:
                 del self._sinks[registrant_id]
 
         return _unregister
+
+    # -- turn holds ---------------------------------------------------------
+
+    def hold_turn_for(self, job_id: str) -> None:
+        """Ask a session that is disposed with its turn to wait for ``job_id``.
+
+        For a command that was only told to wait (``bash``'s heavy-job queue): the
+        caller meant to run it now, and a subagent or ``lop exec`` that ended its
+        turn cancelled it unseen (PR #5654 round 1, M1). An ordinary background
+        job is not held: it has started, and leaving it is the caller's choice.
+        """
+        if job_id in self._jobs:
+            self._turn_holds[job_id] = False
+
+    def note_held_start(self, job_id: str) -> None:
+        """The held command itself is running now, no longer waiting."""
+        if job_id in self._turn_holds:
+            self._turn_holds[job_id] = True
+
+    def release_turn_hold(self, job_id: str) -> None:
+        """The model has this job's outcome, or asked for it."""
+        self._turn_holds.pop(job_id, None)
+
+    def turn_holds(self) -> dict[str, bool]:
+        """Held jobs still owed to the model, with "has its command started"."""
+        return dict(self._turn_holds)
 
     # -- cancellation -------------------------------------------------------
 

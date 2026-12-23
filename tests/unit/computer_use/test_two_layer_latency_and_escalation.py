@@ -681,6 +681,9 @@ async def test_worker_tier_for_regular_session(
             del jid
             return MagicMock(status="completed", result_text="done", error_text=None)
 
+        def turn_holds(self) -> dict[str, bool]:
+            return {}
+
         async def dispose(self) -> None:
             return None
 
