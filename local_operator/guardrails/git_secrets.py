@@ -1063,6 +1063,13 @@ def _extract_git_actions(
     return actions
 
 
+#: What to do about a read that timed out, with ``(busy hold)`` in the reason.
+_RETRY_WHEN_LESS_BUSY = (
+    "Wait for the machine to be less busy, then re-issue the identical command "
+    "once; Guard checks it afresh. Nothing in the repository needs to change."
+)
+
+
 def _run_git(
     args: Sequence[str],
     *,
@@ -1134,8 +1141,7 @@ def _run_git(
             raise _Unscannable(
                 f"the git settings read for {cwd} timed out while the machine was busy "
                 "(busy hold); this is not a repository setting",
-                "Wait for the machine to be less busy, then re-issue the identical command "
-                "once; Guard checks it afresh. Nothing in the repository needs to change.",
+                _RETRY_WHEN_LESS_BUSY,
             ) from exc
         raise _Unscannable(
             f"{cwd} has git settings this check cannot switch off, so it cannot "
@@ -1226,17 +1232,32 @@ def _refuse_unnamed_bare(
 ) -> None:
     """Raise when git finds a repository here only because it is laid out as a bare one."""
 
-    def found(*settings: str) -> bool:
+    def found(*settings: str) -> bool | None:
+        """Git's own answer; ``None`` when it gave none in time."""
+        failures: list[int] = []
         probe = _run_git(
             [*settings, "rev-parse", "--git-dir"],
             cwd=effective_cwd,
             git_dir=action.git_dir,
             work_tree=action.work_tree,
             env=env,
+            failures=failures,
         )
-        return probe is not None
+        return False if failures else True if probe is not None else None
 
-    if not found() and found("-c", "safe.bareRepository=all"):
+    ordinary = found()
+    if ordinary or not found("-c", "safe.bareRepository=all"):
+        return
+    if ordinary is None:
+        # There is a repository, and a slow machine says nothing about its layout.
+        ordinary = found()
+    if ordinary is None:
+        raise _Unscannable(
+            f"looking up the git repository in {effective_cwd} timed out while the machine "
+            "was busy (busy hold)",
+            _RETRY_WHEN_LESS_BUSY,
+        )
+    if not ordinary:
         raise _Unscannable(
             f"{effective_cwd} is laid out as a bare repository, which this check reads "
             "only when the command names it",
