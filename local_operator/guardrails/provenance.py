@@ -3836,13 +3836,24 @@ def registered_plain_worktree(
                 inventory is not None
                 and inventory.changes == 0
                 and inventory.unverified_ignored == 0
+                # The broad merged inventory skips an ignored symlink root and
+                # treats regenerable roots (``.venv``, ``node_modules``) as
+                # wholly disposable. Re-walk with the own-shaped width ONLY to
+                # reject every external/``.git`` directory link and nested repo
+                # inside those roots; the sensitive-file hold comes from the
+                # inventory above, so this never waives a root secret.
+                and registered_plain_payload(path, own=lambda: True) == "clean"
             ):
                 payload = "clean"
     if payload != "clean":
         return payload, activity
+    if _cleanup_head(path) != head:
+        return "Git HEAD changed during verification", activity
     # Keep the direct LOW's fresh owner read after the disk walk.
     if (hold := owner_hold()) is not None:
         return hold
+    if _cleanup_head(path) != head:
+        return "Git HEAD changed during verification", activity
     # The registration could change while the forge, status or disk is read.
     # Recheck identity cheaply without running a second set of Git probes.
     try:
@@ -3853,6 +3864,8 @@ def registered_plain_worktree(
         os.lstat(lock)
     except FileNotFoundError as exc:
         if exc.filename == lock:
+            if _cleanup_head(path) != head:
+                return "Git HEAD changed during verification", activity
             return "clean", activity
     except OSError:
         pass
