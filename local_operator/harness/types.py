@@ -4566,6 +4566,10 @@ def invoke_tool_gate(
     return simple_gate()
 
 
+#: What :attr:`LoopConfig.on_before_yield` reports; None when there is nothing to say.
+YieldOutcome = Literal["cut", "waited"] | None
+
+
 class LoopConfig(BaseModel):
     """Everything the loop needs from its host, injected as callbacks.
 
@@ -4898,7 +4902,15 @@ class LoopConfig(BaseModel):
     #: "fix" this). ``None`` (the default) leaves every turn byte-identical to
     #: today's behaviour: no check, no event, no retry.
     final_response_gate: Any = Field(default=None, exclude=True)
-    on_before_yield: Callable[[], Awaitable[None] | None] | None = Field(default=None, exclude=True)
+    #: Runs when the turn would end, before the last injections are collected.
+    #: ``"cut"`` says a graceful stop arrived while the turn still owed work: it
+    #: then ends as aborted, so the host's cut-off handling applies. Without that, a
+    #: runtime leaving a removed install saw a finished turn and left its successor
+    #: nothing (PR #5654 round 3, M5). ``"waited"`` says the turn sat idle here until
+    #: something arrived, so that re-entry is not a runaway (see the limits below).
+    on_before_yield: Callable[[], Awaitable[YieldOutcome] | YieldOutcome] | None = Field(
+        default=None, exclude=True
+    )
     #: Optional terminal assistant-message producer polled at the yield boundary
     #: right after late follow-ups/continuations settle and BEFORE
     #: ``final_response_gate`` / ``AgentEndEvent``. Used by the Independent
@@ -4993,7 +5005,8 @@ class LoopConfig(BaseModel):
     # Guardrails.
     # Both limits count CONSECUTIVE re-entries of one producer with no executed
     # tool call in between (``loop.is_executed_work``), never a run's lifetime
-    # total: nobody limited a run that keeps working, however long it lasts.
+    # total: nobody limited a run that keeps working, however long it lasts. A
+    # re-entry that ended an idle wait (``on_before_yield``) starts them again too.
     # Steering + asides: parent/peer-driven re-entries at the outer-loop yield
     # boundary. Each is a NEW instruction rather than a retry, so the budget is
     # generous, but it stays BOUNDED — a producer that speaks faster than the

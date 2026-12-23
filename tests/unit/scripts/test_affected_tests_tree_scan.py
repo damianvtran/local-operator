@@ -818,7 +818,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: tests/unit/vault_agent/test_v21_enroll_and_cli.py:380 walks `config_dir.rglob("*")`
 #: under the test's `tmp_path` to confirm the client secret is never written to disk;
 #: it never scans product code.
-_UNSEEN_WALKS = 503
+#: 503 -> 504 with #5654 (2026-12-22): tests/unit/tools/test_heavy_line_and_lane.py:592
+#: lists `lease_env / "queue"` to check that the line is empty after a queued command
+#: ran. The `lease_env` fixture puts it under `tmp_path/cfg`, never product code.
+_UNSEEN_WALKS = 504
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

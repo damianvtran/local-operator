@@ -256,6 +256,7 @@ from local_operator.harness.types import (
     TurnStartEvent,
     Usage,
     WakeDeliveredEvent,
+    YieldOutcome,
     invoke_tool_gate,
 )
 from local_operator.harness.wake import (
@@ -5792,6 +5793,10 @@ def find_live_session(session_id: str) -> "Session | None":
             _LIVE_SESSIONS.pop(session_id, None)
             return None
         return inst
+
+
+#: How often a held turn looks for its jobs (``Session._wait_for_held_jobs``).
+_HELD_JOB_POLL_S = 0.25
 
 
 class Session:
@@ -32592,6 +32597,7 @@ class Session:
                 # than registering a second seam the charging rule does not
                 # know about — is what keeps the two in step.
                 get_follow_up_messages=self._guardrail_continuations,
+                on_before_yield=self._wait_for_held_jobs,
                 resolve_fallback_tool=self._resolve_tool_outside_inventory,
                 # Redact stored credential values out of every tool result
                 # before the message lands in the transcript. The store is
@@ -38101,8 +38107,20 @@ class Session:
         # an invisible re-entrant child turn from a nested job conflicts with
         # its teardown (and nobody has a panel for it); the child can still
         # consume nested work deliberately through its own jobs/wait tools.
-        if self._job_id is not None:
+        # The exception is a job its turn is being held open for
+        # (``_wait_for_held_jobs``): that turn is still running, so nothing
+        # re-enters, and this is the only way the child learns the result.
+        held = job_id in self.jobs.turn_holds()
+        if self._job_id is not None and not (held and self._is_streaming):
             return
+        try:
+            await self._route_completed_job(job_id, text, job)
+        finally:
+            # Last: the wait ends on this, and must find the result in place.
+            self.jobs.release_turn_hold(job_id)
+
+    async def _route_completed_job(self, job_id: str, text: str, job: Any) -> None:
+        """Give one settled job to the model, now or at its next boundary."""
         if getattr(job, "type", "") == "music":
             # BEFORE the consumed gate: a track the model collected with ``wait`` is still
             # one the operator made and must see in the producing turn's highlights.
@@ -39056,6 +39074,10 @@ class Session:
             return
         pending = list(self._deferred_job_results.items())
         self._deferred_job_results.clear()
+        if self._job_id is not None:
+            # A child is disposed next and never opens a turn of its own. Its
+            # rows are in its transcript; the held turn was their one reader.
+            return
         results: list[tuple[str, str, Any]] = []
         messages: list[CustomMessage] = []
         for job_id, (job, text, message) in pending:
@@ -43512,6 +43534,81 @@ class Session:
                 provider_payload={RENDERED_INJECTION_KEY: True},
             )
         ]
+
+    async def _wait_for_held_jobs(self) -> YieldOutcome:
+        """Keep this turn open while a command it queued has not finished.
+
+        ``"cut"`` means a graceful stop ended the wait with a command still owed:
+        the loop then ends the turn as cut off, not as a finished answer.
+        ``"waited"`` means the turn really sat idle, so what ended the wait does
+        not count towards the limit on re-entries without work.
+
+        In EVERY session. A dispose cancels every job, so a heavy command told
+        "it starts by itself" never ran, behind an answer that read as a success
+        (PR #5654 round 1, M1). Hosts that stay open between turns were exempt
+        once, and lost it too: a killed runtime found no live turn to report, and
+        the REPL reached the end of its input (round 3, M4 and M5). An open turn
+        is what the restart handling already recovers, so it covers them all.
+
+        The model is not blocked meanwhile: it has done all it wanted to, and a
+        steer, a note from the parent, another job's result or an abort ends the
+        wait at once. ALL held jobs are awaited, not the first: each re-entry is a
+        model call, and the loop allows only a few in a row without new work.
+        Bounded by the queue's own limit plus the command's timeout. The results
+        reach the model through ``_deferred_job_results`` at the drain that
+        follows this hook.
+        """
+        held: set[str] = set()
+        idled: YieldOutcome = None
+        while self.jobs.turn_holds():
+            held.update(self.jobs.turn_holds())
+            for job_id in self.jobs.turn_holds():
+                job = self.jobs.get(job_id)
+                if job is None or job.consumed:
+                    self.jobs.release_turn_hold(job_id)
+                elif job.status == "cancelled":
+                    # The manager delivers no cancellation, since whoever
+                    # cancelled normally knows. This model does not: it is here.
+                    message = self._job_result_message(job_id, job.result_text or "", job)
+                    self._deferred_job_results[job_id] = (job, "", message)
+                    self.jobs.release_turn_hold(job_id)
+            if not self.jobs.turn_holds():
+                return idled
+            if self._graceful_cancel_requested:
+                return "cut"
+            signal = self._signal
+            if (
+                self._disposed
+                or (signal is not None and signal.aborted)
+                or not self._steering_queue.empty()
+                or self._aside_thunks
+                # A subagent that finished must not wait out someone's build.
+                or self._deferred_job_results.keys() - held
+            ):
+                return idled
+            await asyncio.sleep(_HELD_JOB_POLL_S)
+            idled = "waited"
+        return idled
+
+    def take_unrun_commands(self) -> list[str]:
+        """What this ending session queued and will now cancel, one line each.
+
+        Read by the hosts that dispose after a turn, BEFORE the dispose: an
+        abort, an error or a spent budget can end the turn while a command still
+        waits, and that must be said rather than left to be assumed. Each is
+        returned once, so :meth:`dispose` logs only what no host has reported.
+        """
+        lines: list[str] = []
+        for job_id, started in self.jobs.turn_holds().items():
+            job = self.jobs.get(job_id)
+            if job is None or job.status not in ("running", "cancelled"):
+                continue
+            # i18n: ignore tool-result text for the model, also shown by exec
+            what = "was stopped before it finished" if started else "did not run"
+            why = "" if started else ": it was still waiting for the heavy-job slot"
+            lines.append(f"{job.label} {what}{why}.")
+            self.jobs.release_turn_hold(job_id)
+        return lines
 
     async def _guardrail_continuations(self) -> list[AgentMessage]:
         """The ONE follow-up hook: continuation guardrails plus completion verification.
@@ -57680,6 +57777,14 @@ class Session:
             # running (on purpose); the receipt is what carries the attribution
             # across the restart, via the boot reconcile pass.
             teardown_stamps = self._stamp_teardown_attribution()
+            # The backstop for a host that reports nothing itself. A count, not
+            # the command lines, which may hold values a log should not keep.
+            if unrun := self.take_unrun_commands():
+                logger.warning(
+                    "session %s ended before %d command(s) it queued had finished",
+                    self.session_id,
+                    len(unrun),
+                )
             await self.jobs.dispose()
             # SECOND handed-tab pass (review R1). The first ran in
             # ``_close_browser_surface`` above, but ``jobs.dispose`` is what

@@ -910,3 +910,698 @@ def test_unexpected_admission_error_includes_text_key(
     assert refused["status"] == 500
     assert refused["code"] == "admission_failed"
     assert "text" in refused and refused["text"] is None
+
+
+# -- Stage B insufficient_audio fail-open (short commands) -----------------------
+
+
+def _voiced_pcm_frames(
+    *,
+    duration_ms: int = 400,
+    start_offset_samples: int = 0,
+    sample_value: int = 1200,
+    chunk_ms: int = 40,
+) -> tuple[list[bytes], int]:
+    """Build valid Hop 1 binary frames carrying non-zero 16 kHz mono PCM16 LE."""
+    import struct
+
+    from local_operator.stt.radient_live import pack_audio_frame
+
+    samples_per_chunk = 16 * chunk_ms
+    total_samples = 16 * duration_ms
+    offset = start_offset_samples
+    frames: list[bytes] = []
+    remaining = total_samples
+    while remaining > 0:
+        n = min(samples_per_chunk, remaining)
+        pcm = struct.pack(f"<{n}h", *([sample_value] * n))
+        frames.append(pack_audio_frame(offset, pcm))
+        offset += n
+        remaining -= n
+    return frames, offset
+
+
+def test_live_insufficient_audio_fails_open_via_buffered_pcm_to_admitted(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short command (<0.8s) insufficient_audio under degraded_passthrough transcribes
+    buffered PCM via unfiltered STT (pinned provider) and emits transcript.admitted."""
+    import io
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    seen_calls: list[dict[str, Any]] = []
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        seen_calls.append(dict(kwargs))
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    frames, _ = _voiced_pcm_frames(duration_ms=400, sample_value=1500)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 7})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 7})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 7})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 7}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 7}
+        # Must NOT emit status: insufficient_audio; admits directly.
+        admitted = ws.receive_json()
+
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "Open Steam"
+    assert admitted["episode_id"] == 7
+    assert isinstance(admitted["segment_seq"], int) and admitted["segment_seq"] >= 1
+    assert admitted["path"] == "radient_voice_lock_live"
+    iso = admitted["speaker_isolation"]
+    assert iso["applied"] is False
+    assert iso["mode"] == "voiceprint"
+    assert iso["outcome"] == "degraded_passthrough"
+    assert iso["degraded"] is True
+    assert iso["degraded_reason"] == "insufficient_audio"
+    from local_operator.stt.voice_lock import validate_voiceprint_response
+
+    validated = validate_voiceprint_response(
+        iso,
+        fail_mode="degraded_passthrough",
+        attended_composer=True,
+    )
+    assert validated.applied is False
+    assert validated.degraded is True
+    assert validated.outcome == "degraded_passthrough"
+    assert validated.degraded_reason == "insufficient_audio"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
+    assert seen_calls[0]["voice_lock"].mode == "off"
+    # Verify the uploaded bytes are a valid 16 kHz mono 16-bit WAV matching our 400 ms PCM.
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        assert wav_in.getnchannels() == 1
+        assert wav_in.getsampwidth() == 2
+        assert wav_in.getframerate() == 16_000
+        assert wav_in.getnframes() == 16 * 400
+    [row] = live.pool.remote.admissions
+    assert row["text"] == "Open Steam"
+    assert row["input_mode"] == "dictated"
+    assert row["input_path"] == "radient_voice_lock_live"
+
+
+@pytest.mark.parametrize("park_when", ["before_stt", "during_stt"])
+def test_live_insufficient_audio_respects_v13_approval_pending(
+    live: Any, monkeypatch: pytest.MonkeyPatch, park_when: str
+) -> None:
+    """V13: pending approval card blocks Stage B short-utterance fallback cleanly."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    if park_when == "before_stt":
+        live.pool.remote.pending_gate = SimpleNamespace(kind="approval")
+
+    stt_calls = 0
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        nonlocal stt_calls
+        del path, kwargs
+        stt_calls += 1
+        if park_when == "during_stt":
+            live.pool.remote.pending_gate = SimpleNamespace(kind="approval")
+        return SttOutcome(
+            text="yes approve it",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=320)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 2})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 2})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 2}
+        # Quietly emits status: insufficient_audio — no error frame, stream stays open.
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 2,
+        }
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 42}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 42}
+
+    assert live.pool.remote.admissions == []
+    assert live.pool.remote.gate_answers == []
+    assert stt_calls == (0 if park_when == "before_stt" else 1)
+
+
+def test_live_filtered_bystander_wipes_pcm_without_transcribing(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """filtered_bystander scrubs the buffered PCM so bystander audio is never transcribed."""
+    from local_operator.server.dependencies import get_provider_auth_store
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    stt_calls = 0
+
+    async def fail_if_called(path: Path, **kwargs: Any) -> Any:
+        nonlocal stt_calls
+        del path, kwargs
+        stt_calls += 1
+        raise AssertionError("STT must not be called on filtered_bystander")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fail_if_called)
+    frames, _ = _voiced_pcm_frames(duration_ms=400)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "filtered_bystander", "episode_id": 3})
+        # Even if insufficient_audio immediately follows with no new speech, the
+        # wiped buffer must not resurrect the bystander audio.
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 4})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "filtered_bystander",
+            "episode_id": 3,
+        }
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 4,
+        }
+
+    assert stt_calls == 0
+    assert live.pool.remote.admissions == []
+
+
+def test_live_insufficient_audio_stays_silent_under_fail_mode_closed(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit fail_mode='closed' forwards status: insufficient_audio without calling STT."""
+    from local_operator.server.dependencies import get_provider_auth_store
+
+    _choose(live, "radient")
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.fail_mode"], "closed"
+    )
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    stt_calls = 0
+
+    async def fail_if_called(path: Path, **kwargs: Any) -> Any:
+        nonlocal stt_calls
+        del path, kwargs
+        stt_calls += 1
+        raise AssertionError("STT must not be called under fail_mode='closed'")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fail_if_called)
+    frames, _ = _voiced_pcm_frames(duration_ms=400)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 5})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 5})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 5}
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 5,
+        }
+
+    assert stt_calls == 0
+    assert live.pool.remote.admissions == []
+
+
+@pytest.mark.parametrize("kind", ["too_short", "all_zero_silence"])
+def test_live_insufficient_audio_skips_stt_for_tiny_or_silent_buffer(
+    live: Any, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Buffers below 160 ms (5,120 B) or containing only zero samples skip STT."""
+    from local_operator.server.dependencies import get_provider_auth_store
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    stt_calls = 0
+
+    async def fail_if_called(path: Path, **kwargs: Any) -> Any:
+        nonlocal stt_calls
+        del path, kwargs
+        stt_calls += 1
+        raise AssertionError("STT must not be called on tiny or silent PCM")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fail_if_called)
+    frames, _ = (
+        _voiced_pcm_frames(duration_ms=80, sample_value=1000)
+        if kind == "too_short"
+        else _voiced_pcm_frames(duration_ms=320, sample_value=0)
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 6})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 6,
+        }
+
+    assert stt_calls == 0
+    assert live.pool.remote.admissions == []
+
+
+def test_live_idle_silence_gap_prevents_stale_pre_gap_audio_bleed(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle audio.silence_gap trims stale pre-gap audio when the next episode starts."""
+    import io
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del kwargs
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Open Slack",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    stale_frames, offset_after_stale = _voiced_pcm_frames(
+        duration_ms=600, start_offset_samples=0, sample_value=500
+    )
+    fresh_frames, _ = _voiced_pcm_frames(
+        duration_ms=240, start_offset_samples=offset_after_stale + 16_000, sample_value=2200
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in stale_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.receive_until(
+            lambda item: isinstance(item, dict) and item.get("type") == "audio.silence_gap"
+        )
+        for _ in fresh_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 9})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in stale_frames:
+            ws.send_bytes(frame)
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "audio.silence_gap",
+                    "duration_ms": 1000,
+                    "pcm_offset_samples": offset_after_stale + 16_000,
+                }
+            )
+        )
+        for frame in fresh_frames:
+            ws.send_bytes(frame)
+        admitted = ws.receive_json()
+
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "Open Slack"
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        # Only the 240 ms post-gap burst was transcribed, not the 600 ms stale pre-gap audio.
+        assert wav_in.getnframes() == 16 * 240
+
+
+def test_live_trailing_silence_gap_before_insufficient_audio_preserves_short_burst(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trailing audio.silence_gap right after a short command preserves the burst for fallback."""
+    import io
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del kwargs
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    short_frames, offset_after_short = _voiced_pcm_frames(
+        duration_ms=320, start_offset_samples=0, sample_value=1800
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in short_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.receive_until(
+            lambda item: isinstance(item, dict) and item.get("type") == "audio.silence_gap"
+        )
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 10})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 10})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in short_frames:
+            ws.send_bytes(frame)
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "audio.silence_gap",
+                    "duration_ms": 400,
+                    "pcm_offset_samples": offset_after_short,
+                }
+            )
+        )
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 10}
+        admitted = ws.receive_json()
+
+    assert admitted["type"] == "transcript.admitted"
+    assert admitted["text"] == "Open Steam"
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        assert wav_in.getnframes() == 16 * 320
+
+
+def test_live_disconnect_cancels_in_flight_insufficient_audio_fallback_cleanly(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disconnecting cancels any in-flight insufficient_audio fallback task with zero admissions."""
+    from local_operator.server.dependencies import get_provider_auth_store
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    async def slow_transcribe(path: Path, **kwargs: Any) -> Any:
+        del path, kwargs
+        started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", slow_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=320)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 11})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 11})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 11}
+        assert started.wait(5), "fallback task did not start"
+        # Closing the context disconnects the desktop WS mid-fallback.
+
+    assert cancelled.wait(5), "in-flight fallback task was not cancelled on disconnect"
+    assert live.pool.remote.admissions == []
+
+
+def test_live_insufficient_audio_fallback_error_is_quiet_and_keeps_stream_open(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing fallback STT call quietly emits status: insufficient_audio without error frames."""
+    from local_operator.server.dependencies import get_provider_auth_store
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    async def broken_transcribe(path: Path, **kwargs: Any) -> Any:
+        del path, kwargs
+        raise RuntimeError("transient stt boom")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", broken_transcribe)
+    frames, _ = _voiced_pcm_frames(duration_ms=320)
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 12})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 12})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 12}
+        assert ws.receive_json() == {
+            "type": "status",
+            "state": "insufficient_audio",
+            "episode_id": 12,
+        }
+        ws.send_text(json.dumps({"type": "ping", "ts_ms": 99}))
+        assert ws.receive_json() == {"type": "pong", "ts_ms": 99}
+
+    assert live.pool.remote.admissions == []
+
+
+def test_live_back_to_back_insufficient_audio_same_episode_id_both_admit(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-1: two short commands in the same hysteresis episode_id get distinct
+    request_ids and both admit cleanly without 409 collision or silent replay dedupe."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    transcripts = iter(["Open Steam", "Open Slack"])
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del path, kwargs
+        return SttOutcome(
+            text=next(transcripts),
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    first_frames, next_offset = _voiced_pcm_frames(
+        duration_ms=280, start_offset_samples=0, sample_value=1400
+    )
+    second_frames, _ = _voiced_pcm_frames(
+        duration_ms=280, start_offset_samples=next_offset, sample_value=1900
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in first_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 15})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 15})
+        for _ in second_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 15})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 15})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in first_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 15}
+        first_admitted = ws.receive_json()
+        for frame in second_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 15}
+        second_admitted = ws.receive_json()
+
+    assert first_admitted["type"] == "transcript.admitted"
+    assert first_admitted["text"] == "Open Steam"
+    assert second_admitted["type"] == "transcript.admitted"
+    assert second_admitted["text"] == "Open Slack"
+    assert first_admitted["segment_seq"] != second_admitted["segment_seq"]
+    assert first_admitted["admission"]["command_id"] != second_admitted["admission"]["command_id"]
+    assert [row["text"] for row in live.pool.remote.admissions] == ["Open Steam", "Open Slack"]
+    assert len({row["command_id"] for row in live.pool.remote.admissions}) == 2
+
+
+def test_live_transcript_resets_state_so_ep1_tail_never_bleeds_into_ep2(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 MAJOR-3: LiveTranscript resets live_state to 'listening' so trailing Ep1 tail
+    followed by audio.silence_gap is discarded before Ep2's insufficient_audio fallback."""
+    import io
+    import wave
+
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.stt import AudioPath, SttOutcome
+
+    _choose(live, "radient")
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+    seen_wavs: list[bytes] = []
+
+    async def fake_transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        del kwargs
+        seen_wavs.append(path.read_bytes())
+        return SttOutcome(
+            text="Open Steam",
+            path=AudioPath.PROVIDER_STT_RADIENT,
+            attempts=(),
+            provider="elevenlabs",
+        )
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", fake_transcribe)
+
+    ep1_frames, off1 = _voiced_pcm_frames(duration_ms=200, start_offset_samples=0, sample_value=800)
+    ep1_tail_frames, off2 = _voiced_pcm_frames(
+        duration_ms=600, start_offset_samples=off1, sample_value=400
+    )
+    ep2_frames, _ = _voiced_pcm_frames(
+        duration_ms=240, start_offset_samples=off2 + 16_000, sample_value=2400
+    )
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        for _ in ep1_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "speech_detected", "episode_id": 1})
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 1})
+        await conn.send(verified(conn.session_id, 1, "check the logs"))
+        # Hub does NOT emit status: listening before Ep1 trailing tail + silence_gap arrive.
+        for _ in ep1_tail_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.receive_until(
+            lambda item: isinstance(item, dict) and item.get("type") == "audio.silence_gap"
+        )
+        for _ in ep2_frames:
+            await conn.receive_until(lambda item: isinstance(item, bytes))
+        await conn.send({"type": "status", "state": "verifying", "episode_id": 2})
+        await conn.send({"type": "status", "state": "insufficient_audio", "episode_id": 2})
+        await conn.drain()
+
+    live.hub.scripts.append(script)
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        assert ws.receive_json()["type"] == "session.ready"
+        for frame in ep1_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "speech_detected", "episode_id": 1}
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 1}
+        ep1_admitted = ws.receive_json()
+        assert ep1_admitted["type"] == "transcript.admitted"
+        assert ep1_admitted["text"] == "check the logs"
+
+        # Now send Ep1 trailing squelch tail, then silence_gap, then Ep2 short burst.
+        for frame in ep1_tail_frames:
+            ws.send_bytes(frame)
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "audio.silence_gap",
+                    "duration_ms": 1000,
+                    "pcm_offset_samples": off2 + 16_000,
+                }
+            )
+        )
+        for frame in ep2_frames:
+            ws.send_bytes(frame)
+        assert ws.receive_json() == {"type": "status", "state": "verifying", "episode_id": 2}
+        ep2_admitted = ws.receive_json()
+
+    assert ep2_admitted["type"] == "transcript.admitted"
+    assert ep2_admitted["text"] == "Open Steam"
+    assert len(seen_wavs) == 1
+    with wave.open(io.BytesIO(seen_wavs[0]), "rb") as wav_in:
+        # Only Ep2's 240 ms PCM reached unfiltered STT; Ep1's 600 ms tail was discarded.
+        assert wav_in.getnframes() == 16 * 240

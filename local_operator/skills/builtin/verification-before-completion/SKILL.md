@@ -40,7 +40,7 @@ The same bar applies to summaries, subagent reports, and CI statuses:
 ## Red flags
 
 - "It compiles" offered as proof of behaviour.
-- Quoting a previous test run instead of running the suite now.
+- Quoting a previous test run instead of running the relevant tests now.
 - Screenshots or output from before the change under review.
 - A long list of "should" statements.
 - Reporting a percentage, count, or status from memory.

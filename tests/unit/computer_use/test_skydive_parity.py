@@ -1261,6 +1261,10 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
     for bad_utterance in (
         "Delete the video project in CapCut",
         "Send an email to the client",
+        "Send a Slack message to Bob",
+        "Message Bob on Slack",
+        "Reply on Slack",
+        "Post in Slack",
         "Enter my password in Safari",
         "Approve the payment checkout",
         "Transfer $500 to Bob",
@@ -1283,6 +1287,103 @@ async def test_reflex_allows_everyday_desktop_verbs_and_blocks_destructive_inten
         )
         assert verdict.allowed is False
         assert verdict.reason == "unsafe_utterance_token"
+
+    # Bare "Open up Slack." is safe navigation (not a messaging verb).
+    slack_open = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="open_app",
+        target_app_id="com.tinyspeck.slackmacgap",
+        confidence=0.95,
+    )
+    slack_verdict = await evaluate_reflex_safety(
+        slack_open,
+        utterance="Open up Slack.",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+    )
+    assert slack_verdict.allowed is True
+
+    # check_utterance_tokens=False lets pure single-app nav skip token collisions
+    # while STILL failing closed on hard-denied/policy-blocked/secure-input/approval gates
+    # and STILL enforcing utterance tokens on non-nav actions like worker_start.
+    email_open = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="open_app",
+        target_app_id="com.example.Email",
+        confidence=1.0,
+    )
+    email_verdict = await evaluate_reflex_safety(
+        email_open,
+        utterance="Open Email",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        check_utterance_tokens=False,
+    )
+    assert email_verdict.allowed is True
+
+    keychain_open = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="open_app",
+        target_app_id="com.apple.keychainaccess",
+        confidence=1.0,
+    )
+    keychain_verdict = await evaluate_reflex_safety(
+        keychain_open,
+        utterance="Open Keychain Access",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        check_utterance_tokens=False,
+    )
+    assert keychain_verdict.allowed is False
+    assert keychain_verdict.reason.startswith("hard_denied_app:")
+
+    store.block_app("com.tinyspeck.slackmacgap")
+    blocked_slack = await evaluate_reflex_safety(
+        slack_open,
+        utterance="Open Slack",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        check_utterance_tokens=False,
+    )
+    assert blocked_slack.allowed is False
+    assert blocked_slack.reason.startswith("policy_blocked:")
+
+    worker_send = ReflexDecision(
+        intent_class="safe_immediate_action",
+        action_kind="worker_start",
+        target_app_id="com.example.Email",
+        worker_goal="Send an email to the client",
+        confidence=1.0,
+    )
+    worker_verdict = await evaluate_reflex_safety(
+        worker_send,
+        utterance="Send an email to the client",
+        snapshot=snap,
+        policy_store=store,
+        decision_generation=1,
+        current_generation=1,
+        pending_card=False,
+        system2_computer_active=False,
+        check_utterance_tokens=False,
+    )
+    assert worker_verdict.allowed is False
+    assert worker_verdict.reason == "unsafe_utterance_token"
 
 
 # ---------------------------------------------------------------------------

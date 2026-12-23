@@ -807,3 +807,42 @@ def test_classify_reports_a_quiet_owner_as_wedged_with_the_measured_age() -> Non
     skewed = make_record()
     skewed.heartbeat_at = time.time() + 60
     assert registry.classify(skewed, check_zombie=False).heartbeat_age_s == 0.0
+
+
+def test_recorded_cwds_matches_a_scan_without_checking_any_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The library asks this once per session, so an unchanged record must cost a stat.
+
+    It signalled every runtime's pid and re-read every record each time, for a folder.
+    """
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    live, dead = make_record(), make_record(pid=gone.pid)
+    live.session_id, live.cwd = "s-live", "/work/live"
+    dead.session_id, dead.cwd = "s-dead", "/work/dead"
+    registry.publish(live, root=tmp_path)
+    registry.publish(dead, root=tmp_path)
+    (registry.run_dir(tmp_path) / "999.json").write_text("{")
+    expected = [(r.session_id, r.cwd) for r, _ in registry.scan(tmp_path, reap=False)]
+    assert sorted(expected) == [("s-dead", "/work/dead"), ("s-live", "/work/live")]
+
+    def refuse(*_a: object, **_k: object) -> None:
+        raise AssertionError("checked a pid")
+
+    monkeypatch.setattr(registry, "classify", refuse)
+    assert registry.recorded_cwds(tmp_path) == expected
+    parsed: list[object] = []
+    real = SessionRecord.from_json
+    monkeypatch.setattr(
+        SessionRecord, "from_json", staticmethod(lambda raw: parsed.append(raw) or real(raw))
+    )
+    assert registry.recorded_cwds(tmp_path) == expected
+    assert parsed == [], "an unchanged record was read again"
+
+    live.cwd = "/work/moved"
+    registry.publish(live, root=tmp_path)
+    registry.unpublish(gone.pid, root=tmp_path)
+    assert registry.recorded_cwds(tmp_path) == [("s-live", "/work/moved")]
+    assert len(parsed) == 1, "only the record that changed is read"
+    assert (registry.run_dir(tmp_path) / "999.json").exists(), "a reader removes nothing"

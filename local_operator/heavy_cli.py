@@ -19,10 +19,12 @@ them). These three verbs give a shell, a script or an operator the same queue:
 
 CONSTRAINTS. Locking semantics belong to ``heavy_lease`` and are reused, never
 re-implemented: ``run`` acquires through :func:`heavy_lease.acquire` exactly as
-the ``bash`` tool does, so a CLI holder and a tool holder queue behind each other
-in one FIFO-less slot pool. ``wait`` never probes a flock — a probe would briefly
-take the slot and could make a real acquirer's non-blocking attempt fail — it
-reads the holder records, the same source ``lop services status`` trusts.
+the ``bash`` tool does, so a CLI holder and a tool holder stand in one line,
+first come first served. ``run`` always takes a full slot, never the small-job
+lane: without a systemd scope nothing here enforces a memory cap on its payload.
+``wait`` never probes a flock — a probe would briefly take the slot and could
+make a real acquirer's non-blocking attempt fail — it reads the holder records,
+the same source ``lop services status`` trusts.
 
 Exit codes: ``wait``/``run`` return :data:`EXIT_TIMED_OUT` (75, ``EX_TEMPFAIL``)
 when the queue bound runs out, so a script can tell "never ran" from a command
@@ -294,6 +296,11 @@ def run_command(
             settings = heavy_lease.configured_settings()
             bound = timeout if timeout is not None else settings.wait_seconds
             last_note: list[float] = []
+            # What the run says it may use. Only a declaration where no scope
+            # enforces it, but without one the small-job lane has to stay shut
+            # for this whole run (heavy_lease._fits), and `heavy run` was 16 of
+            # the 23 h held in the recorded day.
+            declared = heavy_scope.resolve_limits(argv, os.environ, runtime_max=runtime_max)
 
             def _on_wait(line: str) -> None:
                 # acquire() offers a line about once a second; print one per
@@ -314,6 +321,7 @@ def run_command(
                     # credential store to redact against; it is shown verbatim
                     # by `lop services status`, like a `ps` listing would.
                     command=shlex.join(argv),
+                    memory_mb=declared.memory_budget_mb,
                     on_wait=_on_wait,
                     aborted=lambda: bool(received),
                 )
@@ -325,6 +333,8 @@ def run_command(
                 return EXIT_TIMED_OUT
             if isinstance(result, heavy_lease.InheritedLease):
                 print(heavy_lease.nested_line(result), file=out, flush=True)
+            # Only a caller that passes `foreground_seconds` gets this one.
+            assert not isinstance(result, heavy_lease.Queued)
             lease = result
         if received:
             return 128 + received[0]
@@ -425,7 +435,16 @@ def run_command(
                 # leader may well exit 0 from its own SIGTERM handler. Which
                 # signal `heavy run` received (and forwarded), by name.
                 evidence["cancelled"] = heavy_lease.signal_name(received[0])
+            long_hold = (
+                heavy_lease.long_hold_line(
+                    lease.held_seconds, len(heavy_lease.waiting_line(heavy_lease.lease_dir()))
+                )
+                if isinstance(lease, heavy_lease.Lease)
+                else None
+            )
             lease.release(exit_code=exit_code[0] if exit_code else None, extra=evidence)
+            if long_hold is not None:
+                print(long_hold, file=out, flush=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -475,10 +494,8 @@ def status_command(*, out: TextIO | None = None, now: float | None = None) -> in
     # line above already gives pid/session/age; the matching ``take`` line
     # below adds its label and absolute start time.
     #
-    # No waiter count, deliberately: waiters poll a non-blocking flock and
-    # leave no trace until they win or time out, so counting them would need a
-    # new per-waiter registry (writes on every queue entry, plus stale cleanup
-    # for killed waiters) — not cheap, and not needed to prove serialization.
+    # The waiter count is on the first row (heavy_lease.status_line): waiters now
+    # hold a ticket each, whose lock also proves the waiter is alive.
     path = heavy_audit.audit_path(directory)
     events = heavy_audit.tail(directory, STATUS_EVENTS)
     if not events:
