@@ -139,6 +139,15 @@ ALLOWED = [
             "python3 -c 'import sys; print(len(sys.stdin.read()))'"
         },
     ),
+    # Watch 2026-12-23: a worktree path ending in "-guard" and a standalone
+    # markdown "**" token are not a cd into the guard dir plus a key-file glob.
+    (
+        "bash",
+        {
+            "command": "cd ~/repos/app/.worktrees/qa-sample-publish-guard; "
+            "cat > msg.txt <<'EOF'\n- ** retire-dataset is safe\nEOF"
+        },
+    ),
 ]
 
 
