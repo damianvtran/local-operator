@@ -144,7 +144,7 @@
   "cli.sessions_move_workset.plan_stopped": "工作文件没有发送。没有移动任何内容：你已确认把它们发送到{device}，但它已无法接收，因此对话及其文件仍在{source}上。",
   "cli.sessions_move_workset.cannot_send": "没有移动任何内容。预览显示这些文件夹会发送到{device}，但实际无法发送。所有内容仍在{source}上：",
   "cli.sessions_move_workset.cannot_send_how": "请重新运行预览，或添加--leave-folder PATH，在不带某个文件夹的情况下移动，并将它留在{source}上。",
-  "cli.sessions_move_workset.still_running": "向{device}的移动仍在进行，可能会自行完成。请不要重新开始。要检查，请运行`lop sessions --peer {device} --all`：当{session}出现在列表中时，移动就已完成。",
+  "cli.sessions_move_workset.still_running": "向{device}的移动仍在进行，可能会自行完成。请勿重新发起。如需检查，请运行`lop sessions --peer {device} --all`：当{session}出现在列表中时，移动就已完成。",
   "cli.sessions_move_workset.owner_outdated": "{device}上的lop版本过旧，无法说明移动会把哪些工作留在那里，因此没有移动任何内容。请在{device}上更新lop后重试。",
-  "cli.sessions_move_workset.yes_named": "--yes未确认：此对话的命令中提到了{source}上含有未保存工作或无法检查的文件夹，而移动会把它们留在那里。没有移动任何内容。请先用--dry-run查看，然后使用--confirm-working-set和它显示的digest重新运行，或使用--without-working-set。"
+  "cli.sessions_move_workset.yes_named": "--yes未确认：此对话的命令中提到了{source}上含有未保存工作或无法检查的文件夹，而移动会把它们留在那里。没有移动任何内容。请先用--dry-run查看，然后使用--confirm-working-set加上--dry-run显示的摘要重新运行，或使用--without-working-set重新运行。"
 }

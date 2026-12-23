@@ -1,0 +1,231 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-fr",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "fr",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "7f8e0511867f7b0ecace6a2f8481b472f504df919b1b4a463577a6dd3706cf3e",
+ "target_sha256": "8e82b2685dfc8051dbe8f9f0866929622abff59bc10e7da6a930e732f230b668",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [
+  "withheld_secret",
+  "withheld_history",
+  "brings_summary",
+  "help_dry_run"
+ ],
+ "first_audit": {
+  "audit_id": "pr5714-r1-fr",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 6,
+  "still_current_and_confirmed": [
+   "reason.already_merged",
+   "unclear_lead",
+   "unknown_transcript",
+   "yes_unclear"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": [
+   "mentioned_unsaved",
+   "withheld_more"
+  ]
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "withheld_secret",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"retenu\" also means \"selected\" in French, so a file that stays behind could read as one chosen to travel; now \"non envoyé\".",
+   "before": "retenu (ressemble à un secret) : {path}",
+   "after": "non envoyé (ressemble à un secret) : {path}"
+  },
+  {
+   "key": "withheld_history",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"retenu\" also means \"selected\" in French, so a file that stays behind could read as one chosen to travel; now \"non envoyé\".",
+   "before": "retenu (contenu ressemblant à un secret dans des commits non poussés) : {path}",
+   "after": "non envoyé (contenu ressemblant à un secret dans des commits non poussés) : {path}"
+  },
+  {
+   "key": "withheld_unscannable",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"retenu\" also means \"selected\" in French, so a file that stays behind could read as one chosen to travel; now \"non envoyé\".",
+   "before": "retenu (impossible de vérifier s’il contient des secrets : binaire ou plus de 1 Mo) : {path}",
+   "after": "non envoyé (impossible de vérifier s’il contient des secrets : binaire ou plus de 1 Mo) : {path}"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"retenu\" also means \"selected\" in French, so a file that stays behind could read as one chosen to travel; now \"non envoyé\".",
+   "before": "autres fichiers retenus : {count} ; --json les liste tous",
+   "after": "autres fichiers non envoyés : {count} ; --json les liste tous"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"non validé\" reads as \"not approved\" on a confirmation screen, and the fr guide rejects \"validation\" for commit; now \"non commité\".",
+   "before": "fichiers non validés : {files}, commits absents de tout dépôt distant : {commits}",
+   "after": "fichiers non commités : {files}, commits absents de tout dépôt distant : {commits}"
+  },
+  {
+   "key": "brings_summary",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"non validé\" reads as \"not approved\" on a confirmation screen, and the fr guide rejects \"validation\" for commit; now \"non commité\". Existing key on the same screen.",
+   "before": "{worktrees, plural, one {# worktree} other {# worktrees}} · {commits, plural, one {# commit non poussé} other {# commits non poussés}} · {files, plural, one {# fichier non validé} other {# fichiers non validés}} · {size}",
+   "after": "{worktrees, plural, one {# worktree} other {# worktrees}} · {commits, plural, one {# commit non poussé} other {# commits non poussés}} · {files, plural, one {# fichier non commité} other {# fichiers non commités}} · {size}"
+  },
+  {
+   "key": "help_dry_run",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"non validé\" reads as \"not approved\" on a confirmation screen, and the fr guide rejects \"validation\" for commit; now \"non commité\". Existing key, kept in step.",
+   "before": "afficher les fichiers de travail de la conversation (worktrees git, travail non poussé ou non validé) concernés par ce déplacement, sans rien déplacer",
+   "after": "afficher les fichiers de travail de la conversation (worktrees git, travail non poussé ou non commité) concernés par ce déplacement, sans rien déplacer"
+  },
+  {
+   "key": "cannot_send_how",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "\"déplacer sans un dossier\" has no object and echoes \"without a single folder\".",
+   "before": "Relancez l’aperçu, ou ajoutez --leave-folder PATH pour déplacer sans un dossier et le laisser sur {source}.",
+   "after": "Relancez l’aperçu, ou ajoutez --leave-folder PATH pour déplacer la conversation sans ce dossier et le laisser sur {source}."
+  },
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes n’a rien confirmé : des commandes de cette conversation nomment des dossiers de {source} qui contiennent du travail non enregistré ou qui n’ont pas pu être vérifiés, et un déplacement les y laisse. Rien n’a été déplacé. Examinez-les avec --dry-run, puis relancez avec --confirm-working-set et le digest affiché, ou avec --without-working-set.",
+   "after": "--yes n’a rien confirmé : des commandes de cette conversation nomment des dossiers de {source} qui contiennent du travail non enregistré ou qui n’ont pas pu être vérifiés, et un déplacement les y laisse. Rien n’a été déplacé. Examinez-les avec --dry-run, puis relancez avec --confirm-working-set et le digest qu’affiche --dry-run, ou avec --without-working-set."
+  },
+  {
+   "key": "branches_more",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "non affichées : {count} de plus ; --json les liste toutes",
+   "after": "non affichées : {count} de plus ; --json les liste toutes"
+  },
+  {
+   "key": "branches_stay",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "{repo} : ces branches locales ont des commits absents de tout dépôt distant. Elles ne sont pas déplacées et restent sur {source} : {branches}",
+   "after": "{repo} : ces branches locales ont des commits absents de tout dépôt distant. Elles ne sont pas déplacées et restent sur {source} : {branches}"
+  },
+  {
+   "key": "cannot_send",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "Rien n’a été déplacé. L’aperçu indiquait que ces dossiers seraient envoyés vers {device}, mais c’est impossible. Tout est encore sur {source} :",
+   "after": "Rien n’a été déplacé. L’aperçu indiquait que ces dossiers seraient envoyés vers {device}, mais c’est impossible. Tout est encore sur {source} :"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "Non inclus, car cette conversation ne fait que mentionner ces dossiers ou les nommer dans une commande. Ils restent sur {source}, et chacun contient du travail non enregistré ou n’a pas pu être vérifié :",
+   "after": "Non inclus, car cette conversation ne fait que mentionner ces dossiers ou les nommer dans une commande. Ils restent sur {source}, et chacun contient du travail non enregistré ou n’a pas pu être vérifié :"
+  },
+  {
+   "key": "owner_outdated",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "{device} utilise une version de lop trop ancienne pour indiquer quel travail un déplacement y laisserait : rien n’a été déplacé. Mettez lop à jour sur {device}, puis réessayez.",
+   "after": "{device} utilise une version de lop trop ancienne pour indiquer quel travail un déplacement y laisserait : rien n’a été déplacé. Mettez lop à jour sur {device}, puis réessayez."
+  },
+  {
+   "key": "plan_stopped",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "Les fichiers de travail n’ont pas été envoyés. Rien n’a été déplacé : vous avez confirmé leur envoi vers {device}, mais il ne peut plus les recevoir ; la conversation et ses fichiers sont donc toujours sur {source}.",
+   "after": "Les fichiers de travail n’ont pas été envoyés. Rien n’a été déplacé : vous avez confirmé leur envoi vers {device}, mais il ne peut plus les recevoir ; la conversation et ses fichiers sont donc toujours sur {source}."
+  },
+  {
+   "key": "reason.history_unscannable",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "ses commits non poussés contiennent des fichiers dans lesquels on ne peut pas chercher de secrets (binaires ou trop volumineux) ; poussez-les d’abord",
+   "after": "ses commits non poussés contiennent des fichiers dans lesquels on ne peut pas chercher de secrets (binaires ou trop volumineux) ; poussez-les d’abord"
+  },
+  {
+   "key": "stashes_stay",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "{repo} : les modifications mises de côté avec git stash ne sont pas déplacées et restent sur {source} (stashes : {count})",
+   "after": "{repo} : les modifications mises de côté avec git stash ne sont pas déplacées et restent sur {source} (stashes : {count})"
+  },
+  {
+   "key": "still_running",
+   "severity": "MINOR",
+   "kind": "typography",
+   "why": "Plain space before : or ; let the mark wrap onto its own line; the fr guide requires U+202F.",
+   "before": "Le déplacement vers {device} est toujours en cours et peut se terminer tout seul. Ne le relancez pas. Pour vérifier, exécutez `lop sessions --peer {device} --all` : quand {session} y apparaît, le déplacement est terminé.",
+   "after": "Le déplacement vers {device} est toujours en cours et peut se terminer tout seul. Ne le relancez pas. Pour vérifier, exécutez `lop sessions --peer {device} --all` : quand {session} y apparaît, le déplacement est terminé."
+  }
+ ]
+}

@@ -1,0 +1,129 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-ru",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "ru",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "afc37d58dde0033c9e909f35e45a40a9c452f915466f00d88b16d3e4be8eb2e2",
+ "target_sha256": "b4b8e94e63f534f69eb00c0586dfc02667fe8bc1ea47d58c65ca2bdc84f1883a",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [],
+ "first_audit": {
+  "audit_id": "pr5714-r1-ru",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 6,
+  "still_current_and_confirmed": [
+   "reason.left_by_choice",
+   "reason.already_merged",
+   "unsaved_counts",
+   "unclear_lead",
+   "unknown_transcript",
+   "yes_unclear"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": []
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "reason.history_unscannable",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Agrees with every sibling reason; \"её\" had nothing to refer to.",
+   "before": "в её неотправленных commit есть файлы, которые нельзя проверить на секреты (двоичные или слишком большие); сначала выполните push",
+   "after": "в его неотправленных commit есть файлы, которые нельзя проверить на секреты (двоичные или слишком большие); сначала выполните push"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"её не удалось проверить\" referred to the unsaved work, not the folder.",
+   "before": "Не включены, потому что этот разговор только упоминает эти папки или называет их в команде. Они остаются на {source}, и в каждой есть несохранённая работа или её не удалось проверить:",
+   "after": "Не включены, потому что этот разговор только упоминает эти папки или указывает их в команде. Они остаются на {source}. В каждой есть несохранённая работа, или папку не удалось проверить:"
+  },
+  {
+   "key": "branches_stay",
+   "severity": "MINOR",
+   "kind": "term",
+   "why": "Same words for a remote as unsaved_counts.",
+   "before": "{repo}: в этих локальных ветках есть commit, которых нет ни на одном remote. Они не переносятся и остаются на {source}: {branches}",
+   "after": "{repo}: в этих локальных ветках есть commit, которых нет ни в одном удалённом репозитории. Они не переносятся и остаются на {source}: {branches}"
+  },
+  {
+   "key": "cannot_send",
+   "severity": "MINOR",
+   "kind": "term",
+   "why": "One word for preview across the move strings.",
+   "before": "Ничего не перенесено. В предварительном просмотре говорилось, что эти папки будут отправлены на {device}, но отправить их нельзя. Всё по-прежнему на {source}:",
+   "after": "Ничего не перенесено. Предпросмотр показывал, что эти папки будут отправлены на {device}, но отправить их нельзя. Всё по-прежнему на {source}:"
+  },
+  {
+   "key": "cannot_send_how",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "One word for preview; \"this folder\" had no referent and the verb no object.",
+   "before": "Запустите предварительный просмотр ещё раз или добавьте --leave-folder PATH, чтобы перенести без этой папки и оставить её на {source}.",
+   "after": "Запустите предпросмотр ещё раз или добавьте --leave-folder PATH, чтобы перенести разговор без указанной папки и оставить её на {source}."
+  },
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes ничего не подтвердил: команды этого разговора называют папки на {source}, в которых есть несохранённая работа или которые не удалось проверить, а при переносе они остаются там. Ничего не перенесено. Просмотрите их с --dry-run, затем запустите снова с --confirm-working-set и показанным digest или с --without-working-set.",
+   "after": "--yes ничего не подтвердил: в командах этого разговора указаны папки на {source}, в которых есть несохранённая работа или которые не удалось проверить, а при переносе они остаются там. Ничего не перенесено. Просмотрите их с --dry-run, затем запустите снова с --confirm-working-set и дайджестом, который выведет --dry-run, либо с --without-working-set."
+  }
+ ]
+}

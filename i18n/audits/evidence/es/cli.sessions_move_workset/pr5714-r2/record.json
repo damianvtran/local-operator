@@ -1,0 +1,91 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-es",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "es",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "1d318124c08f72df599cf7f1e214fc33c03bb33fface654d5899bad07ff94043",
+ "target_sha256": "71030309e016f5fe4bf7dea219b2ba43e7fc3ef08ff57847c7defeeacd39bf0b",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [],
+ "first_audit": {
+  "audit_id": "pr5714-r1-es",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 7,
+  "still_current_and_confirmed": [
+   "reason.left_by_choice",
+   "unsaved_counts",
+   "unclear_lead",
+   "unknown_transcript",
+   "yes_unclear",
+   "subagents_stay"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": [
+   "withheld_more"
+  ]
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes no confirmó nada: los comandos de esta conversación nombran carpetas de {source} que tienen trabajo sin guardar o que no se pudieron revisar, y un movimiento las deja allí. No se movió nada. Revísalas con --dry-run y vuelve a ejecutar con --confirm-working-set y el digest que muestra, o con --without-working-set.",
+   "after": "--yes no confirmó nada: los comandos de esta conversación nombran carpetas de {source} que tienen trabajo sin guardar o que no se pudieron revisar, y un movimiento las deja allí. No se movió nada. Revísalas con --dry-run y vuelve a ejecutar con --confirm-working-set y el digest que muestra --dry-run, o con --without-working-set."
+  }
+ ]
+}
