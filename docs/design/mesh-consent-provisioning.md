@@ -295,6 +295,10 @@ has done the real work long ago; the product just never looked there.
 
 ### 3.2 The replacement: broker the owner's existing forge auth
 
+> **Current behaviour differs from this proposal in one arm:** the owner's `gh`
+> login (item 3) is not lent. Only a GitHub App or a token GitHub confirms as
+> fine-grained is; the network guide's ladder is the authority.
+
 A **source ladder** on the owner, resolved at serve time, strongest first:
 
 1. **`GITHUB_APP`** — if configured, today's mint path runs unchanged (keep it: it is

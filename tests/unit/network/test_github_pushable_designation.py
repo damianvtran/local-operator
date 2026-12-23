@@ -88,8 +88,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Env:
 
 
 #: A token-arm value. Synthetic; the fake forge authenticates by exact value.
-TOKEN = "ghp_designation_test_token_000000000000001"
-OTHER_TOKEN = "ghp_designation_other_account_00000000001"
+#: Made up; the prefix is what the owner's limited-token check looks at first.
+TOKEN = github_mod.LIMITED_TOKEN_PREFIX + "designation-one"
+OTHER_TOKEN = github_mod.LIMITED_TOKEN_PREFIX + "designation-two"
 
 
 def _repo(full_name: str, *, push: bool = True) -> dict[str, Any]:
@@ -144,6 +145,11 @@ class _FakeGithubApi:
                 return rows[(page - 1) * per_page : page * per_page]
 
             def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/user":
+                    # The owner's token check, kept out of ``gets`` and of the forced
+                    # failures: the cells here are about the LISTING.
+                    self._json(200, {"login": "octo"})
+                    return
                 with lock:
                     forge.gets.append(self.path)
                 if forge.fail_status:
@@ -363,7 +369,7 @@ def test_r5_two_relays_keep_raw_listing_detail_out_of_borrower_and_owner_outputs
     # The shared paired fixture stubs the PAT value, but not stored account
     # metadata. Readiness must still match a real synthetic account hint; never
     # loosen the production unknown-hint fence just to make this probe pass.
-    _seed_secret(owner, github_mod.TOKEN_SECRET_NAME, "synthetic-pat")
+    _seed_secret(owner, github_mod.TOKEN_SECRET_NAME, "github_pat_synthetic")
     api.forge.fail_status = status
     api.forge.fail_message = "UPSTREAM_LISTING_MARKER_3842"
     monkeypatch.setattr(github_mod, "default_minter", api.minter)
@@ -483,7 +489,7 @@ def test_two_relays_explicit_clear_then_use_default_restores_only_the_enumerated
     mesh = request.getfixturevalue("github_mesh")
     owner, node = mesh.a.root, mesh.b.root
     _config(owner, repositories=["acme/one"], excluded=["acme/blocked"])
-    api.forge.user_repos["synthetic-pat"] = [
+    api.forge.user_repos["github_pat_synthetic"] = [
         _repo("acme/one"),
         _repo("acme/two"),
         _repo("acme/blocked"),

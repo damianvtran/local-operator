@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "locale": "vi",
+  "namespace": "wire.tool_rows.bridge.members",
+  "history_sha256": "3cd0e7467452e818960db0119909ec1c50505fec9e96a91f6f6f8a5945375477",
+  "entries": [
+    {
+      "locale": "vi",
+      "namespace": "wire.tool_rows.bridge.members",
+      "source_sha256": "9e82b55caa3dfc79531158762600d7615715cfebe79a2ac329973844dbdbf9d8",
+      "translator": {
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-23",
+        "fallback_used": false,
+        "agent": "i18n-translator",
+        "session": "8daa1aa9046e",
+        "job": "9c9a4e3af9f7"
+      },
+      "auditor": {
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-12-23",
+        "fallback_used": false,
+        "agent": "i18n-auditor",
+        "session": "1c0b233f81f1",
+        "job": "253943a7ea13",
+        "result": "passed",
+        "findings": 1
+      },
+      "status": "passed",
+      "note": "Independent text audit, terminal. 1 MAJOR fixed by auditor per manager: remove.unchanged dropped 'already' (no-op read as not-found); now 'Đã không còn trong cuộc trò chuyện'. Conversation umbrella matches roster. No ICU, placeholders or bidi. Text-only, not render proof."
+    }
+  ]
+}

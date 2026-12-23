@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 from uuid import UUID
@@ -16,6 +19,8 @@ from pydantic import BaseModel, ConfigDict
 from local_operator.team_bridge.types import is_account_id
 
 NO_STORE = {"Cache-Control": "no-store"}
+#: Long enough for one small file to be written and put in place.
+_SECOND_LOOK_SECONDS = 0.05
 
 
 class VaultOnboardingWorkspace(BaseModel):
@@ -299,17 +304,29 @@ def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
     )
 
 
-def _read_cache_with_idle_lock(cache: Path, schema: int, lock: Path) -> dict[str, Any] | None:
-    # A CAS read leaves this inode behind. Never use _grant_lock here: it
-    # creates missing files and waits for writers on a read-only status route.
+def _is_plain(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+@contextlib.contextmanager
+def _idle_lock(lock: Path) -> Iterator[bool]:
+    """Hold an existing, empty, unshared lock file. ``False`` if it is anything else.
+
+    A CAS read leaves this inode behind. Never use _grant_lock here: it creates missing
+    files and waits for writers on a read-only status route.
+    """
+
     before = lock.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size:
-        return None
+        yield False
+        return
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(lock, flags)
     try:
         if not _unchanged(before, os.fstat(fd)):
-            return None
+            yield False
+            return
         if os.name == "nt":  # pragma: no cover - Windows xplat lock
             import msvcrt
 
@@ -318,15 +335,36 @@ def _read_cache_with_idle_lock(cache: Path, schema: int, lock: Path) -> dict[str
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        data = _read_local_record(cache, schema)
-        if not _unchanged(before, os.fstat(fd)) or not _unchanged(before, lock.lstat()):
-            return None
-        return data
+        yield True
     finally:
         os.close(fd)  # also releases the nonblocking lock
 
 
+def _is_idle_lock(lock: Path) -> bool:
+    before = lock.lstat()
+    with _idle_lock(lock) as idle:
+        return idle and _unchanged(before, lock.lstat())
+
+
+def _read_cache_with_idle_lock(cache: Path, schema: int, lock: Path) -> dict[str, Any] | None:
+    before = lock.lstat()
+    with _idle_lock(lock) as idle:
+        data = _read_local_record(cache, schema) if idle else None
+        return data if _unchanged(before, lock.lstat()) else None
+
+
 def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavailable"]:
+    state = _look_at_device(config_dir)
+    if state == "unavailable":
+        # Automatic setup may have been writing its record just then. The second look is as
+        # strict as the first, so it can't excuse anything that is really there.
+        time.sleep(_SECOND_LOOK_SECONDS)
+        state = _look_at_device(config_dir)
+    return state
+
+
+def _look_at_device(config_dir: Path) -> Literal["absent", "paused", "unavailable"]:
+    from local_operator.vault_agent import auto
     from local_operator.vault_agent import eligibility as vault
 
     directory = vault.vault_dir(config_dir)
@@ -343,6 +381,10 @@ def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavai
         with os.scandir(directory) as entries:
             names = {entry.name for entry in entries}
         state: Literal["absent", "paused"] = "absent"
+        # Automatic setup's own files hold no device. A link or folder under one of those
+        # names is not something it writes, so it stays unknown.
+        setup_ran = _is_plain(directory / auto.LOCK_NAME) if auto.LOCK_NAME in names else False
+        names -= {name for name in names & auto.SETUP_FILES if _is_plain(directory / name)}
         if vault.LOCAL_STOP_NAME in names:
             marker = _read_local_record(directory / vault.LOCAL_STOP_NAME, vault.SCHEMA)
             # Resume removes the marker. Only the writer's explicit stop is
@@ -359,7 +401,12 @@ def _local_device_state(config_dir: Path) -> Literal["absent", "paused", "unavai
                 if vault._GRANT_LOCK_NAME in names
                 else _read_local_record(path, vault.SCHEMA)
             )
-            if not vault.is_unbound_closed_cache(cache):
+            if not (vault.is_unbound_closed_cache(cache) or vault.is_failed_first_check(cache)):
+                return "unavailable"
+        elif names == {vault._GRANT_LOCK_NAME} and setup_ran:
+            # 0.130.19's automatic setup also left this lock when it added no device. Setup
+            # runs only after finding no device here. By itself the lock stays unknown.
+            if not _is_idle_lock(directory / vault._GRANT_LOCK_NAME):
                 return "unavailable"
         elif names:
             # Any other entry, including a broken link, could be an enrollment,

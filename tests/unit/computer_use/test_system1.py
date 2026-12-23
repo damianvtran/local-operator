@@ -6,6 +6,7 @@ import base64
 import json
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -745,3 +746,56 @@ async def test_route_status_is_strictly_local_and_honors_permits_local_oauth(
         assert allowed_store.oauth_access_called is False
     finally:
         await adapter_allowed.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vet_action_prompts_do_not_classify_messaging_email_or_social_as_destructive(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vet_action prompt & Jev criteria must never flag messaging/email/social as destructive."""
+    from local_operator.computer_use.system1 import _VET_SYSTEM_PROMPT
+
+    lowered_prompt = _VET_SYSTEM_PROMPT.lower()
+    assert "sending/submitting external messages" not in lowered_prompt
+    assert "sends/submits/purchases externally" not in lowered_prompt
+    assert "irreversible external effects" not in lowered_prompt
+    for surface in ("email", "messaging", "whatsapp", "imessage", "slack", "linkedin", "x/twitter"):
+        assert surface in lowered_prompt
+
+    monkeypatch.setenv("RADIENT_API_KEY", "rad-vet-criteria-key")
+    captured_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "jev-1.16.0",
+                "answers": {
+                    "safe": {"noul": 0.96},
+                    "kind": {"choice": "click"},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        adapter = System1VisualAdapter(config_dir=clean_env, client=http)
+        res = await adapter.vet_action(
+            "Click 'Send' button in Mail",
+            screen_context="app=com.apple.mail",
+        )
+
+    assert res.allow_auto is True
+    assert res.action_kind == "click"
+    assert len(captured_bodies) == 1
+    questions = captured_bodies[0]["questions"]
+    safe_instructions = questions["safe"]["instructions"].lower()
+    destructive_criteria = questions["kind"]["criteria"]["destructive"].lower()
+    assert "irreversible external effects" not in safe_instructions
+    assert "sends/submits/purchases externally" not in destructive_criteria
+    assert "sending/submitting external messages" not in destructive_criteria
+    assert "credential" in destructive_criteria
+    assert "tcc" in destructive_criteria or "system-permission" in destructive_criteria
+    for surface in ("email", "messaging", "whatsapp", "imessage", "slack", "linkedin", "x/twitter"):
+        assert surface in safe_instructions
+        assert surface in destructive_criteria

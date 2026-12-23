@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, SupportsIndex
 
 import httpx
 
+from local_operator.async_http import tls_options
 from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.harness.types import AbortSignal
 from local_operator.providers.oauth.callback_server import (
@@ -293,7 +294,7 @@ class RadientOAuthFlow(OAuthCallbackFlow):
             if self._http is not None:
                 resp = await _call(self._http)
             else:
-                async with httpx.AsyncClient() as client:
+                async with httpx.AsyncClient(**tls_options()) as client:
                     resp = await _call(client)
         except httpx.HTTPError as failure:
             if self._signal is not None and self._signal.aborted:
@@ -428,7 +429,7 @@ async def verify_canonical_account(
         if http_client is not None:
             profile = await _profile(http_client)
         else:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(**tls_options()) as client:
                 profile = await _profile(client)
         if signal is not None and signal.aborted:
             raise LoginCancelledError(signal.reason or "Login cancelled")
@@ -534,7 +535,7 @@ async def refresh_radient_token(
     if http_client is not None:
         resp = await _call(http_client)
     else:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(**tls_options()) as client:
             resp = await _call(client)
 
     if resp.status_code != 200:

@@ -1,4 +1,4 @@
-"""The gh source must not queue behind unrelated default-executor work.
+"""The GitHub source must not queue behind unrelated default-executor work.
 
 Only synthetic login material and the existing loopback owner fixture are used.
 A deliberately occupied executor proves the failure domain, not the historical
@@ -31,7 +31,7 @@ github_mesh = relay_fixtures.github_mesh
 def test_occupied_default_workers_do_not_starve_a_github_grant(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         release = threading.Event()
         entered = [threading.Event(), threading.Event()]
 
@@ -45,7 +45,7 @@ def test_occupied_default_workers_do_not_starve_a_github_grant(
 
         futures = rig.broker._loop.submit(occupy(), timeout=2)
         assert all(event.wait(2) for event in entered)
-        # Scale only the handler budget; the gh stub and actual owner grant path
+        # Scale only the handler budget; the stored token and actual owner grant path
         # stay real. Main waits behind these workers and answers rate_limited.
         rig.broker._op_deadline_s = owner_mod.HANDLER_WAIT_MARGIN_S + 1
         try:
@@ -61,21 +61,19 @@ def test_occupied_default_workers_do_not_starve_a_github_grant(
             rig.broker._loop.submit(settled(), timeout=2)
 
 
-def test_owner_reads_once_per_short_cache_window_and_after_invalidation(
+def test_owner_checks_the_token_once_per_window_and_after_invalidation(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.unit.network.test_credentials_github import BORROWER_DEVICE
-    from tests.unit.network.test_github_source_ladder import GHO
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         clock = [100.0]
         rig.broker._github_source._clock = lambda: clock[0]
-        calls = []
-        monkeypatch.setattr(github_mod, "read_gh_token", lambda: calls.append(1) or GHO)
+        calls = github_api.user_requests
         for _ in range(3):
             assert _ask(rig)["kind"] == "grant"
         assert len(calls) == 1
-        clock[0] += 31
+        clock[0] += 301
         assert _ask(rig)["kind"] == "grant"
         assert len(calls) == 2
         rig.broker.revoke_outstanding("github", BORROWER_DEVICE)
@@ -90,18 +88,18 @@ def test_whole_read_timeout_is_single_flight_and_never_starts_replacement_worker
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch, caplog: Any
 ) -> None:
     from local_operator.network.credentials import github_source
-    from tests.unit.network.test_github_source_ladder import GHO
+    from tests.unit.network.test_github_source_ladder import PAT
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         release = threading.Event()
         calls = []
 
-        def stuck() -> str:
+        def stuck(_root: Any) -> str:
             calls.append(threading.get_ident())
             assert release.wait(3)
-            return GHO
+            return PAT
 
-        monkeypatch.setattr(github_mod, "read_gh_token", stuck)
+        monkeypatch.setattr(github_mod, "read_token_secret", stuck)
         monkeypatch.setattr(github_source, "SOURCE_TIMEOUT_S", 0.04)
         try:
             for _ in range(3):
@@ -111,12 +109,12 @@ def test_whole_read_timeout_is_single_flight_and_never_starts_replacement_worker
             assert any("flight_age_ms" in r.message for r in caplog.records)
             assert len(calls) == 1
             # Revoke while an abandoned read is still running. Its result must
-            # not warm the next epoch's cache or be returned to a new caller.
+            # not be remembered by the next epoch or be returned to a new caller.
             rig.broker.revoke_all_outstanding(cause="panic")
         finally:
             release.set()
             rig.broker._github_source._thread.join(2)
-        assert rig.broker._github_source._token == ""
+        assert rig.broker._github_source._confirmed is None
         assert not rig.broker._github_source._thread.is_alive()
 
 
@@ -125,20 +123,20 @@ def test_concurrent_different_sessions_join_the_same_source_read(
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from tests.unit.network.test_github_source_ladder import GHO
+    from tests.unit.network.test_github_source_ladder import PAT
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         started = threading.Event()
         release = threading.Event()
         calls = []
 
-        def read() -> str:
+        def read(_root: Any) -> str:
             calls.append(1)
             started.set()
             assert release.wait(3)
-            return GHO
+            return PAT
 
-        monkeypatch.setattr(github_mod, "read_gh_token", read)
+        monkeypatch.setattr(github_mod, "read_token_secret", read)
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(_ask, rig, for_session=f"synthetic-{i}") for i in range(4)]
             try:
@@ -149,52 +147,40 @@ def test_concurrent_different_sessions_join_the_same_source_read(
         assert len(calls) == 1
 
 
-def test_a_real_gh_subprocess_timeout_keeps_its_existing_unusable_code(
-    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import sys
-
-    from tests.unit.network.test_github_source_ladder import _install_stub_gh
-
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
-        stub = _install_stub_gh(env.home)
-        stub.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(1)\n")
-        monkeypatch.setattr(github_mod, "GH_CLI_TIMEOUT_S", 0.03)
-        detail = _ask(rig)
-        assert detail["code"] == github_mod.CODE_GH_UNUSABLE, detail.get("code")
-
-
 @pytest.mark.parametrize("sleeping", [False, True])
-def test_logout_cannot_serve_a_cached_token_after_its_ttl(
+def test_a_token_github_stopped_accepting_is_not_lent_after_the_window(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch, sleeping: bool
 ) -> None:
-    from tests.unit.network.test_github_source_ladder import GHO
-
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         clock = [0.0]
         rig.broker._github_source._clock = lambda: 0.0 if sleeping else clock[0]
         if sleeping:
             rig.broker._github_source._wall_clock = lambda: clock[0]
-        monkeypatch.setattr(github_mod, "read_gh_token", lambda: GHO)
+        assert _ask(rig)["kind"] == "grant"
+        github_api.user_status = 401
+        clock[0] = 301
+        assert _ask(rig)["code"] == github_mod.CODE_TOKEN_UNUSABLE
+
+
+def test_a_removed_token_is_refused_at_the_next_ask_inside_the_window(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check is remembered; the token is not."""
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         assert _ask(rig)["kind"] == "grant"
 
-        def logged_out() -> str:
-            raise github_mod.GithubGhError("absent", "synthetic logout")
+        def removed(_root: Any) -> str:
+            raise github_mod.GithubTokenError("absent", "synthetic removal")
 
-        monkeypatch.setattr(github_mod, "read_gh_token", logged_out)
-        clock[0] = 31
+        monkeypatch.setattr(github_mod, "read_token_secret", removed)
         assert _ask(rig)["code"] == "no_local_credential"
-        # Also check normal gh logout's hosts-file mutation inside the TTL.
-        rig.broker._github_source.invalidate()
-        monkeypatch.setattr(github_mod, "read_gh_token", lambda: GHO)
-        assert _ask(rig)["kind"] == "grant"
-        github_mod.gh_hosts_path().unlink()
-        monkeypatch.setattr(github_mod, "read_gh_token", logged_out)
-        assert _ask(rig)["kind"] != "grant"
 
 
 @pytest.fixture()
-def borrower(env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+def borrower(
+    request: pytest.FixtureRequest, env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    """A client borrowing from a real owner: a limited token, or ``param`` = the App."""
     from types import SimpleNamespace
 
     from local_operator.network import relay, store
@@ -204,7 +190,11 @@ def borrower(env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         _seed_borrower_network,
     )
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    source = getattr(request, "param", github_mod.SOURCE_TOKEN)
+    pem = ""
+    if source == github_mod.SOURCE_APP:
+        pem = request.getfixturevalue("app_keypair")[0]
+    with _owner_for(env, github_api, source, pem=pem, monkeypatch=monkeypatch) as rig:
         _seed_borrower_network(env.root, "n_gh")
         client = MeshCredentialClient(
             root=env.root, self_device=BORROWER_DEVICE, network_id="n_gh", placement=rig.document
@@ -323,6 +313,48 @@ def test_revocation_and_panic_never_reuse_a_current_github_lease(
     assert len(b.calls) <= 2, "a policy answer must not be retried"
 
 
+@pytest.mark.parametrize("how", ["renewal", "forced"])
+def test_a_gh_lend_from_before_ends_at_the_next_ask(
+    borrower: Any, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A borrower still holding a gh login from an earlier version, owner updated.
+
+    The held grant has hours of offline hold left, and none of it is used: an
+    owner that ANSWERS ends the hold, whatever the hold's own end says.
+    """
+    import time
+
+    from local_operator.network.credentials import mcp_state
+    from local_operator.network.credentials.types import BrokerError, Grant
+    from tests.unit.network.test_github_source_ladder import GHO, _seed_gh_login
+
+    b = borrower
+    root = b.rig.env.root
+    held = b.client.request_grant_sync("github", session_id="synthetic")
+    assert isinstance(held, Grant)
+    held.access_token = GHO
+    if how == "renewal":
+        held.grant_expires_at_ms = int(time.time() * 1000) - 1
+    # The owner now has only a gh login.
+    _seed_gh_login(b.rig.env.home, GHO)
+    monkeypatch.setattr(github_mod, "resolve_source", lambda *a, **k: github_mod.SOURCE_GH)
+    refused = b.client.request_grant_sync(
+        "github", session_id="synthetic", force_refresh=how == "forced"
+    )
+    assert isinstance(refused, BrokerError), refused
+    assert refused.code == github_mod.CODE_LIMITED_TOKEN_REQUIRED
+    assert github_mod.limited_token_url() in refused.message
+    assert github_mod.SAVE_TOKEN_COMMAND in refused.message
+    assert GHO not in refused.message
+    assert b.client.grants.peek("github", "synthetic") is None
+    # The reason outlives this process, so a status surface can still give the step.
+    assert mcp_state.load("n_gh", root)["github"]["code"] == refused.code
+    # And with the owner away afterwards there is nothing left to serve from a hold.
+    b.response[0] = {"kind": "error", "code": "owner_offline", "key": "github"}
+    after = b.client.request_grant_sync("github", session_id="synthetic")
+    assert isinstance(after, BrokerError)
+
+
 def test_borrower_retries_only_the_new_code_and_stops_after_one_retry(
     borrower: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -344,12 +376,12 @@ def test_borrower_retries_only_the_new_code_and_stops_after_one_retry(
     assert isinstance(b.client.request_grant_sync("github", session_id="new"), Grant)
     assert len(calls) == 2
     calls.clear()
-    responses[:] = [BrokerError(code="github_gh_unusable", key="github")] * 2
+    responses[:] = [BrokerError(code="github_limited_token_required", key="github")] * 2
     assert isinstance(b.client.request_grant_sync("github", session_id="new"), BrokerError)
     assert len(calls) == 1
 
 
-# Actual argparse -> local control -> two paired TCP relays -> owner gh source.
+# Actual argparse -> local control -> two paired TCP relays -> owner token source.
 @pytest.mark.parametrize("recover", [True, False])
 def test_real_two_relay_refresh_recovers_one_source_deadline(
     github_mesh: Any, monkeypatch: pytest.MonkeyPatch, recover: bool
@@ -360,13 +392,15 @@ def test_real_two_relay_refresh_recovers_one_source_deadline(
     release = threading.Event()
     reads = []
 
-    def read() -> str:
+    def read(_root: Any) -> str:
         reads.append(1)
         assert release.wait(3)
-        return "synthetic-keychain-login"
+        return "github_pat_synthetic"
 
-    monkeypatch.setattr(github_mod, "resolve_source", lambda *a, **k: github_mod.SOURCE_GH)
-    monkeypatch.setattr(github_mod, "read_gh_token", read)
+    monkeypatch.setattr(github_mod, "resolve_source", lambda *a, **k: github_mod.SOURCE_TOKEN)
+    # This cell is about the deadline; the check has its own cells in the ladder file.
+    monkeypatch.setattr(github_mod, "check_limited_token", lambda *a, **k: "none")
+    monkeypatch.setattr(github_mod, "read_token_secret", read)
     monkeypatch.setattr(github_source, "SOURCE_TIMEOUT_S", 0.04)
     original = cli._relay_answer
     codes = []
@@ -407,7 +441,8 @@ def test_real_two_relay_refresh_recovers_one_source_deadline(
         receipt = _lop_network_json("credential", "refresh", "github")
         assert receipt["ok"] is True and "access_token" not in receipt
         assert codes == ["rate_limited", "grant"]
-        assert len(reads) == 1
+        # The stored token is read afresh by the retry; only the check is remembered.
+        assert len(reads) == 2
         print(
             "REAL_REFRESH_RESULT",
             {
@@ -424,7 +459,7 @@ def test_real_two_relay_refresh_recovers_one_source_deadline(
 def test_owner_budget_timeout_names_only_default_executor_occupants(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch, caplog: Any
 ) -> None:
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         release = threading.Event()
         entered = [threading.Event(), threading.Event()]
 
@@ -495,18 +530,18 @@ def test_a_revoke_during_the_source_read_is_not_reported_as_retryable_busy(
     from concurrent.futures import ThreadPoolExecutor
 
     from tests.unit.network.test_credentials_github import BORROWER_DEVICE, OWNER_DEVICE
-    from tests.unit.network.test_github_source_ladder import GHO
+    from tests.unit.network.test_github_source_ladder import PAT
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         entered = threading.Event()
         release = threading.Event()
 
-        def read() -> str:
+        def read(_root: Any) -> str:
             entered.set()
             assert release.wait(3)
-            return GHO
+            return PAT
 
-        monkeypatch.setattr(github_mod, "read_gh_token", read)
+        monkeypatch.setattr(github_mod, "read_token_secret", read)
         with ThreadPoolExecutor(max_workers=1) as pool:
             answer = pool.submit(_ask, rig)
             try:
@@ -517,7 +552,7 @@ def test_a_revoke_during_the_source_read_is_not_reported_as_retryable_busy(
             finally:
                 release.set()
             assert answer.result(3)["code"] == "not_a_holder"
-        assert rig.broker._github_source._token == ""
+        assert rig.broker._github_source._confirmed is None
 
 
 def test_a_panic_during_backoff_prevents_the_second_borrower_ask(
@@ -556,7 +591,7 @@ def test_isolated_source_preserves_the_owners_context(
     import contextvars
 
     marker = contextvars.ContextVar("synthetic_owner_scope", default=False)
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         original = github_mod.resolve_source
         observed = []
 
@@ -623,16 +658,16 @@ def test_new_borrower_normalizes_the_additive_busy_reason_and_retries_once(borro
     assert remembered is not None and remembered.code == "owner_busy"
 
 
-def test_panic_evicts_the_raw_cache_before_the_async_revoke_worker(
+def test_panic_evicts_the_confirmed_check_before_the_async_revoke_worker(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
 
     from local_operator.network import relay
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         assert _ask(rig)["kind"] == "grant"
-        assert rig.broker._github_source._token
+        assert rig.broker._github_source._confirmed
         # A structural dispatch host, not a second listening relay/test server.
         server: Any = SimpleNamespace(**{owner_mod._BROKER_ATTR: rig.broker})
         entered, release = threading.Event(), threading.Event()
@@ -645,7 +680,7 @@ def test_panic_evicts_the_raw_cache_before_the_async_revoke_worker(
         worker = relay.RelayServer._revoke_lent_on_panic(server, "n_gh")
         try:
             assert entered.wait(2)
-            cache_empty = not rig.broker._github_source._token
+            cache_empty = rig.broker._github_source._confirmed is None
             assert cache_empty, "panic must evict memory before the blocked worker"
         finally:
             release.set()
@@ -715,7 +750,7 @@ def test_other_family_budget_timeouts_keep_their_existing_code(
 ) -> None:
     from tests.unit.network.test_credentials_github import BORROWER_DEVICE, OWNER_DEVICE
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
         rig.document.declare(
             key,
             owner_device=OWNER_DEVICE,
@@ -738,13 +773,14 @@ def test_other_family_budget_timeouts_keep_their_existing_code(
 def test_missing_designation_is_an_explicit_refusal_not_an_assertion(
     env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from local_operator.network.credentials.github_source import LendSource
     from local_operator.network.credentials.types import BrokerError
     from tests.unit.network.test_credentials_github import BORROWER_DEVICE
 
-    with _owner_for(env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
 
         async def missing(*args: Any) -> Any:
-            return github_mod.SOURCE_GH, "synthetic-not-a-credential", None
+            return LendSource(github_mod.SOURCE_TOKEN, "synthetic-not-a-credential")
 
         monkeypatch.setattr(rig.broker._github_source, "resolve", missing)
         result = rig.broker._loop.submit(
@@ -759,3 +795,151 @@ def test_missing_designation_is_an_explicit_refusal_not_an_assertion(
         )
         assert isinstance(result, BrokerError) and result.code == "internal"
         assert "scope could not be verified" in result.message
+
+
+def test_a_failed_check_answers_the_retries_that_follow_it(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.network.credentials import github_source
+
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
+        clock = [100.0]
+        rig.broker._github_source._clock = lambda: clock[0]
+        github_api.user_status = 503
+        for n in range(4):
+            detail = _ask(rig, for_session=f"synthetic-{n}")
+            assert detail["code"] == github_mod.CODE_TOKEN_UNVERIFIED
+        assert len(github_api.user_requests) == 1
+        github_api.user_status = 200
+        clock[0] += github_source.CHECK_RETRY_S
+        assert _ask(rig)["kind"] == "grant"
+        assert len(github_api.user_requests) == 2
+
+
+def test_a_slow_check_is_shared_bounded_and_its_late_answer_used(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three borrows and a copy of the same token: one call, and none waits it out."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from local_operator.network.credentials import github_source
+
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN, monkeypatch=monkeypatch) as rig:
+        source, minter = rig.broker._github_source, rig.broker._github_minter
+        release = threading.Event()
+        asked = []
+        real = minter.authenticated_user
+
+        def slow(token: str) -> Any:
+            asked.append(1)
+            assert release.wait(5)
+            return real(token)
+
+        def copy() -> str:
+            with pytest.raises(github_mod.GithubTokenError) as refused:
+                github_mod.check_token_copy(
+                    "secret:GITHUB_TOKEN", env.root, minter=minter, check=source.confirm
+                )
+            return refused.value.kind
+
+        monkeypatch.setattr(minter, "authenticated_user", slow)
+        monkeypatch.setattr(github_source, "CHECK_TIMEOUT_S", 0.4)
+        began = time.monotonic()
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                asks = [pool.submit(_ask, rig, for_session=f"synthetic-{i}") for i in range(3)]
+                copied = pool.submit(copy)
+                codes = {ask.result(3)["code"] for ask in asks}
+                assert codes == {github_mod.CODE_TOKEN_UNVERIFIED}
+                assert copied.result(3) == "unverified"
+            assert _ask(rig)["code"] == github_mod.CODE_TOKEN_UNVERIFIED
+            assert time.monotonic() - began < 2, "a caller waited for the whole slow call"
+            assert len(asked) == 1
+        finally:
+            release.set()
+            for thread in list(source._checking):
+                thread.join(3)
+        assert _ask(rig)["kind"] == "grant"
+        assert len(asked) == 1, "GitHub's late answer was thrown away"
+
+
+def test_an_unfinished_check_refuses_the_ask_and_leaves_confirmed_leases_alone(
+    borrower: Any, github_api: Any
+) -> None:
+    """GitHub is down: nothing new is lent, nothing lent is cut short or extended."""
+    import time
+
+    from local_operator.network.credentials.types import BrokerError, Grant
+
+    b = borrower
+    source = b.rig.broker._github_source
+
+    def borrow(session: str) -> Any:
+        return b.client.request_grant_sync("github", session_id=session)
+
+    leases = {name: borrow(name) for name in ("one", "two", "three")}
+    assert all(isinstance(lease, Grant) for lease in leases.values())
+    # "one" is close to its end, so its next ask goes to the owner.
+    leases["one"].grant_expires_at_ms = int(time.time() * 1000) + 5_000
+    ends = {n: (g.grant_expires_at_ms, g.hold_until_ms) for n, g in leases.items()}
+
+    source.invalidate()  # the remembered yes has passed; GitHub must be asked again
+    github_api.user_status = 503
+    refused = borrow("new")
+    assert isinstance(refused, BrokerError) and refused.code == github_mod.CODE_TOKEN_UNVERIFIED
+    assert b.client.grants.peek("github", "new") is None
+    asks = len(b.calls)
+    for name, lease in leases.items():
+        assert borrow(name) is lease, name
+        assert (lease.grant_expires_at_ms, lease.hold_until_ms) == ends[name]
+    assert len(b.calls) == asks + 1, "only the lease near its end asked the owner"
+
+    # At its own end it stops, although its offline hold has hours left.
+    leases["one"].grant_expires_at_ms = int(time.time() * 1000) - 1
+    ended = borrow("one")
+    assert isinstance(ended, BrokerError) and ended.code == github_mod.CODE_TOKEN_UNVERIFIED
+    assert borrow("two") is leases["two"]
+
+    # A definite answer ends all of them.
+    source.invalidate()
+    github_api.user_status = 401
+    assert borrow("new").code == github_mod.CODE_TOKEN_UNUSABLE
+    assert all(b.client.grants.peek("github", name) is None for name in leases)
+
+
+def test_two_tokens_asked_about_in_turn_share_the_slots(
+    env: Any, github_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One check per token however the asks alternate, and a cap on all of them."""
+    from local_operator.network.credentials import github_source
+
+    source = github_source.GithubSource()
+    release = threading.Event()
+    asked: list[str] = []
+
+    def slow(token: str, *, minter: Any = None) -> str:
+        asked.append(token)
+        assert release.wait(5)
+        return "none"
+
+    monkeypatch.setattr(github_mod, "check_limited_token", slow)
+    monkeypatch.setattr(github_source, "CHECK_TIMEOUT_S", 0.02)
+
+    def refused(token: str) -> bool:
+        with pytest.raises(github_mod.GithubTokenError) as caught:
+            source.confirm(token)
+        return caught.value.kind == "unverified"
+
+    try:
+        for _ in range(6):
+            assert refused("upper") and refused("lower")
+        assert sorted(asked) == ["lower", "upper"]
+        for n in range(8):
+            source.invalidate()  # a revoke forgets the answers, never the running calls
+            assert refused(f"other-{n}")
+        assert len(asked) == len(source._checking) == github_source.CHECK_SLOTS
+    finally:
+        release.set()
+        source.close()
+    assert not source._checking
