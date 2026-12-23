@@ -321,14 +321,19 @@ def result_inline_limit(context: ToolContext | None) -> int:
     return UNREADABLE_SPILL_INLINE_LIMIT_CHARS
 
 
-#: Inline output budget for command-execution tools (``bash`` and ``eval``).
-#: Kept at 4 KiB (half of :data:`TOOL_OUTPUT_LIMIT_CHARS`) to curb multi-turn
-#: stdout replay bloat while remaining 100% lossless via ``spill://`` handles.
-#: ``read``, ``grep``, ``glob``, ``overview``, ``jobs``, and MCP keep 8 KiB.
+#: Inline output budget for ``bash`` command execution. Kept at 4 KiB (half of
+#: :data:`TOOL_OUTPUT_LIMIT_CHARS`) to curb multi-turn stdout replay bloat while
+#: remaining 100% lossless via ``spill://`` handles. ``read``, ``grep``,
+#: ``glob``, ``overview``, ``jobs``, ``eval``, and MCP keep 8 KiB.
 EXEC_OUTPUT_LIMIT_CHARS = 4 * 1024
 
 #: Back-compat name for the bash-specific budget.
 BASH_OUTPUT_LIMIT_CHARS = EXEC_OUTPUT_LIMIT_CHARS
+
+#: Inline output budget for the Python ``eval`` tool. Restored to 8 KiB
+#: (:data:`TOOL_OUTPUT_LIMIT_CHARS`) so structured verification outputs and
+#: tracebacks stay inline without spill round-trips while ``bash`` stays at 4 KiB.
+EVAL_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
 
 #: Maximum number of matches returned by grep.
 GREP_MATCH_LIMIT = 200

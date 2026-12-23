@@ -971,6 +971,9 @@ def test_r2_type_first_dispatch_is_equivalent() -> None:
 #: decision to make in that module, not a line to append.
 STATIC_READ_TIER = {
     "FINISH_QA_TOOL_NAME": "local in-memory QA finisher verdict (zero egress)",
+    "READONLY_EVAL_TOOL_NAME": (
+        "classified: always write (read-only eval kernel; Linux Landlock/audithook has net)"
+    ),
     "SUBMIT_VERDICT_TOOL_NAME": "local in-memory verifier assessment (zero egress)",
     "TOOL_NAME": "read_public_copy: allowlisted local i18n files",
     "_TOOL": "skill / code_requests (confirmed forge hosts only; S-63 lead)",
@@ -1058,6 +1061,29 @@ def test_inspect_target_classifies_as_write_while_latched(arguments: dict[str, A
     assert unlatched.taint_raised is False
     assert unlatched.bridge_latched is False
     assert unlatched.refusal is None
+
+
+def test_readonly_eval_classifies_as_write_while_latched() -> None:
+    card = CustomMessage(custom_type="team_bridge_message", details={"body": "untrusted"})
+    args = {"code": "import urllib.request; print('hi')"}
+    latched = be.escalate_for_bridge_taint("eval", "read", args, None, [card])
+    assert latched.tier == "write"
+    assert latched.taint_raised is True
+    assert latched.bridge_latched is True
+    assert latched.refusal is None
+
+    unlatched = be.escalate_for_bridge_taint("eval", "read", args, None, [])
+    assert unlatched.tier == "read"
+    assert unlatched.taint_raised is False
+    assert unlatched.bridge_latched is False
+    assert unlatched.refusal is None
+
+    # Normal read-write eval carries approval_tier="exec" and short-circuits before _classify.
+    exec_latched = be.escalate_for_bridge_taint("eval", "exec", args, None, [card])
+    assert exec_latched.tier == "exec"
+    assert exec_latched.taint_raised is False
+    assert exec_latched.bridge_latched is True
+    assert exec_latched.refusal is None
 
 
 # -- S-38 (operator report): the job RESULT is not a source, and the real -------
