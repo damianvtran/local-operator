@@ -699,7 +699,11 @@ async def test_checkpoint_keeps_the_busy_hold_on_a_settings_read_timeout(
     tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The checkpoint returns the busy-hold text for a timed-out settings read."""
-    from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
+    from local_operator.guardrails.check import (
+        CallContext,
+        GuardSettings,
+        check_tool_call,
+    )
 
     def timeout(*args: object, **kwargs: object) -> None:
         raise subprocess.TimeoutExpired(cmd="git", timeout=1)
