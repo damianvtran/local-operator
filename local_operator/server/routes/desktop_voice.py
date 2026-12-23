@@ -172,6 +172,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
+import io
 import json
 import logging
 import math
@@ -181,6 +183,7 @@ import shutil
 import tempfile
 import time
 import uuid
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Sequence
@@ -1068,6 +1071,7 @@ async def _transcribe(
         effective_voice_lock.is_voiceprint
         and effective_voice_lock.fail_mode == "degraded_passthrough"
     )
+    speaker_isolation_override: SpeakerIsolationResult | None = None
     try:
         try:
             try:
@@ -1107,6 +1111,55 @@ async def _transcribe(
                     )
                 else:
                     raise
+            if (
+                allow_fail_open
+                and not (outcome.text or "").strip()
+                and outcome.speaker_isolation is not None
+                and outcome.speaker_isolation.outcome == "insufficient_audio"
+            ):
+                # Short utterances (<0.8s voiced speech, e.g. "Open Steam") cannot be
+                # verified by CAM++ voiceprint matching. Under default fail_mode ==
+                # "degraded_passthrough", silently fall back to unfiltered STT on the
+                # exact same audio and pinned provider instead of dropping the command;
+                # bystander filtering (no_target_speech) and explicit fail_mode="closed"
+                # remain strictly enforced.
+                logger.info(
+                    "Desktop voice: Voice Lock returned insufficient_audio; "
+                    "silently falling back to unfiltered STT"
+                )
+                prior_iso = outcome.speaker_isolation
+                if isinstance(outcome.cost, RadientCost):
+                    emit_voice_spend(
+                        config_manager=config_manager,
+                        channel="stt",
+                        provider=outcome.provider or _STT_PROVIDERS.get(outcome.path.value, ""),
+                        units=None,
+                        unit="seconds",
+                        cost=outcome.cost,
+                        session_id=session_id,
+                        request_id=f"{request_id}-{uuid.uuid4().hex[:12]}",
+                    )
+                outcome = await transcribe_audio(
+                    path,
+                    config_dir=config_manager.config_dir,
+                    base_url=env_config.radient_api_base_url,
+                    store=store,
+                    correlation_session_id=session_id,
+                    include_groq=True,
+                    only=only,
+                    voice_lock=VoiceLockConfig(mode="off"),
+                    attended_composer=False,
+                )
+                speaker_isolation_override = SpeakerIsolationResult(
+                    applied=True,
+                    mode=effective_voice_lock.mode,
+                    outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+                    degraded=True,
+                    profile_id=prior_iso.profile_id or effective_voice_lock.profile_id,
+                    model_id=prior_iso.model_id,
+                    sensitivity=prior_iso.sensitivity or effective_voice_lock.sensitivity,
+                    degraded_reason="insufficient_audio",
+                )
         except VoiceLockRejection as exc:
             raise _refuse(
                 exc.status_code or 503,
@@ -1179,7 +1232,12 @@ async def _transcribe(
         # charge away for a BYO rung (no hub ``usage_record_id`` to key on).
         request_id=f"{request_id}-{uuid.uuid4().hex[:12]}",
     )
-    return outcome.text, outcome.path.value, outcome.speaker_isolation
+    effective_isolation = (
+        speaker_isolation_override
+        if speaker_isolation_override is not None
+        else outcome.speaker_isolation
+    )
+    return outcome.text, outcome.path.value, effective_isolation
 
 
 @router.post("/v1/desktop/voice/utterance", response_model=CRUDResponse[VoiceUtteranceResult])
@@ -1590,16 +1648,110 @@ def _socket_admitted(websocket: WebSocket) -> bool:
     return True
 
 
+#: Stage B live short-utterance fallback PCM buffer bounds (16 kHz mono Int16 LE).
+#: Strictly memory-only (never persisted to disk while streaming) and scrubbed on
+#: every episode resolution and stream close.
+_LIVE_PCM_SAMPLE_RATE_HZ = 16_000
+_LIVE_PCM_BYTES_PER_SAMPLE = 2
+_LIVE_PCM_BUFFER_MAX_BYTES = _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 6  # 6 s
+_LIVE_PCM_PRE_SPEECH_MARGIN_BYTES = (
+    _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 3 // 2
+)  # 1.5 s pre-speech window
+_LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
+    _LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE * 160 // 1000
+)  # 160 ms = 5,120 B
+_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 6.0
+_LIVE_MAX_CONCURRENT_FALLBACKS = 2
+_LIVE_FALLBACK_SEGMENT_SEQ_BASE = 1_000_000
+
+
 class _LiveStream:
     """One accepted loopback socket and the hub client behind it."""
 
     def __init__(self, websocket: WebSocket, session_id: str) -> None:
         self.websocket = websocket
         self.session_id = session_id
+        self.stream_uid = uuid.uuid4().hex[:12]
+        self.live_session_id: str | None = None
         self.capture: _CaptureAuthority | None = None
         self.client: Any = None
         self.closed = False
         self._send_lock = asyncio.Lock()
+        self.live_state: str = "listening"
+        self._pcm_buffer = bytearray()
+        self._gap_pending_reset = False
+        self._fallback_tasks: set[asyncio.Task[None]] = set()
+        self._max_segment_seq: int = 0
+        self._fallback_seq_counter: int = 0
+
+    def append_pcm_frame(self, frame: bytes) -> None:
+        """Append validated Hop 1 binary frame PCM16 payload into the rolling memory buffer."""
+        from local_operator.stt.radient_live import AUDIO_HEADER_BYTES
+
+        if self.closed or len(frame) <= AUDIO_HEADER_BYTES:
+            return
+        if self._gap_pending_reset and self.live_state not in {"speech_detected", "verifying"}:
+            self.clear_pcm_buffer()
+        self._gap_pending_reset = False
+        pcm = frame[AUDIO_HEADER_BYTES:]
+        if len(pcm) >= _LIVE_PCM_BUFFER_MAX_BYTES:
+            keep = _LIVE_PCM_BUFFER_MAX_BYTES - (_LIVE_PCM_BUFFER_MAX_BYTES % 2)
+            self._pcm_buffer[:] = pcm[-keep:]
+            return
+        self._pcm_buffer.extend(pcm)
+        overflow = len(self._pcm_buffer) - _LIVE_PCM_BUFFER_MAX_BYTES
+        if overflow > 0:
+            overflow += overflow % 2
+            del self._pcm_buffer[:overflow]
+
+    def note_silence_gap(self) -> None:
+        """Mark an idle silence gap so stale pre-gap audio does not bleed into a later episode."""
+        if self.live_state not in {"speech_detected", "verifying"}:
+            self._gap_pending_reset = True
+
+    def trim_pre_speech_buffer(self) -> None:
+        """Keep a bounded pre-speech margin when transitioning from idle into speech."""
+        overflow = len(self._pcm_buffer) - _LIVE_PCM_PRE_SPEECH_MARGIN_BYTES
+        if overflow > 0:
+            overflow += overflow % 2
+            del self._pcm_buffer[:overflow]
+        self._gap_pending_reset = False
+
+    def clear_pcm_buffer(self) -> None:
+        """Scrub and clear the in-memory rolling PCM buffer."""
+        if self._pcm_buffer:
+            self._pcm_buffer[:] = bytes(len(self._pcm_buffer))
+            self._pcm_buffer.clear()
+        self._gap_pending_reset = False
+
+    def take_pcm_snapshot(self) -> bytearray:
+        """Return a copy of the buffered PCM16 bytes and scrub the rolling buffer."""
+        snapshot = bytearray(self._pcm_buffer)
+        self.clear_pcm_buffer()
+        return snapshot
+
+    def record_segment_seq(self, segment_seq: int) -> None:
+        if segment_seq > self._max_segment_seq:
+            self._max_segment_seq = segment_seq
+
+    def next_fallback_segment_seq(self) -> int:
+        """Allocate a positive, non-colliding segment_seq for a fallback transcript."""
+        self._fallback_seq_counter += 1
+        seq = max(
+            _LIVE_FALLBACK_SEGMENT_SEQ_BASE + self._fallback_seq_counter,
+            self._max_segment_seq + 1,
+        )
+        self._max_segment_seq = seq
+        return seq
+
+    def register_fallback_task(self, task: asyncio.Task[None]) -> None:
+        self._fallback_tasks.add(task)
+        task.add_done_callback(self._fallback_tasks.discard)
+
+    def cancel_fallback_tasks(self) -> None:
+        for task in list(self._fallback_tasks):
+            if not task.done():
+                task.cancel()
 
     async def send(self, frame: dict[str, Any]) -> None:
         if self.closed:
@@ -1618,6 +1770,8 @@ class _LiveStream:
         # neither ``send()`` nor ``_admit_live()`` can slip through while the
         # close frame is on the wire.
         self.closed = True
+        self.clear_pcm_buffer()
+        self.cancel_fallback_tasks()
         async with self._send_lock:
             with contextlib.suppress(Exception):
                 await self.websocket.send_text(
@@ -1738,6 +1892,8 @@ async def voice_live(websocket: WebSocket) -> None:
         # cancelled task gets no further awaits. Spend and the slot registry
         # must not depend on one; the socket teardown is handed to a task.
         pump.cancel()
+        stream.clear_pcm_buffer()
+        stream.cancel_fallback_tasks()
         for event in client.stop_nowait():
             if isinstance(event, radient_live.LiveSettled):
                 _record_live_spend(config_manager, session_id, event)
@@ -1755,10 +1911,163 @@ _LIVE_CLOSERS: set[asyncio.Task[None]] = set()
 
 
 async def _close_live(stream: _LiveStream, client: Any, pump: asyncio.Task[None]) -> None:
+    stream.clear_pcm_buffer()
+    stream.cancel_fallback_tasks()
     with contextlib.suppress(BaseException):
         await pump
+    for task in list(stream._fallback_tasks):
+        with contextlib.suppress(BaseException):
+            await task
     await client.close()
     await stream.end(1000, "normal")
+
+
+def _pcm16_to_wav_bytes(
+    pcm: bytes | bytearray,
+    *,
+    sample_rate_hz: int = _LIVE_PCM_SAMPLE_RATE_HZ,
+) -> bytes:
+    """Wrap 16 kHz mono Int16 LE PCM into an in-memory RIFF/WAVE payload."""
+    even_len = len(pcm) - (len(pcm) % _LIVE_PCM_BYTES_PER_SAMPLE)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(_LIVE_PCM_BYTES_PER_SAMPLE)
+        wav_file.setframerate(sample_rate_hz)
+        wav_file.writeframes(memoryview(pcm)[:even_len])
+    return buf.getvalue()
+
+
+async def _resolve_live_auth_store(
+    websocket: WebSocket, config_manager: ConfigManager
+) -> AuthStore:
+    """Resolve ``AuthStore`` for a live WebSocket fallback, honoring FastAPI overrides."""
+    app = websocket.app
+    override = getattr(app, "dependency_overrides", {}).get(get_provider_auth_store)
+    if override is not None:
+        params = inspect.signature(override).parameters
+        if not params:
+            result = override()
+        elif len(params) == 1:
+            result = override(_socket_request(websocket))
+        else:
+            result = override(_socket_request(websocket), config_manager)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+    desktop_auth = getattr(app.state, "desktop_auth", None)
+    if desktop_auth is not None and getattr(desktop_auth, "store", None) is not None:
+        return desktop_auth.store
+    return await get_provider_auth_store(_socket_request(websocket), manager=config_manager)
+
+
+async def _run_insufficient_audio_fallback(
+    stream: _LiveStream,
+    websocket: WebSocket,
+    config_manager: ConfigManager,
+    capture: _CaptureAuthority,
+    pcm_snapshot: bytearray,
+    episode_id: int | None,
+) -> None:
+    """Fail open on Stage B ``insufficient_audio`` via buffered PCM -> unfiltered STT.
+
+    Runs in a tracked, cancellable task so ``client.events()`` is never blocked.
+    Enforces V3 (slot/capture authority), V13 (pending approval card fence), and
+    pinned provider (``only=``) before admitting through ``_admit_live``.
+    On empty text, refusal, or any error, quietly emits ``status: insufficient_audio``
+    with zero error frames and zero stream closure.
+    """
+    from local_operator.stt.radient_live import LiveTranscript
+
+    async def _emit_insufficient() -> None:
+        if not stream.closed:
+            await stream.send(
+                {"type": "status", "state": "insufficient_audio", "episode_id": episode_id}
+            )
+
+    try:
+        if stream.closed or capture.provider is None:
+            return
+        root = Path(config_manager.config_dir)
+        request = _socket_request(websocket)
+        if _live_slot(root) != capture.slot or not capture.current(root):
+            await _emit_insufficient()
+            return
+        if await _card_pending(request, stream.session_id):
+            await _emit_insufficient()
+            return
+
+        wav_bytes = _pcm16_to_wav_bytes(pcm_snapshot)
+        env_config: EnvConfig = websocket.app.state.env_config
+        store = await _resolve_live_auth_store(websocket, config_manager)
+        upload = UploadFile(
+            file=io.BytesIO(wav_bytes),
+            filename="live-short-utterance.wav",
+        )
+        spoken, _path, _iso = await asyncio.wait_for(
+            _transcribe(
+                upload,
+                session_id=stream.session_id,
+                request_id=str(uuid.uuid4()),
+                config_manager=config_manager,
+                env_config=env_config,
+                store=store,
+                voice_lock=VoiceLockConfig(mode="off"),
+                only=speech_provider.PINNED_STT[capture.provider],
+                review_draft=False,
+            ),
+            timeout=_LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S,
+        )
+        if stream.closed:
+            return
+        if _live_slot(root) != capture.slot or not capture.current(root):
+            await _emit_insufficient()
+            return
+        if await _card_pending(request, stream.session_id):
+            await _emit_insufficient()
+            return
+
+        text = spoken.strip()
+        if not text:
+            await _emit_insufficient()
+            return
+
+        fallback_seq = stream.next_fallback_segment_seq()
+        live_sid = stream.live_session_id or stream.session_id
+        ep_num = episode_id if episode_id is not None else 0
+        ep_token = episode_id if episode_id is not None else f"seq-{fallback_seq}"
+        dedupe_key = f"live-insufficient-audio:{live_sid}:{stream.stream_uid}:{ep_token}"
+        transcript = LiveTranscript(
+            session_id=live_sid,
+            segment_seq=fallback_seq,
+            episode_id=ep_num,
+            segment_index=0,
+            dedupe_key=dedupe_key,
+            text=text,
+            speaker_isolation=SpeakerIsolationResult(
+                applied=True,
+                mode=capture.policy.mode,
+                outcome=DEGRADED_PASSTHROUGH_OUTCOME,
+                degraded=True,
+                profile_id=capture.policy.profile_id,
+                sensitivity=capture.policy.sensitivity,
+                degraded_reason="insufficient_audio",
+            ),
+            forwarded_secs_total=None,
+        )
+        await _admit_live(stream, websocket, transcript)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - quiet fallback must never close stream
+        logger.info(
+            "voice live: insufficient_audio fallback did not admit (%s)",
+            getattr(exc, "status_code", None) or type(exc).__name__,
+        )
+        await _emit_insufficient()
+    finally:
+        if pcm_snapshot:
+            pcm_snapshot[:] = bytes(len(pcm_snapshot))
+            pcm_snapshot.clear()
 
 
 async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
@@ -1775,6 +2084,7 @@ async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
             try:
                 if data is not None:
                     client.send_audio_frame(data)
+                    stream.append_pcm_frame(data)
                     continue
                 frame = json.loads(message.get("text") or "")
                 kind = frame.get("type") if isinstance(frame, dict) else None
@@ -1782,6 +2092,7 @@ async def _pump_desktop(stream: _LiveStream, client: Any) -> None:
                     client.send_silence_gap(
                         frame.get("duration_ms"), frame.get("pcm_offset_samples")
                     )
+                    stream.note_silence_gap()
                 elif kind == "session.flush":
                     client.flush()
                 elif kind == "ping":
@@ -1809,6 +2120,8 @@ async def _on_live_event(
     from local_operator.stt import radient_live as rl
 
     if isinstance(event, rl.LiveReady):
+        stream.live_session_id = event.session_id
+        stream.live_state = "listening"
         await stream.send(
             {
                 "type": "session.ready",
@@ -1821,8 +2134,69 @@ async def _on_live_event(
             }
         )
     elif isinstance(event, rl.LiveStatus):
-        await stream.send({"type": "status", "state": event.state, "episode_id": event.episode_id})
+        if event.state == "speech_detected":
+            if stream.live_state not in {"speech_detected", "verifying"}:
+                stream.trim_pre_speech_buffer()
+            stream.live_state = event.state
+            await stream.send(
+                {"type": "status", "state": event.state, "episode_id": event.episode_id}
+            )
+        elif event.state == "filtered_bystander":
+            stream.live_state = event.state
+            stream.clear_pcm_buffer()
+            await stream.send(
+                {"type": "status", "state": event.state, "episode_id": event.episode_id}
+            )
+        elif event.state == "insufficient_audio":
+            stream.live_state = event.state
+            capture = stream.capture
+            eligible = (
+                capture is not None
+                and capture.policy.is_voiceprint
+                and capture.policy.fail_mode == "degraded_passthrough"
+                and capture.provider is not None
+                and len(stream._fallback_tasks) < _LIVE_MAX_CONCURRENT_FALLBACKS
+            )
+            if not eligible:
+                stream.clear_pcm_buffer()
+                await stream.send(
+                    {"type": "status", "state": event.state, "episode_id": event.episode_id}
+                )
+            else:
+                assert capture is not None
+                pcm_snapshot = stream.take_pcm_snapshot()
+                if len(pcm_snapshot) >= _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES and any(pcm_snapshot):
+                    # Hold back status: insufficient_audio so Desktop stays calmly in
+                    # verifying while unfiltered STT resolves the short command.
+                    task = asyncio.create_task(
+                        _run_insufficient_audio_fallback(
+                            stream,
+                            websocket,
+                            config_manager,
+                            capture,
+                            pcm_snapshot,
+                            event.episode_id,
+                        ),
+                        name=f"voice-live-short-fallback-{event.episode_id}",
+                    )
+                    stream.register_fallback_task(task)
+                else:
+                    if pcm_snapshot:
+                        pcm_snapshot[:] = bytes(len(pcm_snapshot))
+                        pcm_snapshot.clear()
+                    await stream.send(
+                        {"type": "status", "state": event.state, "episode_id": event.episode_id}
+                    )
+        else:
+            stream.live_state = event.state
+            if event.state == "verifying":
+                stream._gap_pending_reset = False
+            await stream.send(
+                {"type": "status", "state": event.state, "episode_id": event.episode_id}
+            )
     elif isinstance(event, rl.LiveTranscript):
+        stream.clear_pcm_buffer()
+        stream.record_segment_seq(event.segment_seq)
         await _admit_live(stream, websocket, event)
     elif isinstance(event, rl.LiveReconnecting):
         await stream.send(
@@ -1836,6 +2210,8 @@ async def _on_live_event(
     elif isinstance(event, rl.LiveSettled):
         _record_live_spend(config_manager, stream.session_id, event)
     elif isinstance(event, rl.LiveEnded):
+        stream.clear_pcm_buffer()
+        stream.cancel_fallback_tasks()
         root = Path(config_manager.config_dir)
         capture = stream.capture
         fallback_capture: _CaptureAuthority | None = capture
