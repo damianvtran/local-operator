@@ -38,6 +38,7 @@ from local_operator.harness.wake import (
     MAX_WAKE_SCHEDULES,
     WakeSchedule,
     WakeScheduler,
+    format_wake_delivery_text,
 )
 from local_operator.session import session as session_module
 from local_operator.session.runtime.serving import ServingSessionHandle
@@ -486,4 +487,47 @@ async def test_release_waits_for_the_pump_that_is_still_holding() -> None:
     assert delivered == ["w1"], "the released row fires here, once"
     assert [row.id for row in scheduler.schedules] == ["w2"]
     assert await scheduler.release_pending() == 0, "idempotent"
+    scheduler.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_held_wake_moved_to_a_later_time_leaves_the_hold() -> None:
+    """The new time wins; a stale copy taken before the fire still does not."""
+    fired: list[str] = []
+    scheduler = WakeScheduler(
+        now=lambda: 1_000,
+        deliver=lambda due: fired.append(due.schedule.id),
+        persist=lambda rows: None,
+    )
+    stale = WakeSchedule(id="w1", message="owed", next_due_at=900, created_at=1)
+    assert scheduler.hold_pending(stale.model_copy(update={"next_due_at": 950}))
+    await scheduler.update([stale])
+    assert scheduler.pending_ids() == {"w1"}, "a pre-fire copy must not un-hold it"
+
+    await scheduler.update([stale.model_copy(update={"next_due_at": 5_000})])
+    assert scheduler.pending_ids() == frozenset()
+    assert [row.next_due_at for row in scheduler.armed_schedules] == [5_000]
+    assert await scheduler.release_pending() == 0
+    assert await scheduler.pump(4_999) == 0
+    assert await scheduler.pump(5_000) == 1
+    assert fired == ["w1"], "once, at the new time"
+    scheduler.dispose()
+
+
+@pytest.mark.asyncio
+async def test_the_last_run_of_a_bounded_wake_is_not_numbered_past_its_total() -> None:
+    """Re-armed as a one-shot it lost its limit, and read "(3/1)"."""
+    texts: list[str] = []
+    scheduler = WakeScheduler(
+        now=lambda: 1,
+        deliver=lambda due: texts.append(format_wake_delivery_text(due)),
+        persist=lambda rows: None,
+    )
+    scheduler._schedules = [
+        WakeSchedule(id="w1", message="third", next_due_at=1, created_at=1, fired_count=2),
+        WakeSchedule(id="w2", message="only", next_due_at=1, created_at=2),
+    ]
+    assert await scheduler.pump() == 2
+    assert "wake w1 (3)" in texts[0]
+    assert "wake w2 (1/1)" in texts[1]
     scheduler.dispose()
