@@ -51,6 +51,9 @@ _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
 _OWNER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 
+#: The device whose bot ``forge-agent push`` was told to use, for the remote helper git starts.
+DEVICE_ENV = "LOCAL_OPERATOR_FORGE_DEVICE"
+
 _retry_at: dict[tuple[str, str], float] = {}
 _setup_lock = threading.Lock()
 
@@ -351,7 +354,9 @@ def known_workers(root: Path | None = None, *, refresh: bool = True) -> list[dic
                     daemon=True,
                 ).start()
         if view is not None:
-            found.append({**view, "key": key})
+            entry = placement.entries[key]
+            name = _printable(entry.owner_device_name) or entry.owner_device
+            found.append({**view, "key": key, "device_id": entry.owner_device, "device": name})
     return found
 
 
@@ -456,7 +461,9 @@ def session_env(base: Mapping[str, str], *, root: Path | None = None) -> dict[st
         workers = known_workers(root)
         if not workers:
             return {}
-        entries = [entry for view in workers for entry in _git_entries(root, view)]
+        # The last identity git reads wins, and ``worker_for_url`` takes the first bot. When two
+        # devices lend one for the same repositories, both have to mean the same bot.
+        entries = [entry for view in reversed(workers) for entry in _git_entries(root, view)]
         # Unknown transports are refused inside submodules unless allowed by name.
         entries.append((f"protocol.{TRANSPORT}.allow", "always"))
         path = os.pathsep.join(part for part in (str(_launchers(root)), base.get("PATH")) if part)
@@ -542,7 +549,11 @@ def _launchers(root: Path) -> Path:
 
 def worker_for_url(host: str, path: str, root: Path | None = None) -> dict[str, Any] | None:
     """The known worker whose owner covers ``path`` on ``host``. Reads files only."""
-    for view in known_workers(root, refresh=False):
-        if view["host"] == host.lower() and path.lower().startswith(f"{view['owner'].lower()}/"):
-            return view
-    return None
+    found = [
+        view
+        for view in known_workers(root, refresh=False)
+        if view["host"] == host.lower() and path.lower().startswith(f"{view['owner'].lower()}/")
+    ]
+    chosen = os.environ.get(DEVICE_ENV)
+    found.sort(key=lambda view: view.get("device_id") != chosen)
+    return found[0] if found else None

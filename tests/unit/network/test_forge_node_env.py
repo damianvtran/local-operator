@@ -114,6 +114,21 @@ def test_only_the_two_commands_are_put_on_the_path(lent: None, tmp_path: Path) -
     assert {path.name for path in folder.iterdir()} <= {"git-remote-lop-forge", "forge-agent"}
 
 
+def test_with_two_lent_bots_plain_git_commits_as_the_one_it_pushes_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    other = {**VIEW, "key": "forge:other", "identity": {"name": "Other", "email": "o@x.example"}}
+    monkeypatch.setattr(node_env, "known_workers", lambda root=None, refresh=True: [VIEW, other])
+    env = {**clean_env(tmp_path), **node_env.session_env(clean_env(tmp_path), root=tmp_path)}
+    repo = tmp_path / "repo"
+    for args in (["init", "-q", str(repo)], ["-C", str(repo), "remote", "add", "origin", URL]):
+        subprocess.run(["git", *args], env=env, check=True)
+    argv = ["git", "-C", str(repo), "config", "user.email"]
+    done = subprocess.run(argv, env=env, capture_output=True, text=True)
+    pushes_with = node_env.worker_for_url("gitlab.example", "acme/widget")
+    assert pushes_with is not None and done.stdout == f"{pushes_with['identity']['email']}\n"
+
+
 def test_a_name_with_quotes_reaches_git_unchanged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
