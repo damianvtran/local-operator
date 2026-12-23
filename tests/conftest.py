@@ -50,6 +50,12 @@ import pytest
 #: variable names a session, window, socket, directory or credential.
 _AMBIENT_VARS = (
     "LOCAL_OPERATOR_CONFIG_DIR",
+    # Read-only eval kernel confinement env vars (``tools/eval.py`` and
+    # ``tools/eval_worker.py``). Inherited from an outer verifier process they
+    # would confine ordinary unit-test eval kernels to an unexpected scratch
+    # root or misreport kernel sandbox enforcement.
+    "LOCAL_OPERATOR_EVAL_READONLY_ROOT",
+    "LOCAL_OPERATOR_EVAL_KERNEL_SANDBOX",
     # Inherited CA paths bypass Bridge's bundled trust store. Tests that
     # exercise explicit overrides must supply their own paths.
     "SSL_CERT_FILE",

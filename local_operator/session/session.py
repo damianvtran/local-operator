@@ -1170,6 +1170,7 @@ def _run_step225_checks_sync(
     final_text: str = "",
     pre_mutation_backups: Mapping[str, Any] | None = None,
     scratchpad_dir: str | None = None,
+    has_guardrail_block: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Run Step 2.25 integrity, structural-diff, and git-credential checks off-loop."""
     from local_operator.harness.artifact_integrity import (
@@ -1320,6 +1321,9 @@ def _run_step225_checks_sync(
                 scratch_targets,
                 turn_start_ns=turn_start_ns,
                 final_text=final_text,
+                baseline_stats=baseline_stats,
+                cwd=cwd,
+                has_guardrail_block=has_guardrail_block,
             )
             for finding in uncommitted_findings:
                 if getattr(finding, "blocking", False):
@@ -23236,12 +23240,17 @@ class Session:
             check_uncommitted_scratchpad_deliverables,
         )
 
+        baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         return bool(
             check_uncommitted_scratchpad_deliverables(
                 scratchpad_dir,
                 targets,
                 turn_start_ns=self._turn_start_ns,
                 final_text="",
+                baseline_stats=baseline_stats,
+                cwd=self._cwd or None,
+                has_guardrail_block=has_guardrail_block,
             )
         )
 
@@ -41658,6 +41667,7 @@ class Session:
             ledger, "git_start_head", None
         )
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
+        has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
         final_text = self._last_turn_assistant_text() or ""
         try:
             integrity_blocking, struct_blocking, git_blocking = await asyncio.to_thread(
@@ -41677,6 +41687,7 @@ class Session:
                 final_text=final_text,
                 pre_mutation_backups=pre_mutation_backups,
                 scratchpad_dir=scratchpad_dir,
+                has_guardrail_block=has_guardrail_block,
             )
         except Exception:  # noqa: BLE001 — integrity gate fails open on unexpected errors
             logger.debug("artifact integrity check failed; failing open", exc_info=True)

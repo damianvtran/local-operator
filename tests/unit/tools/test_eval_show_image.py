@@ -277,10 +277,10 @@ async def test_show_image_accepts_matplotlib_or_duck_typed_figure_without_eager_
 
 @pytest.mark.asyncio
 async def test_max_edge_default_and_clamping_bounds(context: ToolContext, tmp_path: Path) -> None:
-    """Default=896 (landscape/ordinary) / 1024 (tall portrait >=1300), explicit <=1568."""
-    # Ordinary landscape stays at EVAL_IMAGE_DEFAULT_EDGE (896); tall portrait
+    """Default=1024 (landscape/ordinary) / 1280 (tall portrait >=1300), explicit <=1568."""
+    # Ordinary landscape stays at EVAL_IMAGE_DEFAULT_EDGE (1024); tall portrait
     # documents (height > width and height >= 1300) get EVAL_IMAGE_TALL_DOC_EDGE
-    # (1024); explicit max_edge clamps to [256, IMAGE_MAX_EDGE (1568)].
+    # (1280); explicit max_edge clamps to [256, IMAGE_MAX_EDGE (1568)].
     crop_png = _make_photographic_png_bytes(1400, 800)
     expected_crop_sha = hashlib.sha256(crop_png).hexdigest()
     crop_path = tmp_path / "crop.png"
@@ -311,8 +311,8 @@ async def test_max_edge_default_and_clamping_bounds(context: ToolContext, tmp_pa
     images = _image_blocks(result)
     assert len(images) == 4
     dims = [_decoded_dimensions(block) for block in images]
-    assert max(dims[0]) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE  # 896 for landscape crop
-    assert max(dims[1]) == eval_tool.EVAL_IMAGE_TALL_DOC_EDGE  # 1024 for tall portrait doc
+    assert max(dims[0]) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE  # 1024 for landscape crop
+    assert max(dims[1]) == eval_tool.EVAL_IMAGE_TALL_DOC_EDGE  # 1280 for tall portrait doc
     assert max(dims[2]) == 256  # clamped up from 64
     assert max(dims[3]) == IMAGE_MAX_EDGE  # clamped down from 4096 to 1568
     # Pre-compression SHA-256 matches original source bytes even after JPEG wire compression.
@@ -620,8 +620,8 @@ async def test_show_image_caption_scrubs_multiline_and_boundary_straddling_secre
 
 
 def test_shrink_image_for_ipc_defaults_to_ingest_max_edge() -> None:
-    """Omitted max_edge shrinks landscape to 896px and tall portrait >=1300 to 1024px."""
-    # Landscape (even >=1600px wide) shrinks to 896px default.
+    """Omitted max_edge shrinks landscape to 1024px and tall portrait >=1300 to 1280px."""
+    # Landscape (even >=1600px wide) shrinks to 1024px default.
     crop_raw = _make_photographic_png_bytes(1800, 900)
     crop_target = max(len(crop_raw) // 2, 512 * 1024)
     shrunk_crop = eval_worker._shrink_image_for_ipc(crop_raw, crop_target, max_edge_hint=None)
@@ -629,7 +629,7 @@ def test_shrink_image_for_ipc_defaults_to_ingest_max_edge() -> None:
     with Image.open(io.BytesIO(shrunk_crop)) as img_crop:
         assert max(img_crop.size) == eval_tool.EVAL_IMAGE_DEFAULT_EDGE
 
-    # Tall portrait (height > width and height >= 1300) defaults to 1024px.
+    # Tall portrait (height > width and height >= 1300) defaults to 1280px.
     tall_raw = _make_photographic_png_bytes(1000, 1600)
     tall_target = max(len(tall_raw) // 2, 512 * 1024)
     shrunk_tall = eval_worker._shrink_image_for_ipc(tall_raw, tall_target, max_edge_hint=None)
