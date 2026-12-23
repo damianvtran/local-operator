@@ -3586,13 +3586,20 @@ def _queue_as_job(
     if removal is not None:
         removal.deferred = True
     place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
+    # Said once, here: the poll lines and the job's own output do not repeat it.
     hint = (
-        ""
-        if heavy.narrow
-        or params.memory_mb is not None
-        or heavy.small_mb(heavy_lease.SMALL_JOB_MB, heavy_lease.SMALL_JOB_MB) is None
-        else f"\nA command that needs at most {heavy_lease.SMALL_JOB_MB} MB can start sooner: "
-        f"cancel this and pass memory_mb={heavy_lease.SMALL_JOB_MB} (enforced)."
+        "\nWith `-n 0` on its pytest this command needs no slot: cancel this and run that."
+        if heavy_lease.serial_pytest_skips_queue(
+            params.command, params.memory_mb, _safe_cwd(context)
+        )
+        else (
+            ""
+            if heavy.narrow
+            or params.memory_mb is not None
+            or heavy.small_mb(heavy_lease.SMALL_JOB_MB, heavy_lease.SMALL_JOB_MB) is None
+            else f"\nA command that needs at most {heavy_lease.SMALL_JOB_MB} MB can start sooner: "
+            f"cancel this and pass memory_mb={heavy_lease.SMALL_JOB_MB} (enforced)."
+        )
     )
     return _text(
         tool_call_id,

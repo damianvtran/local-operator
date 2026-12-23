@@ -614,6 +614,62 @@ def test_a_small_cap_is_suggested_only_where_the_lane_would_take_it(
     assert ("pass memory_mb=" in text) is offered
 
 
+@pytest.mark.parametrize(
+    "command, memory_mb, addopts, offered",
+    [
+        ("pytest -n 4 tests/test_a.py", None, "", True),
+        ("cd . && python -m pytest tests/test_a.py::test_x -q", None, "-n auto", True),
+        # Each of these would still queue with `-n 0`, for the reason named.
+        ("pytest -n 4 tests", None, "", False),  # collects a directory
+        ("pytest -n 4", None, "", False),  # the whole suite
+        ("pytest -n 4 tests/test_a.py && pnpm build", None, "", False),  # the build
+        ("pytest -n 4 tests/test_a.py", 2048, "", False),  # the declared memory
+        ("pnpm build", None, "", False),  # no pytest at all
+    ],
+)
+def test_serial_pytest_is_suggested_once_and_only_when_it_needs_no_slot(
+    lease_env: Path,
+    tmp_path: Path,
+    command: str,
+    memory_mb: int | None,
+    addopts: str,
+    offered: bool,
+) -> None:
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = {addopts}\n")
+
+    async def run() -> tuple[str, str]:
+        jobs = AsyncJobManager()
+        context = ToolContext(cwd=str(tmp_path), session_id="s1", jobs=jobs)
+        held = _large(lease_env)
+        args = {"command": command, "background": True, "memory_mb": memory_mb}
+        result = await builtin.execute_bash("t", args, None, None, context)
+        assert result.details is not None
+        job = jobs.get(result.details["job_id"])
+        assert job is not None
+        await asyncio.sleep(1.5)  # past the first once-a-second poll line
+        tail = job.output_tail
+        await jobs.dispose()  # still queued, so nothing ever runs
+        held.release()
+        return _text(result), tail
+
+    text, tail = asyncio.run(run())
+    assert "QUEUED, not started yet" in text
+    assert text.count("With `-n 0`") == int(offered)
+    assert "-n 0" not in tail
+    if offered:
+        assert "pass memory_mb=" not in text  # one suggestion, the better one
+        assert heavy_lease.is_heavy(f"{command} -n 0", cwd=str(tmp_path)) is None
+
+
+def test_serial_pytest_is_not_suggested_for_an_explicit_heavy_run() -> None:
+    """``heavy run`` takes a slot for whatever it wraps, so ``-n 0`` cannot help."""
+    command = "lop services heavy run -- pytest -n 4 tests/test_a.py"
+    assert not heavy_lease.serial_pytest_skips_queue(command, None, None)
+    # The question must not leak into the next, ordinary classification.
+    assert heavy_lease.serial_pytest_skips_queue("pytest -n 4 a.py", None, None)
+    assert heavy_lease.is_heavy("pytest -n 4 a.py") is not None
+
+
 def test_cancelling_a_queued_job_leaves_the_line_and_runs_nothing(
     lease_env: Path, tmp_path: Path
 ) -> None:

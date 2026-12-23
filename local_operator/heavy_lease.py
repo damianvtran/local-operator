@@ -149,6 +149,7 @@ import stat
 import time
 import tomllib
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
@@ -1647,6 +1648,26 @@ def _heavy_workers(value: str | None) -> bool:
         return True
 
 
+#: Set only inside :func:`serial_pytest_skips_queue`: read every pytest as ``-n 0``.
+_ASSUME_SERIAL_PYTEST: ContextVar[bool] = ContextVar("assume_serial_pytest", default=False)
+
+
+def serial_pytest_skips_queue(command: str, memory_mb: float | None, cwd: str | None) -> bool:
+    """Whether this exact heavy line would need no slot if its pytest had ``-n 0``.
+
+    The classifier answers, over the whole line, so a hint built on it cannot be
+    wrong about a directory target, a second heavy command or a declared
+    ``memory_mb``. ``heavy run -- pytest ...`` takes a slot whatever it wraps.
+    """
+    if nests_lease(command):
+        return False
+    token = _ASSUME_SERIAL_PYTEST.set(True)
+    try:
+        return is_heavy(command, memory_mb, cwd=cwd) is None
+    finally:
+        _ASSUME_SERIAL_PYTEST.reset(token)
+
+
 def _classify_pytest(
     args: list[str], cwd: str | None, env_addopts: list[str] | None = None
 ) -> str | None:
@@ -1676,7 +1697,8 @@ def _classify_pytest(
     if any(arg in _PYTEST_INFO_FLAGS for arg in args):
         return None
     config = _pytest_addopts(cwd, _config_file_arg([*env_addopts, *args]))
-    if _heavy_workers(_xdist_workers([*config, *env_addopts, *args])):
+    workers = _xdist_workers([*config, *env_addopts, *args])
+    if _heavy_workers(workers) and not _ASSUME_SERIAL_PYTEST.get():
         return "pytest -n"
     targets: list[str] = []
     skip = False
