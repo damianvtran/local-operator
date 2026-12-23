@@ -2480,7 +2480,7 @@ class ComputerUseWorkerController:
         # Skydive-speed bootstrap for live foreground input workers: pre-acquire
         # the input lease, show the agent cursor at t=0, discover exact window
         # IDs, and capture one initial AX/screenshot observation (strictly
-        # bounded <= 1.2 s and best-effort so absent/mocked hosts never fail).
+        # bounded <= 2.5 s and best-effort so absent/mocked hosts never fail).
         effective_spec = worker_model_spec or getattr(parent, "model", None)
         supports_images = (
             bool(getattr(effective_spec, "supports_images", True))

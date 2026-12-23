@@ -1330,11 +1330,14 @@ async def voice_utterance(
     if file is not None:
         # Hearing is the chosen provider's alone. Read before the upload is
         # touched, so a refusal costs nothing; the text door needs no provider.
-        # Pinned live -> Stage A handoffs (require_voiceprint == "true", verified
-        # against _LIVE_FALLBACK_ATTR above) default to Radient STT when
-        # speech.provider is unset because the live stream already bills Radient.
+        # Pinned live -> Stage A handoffs (require_voiceprint == "true" with
+        # active voiceprint lock, verified against _LIVE_FALLBACK_ATTR above)
+        # default to Radient STT when speech.provider is unset because the live
+        # stream already bills Radient.
         assert capture is not None
-        if capture.provider is None and require_voiceprint != "true":
+        if capture.provider is None and not (
+            require_voiceprint == "true" and capture.policy.is_voiceprint
+        ):
             raise _refuse(409, "voice_provider_unset", _wv.provider_unset())
         transcription = await _transcribe(
             file,

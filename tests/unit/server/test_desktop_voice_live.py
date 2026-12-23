@@ -1838,3 +1838,51 @@ def test_pinned_live_to_stage_a_handoff_defaults_to_radient_when_provider_unset(
     assert calls[0]["only"] == AudioPath.PROVIDER_STT_RADIENT
     assert calls[0]["voice_lock"].is_voiceprint is True
     assert [row["text"] for row in live.pool.remote.admissions] == ["Open Slack."]
+
+
+def test_live_handoff_refuses_provider_unset_when_voice_lock_is_off(
+    live: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When speech.provider is unset AND stt.voice_lock.mode='off', /voice/live
+    populates _LIVE_FALLBACK_ATTR on 4409 fallback='stage_a', but /voice/utterance
+    with require_voiceprint='true' must still refuse 409 voice_provider_unset."""
+    from local_operator.server.dependencies import get_provider_auth_store
+    from local_operator.voice import provider as speech_provider
+
+    assert speech_provider.configured_provider(live.root) is None
+    settings_io.write_setting(
+        ConfigManager(live.root), settings_io.BY_KEY["stt.voice_lock.mode"], "off"
+    )
+    live.app.dependency_overrides[get_provider_auth_store] = lambda: object()
+
+    called = False
+
+    async def forbid_stt(path: Path, **kwargs: Any) -> Any:
+        nonlocal called
+        del path, kwargs
+        called = True
+        raise AssertionError("STT must not run when provider is unset and voice_lock is off")
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", forbid_stt)
+
+    with live.client.websocket_connect(_url(), headers=AUTH) as ws:
+        frame, closed_with = _closed(ws)
+    assert closed_with == 4409
+    assert frame["reason"] == "voice_lock_not_configured"
+    assert frame["fallback"] == "stage_a"
+    assert getattr(live.app.state, desktop_voice._LIVE_FALLBACK_ATTR, None) is not None
+
+    refused = live.client.post(
+        "/v1/desktop/voice/utterance",
+        headers=AUTH,
+        data={
+            "session_id": SESSION_A,
+            "request_id": str(uuid.uuid4()),
+            "require_voiceprint": "true",
+        },
+        files={"file": ("handoff-off.wav", _wav_bytes(), "audio/wav")},
+    )
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "voice_provider_unset"
+    assert called is False
+    assert live.pool.remote.admissions == []

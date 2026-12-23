@@ -1866,12 +1866,11 @@ async def test_apps_list_timeout_budgets_tolerate_slow_desktop_enumeration(
             del kwargs
             return Observation(
                 observation_id="obs-notes-1",
-                app_id="com.apple.Notes",
-                window_id="w-notes",
+                target=Target(app_id="com.apple.Notes", window_id="w-notes"),
                 window_title="Scratch",
                 mode="ax",
                 secure_input=False,
-                nodes=[],
+                tree=None,
             )
 
         async def lease_release(self, **kwargs: Any) -> dict[str, Any]:
@@ -1909,6 +1908,7 @@ async def test_apps_list_timeout_budgets_tolerate_slow_desktop_enumeration(
     assert recorded_timeouts == [0.9]
     assert record.lease is not None and record.lease.lease_id == "lease-notes-1"
     assert any("lease-notes-1" in line for line in lines)
+    assert any("obs-notes-1" in line for line in lines)
 
 
 # ---------------------------------------------------------------------------
