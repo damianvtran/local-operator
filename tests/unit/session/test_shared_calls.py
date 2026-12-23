@@ -23,8 +23,23 @@ def _until(predicate: Callable[[], bool]) -> None:
         time.sleep(0.005)
 
 
+class _CountingLock:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.releases = 0
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.releases += 1
+        self._lock.release()
+
+
 def test_late_callers_share_the_next_run() -> None:
     calls: SharedCalls[int] = SharedCalls()
+    lock = _CountingLock()
+    calls._lock = lock  # type: ignore[assignment]
     gates = [threading.Event(), threading.Event()]
     started: list[int] = []
 
@@ -41,11 +56,13 @@ def test_late_callers_share_the_next_run() -> None:
         first = pool.submit(ask)
         _until(lambda: started == [0])
         late = [pool.submit(ask) for _ in range(5)]
-        _until(lambda: "k" in calls._queued)
+        # Every caller takes the lock once to ask, and run 0 is held, so six
+        # releases mean all five late callers have asked. Seeing one queued does
+        # not: a straggler that asks after run 1 starts rightly gets another run.
+        _until(lambda: lock.releases == 6)
         assert started == [0]
         gates[0].set()
         assert first.result(30) == 0
-        # All five asked while run 0 was active, or while run 1 waited to start.
         gates[1].set()
         assert [f.result(30) for f in late] == [1] * 5
     assert started == [0, 1]
