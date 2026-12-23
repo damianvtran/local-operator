@@ -21,7 +21,8 @@
   "network.move_tree.left_unproven": "{count, plural, other {#个子智能体}}留在{device}上，因为其自身的来源记录未显示它由此对话启动：{sessions}。",
   "network.move_tree.unlisted": "这些子智能体中有{count, plural, other {#个}}未显示在子智能体列表中。它们同样随对话一起移动，你仍可通过ID打开。",
   "network.move_tree.roster_unreadable": "{session}的子智能体列表已损坏或无法读取，因此无法确定哪些内容属于它。未做任何更改。",
-  "network.move_tree.records_unreadable": "此设备上无法读取“哪个对话启动了哪个子智能体”的记录，因此未做任何更改。",
+  "network.move_tree.records_unreadable": "第{line}行已损坏（文件：{file}），因此无法确定哪些子智能体属于此对话。未做任何更改。请先备份该文件，再仅删除其中的第{line}行，然后重新移动。",
   "network.move_tree.parent_conflict": "关于哪个对话启动了子智能体{session}的记录相互矛盾或无法读取，因此未做任何更改。",
-  "network.move_tree.tree_changed": "移动启动期间，此对话的子智能体发生了变化，因此没有移动任何内容。请重新开始移动。"
+  "network.move_tree.tree_changed": "移动启动期间，此对话的子智能体发生了变化，因此没有移动任何内容。请重新开始移动。",
+  "network.move_tree.records_unopenable": "无法读取{path}，因此无法确定哪些子智能体属于此对话。未做任何更改。请确保lop可以读取该路径，然后重新移动。"
 }

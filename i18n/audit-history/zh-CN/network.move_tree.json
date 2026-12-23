@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "network.move_tree",
-  "history_sha256": "73923c480fc0aa4296a93a4184ac13d5e5c3a7e229e98073052036dc4662b8f8",
+  "history_sha256": "5a3e04d5b489eb9d122f018259e72bb1128a5ef1399900e369f4aee0b8deb0eb",
   "entries": [
     {
       "locale": "zh-CN",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "Independent audit of all 25 keys, PR #5715. No changes. NIT: 由此对话 in left_unproven reads awkwardly at first; meaning is right. 来源记录 keeps records apart from 会话记录."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "network.move_tree",
+      "source_sha256": "6a9994eeee5d9f10a5eb8e801b1d842e74225bc3cf8b81f33bfc2f2bad9ab4f6",
+      "context_sha256": "dfe124468b59f89e9cac8386fd739bef6aa285c7db3151b093e5a534b75ed104",
+      "target_sha256": "0e3a6d6985e8e1dda29672188270910c9c0d5c5d8411c7575c859a25d693d399",
+      "translator": {
+        "agent": "local-operator lopdev i18n-translator subagent; did not author the en source",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in its per-call model records",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent; did not author the en source or any value changed since the previous receipt",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 1
+      },
+      "status": "passed",
+      "note": "Delta audit, PR #5715: records_unreadable and records_unopenable passed; other 24 keys byte-identical to the last receipt. NIT kept: 由此对话 in left_unproven reads awkwardly; meaning is right."
     }
   ]
 }

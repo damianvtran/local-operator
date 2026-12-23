@@ -21,7 +21,8 @@
   "network.move_tree.left_unproven": "{count, plural, other {# tác nhân con}} ở lại trên {device} vì dữ liệu ghi lại của chính nó không cho thấy nó do cuộc trò chuyện này khởi chạy: {sessions}.",
   "network.move_tree.unlisted": "{count, plural, other {# tác nhân con}} trong số này không có trong danh sách tác nhân con. Chúng cũng được chuyển cùng, và bạn vẫn có thể mở bằng id.",
   "network.move_tree.roster_unreadable": "Danh sách tác nhân con của {session} bị hỏng hoặc không đọc được, nên không thể xác định những gì thuộc về nó. Chưa thay đổi gì.",
-  "network.move_tree.records_unreadable": "Không đọc được trên thiết bị này dữ liệu ghi lại cuộc trò chuyện nào đã khởi chạy tác nhân con nào, nên chưa thay đổi gì.",
+  "network.move_tree.records_unreadable": "Dòng {line} của {file} bị hỏng, nên không thể xác định những tác nhân con nào thuộc cuộc trò chuyện này. Chưa thay đổi gì. Trước tiên hãy sao lưu tệp đó, sau đó chỉ xóa đúng dòng {line} trong tệp, rồi chuyển lại.",
   "network.move_tree.parent_conflict": "Dữ liệu ghi lại cuộc trò chuyện nào đã khởi chạy tác nhân con {session} mâu thuẫn nhau hoặc không đọc được, nên chưa thay đổi gì.",
-  "network.move_tree.tree_changed": "Các tác nhân con của cuộc trò chuyện này đã thay đổi trong lúc bắt đầu chuyển, nên chưa chuyển gì. Hãy bắt đầu chuyển lại."
+  "network.move_tree.tree_changed": "Các tác nhân con của cuộc trò chuyện này đã thay đổi trong lúc bắt đầu chuyển, nên chưa chuyển gì. Hãy bắt đầu chuyển lại.",
+  "network.move_tree.records_unopenable": "Không đọc được {path}, nên không thể xác định những tác nhân con nào thuộc cuộc trò chuyện này. Chưa thay đổi gì. Hãy đảm bảo lop đọc được đường dẫn đó, rồi chuyển lại."
 }
