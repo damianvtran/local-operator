@@ -5766,6 +5766,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
         "removes scratchpad itself or any session directory.",
     ),
+    (
+        "local_operator/harness/contract_verifier.py::cleanup_contract_dir",
+        "shutil.rmtree",
+        "Removes only ephemeral lop-verify-* temp directories directly under "
+        "tempfile.gettempdir() (rejects symlinks, non-prefix names, and any other parent); "
+        "never touches session directories.",
+    ),
     # -- Auxiliary storage bounds (PR 4): caches, browser artifacts, logs, backups, audit --
     (
         "local_operator/browser_files.py::sweep_browser_artifacts",

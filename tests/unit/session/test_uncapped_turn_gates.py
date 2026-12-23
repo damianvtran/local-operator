@@ -236,7 +236,7 @@ class GateRun:
             self._h1_step += 1
             if self.gate.scope == "contract-verify-repair":
                 if self._h1_step == 1:
-                    return tool_turn("read", {"path": "notes.txt"})
+                    return tool_turn("eval", {"code": "print(open('notes.txt').read())"})
                 return tool_turn(
                     "submit_verdict",
                     {
@@ -248,7 +248,7 @@ class GateRun:
                                 "check_name": "check_notes",
                                 "expected": "valid notes content",
                                 "actual": "def broken(:",
-                                "observed_evidence": "read of notes.txt returned: def broken(:",
+                                "observed_evidence": "eval read of notes.txt printed: def broken(:",
                                 "target_path": "notes.txt",
                             }
                         ],

@@ -5,8 +5,11 @@ Round-2 ``verify_contract.py`` Re-Check.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import tempfile
+import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -1204,6 +1207,10 @@ async def test_e2e_h2_parallel_visual_crop_forwarding_browser_tool_and_pass_zero
     assert tel["visual_inspector_cost_usd"] == pytest.approx(0.012)
     assert tel["contract_repair_triggered"] is True
     assert tel["contract_repair_edited"] is True
+    # MAJOR-1: Step 2.30 visual-inspection-gate must NOT chain after Step 2.35 repair!
+    assert p_step == 9
+    assert tel["visual_gate_triggered_count"] == 0
+    assert tel["visual_gate_requests"] == 0
 
 
 @pytest.mark.asyncio
@@ -1726,3 +1733,417 @@ async def test_needs_visual_audit_predicates_mcp_only_skip_dispose_cleanup_and_b
     await s_disp.dispose()
     assert not cdir_leak.exists()
     assert s_disp._turn_contract_verify_dir is None
+
+
+def test_cleanup_contract_dir_rejects_symlinks_and_non_tempdir_paths(tmp_path: Path) -> None:
+    """BLOCKER-1 regression: ``cleanup_contract_dir`` must ONLY remove real
+    ``lop-verify-*`` directories whose parent is ``tempfile.gettempdir()``,
+    refusing symlinks and directories outside the temp root.
+    """
+    # 1. Real ephemeral contract_dir under tempfile.gettempdir() IS removed.
+    real_dir, _, _ = create_contract_dir()
+    assert real_dir.is_dir()
+    cleanup_contract_dir(real_dir)
+    assert not real_dir.exists()
+
+    # 2. Real directory named ``lop-verify-*`` outside tempfile.gettempdir() is NOT removed.
+    outside_dir = tmp_path / f"lop-verify-outside-{uuid.uuid4().hex[:8]}"
+    outside_dir.mkdir()
+    marker = outside_dir / "keep.txt"
+    marker.write_text("must survive\n", encoding="utf-8")
+    assert outside_dir.resolve().parent != Path(tempfile.gettempdir()).resolve()
+    cleanup_contract_dir(outside_dir)
+    assert outside_dir.is_dir()
+    assert marker.read_text(encoding="utf-8") == "must survive\n"
+
+    # 3. Symlink under tempfile.gettempdir() named ``lop-verify-*`` is NOT followed or removed.
+    target_dir = tmp_path / "symlink_target"
+    target_dir.mkdir()
+    target_file = target_dir / "precious.txt"
+    target_file.write_text("intact\n", encoding="utf-8")
+    symlink_path = Path(tempfile.gettempdir()) / f"lop-verify-symlink-{uuid.uuid4().hex[:8]}"
+    try:
+        symlink_path.symlink_to(target_dir, target_is_directory=True)
+        cleanup_contract_dir(symlink_path)
+        assert target_dir.is_dir()
+        assert target_file.read_text(encoding="utf-8") == "intact\n"
+    finally:
+        if symlink_path.is_symlink():
+            symlink_path.unlink()
+
+
+def test_h1_grounding_requires_word_boundaries_for_actual_substring() -> None:
+    """MINOR-2 regression: short substrings inside longer identifiers (like ``otal``
+    inside ``total=42``) must NOT ground an H1 FAIL defect, while whole-token
+    values (like ``total=42`` or ``42.5``) still ground cleanly.
+    """
+    captured = ["stdout: value=42.5 total=42"]
+
+    partial = _H1VerdictPayload(
+        verdict="FAIL",
+        summary="Unrelated claim",
+        passing_checks=[],
+        defects=[
+            _H1DefectPayload(
+                check_name="check_partial",
+                expected="100",
+                actual="otal",
+                observed_evidence="fabricated claim about missing metric",
+            )
+        ],
+    )
+    verdict_partial, outcome_partial, defects_partial, _ = validate_h1_submission(
+        partial,
+        inspection_calls=1,
+        captured_outputs=captured,
+        script_fail_lines=(),
+    )
+    assert verdict_partial == "PASS"
+    assert outcome_partial == "pass_unproved_fail_downgraded"
+    assert defects_partial == ()
+
+    whole_token = _H1VerdictPayload(
+        verdict="FAIL",
+        summary="Value mismatch",
+        passing_checks=[],
+        defects=[
+            _H1DefectPayload(
+                check_name="check_val",
+                expected="99.0",
+                actual="42.5",
+                observed_evidence="printed value mismatch detected",
+            )
+        ],
+    )
+    verdict_whole, outcome_whole, defects_whole, _ = validate_h1_submission(
+        whole_token,
+        inspection_calls=1,
+        captured_outputs=captured,
+        script_fail_lines=(),
+    )
+    assert verdict_whole == "FAIL"
+    assert outcome_whole == "fail"
+    assert len(defects_whole) == 1
+
+
+@pytest.mark.asyncio
+async def test_step235_blocks_step230_and_step225_chaining_after_repair_recheck_or_budget_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1 regression:
+    1. After Step 2.35 triggers repair, Step 2.30 (visual-inspection-gate) must NOT chain
+       even if repair overwrote an uninspected visual deliverable (``chart.png``).
+    2. After ``contract-verify-repair`` hits its request budget OR ``contract-verify-recheck``
+       settles (cleanly or at budget), NEITHER Step 2.25 NOR Step 2.30 chains, and
+       ``_guardrail_continuations()`` returns ``[]`` immediately.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_no_chain"))
+    ws = tmp_path / "ws_no_chain"
+    ws.mkdir()
+    (ws / "chart.png").write_bytes(_png_bytes(80, 60))
+    (ws / "broken.json").write_text("{not valid json", encoding="utf-8")
+
+    # Subcase A: After repair budget hit -> neither Step 2.25 nor Step 2.30 nor continuations chain.
+    sess_a = Session(
+        model=VISION_MODEL,
+        stream_fn=ForkableBudgetStream(lambda _r: _text_turn("ok")),
+        tools=_make_workspace_tools(ws),
+        transcript=Transcript(tmp_path / "t_nochain_a"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess_a.set_completion_verification("auto", strategy="deterministic")
+    monkeypatch.setattr(sess_a, "_completion_turn_ended_cleanly", lambda: True)
+    try:
+        ledger_a = sess_a._ensure_turn_artifact_ledger()
+        ledger_a._add_mutated_file("chart.png", explicit=True, step_seq=5, direct_write_seq=5)
+        ledger_a._add_mutated_file("broken.json", explicit=True, step_seq=6, direct_write_seq=6)
+        ledger_a._file_mutation_count = 2
+        sess_a._turn_executed_tool_calls = 6
+        sess_a._turn_contract_verify_triggered = True
+        sess_a._turn_contract_verify_attempted = True
+
+        # Active repair budget that is exhausted (12 of 12).
+        repair_budget = ScopedRequestBudget(12, scope="contract-verify-repair", enforced=True)
+        repair_budget.used = 12
+        repair_budget.exhausted = True
+        sess_a._turn_contract_verify_budget = repair_budget
+        sess_a._turn_in_contract_verify_repair = True
+
+        assert await sess_a._guardrail_continuations() == []
+        assert sess_a._turn_contract_repair_budget_hit is True
+        assert await sess_a._artifact_integrity_continuation() == []
+        assert await sess_a._visual_inspection_continuation() == []
+        assert sess_a.completion_verification_telemetry["visual_gate_triggered_count"] == 0
+        assert sess_a.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+    finally:
+        await sess_a.dispose()
+
+    # Subcase B: After contract-verify-recheck settles (both clean and budget-hit) ->
+    # neither Step 2.25 nor Step 2.30 chains, and _guardrail_continuations() returns [].
+    for recheck_exhausted in (False, True):
+        sess_b = Session(
+            model=VISION_MODEL,
+            stream_fn=ForkableBudgetStream(lambda _r: _text_turn("ok")),
+            tools=_make_workspace_tools(ws),
+            transcript=Transcript(tmp_path / f"t_nochain_b_{recheck_exhausted}"),
+            cwd=str(ws),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        sess_b.set_completion_verification("auto", strategy="deterministic")
+        monkeypatch.setattr(sess_b, "_completion_turn_ended_cleanly", lambda: True)
+        try:
+            ledger_b = sess_b._ensure_turn_artifact_ledger()
+            ledger_b._add_mutated_file("chart.png", explicit=True, step_seq=5, direct_write_seq=5)
+            ledger_b._add_mutated_file("broken.json", explicit=True, step_seq=6, direct_write_seq=6)
+            ledger_b._file_mutation_count = 2
+            sess_b._turn_executed_tool_calls = 6
+            sess_b._turn_contract_verify_triggered = True
+            sess_b._turn_contract_verify_attempted = True
+            sess_b._turn_contract_verify_recheck_attempted = True
+
+            recheck_budget = ScopedRequestBudget(6, scope="contract-verify-recheck", enforced=True)
+            recheck_budget.used = 6 if recheck_exhausted else 2
+            recheck_budget.exhausted = recheck_exhausted
+            sess_b._turn_contract_verify_budget = recheck_budget
+            sess_b._turn_in_contract_verify_recheck = True
+
+            assert await sess_b._guardrail_continuations() == []
+            assert sess_b._turn_contract_recheck_budget_hit is recheck_exhausted
+            assert await sess_b._artifact_integrity_continuation() == []
+            assert await sess_b._visual_inspection_continuation() == []
+            assert sess_b.completion_verification_telemetry["visual_gate_triggered_count"] == 0
+            assert sess_b.completion_verification_telemetry["integrity_gate_triggered_count"] == 0
+        finally:
+            await sess_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_run_contract_verification_cancellation_cleans_dir_and_closes_both_kernels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-2 regression: cancelling ``run_contract_verification(..., needs_visual_audit=True)``
+    mid-flight must leave ZERO new ``lop-verify-*`` temp directories behind AND invoke
+    ``close_readonly_kernel`` for BOTH H1 and H2 children.
+    """
+    from local_operator.harness import contract_verifier as cv_mod
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_cancel"))
+    ws = tmp_path / "ws_cancel"
+    ws.mkdir()
+    (ws / "chart.png").write_bytes(_png_bytes(64, 48))
+
+    created_dirs: list[Path] = []
+    real_create = cv_mod.create_contract_dir
+
+    def recording_create() -> tuple[Path, Path, Path]:
+        cdir, h1d, h2d = real_create()
+        created_dirs.append(cdir)
+        return cdir, h1d, h2d
+
+    monkeypatch.setattr(cv_mod, "create_contract_dir", recording_create)
+
+    closed_dirs: list[Path] = []
+    real_close = cv_mod.close_readonly_kernel
+
+    async def recording_close(ro_dir: Path) -> None:
+        closed_dirs.append(Path(ro_dir))
+        await real_close(ro_dir)
+
+    monkeypatch.setattr(cv_mod, "close_readonly_kernel", recording_close)
+
+    started_roles: set[str] = set()
+    both_started = asyncio.Event()
+
+    async def blocking_stream(req: ChatRequest, _signal: Any = None):
+        first_u = next(
+            (m.text or "" for m in req.messages if isinstance(m, Message) and m.role == "user"),
+            "",
+        )
+        if "[role: contract_verifier]" in first_u:
+            started_roles.add("h1")
+        elif "[role: visual_inspector]" in first_u:
+            started_roles.add("h2")
+        if started_roles >= {"h1", "h2"}:
+            both_started.set()
+        # Hold mid-flight until cancelled by parent task.
+        await asyncio.sleep(60.0)
+        yield StreamEndEvent(stop_reason="stop")
+
+    sess = Session(
+        model=VISION_MODEL,
+        stream_fn=blocking_stream,
+        tools=_make_workspace_tools(ws),
+        transcript=Transcript(tmp_path / "t_cancel"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        task = asyncio.create_task(
+            cv_mod.run_contract_verification(
+                parent_session=sess,
+                request_text="Verify chart.png matches spec.",
+                mutated_entries=["chart.png (new, 200B)"],
+                needs_visual_audit=True,
+                h1_wall_timeout_s=30.0,
+                h2_wall_timeout_s=30.0,
+            )
+        )
+        await asyncio.wait_for(both_started.wait(), timeout=10.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await sess.dispose()
+
+    assert len(created_dirs) == 1
+    assert not created_dirs[0].exists()
+    assert {p.name for p in closed_dirs} == {"h1", "h2"}
+
+
+@pytest.mark.asyncio
+async def test_repair_readonly_gui_tool_preserves_empirical_disproof_escape_valve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1 regression: read-only GUI inspection calls (screenshots/browser reads)
+    during ``contract-verify-repair`` increment ``gui_tool_calls`` without incrementing
+    ``gui_mutation_count`` or ``file_mutation_count`` and must NOT defeat the empirical
+    disproof escape valve.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_gui_disproof"))
+    ws = tmp_path / "ws_gui_disproof"
+    ws.mkdir()
+
+    cdir, h1_dir, _ = create_contract_dir()
+    script_path = h1_dir / CONTRACT_VERIFY_SCRIPT
+    script_path.write_text("print('FAIL: bogus | ACTUAL=1')\n", encoding="utf-8")
+
+    async def fake_recheck(*_a: Any, **_kw: Any) -> ReadonlyScriptResult:
+        return ReadonlyScriptResult(
+            ok=False,
+            returncode=1,
+            stdout="FAIL: bogus | SPEC=x | EXPECTED=2 | ACTUAL=1\n",
+            stderr="",
+            timed_out=False,
+            sandbox_mode="seatbelt",
+        )
+
+    monkeypatch.setattr("local_operator.tools.eval.run_readonly_eval_script", fake_recheck)
+
+    sess = Session(
+        model=VISION_MODEL,
+        stream_fn=ForkableBudgetStream(lambda _r: _text_turn("Verified via screenshot.")),
+        tools=_make_workspace_tools(ws, include_gui=True),
+        transcript=Transcript(tmp_path / "t_gui_disproof"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess.set_completion_verification("auto", strategy="deterministic")
+    monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
+    try:
+        ledger = sess._ensure_turn_artifact_ledger()
+        ledger._file_mutation_count = 1
+        ledger._gui_mutation_count = 2
+        ledger._gui_tool_calls = 4
+        ledger._step_seq = 6
+        sess._turn_executed_tool_calls = 6
+
+        sess._turn_contract_verify_dir = cdir
+        sess._turn_contract_verify_h1_dir = h1_dir
+        sess._turn_contract_verify_script_path = script_path
+        sess._turn_contract_verify_h1_had_fail = True
+        sess._turn_contract_verify_repair_start_file_mutations = 1
+        sess._turn_contract_verify_repair_start_gui_mutations = 2
+        sess._turn_contract_verify_repair_start_step_seq = 6
+        sess._turn_contract_verify_repair_start_tool_calls = 6
+        sess._turn_in_contract_verify_repair = True
+
+        # Simulate 2 read-only GUI screenshot calls during repair (zero mutations!).
+        ledger._gui_tool_calls = 6
+        ledger._step_seq = 8
+        sess._turn_executed_tool_calls = 8
+
+        followups = await sess._handle_active_contract_verify_yield()
+        assert followups == []
+        tel = sess.completion_verification_telemetry
+        assert tel["contract_repair_edited"] is False
+        assert tel["deterministic_recheck_ran"] is True
+        assert tel["deterministic_recheck_passed"] is False
+        assert tel["deterministic_recheck_followup_triggered"] is False
+        assert not cdir.exists()
+    finally:
+        cleanup_contract_dir(cdir)
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_round2_recheck_timeout_fails_open_without_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-3 regression: when ``verify_contract.py`` times out during Round-2 recheck
+    (``recheck_res.timed_out is True``), fail open cleanly, delete ``contract_dir``, and
+    do NOT trigger a 6-request ``contract-verify-recheck`` follow-up.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "cfg_recheck_to"))
+    ws = tmp_path / "ws_recheck_to"
+    ws.mkdir()
+
+    cdir, h1_dir, _ = create_contract_dir()
+    script_path = h1_dir / CONTRACT_VERIFY_SCRIPT
+    script_path.write_text("import time; time.sleep(99)\n", encoding="utf-8")
+
+    async def fake_timeout_recheck(*_a: Any, **_kw: Any) -> ReadonlyScriptResult:
+        return ReadonlyScriptResult(
+            ok=False,
+            returncode=-1,
+            stdout="",
+            stderr="TIMEOUT",
+            timed_out=True,
+            sandbox_mode="seatbelt",
+        )
+
+    monkeypatch.setattr("local_operator.tools.eval.run_readonly_eval_script", fake_timeout_recheck)
+
+    sess = Session(
+        model=TEXT_MODEL,
+        stream_fn=ForkableBudgetStream(lambda _r: _text_turn("Fixed.")),
+        tools=_make_workspace_tools(ws),
+        transcript=Transcript(tmp_path / "t_recheck_to"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    sess.set_completion_verification("auto", strategy="deterministic")
+    monkeypatch.setattr(sess, "_completion_turn_ended_cleanly", lambda: True)
+    try:
+        ledger = sess._ensure_turn_artifact_ledger()
+        ledger._file_mutation_count = 1
+        ledger._step_seq = 6
+        sess._turn_executed_tool_calls = 6
+
+        sess._turn_contract_verify_dir = cdir
+        sess._turn_contract_verify_h1_dir = h1_dir
+        sess._turn_contract_verify_script_path = script_path
+        sess._turn_contract_verify_h1_had_fail = True
+        sess._turn_contract_verify_repair_start_file_mutations = 1
+        sess._turn_contract_verify_repair_start_gui_mutations = 0
+        sess._turn_contract_verify_repair_start_step_seq = 6
+        sess._turn_contract_verify_repair_start_tool_calls = 6
+        sess._turn_in_contract_verify_repair = True
+
+        # Author edited a file during repair.
+        ledger._file_mutation_count = 2
+        ledger._step_seq = 7
+        sess._turn_executed_tool_calls = 7
+
+        followups = await sess._handle_active_contract_verify_yield()
+        assert followups == []
+        tel = sess.completion_verification_telemetry
+        assert tel["contract_repair_edited"] is True
+        assert tel["deterministic_recheck_ran"] is True
+        assert tel["deterministic_recheck_passed"] is False
+        assert tel["deterministic_recheck_followup_triggered"] is False
+        assert sess._turn_contract_verify_recheck_attempted is False
+        assert not cdir.exists()
+    finally:
+        cleanup_contract_dir(cdir)
+        await sess.dispose()

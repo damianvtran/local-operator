@@ -682,7 +682,9 @@ class TestPillar3OrderingAndNeutralStep235Audit:
             if "[role: contract_verifier]" in first_u:
                 h1_gui += 1
                 if h1_gui == 1:
-                    return _tool_turn("read", {"path": "src.txt"}, call_id="g6-h1-r")
+                    return _tool_turn(
+                        "eval", {"code": "print(open('src.txt').read())"}, call_id="g6-h1-r"
+                    )
                 return _tool_turn(
                     "submit_verdict",
                     {

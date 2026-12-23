@@ -8214,6 +8214,7 @@ class Session:
         self._turn_in_contract_verify_recheck: bool = False
         self._turn_contract_verify_recheck_attempted: bool = False
         self._turn_contract_repair_budget_hit: bool = False
+        self._turn_contract_recheck_budget_hit: bool = False
         self._turn_contract_verify_budget: Any = None
         self._turn_contract_verify_uninstall: Callable[[], None] | None = None
         self._turn_contract_verify_repair_requests: int = 0
@@ -8224,7 +8225,6 @@ class Session:
         self._turn_contract_verify_h1_had_fail: bool = False
         self._turn_contract_verify_repair_start_file_mutations: int = 0
         self._turn_contract_verify_repair_start_gui_mutations: int = 0
-        self._turn_contract_verify_repair_start_gui_tools: int = 0
         self._turn_contract_verify_repair_start_step_seq: int = 0
         self._turn_contract_verify_repair_start_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
@@ -40476,6 +40476,7 @@ class Session:
         self._turn_in_contract_verify_recheck = False
         self._turn_contract_verify_recheck_attempted = False
         self._turn_contract_repair_budget_hit = False
+        self._turn_contract_recheck_budget_hit = False
         self._turn_contract_verify_budget = None
         self._turn_contract_verify_uninstall = None
         self._turn_contract_verify_repair_requests = 0
@@ -40483,7 +40484,6 @@ class Session:
         self._turn_contract_verify_h1_had_fail = False
         self._turn_contract_verify_repair_start_file_mutations = 0
         self._turn_contract_verify_repair_start_gui_mutations = 0
-        self._turn_contract_verify_repair_start_gui_tools = 0
         self._turn_contract_verify_repair_start_step_seq = 0
         self._turn_contract_verify_repair_start_tool_calls = 0
         self._turn_skipped_verification_attempted = False
@@ -40968,6 +40968,7 @@ class Session:
         ):
             if budget_hit:
                 self._contract_recheck_budget_hit = True
+                self._turn_contract_recheck_budget_hit = True
             budget_used = int(getattr(budget, "used", 0) or 0) if budget is not None else 0
             self._deterministic_recheck_followup_completed_requests += max(
                 budget_used, self._turn_contract_verify_recheck_requests
@@ -41698,6 +41699,9 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
+            or self._turn_contract_verify_recheck_attempted
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -41965,6 +41969,9 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._integrity_gate_budget_hit
+            or self._turn_contract_verify_triggered
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -42741,13 +42748,13 @@ class Session:
         cur_gui_mut = (
             int(getattr(ledger, "gui_mutation_count", 0) or 0) if ledger is not None else 0
         )
-        cur_gui_tools = int(getattr(ledger, "gui_tool_calls", 0) or 0) if ledger is not None else 0
         cur_step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
 
+        # Count only actual file or GUI mutations (never read-only GUI screenshots
+        # or browser inspections) so read-only empirical disproof stays intact.
         edited_since_repair_start = (
             cur_file_mut > self._turn_contract_verify_repair_start_file_mutations
             or cur_gui_mut > self._turn_contract_verify_repair_start_gui_mutations
-            or cur_gui_tools > self._turn_contract_verify_repair_start_gui_tools
         )
         if edited_since_repair_start:
             self._contract_repair_edited = True
@@ -42814,6 +42821,12 @@ class Session:
             return []
 
         self._deterministic_recheck_ran = True
+        if recheck_res.timed_out:
+            # Fail open on a hanging verification script instead of burning a
+            # 6-request follow-up on a verifier-script timeout.
+            self._deterministic_recheck_passed = False
+            self._cleanup_turn_contract_verify_dir()
+            return []
         recheck_passed, fail_lines = evaluate_contract_recheck_result(recheck_res)
         self._deterministic_recheck_passed = recheck_passed
         if recheck_passed:
@@ -43174,9 +43187,6 @@ class Session:
         self._turn_contract_verify_repair_start_gui_mutations = int(
             getattr(ledger, "gui_mutation_count", 0) or 0
         )
-        self._turn_contract_verify_repair_start_gui_tools = int(
-            getattr(ledger, "gui_tool_calls", 0) or 0
-        )
         self._turn_contract_verify_repair_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
         self._turn_contract_verify_repair_start_tool_calls = self._turn_executed_tool_calls
 
@@ -43235,6 +43245,7 @@ class Session:
             or self._visual_gate_budget_hit
             or self._post_mutation_verify_budget_hit
             or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -43483,6 +43494,9 @@ class Session:
             self._turn_completion_verified
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
+            or self._turn_contract_repair_budget_hit
+            or self._turn_contract_recheck_budget_hit
+            or self._turn_contract_verify_recheck_attempted
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -44349,9 +44363,16 @@ class Session:
             if pmv_nudge:
                 return pmv_nudge
         if self._turn_in_contract_verify_repair or self._turn_in_contract_verify_recheck:
+            was_contract_recheck = self._turn_in_contract_verify_recheck
             contract_followup = await self._handle_active_contract_verify_yield()
             if contract_followup:
                 return contract_followup
+            if (
+                was_contract_recheck
+                or self._turn_contract_repair_budget_hit
+                or self._turn_contract_recheck_budget_hit
+            ):
+                return []
         if self._turn_in_skipped_verification:
             self._finalize_active_skipped_verification_gate()
         if self._turn_in_self_confession_fix:

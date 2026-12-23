@@ -424,7 +424,9 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
             if h1_a == 1:
                 order_a.append("stage1")
                 assert req.model.reasoning_effort == "high"
-                return _tool_turn("read", {"path": "out.txt"}, call_id="a-h1-r")
+                return _tool_turn(
+                    "eval", {"code": "print(open('out.txt').read())"}, call_id="a-h1-r"
+                )
             return _tool_turn(
                 "submit_verdict",
                 {
@@ -513,7 +515,9 @@ async def test_step235_runs_before_step245_and_latch_allows_pass_failopen_and_mu
             h1_b += 1
             if turn_idx == 1:
                 if h1_b == 1:
-                    return _tool_turn("read", {"path": "out.txt"}, call_id="b1-h1-r")
+                    return _tool_turn(
+                        "eval", {"code": "print(open('out.txt').read())"}, call_id="b1-h1-r"
+                    )
                 return _tool_turn(
                     "submit_verdict",
                     {
@@ -644,7 +648,9 @@ async def test_stage2_split_budget_preserves_5622_uncapped_safety(
         if "[role: contract_verifier]" in first_u:
             h1_step += 1
             if h1_step == 1:
-                return _tool_turn("read", {"path": "out.txt"}, call_id="u-h1-r")
+                return _tool_turn(
+                    "eval", {"code": "print(open('out.txt').read())"}, call_id="u-h1-r"
+                )
             return _tool_turn(
                 "submit_verdict",
                 {

@@ -220,14 +220,20 @@ def create_contract_dir() -> tuple[Path, Path, Path]:
 
 
 def cleanup_contract_dir(path: Path | str | None) -> None:
-    """Safely remove an ephemeral ``lop-verify-*`` directory (best-effort)."""
+    """Safely remove an ephemeral ``lop-verify-*`` directory under ``tempfile.gettempdir()``."""
     if path is None:
         return
     try:
-        resolved = Path(path).expanduser().resolve()
+        raw_path = Path(path).expanduser()
+        if raw_path.is_symlink():
+            return
+        resolved = raw_path.resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
     except OSError:
         return
     if not resolved.name.startswith(CONTRACT_DIR_PREFIX):
+        return
+    if resolved.parent != temp_root:
         return
     try:
         if resolved.exists():
@@ -605,12 +611,11 @@ def _is_h1_defect_grounded(
         return True
 
     norm_actual = _normalize_for_grounding(defect.actual)
-    if (
-        len(norm_actual) >= 4
-        and norm_actual not in _COMMON_NON_EVIDENCE_TOKENS
-        and norm_actual in norm_corpus
-    ):
-        return True
+    if len(norm_actual) >= 4 and norm_actual not in _COMMON_NON_EVIDENCE_TOKENS:
+        prefix = r"(?<!\w)" if (norm_actual[0].isalnum() or norm_actual[0] == "_") else ""
+        suffix = r"(?!\w)" if (norm_actual[-1].isalnum() or norm_actual[-1] == "_") else ""
+        if re.search(prefix + re.escape(norm_actual) + suffix, norm_corpus) is not None:
+            return True
 
     # Allow structured observed_evidence containing a verbatim clause (e.g.
     # "check_sum printed: actual=95 expected=100") split on common delimiters.
@@ -1419,7 +1424,6 @@ async def _run_single_verifier_child(
         on_result=on_host_tool_result,
     )
     host_tools_list: list[AgentTool] = [gated_ro_eval, submit_verdict_tool]
-    gated_host_names: set[str] = {READONLY_EVAL_TOOL_NAME}
     if open_browser_tabs:
         browser_tool_raw = build_browser_inspect_tool(secrets=secrets)
         gated_browser = _wrap_budget_gated_host_tool(
@@ -1428,7 +1432,6 @@ async def _run_single_verifier_child(
             on_result=on_host_tool_result,
         )
         host_tools_list.append(gated_browser)
-        gated_host_names.add(BROWSER_INSPECT_TOOL_NAME)
     all_host_names = frozenset(t.name for t in host_tools_list)
 
     def on_builtin_tool_result(
@@ -1530,18 +1533,29 @@ async def _run_single_verifier_child(
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(settled_ev.wait(), timeout=CANCEL_JOIN_S)
     finally:
-        if job_id is not None and settled is not None and not settled.is_set():
-            with contextlib.suppress(Exception):
-                await parent_session.jobs.cancel(job_id)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(settled.wait(), timeout=CANCEL_JOIN_S)
-        if callable(unsubscribe):
-            with contextlib.suppress(Exception):
-                unsubscribe()
-        # Deterministically tear down this child's read-only eval worker
-        # BEFORE any contract_dir deletion can run.
-        with contextlib.suppress(Exception):
-            await close_readonly_kernel(ro_dir)
+        try:
+            if job_id is not None and settled is not None and not settled.is_set():
+                try:
+                    await asyncio.shield(parent_session.jobs.cancel(job_id))
+                except BaseException:  # noqa: BLE001 — never skip unsubscribe/kernel teardown
+                    pass
+                try:
+                    await asyncio.wait_for(settled.wait(), timeout=CANCEL_JOIN_S)
+                except BaseException:  # noqa: BLE001 — never skip unsubscribe/kernel teardown
+                    pass
+        finally:
+            try:
+                if callable(unsubscribe):
+                    with contextlib.suppress(Exception):
+                        unsubscribe()
+            finally:
+                # Deterministically tear down this child's read-only eval worker
+                # BEFORE any contract_dir deletion can run, even under secondary
+                # cancellation during job teardown.
+                try:
+                    await asyncio.shield(close_readonly_kernel(ro_dir))
+                except BaseException:  # noqa: BLE001 — best-effort guaranteed teardown
+                    pass
 
     job = parent_session.jobs.get(job_id) if job_id is not None else None
     usage = getattr(job, "usage", None)
@@ -1776,90 +1790,109 @@ async def run_contract_verification(
     verification fault never aborts or blocks the parent session.
     """
     contract_dir, h1_dir, h2_dir = create_contract_dir()
-
-    h1_prompt = build_h1_blind_prompt(
-        request_text=request_text,
-        h1_dir=h1_dir,
-        source_files_read=source_files_read,
-        referenced_urls=referenced_urls,
-        mutated_entries=mutated_entries,
-        git_summary=git_summary,
-        git_diff_stat=git_diff_stat,
-        open_browser_tabs=open_browser_tabs,
-        guardrail_blocks=guardrail_blocks,
-        secrets=secrets,
-    )
-
-    h1_coro = _run_h1_verifier(
-        parent_session=parent_session,
-        h1_dir=h1_dir,
-        prompt=h1_prompt,
-        open_browser_tabs=open_browser_tabs,
-        secrets=secrets,
-        max_requests=h1_max_requests,
-        wall_timeout_s=h1_wall_timeout_s,
-    )
-
+    tasks: list[asyncio.Task[Any]] = []
     h1_result: H1Verdict
     h2_result: H2Verdict | None = None
 
-    if needs_visual_audit:
-        h2_prompt = build_h2_visual_prompt(
+    try:
+        h1_prompt = build_h1_blind_prompt(
             request_text=request_text,
-            h2_dir=h2_dir,
-            mutated_entries=mutated_entries,
+            h1_dir=h1_dir,
             source_files_read=source_files_read,
-            pre_mutation_backups=pre_mutation_backups,
+            referenced_urls=referenced_urls,
+            mutated_entries=mutated_entries,
+            git_summary=git_summary,
+            git_diff_stat=git_diff_stat,
             open_browser_tabs=open_browser_tabs,
+            guardrail_blocks=guardrail_blocks,
             secrets=secrets,
         )
-        h2_coro = _run_h2_visual_inspector(
-            parent_session=parent_session,
-            h2_dir=h2_dir,
-            prompt=h2_prompt,
-            open_browser_tabs=open_browser_tabs,
-            secrets=secrets,
-            max_requests=h2_max_requests,
-            wall_timeout_s=h2_wall_timeout_s,
-        )
-        raw_h1, raw_h2 = await asyncio.gather(h1_coro, h2_coro, return_exceptions=True)
-        if isinstance(raw_h1, asyncio.CancelledError) or isinstance(raw_h2, asyncio.CancelledError):
-            cleanup_contract_dir(contract_dir)
-            raise asyncio.CancelledError()
-        if isinstance(raw_h1, BaseException):
-            logger.debug("H1 contract verifier raised; failing open", exc_info=raw_h1)
-            script_cand = h1_dir / CONTRACT_VERIFY_SCRIPT
-            h1_result = H1Verdict(
-                ran=True,
-                verdict="PASS",
-                outcome="fail_open_error",
-                script_written=script_cand.is_file(),
-                script_path=script_cand if script_cand.is_file() else None,
+        h1_task: asyncio.Task[H1Verdict] = asyncio.create_task(
+            _run_h1_verifier(
+                parent_session=parent_session,
+                h1_dir=h1_dir,
+                prompt=h1_prompt,
+                open_browser_tabs=open_browser_tabs,
+                secrets=secrets,
+                max_requests=h1_max_requests,
+                wall_timeout_s=h1_wall_timeout_s,
             )
-        else:
-            h1_result = raw_h1
+        )
+        tasks.append(h1_task)
 
-        if isinstance(raw_h2, BaseException):
-            logger.debug("H2 visual micro-inspector raised; failing open", exc_info=raw_h2)
-            h2_result = H2Verdict(ran=True, verdict="PASS", outcome="fail_open_error")
-        else:
-            h2_result = raw_h2
-    else:
-        try:
-            h1_result = await h1_coro
-        except asyncio.CancelledError:
-            cleanup_contract_dir(contract_dir)
-            raise
-        except Exception as exc:  # noqa: BLE001 — fail open
-            logger.debug("H1 contract verifier raised; failing open", exc_info=exc)
-            script_cand = h1_dir / CONTRACT_VERIFY_SCRIPT
-            h1_result = H1Verdict(
-                ran=True,
-                verdict="PASS",
-                outcome="fail_open_error",
-                script_written=script_cand.is_file(),
-                script_path=script_cand if script_cand.is_file() else None,
+        h2_task: asyncio.Task[H2Verdict] | None = None
+        if needs_visual_audit:
+            h2_prompt = build_h2_visual_prompt(
+                request_text=request_text,
+                h2_dir=h2_dir,
+                mutated_entries=mutated_entries,
+                source_files_read=source_files_read,
+                pre_mutation_backups=pre_mutation_backups,
+                open_browser_tabs=open_browser_tabs,
+                secrets=secrets,
             )
+            h2_task = asyncio.create_task(
+                _run_h2_visual_inspector(
+                    parent_session=parent_session,
+                    h2_dir=h2_dir,
+                    prompt=h2_prompt,
+                    open_browser_tabs=open_browser_tabs,
+                    secrets=secrets,
+                    max_requests=h2_max_requests,
+                    wall_timeout_s=h2_wall_timeout_s,
+                )
+            )
+            tasks.append(h2_task)
+
+        if h2_task is not None:
+            raw_h1, raw_h2 = await asyncio.gather(h1_task, h2_task, return_exceptions=True)
+            if isinstance(raw_h1, asyncio.CancelledError) or isinstance(
+                raw_h2, asyncio.CancelledError
+            ):
+                raise asyncio.CancelledError()
+            if isinstance(raw_h1, BaseException):
+                logger.debug("H1 contract verifier raised; failing open", exc_info=raw_h1)
+                script_cand = h1_dir / CONTRACT_VERIFY_SCRIPT
+                h1_result = H1Verdict(
+                    ran=True,
+                    verdict="PASS",
+                    outcome="fail_open_error",
+                    script_written=script_cand.is_file(),
+                    script_path=script_cand if script_cand.is_file() else None,
+                )
+            else:
+                h1_result = raw_h1
+
+            if isinstance(raw_h2, BaseException):
+                logger.debug("H2 visual micro-inspector raised; failing open", exc_info=raw_h2)
+                h2_result = H2Verdict(ran=True, verdict="PASS", outcome="fail_open_error")
+            else:
+                h2_result = raw_h2
+        else:
+            raw_only = (await asyncio.gather(h1_task, return_exceptions=True))[0]
+            if isinstance(raw_only, asyncio.CancelledError):
+                raise raw_only
+            if isinstance(raw_only, BaseException):
+                logger.debug("H1 contract verifier raised; failing open", exc_info=raw_only)
+                script_cand = h1_dir / CONTRACT_VERIFY_SCRIPT
+                h1_result = H1Verdict(
+                    ran=True,
+                    verdict="PASS",
+                    outcome="fail_open_error",
+                    script_written=script_cand.is_file(),
+                    script_path=script_cand if script_cand.is_file() else None,
+                )
+            else:
+                h1_result = raw_only
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        cleanup_contract_dir(contract_dir)
+        raise
 
     h1_had_fail = h1_result.verdict == "FAIL" and bool(h1_result.defects)
     h2_had_fail = h2_result is not None and h2_result.verdict == "FAIL" and bool(h2_result.defects)
