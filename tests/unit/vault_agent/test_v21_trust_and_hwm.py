@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -425,8 +426,9 @@ def test_bootstrap_accepts_any_key_and_a_mix_of_keys(config_dir: Path) -> None:
         valid_until=NOW + 3600,
         generation=2,
     )
-    anchor.verify_bootstrap(mixed, config_dir=config_dir, now=NOW, require_beacon=True,
-                            persist_hwm=False)
+    anchor.verify_bootstrap(
+        mixed, config_dir=config_dir, now=NOW, require_beacon=True, persist_hwm=False
+    )
 
 
 def test_unknown_root_says_to_update_but_partial_or_tampered_does_not(
@@ -514,8 +516,6 @@ def test_transfer_verifier_refuses_a_bridge_pin_equal_to_either_root(
 
     auth = FixtureAuthority()
     assert BRIDGE_PIN is not None
-    import time
-
     for roots in ((BRIDGE_PIN.pk,), (auth.root_pk, BRIDGE_PIN.pk)):
         monkeypatch.setattr(trust, "RELEASE_ROOT_PKS", roots)
         with pytest.raises(TransferError):
