@@ -53,6 +53,8 @@ import ast
 import asyncio
 import base64
 import contextlib
+import importlib.abc
+import importlib.util
 import inspect
 import io
 import json
@@ -69,19 +71,90 @@ import traceback
 import types
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
-# The one mask policy, for the streaming frames. ``redaction_shapes`` is
-# stdlib-only by contract (it is imported from the CLI startup path), so this
-# adds no dependency the worker would not otherwise need to output anything — and
-# importing it here rather than re-implementing the loop is what keeps a streamed
-# frame masked by the same spelling list as the settled response.
-from local_operator.redaction_shapes import StreamMasker
+#: True when spawned under a workspace/ambient external Python interpreter via
+#: ``LOCAL_OPERATOR_EVAL_PKG_DIR`` (set by :func:`_bootstrap_external_lop_finder`).
+_EXTERNAL_PYTHON_SPAWN = False
+
+
+class _LopOnlyFinder(importlib.abc.MetaPathFinder):
+    """Resolve ONLY ``local_operator`` / ``local_operator.*`` from ``pkg_dir``.
+
+    Why: when ``eval_worker.py`` is spawned under an external workspace or
+    ambient system Python interpreter (potentially a different Python minor ABI
+    such as 3.10 vs 3.12), we MUST NOT put ``lop``'s private ``site-packages``
+    onto ``sys.path`` (doing so causes C-extension ABI crashes and shadows user
+    packages). This meta-path finder binds only the parent's ``local_operator``
+    package directory while leaving every third-party import to the target
+    interpreter's own environment.
+    """
+
+    def __init__(self, pkg_dir: str) -> None:
+        self._pkg_dir = pkg_dir
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: Any = None,
+    ) -> Any:
+        del path, target
+        if fullname != "local_operator" and not fullname.startswith("local_operator."):
+            return None
+        rel_parts = fullname.split(".")[1:]
+        base = os.path.join(self._pkg_dir, *rel_parts) if rel_parts else self._pkg_dir
+        init_py = os.path.join(base, "__init__.py")
+        if os.path.isfile(init_py):
+            return importlib.util.spec_from_file_location(
+                fullname,
+                init_py,
+                submodule_search_locations=[base],
+            )
+        mod_py = base + ".py"
+        if os.path.isfile(mod_py):
+            return importlib.util.spec_from_file_location(fullname, mod_py)
+        return None
+
+
+def _bootstrap_external_lop_finder() -> None:
+    """Install :class:`_LopOnlyFinder` when spawned under an external Python."""
+    global _EXTERNAL_PYTHON_SPAWN
+    pkg_dir = os.environ.pop("LOCAL_OPERATOR_EVAL_PKG_DIR", None)
+    if not pkg_dir:
+        return
+    _EXTERNAL_PYTHON_SPAWN = True
+    # On Python 3.10 (spawned without ``-P``), running ``eval_worker.py`` by
+    # script path inserts ``.../local_operator/tools`` at ``sys.path[0]``.
+    # Strip it so sibling filenames inside ``tools/`` cannot shadow stdlib or
+    # user workspace modules.
+    script_dir = os.path.realpath(os.path.dirname(os.path.realpath(__file__)))
+    while sys.path:
+        try:
+            if os.path.realpath(sys.path[0]) == script_dir:
+                sys.path.pop(0)
+                continue
+        except OSError:
+            pass
+        break
+    if not any(isinstance(finder, _LopOnlyFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _LopOnlyFinder(pkg_dir))
+
+
+_bootstrap_external_lop_finder()
+
+# The one mask policy, for the streaming frames. ``redaction_values`` is
+# stdlib-only and Python 3.10+ compatible (unlike ``redaction_shapes``, whose
+# credential-shape regex table uses Python 3.11+ possessive quantifiers and
+# atomic groups), so external Python 3.10 workers start cleanly while keeping
+# streamed frames masked by the exact same spelling list as the settled
+# response.
+from local_operator.redaction_values import StreamMasker  # noqa: E402
 
 # The ONE type/key/response vocabulary, shared with the parent and the desktop
 # route. Imported at module level, before ``_enable_cwd_imports``, so it resolves
 # to the installed distribution exactly like every other harness import here.
-from local_operator.session.variable_ops import (
+from local_operator.session.variable_ops import (  # noqa: E402
     MAX_VALUE_CHARS,
     TOTAL_BUDGET_CHARS,
     VARIABLE_TYPES,
@@ -112,13 +185,14 @@ IMAGE_IPC_BUDGET_BYTES = 16 * 1024 * 1024 - 32 * 1024
 #: Matches ``local_operator.imaging.IMAGE_MAX_PIXELS`` without eagerly
 #: importing ``imaging`` / Pillow in the worker.
 _IMAGE_SHRINK_MAX_PIXELS = 50_000_000
-#: Matches ``local_operator.imaging.IMAGE_INGEST_MAX_EDGE`` so worker-side
+#: Matches ``local_operator.tools.eval.EVAL_IMAGE_DEFAULT_EDGE`` so worker-side
 #: downscaling when ``max_edge`` is omitted lands directly at the parent's
-#: 1024px ingest cap without a second resize / JPEG generation in ``eval.py``.
-_IMAGE_SHRINK_DEFAULT_EDGE = 1024
-#: Matches ``local_operator.imaging.IMAGE_SCREEN_MAX_EDGE`` for high-DPI
-#: portrait documents and >=1600px contact sheets when ``max_edge`` is omitted.
-_IMAGE_SHRINK_HIGH_DPI_EDGE = 1280
+#: 896px default cap without a second resize / JPEG generation in ``eval.py``.
+_IMAGE_SHRINK_DEFAULT_EDGE = 896
+#: Matches ``local_operator.tools.eval.EVAL_IMAGE_TALL_DOC_EDGE`` for tall
+#: portrait document pages (height > width and height >= 1300) when ``max_edge``
+#: is omitted.
+_IMAGE_SHRINK_HIGH_DPI_EDGE = 1024
 #: Matches ``local_operator.imaging.IMAGE_MAX_EDGE`` so explicit ``max_edge``
 #: hints up to 1568px preserve full parent-side fidelity.
 _IMAGE_SHRINK_MAX_EDGE = 1568
@@ -983,6 +1057,26 @@ class _ImageSink:
         self._ipc_bytes += entry_bytes
         return True, len(self.items)
 
+    def add_path(self, path: str, caption: str, max_edge: int | None) -> tuple[bool, int]:
+        """Append a validated local regular-file image path for parent-side decode."""
+        if self._closed:
+            raise RuntimeError(
+                "show_image() reference expired; call show_image() directly in the current cell."
+            )
+        if len(self.items) >= self.max_count:
+            return False, len(self.items)
+        entry: dict[str, Any] = {
+            "path": path,
+            "caption": caption,
+            "max_edge": max_edge,
+        }
+        entry_bytes = len(json.dumps(entry).encode("utf-8")) + (2 if self.items else 0)
+        if self._ipc_bytes + entry_bytes > self.ipc_budget_bytes:
+            return False, len(self.items)
+        self.items.append(entry)
+        self._ipc_bytes += entry_bytes
+        return True, len(self.items)
+
     def close(self) -> None:
         self._closed = True
 
@@ -990,37 +1084,41 @@ class _ImageSink:
         return list(self.items)
 
 
-def _shrink_image_for_ipc(
+def _try_shrink_image_for_ipc(
     raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
-) -> bytes | None:
+) -> tuple[bytes | None, bool]:
     """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow.
+
+    Returns ``(shrunk_bytes_or_none, pil_available)`` so ``show_image()`` can
+    strictly gate its ``{"path": ...}`` parent-decode fallback on Pillow being
+    absent (``pil_available is False``), rather than swallowing corrupt-image
+    decode errors or IPC budget exhaustion in Pillow-equipped workers.
 
     Only called when a valid source exceeds ``target_bytes`` (never on the
     normal ``<= 3 MiB`` path), so workers that never send oversized images pay
     zero Pillow import cost and preserve original bytes verbatim for parent
     ``source_sha256`` hashing.
     """
-    if target_bytes <= 0:
-        return None
     try:
         from PIL import Image, ImageOps
     except ImportError:
-        return None
+        return None, False
+
+    if target_bytes <= 0:
+        return None, True
 
     try:
         with Image.open(io.BytesIO(raw)) as opened:
             width, height = opened.size
             if width <= 0 or height <= 0 or width * height > _IMAGE_SHRINK_MAX_PIXELS:
-                return None
+                return None, True
             opened.load()
             image = ImageOps.exif_transpose(opened)
     except Exception:  # noqa: BLE001 — unreadable/corrupt bytes fall back to caller's error
-        return None
+        return None, True
 
     if max_edge_hint is None:
-        if (image.height > image.width and image.height >= 1300) or max(
-            image.width, image.height
-        ) >= 1600:
+        if image.height > image.width and image.height >= 1300:
             base_edge = _IMAGE_SHRINK_HIGH_DPI_EDGE
         else:
             base_edge = _IMAGE_SHRINK_DEFAULT_EDGE
@@ -1028,7 +1126,7 @@ def _shrink_image_for_ipc(
         base_edge = max(_IMAGE_SHRINK_MIN_EDGE, min(max_edge_hint, _IMAGE_SHRINK_MAX_EDGE))
 
     edges: list[int] = [base_edge]
-    for fallback in (1280, 1024, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
+    for fallback in (1280, 1024, 896, 768, 512, 384, _IMAGE_SHRINK_MIN_EDGE):
         if fallback < base_edge:
             edges.append(fallback)
 
@@ -1057,7 +1155,7 @@ def _shrink_image_for_ipc(
                 png_img.save(buf, format="PNG", optimize=True)
                 encoded = buf.getvalue()
                 if len(encoded) <= target_bytes:
-                    return encoded
+                    return encoded, True
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1079,10 +1177,20 @@ def _shrink_image_for_ipc(
                 jpeg_img.save(buf, format="JPEG", quality=quality, optimize=True)
                 encoded = buf.getvalue()
                 if len(encoded) <= target_bytes:
-                    return encoded
+                    return encoded, True
             except Exception:  # noqa: BLE001
                 continue
-    return None
+    return None, True
+
+
+def _shrink_image_for_ipc(
+    raw: bytes, target_bytes: int, *, max_edge_hint: int | None = None
+) -> bytes | None:
+    """Lazily downscale/re-encode an oversized (>3 MiB) image using Pillow."""
+    shrunk, _pil_available = _try_shrink_image_for_ipc(
+        raw, target_bytes, max_edge_hint=max_edge_hint
+    )
+    return shrunk
 
 
 def _capture_image_bytes(source: Any) -> bytes:
@@ -1227,13 +1335,15 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
         effective_max_edge = max_edge
 
         if len(raw) > effective_cap:
-            shrunk = _shrink_image_for_ipc(raw, effective_cap, max_edge_hint=max_edge)
+            shrunk, pil_available = _try_shrink_image_for_ipc(
+                raw, effective_cap, max_edge_hint=max_edge
+            )
             if shrunk is not None and len(shrunk) <= effective_cap:
                 raw = shrunk
                 if effective_max_edge is None:
-                    # Preserve a worker-selected 1280px high-DPI edge across IPC
+                    # Preserve a worker-selected 1024px tall-doc edge across IPC
                     # so parent ``eval.py`` does not re-downscale a pre-shrunk
-                    # 905x1280 PDF page a second time down to 1024px.
+                    # tall portrait page a second time down to 896px.
                     try:
                         from PIL import Image as _PilImage
 
@@ -1243,6 +1353,23 @@ def _make_show_image(sink: _ImageSink) -> Callable[..., str]:
                             effective_max_edge = min(_edge, _IMAGE_SHRINK_HIGH_DPI_EDGE)
                     except Exception:  # noqa: BLE001
                         pass
+            elif (
+                not pil_available
+                and isinstance(source, (str, os.PathLike))
+                and len(raw) <= IMAGE_SOURCE_MAX_BYTES
+            ):
+                # External Python workers may lack Pillow; pass the validated
+                # regular-file path to parent ``eval.py`` (which runs in lop's
+                # Pillow-equipped interpreter) to decode and downscale safely.
+                real_path = os.path.realpath(os.fsdecode(os.fspath(source)))
+                accepted, slot = sink.add_path(real_path, clean_caption, effective_max_edge)
+                if not accepted:
+                    return (
+                        f"Image limit reached ({sink.max_count} images per eval call); "
+                        "skipped extra image."
+                    )
+                suffix = f": {clean_caption}" if clean_caption else ""
+                return f"Queued image {slot}/{sink.max_count} ({len(raw)} bytes){suffix}"
             elif len(raw) > sink.max_raw_bytes:
                 raise ValueError(
                     f"show_image: image is {len(raw):,} bytes, exceeding the "
@@ -1285,7 +1412,7 @@ added to the model's context.
 Use show_image(source, caption='', *, max_edge=None) in foreground calls to
 return up to 4 images per call directly to the model's context. Accepts a file
 path, bytes/bytearray/memoryview, PIL Image, or matplotlib Figure; max_edge
-clamps to 256..1568px (default 1024px; 1280px for high-DPI/tall pages).
+clamps to 256..1568px (default 896px; 1024px for tall portrait pages).
 
 secrets["NAME"] retrieves a stored secret from the encrypted long-term store
 (`lop secret list` names them). The value stays in this process: it is scrubbed
@@ -1818,11 +1945,19 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         "result": _scrub_secrets(result) if result is not None else None,
         "display": [_scrub_secrets(item) for item in display_sink.finish()],
         "images": [
-            {
-                "data_b64": item["data_b64"],
-                "caption": _scrub_secrets(item["caption"]),
-                "max_edge": item["max_edge"],
-            }
+            (
+                {
+                    "path": item["path"],
+                    "caption": _scrub_secrets(item["caption"]),
+                    "max_edge": item["max_edge"],
+                }
+                if "path" in item
+                else {
+                    "data_b64": item["data_b64"],
+                    "caption": _scrub_secrets(item["caption"]),
+                    "max_edge": item["max_edge"],
+                }
+            )
             for item in image_sink.finish()
         ],
         # The failed ``tool()`` calls this cell made, for the parent's result
@@ -2347,6 +2482,46 @@ def _register_session_creds_in_ledger(raw: dict[str, Any]) -> None:
         runtime._LEDGER.register(value)
 
 
+def _is_missing_cryptography(exc: ModuleNotFoundError) -> bool:
+    """True when ``exc`` specifically reports a missing ``cryptography`` package."""
+    mod = getattr(exc, "name", "") or ""
+    return mod == "cryptography" or mod.startswith("cryptography.")
+
+
+def _bridge_secret_op(op: str, name: str | None = None) -> dict[str, Any]:
+    """Execute one encrypted-store operation in parent ``eval.py`` over the JSON bridge.
+
+    Used ONLY when the worker runs under an external Python interpreter that
+    lacks ``cryptography``. Gated on ``_EXECUTION_THREAD`` so detached worker
+    threads can never consume frames off ``_PROTOCOL_IN``.
+    """
+    if threading.get_ident() != _EXECUTION_THREAD:
+        raise RuntimeError("secrets bridge requires the eval execution thread.")
+    with _BRIDGE_LOCK:
+        request_id = _ACTIVE_BRIDGE[0]
+        if not request_id:
+            raise RuntimeError("secrets bridge is unavailable outside an active eval request.")
+        call_id = uuid.uuid4().hex
+        frame = json.dumps(
+            {
+                "id": request_id,
+                "secret_op": {"op": op, "name": name, "call_id": call_id},
+            }
+        )
+        _PROTOCOL_OUT.write(frame + "\n")
+        _PROTOCOL_OUT.flush()
+        line = _PROTOCOL_IN.readline()
+        if not line:
+            raise RuntimeError("secrets bridge closed before returning a result.")
+        response = json.loads(line)
+        if response.get("id") != request_id or response.get("call_id") != call_id:
+            raise RuntimeError("secrets bridge returned an unmatched result.")
+        result = response.get("secret_result")
+        if not isinstance(result, dict):
+            raise RuntimeError("secrets bridge returned an invalid result.")
+        return result
+
+
 class _LazySecrets:
     """``secrets`` in the cell namespace, importing the store on FIRST USE.
 
@@ -2426,9 +2601,30 @@ class _LazySecrets:
 
         return target
 
+    def _raise_bridge_error(self, result: dict[str, Any]) -> NoReturn:
+        err_type = str(result.get("error_type") or "")
+        err_msg = str(result.get("error") or "secret lookup failed")
+        if err_type == "KeyError":
+            raise KeyError(err_msg)
+        from local_operator.secrets import errors as _secret_errors
+
+        exc_cls = getattr(_secret_errors, err_type, None)
+        if isinstance(exc_cls, type) and issubclass(exc_cls, Exception):
+            raise exc_cls(err_msg)
+        raise _secret_errors.SecretStoreError(err_msg)
+
     def _merged_keys(self) -> dict[str, None]:
         merged: dict[str, None] = {key: None for key in self._keys_fn()}
-        for key in self._target():
+        try:
+            store_keys = list(self._target())
+        except ModuleNotFoundError as exc:
+            if not _is_missing_cryptography(exc):
+                raise
+            res = _bridge_secret_op("keys")
+            if not res.get("ok"):
+                self._raise_bridge_error(res)
+            store_keys = list(res.get("keys") or [])
+        for key in store_keys:
             merged.setdefault(key, None)
         return merged
 
@@ -2437,19 +2633,49 @@ class _LazySecrets:
         found, value = self._lookup_fn(key)
         if found:
             return self._wrap_overlay_value(key, value)
-        return self._target()[name]
+        try:
+            return self._target()[name]
+        except ModuleNotFoundError as exc:
+            if not _is_missing_cryptography(exc):
+                raise
+            res = _bridge_secret_op("get", key)
+            if not res.get("ok"):
+                self._raise_bridge_error(res)
+            if not res.get("found"):
+                raise KeyError(name) from None
+            return self._wrap_overlay_value(key, str(res.get("value") or ""))
 
     def get(self, name: str, default: Any = None) -> Any:
         key = str(name)
         found, value = self._lookup_fn(key)
         if found:
             return self._wrap_overlay_value(key, value)
-        return self._target().get(name, default)
+        try:
+            return self._target().get(name, default)
+        except ModuleNotFoundError as exc:
+            if not _is_missing_cryptography(exc):
+                raise
+            res = _bridge_secret_op("get", key)
+            if not res.get("ok"):
+                self._raise_bridge_error(res)
+            if not res.get("found"):
+                return default
+            return self._wrap_overlay_value(key, str(res.get("value") or ""))
 
     def __contains__(self, name: object) -> bool:
         if isinstance(name, str) and self._lookup_fn(name)[0]:
             return True
-        return name in self._target()
+        try:
+            return name in self._target()
+        except ModuleNotFoundError as exc:
+            if not _is_missing_cryptography(exc):
+                raise
+            if not isinstance(name, str):
+                return False
+            res = _bridge_secret_op("contains", name)
+            if not res.get("ok"):
+                self._raise_bridge_error(res)
+            return bool(res.get("found"))
 
     def __iter__(self) -> Any:
         return iter(self._merged_keys())
@@ -2471,7 +2697,8 @@ def main() -> None:
     the process. Either ending is normal from this side: the tool owns the
     lifecycle (idle reaping, LRU eviction, timeout kill)."""
     _enable_cwd_imports()
-    _enable_extra_site_packages()
+    if not _EXTERNAL_PYTHON_SPAWN:
+        _enable_extra_site_packages()
     _install_scrub_channel()
     namespace: dict[str, Any] = {
         "__name__": "__eval__",
@@ -2504,7 +2731,8 @@ if __name__ == "__main__":
     # branch rather than inside ``main()`` because ``main()`` is callable
     # in-process (the suite calls it), and a comm set on the CALLER's thread
     # would outlive the call.
-    from local_operator import procname
+    with contextlib.suppress(Exception):
+        from local_operator import procname
 
-    procname.brand_this_process()
+        procname.brand_this_process()
     main()

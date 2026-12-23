@@ -66,9 +66,14 @@ NATIVE_APPROVAL_GUIDANCE = (
     "then run `lop vault connect --sync` and retry once."
 )
 NATIVE_NOT_CONNECTED = "This device has no live Radient Vault access. " + NATIVE_APPROVAL_GUIDANCE
+#: Model-facing. Starting the command is delegable; signing in and approving never are.
+ENROLL_GUIDANCE = (
+    "If the user asked you to set up this device and it has a browser, run `lop vault enroll` "
+    "yourself in the background and relay its fingerprint; otherwise ask them to run it. Only the "
+    "user completes the sign-in, compares the fingerprint and activates the device in Console."
+)
 _NATIVE_REENROLL = (
-    "Ask the user to run `lop vault enroll`, activate the device in Console, "
-    "approve access again, then run `lop vault connect --sync`."
+    ENROLL_GUIDANCE + " They then approve access again, and `lop vault connect --sync` picks it up."
 )
 NATIVE_KEY_UNREADABLE = "This device's Radient Vault key could not be read. " + _NATIVE_REENROLL
 NATIVE_EPOCH_GUIDANCE = "This device's Radient Vault activation is out of date. " + _NATIVE_REENROLL
@@ -255,7 +260,7 @@ def refusal_for(
         return VaultAgentRefusal(
             "endpoint_revoked",
             "This device's Radient Vault endpoint has been revoked at the Authority. "
-            "Ask the user to run `lop vault enroll` to enroll a new device key.",
+            "It needs a new device key. " + ENROLL_GUIDANCE,
         )
     if code == "endpoint_paused":
         return VaultAgentRefusal(
@@ -860,7 +865,7 @@ def resolve_item(
         raise VaultAgentRefusal(
             "floor_unavailable",
             "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
-            "Ask the user to run `lop vault enroll`.",
+            + ENROLL_GUIDANCE,
         )
 
     try:

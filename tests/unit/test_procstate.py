@@ -142,6 +142,32 @@ def test_sysctl_and_ps_give_identical_samples_for_live_and_zombie_pids() -> None
 
 
 @darwin_only
+def test_the_kernel_record_gives_an_exact_start_and_leaves_the_token_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordering a start against a file needs the microseconds ``ps`` cannot print."""
+    import subprocess
+    import time
+
+    before = time.time_ns() // 1000
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    after = time.time_ns() // 1000
+    try:
+        exact = procstate.process_sample(child.pid)
+        assert exact is not None and exact.started_us is not None
+        assert before <= exact.started_us <= after
+        assert exact.birth == procstate._lstart_token(exact.started_us // 1_000_000)
+
+        monkeypatch.setattr(procstate, "_sysctl_samples", lambda _pids: None)
+        rounded = procstate.process_sample(child.pid)
+        assert rounded is not None and rounded.started_us is None
+        assert rounded == exact, "the exact start is not part of a process's identity"
+    finally:
+        child.kill()
+        child.wait()
+
+
+@darwin_only
 def test_the_macos_probe_answers_without_spawning(monkeypatch: pytest.MonkeyPatch) -> None:
     with unreaped_child() as corpse:
         monkeypatch.setattr(procstate, "subprocess", _NoSpawn())

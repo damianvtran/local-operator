@@ -987,8 +987,11 @@ def _classified_ignored_wt(home: Path, name: str, gitignore: str) -> tuple[Path,
     return repo, wt
 
 
-def test_plain_tracked_python_cache_name_hits_still_review(home: Path) -> None:
-    """A tracked package name and a module name can both trigger the secret glob."""
+def test_plain_tracked_python_cache_name_hits_allow_cleanup(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tracked-source bytecode under a secret-shaped cache name is generated output."""
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid, **_kw: ())
     repo, wt = _classified_ignored_wt(home, "cache-facts", "__pycache__/\n*.pem")
     (wt / "secrets").mkdir()
     sources = (wt / "secrets/store.py", wt / "example_secret.py")
@@ -1002,23 +1005,17 @@ def test_plain_tracked_python_cache_name_hits_still_review(home: Path) -> None:
     command = f"git -C {repo} worktree remove {wt}"
     ctx = _ctx(home, command, sid=S2)
     verdict = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
-    assert verdict.risk is Risk.HIGH
+    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
     assert not verdict.targets[0].cleanup_hold
-    assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNVERIFIED,)
     preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
-    assert preview.builtin_risk == "HIGH" and preview.builtin_effect == BUILTIN_JUDGE
-    facts = "\n".join(preview.builtin_facts)
-    assert "likely generated Python bytecode" in facts and "tracked" in facts
-    assert "name pattern" in facts and "contents not verified" in facts
-    assert "sensitive ignored payload" not in facts
-    assert prov.registered_plain_payload(str(wt), own=lambda: True) == "clean"
+    assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+    assert prov.registered_plain_payload(str(wt), own=lambda: False) == "clean"
 
     # Real sensitive-name evidence alongside the cache must win in either walk order.
     (wt / "extra.pem").write_text("synthetic placeholder\n")
     mixed = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
     assert mixed.builtin_risk == "HIGH" and mixed.builtin_effect == BUILTIN_JUDGE
     assert "sensitive ignored payload" in "\n".join(mixed.builtin_facts)
-    assert "likely generated Python bytecode" not in "\n".join(mixed.builtin_facts)
 
 
 @pytest.mark.parametrize(
@@ -1063,7 +1060,7 @@ def test_plain_python_cache_requires_regular_files_and_complete_walk(tmp_path: P
     bytecode.touch(mode=0)
     assert state() == "sensitive ignored payload"  # no read permissions
     bytecode.chmod(0o600)
-    assert state() == prov.PYTHON_CACHE_NAME_FACT
+    assert state() == "clean"
     (cache / "store.cpython-312.pyc").symlink_to(source)
     assert state() == "sensitive ignored payload"  # never treat the link as bytecode
 
@@ -1076,6 +1073,96 @@ def test_plain_python_cache_needs_tracked_regular_source(tmp_path: Path) -> None
     assert (
         prov._registered_plain_disk_payload(str(tmp_path), {"test_secret.py"}, own=lambda: False)
         == "sensitive ignored payload"
+    )
+
+
+def _finished_generated_secret_wt(
+    home: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> tuple[Path, Path]:
+    repo, wt = _merged_helm_wt(home, monkeypatch, name, "__pycache__/\n.venv/\n")
+    source = (
+        wt
+        / "domains"
+        / "product"
+        / "api"
+        / "catalog"
+        / "src"
+        / "product_catalog_api"
+        / "secret_crypto.py"
+    )
+    source.parent.mkdir(parents=True)
+    source.write_text("VALUE = 42\n")
+    _git("add", str(source.relative_to(wt)), cwd=wt)
+    _git("commit", "-qm", "add secret-named source", cwd=wt)
+    _git("merge", "-q", "--ff-only", f"feat/{name}", cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+    _git("fetch", "-q", "origin", cwd=repo)
+    py_compile.compile(str(source), doraise=True)
+    packages = wt / ".venv" / "lib" / "python3.14" / "site-packages"
+    botocore = packages / "botocore" / "data" / "secretsmanager"
+    botocore.mkdir(parents=True)
+    (botocore / "paginators.json").write_text("{}\n")
+    stripe = packages / "stripe" / "apps"
+    stripe.mkdir(parents=True)
+    (stripe / "_secret.py").write_text("VALUE = 42\n")
+    return repo, wt
+
+
+def test_plain_worktree_remove_allows_generated_secret_names(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, wt = _finished_generated_secret_wt(home, monkeypatch, "generated-secret")
+    command = f"git -C {repo} worktree remove {wt}"
+    ctx = CallContext(cwd=str(repo), env=_env(home), scratchpad=None, session_id=S2)
+    verdict = classify_bash(command, cwd=ctx.cwd, env=ctx.env, scratchpad=None, session_id=S2)
+    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
+    preview = preview_tool_call("bash", {"command": command}, ctx, settings=GuardSettings())
+    assert preview.action == "allow" and preview.builtin_effect == BUILTIN_PASS
+
+
+def test_venv_site_packages_relaxes_only_secret_name_matches(tmp_path: Path) -> None:
+    root = tmp_path / "venv-tree"
+    packages = root / ".venv" / "lib" / "python3.14" / "site-packages"
+    botocore = packages / "botocore" / "data" / "secretsmanager"
+    botocore.mkdir(parents=True)
+    (botocore / "paginators.json").write_text("{}\n")
+    stripe = packages / "stripe" / "apps"
+    stripe.mkdir(parents=True)
+    (stripe / "_secret.py").write_text("VALUE = 42\n")
+    assert prov._registered_plain_disk_payload(str(root), set(), own=lambda: False) == "clean"
+
+    (stripe / ".env").write_text("SYNTHETIC_VALUE=placeholder\n")
+    assert (
+        prov._registered_plain_disk_payload(str(root), set(), own=lambda: False)
+        == "sensitive ignored payload"
+    )
+
+
+def test_venv_generated_relaxation_keeps_other_secret_paths_and_git_held(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "venv-root"
+    (outside / ".venv").mkdir(parents=True)
+    (outside / ".venv" / ".env").write_text("SYNTHETIC_VALUE=placeholder\n")
+    assert (
+        prov._registered_plain_disk_payload(str(outside), set(), own=lambda: False)
+        == "sensitive ignored payload"
+    )
+
+    bare = tmp_path / "bare-site-packages"
+    (bare / "site-packages").mkdir(parents=True)
+    (bare / "site-packages" / "secrets.py").write_text("VALUE = 42\n")
+    assert (
+        prov._registered_plain_disk_payload(str(bare), set(), own=lambda: False)
+        == "sensitive ignored payload"
+    )
+
+    nested = tmp_path / "nested-git"
+    packages = nested / ".venv" / "lib" / "python3.14" / "site-packages"
+    (packages / "vendor" / ".git").mkdir(parents=True)
+    assert (
+        prov._registered_plain_disk_payload(str(nested), set(), own=lambda: False)
+        == "nested Git repository"
     )
 
 

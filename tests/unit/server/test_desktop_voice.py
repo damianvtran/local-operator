@@ -3702,8 +3702,20 @@ async def test_concurrent_status_reads_share_a_probe_but_never_an_older_one(
     first = asyncio.create_task(ready())
     await until(lambda: runs == 1)
     signed_in = True
+    # Hold the first probe until all five have asked. One queued request is not
+    # enough: a straggler that asks after the shared probe ends rightly gets its own.
+    reads = rig.app.state.shared_reads
+    share = reads.run
+    asked = 0
+
+    async def counted(key: Any, read: Any) -> Any:
+        nonlocal asked
+        asked += 1
+        return await share(key, read)
+
+    monkeypatch.setattr(reads, "run", counted)
     later = [asyncio.create_task(ready()) for _ in range(5)]
-    await until(lambda: bool(rig.app.state.shared_reads._queued))
+    await until(lambda: asked == 5)
     gate.set()
     await first
     assert await asyncio.gather(*later) == [True] * 5

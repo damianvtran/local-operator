@@ -62,6 +62,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -165,6 +166,12 @@ def log_path(config_dir: Path) -> Path:
 #: supervisor still catches the next occurrence, while an idle wake-free
 #: machine pays only ~96 short-lived reads of an empty directory a day.
 SELF_HEAL_INTERVAL_S = 900
+
+#: How long a plist without ``ProcessType`` stands before a wake persist puts the
+#: key back. It is the whole bound on the tug-of-war with sessions on builds that
+#: predate the key: each of their persists may strip it, and this side answers at
+#: most once per interval, so the supervisor reloads at most twice in one.
+PROCESS_TYPE_RESTORE_S = 600
 
 
 def is_supported() -> bool:
@@ -649,6 +656,11 @@ def _uninstalled_marker(root: Path) -> Path:
     return root / ".wake-supervisor-uninstalled"
 
 
+def _restore_held_marker(root: Path) -> Path:
+    # Its mtime is when a wake save last found the restore unsafe.
+    return root / ".wake-supervisor-restore-held"
+
+
 def _supervisor_lock(root: Path) -> WakeWriteLock:
     # This is store-wide and separate from session wake-write locks: arming a
     # wake can reach the installer from the session persist path. Only entry
@@ -713,14 +725,15 @@ def _ensure_supervisor_installed(config_dir: Path) -> InstallOutcome:
                 current = plistlib.loads(path.read_bytes())
             except Exception:  # noqa: BLE001 — an unreadable plist is a stale one
                 current = None
-        if _lacks_only_process_type(current, wanted):
-            # A PLIST THAT LACKS ONLY ``ProcessType`` IS LEFT TO THE UPDATE PATH
-            # (``refresh_plist_if_stale``). This check runs on every persist of a
-            # session with schedules, and sessions on older builds run the same
-            # check against a plist without the key. If both sides rewrote on
-            # sight, every persist would undo the other's and reload the
-            # supervisor. One side standing down bounds that to one extra reload
-            # per update, until the older sessions are gone.
+        if _lacks_only_process_type(current, wanted) and not _may_restore_process_type(
+            path, config_dir
+        ):
+            # A PLIST THAT LACKS ONLY ``ProcessType`` IS NOT REPAIRED ON SIGHT.
+            # This check runs on every persist of a session with schedules, and
+            # sessions on older builds run the same check against a plist without
+            # the key. If both sides rewrote on sight, every persist would undo
+            # the other's and reload the supervisor. See
+            # ``_may_restore_process_type`` for when this side does answer.
             current = wanted
         addressable = _launchd_is_addressable()
         if current == wanted and not addressable:
@@ -1129,6 +1142,46 @@ def _lacks_only_process_type(current: dict[str, object] | None, wanted: dict[str
     return {**current, "ProcessType": wanted["ProcessType"]} == wanted
 
 
+def _may_restore_process_type(path: Path, store: Path) -> bool:
+    """Put ``ProcessType`` back now, on a plist that lacks only that key?
+
+    WHY NOT LEAVE IT TO THE UPDATE (measured 2026-12-22). The 16:18 update had the
+    key; at 16:48:44 a session still on 0.130.6 saved a wake and rewrote the plist
+    without it, and nothing would have restored it before the next update. Every
+    session woken meanwhile runs in launchd's throttled class, at priority 20
+    instead of 31, which neither the runtime nor its children can leave from the
+    inside. On the same builds that day, preparing a model call took p50 0.45 s and
+    p90 4.4 s in that class against 0.12 s and 0.81 s outside it.
+
+    The file's own mtime is when it was last stripped, so no second record can
+    disagree with it. An mtime in the future counts as fresh.
+
+    A "NOT NOW" IS REMEMBERED, because deciding it can take a census of every
+    process: 9 to 16 s on a busy Mac, on the saving session's event loop, on every
+    save. The memory is a file, not a module global, because a woken session is a
+    new process that saves its wake and exits. It only ever delays the restore, so
+    a marker that cannot be written costs the next save a census and nothing else.
+    """
+    if not _launchd_is_addressable():
+        return False
+    now = time.time()
+    if now - path.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
+        return False
+    held = _restore_held_marker(store)
+    try:
+        if 0 <= now - held.stat().st_mtime < PROCESS_TYPE_RESTORE_S:
+            return False
+    except OSError:
+        pass  # never held, or unreadable: ask
+    if not _reload_would_end_sessions(path, store):
+        return True
+    try:
+        held.touch()
+    except OSError:
+        logger.debug("could not record the held ProcessType restore", exc_info=True)
+    return False
+
+
 def _reload_would_end_sessions(path: Path, store: Path) -> bool:
     """Would the RUNNING supervisor sweep its woken sessions if reloaded now?
 
@@ -1136,20 +1189,37 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
     PREVIOUS build, so only protections that build already has can apply:
 
     * On the generation layout it sees that ``current`` moved
-      (``supervisor._stop_is_build_restart``) and spares them. One already on
-      ``current`` is this build and recognises the rewrite itself. Either way a
-      readable generation means the reload is safe.
+      (``supervisor._stop_is_build_restart``) and spares them.
+    * One already on ``current`` is this build and recognises the rewrite by the
+      file's bytes having changed since it started
+      (``supervisor._stop_is_plist_reload``). That holds only if it started from
+      the STRIPPED file. When an older session wrote that file but its reload
+      never took effect, the supervisor still dates from the file with the key:
+      putting the key back restores the very bytes it compares with, and it reads
+      the reload as a real stop.
     * A pip or pipx install has no generation to compare, so that supervisor
-      would sweep. Before this key an update never reloaded it at all. The
-      reload waits until it owns nothing, by the census the Linux restart uses;
-      ``None`` (could not count) is not zero.
+      would sweep. Before this key an update never reloaded it at all.
+
+    In the last two cases the reload waits until the supervisor owns nothing, by
+    the census the Linux restart uses; ``None`` (could not count) is not zero.
     """
-    from local_operator import update
+    from local_operator import procstate, update
     from local_operator.wakes.owned_runtimes import count_owned
 
     pid = launchd.job_pid(label=LABEL, path=path, run=_launchctl)
-    if pid is None or update.generation_staleness_of_process(pid) is not None:
+    if pid is None:
         return False
+    moved = update.generation_staleness_of_process(pid)
+    if moved:
+        return False
+    if moved is False:
+        # The EXACT start, not the birth token's whole second: launchd can restart
+        # the job in the same second as the strip, and rounding down would read that
+        # supervisor as older than the file. Unknown, or a tie, proves nothing.
+        sample = procstate.process_sample(pid)
+        started_us = None if sample is None else sample.started_us
+        if started_us is not None and started_us * 1000 > path.stat().st_mtime_ns:
+            return False
     return count_owned(store) != 0
 
 

@@ -43,7 +43,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -572,6 +572,12 @@ class ProcessSample:
     #: does not mean "exited" -- see ``owned_process_group._exited``.
     threads: int | None = None
 
+    #: macOS kernel record only: the start in microseconds since the epoch, for
+    #: ordering a start against a file's mtime. ``birth`` cannot do that: it is
+    #: rounded down to the second. ``None`` where only ``ps`` answered. Never an
+    #: identity, so it takes no part in comparing samples.
+    started_us: int | None = field(default=None, compare=False)
+
     def is_birth(self, scheme: str | None, token: str | None) -> bool | None:
         """Whether THIS sample's process is the one that produced ``token``.
 
@@ -883,6 +889,9 @@ def _sysctl_samples(pids: Sequence[int]) -> dict[int, ProcessSample] | None:
         samples[pid] = ProcessSample(
             zombie=raw[_KINFO_STAT_OFFSET] == _SZOMB,
             birth=_lstart_token(start_seconds),
+            # ``tv_usec`` (int32) follows ``tv_sec`` in the same ``timeval``.
+            started_us=start_seconds * 1_000_000
+            + struct.unpack_from("=i", raw, _KINFO_STARTTIME_OFFSET + 8)[0],
         )
     return samples
 

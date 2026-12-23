@@ -87,6 +87,9 @@ def render_plist(config_dir: Path) -> dict[str, object]:
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "AbandonProcessGroup": True,
+        # Every runtime the host forks inherits its launchd class, and without this
+        # key that is the throttled one; see ``wakes.install.render_plist``.
+        "ProcessType": "Interactive",
         "StandardOutPath": str(log_path(config_dir)),
         "StandardErrorPath": str(log_path(config_dir)),
         # The store is part of the contract, exactly as for the wake supervisor.

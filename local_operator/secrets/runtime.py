@@ -43,7 +43,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from local_operator.redaction_shapes import scrub_values
+from local_operator.redaction_values import scrub_values
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pathlib import Path

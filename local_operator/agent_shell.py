@@ -191,9 +191,9 @@ def _on(value: str) -> bool:
     return value.strip().lower() in _TRUTHY
 
 
-def in_agent_shell() -> bool:
-    """True when this process descends from an agent's ``bash`` tool call."""
-    return _on(os.environ.get(AGENT_SHELL_ENV, ""))
+def in_agent_shell(env: Mapping[str, str] | None = None) -> bool:
+    """True when this process (or ``env``) descends from an agent's ``bash`` tool call."""
+    return _on((os.environ if env is None else env).get(AGENT_SHELL_ENV, ""))
 
 
 def nested_session_allowed() -> bool:
