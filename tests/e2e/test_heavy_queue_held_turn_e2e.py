@@ -490,7 +490,8 @@ class Runtime:
         config = ConfigManager(self.root)
         config.update_config({"tool_approval_mode": "auto"})
         self.directory.mkdir(parents=True)
-        (self.directory / "transcript.jsonl").write_text("")
+        self.transcript = self.directory / "transcript.jsonl"
+        self.transcript.write_text("")
 
     async def start(self, *command: str) -> None:
         from tests.e2e.test_cut_off_turns_e2e import _child_env, _never_take_over
@@ -614,6 +615,9 @@ async def test_a_command_that_finished_is_never_reported_as_lost(rig: Started) -
         await _settled(state.marker.exists)
         await _settled(lambda: not runtime.viewer.frontend_state.streaming)
         assert "payload-output" in state.wires[-1]
+        # The viewer's flag clears just before the turn's end is on disk, and a kill
+        # between the two is a real cut-off, queued command or not.
+        await _settled(lambda: "completion_attention" in runtime.transcript.read_text())
         await runtime.stop()
 
         await runtime.start()
