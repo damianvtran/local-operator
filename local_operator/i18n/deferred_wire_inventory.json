@@ -38,7 +38,7 @@
         }
       ],
       "references": {
-        "settings_io.py": 4
+        "settings_io.py": 6
       }
     },
     "wire.settings.network_preauth": {

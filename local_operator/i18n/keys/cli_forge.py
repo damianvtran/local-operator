@@ -65,5 +65,9 @@ def refusal_too_large(*, detail: str) -> Msg:
     return Msg("cli.forge.refusal.too_large", {"detail": detail})
 
 
+def refusal_workflow_file(*, detail: str) -> Msg:
+    return Msg("cli.forge.refusal.workflow_file", {"detail": detail})
+
+
 def refusal_wrong_org(*, detail: str) -> Msg:
     return Msg("cli.forge.refusal.wrong_org", {"detail": detail})

@@ -29,7 +29,8 @@ class RepoFacts:
     #: The path the forge itself uses for the repository, after any rename or transfer.
     canonical_path: str
     default_branch: str
-    #: Names and wildcard patterns of every branch the forge protects.
+    #: Names and wildcard patterns of the branches the forge protects: all of them, or at
+    #: least every one that covers a branch the caller asked about.
     protected: tuple[str, ...]
 
 
@@ -135,7 +136,8 @@ def repository(
     left this worker's owner would otherwise still be served under its old name.
 
     ``branches`` are about to be pushed to: a forge that can say of one branch whether it is
-    protected adds the protected ones among them to ``protected``.
+    protected adds the protected ones among them to ``protected``. GitHub cannot list its rules
+    to a bot at all, so without any ``protected`` may be empty there.
     """
     what = "the repository's settings"
     found = _ask(
