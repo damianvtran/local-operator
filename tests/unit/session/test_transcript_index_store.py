@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -661,3 +664,290 @@ def test_evict_transcript_index_cache_enforces_lru_and_skips_active_build_lock(t
     assert (rm_dir / "s_old_idle").is_dir(), "eviction must leave directories in place"
     assert (index_dir / "s_old_idle.build.lock").exists(), "lock files must never be unlinked"
     assert (index_dir / "s_old_idle.publish.lock").exists(), "lock files must never be unlinked"
+
+
+# ---------------------------------------------------------------------------
+# Two processes publish one session's index: its runtime and the desktop server
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _another_process() -> Iterator[None]:
+    """Run the body with no parse memo, then give this process its own back."""
+    with ti._PARSED_LOCK:
+        mine = (dict(ti._PARSED), dict(ti._PARSED_SIZES), ti._PARSED_BYTES)
+        ti._PARSED.clear()
+        ti._PARSED_SIZES.clear()
+        ti._PARSED_BYTES = 0
+    try:
+        yield
+    finally:
+        with ti._PARSED_LOCK:
+            for live, kept in ((ti._PARSED, mine[0]), (ti._PARSED_SIZES, mine[1])):
+                live.clear()
+                live.update(kept)  # type: ignore[arg-type]
+            ti._PARSED_BYTES = mine[2]
+
+
+def _whole_decode(root: Path) -> ti.TranscriptIndex | None:
+    with _another_process():
+        return ti.read_index(root, SID)
+
+
+@pytest.fixture
+def decodes(monkeypatch) -> list[str]:
+    """Every whole-document decode made while the test runs.
+
+    A compaction replaces the snapshot, which rightly costs one; these snapshots are so
+    small that a few frames would trigger it, so only the tests about it allow it.
+    """
+    monkeypatch.setattr(ti, "_DELTA_COMPACT_FRACTION", 100.0)
+    seen: list[str] = []
+    real = ti._read_raw
+    monkeypatch.setattr(ti, "_read_raw", lambda *a: seen.append("decode") or real(*a))
+    return seen
+
+
+def _row(id_: str, **payload: Any) -> dict[str, Any]:
+    type_ = payload.pop("type", "message")
+    return {"id": id_, "ts": 9.0, "type": type_, "payload": payload}
+
+
+def _assistant(id_: str, text: str = "", *calls: str) -> dict[str, Any]:
+    return _row(
+        id_,
+        kind="message",
+        role="assistant",
+        content=[{"text": text}] if text else [],
+        tool_calls=[{"id": call, "name": "bash", "arguments": {}} for call in calls],
+    )
+
+
+def _result(id_: str, call: str) -> dict[str, Any]:
+    return _row(id_, kind="message", role="tool", tool_call_id=call, content=[{"text": "ok"}])
+
+
+APPENDS: dict[str, list[list[dict[str, Any]]]] = {
+    "one turn": [_rows(20, 1)],
+    "one row at a time": [[row] for row in _rows(20, 3)],
+    "tool calls answered later": [
+        [_assistant("t1", "", "c1", "c2")],
+        [_result("r1", "c1")],
+        [_result("r2", "c2"), _assistant("t2", "done")],
+    ],
+    "a pruned row": [[_row("p1", type="prune", target="a00003")]],
+    "a compaction that re-anchors": [
+        [
+            _row(
+                "k1",
+                type="compaction",
+                summary="earlier work",
+                first_kept_entry_id="u00018",
+                preserved_user_turns=[{"id": "u00002"}],
+            )
+        ],
+        _rows(20, 2),
+    ],
+    "an id written again": [[_rows(5, 1)[0]], _rows(20, 1)],
+    "an unknown row": [[_row("x1", type="custom", custom_type="later.v9")], _rows(20, 1)],
+}
+
+
+@pytest.mark.parametrize("shape", sorted(APPENDS))
+def test_another_writers_publications_are_caught_up_exactly(tmp_path, decodes, shape):
+    """The server must not decode the whole index because a runtime appended to it.
+
+    That decode costs ~1 s of GIL per 90k rows and was the server's longest pause.
+    What replaces it has to be the same index, tables and derived views alike.
+    """
+    _append(tmp_path, _rows(0, 20))
+    ti.refresh_index(tmp_path, SID)
+    for rows in APPENDS[shape]:
+        with _another_process():
+            _append(tmp_path, rows)
+            ti.refresh_index(tmp_path, SID)
+        decodes.clear()
+        mine = ti.refresh_index(tmp_path, SID)
+        assert decodes == []
+        whole = _whole_decode(tmp_path)
+        assert mine is not None and whole is not None
+        assert _comparable(mine) == _comparable(whole) == _comparable(_full_scan(tmp_path))
+        assert mine.source_views == whole.source_views
+        assert mine.publication_identity == whole.publication_identity
+        assert mine.journal_generation == whole.journal_generation
+
+
+def test_many_foreign_frames_and_a_naming_write_are_caught_up_at_once(tmp_path, decodes):
+    _append(tmp_path, _rows(0, 20))
+    before = ti.refresh_index(tmp_path, SID)
+    assert before is not None
+    kept = _comparable(before)
+    with _another_process():
+        for turn in range(20, 45):
+            _append(tmp_path, _rows(turn, 1))
+            ti.refresh_index(tmp_path, SID)
+        items = {"u00003": {"name": "Third question"}}
+        assert ti.patch_naming(tmp_path, SID, items)
+    decodes.clear()
+    mine = ti.read_index(tmp_path, SID)
+    assert decodes == []
+    whole = _whole_decode(tmp_path)
+    assert mine is not None and whole is not None
+    assert "u00003" in mine.naming["items"]
+    assert _comparable(mine) == _comparable(whole)
+    assert mine.source_views == whole.source_views
+    assert _comparable(before) == kept, "an index already handed out must not change"
+
+
+def test_two_writers_taking_turns_never_decode_the_whole_index(tmp_path, decodes):
+    _append(tmp_path, _rows(0, 20))
+    ti.refresh_index(tmp_path, SID)
+    first = _store_of(tmp_path)
+    assert first is not None
+    with _another_process():
+        ti.refresh_index(tmp_path, SID)
+        theirs = (dict(ti._PARSED), dict(ti._PARSED_SIZES), ti._PARSED_BYTES)
+    decodes.clear()
+    for turn in range(20, 32):
+        _append(tmp_path, _rows(turn, 1))
+        if turn % 2:
+            ti.refresh_index(tmp_path, SID)
+            continue
+        with _another_process():
+            ti._PARSED.update(theirs[0])
+            ti._PARSED_SIZES.update(theirs[1])
+            ti._PARSED_BYTES = theirs[2]
+            ti.refresh_index(tmp_path, SID)
+            theirs = (dict(ti._PARSED), dict(ti._PARSED_SIZES), ti._PARSED_BYTES)
+    mine = ti.refresh_index(tmp_path, SID)
+    assert decodes == []
+    store = _store_of(tmp_path)
+    assert store is not None and store["snapshot"] == first["snapshot"]
+    assert mine is not None and _comparable(mine) == _comparable(_full_scan(tmp_path))
+
+
+def _new_snapshot(root: Path) -> None:
+    ti._DELTA_COMPACT_FRAMES = 0  # restored by the caller's monkeypatch
+    _append(root, _rows(21, 1))
+    ti.refresh_index(root, SID)
+
+
+def _new_journal(root: Path) -> None:
+    _journal(root).unlink()
+    _append(root, _rows(100, 25))
+    ti.refresh_index(root, SID)
+
+
+def _delta_of(root: Path) -> Path:
+    """The delta file the current head names."""
+    store = _store_of(root)
+    assert store is not None
+    return ti._store_paths(ti._index_dir(root), SID, store)[1]
+
+
+def _damaged_frame(root: Path) -> None:
+    delta = _delta_of(root)
+    data = bytearray(delta.read_bytes())
+    data[-10] ^= 1
+    delta.write_bytes(bytes(data))
+
+
+def _short_delta(root: Path) -> None:
+    delta = _delta_of(root)
+    delta.write_bytes(delta.read_bytes()[:-5])
+
+
+def _torn_append(root: Path) -> None:
+    delta = _delta_of(root)
+    delta.write_bytes(delta.read_bytes() + b"999 0000")
+
+
+@pytest.mark.parametrize(
+    ("change", "decoded"),
+    [
+        (_new_snapshot, True),
+        (_new_journal, True),
+        (_damaged_frame, True),
+        (_short_delta, True),
+        (_torn_append, False),  # bytes past the committed length are not part of it
+    ],
+)
+def test_anything_but_new_frames_gets_the_whole_decodes_answer(
+    tmp_path, monkeypatch, decodes, change, decoded
+):
+    monkeypatch.setattr(ti, "_DELTA_COMPACT_FRAMES", ti._DELTA_COMPACT_FRAMES)
+    _append(tmp_path, _rows(0, 20))
+    ti.refresh_index(tmp_path, SID)
+    with _another_process():
+        _append(tmp_path, _rows(20, 1))
+        ti.refresh_index(tmp_path, SID)
+        change(tmp_path)
+    decodes.clear()
+    mine = ti.read_index(tmp_path, SID)
+    assert bool(decodes) is decoded
+    whole = _whole_decode(tmp_path)
+    assert (mine is None) == (whole is None)
+    if mine is not None and whole is not None:
+        assert _comparable(mine) == _comparable(whole)
+    rebuilt = ti.refresh_index(tmp_path, SID)
+    assert rebuilt is not None and _comparable(rebuilt) == _comparable(_full_scan(tmp_path))
+
+
+def test_reading_while_a_real_second_process_publishes(tmp_path, decodes):
+    """Every read is one whole publication, and only the compactions cost a decode."""
+    _append(tmp_path, _rows(0, 40))
+    ti.refresh_index(tmp_path, SID)
+    script = (
+        "import sys; from pathlib import Path\n"
+        "from local_operator.session import transcript_index as ti\n"
+        "from tests.unit.session import test_transcript_index_store as t\n"
+        "ti._STORE_MIN_BYTES = 0; ti._DELTA_COMPACT_FRACTION = 100.0\n"
+        "root = Path(sys.argv[1])\n"
+        "for turn in range(40, 100):\n"
+        "    t._append(root, t._rows(turn, 1)); ti.refresh_index(root, t.SID)\n"
+    )
+    repo = Path(__file__).resolve().parents[3]
+    writer = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(repo)},
+    )
+    sizes: list[int] = []
+    decodes.clear()
+    try:
+        while writer.poll() is None:
+            index = ti.read_index(tmp_path, SID)
+            assert index is not None
+            rows = len(index.source_projection_facts)
+            assert index.scan.rows == rows == len(index.journal_rows) == len(index.journal_ranges)
+            assert index.source_views.origins_complete
+            assert not sizes or rows >= sizes[-1]
+            sizes.append(rows)
+    finally:
+        writer.kill()
+        writer.wait()
+    assert writer.returncode == 0
+    assert len(set(sizes)) > 3, "the reads never overlapped the writes"
+    assert decodes == []
+    mine = ti.refresh_index(tmp_path, SID)
+    assert mine is not None and _comparable(mine) == _comparable(_full_scan(tmp_path))
+
+
+def test_an_append_extends_the_views_instead_of_walking_every_row(tmp_path, monkeypatch):
+    """Each append re-reads its open run; equal rows there must not cost a full rebuild."""
+    _append(tmp_path, _rows(0, 200))
+    ti.refresh_index(tmp_path, SID)
+    walked: list[int] = []
+    real = ti.SourceProjectionViews._add_fact
+
+    def add(self, fact, cow_lists):
+        walked.append(fact["seq"])
+        real(self, fact, cow_lists)
+
+    monkeypatch.setattr(ti.SourceProjectionViews, "_add_fact", add)
+    _append(tmp_path, [_assistant("t1", "", "c1")])
+    index = ti.refresh_index(tmp_path, SID)
+    assert walked == [400]
+    monkeypatch.undo()
+    assert index is not None
+    assert index.source_views == ti._scan_full(_journal(tmp_path), None).source_views

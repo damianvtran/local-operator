@@ -813,6 +813,28 @@ class SourceProjectionViews:
         return out
 
 
+def _views_after_append(
+    previous: "TranscriptIndex", facts: list[dict[str, Any]], cut: int
+) -> SourceProjectionViews | None:
+    """``previous``'s views extended to ``facts``, or ``None`` when it is no append.
+
+    ``facts`` keeps ``previous``'s first ``cut`` entries and holds freshly derived
+    ones after that. An incremental refresh always RE-READS its open window, so
+    ``cut`` is normally short of the old table's end while every re-read fact is
+    equal to the one it replaces. Rebuilding the views for that walked every row of
+    the session in Python on every append (~65 ms of GIL per 90k rows, in the
+    server and in each session's runtime). Comparing the window costs the window.
+
+    The old, equal facts are put back into ``facts`` so the table and the views keep
+    naming the same objects.
+    """
+    old = previous.source_projection_facts
+    if not previous._origins_complete or facts[cut : len(old)] != old[cut:]:
+        return None
+    facts[cut : len(old)] = old[cut:]
+    return previous.source_views.extend_append_only(facts[len(old) :], origins_complete=True)
+
+
 def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
     """Extract IDs/flags before rail classification drops semantic information.
 
@@ -926,14 +948,20 @@ def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
     return fact
 
 
-def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, Any]) -> bool:
-    """Cache structure/origins are validated, not silently repaired/truncated."""
+def valid_source_projection_facts(
+    facts: Any, scan: ScanState, rows: dict[str, Any], *, first_seq: int = 0
+) -> bool:
+    """Cache structure/origins are validated, not silently repaired/truncated.
+
+    ``first_seq`` judges a SUFFIX of the table by the same rules: ``facts`` then
+    starts at that ordinal and ``rows`` holds only the ids it introduces.
+    """
     # ``ScanState.rows`` is NOT cross-checked against ``len(facts)``: documents
     # written before the total was recorded on the incremental path hold a
     # suffix-only count, and rejecting them would force a rescan of every such
     # cache. Contiguous fact ordinals plus last-ID origins validate the complete
     # table without mistaking a valid append for corruption.
-    if not isinstance(facts, list) or not 0 <= scan.window_rows <= len(facts):
+    if not isinstance(facts, list) or not 0 <= scan.window_rows <= first_seq + len(facts):
         return False
     allowed = {
         "id",
@@ -957,7 +985,7 @@ def valid_source_projection_facts(facts: Any, scan: ScanState, rows: dict[str, A
     }
     flag_enums = {"injection", "hidden", "ask", "incomplete", "opaque_causal", "global_unknown"}
     last = {}
-    for seq, fact in enumerate(facts):
+    for seq, fact in enumerate(facts, first_seq):
         if (
             not isinstance(fact, dict)
             or set(fact) - allowed
@@ -2044,6 +2072,15 @@ def _read_indexed(
         if raw.get("version") != TRANSCRIPT_INDEX_VERSION:
             return raw, None
         return raw, _detached(memo[1], identity)
+    if memo is not None:
+        caught_up = _catch_up(path, memo)
+        if caught_up is not None:
+            # Always kept, even for a read-only caller: it replaces this path's own
+            # entry and shares almost every object with it, so nothing extra stays.
+            index, small = caught_up
+            receipt = small["_publication_identity"]
+            _remember_parse(path, receipt, index, small)
+            return small, _detached(index, receipt)
     supplied = _PREVIOUS_INDEX.get()
     if (
         supplied is not None
@@ -2066,6 +2103,136 @@ def _read_indexed(
         if isinstance(receipt, tuple) and len(receipt) == 3:
             _remember_parse(path, receipt, index, raw)
     return raw, index
+
+
+def _catch_up(path: Path, memo: _ParseMemo) -> tuple[TranscriptIndex, dict[str, Any]] | None:
+    """The publication on disk, derived from an older parse plus the frames since it.
+
+    WHY. A live session has two writers: its runtime republishes after every durable
+    row, and the desktop server refreshes the same index for the page it shows. Each
+    publication replaces the head, so each one invalidated the other process's memo
+    and cost it a decode of the WHOLE document: ~1 s of CPU per 90k rows, with
+    ``json.loads`` never releasing the GIL. In the server that was the event loop's
+    longest pause. The snapshot has not moved, though, and the delta is append-only,
+    so the bytes this process has not seen are just the new frames.
+
+    ``None`` is "decode the document", and covers everything but that one case:
+    another snapshot or lineage, a shorter delta, damage, or a frame that does not
+    apply cleanly. The checks are :func:`_index_from_raw`'s, made on the new part
+    only; the part before it passed them when it was parsed.
+    """
+    _identity, base, store, _small = memo
+    if store is None or not base._origins_complete or not base.journal_generation:
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            stamp = os.fstat(handle.fileno())
+            if stamp.st_size > 256 * 1024:
+                return None  # a whole document, not a head
+            head = json.loads(handle.read())
+        new_store = head["store"]
+        same = ("snapshot", "delta", "snapshot_bytes", "encoding")
+        if (
+            head["version"] != TRANSCRIPT_INDEX_VERSION
+            or head["journal_generation"] != base.journal_generation
+            or any(new_store.get(key) != store.get(key) for key in same)
+            or new_store["length"] < store["length"]
+            or new_store["frames"] < store["frames"]
+        ):
+            return None
+        data = b""
+        if new_store["length"] > store["length"]:
+            with _store_paths(path.parent, path.stem, store)[1].open("rb") as handle:
+                handle.seek(store["length"])
+                data = handle.read(new_store["length"] - store["length"])
+            if len(data) != new_store["length"] - store["length"]:
+                return None
+        index = _apply_frames(base, head, _frames(data, new_store["frames"] - store["frames"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return None
+    if index is None:
+        return None
+    head["_publication_identity"] = (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns)
+    return index, head
+
+
+_FRAME_TYPES: dict[str, Callable[[Any], Any]] = {
+    "checkpoints": Checkpoint.from_payload,
+    "messages": MessageDoc.from_payload,
+    "runs": RunRecord.from_payload,
+    "condensed_runs": CondensedRunSummary.from_payload,
+    "source_projection_facts": lambda fact: fact,
+}
+
+
+def _apply_frames(
+    base: TranscriptIndex, head: dict[str, Any], frames: list[dict[str, Any]]
+) -> TranscriptIndex | None:
+    """``base`` with ``frames`` and the head's fields applied; ``base`` is untouched."""
+    scan = ScanState.from_payload(head["scan"])
+    size = head["sig"]["size"]
+    if scan is None or type(size) is not int or not isinstance(head["coverage"], dict):
+        return None
+    tail_facts = _valid_tail_facts(head["tail_facts"], size)
+    if tail_facts is None:
+        return None
+    # Fold the frames into ONE cut and suffix per section, so a long gap between
+    # reads copies the history once rather than once per frame.
+    lists: dict[str, list[Any]] = {}
+    facts_cut = 0
+    for section, typed in _FRAME_TYPES.items():
+        old = getattr(base, section)
+        cut, tail = len(old), []
+        for frame in frames:
+            keep = int(frame["keep"][section])
+            if not 0 <= keep <= cut + len(tail):
+                return None
+            tail = tail[: max(0, keep - cut)] + frame["tail"][section]
+            cut = min(cut, keep)
+        items = [typed(item) for item in tail]
+        if any(item is None for item in items):
+            return None
+        lists[section] = old[:cut] + items
+        facts_cut = cut  # the facts table is the last section
+    facts = lists["source_projection_facts"]
+    # The two id maps follow from the facts and the frames' spans: an id's row is its
+    # LAST ordinal. Any id a frame dropped must come back in the suffix, because its
+    # row would otherwise be an earlier one that no frame names.
+    rows, ranges = dict(base.journal_rows), dict(base.journal_ranges)
+    for fact in base.source_projection_facts[facts_cut:]:
+        if fact["id"] and rows.get(fact["id"], -1) >= facts_cut:
+            del rows[fact["id"]]
+            ranges.pop(fact["id"], None)
+            if fact["id"] in base.source_views.duplicates:
+                return None
+    new_rows = {fact["id"]: fact["seq"] for fact in facts[facts_cut:] if fact["id"]}
+    spans: dict[str, Any] = {}
+    for frame in frames:
+        spans.update(frame["tail"]["journal_ranges"])
+    if not valid_source_projection_facts(facts[facts_cut:], scan, new_rows, first_seq=facts_cut):
+        return None
+    for id_, seq in new_rows.items():
+        if not _valid_byte_range(spans[id_], size):
+            return None
+        rows[id_], ranges[id_] = seq, (spans[id_][0], spans[id_][1])
+    views = _views_after_append(base, facts, facts_cut)
+    naming = head.get("naming")
+    return TranscriptIndex(
+        checkpoints=lists["checkpoints"],
+        messages=lists["messages"],
+        runs=lists["runs"],
+        condensed_runs=lists["condensed_runs"],
+        sig=head["sig"],
+        coverage=head["coverage"],
+        naming=naming if isinstance(naming, dict) else {},
+        scan=scan if scan.rows == len(facts) else replace(scan, rows=len(facts)),
+        tail_facts=tail_facts,
+        journal_generation=base.journal_generation,
+        journal_rows=rows,
+        journal_ranges=ranges,
+        source_projection_facts=facts,
+        _precomputed_views=(facts, rows, views) if views is not None else None,
+    )
 
 
 def _read_head_only(path: Path) -> dict[str, Any] | None:
@@ -5364,17 +5531,8 @@ def _scan_incremental(
     wm_off, wm_rows = _watermark_for(
         new_window_offset, new_window_rows, total_rows, reader.last_end, next_tail_state
     )
-    precomputed_inc = (
-        (
-            source_facts,
-            journal_rows,
-            previous.source_views.extend_append_only(
-                source_facts[facts_cut:], origins_complete=True
-            ),
-        )
-        if origins_hint is True and facts_cut == len(prev_facts)
-        else None
-    )
+    views = _views_after_append(previous, source_facts, facts_cut) if origins_hint else None
+    precomputed_inc = (source_facts, journal_rows, views) if views is not None else None
     inc_last_id = reader.last_id if reader.rows > 0 else str(previous.sig.get("last_id") or "")
     return TranscriptIndex(
         checkpoints=checkpoints,

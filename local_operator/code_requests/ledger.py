@@ -1000,17 +1000,18 @@ def session_cwd(config_dir: str | Path, session_id: str) -> str:
 def _cwd_from_runtime_record(config_dir: Path, session_id: str) -> str:
     """The live session's own ``cwd``, when a runtime is running it.
 
-    ``reap=False`` is ``registry.scan``'s READER MODE, and this is a reader: it is called
-    from a GET route the desktop app hits on every open. With the default ``reap=True`` a
-    scan moves dead records into the sidecar and deletes the unparseable ones — a reader
-    sweeping at a UI's cadence moves another process's evidence behind its back (review
-    round 2, M1).
+    ``registry.recorded_cwds`` and not ``registry.scan``: this is a reader, called from a
+    GET route the desktop app hits on every open and once per session by the library
+    indexer. A default scan would move dead records into the sidecar and delete the
+    unparseable ones, which moves another process's evidence behind its back at a UI's
+    cadence (review round 2, M1); and either scan checks every pid for an answer that is
+    not used here.
     """
     from local_operator.session.runtime import registry
 
-    for record, _state in registry.scan(config_dir, reap=False):
-        if getattr(record, "session_id", "") == session_id and getattr(record, "cwd", ""):
-            return str(record.cwd)
+    for recorded_id, cwd in registry.recorded_cwds(config_dir):
+        if recorded_id == session_id and cwd:
+            return str(cwd)
     return ""
 
 

@@ -68,6 +68,7 @@ from local_operator.session.runtime.types import (
     DiscoveryRecord,
     SessionRecord,
 )
+from local_operator.stat_cache import StatDirCache
 
 #: Narrower than :class:`DiscoveryRecord` on purpose: the caller's own record
 #: type comes back out of :func:`scan`, so a typed caller (the picker, the
@@ -707,6 +708,34 @@ def classify(
     else:
         state = "live"
     return Liveness(state=state, pid_alive=alive, heartbeat_age_s=age)
+
+
+_CWDS: StatDirCache[tuple[str, str]] = StatDirCache(maxsize=1024)
+
+
+def recorded_cwds(root: Path | None = None) -> list[tuple[str, str]]:
+    """``(session_id, cwd)`` of every readable record, in :func:`scan`'s order.
+
+    What the records SAY, with no verdict on whether their owners run: a caller that
+    acts on that must use :func:`scan`. ``scan`` opens and parses every file and signals
+    every pid on each call; asked once per session by the library indexer for a folder
+    name, that was the server's constant ``open``/``kill`` traffic. Here an unchanged
+    record costs one ``stat``: every write replaces the file, so its identity moves.
+
+    Only these two fields are cached. A record also holds its session's ``control_key``,
+    which has no business outliving the read. Nothing is removed, and a record that
+    cannot be parsed is skipped, as ``scan(reap=False)`` does.
+    """
+
+    def load(path: Path) -> tuple[str, str] | None:
+        try:
+            record = SessionRecord.from_json(json.loads(path.read_text()))
+            return record.session_id, record.cwd
+        except Exception:  # noqa: BLE001 — one entry costs itself, never its neighbours
+            return None
+
+    # No copies: a pair of strings cannot be changed by a caller.
+    return [found for _name, found in _CWDS.scan_entries(run_dir(root), load, copy_fn=None)]
 
 
 def scan(
