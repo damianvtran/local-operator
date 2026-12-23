@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -644,8 +645,8 @@ def test_a_wake_persist_restores_a_process_type_an_older_session_stripped(
     assert reloads == [plist]
 
 
-#: The stripped file's mtime in the tests below: late in its second, so a start
-#: rounded down to that second reads as earlier than the write.
+#: The stripped file's mtime in the tests below: late in its second, so either side
+#: of it can be reached without leaving that second.
 _STRIPPED_AT = 1_700_000_000.75
 
 
@@ -687,7 +688,12 @@ def _stripped_supervisor(
         lambda *, label, path, runner: mod.launchd.JobReload(label=label, outcome="reloaded"),
     )
     monkeypatch.setattr(update, "generation_staleness_of_process", lambda _pid: moved)
-    monkeypatch.setattr(procstate, "start_epochs", lambda pids: {pid: started for pid in pids})
+    sample = procstate.ProcessSample(
+        zombie=False,
+        birth="any",
+        started_us=None if started is None else round(started * 1_000_000),
+    )
+    monkeypatch.setattr(procstate, "process_sample", lambda _pid: sample)
     monkeypatch.setattr(owned_runtimes, "count_owned", lambda _store: owned.pop(0))
 
     def persist() -> bool:
@@ -703,14 +709,15 @@ def _stripped_supervisor(
     [
         # Dates from the file WITH the key: restoring it would read as a real stop.
         (False, _STRIPPED_AT - 60, 2, False),
-        # Same second, rounded down: not proof of having read the stripped file.
-        (False, float(int(_STRIPPED_AT)), 2, False),
+        (False, _STRIPPED_AT - 0.001, 2, False),
+        # A tie, or a start only `ps` could answer, is not proof of the newer file.
+        (False, _STRIPPED_AT, 2, False),
         (False, None, 2, False),
         (False, None, None, False),  # could not count is not zero
         # Held off, but not for ever: nothing owned is nothing to sweep.
         (False, _STRIPPED_AT - 60, 0, True),
         # Started from the stripped file, or spared by the build move.
-        (False, _STRIPPED_AT + 1, 2, True),
+        (False, _STRIPPED_AT + 0.001, 2, True),
         (True, _STRIPPED_AT - 60, 2, True),
     ],
 )
@@ -732,6 +739,50 @@ def test_a_restore_waits_for_a_supervisor_that_predates_the_strip(
     )
 
     assert persist() is restored
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")
+@pytest.mark.parametrize("strip_first", [True, False])
+def test_a_restart_in_the_same_second_as_the_strip_is_ordered_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strip_first: bool
+) -> None:
+    """A real process and a real file, written and started within one second.
+
+    An ordinary strip restarts the supervisor at once. Reading that start as older
+    than the file left new sessions throttled for as long as any woken one was open.
+    """
+    from local_operator import procstate
+    from local_operator.wakes import install as mod
+
+    real_sample = procstate.process_sample
+    owned: list[int | None] = [2]
+    persist, _ = _stripped_supervisor(tmp_path, monkeypatch, moved=False, started=None, owned=owned)
+    monkeypatch.setattr(procstate, "process_sample", real_sample)
+    monkeypatch.setattr(mod, "PROCESS_TYPE_RESTORE_S", 0)
+    plist = mod.plist_path()
+
+    for _attempt in range(20):
+        # Start each try just inside a second, so both events usually fit in it.
+        time.sleep(1 - time.time() % 1 + 0.02)
+        second = int(time.time())
+        if strip_first:
+            os.utime(plist)
+            time.sleep(0.01)
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        try:
+            if not strip_first:
+                time.sleep(0.01)
+                os.utime(plist)
+            if int(time.time()) != second:
+                continue  # a loaded host crossed the second: not the case under test
+            monkeypatch.setattr(mod.launchd, "job_pid", lambda **_: child.pid)
+            assert persist() is strip_first
+            assert owned == ([2] if strip_first else []), "a census decided it, or none did"
+            return
+        finally:
+            child.kill()
+            child.wait()
+    pytest.skip("could not write and start within one second on this host")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="LaunchAgent plist is macOS-only")

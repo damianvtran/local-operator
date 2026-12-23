@@ -1213,10 +1213,12 @@ def _reload_would_end_sessions(path: Path, store: Path) -> bool:
     if moved:
         return False
     if moved is False:
-        # macOS reports a start in whole seconds, rounded down, so a start in the
-        # same second as the write is not proof of having read the new file.
-        started = procstate.start_epochs([pid]).get(pid)
-        if started is not None and started >= path.stat().st_mtime:
+        # The EXACT start, not the birth token's whole second: launchd can restart
+        # the job in the same second as the strip, and rounding down would read that
+        # supervisor as older than the file. Unknown, or a tie, proves nothing.
+        sample = procstate.process_sample(pid)
+        started_us = None if sample is None else sample.started_us
+        if started_us is not None and started_us * 1000 > path.stat().st_mtime_ns:
             return False
     return count_owned(store) != 0
 
