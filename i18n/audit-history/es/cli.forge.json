@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "cli.forge",
+  "history_sha256": "ac2dc3107cd62a5d1003abcee50beab6279f5fde4ffb5655fe41ed0c93a49c89",
+  "entries": [
+    {
+      "locale": "es",
+      "namespace": "cli.forge",
+      "source_sha256": "91de93546ddec4e90e8328244e9aeb6674cee6ea7cc48d625f9ce896896ffef6",
+      "context_sha256": "9613c4928f18bca270a9a3037e65c7004a8e715801dd809f10e3cf1d7d572f64",
+      "target_sha256": "49f2f489fe1bb582f715e90e94c36bd24de681bd5db29705031cca2b298a1724",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 1afd316958)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation; wrote the corrections named in the note",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at a1b38a48b3: 15 new refusals, checked against the raise sites (no site yet for quick_action, not_ours). Fixed wrong_org: says this repository address, since the bot still works at a moved repository's new path. "
+    }
+  ]
+}

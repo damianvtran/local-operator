@@ -81,6 +81,7 @@ from local_operator.i18n.keys import wire_settings_heavy_jobs_scope as _hjs
 from local_operator.i18n.keys import wire_settings_hub_defaults as _hd
 from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
+from local_operator.i18n.keys import wire_settings_network_forge as _nf
 from local_operator.i18n.keys import wire_settings_network_preauth as _np
 from local_operator.i18n.keys import wire_settings_recovery_probe as _rp
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
@@ -142,6 +143,9 @@ _CHILD_SETTINGS_NAMESPACES = (
     "wire.settings.hub_defaults",
     "wire.settings.hub_org",
     "wire.settings.keymap",
+    # Git through another device's bot accounts: its own child so its keys never move the
+    # audited `wire.settings` source hash, and hi's parent stays under its size ceiling.
+    "wire.settings.network_forge",
     # Only the two new relay controls use this child; the existing network copy
     # keeps its audited parent catalogue unchanged.
     "wire.settings.network_preauth",
@@ -1808,6 +1812,13 @@ def _bash_shell_help(windows: bool) -> str:
 
 #: This host's spelling, baked into the row below at import.
 _BASH_SHELL_HELP = _bash_shell_help(_IS_WINDOWS)
+
+
+def _readonly_refusal(setting: Setting) -> str:
+    """Why a READONLY row cannot be written. A live one says how it is edited (its help)."""
+    if setting.section == "retired":
+        return "this setting is retired and cannot be changed"
+    return str(setting.help)
 
 
 def _validate_github_repositories(value: object) -> object:
@@ -6177,6 +6188,21 @@ SETTINGS: tuple[Setting, ...] = (
         # already matches this row and a synonym repeating it is dead weight.
         synonyms=("auth", "permissions", "scopes"),
     ),
+    # Which bot accounts this device can run for another one (credentials/forge/workers.py).
+    # READONLY keeps it a hand edit of this device's own config.yml: every settings writer
+    # refuses it, so nothing that reaches the settings surface from elsewhere (a peer's
+    # slash command, an agent's ``setting`` call) can point a worker at another host or
+    # owner, or change which stored secret is withheld from sharing.
+    Setting(
+        key="network.credentials.forge.workers",
+        path=("network", "credentials", "forge", "workers"),
+        section="network",
+        label=_t(_nf.workers_label()),
+        kind=Kind.READONLY,
+        default={},
+        help=_t(_nf.workers_help()),
+        synonyms=("gitlab", "github"),
+    ),
     # -- hub ---------------------------------------------------------------
     # Defaults are LITERALS here for the same reason the aida ones are: this module
     # stays off the hub_sync import path (it loads on every CLI start), and
@@ -7714,7 +7740,7 @@ def validate(setting: Setting, value: Any, values: Mapping[str, Any] | None = No
         except (ValueError, TypeError) as error:
             return str(error)
     if setting.kind is Kind.READONLY:
-        return "this setting is retired and cannot be changed"
+        return _readonly_refusal(setting)
     if setting.kind is Kind.ENUM:
         # `resolved_choices`, never `choices`: a registry-sourced value space
         # (tui.theme) declares none statically, so reading the raw field would
@@ -7974,7 +8000,7 @@ def reset_setting(manager: "ConfigManager", setting: Setting, *, notify: bool = 
     way.
     """
     if setting.kind is Kind.READONLY:
-        raise ValueError("this setting is retired and cannot be changed")
+        raise ValueError(_readonly_refusal(setting))
     if setting.key in _SCREENING_BUDGET_KEY_FIELD:
         _reset_screening_budget(manager)
     elif setting.key == "retry.accountSelectionPolicy":

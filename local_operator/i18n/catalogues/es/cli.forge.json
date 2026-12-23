@@ -1,0 +1,17 @@
+{
+  "cli.forge.refusal.access_off": "Este dispositivo no tiene acceso a un bot para esta operación. {detail}",
+  "cli.forge.refusal.wrong_org": "El bot no se puede usar con esta dirección de repositorio. {detail}",
+  "cli.forge.refusal.mac_only": "Esto solo se puede hacer en el dispositivo al que pertenece el bot. {detail}",
+  "cli.forge.refusal.mac_offline": "No llegó ninguna respuesta del dispositivo al que pertenece el bot. Tus commits están a salvo aquí, en este dispositivo. {detail}",
+  "cli.forge.refusal.protected_branch": "El bot no tiene permiso para hacer push a esta rama, así que no se envió nada. {detail}",
+  "cli.forge.refusal.branches_only": "Solo se puede hacer push de ramas, así que no se envió nada. {detail}",
+  "cli.forge.refusal.no_delete": "El bot no elimina ramas. {detail}",
+  "cli.forge.refusal.no_force": "Este push descartaría commits que ya están en la rama, así que no se envió nada. {detail}",
+  "cli.forge.refusal.author_not_bot": "Cada commit nuevo debe tener al bot como autor y como committer, así que no se envió nada. {detail}",
+  "cli.forge.refusal.branch_not_ours": "Esta rama pertenece a otra persona, así que no se envió nada. {detail}",
+  "cli.forge.refusal.auto_merge_on": "El merge request abierto tiene activado el merge automático, así que no se cambió nada. {detail}",
+  "cli.forge.refusal.quick_action": "El texto contiene una línea que GitLab o GitHub ejecutaría como un comando, así que no se envió nada. {detail}",
+  "cli.forge.refusal.not_ours": "El bot no abrió este merge request, así que no se cambió nada. {detail}",
+  "cli.forge.refusal.too_large": "Esto supera un límite, así que se detuvo la operación. {detail}",
+  "cli.forge.refusal.forge_error": "La operación no llegó a completarse. {detail}"
+}

@@ -1,0 +1,4 @@
+{
+  "wire.settings.network_forge.workers.help": "本设备代表其他设备执行Git操作和处理MR时可使用的机器人账号。请在本设备的config.yml中编辑。",
+  "wire.settings.network_forge.workers.label": "Git机器人账号"
+}

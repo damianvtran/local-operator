@@ -872,7 +872,10 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 507 -> 509 with #5710 (2026-12-23): tests/unit/server/test_desktop_vault_onboarding.py:903
 #: and tests/unit/vault_agent/test_auto.py:1136 list one made-up home's `vault` folder, under
 #: `tmp_path`, to check what a failed setup leaves there. Neither scans product code.
-_UNSEEN_WALKS = 509
+#: 509 -> 513 with PR #5721: the forge git tests walk fixture folders under tmp_path /
+#: the test rig's home (test_forge_git.py rglob/glob, test_forge_git_http.py rglob and
+#: test_forge_node_env.py iterdir); none scans product code.
+_UNSEEN_WALKS = 513
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

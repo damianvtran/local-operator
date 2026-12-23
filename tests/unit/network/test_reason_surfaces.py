@@ -94,6 +94,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # These f-strings use this device's HeavyClass.reason command label
     # (long-lived-command and acquired notices) and memory_budget.reason
     # (why the local cap is off). Neither value comes from a mesh peer.
+    ("local_operator/network/credentials/types.py", "BrokerError.from_detail", "reason"): (
+        3,
+        "allowlist check on the wire token while parsing; compared, never put in a sentence",
+    ),
+    ("local_operator/tools/eval.py", "execute_eval", "reason"): (
+        2,
+        "local abort-signal reason in an abort notice, never a mesh peer code",
+    ),
+    ("local_operator/tools/eval.py", "_execute_readonly_eval", "reason"): (
+        2,
+        "local abort-signal reason in an abort notice, never a mesh peer code",
+    ),
     ("local_operator/tools/builtin.py", "_acquire_heavy_lease", "reason"): (
         3,
         "local heavy-command labels and memory-cap explanation, not mesh peer codes",

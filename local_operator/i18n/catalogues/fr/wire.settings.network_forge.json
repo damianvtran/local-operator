@@ -1,0 +1,4 @@
+{
+  "wire.settings.network_forge.workers.help": "Comptes bot que cet appareil peut utiliser pour les opérations Git et les merge requests au nom d’autres appareils. Modifiez-les dans le config.yml de cet appareil.",
+  "wire.settings.network_forge.workers.label": "Comptes bot Git"
+}

@@ -1,0 +1,77 @@
+{
+  "cli.forge.refusal.access_off": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "The owner device has not switched this bot on for this device or has switched it off, or no device lends a bot for this repository at all. 'This device' is the one the command runs on. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.wrong_org": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "The repository is outside the one group or organization the bot may use, or it has moved. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.mac_only": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "Merging, approving and other actions the owner device never does for another device. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.mac_offline": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "The owner device is asleep, unreachable or too slow, or this device's own mesh relay did not pass an answer on, so do not say which device failed. Say plainly that the commits are not lost, but not that nothing was pushed: an answer may have been lost after the push. 'This device' is the one the command runs on, not the owner. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.protected_branch": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "The branch is protected, or the repository is empty and its first branch must come from the owner device, so do not say the branch is protected. The detail says what to do instead. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.branches_only": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "Tags and other refs are refused. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.no_delete": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "A push that would delete a branch was refused. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.no_force": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "A rewritten history (force push) was refused. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.author_not_bot": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "A commit in the push was made by somebody else. The detail names the commit and the git command that corrects it. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.branch_not_ours": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "The bot may push only to new branches and to its own. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.auto_merge_on": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "Changing the branch or request could trigger the merge, so it was refused. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.quick_action": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "GitLab runs a comment line such as /merge as an action. Forge means GitLab or GitHub. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.not_ours": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "Only the bot's own merge requests may be edited. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.too_large": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "A push, text, request or output is over a limit of the owner device. The limit may be a size or a count, so do not say size, and do not claim that nothing was sent. The detail names the limit. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
+  "cli.forge.refusal.forge_error": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "Any other failure on the owner device or at the forge. It may be unknown whether the forge received the request, so do not claim that nothing happened. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  }
+}
