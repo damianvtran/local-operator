@@ -4285,6 +4285,11 @@ def _cmd_credential(args: argparse.Namespace) -> int:
     from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import offers
     from local_operator.network.credentials import placement as placement_mod
+    from local_operator.network.credentials.forge import workers as forge_workers
+    from local_operator.network.credentials.types import (
+        is_device_scoped_key,
+        is_forge_key,
+    )
     from local_operator.network.identity import load as load_identity
     from local_operator.network.types import MeshRefusal
 
@@ -4319,6 +4324,8 @@ def _cmd_credential(args: argparse.Namespace) -> int:
         )
 
     if verb == "share":
+        if is_forge_key(key):
+            forge_workers.require_configured(key, _config_dir())
         kind, provider, label = offers.shape_for_key(key, _config_dir())
         _require_local_credential(key, provider)
     else:
@@ -4332,7 +4339,7 @@ def _cmd_credential(args: argparse.Namespace) -> int:
     # silently overridden here.
     scope = str(getattr(args, "scope", "") or "")
     if verb == "share" and not scope:
-        scope = "device" if github_mod.is_github_key(key) else "session"
+        scope = "device" if is_device_scoped_key(key) else "session"
 
     # Consent is authority; placement is only its mergeable projection. Revoke
     # persists its tombstone first, and legacy share cannot clear that tombstone.
@@ -4571,6 +4578,26 @@ def _cmd_credential(args: argparse.Namespace) -> int:
         # 60-minute ceiling).
         revoked_now: int | None = None
         lent_hold_until_ms = 0
+        if is_forge_key(key):
+            # Nothing was lent, so none of the "until the token expires" lines below apply.
+            detail = _relay_call(
+                "credential_revoke",
+                credential_key=key,
+                holder=device,
+                allow_no_answer=True,
+                timeout=10.0,
+            )
+            ended = int(detail.get("ended") or 0) if isinstance(detail, dict) else None
+            payload["operations_ended"] = ended
+            lines.append(
+                f"new operations by {name}: refused now; no credential was ever on that device"
+            )
+            lines.append(
+                f"running operations ended: {ended}"
+                if ended is not None
+                else "the relay here did not answer; a running operation stops before it writes"
+            )
+            return _emit(args, payload, lines)
         if github_mod.is_github_key(key):
             detail = _relay_call(
                 "credential_revoke",
@@ -4804,6 +4831,14 @@ def _credential_mark(args: argparse.Namespace, record: Any, identity: Any) -> in
             "no_local_credential",
             f"this device holds no secret named {name!r}, so there is nothing to mark; "
             f"store it first ('lop secret set {name}')",
+        )
+    from local_operator.network.credentials.forge.workers import is_worker_secret
+
+    if is_worker_secret(name, _config_dir()):
+        raise MeshRefusal(
+            "local_only",
+            f"{name!r} belongs to a forge worker, so it never leaves this device and cannot "
+            "be marked",
         )
     mark = "" if str(args.mark) == "default" else str(args.mark)
     with sync_mod.mutate(record.network_id) as state:

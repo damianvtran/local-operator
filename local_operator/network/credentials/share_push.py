@@ -106,7 +106,7 @@ def push_share(server: Any, network_id: str, device_id: str, key: str) -> dict[s
     if not (network_id and device_id and key and self_device) or device_id == self_device:
         return {"delivered": False, "outcome": "skipped:bad_request"}
     document = placement_mod.PlacementDocument.load(network_id, root, self_device=self_device)
-    entry = document.entry(key)
+    entry = document.published().entry(key)
     if entry is None or entry.owner_device != self_device or not entry.is_holder(device_id):
         # The share verb writes the row before asking, so this is a race with a revoke
         # (or a key this device does not own): pushing anything here would be wrong.

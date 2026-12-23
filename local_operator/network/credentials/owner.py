@@ -84,6 +84,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Sequence
 from local_operator.network.credentials import github as github_app
 from local_operator.network.credentials import placement as placement_mod
 from local_operator.network.credentials.client import MeshCredentialClient
+from local_operator.network.credentials.forge import dispatch as forge_dispatch
 from local_operator.network.credentials.github_source import NamedExecutor, SourceBusy
 from local_operator.network.credentials.messages import (
     render_repair_notice,
@@ -93,6 +94,7 @@ from local_operator.network.credentials.placement import PlacementDocument
 from local_operator.network.credentials.repair import REPAIR_FAILURES
 from local_operator.network.credentials.types import (
     BROKER_ERROR_REASONS,
+    FORGE_KINDS,
     QUOTA_REASON_HOLDER_EXCLUDED,
     QUOTA_REASON_POOL_DEPLETED,
     BrokerError,
@@ -102,6 +104,7 @@ from local_operator.network.credentials.types import (
     GrantScope,
     device_bound_refusal,
     is_device_bound_provider,
+    is_forge_key,
     is_mcp_key,
     mcp_url_from_key,
     peer_affinity,
@@ -497,6 +500,15 @@ class MeshCredentialBroker:
             # into (``broker_for_relay``).
             broker = broker_for_relay(server)
             if broker is None:
+                # A forge kind is answered by name whether or not this device shares
+                # anything: ``access_off`` is the borrower's next step, "not implemented"
+                # would read as an old build.
+                if str((frame or {}).get("kind") or "") in FORGE_KINDS:
+                    return {
+                        "op": "ack",
+                        "req": (frame or {}).get("req"),
+                        "detail": forge_dispatch.on_forge_frame(None, link, frame, server=server),
+                    }
                 # THE MEMBER HALF NEEDS NO BROKER (sync engine, S3): a device that
                 # owns nothing can still be a HOLDER, and an ``announce`` is
                 # addressed to exactly that device — behind the by-name refusal
@@ -649,6 +661,8 @@ class MeshCredentialBroker:
 
         if kind.startswith("lifecycle_") and not negotiated(link):
             detail = _lifecycle_unsupported(kind)
+        elif kind in FORGE_KINDS:
+            detail = forge_dispatch.on_forge_frame(self, link, frame)
         elif kind in ("announce", "copy", "ack"):
             # THE SYNC KINDS (S3). One import for the three branches; the module
             # is stdlib-only at import, the package's stated rule.
@@ -771,6 +785,17 @@ class MeshCredentialBroker:
         # ``provider`` instead let a holder of one key name another of the owner's
         # logins and be served it (found auditing F1's class).
         provider = entry.provider or provider
+        if is_forge_key(key):
+            # A switch, not a login: there is no bearer behind it to lend.
+            return self._refuse(
+                link,
+                key,
+                provider,
+                by,
+                "unsupported",
+                f"{key!r} runs operations on this device and never lends a credential",
+                for_session=for_session,
+            )
         if is_device_bound_provider(provider):
             return self._refuse(
                 link,
@@ -1729,7 +1754,12 @@ class MeshCredentialBroker:
         nothing to revoke. The lender bounds this call's own wait (``REVOKE_SYNC_MAX``)
         and schedules the rest; a DELETE that fails is retried while the relay
         lives, and the token's own hour is the hard bound underneath.
+
+        A ``forge:`` key has no token out there: its running operations end instead.
         """
+        if is_forge_key(key):
+            forge_dispatch.kill_jobs(self._server, key=key, device_id=holder, cause=cause)
+            return 0
         if github_app.is_github_key(key):
             self._github_source.invalidate()
         lender = self._github_lender
@@ -1761,7 +1791,9 @@ class MeshCredentialBroker:
         caller. Zero without a lender: nothing was ever minted on this relay.
         Provider (OAuth) grants have no issuer-side revoke — the borrower's trust
         fence (``MeshCredentialClient._self_membership_active``) ends those.
+        Running forge operations end as well; they are not counted, being no tokens.
         """
+        forge_dispatch.kill_jobs(self._server, cause=cause)
         self._github_source.invalidate()
         lender = self._github_lender
         if lender is None:
@@ -2729,7 +2761,7 @@ class MeshCredentialBroker:
                 )
         if str(frame.get("want") or "") != "pull":
             return {"kind": "ack", "key": ""}
-        document = self._document()
+        document = self._document().published()
         # THE CONDITIONAL PULL (`wire.CREDENTIAL_PLACEMENT_DIGEST_V1`). The asker names the
         # digest of the rows it already holds FROM THIS DEVICE; when our own rows hash to
         # that same value the merge it would run changes nothing, so the answer is a
@@ -4000,6 +4032,9 @@ def revoke_lent_on_panic(server: Any, network_id: str) -> int:
     A broker for another network is left alone — the panic is per network. Never
     raises: the panic's own latch and broadcast must not depend on GitHub answering.
     """
+    # FIRST, and with no broker or network guard: ending an operation a device could simply
+    # start again is safe, and one that keeps running through an incident is not.
+    forge_dispatch.kill_jobs(server, cause="panic")
     # THE RENEWAL LENDS END TOO (#3955 Q1), broker or not: the lent record lives in
     # auth.db, and a relay restarted since the lend has no broker yet.
     _end_renewal_lends(server, network_id, devices=None, cause="panic")
@@ -4034,13 +4069,17 @@ def revoke_lent_on_removal(server: Any, network_id: str, device_ids: Iterable[st
     """
     from local_operator.network.credentials import github as github_app
 
+    device_ids = [str(device) for device in device_ids if device]
+    # First, like the panic's: the renewal store below can be slow.
+    for device_id in device_ids:
+        forge_dispatch.kill_jobs(server, device_id=device_id, cause="member_removed")
     # A removed or departed node's renewal lend ends here as well (#3955 Q1).
-    _end_renewal_lends(server, network_id, devices=list(device_ids), cause="member_removed")
+    _end_renewal_lends(server, network_id, devices=device_ids, cause="member_removed")
     broker = getattr(server, _BROKER_ATTR, None)
     if broker is None or (network_id and broker.network_id != network_id):
         return 0
     revoked = 0
-    for device_id in sorted({str(d) for d in device_ids if d}):
+    for device_id in sorted(set(device_ids)):
         try:
             revoked += broker.revoke_outstanding(
                 github_app.GITHUB_KEY, device_id, cause="member_removed"

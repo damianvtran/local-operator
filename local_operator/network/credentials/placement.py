@@ -509,7 +509,27 @@ class PlacementDocument:
         return entry is not None and entry.is_holder(device)
 
     def keys_owned_by(self, device: str) -> list[str]:
-        return [key for key, row in sorted(self.entries.items()) if row.owner_device == device]
+        """``device``'s keys, without any that name a forge worker's secret (:meth:`published`)."""
+        rows = self.published().entries
+        return [key for key, row in sorted(rows.items()) if row.owner_device == device]
+
+    def published(self) -> PlacementDocument:
+        """This document as another device may see it.
+
+        :meth:`grant` refuses a row for a forge worker's secret, but a row written before
+        the worker was configured can still be here, and its key is the secret's name.
+        """
+        from local_operator.network.credentials.forge.workers import (
+            is_worker_secret_key,
+        )
+
+        return PlacementDocument(
+            self.network_id,
+            {k: row for k, row in self.entries.items() if not is_worker_secret_key(k, self.root)},
+            root=self.root,
+            epoch=self.epoch,
+            written_by=self.written_by,
+        )
 
     def borrowable_keys(self, device: str) -> list[str]:
         """Keys ``device`` is a holder for and does NOT own.
@@ -557,6 +577,7 @@ class PlacementDocument:
                 f"this device cannot declare ownership of {key!r} on behalf of "
                 f"{owner_device}: a credential is declared by the device that holds it",
             )
+        self._refuse_worker_secret(key)
         resolved_provider = provider or (key if not key.startswith("mcp:") else "")
         refuse_device_bound(key, resolved_provider)
         existing = self.entries.get(key)
@@ -586,6 +607,25 @@ class PlacementDocument:
         self.entries[key] = entry
         return entry
 
+    def _refuse_worker_secret(self, key: str) -> None:
+        """No row may ever exist for a secret a forge worker uses.
+
+        Refused in the document, under every verb that writes one, because the document
+        itself is sent to other devices and a row would carry the secret's name.
+        """
+        from local_operator.network.credentials.forge.workers import (
+            is_worker_secret_key,
+        )
+        from local_operator.network.types import MeshRefusal
+
+        if is_worker_secret_key(key, self.root):
+            raise MeshRefusal(
+                "local_only",
+                "that secret belongs to a forge worker (or the worker settings cannot be "
+                "read), so it never leaves this device. Share the worker instead: "
+                "'lop network credential share forge:<worker> --with <device>'.",
+            )
+
     def grant(
         self,
         key: str,
@@ -606,8 +646,10 @@ class PlacementDocument:
         supersedes a derived grant.
         """
         from local_operator.network.credentials import github
+        from local_operator.network.credentials.types import is_forge_key
         from local_operator.network.types import MeshRefusal
 
+        self._refuse_worker_secret(key)
         entry = self.entries.get(key)
         if entry is None:
             raise MeshRefusal(
@@ -636,6 +678,14 @@ class PlacementDocument:
                 "loan is authorised by the device (any process on the borrower may use "
                 "it while the share stands), and a session-scoped row would claim a "
                 "bound that does not exist. Share it again with --scope device.",
+            )
+        if is_forge_key(key) and scope == "session":
+            # The same rule for the same reason: the owner knows which device asks, and
+            # nothing it can check says which session there does.
+            raise MeshRefusal(
+                github.CODE_DEVICE_SCOPE,
+                "a forge worker is switched on for a whole device, not for one session. "
+                "Share it again with --scope device.",
             )
         existing = entry.holder(device)
         if existing is None:
@@ -689,6 +739,15 @@ class PlacementDocument:
             )
         entry.doc_rev += 1
         return entry
+
+    def _is_own_worker(self, key: str) -> bool:
+        from local_operator.network.credentials.forge.errors import ForgeConfigError
+        from local_operator.network.credentials.forge.workers import worker_for_key
+
+        try:
+            return worker_for_key(key, self.root) is not None
+        except ForgeConfigError:
+            return True
 
     def merge(
         self, incoming: dict[str, Any], *, from_device: str, self_device: str = ""
@@ -751,6 +810,10 @@ class PlacementDocument:
                 continue
             local = self.entries.get(candidate.key)
             if local is not None and local.owner_device != candidate.owner_device:
+                continue
+            # A worker configured HERE is this device's before its first share writes a row.
+            # Adopting a peer's claim to it would refuse that share as ``not_owner``.
+            if self_device and self._is_own_worker(candidate.key):
                 continue
             if local is not None and candidate.doc_rev <= local.doc_rev:
                 continue
@@ -1173,8 +1236,8 @@ def grant_key_set(
     under one read-modify-write. Returns ``(granted, skipped)``.
     """
     from local_operator.network.credentials import consent
-    from local_operator.network.credentials import github as github_mod
     from local_operator.network.credentials import offers as offers_mod
+    from local_operator.network.credentials.types import is_device_scoped_key
     from local_operator.network.types import MeshRefusal
 
     granted: list[str] = []
@@ -1200,7 +1263,7 @@ def grant_key_set(
                     identity_label=label,
                     by=self_device,
                 )
-            scope = "device" if github_mod.is_github_key(key) else "session"
+            scope = "device" if is_device_scoped_key(key) else "session"
             document.grant(key, device, scope=scope, by=self_device, provenance=provenance)
             granted.append(key)
         except MeshRefusal as refusal:

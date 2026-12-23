@@ -376,6 +376,9 @@ EVENT_KINDS: frozenset[str] = frozenset(
         # itself failed (a removal must proceed regardless, so the failure has to
         # be visible somewhere).
         "credential.revoke_all",
+        # One operation a forge worker ran, or refused to run, for another device
+        # (credentials/forge/dispatch.py). The verb and how it ended, never the content.
+        "credential.forge",
         # THE SYNC ENGINE (mesh-consent-provisioning.md §5): a copy served,
         # refused or applied is the same delegation life the grant rows record,
         # one lifecycle further on. `gen` names the per-key generation the row
@@ -888,6 +891,7 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     # that matched nothing (`rows: 0`).
     "credential.copy_wiped": frozenset({"credential_key", "act", "sub", "rows"}),
     "credential.marked": frozenset({"credential_key", "mark"}),
+    "credential.forge": frozenset({"credential_key", "act", "sub", "verb", "code"}),
     # `superseded`: names also in `updated` whose differing local version was backed
     # up before the operator's device replaced it.
     "definitions_applied": frozenset(

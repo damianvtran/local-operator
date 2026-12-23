@@ -1237,16 +1237,34 @@ login**.
 5. On the owner: `lop network credential share github --with <device>`. The
    borrower needs nothing else — the next command picks the share up.
 
-### GitLab push and PR-write (not yet brokered)
+### Bot accounts (forge workers)
 
-GitLab's equivalent is designed but not built yet (`glab` gets a sibling
-adapter, a dedicated slice): `GITLAB_TOKEN` or the owner's `glab`-stored
-login as the sources, `GITLAB_TOKEN` plus a **gitlab.com-scoped** helper as the
-delivery, and the same lease/refresh rules. GitLab's token model is closer to
-the App route than GitHub's OAuth token is — a scoped token can be minted for
-the mesh and revoked alone — so the strong path will mint-or-use a dedicated
-token rather than share the primary login. Until then, GitLab push through the
-mesh is unavailable; public clones and everything non-GitLab are unaffected.
+A device can run git and merge requests for another device as a bot account. The bot's
+credential, on GitLab or GitHub, never leaves the device that holds it. Configure each
+bot by hand in that device's `config.yml`; nothing else can write this setting:
+
+```yaml
+values:
+  network:
+    credentials:
+      forge:
+        workers:
+          acme:
+            host: gitlab.example
+            owner: acme            # a GitLab group path or one GitHub organization
+            login: acme-bot
+            bot_id: 1001
+            assignee_id: 2002      # optional
+            secret: ACME_BOT_TOKEN # the name in `lop secret`, never the value
+            # GitHub only, together: app_id and installation_id
+```
+
+Every worker starts off. Turn one on for a device with
+`lop network credential share forge:acme --with <device>` and off with
+`lop network credential revoke forge:acme --from <device>`, which also ends what is
+running. A mistake in any entry stops all workers, and `share` says what to fix. The
+secret a worker names is never copied, offered or shared, not even by an explicit
+`secret:` share.
 
 ## What a remote node can and cannot inherit
 

@@ -55,6 +55,9 @@ LOCAL_CREDENTIAL_OPS: tuple[str, ...] = (
     "credential_grant",
     "credential_catalogue",
     "credential_report",
+    # One frame of a git or merge request operation, for the device that runs it
+    # (``credentials/forge``). Local: the link to that device lives in the relay.
+    "credential_forge",
     "credential_placement",
     # The revoke half of the mint-revoke contract (github adapter, F4): the CLI
     # asks THIS device's relay to DELETE the outstanding GitHub tokens for one
@@ -113,11 +116,29 @@ BrokerKind = Literal[
     "refresh_return",
     "renewal_claim",
     "renewal_push",
+    "forge_describe",
+    "forge_start",
+    "forge_poll",
+    "forge_chunk_put",
+    "forge_chunk_get",
+    "forge_cancel",
 ]
 #: ``renewal_claim`` / ``renewal_push`` (owner -> renewing node, design
 #: mesh-credential-renewal §B.3 R3): "are you renewing?" and "here is the pair I just
 #: renewed". Gated on ``renewal.RENEWAL_CAP_STRING`` by the sender.
-BROKER_KINDS: frozenset[str] = frozenset(
+#: The borrower → owner kinds of the forge workers (``forge/``). They run an operation on
+#: the owner and return its result; no reply ever carries a credential.
+FORGE_KINDS: frozenset[str] = frozenset(
+    {
+        "forge_describe",
+        "forge_start",
+        "forge_poll",
+        "forge_chunk_put",
+        "forge_chunk_get",
+        "forge_cancel",
+    }
+)
+BROKER_KINDS: frozenset[str] = FORGE_KINDS | frozenset(
     {
         "grant",
         "report",
@@ -202,6 +223,39 @@ def secret_name_from_key(key: str) -> str:
     return key[len(SECRET_KEY_PREFIX) :]
 
 
+#: ``forge:<worker>``: the switch for one configured forge worker (``forge/workers.py``).
+#: Its holder rows are the whole authority; nothing is lent under it.
+FORGE_KEY_PREFIX = "forge:"
+FORGE_KIND = "forge-worker"
+
+
+def credential_key_for_forge(name: str) -> str:
+    """The placement key for a forge worker. Identity, spelled once."""
+    return f"{FORGE_KEY_PREFIX}{name}"
+
+
+def is_forge_key(key: str) -> bool:
+    return key.startswith(FORGE_KEY_PREFIX)
+
+
+def forge_name_from_key(key: str) -> str:
+    """The worker name inside a ``forge:<name>`` key. Raises on any other key."""
+    if not is_forge_key(key):
+        raise ValueError(f"{key!r} is not a forge:<worker> placement key")
+    return key[len(FORGE_KEY_PREFIX) :]
+
+
+def is_device_scoped_key(key: str) -> bool:
+    """Whether ``key`` can only be shared with a whole device, never with one session.
+
+    True for the GitHub credential and every forge worker: neither has a session identity
+    the owner could check, so a session-scoped row would claim a limit nobody enforces.
+    """
+    from local_operator.network.credentials.github import is_github_key
+
+    return is_github_key(key) or is_forge_key(key)
+
+
 # ---------------------------------------------------------------------------
 # Device-bound providers
 # ---------------------------------------------------------------------------
@@ -239,7 +293,7 @@ def is_device_bound_provider(provider: str) -> bool:
     import boundary; MCP URLs and secret names are not provider ids and never
     reach that registry.
     """
-    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX)):
+    if not provider or provider.startswith((MCP_KEY_PREFIX, SECRET_KEY_PREFIX, FORGE_KEY_PREFIX)):
         return False
     if provider.startswith("plugin:"):
         # Built-in plugin OAuth accounts (Google Workspace, Microsoft 365) are

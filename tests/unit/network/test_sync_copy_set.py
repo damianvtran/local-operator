@@ -1545,12 +1545,6 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "device-local ordering/explicit-clear records beneath ``<config>/network/``, "
         "outside every session copy tree, and must never travel to peers",
     ),
-    "local_operator/network/credentials/gitlab.py": (
-        1,
-        "``TOKEN_SECRET_NAME``: the secret-store NAME the GitLab adapter's token will "
-        "live under (the stub module pinning §3.6's decided names) — an identifier, "
-        "not a path, and never a file in a session directory",
-    ),
     "local_operator/network/file_put.py": (
         2,
         "``RECEIVED_DIRNAME`` ('received') is a sub-folder INSIDE ``scratchpad/`` (already "

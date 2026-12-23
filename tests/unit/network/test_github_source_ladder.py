@@ -911,20 +911,6 @@ def test_the_offer_row_exists_and_the_ledger_row_renders_for_any_arm(env: _Env) 
 
 
 # ---------------------------------------------------------------------------
-# The GitLab stub: the slice's decided names, pinned before any code lands
-# ---------------------------------------------------------------------------
-
-
-def test_the_gitlab_stub_pins_the_decided_names() -> None:
-    from local_operator.network.credentials import gitlab as gitlab_mod
-
-    assert gitlab_mod.GITLAB_KEY == "gitlab"
-    assert gitlab_mod.TOKEN_SECRET_NAME == "GITLAB_TOKEN"
-    assert gitlab_mod.is_gitlab_key("gitlab") is True
-    assert gitlab_mod.is_gitlab_key("github") is False
-
-
-# ---------------------------------------------------------------------------
 # The loopback cells: a REAL git push, served per token source
 # ---------------------------------------------------------------------------
 

@@ -377,6 +377,12 @@ def _read_secret_value(key: str, root: Path | None) -> dict[str, Any] | None:
         name = secret_name_from_key(key)
     except ValueError:
         return None
+    from local_operator.network.credentials.forge.workers import is_worker_secret
+
+    if is_worker_secret(name, root):
+        # The one place a stored secret's value is read for another device, so this holds
+        # for any caller that did not ask ``mark_for`` first.
+        return None
     try:
         from local_operator.secrets import access
 
@@ -770,7 +776,18 @@ class SyncState:
     # -- selection marks (§4.2) ----------------------------------------------
 
     def mark_for(self, key: str) -> str:
-        """The operator's mark for ``key``: ``sync``/``local-only``/``""``."""
+        """The operator's mark for ``key``: ``sync``/``local-only``/``""``.
+
+        A forge worker's secret is local-only whatever was recorded. Answering here is what
+        makes every reader of the mark withhold it, and turns a copy made before the worker
+        was configured into a wipe.
+        """
+        from local_operator.network.credentials.forge.workers import (
+            is_worker_secret_key,
+        )
+
+        if is_worker_secret_key(key, self.root):
+            return MARK_LOCAL_ONLY
         row = self.marks.get(key)
         return str(row.get("mark") or "") if isinstance(row, dict) else ""
 
