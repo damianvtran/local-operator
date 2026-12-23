@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,6 +24,7 @@ from local_operator.providers.auth_store import AuthStore
 from local_operator.server.dependencies import get_config_manager
 from local_operator.server.routes import desktop_team_bridge, vault_onboarding
 from local_operator.team_bridge.store import Store
+from local_operator.vault_agent import auto
 from local_operator.vault_agent import eligibility as vault
 from local_operator.vault_agent import native_grants, trust
 from tests.unit.vault_agent._v21_harness import TENANT_V2, FixtureAuthority
@@ -879,6 +881,128 @@ async def test_guided_honors_local_holds_before_status(
     assert result["state"] == ("paused" if mode == "stopped" else "unavailable")
     assert result["guided_admissible"] is result["starts_enabled"] is False
     assert guided.calls == [("/me", None)] and files(tmp_path) == before
+
+
+def _setup_left(root: Path, *, old: bool = False) -> Path:
+    """The Vault folder after automatic setup added no device; ``old`` is 0.130.19's."""
+
+    auto._remember(root, TENANT, failures=1, retry_at=0, refusal="", sign_in="")
+    (vault.vault_dir(root) / auto.LOCK_NAME).touch()
+    if old:
+        assert vault.grant_cache_revision(root) == 0
+    return vault.vault_dir(root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", [False, True])
+async def test_guided_opens_beside_automatic_setups_own_files(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, old: bool
+) -> None:
+    directory = _setup_left(tmp_path, old=old)
+    lock = {vault._GRANT_LOCK_NAME} if old else set()
+    assert {path.name for path in directory.iterdir()} == auto.SETUP_FILES | lock
+    before = files(tmp_path)
+    result = (await read_guided(desktop)).json()["result"]
+    assert (result["state"], result["guided_admissible"]) == ("guided_readiness", True)
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unknown_name",
+        "torn_record",
+        "trust_pin",
+        "half_finished",
+        "lock_with_content",
+        "lone_lock",
+        "device_cache",
+        "failed_check_of_a_device",
+    ],
+)
+async def test_automatic_setups_files_excuse_nothing_else(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, case: str
+) -> None:
+    directory = _setup_left(tmp_path, old=case in ("lock_with_content", "lone_lock"))
+    if case == "unknown_name":
+        (directory / "auto_setup.json.bak").touch()
+    elif case == "torn_record":
+        (directory / f".{auto.STATE_NAME}.abcdefgh.tmp").touch()
+    elif case == "trust_pin":
+        (directory / "trust_hwm.json").write_text("{}", encoding="utf-8")
+    elif case == "half_finished":
+        (directory / vault.ENROLLMENT_NAME).symlink_to(directory / "gone")
+    elif case == "lock_with_content":
+        (directory / vault._GRANT_LOCK_NAME).write_bytes(b"x")
+    elif case == "lone_lock":
+        for name in auto.SETUP_FILES:
+            (directory / name).unlink()
+    elif case == "device_cache":
+        vault._write_closed(tmp_path, endpoint_id="vep_synthetic")
+    else:
+        record = {"endpoint_id": "vep_synthetic", "last_error_at": 1.0}
+        vault._write_json(directory / vault.ELIGIBILITY_NAME, record)
+    before = files(tmp_path)
+    result = (await read_guided(desktop)).json()["result"]
+    assert (result["state"], result["guided_admissible"]) == ("unavailable", False)
+    assert files(tmp_path) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="symlinks require elevated privileges on Windows")
+@pytest.mark.parametrize("name", sorted(auto.SETUP_FILES))
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+async def test_only_plain_setup_files_are_ignored(
+    desktop: AsyncClient, guided: RadientWire, tmp_path: Path, name: str, kind: str
+) -> None:
+    path = _setup_left(tmp_path) / name
+    outside = path.rename(tmp_path / "outside")
+    if kind == "symlink":
+        path.symlink_to(outside)
+    elif kind == "hardlink":
+        path.hardlink_to(outside)
+    else:
+        path.mkdir()
+    result = (await read_guided(desktop)).json()["result"]
+    assert (result["state"], result["guided_admissible"]) == ("unavailable", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["half_written", "just_replaced"])
+async def test_setup_writing_its_record_right_now_is_not_unavailable(
+    desktop: AsyncClient,
+    guided: RadientWire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    directory = _setup_left(tmp_path)
+    torn = directory / f".{auto.STATE_NAME}.abcdefgh.tmp"
+    looks: list[str] = []
+    look = vault_onboarding._look_at_device
+    unchanged = vault_onboarding._unchanged
+
+    def counted(root: Path) -> Any:
+        looks.append(look(root))
+        return looks[-1]
+
+    def replaced(before: os.stat_result, after: os.stat_result) -> bool:
+        if moment == "just_replaced" and not looks:
+            auto._remember(tmp_path, TENANT, failures=2)
+            return unchanged(before, directory.lstat())
+        return unchanged(before, after)
+
+    if moment == "half_written":
+        torn.touch()
+    monkeypatch.setattr(vault_onboarding, "_look_at_device", counted)
+    monkeypatch.setattr(vault_onboarding, "_unchanged", replaced)
+    monkeypatch.setattr(
+        vault_onboarding, "time", SimpleNamespace(sleep=lambda _: torn.unlink(missing_ok=True))
+    )
+    result = (await read_guided(desktop)).json()["result"]
+    assert looks[:2] == ["unavailable", "absent"]
+    assert (result["state"], result["guided_admissible"]) == ("guided_readiness", True)
 
 
 @pytest.mark.asyncio
