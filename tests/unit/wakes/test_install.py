@@ -1094,7 +1094,7 @@ def test_the_real_guard_process_loads_the_supervisor(
     monkeypatch.setenv("FAKE_LAUNCHD", str(fake))
     monkeypatch.setenv("PYTHONPATH", f"{site}{os.pathsep}{Path(mod.__file__).parents[2]}")
     children: list[subprocess.Popen[bytes]] = []
-    popen = subprocess.Popen
+    popen: Any = subprocess.Popen
 
     def recording(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
         children.append(popen(*args, **kwargs))
