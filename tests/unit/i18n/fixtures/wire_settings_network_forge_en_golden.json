@@ -1,4 +1,6 @@
 {
+  "wire.settings.network_forge.github_enabled.help": "Let this device's GitHub bot accounts work for other devices. Edit it in this device's config.yml.",
+  "wire.settings.network_forge.github_enabled.label": "GitHub bot accounts",
   "wire.settings.network_forge.workers.help": "Bot accounts this device can use for git and merge requests on behalf of other devices. Edit them in this device's config.yml.",
   "wire.settings.network_forge.workers.label": "Git bot accounts"
 }

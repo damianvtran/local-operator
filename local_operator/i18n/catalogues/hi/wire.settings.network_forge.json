@@ -1,4 +1,6 @@
 {
+  "wire.settings.network_forge.github_enabled.help": "इस डिवाइस के GitHub बॉट खातों को दूसरे डिवाइसों के लिए काम करने दें। इस सेटिंग को इसी डिवाइस की config.yml में संपादित करें।",
+  "wire.settings.network_forge.github_enabled.label": "GitHub बॉट खाते",
   "wire.settings.network_forge.workers.help": "वे बॉट खाते जिन्हें यह डिवाइस दूसरे डिवाइसों की ओर से Git के कामों और merge requests के लिए इस्तेमाल कर सकता है। इन्हें इसी डिवाइस की config.yml में संपादित करें।",
   "wire.settings.network_forge.workers.label": "Git बॉट खाते"
 }

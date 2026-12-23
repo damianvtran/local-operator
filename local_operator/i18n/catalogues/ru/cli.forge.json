@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "Автором и коммиттером каждого нового коммита должен быть бот, поэтому ничего не отправлено. {detail}",
   "cli.forge.refusal.branch_not_ours": "Эта ветка принадлежит кому-то другому, поэтому ничего не отправлено. {detail}",
   "cli.forge.refusal.auto_merge_on": "Для открытого merge-реквеста включён автоматический merge, поэтому ничего не изменено. {detail}",
+  "cli.forge.refusal.workflow_file": "Один из коммитов изменяет файл workflow, поэтому ничего не отправлено. {detail}",
   "cli.forge.refusal.quick_action": "В тексте есть строка, которую GitLab или GitHub выполнили бы как команду, поэтому ничего не отправлено. {detail}",
   "cli.forge.refusal.not_ours": "Этот merge-реквест открыл не бот, поэтому ничего не изменено. {detail}",
   "cli.forge.refusal.too_large": "Превышено ограничение, поэтому операция остановлена. {detail}",

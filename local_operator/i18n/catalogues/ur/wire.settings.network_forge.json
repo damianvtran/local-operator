@@ -1,4 +1,6 @@
 {
+  "wire.settings.network_forge.github_enabled.help": "اس ڈیوائس کے GitHub بوٹ اکاؤنٹس کو دوسری ڈیوائسز کے لیے کام کرنے دیں۔ اس ترتیب میں ترمیم اسی ڈیوائس کی config.yml میں کریں۔",
+  "wire.settings.network_forge.github_enabled.label": "GitHub بوٹ اکاؤنٹس",
   "wire.settings.network_forge.workers.help": "بوٹ اکاؤنٹس جنہیں یہ ڈیوائس دوسری ڈیوائسز کی جانب سے Git کے کاموں اور merge درخواستوں کے لیے استعمال کر سکتی ہے۔ ان میں ترمیم اسی ڈیوائس کی config.yml میں کریں۔",
   "wire.settings.network_forge.workers.label": "Git بوٹ اکاؤنٹس"
 }

@@ -2604,6 +2604,8 @@ export type MessageParams = {
   "wire.settings.keymap.transcript_half_up.label": undefined;
   "wire.settings.keymap.transcript_up.help": undefined;
   "wire.settings.keymap.transcript_up.label": undefined;
+  "wire.settings.network_forge.github_enabled.help": undefined;
+  "wire.settings.network_forge.github_enabled.label": undefined;
   "wire.settings.network_forge.workers.help": undefined;
   "wire.settings.network_forge.workers.label": undefined;
   "wire.settings.network_preauth.first_byte_timeout_s.help": undefined;

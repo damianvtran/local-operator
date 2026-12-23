@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "ہر نئے commit کا مصنف اور committer بوٹ ہی ہونا چاہیے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
   "cli.forge.refusal.branch_not_ours": "یہ برانچ کسی اور کی ہے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
   "cli.forge.refusal.auto_merge_on": "کھلی merge درخواست خودکار طور پر merge ہونے کے لیے سیٹ ہے، اس لیے کچھ بھی تبدیل نہیں کیا گیا۔ {detail}",
+  "cli.forge.refusal.workflow_file": "ایک commit کسی workflow فائل میں تبدیلی کرتا ہے، اس لیے کچھ بھی push نہیں کیا گیا۔ {detail}",
   "cli.forge.refusal.quick_action": "متن میں ایک ایسی سطر ہے جسے GitLab یا GitHub کمانڈ کے طور پر چلا دے گا، اس لیے کچھ بھی نہیں بھیجا گیا۔ {detail}",
   "cli.forge.refusal.not_ours": "یہ merge درخواست بوٹ نے نہیں کھولی، اس لیے کچھ بھی تبدیل نہیں کیا گیا۔ {detail}",
   "cli.forge.refusal.too_large": "یہ ایک حد سے زیادہ ہے، اس لیے کارروائی روک دی گئی۔ {detail}",

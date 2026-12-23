@@ -54,6 +54,11 @@
     "tone": "plain and direct; says what happened, never blames the reader",
     "note": "Changing the branch or request could trigger the merge, so it was refused. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
   },
+  "cli.forge.refusal.workflow_file": {
+    "role": "terminal line under a refused git or forge-agent command",
+    "tone": "plain and direct; says what happened, never blames the reader",
+    "note": "A new commit adds, changes, renames or deletes a file under .github/workflows/, which GitHub runs by itself. {detail} is one or more complete English sentences from the device that refused, naming the branch, commit, limit or command; keep it last and unchanged."
+  },
   "cli.forge.refusal.quick_action": {
     "role": "terminal line under a refused git or forge-agent command",
     "tone": "plain and direct; says what happened, never blames the reader",

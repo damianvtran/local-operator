@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "Mọi commit mới phải có bot là tác giả và người commit nên không có gì được push. {detail}",
   "cli.forge.refusal.branch_not_ours": "Nhánh này thuộc về người khác nên không có gì được push. {detail}",
   "cli.forge.refusal.auto_merge_on": "Merge request đang mở được đặt tự động merge nên không có gì được thay đổi. {detail}",
+  "cli.forge.refusal.workflow_file": "Có commit thay đổi tệp workflow nên không có gì được push. {detail}",
   "cli.forge.refusal.quick_action": "Văn bản có một dòng mà GitLab hoặc GitHub sẽ chạy như một lệnh nên không có gì được gửi. {detail}",
   "cli.forge.refusal.not_ours": "Merge request này không do bot mở nên không có gì được thay đổi. {detail}",
   "cli.forge.refusal.too_large": "Vượt quá giới hạn nên thao tác đã bị dừng. {detail}",

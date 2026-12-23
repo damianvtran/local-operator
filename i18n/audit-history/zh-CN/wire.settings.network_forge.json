@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.settings.network_forge",
-  "history_sha256": "87eb44b4d1800519714a49da4284b620007a5ea30eb324ab502fd75a6a4a71e5",
+  "history_sha256": "d15105c329f07e929ba98d7dd24636cf0161be52cc519025596402df2c1d8513",
   "entries": [
     {
       "locale": "zh-CN",
@@ -29,6 +29,32 @@
       },
       "status": "passed",
       "note": "2 keys moved from wire.settings, byte-identical to the texts audited at 4a3c9ada07 (unmerged). Meaning, on-behalf-of direction, terms, config.yml and label width checked. The auditor's own 可 fix in help is kept."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.settings.network_forge",
+      "source_sha256": "17effa5aad2ad3709c49f660728245c486708756f6009767b3f5b0742fe677df",
+      "context_sha256": "b331b0ab2d09e85639ddc29e9f9ad059f5c6392b2fa7e85fa3adf8b3f3bb41b4",
+      "target_sha256": "8a56e4c500755cbb127d7f07cf44bc71142d23a95fe628312c6c0bf44d6dae1d",
+      "translator": {
+        "agent": "lopdev i18n-translator subagent, session 3fddee6496f6 (commits 073660204e)",
+        "session": "3fddee6496f6",
+        "model": "anthropic/claude-opus-5-6",
+        "model_source": "named by the delegating manager",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "local-operator lopdev i18n-auditor subagent, session 42f178758e5e; did not author the en source or the translation and wrote no locale value",
+        "session": "42f178758e5e",
+        "model": "anthropic/claude-opus-5-6",
+        "fallback": "none observed in this session",
+        "date": "2026-12-23",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit at 50da64e9ff: 2 new keys, GitHub bot switch. Label fits maxCells 29 in all seven; help names config.yml and the on/off meaning. No findings. 2 keys unchanged."
     }
   ]
 }
