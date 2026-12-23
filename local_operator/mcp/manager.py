@@ -109,6 +109,7 @@ from local_operator.mcp.tool_bridge import (
     format_mcp_result,
     is_retriable_connection_error,
     mcp_tool_name_prefix,
+    mcp_validation_schema_hint,
     outbound_args_note,
     parse_mcp_ui_resource,
     validate_mcp_ui_uri,
@@ -5453,6 +5454,7 @@ class McpManager:
             )
 
         properties, required, additional = self._schema_parts(conn, mcp_tool_name)
+        raw_schema = self._raw_input_schema(conn, mcp_tool_name)
         prepared = clean_outbound_args(args, properties, required, additional)
         outbound = prepared.cleaned
         # Arguments a strict schema made us withhold are named in THIS call's
@@ -5479,11 +5481,27 @@ class McpManager:
             # and ``is_error`` is untouched -- the note explains a call, it
             # never fails one. The leading newline keeps it on its own line
             # where blocks are joined without a separator (``ToolResult.text``).
-            if dropped_note is None:
+            extra_blocks: list[TextContent] = []
+            updated_details: dict[str, Any] | None = None
+            if dropped_note is not None:
+                extra_blocks.append(TextContent(text="\n" + dropped_note))
+            if result.is_error and not machine_read:
+                schema_hint = mcp_validation_schema_hint(
+                    result.text,
+                    raw_schema,
+                    rejected_args=prepared.rejected,
+                )
+                if schema_hint is not None:
+                    extra_blocks.append(TextContent(text="\n" + schema_hint))
+                    updated_details = {**(result.details or {}), "mcp_schema_error": True}
+            if not extra_blocks and updated_details is None:
                 return result
-            return result.model_copy(
-                update={"content": [*result.content, TextContent(text="\n" + dropped_note)]}
-            )
+            updates: dict[str, Any] = {}
+            if extra_blocks:
+                updates["content"] = [*result.content, *extra_blocks]
+            if updated_details is not None:
+                updates["details"] = updated_details
+            return result.model_copy(update=updates)
 
         async def _call_once() -> CallToolResult:
             timeout_s = resolve_mcp_timeout_s(conn.config)
@@ -5918,6 +5936,15 @@ class McpManager:
                 additional,
             )
         return {}, [], None
+
+    def _raw_input_schema(self, conn: ServerConnection, mcp_tool_name: str) -> dict[str, Any]:
+        """Return the declared JSON input schema for ``mcp_tool_name``, or ``{}``."""
+        for tool in conn.tools:
+            if tool.name != mcp_tool_name:
+                continue
+            schema = tool.input_schema
+            return dict(schema) if isinstance(schema, Mapping) else {}
+        return {}
 
     @staticmethod
     def _error_result(tool_call_id: str, tool_name: str, exc: BaseException) -> ToolResult:

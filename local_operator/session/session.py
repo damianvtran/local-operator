@@ -6529,6 +6529,9 @@ class Session:
         self._contract_verifier_cost_usd: float = 0.0
         self._contract_verifier_sandbox_mode: str | None = None
         self._contract_verifier_script_written: bool = False
+        self._contract_verifier_summary: str = ""
+        self._contract_verifier_defect_checks: list[str] = []
+        self._contract_verifier_tool_trace: list[str] = []
         self._visual_inspector_ran: bool = False
         self._visual_inspector_verdict: str | None = None
         self._visual_inspector_outcome: str | None = None
@@ -6536,6 +6539,9 @@ class Session:
         self._visual_inspector_crops_attached: int = 0
         self._visual_inspector_requests: int = 0
         self._visual_inspector_cost_usd: float = 0.0
+        self._visual_inspector_summary: str = ""
+        self._visual_inspector_defect_targets: list[str] = []
+        self._visual_inspector_tool_trace: list[str] = []
         self._contract_repair_triggered: bool = False
         self._contract_repair_completed_requests: int = 0
         self._contract_repair_budget_hit: bool = False
@@ -8210,6 +8216,7 @@ class Session:
         self._turn_post_mutation_verify_targets: tuple[str, ...] = ()
         self._turn_contract_verify_attempted: bool = False
         self._turn_contract_verify_triggered: bool = False
+        self._turn_contract_repair_triggered: bool = False
         self._turn_in_contract_verify_repair: bool = False
         self._turn_in_contract_verify_recheck: bool = False
         self._turn_contract_verify_recheck_attempted: bool = False
@@ -23098,6 +23105,9 @@ class Session:
             "contract_verifier_cost_usd": self._contract_verifier_cost_usd,
             "contract_verifier_sandbox_mode": self._contract_verifier_sandbox_mode,
             "contract_verifier_script_written": self._contract_verifier_script_written,
+            "contract_verifier_summary": self._contract_verifier_summary,
+            "contract_verifier_defect_checks": list(self._contract_verifier_defect_checks),
+            "contract_verifier_tool_trace": list(self._contract_verifier_tool_trace),
             "visual_inspector_ran": self._visual_inspector_ran,
             "visual_inspector_verdict": self._visual_inspector_verdict,
             "visual_inspector_outcome": self._visual_inspector_outcome,
@@ -23105,6 +23115,9 @@ class Session:
             "visual_inspector_crops_attached": self._visual_inspector_crops_attached,
             "visual_inspector_requests": self._visual_inspector_requests,
             "visual_inspector_cost_usd": self._visual_inspector_cost_usd,
+            "visual_inspector_summary": self._visual_inspector_summary,
+            "visual_inspector_defect_targets": list(self._visual_inspector_defect_targets),
+            "visual_inspector_tool_trace": list(self._visual_inspector_tool_trace),
             "contract_repair_triggered": self._contract_repair_triggered,
             "contract_repair_requests": (
                 self._contract_repair_completed_requests + active_contract_repair_requests
@@ -40502,6 +40515,7 @@ class Session:
         self._cleanup_turn_contract_verify_dir()
         self._turn_contract_verify_attempted = False
         self._turn_contract_verify_triggered = False
+        self._turn_contract_repair_triggered = False
         self._turn_in_contract_verify_repair = False
         self._turn_in_contract_verify_recheck = False
         self._turn_contract_verify_recheck_attempted = False
@@ -42760,6 +42774,7 @@ class Session:
             CONTRACT_RECHECK_TIMEOUT_S,
             build_contract_recheck_followup_prompt,
             evaluate_contract_recheck_result,
+            is_recheck_script_environment_error,
         )
         from local_operator.tools.eval import run_readonly_eval_script
 
@@ -42851,9 +42866,9 @@ class Session:
             return []
 
         self._deterministic_recheck_ran = True
-        if recheck_res.timed_out:
-            # Fail open on a hanging verification script instead of burning a
-            # 6-request follow-up on a verifier-script timeout.
+        if recheck_res.timed_out or is_recheck_script_environment_error(recheck_res):
+            # Fail open on a hanging or script-import/syntax-broken verification
+            # script instead of burning a 6-request follow-up on verifier faults.
             self._deterministic_recheck_passed = False
             self._cleanup_turn_contract_verify_dir()
             return []
@@ -42949,26 +42964,32 @@ class Session:
         from local_operator.harness.artifact_ledger import (
             ExecutionArtifactLedger,
             _collect_git_diff_stat,
+            collect_workspace_inventory,
         )
         from local_operator.harness.completion_gate import (
             format_evidence_audit_git_summary,
         )
         from local_operator.harness.contract_verifier import (
-            CONTRACT_REPAIR_MAX_REQUESTS,
             CONTRACT_VERIFY_MIN_FILE_MUTATIONS,
             CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS,
             CONTRACT_VERIFY_MIN_TOOL_CALLS,
             CONTRACT_VERIFY_MIN_USD,
             CONTRACT_VERIFY_MIN_WALL_S,
             CONTRACT_VERIFY_REQUEST_MAX_CHARS,
+            H1_MAX_DEFECTS,
             H1_MAX_GUARDRAIL_BLOCKS,
             H1_MAX_MUTATED_FILES,
             H1_MAX_SOURCE_FILES,
+            H1_MAX_TOOL_TRACE,
+            H2_MAX_DEFECTS,
+            H2_MAX_TOOL_TRACE,
             cleanup_contract_dir,
+            compute_contract_repair_budget,
             format_contract_deliverable_entry,
             run_contract_verification,
         )
         from local_operator.harness.verifier_browser import fetch_loopback_cdp_tabs
+        from local_operator.redaction_shapes import scrub_secrets
 
         file_mutation_count = int(getattr(ledger, "file_mutation_count", 0) or 0)
         gui_tool_calls = int(getattr(ledger, "gui_tool_calls", 0) or 0)
@@ -43138,6 +43159,28 @@ class Session:
         ):
             return []
 
+        # Fast-skip Step 2.35 when zero disk deliverables, zero git activity,
+        # and zero open browser tabs exist (no verifiable target surface).
+        if not mutated_entries and not git_summary and not git_diff_stat and not open_browser_tabs:
+            self._turn_contract_verify_attempted = True
+            return []
+
+        workspace_inventory: tuple[str, ...] = ()
+        if self._cwd:
+            try:
+                workspace_inventory = await asyncio.to_thread(
+                    collect_workspace_inventory,
+                    self._cwd,
+                    secrets=secrets,
+                )
+            except Exception:  # noqa: BLE001 — workspace inventory is best-effort
+                workspace_inventory = ()
+
+        if self._completion_verify_forbidden() or (
+            self._signal is not None and self._signal.aborted
+        ):
+            return []
+
         raw_blocks = getattr(ledger, "guardrail_blocks", ()) or ()
         guardrail_blocks = [str(b) for b in list(raw_blocks)[:H1_MAX_GUARDRAIL_BLOCKS] if b]
         raw_pre_backups = getattr(ledger, "pre_mutation_backups", None)
@@ -43147,11 +43190,15 @@ class Session:
             else {}
         )
 
-        needs_visual_audit = self._can_send_verifier_images() and (
-            any_visual_deliverable
-            or any_xlsx_has_charts
-            or gui_tool_calls >= CONTRACT_VERIFY_MIN_GUI_TOOL_CALLS
-            or (bool(open_browser_tabs) and gui_tool_calls >= 1)
+        # Tighten H2 visual micro-inspection strictly to visual deliverables and
+        # chart-bearing workbooks, and skip when Step 2.30 already audited cleanly.
+        visual_already_audited = bool(
+            self._turn_visual_gate_attempted and not self._visual_gate_budget_hit
+        )
+        needs_visual_audit = (
+            self._can_send_verifier_images()
+            and not visual_already_audited
+            and (any_visual_deliverable or any_xlsx_has_charts)
         )
 
         # Hard 1/turn latch BEFORE launching children so timeouts, errors, or
@@ -43164,6 +43211,7 @@ class Session:
             source_files_read=source_files_read,
             referenced_urls=referenced_urls,
             mutated_entries=mutated_entries,
+            workspace_inventory=workspace_inventory,
             git_summary=git_summary,
             git_diff_stat=git_diff_stat,
             open_browser_tabs=open_browser_tabs,
@@ -43184,6 +43232,17 @@ class Session:
         )
         self._contract_verifier_sandbox_mode = outcome.h1.sandbox_mode
         self._contract_verifier_script_written = outcome.h1.script_written
+        self._contract_verifier_summary = scrub_secrets(outcome.h1.summary, secrets)[:240]
+        self._contract_verifier_defect_checks = [
+            scrub_secrets(str(item), secrets)[:80]
+            for item in outcome.h1.defect_checks[:H1_MAX_DEFECTS]
+            if item
+        ]
+        self._contract_verifier_tool_trace = [
+            scrub_secrets(str(item), secrets)[:140]
+            for item in outcome.h1.tool_trace[:H1_MAX_TOOL_TRACE]
+            if item
+        ]
 
         if outcome.h2 is not None and outcome.h2.ran:
             self._visual_inspector_ran = True
@@ -43195,6 +43254,17 @@ class Session:
             self._visual_inspector_cost_usd = round(
                 self._visual_inspector_cost_usd + outcome.h2.cost_usd, 6
             )
+            self._visual_inspector_summary = scrub_secrets(outcome.h2.summary, secrets)[:200]
+            self._visual_inspector_defect_targets = [
+                scrub_secrets(str(item), secrets)[:80]
+                for item in outcome.h2.defect_checks[:H2_MAX_DEFECTS]
+                if item
+            ]
+            self._visual_inspector_tool_trace = [
+                scrub_secrets(str(item), secrets)[:140]
+                for item in outcome.h2.tool_trace[:H2_MAX_TOOL_TRACE]
+                if item
+            ]
 
         if self._completion_verify_forbidden() or (
             self._signal is not None and self._signal.aborted
@@ -43220,13 +43290,19 @@ class Session:
         self._turn_contract_verify_repair_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
         self._turn_contract_verify_repair_start_tool_calls = self._turn_executed_tool_calls
 
+        total_defects = len(outcome.h1.defects) + (
+            len(outcome.h2.defects)
+            if outcome.h2 is not None and outcome.h2.verdict == "FAIL"
+            else 0
+        )
         repair_budget, uninstall = self._install_completion_check_budget(
-            CONTRACT_REPAIR_MAX_REQUESTS,
+            compute_contract_repair_budget(total_defects),
             scope="contract-verify-repair",
         )
         self._turn_contract_verify_budget = repair_budget
         self._turn_contract_verify_uninstall = uninstall
         self._turn_contract_verify_triggered = True
+        self._turn_contract_repair_triggered = True
         self._contract_repair_triggered = True
         self._turn_in_contract_verify_repair = True
         self._turn_contract_verify_repair_requests = 0
@@ -43270,6 +43346,7 @@ class Session:
             or self._turn_completion_rounds > 0
             or self._turn_in_completion_repair
             or self._turn_post_mutation_verify_triggered
+            or self._turn_contract_repair_triggered
             or self._turn_contract_verify_triggered
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit

@@ -78,8 +78,11 @@ Prompt-cache guards (the whole point of doing this carefully):
 
 from __future__ import annotations
 
+import base64
 import logging
 import math
+import struct
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Collection, Sequence
 
@@ -414,9 +417,9 @@ STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS = 8.0
 STALE_FLUSH_ECONOMIC_LARGE_WINDOW_MAX_BREAKEVEN_TURNS = 10.0
 
 #: Hard ceiling on surviving rewrite tokens for an economic stale-image flush.
-#: Even on high-discount large-window routes, rewriting >45k surviving tokens
+#: Even on high-discount large-window routes, rewriting >32k surviving tokens
 #: destroys too much warm cache late in a long turn to pay back reliably.
-STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS = 45_000
+STALE_FLUSH_ECONOMIC_MAX_REWRITE_TOKENS = 32_000
 
 #: Number of unpruned, unstamped ``read`` image messages in history at which
 #: excess tool-read image reclamation activates, bounding extreme visual
@@ -459,10 +462,122 @@ def _is_openai_model_route(model: Any | None) -> bool:
 
 
 def _economic_image_token_estimate(model: Any | None) -> int:
-    """Per-image token estimate used by the economic stale-frame flush check."""
+    """Fallback per-image token estimate when header dimensions cannot be sniffed."""
     if _is_openai_model_route(model):
         return OPENAI_IMAGE_TOKEN_ESTIMATE
     return IMAGE_TOKEN_ESTIMATE
+
+
+_HEADER_DIM_CACHE: OrderedDict[tuple[str, int], tuple[int, int] | None] = OrderedDict()
+_HEADER_DIM_CACHE_MAX = 256
+_JPEG_SOF_MARKERS_PRUNING = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+
+
+def _decode_b64_prefix(data: str, max_raw_bytes: int) -> bytes:
+    """Decode up to ``max_raw_bytes`` from base64 ``data`` without decoding the whole image."""
+    b64_chars = ((max_raw_bytes + 2) // 3) * 4
+    chunk = data[:b64_chars]
+    rem = len(chunk) % 4
+    if rem:
+        chunk = chunk[:-rem]
+    if not chunk:
+        return b""
+    try:
+        return base64.b64decode(chunk, validate=False)
+    except (ValueError, TypeError):
+        return b""
+
+
+def _sniff_header_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Pure-stdlib header-only PNG/JPEG/WebP/GIF dimension reader (zero Pillow)."""
+    if len(raw) >= 24 and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        width, height = struct.unpack(">II", raw[16:24])
+        return (width, height) if width > 0 and height > 0 else None
+    if len(raw) >= 10 and raw[:6] in (b"GIF87a", b"GIF89a"):
+        width, height = struct.unpack("<HH", raw[6:10])
+        return (width, height) if width > 0 and height > 0 else None
+    if len(raw) >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        chunk = raw[12:16]
+        if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            w_raw, h_raw = struct.unpack("<HH", raw[26:30])
+            width, height = w_raw & 0x3FFF, h_raw & 0x3FFF
+            return (width, height) if width > 0 and height > 0 else None
+        if chunk == b"VP8L" and raw[20] == 0x2F:
+            bits = struct.unpack("<I", raw[21:25])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            return (width, height) if width > 0 and height > 0 else None
+        if chunk == b"VP8X":
+            width = int.from_bytes(raw[24:27], "little") + 1
+            height = int.from_bytes(raw[27:30], "little") + 1
+            return (width, height) if width > 0 and height > 0 else None
+        return None
+    if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
+        index = 2
+        end = len(raw)
+        while index + 3 < end:
+            if raw[index] != 0xFF:
+                index += 1
+                continue
+            marker = raw[index + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                index += 2
+                continue
+            if index + 4 > end:
+                return None
+            length = struct.unpack(">H", raw[index + 2 : index + 4])[0]
+            if marker in _JPEG_SOF_MARKERS_PRUNING:
+                if index + 9 > end:
+                    return None
+                height, width = struct.unpack(">HH", raw[index + 5 : index + 9])
+                return (width, height) if width > 0 and height > 0 else None
+            if length < 2:
+                return None
+            index += 2 + length
+    return None
+
+
+def _image_block_dimensions(block: ImageContent) -> tuple[int, int] | None:
+    """Return memoized ``(width, height)`` parsed from ``block.data`` header bytes."""
+    data = block.data
+    if not isinstance(data, str) or len(data) < 16:
+        return None
+    cache_key = (block.source_sha256 or data[:64], len(data))
+    cached = _HEADER_DIM_CACHE.get(cache_key)
+    if cached is not None or cache_key in _HEADER_DIM_CACHE:
+        _HEADER_DIM_CACHE.move_to_end(cache_key)
+        return cached
+
+    raw_4k = _decode_b64_prefix(data, 4096)
+    dims = _sniff_header_dimensions(raw_4k)
+    if dims is None and raw_4k.startswith(b"\xff\xd8") and len(data) > 5464:
+        # JPEG with a large EXIF/ICC segment ahead of SOF: scan up to 64 KiB header.
+        dims = _sniff_header_dimensions(_decode_b64_prefix(data, 65_536))
+
+    _HEADER_DIM_CACHE[cache_key] = dims
+    if len(_HEADER_DIM_CACHE) > _HEADER_DIM_CACHE_MAX:
+        _HEADER_DIM_CACHE.popitem(last=False)
+    return dims
+
+
+def _block_image_token_estimate(block: ImageContent, *, is_openai: bool) -> int:
+    """Estimate wire vision tokens for one ``ImageContent`` block from its header dims.
+
+    Uses pure-stdlib header dimension sniffing (zero Pillow) so high-resolution
+    screenshots (e.g. 1280x720 = 1,104 OpenAI patch tokens vs 750 flat fallback)
+    are priced accurately inside economic stale-frame breakeven arithmetic.
+    """
+    dims = _image_block_dimensions(block)
+    if dims is not None:
+        width, height = dims
+        if width > 0 and height > 0:
+            if is_openai:
+                patches = math.ceil(width / 32) * math.ceil(height / 32)
+                return max(256, min(1600, int(round(1.2 * patches))))
+            return max(256, min(2000, int(round((width * height) / 750.0))))
+    return OPENAI_IMAGE_TOKEN_ESTIMATE if is_openai else IMAGE_TOKEN_ESTIMATE
 
 
 def _is_gemini_4_or_later_model(model: Any | None) -> bool:
@@ -1676,31 +1791,48 @@ def _stale_flush_diagnosis(
             # Anthropic ``clear_thinking_20251015`` with ``keep="all"``) are
             # not ignored.
             earliest_victim = victim_indices[0]
-            image_tok = _economic_image_token_estimate(model)
-            freed_image_tokens = stale_images * image_tok
+            is_openai_route = _is_openai_model_route(model)
+            victim_index_set = set(victim_indices)
+            freed_image_tokens = 0
+            surviving_img_tokens_by_idx: dict[int, int] = {}
+            for idx, message in enumerate(messages):
+                surv_tok = 0
+                for position, block in enumerate(message.content):
+                    if not isinstance(block, ImageContent):
+                        continue
+                    blk_tok = _block_image_token_estimate(block, is_openai=is_openai_route)
+                    is_stale_blk = idx in victim_index_set and (
+                        idx in read_indices or reclaimable is None or (idx, position) in reclaimable
+                    )
+                    if is_stale_blk:
+                        freed_image_tokens += blk_tok
+                    else:
+                        surv_tok += blk_tok
+                if surv_tok:
+                    surviving_img_tokens_by_idx[idx] = surv_tok
             if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS:
                 surviving_rewrite_tokens = 0
                 freed_read_text_tokens = 0
                 for idx in range(len(messages)):
                     msg_tokens = estimate_tokens(messages[idx])
-                    stale_img_here = stale_image_counts.get(idx, 0)
                     total_img_here = sum(
                         1 for block in messages[idx].content if isinstance(block, ImageContent)
                     )
-                    surviving_img_here = max(0, total_img_here - stale_img_here)
                     # ``estimate_tokens`` prices every image at flat
                     # ``IMAGE_TOKEN_ESTIMATE``; strip that flat charge to
                     # isolate text tokens, then re-add only surviving images at
-                    # the route-calibrated ``image_tok`` rate so OpenAI's lower
-                    # image cost neither leaves phantom freed tokens nor
-                    # collapses ``wire_surviving_floor`` below.
+                    # their dimension-calibrated per-block rate so OpenAI's real
+                    # patch token cost neither leaves phantom freed tokens nor
+                    # distorts ``wire_surviving_floor`` below.
                     text_tokens_here = max(0, msg_tokens - total_img_here * IMAGE_TOKEN_ESTIMATE)
                     if idx in read_indices:
                         # Superseded reads are completely blanked to
                         # ``SUPERSEDED_NOTICE`` (both images and text removed).
                         freed_read_text_tokens += text_tokens_here
                         continue
-                    surviving_rewrite_tokens += text_tokens_here + surviving_img_here * image_tok
+                    surviving_rewrite_tokens += text_tokens_here + surviving_img_tokens_by_idx.get(
+                        idx, 0
+                    )
                 if (
                     isinstance(measured_conversation_tokens, int)
                     and not isinstance(measured_conversation_tokens, bool)

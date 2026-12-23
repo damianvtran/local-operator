@@ -359,9 +359,8 @@ def test_parse_evidence_audit_verdict_checked_parsing_and_omit_safe() -> None:
 
 
 def test_step245_retires_patterns_1_and_2_while_retaining_patterns_3_4_5() -> None:
-    # Retired Patterns 1 & 2 return [] regardless of no_ask.
+    # Retired Patterns 1 & 2 prose hedges stay [] regardless of no_ask.
     for retired in (
-        "I didn't check the rendered PDF.",
         "I haven't visually inspected slide 4.",
         "I skipped verifying the CSV rows.",
         "I checked the layout, but haven't re-read the saved XML.",
@@ -371,6 +370,10 @@ def test_step245_retires_patterns_1_and_2_while_retaining_patterns_3_4_5() -> No
     ):
         assert detect_skipped_verification_admissions(retired, no_ask=False) == []
         assert detect_skipped_verification_admissions(retired, no_ask=True) == []
+
+    # Gen 22 Pattern 6 catches explicit unverified-deliverable confessions.
+    p6 = "I didn't check the rendered PDF."
+    assert detect_skipped_verification_admissions(p6, no_ask=False) == [p6]
 
     # Retained Pattern 3 (unfinished preview/import dialog).
     p3 = "I generated events.ics and opened it in GNOME Calendar's import preview."

@@ -88,10 +88,9 @@ DEFAULT_BASELINE_MAX_ENTRIES = 500
 DEFAULT_BASELINE_MAX_WALL_MS = 75.0
 DEFAULT_BASELINE_MAX_FINGERPRINTS = 16
 #: Root-level subdirectories prioritized at the front of
-#: :func:`capture_workspace_baseline` BFS so noisy sibling folders (e.g.
-#: ``Downloads/`` with hundreds of files) never starve primary deliverable
-#: directories under the 500-entry / 75 ms budget.
-_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents")
+#: :func:`capture_workspace_baseline` and :func:`collect_workspace_inventory` BFS
+#: so noisy sibling folders never starve primary deliverable directories.
+_BASELINE_PRIORITY_ROOT_DIRS: tuple[str, ...] = ("Desktop", "Documents", "Downloads")
 #: Root-level OS stub/system directories skipped during
 #: :func:`capture_workspace_baseline` (Linux XDG ``Templates/`` and macOS ``Library/``).
 _BASELINE_SKIP_ROOT_DIRS: frozenset[str] = frozenset({"Templates", "Library"})
@@ -1551,6 +1550,142 @@ def capture_workspace_baseline(
             )
 
     return baseline_stats, initial_fingerprints
+
+
+def _format_inventory_size(size_bytes: int) -> str:
+    """Render a compact human-readable file size tag for workspace inventory rows."""
+    if size_bytes < 1024:
+        return f"{max(0, size_bytes)}B"
+    if size_bytes < 1024 * 1024:
+        return f"{max(1, round(size_bytes / 1024))}KB"
+    return f"{size_bytes / (1024 * 1024):.1f}MB"
+
+
+def collect_workspace_inventory(
+    cwd: Path | str,
+    *,
+    max_entries: int = 40,
+    max_depth: int = 2,
+    budget_ms: float = 30.0,
+    secrets: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Bounded, zero-LLM workspace directory overview for contract verification.
+
+    Walks non-hidden user files and subdirectories under ``cwd`` up to
+    ``max_depth`` via pure-stdlib ``os.scandir`` BFS, prioritizing root
+    ``Desktop/``, ``Documents/``, and ``Downloads/`` while strictly enforcing
+    all sensitive-path, symlink, ephemeral/lock, trash, and runtime filters.
+    """
+    entry_limit = max(0, int(max_entries))
+    if entry_limit == 0:
+        return ()
+    depth_limit = max(0, int(max_depth))
+
+    try:
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            return ()
+        resolved_cwd = Path(os.path.realpath(str(cwd_path)))
+    except OSError:
+        return ()
+
+    deadline = time.monotonic() + max(0.001, float(budget_ms) / 1000.0)
+    items: list[str] = []
+    priority_dirs: deque[tuple[Path, int]] = deque()
+    other_dirs: deque[tuple[Path, int]] = deque([(resolved_cwd, 0)])
+    visited_dirs: set[str] = {str(resolved_cwd)}
+    priority_rank = {name: idx for idx, name in enumerate(_BASELINE_PRIORITY_ROOT_DIRS)}
+    scanned = 0
+
+    while (priority_dirs or other_dirs) and len(items) < entry_limit:
+        if scanned >= 16 and time.monotonic() >= deadline:
+            break
+        if priority_dirs:
+            current_dir, depth = priority_dirs.popleft()
+            is_priority = True
+        else:
+            current_dir, depth = other_dirs.popleft()
+            is_priority = False
+        is_root = depth == 0
+        root_priority_children: list[tuple[int, Path]] = []
+        root_other_children: list[tuple[str, Path]] = []
+        try:
+            with os.scandir(current_dir) as it:
+                raw_entries = sorted(it, key=lambda e: e.name.lower())
+        except OSError:
+            continue
+
+        for entry in raw_entries:
+            scanned += 1
+            if len(items) >= entry_limit or (scanned >= 16 and time.monotonic() >= deadline):
+                break
+            entry_name = entry.name
+            if entry_name in SKIP_DIR_NAMES or entry_name.startswith("."):
+                continue
+            try:
+                if is_link(entry):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if is_root and entry_name in _BASELINE_SKIP_ROOT_DIRS:
+                        continue
+                    child_dir = Path(entry.path)
+                    if _is_trash_dir(child_dir) or _is_skipped_runtime_dir(child_dir):
+                        continue
+                    rel_dir = _normalize_path_str(entry.path, resolved_cwd)
+                    if (
+                        not rel_dir
+                        or _is_xdg_template_path(rel_dir)
+                        or _is_sensitive_path(entry.path)
+                        or _is_sensitive_path(rel_dir)
+                    ):
+                        continue
+                    dir_key = str(child_dir)
+                    if depth < depth_limit:
+                        if dir_key not in visited_dirs:
+                            visited_dirs.add(dir_key)
+                            if is_root:
+                                rank = priority_rank.get(entry_name)
+                                if rank is not None:
+                                    root_priority_children.append((rank, child_dir))
+                                else:
+                                    root_other_children.append((entry_name.lower(), child_dir))
+                            elif is_priority:
+                                priority_dirs.append((child_dir, depth + 1))
+                            else:
+                                other_dirs.append((child_dir, depth + 1))
+                        # List non-root project subdirectories explicitly so H1 sees
+                        # nested project folders even before descending or if budget caps.
+                        if not is_root:
+                            items.append(scrub_secrets(f"{rel_dir}/ (dir)", secrets))
+                    else:
+                        items.append(scrub_secrets(f"{rel_dir}/ (dir)", secrets))
+                elif entry.is_file(follow_symlinks=False):
+                    if _is_ephemeral_or_lock_filename(entry_name) or _is_sensitive_path(entry.path):
+                        continue
+                    rel_path = _normalize_path_str(entry.path, resolved_cwd)
+                    if (
+                        not rel_path
+                        or _is_xdg_template_path(rel_path)
+                        or _is_sensitive_path(rel_path)
+                    ):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    items.append(
+                        scrub_secrets(
+                            f"{rel_path} ({_format_inventory_size(st.st_size)})",
+                            secrets,
+                        )
+                    )
+            except OSError:
+                continue
+
+        if is_root:
+            for _, child_dir in sorted(root_priority_children, key=lambda item: item[0]):
+                priority_dirs.append((child_dir, 1))
+            for _, child_dir in sorted(root_other_children, key=lambda item: item[0]):
+                other_dirs.append((child_dir, 1))
+
+    return tuple(items[:entry_limit])
 
 
 def _is_trash_dir(path: Path) -> bool:

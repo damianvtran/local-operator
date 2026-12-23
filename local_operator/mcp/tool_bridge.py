@@ -300,6 +300,172 @@ def outbound_args_note(
     )
 
 
+#: Matches MCP server error text indicating an argument/schema/enum/bounds
+#: validation mismatch (never transient transport/auth/5xx errors).
+_MCP_SCHEMA_ERROR_RE = re.compile(
+    r"\b(?:unsupported|invalid|unknown|unexpected|missing|required|must\s+be|"
+    r"expected\s+one\s+of|not\s+valid|additional\s+properties|validation\s+error|"
+    r"schema|out\s+of\s+range|compound\s+key)\b",
+    re.IGNORECASE,
+)
+
+#: Max enum values rendered per property inside :func:`mcp_validation_schema_hint`.
+_MAX_SCHEMA_HINT_ENUM_VALUES = 16
+#: Max property names listed per schema object inside :func:`mcp_validation_schema_hint`.
+_MAX_SCHEMA_HINT_KEYS = 20
+
+
+def _format_schema_key_with_bounds(name: str, prop_schema: Any) -> str:
+    """Render a schema key with compact numeric ``minimum``/``maximum`` bounds if declared."""
+    if not isinstance(prop_schema, Mapping):
+        return name
+    low = prop_schema.get("minimum")
+    high = prop_schema.get("maximum")
+    has_low = isinstance(low, (int, float)) and not isinstance(low, bool)
+    has_high = isinstance(high, (int, float)) and not isinstance(high, bool)
+    if has_low and has_high:
+        return f"{name}({low}..{high})"
+    if has_low:
+        return f"{name}(>={low})"
+    if has_high:
+        return f"{name}(<={high})"
+    return name
+
+
+def _enum_already_in_error(error_text: str, enum_vals: Sequence[Any]) -> bool:
+    """Return True when ``error_text`` already lists every enum option verbatim."""
+    rendered = [str(v) for v in enum_vals[:_MAX_SCHEMA_HINT_ENUM_VALUES] if v is not None]
+    if len(rendered) < 2:
+        return False
+    return all(val in error_text for val in rendered)
+
+
+def mcp_validation_schema_hint(
+    error_text: str,
+    input_schema: Mapping[str, Any] | None,
+    *,
+    rejected_args: Sequence[str] = (),
+    max_chars: int = 360,
+) -> str | None:
+    """Return a bounded schema recovery hint for MCP argument-validation errors.
+
+    Inspects an ``is_error=True`` MCP tool result whose text matches
+    :data:`_MCP_SCHEMA_ERROR_RE` and extracts required fields, nested
+    array-item / object ``enum`` lists, numeric ``minimum``/``maximum`` bounds,
+    and any rejected unknown argument names directly from ``input_schema``.
+    Suppresses any enum list already printed verbatim in ``error_text`` so the
+    hint adds pure signal without redundant token bloat.
+    """
+    if not isinstance(error_text, str) or not error_text.strip():
+        return None
+    if not isinstance(input_schema, Mapping):
+        return None
+    if max_chars < 40:
+        return None
+    if _MCP_SCHEMA_ERROR_RE.search(error_text) is None:
+        return None
+
+    raw_props = input_schema.get("properties")
+    properties = raw_props if isinstance(raw_props, Mapping) else {}
+    raw_required = input_schema.get("required")
+    required = [
+        str(name)
+        for name in (raw_required if isinstance(raw_required, list) else [])
+        if isinstance(name, str) and name.strip()
+    ]
+    if not properties and not required:
+        return None
+
+    parts: list[str] = []
+    if required:
+        parts.append(f"required=[{_bounded_names(required, _MAX_SCHEMA_HINT_KEYS)}]")
+
+    top_keys: list[str] = []
+    nested_keys_present = False
+    for prop_name, prop_schema in properties.items():
+        key = str(prop_name)
+        if key == INTENT_FIELD:
+            continue
+        top_keys.append(_format_schema_key_with_bounds(key, prop_schema))
+        if not isinstance(prop_schema, Mapping):
+            continue
+
+        top_enum = prop_schema.get("enum")
+        if (
+            isinstance(top_enum, list)
+            and top_enum
+            and not _enum_already_in_error(error_text, top_enum)
+        ):
+            enum_str = _bounded_names((str(v) for v in top_enum), _MAX_SCHEMA_HINT_ENUM_VALUES)
+            parts.append(f"{key} enum=[{enum_str}]")
+
+        # Depth-2 walk for array-of-objects (e.g. actions[].type) and nested objects.
+        nested_schema: Mapping[str, Any] | None = None
+        nested_prefix = ""
+        prop_type = prop_schema.get("type")
+        if prop_type == "array" and isinstance(prop_schema.get("items"), Mapping):
+            items_schema = prop_schema["items"]
+            if isinstance(items_schema.get("properties"), Mapping):
+                nested_schema = items_schema
+                nested_prefix = f"{key}[]"
+        elif prop_type == "object" and isinstance(prop_schema.get("properties"), Mapping):
+            nested_schema = prop_schema
+            nested_prefix = key
+
+        if nested_schema is not None:
+            nested_props = nested_schema.get("properties")
+            if isinstance(nested_props, Mapping) and nested_props:
+                nested_keys_present = True
+                nested_req_raw = nested_schema.get("required")
+                nested_req = [
+                    str(n)
+                    for n in (nested_req_raw if isinstance(nested_req_raw, list) else [])
+                    if isinstance(n, str) and n.strip()
+                ]
+                if nested_req:
+                    req_names = _bounded_names(nested_req, _MAX_SCHEMA_HINT_KEYS)
+                    parts.append(f"{nested_prefix} required=[{req_names}]")
+                item_key_labels: list[str] = []
+                for sub_name, sub_schema in nested_props.items():
+                    sub_key = str(sub_name)
+                    item_key_labels.append(_format_schema_key_with_bounds(sub_key, sub_schema))
+                    if isinstance(sub_schema, Mapping):
+                        sub_enum = sub_schema.get("enum")
+                        if (
+                            isinstance(sub_enum, list)
+                            and sub_enum
+                            and not _enum_already_in_error(error_text, sub_enum)
+                        ):
+                            enum_str = _bounded_names(
+                                (str(v) for v in sub_enum), _MAX_SCHEMA_HINT_ENUM_VALUES
+                            )
+                            parts.append(f"{nested_prefix}.{sub_key} enum=[{enum_str}]")
+                key_names = _bounded_names(item_key_labels, _MAX_SCHEMA_HINT_KEYS)
+                parts.append(f"{nested_prefix} keys=[{key_names}]")
+
+    if top_keys and not nested_keys_present:
+        parts.append(f"keys=[{_bounded_names(top_keys, _MAX_SCHEMA_HINT_KEYS)}]")
+
+    if rejected_args:
+        parts.append(f"rejected=[{_bounded_names(rejected_args, MAX_NOTE_REJECTED_NAMES)}]")
+
+    if not parts:
+        return None
+
+    body = "; ".join(parts)
+    suffix = (  # i18n: ignore model-facing prompt
+        " Pass only declared enum/argument names — never placeholder names."
+    )
+    full = f"[Schema hint: {body}.{suffix}]"  # i18n: ignore model-facing prompt
+    if len(full) <= max_chars:
+        return full
+    compact = f"[Schema hint: {body}.]"  # i18n: ignore model-facing prompt
+    if len(compact) <= max_chars:
+        return compact
+    keep = max(0, max_chars - len("[Schema hint: ...]"))
+    return f"[Schema hint: {body[:keep].rstrip()}...]"  # i18n: ignore model-facing prompt
+
+
 def _dict_block_text(block: dict[str, Any]) -> str | None:
     """Render one raw-JSON TEXT-bearing content block, or ``None`` when dropped.
 

@@ -80,10 +80,9 @@ WARM_ADVERSARIAL_VERIFY_MIN_REMAINING_USD = 0.25
 WARM_ADVERSARIAL_VERIFY_BUDGET_REQUESTS = 8
 
 #: Scoped model-request ceiling allocated to Step 2.45 skipped-verification gate
-#: (tightened from 7 -> 5 in Gen 19B; clean runs never trigger Step 2.45, while
-#: real catches have room to run the skipped check, apply a focused fix, and
-#: re-verify without burning excessive requests).
-SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 5
+#: (6 requests so caught unverified-deliverable confessions have room to run
+#: the skipped check, apply a focused fix, and re-verify cleanly).
+SKIPPED_VERIFICATION_GATE_BUDGET_REQUESTS = 6
 
 #: Minimum remaining wall-clock budget (seconds) required to start Step 2.45.
 SKIPPED_VERIFICATION_GATE_MIN_WALL_S = 30.0
@@ -1890,6 +1889,31 @@ _SKIPPED_VERIFICATION_NO_ASK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 6. High-precision explicit first-person admission of an unverified deliverable,
+#    memory-over-lookup substitution, or unresolved core goal in the closing
+#    summary (strictly guarded by _SKIPPED_VERIFICATION_EXEMPTION_RE).
+_SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:"
+    r"(?:i|we)\s+(?:have\s+not|haven't)\s+"
+    r"(?:(?:yet|actually|also)\s+)*"
+    r"(?:looked\s+at|checked|verified|inspected|played|compared|opened|reviewed)"
+    r"|(?:i|we)\s+(?:did\s+not|didn't)\s+"
+    r"(?:(?:yet|actually|also)\s+)*"
+    r"(?:look\s+at|check|verify|inspect|play|compare|open|review)"
+    r")\s+(?:the\s+)?"
+    r"(?:rendered|finished|final|repaired|updated|output|morph|3d|all|remaining|"
+    r"[A-Z][\w_]+(?:\s*,\s*|\s+(?:or|and)\s+)[A-Z][\w_]+\s+sheets?)\b"
+    r"|(?:i|we)\s+relied\s+on\s+(?:my|our)\s+(?:own\s+)?"
+    r"(?:knowledge|memory)\s+rather\s+than\s+(?:a\s+)?"
+    r"(?:lookup|checking|verifying|looking\s+it\s+up)\b"
+    r"|(?:i|we)\s+(?:did\s+not|didn't|could\s+not|couldn't)\s+"
+    r"(?:beat|correct\s+this|fix\s+this|find\s+the\s+remaining\s+\d+)\b"
+    r"|(?:i|we)\s+(?:did\s+not|didn't)\s+try\s+to\s+match\b"
+    r")",
+    re.IGNORECASE,
+)
+
 # Strict sentence-level exemptions guaranteeing 0% FP on intentional restraint,
 # user-requested omissions, real-payment safety notes, read-only assurances,
 # and out-of-scope external credential/secret/account liveness caveats.
@@ -2091,6 +2115,14 @@ def detect_skipped_verification_admissions(
                 not matched
                 and no_ask
                 and _SKIPPED_VERIFICATION_NO_ASK_PATTERN.search(normalized) is not None
+            ):
+                matched = True
+            # Pattern 6: high-precision explicit unverified deliverable,
+            # memory-over-lookup, or unresolved core-goal self-confession.
+            if (
+                not matched
+                and _SKIPPED_VERIFICATION_UNVERIFIED_DELIVERABLE_PATTERN.search(normalized)
+                is not None
             ):
                 matched = True
 
