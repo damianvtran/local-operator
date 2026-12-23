@@ -798,6 +798,7 @@ def test_git_has_a_memory_limit_of_its_own(
 
 def test_the_pack_reader_agrees_with_git(rig: Rig, work: Path, tmp_path: Path) -> None:
     """An ordinary pack with deltas of both kinds passes, and damage does not."""
+    sha = ""
     for number in range(30):
         (work / "file.txt").write_text("".join(f"line {n * number}\n" for n in range(400)))
         rig.git("add", "-A", cwd=work)
@@ -826,6 +827,7 @@ def test_the_total_size_of_the_commits_is_limited(
     rig: Rig, work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(push, "MAX_COMMITS_BYTES", 3000)
+    sha = ""
     for number in range(4):
         sha = rig.commit(work, "x" * 1000 + str(number), BOT)
     _refused(rig.raw_push(work, {FEATURE: sha}), "too_large")
