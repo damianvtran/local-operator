@@ -94,11 +94,30 @@ is **the author owns the row, and a mirror follows its origin**:
 * Every row this device installs from elsewhere is recorded in a provenance
   index (``<config>/network/definitions.json``) with the ORIGIN device, the row's
   id and the digest of what was installed.
-* **Authored wins.** A row this device authored (no index entry) or one whose
-  current digest differs from the recorded one (an operator edited a mirror — it
-  is now theirs) is NEVER overwritten. That is a conflict, and it is REPORTED by
-  name to the sender, which refuses the create rather than running a definition
-  the user did not choose.
+* **Authored wins.** A row this device authored (no index entry) is NEVER
+  overwritten. That is a conflict, and it is REPORTED by name to the sender, which
+  refuses the create rather than running a definition the user did not choose.
+* **A mirror that changed here is kept as a backup, then follows its origin
+  again** — when the sender is this node's operator device
+  (``mirror_authority.accepts_from``, the rule the tier and routing rows use) and
+  is the origin recorded for the row. WHY IT IS NOT "THE EDIT WINS": a mirror is a
+  copy, and its author edits it at home. Treating any difference as work to protect
+  froze the row, silently, for every later update; and the usual cause was not a
+  person at all but this device's hub subscription writing the same row. The
+  version replaced is saved in the account-save backup format first, so
+  ``team``/``agent`` ``op=revert`` puts it back; if it cannot be saved, nothing is
+  overwritten and the conflict stands. A revert here lasts until the next sync; a
+  lasting change is made on the origin. From any other sender a changed mirror is
+  still a conflict.
+* **One automatic writer per row.** While the origin is an active member of a
+  network this device is in, the hub subscription runner leaves the mirrored row
+  alone (:func:`rows_kept_by_an_active_origin`): the origin takes hub updates and
+  the mirror carries them on. "Active member" is about membership, not
+  reachability, so with the origin OFFLINE the node keeps the mirrored text and a
+  hub update waits for the origin to come back. Taking it here instead would only
+  put a text on the node that the origin replaces on its return.
+* **A stale record heals.** When the text here already equals the origin's, only the
+  record is corrected.
 * **A mirror follows its own origin only.** A row installed from device A is
   updated by A and by nobody else; a row from device B for the same name is a
   conflict, because adopting it would silently transfer authorship of a name the
@@ -113,7 +132,18 @@ is **the author owns the row, and a mirror follows its origin**:
 
 Last-writer-wins is deliberately NOT the policy. It converges, and it is exactly
 wrong for a name: two devices editing ``reviewer`` would each silently clobber the
-other, and the loser would have no way to see it happened.
+other, and the loser would have no way to see it happened. Only an operator's own
+device replaces a changed copy, only one it sent itself, and never the reverse: a
+node's copy is not installed on the device it came from, and is not offered to it.
+
+THE OPERATOR CLAIM THAT ALLOWS A REPLACEMENT IS NOT SIGNED (``mirror_authority``
+says why a signature per push is not workable). It is a key id every node under
+that operator already knows, so a dishonest peer could write it. What limits the
+damage is everything around it: the bundle arrives on an authenticated link and
+``origin`` is THAT link's device, never a field of the bundle; it must be the same
+device the row was mirrored from, so a peer can only replace rows it installed here
+itself; ``net_definitions`` already needs the ``admin`` capability; and the version
+it replaces is kept.
 
 WHAT A SENDER CHOOSES, AND WHAT THIS MODULE WILL NOT BELIEVE
 ============================================================
@@ -149,6 +179,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 import threading
 import time
 from dataclasses import dataclass
@@ -157,6 +188,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from local_operator.atomic_files import is_link
+from local_operator.definition_transaction import (
+    definition_lock as definition_writer_lock,
+)
 from local_operator.network import mirror_authority, routing_sync
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -272,6 +306,26 @@ SUBAGENT_TIERS_CONFLICT_KEY = "subagent_tiers_conflict"
 #: 256 characters per selector is past every model id in the catalogue.
 MAX_SUBAGENT_TIERS_BYTES = 4096
 MAX_TIER_SELECTOR_CHARS = 256
+
+#: The bundle key carrying the sender's operator claim for the agent and team rows:
+#: the anchor ``key_id`` it signs for, exactly what the tier and routing rows carry
+#: beside their own payloads. ONE claim per bundle, not one per row, so no row's
+#: digest moves. Sent only to a peer that would believe it (``may_send_to``), so an
+#: older receiver is sent the same bytes as before and an older sender's bundle
+#: simply has none, which reads as "not this node's operator device".
+AUTHORITY_KEY = "authority"
+
+#: Provenance-index key on the SENDER: the rows each peer last refused, so a stuck
+#: definition is said once here instead of on every retry (:func:`note_refusals`).
+PEER_REFUSALS_KEY = "refused_by_peers"
+
+#: Why a peer kept its own row. Machine words beside each conflict's ``reason``, so
+#: the sender can say the same fact in its own voice with a remedy that exists
+#: (:func:`row_conflict_notice`). An older receiver sends none.
+CONFLICT_OWN = "own"
+CONFLICT_OTHER_ORIGIN = "other_origin"
+CONFLICT_EDITED = "edited"
+CONFLICT_BACKUP_FAILED = "backup_failed"
 
 #: Bounds, all of them the ones the product already applies locally where one
 #: exists: a definition rides in front of a session's prompt on every turn, so an
@@ -1503,12 +1557,60 @@ def create_refusal(pushed: Mapping[str, Any], *, peer_label: str) -> str:
         )
     if not stubborn:
         return ""
+    # EACH ROW SAYS WHICH CASE IT IS AND THE ACTION THAT ENDS IT. "Settle it there"
+    # named no action, and editing the copy there (what it suggested) could never
+    # work: the edit is what the peer was refusing over.
+    whys = ". ".join(row_conflict_notice(row, peer_label=peer_label) for row in stubborn)
     return (
         f"{peer_label} would not take every definition this create names, so the session "
-        f"was not created: {_describe_rows(stubborn)}. Running that device's own copy "
-        "under the same name would be a different definition than the one you chose. "
-        "Settle it there (edit or remove that name) and create again."
+        f"was not created. {whys}. Running that device's own copy under the same name "
+        "would be a different definition than the one you chose."
     )
+
+
+def row_conflict_notice(row: Mapping[str, Any], *, peer_label: str) -> str:
+    """Why ``peer_label`` kept its own row, and what ends it, in the SENDER's voice.
+
+    One spelling for the create refusal, the push output, the log line and
+    ``lop network definitions state``, for :func:`instructions_conflict_notice`'s
+    reason: the receiver writes "this device", which on the sender reads as the
+    sender. Every remedy is a command that exists on that device, and deleting is
+    enough because a name with no row there is installed by the next sync.
+    """
+    kind = "team" if str(row.get("kind") or "") == "team" else "agent"
+    name = str(row.get("name") or "?")
+    code = str(row.get("code") or "")
+    delete = f"run `lop {kind}s delete --name {shlex.quote(name)}` on {peer_label}"
+    if code == CONFLICT_OWN:
+        return (
+            f"{peer_label} has its own {kind} named {name!r}, made there, so this device's "
+            f"was not installed; to use this device's, {delete} (that removes its version)"
+        )
+    if code == CONFLICT_OTHER_ORIGIN:
+        return (
+            f"{peer_label} already has {kind} {name!r} from another device, so this "
+            f"device's was not installed; to use this device's, {delete}"
+        )
+    if code == CONFLICT_EDITED:
+        return (
+            f"{peer_label} has its own changed version of {kind} {name!r} and does not "
+            "recognize this device as its operator's, so it kept that version; to use this "
+            f"device's, {delete} (that removes the changed version)"
+        )
+    if code == CONFLICT_BACKUP_FAILED:
+        return (
+            f"{peer_label} has its own changed version of {kind} {name!r} and could not "
+            "save a copy of it first, so it kept that version; check that its disk has "
+            "free space, and the next sync tries again"
+        )
+    if row.get("local_id"):
+        # An older peer: no code, but ``local_id`` says it kept a row of its own.
+        return (
+            f"{peer_label} did not install {_describe_rows([row])}; to use this device's, {delete}"
+        )
+    # REFUSED, not kept: nothing there stands in the way (its text looks like a
+    # credential, a write failed), so deleting would be the wrong advice.
+    return f"{peer_label} did not install {_describe_rows([row])}; the next sync tries again"
 
 
 class DefinitionsRefused(Exception):
@@ -1592,8 +1694,13 @@ def _apply_bundle_locked(
         "unchanged": [],
         "conflicts": [],
         "refused": [],
+        # ADDITIVE: rows also listed under ``updated`` whose differing local version
+        # was kept as a backup first, each with its ``backup_id``.
+        "superseded": [],
         "digests": {"agents": {}, "teams": {}},
     }
+    healed = False
+    claim = bundle.get(AUTHORITY_KEY)
     for kind, rows in (("agents", agents), ("teams", teams)):
         for row in rows:
             name = str(row.get("name") or "")
@@ -1620,19 +1727,27 @@ def _apply_bundle_locked(
                 continue
             try:
                 outcome = (
-                    _apply_agent(root, row, origin, index)
+                    _apply_agent(root, row, origin, index, claim=claim)
                     if kind == "agents"
-                    else _apply_team(root, row, origin, index)
+                    else _apply_team(root, row, origin, index, claim=claim)
                 )
             except Exception as exc:  # noqa: BLE001 — one bad row must not stop the rest
                 logger.debug("definitions: could not apply %s %s", kind, name, exc_info=True)
                 summary["refused"].append({"kind": row["kind"], "name": name, "reason": str(exc)})
+                # A backup taken before the write failed is noted in the index; publish
+                # it so the retry reuses that backup instead of taking another.
+                healed = True
                 continue
             bucket = summary[outcome["outcome"]]
             bucket.append({"kind": row["kind"], "name": name, **outcome.get("extra", {})})
+            healed = healed or bool(outcome.get("index_dirty"))
+            if outcome.get("backup_id"):
+                summary["superseded"].append(
+                    {"kind": row["kind"], "name": name, "backup_id": outcome["backup_id"]}
+                )
             if outcome["outcome"] in ("installed", "updated", "unchanged"):
                 summary["digests"][kind][name] = digest_of(row)
-    index_dirty = any(summary[key] for key in ("installed", "updated"))
+    index_dirty = healed or any(summary[key] for key in ("installed", "updated"))
     raw_instructions = bundle.get(OPERATOR_INSTRUCTIONS_KIND)
     if isinstance(raw_instructions, Mapping):
         # Its OWN summary key, never ``conflicts``/``refused``: those abort a create
@@ -1845,16 +1960,268 @@ def _conflict(
     return {"outcome": "conflicts", "extra": {"reason": reason, **(extra or {})}}
 
 
+def _judge_local_row(
+    root: Path,
+    row: Mapping[str, Any],
+    *,
+    kind: str,
+    local_id: str,
+    current: Mapping[str, Any] | None,
+    origin: str,
+    index: dict[str, Any],
+    claim: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """``(outcome, "")`` to stop, or ``(None, backup id or "")`` to write the row.
+
+    THE CONFLICT POLICY OF THE MODULE DOCSTRING, once for both kinds. The caller
+    holds the definition writer lock, so the row judged here is the row that gets
+    backed up and the row that gets replaced.
+    """
+    if current is None:
+        return None, ""
+    name = str(row["name"])
+    recorded = _recorded(index, f"{kind}s", name)
+    incoming = digest_of(row)
+    held = digest_of(current)
+    agreed = str(recorded.get("digest") or "") if recorded is not None else ""
+    untouched = recorded is not None and _is_mirrored_text(recorded, held)
+
+    # THE IDEMPOTENCE SHORT-CIRCUIT, AND IT RE-HASHES THE ROW ON DISK. Comparing the
+    # incoming digest with what this device RECORDED is not enough: if the row was
+    # changed after it was installed, the recorded digest still equals the sender's
+    # (nothing has pushed since) while the row here is something else, and returning
+    # "unchanged" for that would report a sync that is not one. Measured in the
+    # two-relay rig, where an edited mirror came back as ``unchanged``.
+    if untouched and agreed == incoming:
+        return {"outcome": "unchanged"}, ""
+    if recorded is None:
+        return (
+            _conflict(
+                kind,
+                name,
+                f"this device authored {'an agent' if kind == 'agent' else 'a team'} by that "
+                "name, so it was not overwritten",
+                {"local_id": local_id, "origin": origin, "code": CONFLICT_OWN},
+            ),
+            "",
+        )
+    if str(recorded.get("origin") or "") != origin:
+        return (
+            _conflict(
+                kind,
+                name,
+                f"that name here is a copy of {recorded.get('origin')}'s, so "
+                f"{origin or 'the sender'}'s row was not installed",
+                {
+                    "local_id": local_id,
+                    "origin": str(recorded.get("origin") or ""),
+                    "code": CONFLICT_OTHER_ORIGIN,
+                },
+            ),
+            "",
+        )
+    same_row = str(recorded.get("id") or "") in ("", local_id)
+    if untouched:
+        if kind == "agent" and local_id and not same_row:
+            return (
+                _conflict(
+                    kind,
+                    name,
+                    "the row recorded for that name is no longer the one on disk, so nothing "
+                    "was overwritten",
+                    {"local_id": local_id, "code": CONFLICT_OWN},
+                ),
+                "",
+            )
+        return None, ""
+    if held == incoming:
+        # HEAL: the text here already IS the origin's and only the record is stale
+        # (somebody typed the same change in, or the hub delivered it to both). The
+        # record is corrected so the next edit at home is an ordinary update. No
+        # file is written and nothing is backed up, because nothing is replaced.
+        entry = {**recorded, "id": local_id, "digest": incoming, "at": time.time()}
+        entry.pop("held", None)
+        _index_rows_mut(index, f"{kind}s")[name] = entry
+        return {"outcome": "unchanged", "index_dirty": True}, ""
+
+    def kept(code: str) -> tuple[dict[str, Any], str]:
+        return (
+            _conflict(
+                kind,
+                name,
+                "the copy of that name here has local edits, so it was not overwritten",
+                {"local_id": local_id, "code": code},
+            ),
+            "",
+        )
+
+    if not same_row:
+        # Deleted and made again HERE under the mirrored name: the record describes a
+        # row that is gone, so this one is authored here, not a changed mirror.
+        return kept(CONFLICT_OWN)
+    accepted, _why = mirror_authority.accepts_from(root, claim)
+    if not accepted:
+        return kept(CONFLICT_EDITED)
+    try:
+        backup_id = _keep_local_version(
+            root, kind=kind, local_id=local_id, held=held, recorded=recorded, origin=origin
+        )
+    except Exception:  # noqa: BLE001 — no copy kept means nothing may be replaced
+        logger.warning(
+            "definitions: could not back up %s %r, so the update from %s was not installed",
+            kind,
+            name,
+            origin,
+            exc_info=True,
+        )
+        return kept(CONFLICT_BACKUP_FAILED)
+    # Noted BEFORE the write: if the write then fails, the retry finds this backup
+    # by its content and reuses it instead of leaving one behind per attempt.
+    _index_rows_mut(index, f"{kind}s")[name] = {
+        **recorded,
+        "superseded": {"backup_id": backup_id, "at": time.time()},
+    }
+    return None, backup_id
+
+
+def _is_mirrored_text(recorded: Mapping[str, Any], digest: str) -> bool:
+    """Is the row on disk what the mirror last wrote here, unchanged since?
+
+    ``held`` exists only when the row reads back differently from what was sent:
+    this device had to keep another id (an id already taken here, or a name the
+    origin deleted and made again). Without it such a row looks edited forever and
+    would be backed up and rewritten on every tick.
+    """
+    return bool(digest) and digest in (
+        str(recorded.get("digest") or ""),
+        str(recorded.get("held") or ""),
+    )
+
+
+def _keep_local_version(
+    root: Path, *, kind: str, local_id: str, held: str, recorded: Mapping[str, Any], origin: str
+) -> str:
+    """Save the row on disk in the account-save backup format; its id, or raise.
+
+    THE SAME TEXT IS KEPT ONCE. When the last kept version of this row is what is
+    on disk again (a revert here, a failed write retried, another writer putting its
+    text back), that backup is reused, so a repeating cause cannot fill the disk.
+    """
+    from local_operator.profile_scope import (
+        definition_backup_payload,
+        load_profile_backup,
+        mesh_backup_home,
+        save_profile_backup,
+    )
+
+    payload = definition_backup_payload(root, kind, local_id, authorized_by=f"mesh-mirror:{origin}")
+    # The revision covers the fields a person authors; the digest covers every field
+    # the mirror carries. Both have to match for the kept copy to be this row.
+    payload["mirrored_digest"] = held
+    home = mesh_backup_home(root)
+    prior_id = _superseded_backup_id(recorded)
+    prior = load_profile_backup(home, prior_id) if prior_id else None
+    if prior is not None and all(
+        prior.get(key) == payload[key] for key in ("id", "base_revision", "mirrored_digest")
+    ):
+        return prior_id
+    backup_id = save_profile_backup(home, payload)
+    if not backup_id or load_profile_backup(home, backup_id) is None:
+        raise OSError("the backup could not be read back")
+    return backup_id
+
+
+def _superseded_backup_id(recorded: Mapping[str, Any] | None) -> str:
+    note = recorded.get("superseded") if recorded is not None else None
+    return str(note.get("backup_id") or "") if isinstance(note, Mapping) else ""
+
+
+def _record_mirror(
+    root: Path,
+    row: Mapping[str, Any],
+    *,
+    kind: str,
+    row_id: str,
+    origin: str,
+    index: dict[str, Any],
+    replaced: bool,
+    claim: Any,
+    read_back: Callable[[], Mapping[str, Any] | None],
+) -> None:
+    """Record what was just written here, and keep the last backup revertable.
+
+    THE BACKUP'S ``saved_revision`` FOLLOWS THE MIRROR. A revert refuses a row that
+    moved since the save it undoes, and every later update from the origin moves it,
+    so without this the state command would name a backup nothing accepts.
+    """
+    name = str(row["name"])
+    rows = _index_rows_mut(index, f"{kind}s")
+    before = rows.get(name)
+    entry: dict[str, Any] = {
+        "origin": origin,
+        "id": row_id,
+        "digest": digest_of(row),
+        "name": name,
+        "at": time.time(),
+    }
+    backup_id = _superseded_backup_id(before) if replaced and isinstance(before, Mapping) else ""
+    if backup_id and isinstance(before, Mapping):
+        entry["superseded"] = before["superseded"]
+        try:
+            from local_operator.profile_scope import (
+                definition_revision_on_disk,
+                mesh_backup_home,
+                update_profile_backup,
+            )
+
+            update_profile_backup(
+                mesh_backup_home(root),
+                backup_id,
+                saved_revision=definition_revision_on_disk(root, kind, row_id),
+            )
+        except Exception:  # noqa: BLE001 — the row landed and its old text is kept
+            logger.warning(
+                "definitions: backup %s of %s %r is kept but cannot be reverted to",
+                backup_id,
+                kind,
+                name,
+                exc_info=True,
+            )
+    if mirror_authority.accepts_from(root, claim)[0]:
+        landed = read_back()
+        held = digest_of(landed) if landed is not None else ""
+        if held and held != entry["digest"]:
+            entry["held"] = held
+    rows[name] = entry
+
+
 def _apply_agent(
-    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any]
+    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any], *, claim: Any = None
 ) -> dict[str, Any]:
-    """Install or update ONE mirrored agent, holding this root's definition lock."""
-    with definition_lock(root):
-        return _apply_agent_locked(root, row, origin, index)
+    """Install or update ONE mirrored agent, holding this root's definition lock.
+
+    The cross-process WRITER lock is held too: judging a row, backing it up and
+    replacing it must see one version of it, and a session's own agent/team save
+    runs in another process, where :func:`definition_lock` does not reach.
+    """
+    with definition_lock(root), definition_writer_lock(root):
+        return _apply_agent_locked(root, row, origin, index, claim=claim)
+
+
+def _agent_row_here(registry: Any, name: str) -> tuple[Any, dict[str, Any] | None]:
+    """``(registry row, bundle row)`` this device holds under ``name``."""
+    local = registry.get_agent_by_name(name)
+    if local is None:
+        return None, None
+    try:
+        prompt = registry.get_agent_system_prompt(str(getattr(local, "id", "") or "")) or ""
+    except Exception:  # noqa: BLE001 — an unreadable prompt reads as empty
+        prompt = ""
+    return local, _agent_row_from_bundle(_agent_row_from_agent(local, prompt))
 
 
 def _apply_agent_locked(
-    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any]
+    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any], *, claim: Any = None
 ) -> dict[str, Any]:
     """``_apply_agent``'s body.
 
@@ -1873,7 +2240,7 @@ def _apply_agent_locked(
 
     name = str(row["name"])
     registry = AgentRegistry(root)
-    local = registry.get_agent_by_name(name)
+    local, current = _agent_row_here(registry, name)
     # The display label is LOCAL-ONLY and deliberately OFF the wire (see
     # AGENT_DEFINITION_FIELDS): a label is this device's display metadata, and
     # carrying it would re-shape every mirror's recorded digest so an unchanged
@@ -1883,70 +2250,23 @@ def _apply_agent_locked(
     # silently discard the operator's retitle on every apply. A brand-new mirror
     # has none, so "" derives from the name, which is correct.
     local_label = str(getattr(local, "label", "") or "") if local is not None else ""
-    current = None
     local_id = str(getattr(local, "id", "") or "") if local is not None else ""
-    if local is not None:
-        prompt = ""
-        try:
-            prompt = registry.get_agent_system_prompt(local_id) or ""
-        except Exception:  # noqa: BLE001 — an unreadable prompt reads as empty
-            prompt = ""
-        current = _agent_row_from_bundle(_agent_row_from_agent(local, prompt))
+    outcome, backup_id = _judge_local_row(
+        root,
+        row,
+        kind="agent",
+        local_id=local_id,
+        current=current,
+        origin=origin,
+        index=index,
+        claim=claim,
+    )
+    if outcome is not None:
+        return outcome
 
-    recorded = _recorded(index, "agents", name)
-    incoming = digest_of(row)
-
-    # THE IDEMPOTENCE SHORT-CIRCUIT, AND IT RE-HASHES THE ROW ON DISK. Comparing the
-    # incoming digest with what this device RECORDED is not enough: if the operator
-    # edited the mirrored row after it was installed, the recorded digest still equals
-    # the sender's (nothing has pushed since) while the row here is somebody else's
-    # work — and returning "unchanged" for that would report a sync that is not one
-    # and leave the sender believing its definition is current here. Measured in the
-    # two-relay rig: an edited mirror came back as ``unchanged`` instead of a conflict,
-    # so the conflict the policy promises was reachable only in unit tests.
-    if (
-        recorded is not None
-        and str(recorded.get("digest") or "") == incoming
-        and current is not None
-        and digest_of(current) == str(recorded.get("digest") or "")
-    ):
-        return {"outcome": "unchanged"}
-
-    if current is not None:
-        if recorded is None:
-            return _conflict(
-                "agent",
-                name,
-                "this device authored an agent by that name, so it was not overwritten",
-                {"local_id": local_id, "origin": origin},
-            )
-        if str(recorded.get("origin") or "") != origin:
-            return _conflict(
-                "agent",
-                name,
-                f"that name here is a copy of {recorded.get('origin')}'s, so "
-                f"{origin or 'the sender'}'s row was not installed",
-                {"local_id": local_id, "origin": str(recorded.get("origin") or "")},
-            )
-        if str(recorded.get("digest") or "") != digest_of(current):
-            return _conflict(
-                "agent",
-                name,
-                "the copy of that name here has local edits, so it was not overwritten",
-                {"local_id": local_id},
-            )
-        if local_id and str(recorded.get("id") or "") not in ("", local_id):
-            return _conflict(
-                "agent",
-                name,
-                "the row recorded for that name is no longer the one on disk, so nothing "
-                "was overwritten",
-                {"local_id": local_id},
-            )
-
-    # A DELETED MIRROR IS RE-INSTALLED, and the asymmetry with an edited one is
-    # deliberate. An EDIT is refused because there is local work to protect (the
-    # conflict above); a DELETION removed this device's copy of a definition whose
+    # A DELETED MIRROR IS RE-INSTALLED, with no backup, and the asymmetry with a
+    # changed one is deliberate. A CHANGED copy holds text that exists nowhere else, so
+    # it is kept first or not replaced; a DELETION removed this device's copy of a definition whose
     # owner is the sending device, so there is nothing of the operator's to lose — and
     # the sync's whole job is that the name RESOLVES here, which is what the create
     # that triggered it asked for. A cleanup on the peer therefore does not leave a
@@ -2017,8 +2337,10 @@ def _apply_agent_locked(
                 # stored fields whose values belong to a ROW's own history: a mirror
                 # must not inherit the origin's last message or its security context
                 # (that field names the hosts and tenants an agent's code may touch —
-                # see the module docstring's exclusion list).
-                security_prompt="",
+                # see the module docstring's exclusion list). A security prompt set
+                # HERE stays: it narrows what runs on this device, and neither the
+                # wire nor a revert could put it back.
+                security_prompt=str(getattr(local, "security_prompt", "") or ""),
                 last_message="",
                 last_message_datetime=datetime.now(timezone.utc),
             )
@@ -2054,14 +2376,22 @@ def _apply_agent_locked(
         )
         agent_id = str(created.id)
     registry.set_agent_system_prompt(agent_id, str(row.get("system_prompt") or ""))
-    _index_rows_mut(index, "agents")[name] = {
-        "origin": origin,
-        "id": agent_id,
-        "digest": incoming,
-        "name": name,
-        "at": time.time(),
+    _record_mirror(
+        root,
+        row,
+        kind="agent",
+        row_id=agent_id,
+        origin=origin,
+        index=index,
+        replaced=current is not None,
+        claim=claim,
+        read_back=lambda: _agent_row_here(AgentRegistry(root), name)[1],
+    )
+    return {
+        "outcome": "updated" if current is not None else "installed",
+        "extra": {"id": agent_id},
+        **({"backup_id": backup_id} if backup_id else {}),
     }
-    return {"outcome": "updated" if current is not None else "installed", "extra": {"id": agent_id}}
 
 
 def registry_has_id(registry: Any, agent_id: str) -> bool:
@@ -2105,15 +2435,23 @@ def _portable_cwd() -> str:
 
 
 def _apply_team(
-    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any]
+    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any], *, claim: Any = None
 ) -> dict[str, Any]:
-    """Install or update ONE mirrored team, holding this root's definition lock."""
-    with definition_lock(root):
-        return _apply_team_locked(root, row, origin, index)
+    """Install or update ONE mirrored team. Both locks, for :func:`_apply_agent`'s reason."""
+    with definition_lock(root), definition_writer_lock(root):
+        return _apply_team_locked(root, row, origin, index, claim=claim)
+
+
+def _team_row_here(registry: Any, name: str) -> tuple[Any, dict[str, Any] | None]:
+    """``(registry row, bundle row)`` this device holds under ``name``."""
+    local = registry.get_team_by_name(name)
+    if local is None:
+        return None, None
+    return local, _team_row_from_bundle(_team_row_from_team(local))
 
 
 def _apply_team_locked(
-    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any]
+    root: Path, row: Mapping[str, Any], origin: str, index: dict[str, Any], *, claim: Any = None
 ) -> dict[str, Any]:
     """``_apply_team``'s body.
 
@@ -2124,53 +2462,24 @@ def _apply_team_locked(
 
     name = str(row["name"])
     registry = TeamRegistry(root)
-    local = registry.get_team_by_name(name)
-    current = None
+    local, current = _team_row_here(registry, name)
     local_id = str(getattr(local, "id", "") or "") if local is not None else ""
-    if local is not None:
-        current = _team_row_from_bundle(_team_row_from_team(local))
-
-    recorded = _recorded(index, "teams", name)
-    incoming = digest_of(row)
-
-    # Re-hashes the row on disk, for the reason spelled out at the same short-circuit
-    # in ``_apply_agent``: a locally edited mirror must be REPORTED, not called
-    # unchanged.
-    if (
-        recorded is not None
-        and str(recorded.get("digest") or "") == incoming
-        and current is not None
-        and digest_of(current) == str(recorded.get("digest") or "")
-    ):
-        return {"outcome": "unchanged"}
-
-    if current is not None:
-        if recorded is None:
-            return _conflict(
-                "team",
-                name,
-                "this device authored a team by that name, so it was not overwritten",
-                {"local_id": local_id, "origin": origin},
-            )
-        if str(recorded.get("origin") or "") != origin:
-            return _conflict(
-                "team",
-                name,
-                f"that name here is a copy of {recorded.get('origin')}'s, so "
-                f"{origin or 'the sender'}'s row was not installed",
-                {"local_id": local_id, "origin": str(recorded.get("origin") or "")},
-            )
-        if str(recorded.get("digest") or "") != digest_of(current):
-            return _conflict(
-                "team",
-                name,
-                "the copy of that name here has local edits, so it was not overwritten",
-                {"local_id": local_id},
-            )
+    outcome, backup_id = _judge_local_row(
+        root,
+        row,
+        kind="team",
+        local_id=local_id,
+        current=current,
+        origin=origin,
+        index=index,
+        claim=claim,
+    )
+    if outcome is not None:
+        return outcome
 
     # See the note at the same place in ``_apply_agent``: a deleted mirror is
-    # re-installed on purpose (nothing of the operator's is lost), while an edited one
-    # is refused.
+    # re-installed on purpose (nothing of the operator's is lost), while a changed one
+    # is backed up first or not replaced.
     members = [
         TeamMember(
             role=str(item.get("role") or ""),
@@ -2219,16 +2528,21 @@ def _apply_team_locked(
             )
         else:
             team = created
-    _index_rows_mut(index, "teams")[name] = {
-        "origin": origin,
-        "id": str(team.id),
-        "digest": incoming,
-        "name": name,
-        "at": time.time(),
-    }
+    _record_mirror(
+        root,
+        row,
+        kind="team",
+        row_id=str(team.id),
+        origin=origin,
+        index=index,
+        replaced=current is not None,
+        claim=claim,
+        read_back=lambda: _team_row_here(TeamRegistry(root), name)[1],
+    )
     return {
         "outcome": "updated" if current is not None else "installed",
         "extra": {"id": str(team.id)},
+        **({"backup_id": backup_id} if backup_id else {}),
     }
 
 
@@ -2394,6 +2708,14 @@ def push_to_peer(
     remote_teams: dict[str, Any] = teams_in if isinstance(teams_in, dict) else {}
 
     bundle = local_bundle(server.root, names=names)
+    kept_back: list[str] = []
+    if names is None:
+        # NEVER OFFER A ROW BACK TO THE DEVICE IT CAME FROM. A mirror whose text moved
+        # here reads as authored (``authored_locally``), so the cadence offered it to
+        # its own author, who refused it and logged a conflict once a minute. A NAMED
+        # push still offers it: a create relies on that answer to refuse running a
+        # revision the user did not choose.
+        kept_back = _drop_rows_mirrored_from(server.root, bundle, device_id)
     missing_agents = [
         row for row in bundle["agents"] if remote_agents.get(str(row["name"])) != digest_of(row)
     ]
@@ -2414,6 +2736,12 @@ def push_to_peer(
     )
     tiers_out, tiers_report = _tiers_to_send(bundle, remote, root=server.root)
     peer_label = _peer_sentence(server, device_id)
+    kept_back_note = (
+        f" ({', '.join(kept_back)} came from that device and changed here; changes are "
+        "made there, so they were not sent)"
+        if kept_back
+        else ""
+    )
     if (
         not missing_agents
         and not missing_teams
@@ -2423,6 +2751,8 @@ def push_to_peer(
     ):
         _attach_instructions_notice(instructions_report, peer_label=peer_label)
         _attach_tiers_notice(tiers_report, peer_label=peer_label)
+        if names is None:
+            note_refusals(server.root, device_id, peer_label=peer_label, rows=())
         return {
             "ok": True,
             "code": "in_sync",
@@ -2434,7 +2764,8 @@ def push_to_peer(
                 "agent and team definitions"
                 if "conflict" in (instructions_report.get("outcome"), tiers_report.get("outcome"))
                 else "definitions"
-            ),
+            )
+            + kept_back_note,
             "device_id": device_id,
             "pushed": False,
             "agents": {str(row["name"]): digest_of(row) for row in bundle["agents"]},
@@ -2451,6 +2782,12 @@ def push_to_peer(
         "agents": missing_agents,
         "teams": missing_teams,
     }
+    remote_tiers = remote.get(SUBAGENT_TIERS_KIND)
+    remote_authority = remote_tiers.get("authority") if isinstance(remote_tiers, Mapping) else None
+    if mirror_authority.may_send_to(server.root, remote_authority)[0]:
+        # THE TIER ROW'S OWN CLAIM, for the agent and team rows (:data:`AUTHORITY_KEY`):
+        # what lets the peer replace a copy of ours that changed there.
+        outbound[AUTHORITY_KEY] = mirror_authority.claim(server.root)
     if instructions_out is not None:
         outbound[OPERATOR_INSTRUCTIONS_KIND] = instructions_out
     if routing_out is not None:
@@ -2525,6 +2862,8 @@ def push_to_peer(
             else {"outcome": "no_answer"}
         )
     _attach_tiers_notice(tiers_report, peer_label=peer_label)
+    if names is None:
+        note_refusals(server.root, device_id, peer_label=peer_label, rows=[*conflicts, *refused])
     ok = not conflicts and not refused
     # WHAT WAS SENT, named by what actually moved (QA round 1, Q-2): a push that
     # carried only the instructions used to read "sent 0 agents and 0 team
@@ -2546,16 +2885,19 @@ def push_to_peer(
         "ok": ok,
         "code": "applied" if ok else "conflict",
         "message": (
-            "sent " + " and ".join(sent)
+            "sent " + " and ".join(sent) + kept_back_note
             if ok
             else "that device would not take every definition: "
-            + _describe_rows(conflicts + refused)
+            + "; ".join(
+                row_conflict_notice(row, peer_label=peer_label) for row in conflicts + refused
+            )
         ),
         "device_id": device_id,
         "pushed": True,
         "installed": summary.get("installed") or [],
         "updated": summary.get("updated") or [],
         "unchanged": summary.get("unchanged") or [],
+        "superseded": summary.get("superseded") or [],
         "conflicts": conflicts,
         "refused": refused,
         "withheld": bundle.get("withheld") or [],
@@ -2569,6 +2911,150 @@ def push_to_peer(
         routing_sync.ROUTING_KIND: routing_report,
         SUBAGENT_TIERS_KIND: tiers_report,
     }
+
+
+def _drop_rows_mirrored_from(root: Path, bundle: dict[str, Any], device_id: str) -> list[str]:
+    """Take the rows ``device_id`` authored out of ``bundle``; their names, sorted."""
+    index = read_index(root)
+    dropped: list[str] = []
+    for kind in ("agents", "teams"):
+        rows = _index_rows(index, kind)
+        kept = []
+        for row in bundle.get(kind) or []:
+            entry = rows.get(str(row.get("name") or ""))
+            if isinstance(entry, Mapping) and str(entry.get("origin") or "") == device_id:
+                dropped.append(f"{kind[:-1]} {str(row['name'])!r}")
+            else:
+                kept.append(row)
+        bundle[kind] = kept
+    return sorted(dropped)
+
+
+def note_refusals(
+    root: Path, device_id: str, *, peer_label: str, rows: Iterable[Mapping[str, Any]]
+) -> None:
+    """Keep what ``device_id`` refuses from here, and SAY each stuck row once.
+
+    WHY: a refused row was retried for weeks with nobody told. The record is what
+    ``lop network definitions state`` lists; the log line is written when a row is
+    first refused or its reason changes, and again only after the row was accepted
+    in between. On disk, so a relay restart does not repeat it.
+
+    ``rows`` is a FULL push's answer, so a row missing from it is no longer refused.
+    """
+    now: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        kind = "team" if str(row.get("kind") or "") == "team" else "agent"
+        name = str(row.get("name") or "")
+        now[f"{kind}:{name}"] = {
+            "kind": kind,
+            "name": name,
+            "code": str(row.get("code") or ""),
+            "local_id": str(row.get("local_id") or ""),
+            "reason": str(row.get("reason") or ""),
+            "peer": peer_label,
+        }
+    try:
+        with definition_lock(root):
+            index = read_index(root)
+            peers_in = index.get(PEER_REFUSALS_KEY)
+            peers = dict(peers_in) if isinstance(peers_in, Mapping) else {}
+            before = peers.get(device_id)
+            before = before if isinstance(before, Mapping) else {}
+            fresh = []
+            for key, entry in now.items():
+                old = before.get(key)
+                if isinstance(old, Mapping) and all(
+                    old.get(part) == entry[part] for part in ("code", "reason")
+                ):
+                    now[key] = {**entry, "at": old.get("at")}
+                else:
+                    now[key] = {**entry, "at": time.time()}
+                    fresh.append(entry)
+            if now == before:
+                return
+            if now:
+                peers[device_id] = now
+            else:
+                peers.pop(device_id, None)
+            index[PEER_REFUSALS_KEY] = peers
+            write_index(root, index)
+    except OSError:
+        logger.debug("definitions: could not keep the refused rows", exc_info=True)
+        return
+    for entry in fresh:
+        logger.warning("definitions: %s", row_conflict_notice(entry, peer_label=peer_label))
+
+
+def refusal_lines(root: Path) -> list[str]:
+    """One sentence per definition of ours that a current member still refuses."""
+    peers = read_index(root).get(PEER_REFUSALS_KEY)
+    if not isinstance(peers, Mapping) or not peers:
+        return []
+    active = active_peer_ids(root)
+    return [
+        row_conflict_notice(entry, peer_label=str(entry.get("peer") or device_id))
+        for device_id, rows in sorted(peers.items())
+        if device_id in active and isinstance(rows, Mapping)
+        for _key, entry in sorted(rows.items())
+        if isinstance(entry, Mapping)
+    ]
+
+
+def active_peer_ids(root: Path) -> frozenset[str]:
+    """Every other device that is an ACTIVE member of a network this one is in."""
+    from local_operator.network import store
+
+    return frozenset(
+        member.device_id
+        for record in store.list_networks(root)
+        for member in record.active_members()
+        if member.device_id != record.self_device_id
+    )
+
+
+def rows_kept_by_an_active_origin(root: Path) -> dict[tuple[str, str], str]:
+    """``(kind, local id) -> origin device`` for rows a current member keeps up to date.
+
+    For any OTHER automatic writer on this device (the hub subscription runner): a
+    row in here already has its one writer. By id, not name, so a row deleted and
+    made again here is this device's own. An origin that left the network keeps
+    nothing up to date, so its rows are not listed.
+    """
+    index = read_index(root)
+    if not any(_index_rows(index, kind) for kind in ("agents", "teams")):
+        return {}
+    active = active_peer_ids(root)
+    return {
+        (kind[:-1], str(entry.get("id") or "")): str(entry.get("origin") or "")
+        for kind in ("agents", "teams")
+        for entry in _index_rows(index, kind).values()
+        if isinstance(entry, Mapping)
+        and str(entry.get("id") or "")
+        and str(entry.get("origin") or "") in active
+    }
+
+
+def replaced_versions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per kind and name: the version from here that a mirror update replaced.
+
+    ``{"agents": {name: {"backup_id", "at"}}, "teams": ...}``, and only where the
+    backup can still be reverted to: its file is there and carries the revision the
+    replacing write left behind.
+    """
+    from local_operator.profile_scope import load_profile_backup, mesh_backup_home
+
+    index = read_index(root)
+    out: dict[str, dict[str, dict[str, Any]]] = {"agents": {}, "teams": {}}
+    for kind, found in out.items():
+        for name, entry in _index_rows(index, kind).items():
+            backup_id = _superseded_backup_id(entry) if isinstance(entry, Mapping) else ""
+            if not backup_id:
+                continue
+            backup = load_profile_backup(mesh_backup_home(root), backup_id)
+            if backup is not None and backup.get("saved_revision"):
+                found[str(name)] = {"backup_id": backup_id, "at": entry["superseded"].get("at")}
+    return out
 
 
 def _instructions_to_send(
@@ -3059,6 +3545,9 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
     lives in :func:`push_to_peer`, which runs on the requester's own threads.
     """
 
+    #: ``device -> the last apply audited for it`` (see the audit note below).
+    audited: dict[str, str] = {}
+
     def _handle(link: Any, frame: dict[str, Any]) -> dict[str, Any]:
         phase = str(frame.get("phase") or "")
         names = frame.get("names") if isinstance(frame.get("names"), Mapping) else None
@@ -3074,6 +3563,30 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
             # AUDITED BY NAME, and never by content: an install that wrote rows on
             # this device is exactly the event an incident review asks about, and
             # the detail carries names and outcomes only.
+            #
+            # A RETRY THAT CHANGED NOTHING AND SAYS THE SAME IS NOT A SECOND EVENT: a
+            # refused row is offered again every tick, which wrote one identical
+            # record a minute for weeks. The first and every change are recorded; an
+            # apply that wrote anything always is.
+            said = canonical(
+                {
+                    key: value
+                    for key, value in summary.items()
+                    if key not in ("digests", "unchanged")
+                }
+            )
+            wrote = any(summary.get(key) for key in ("installed", "updated", "superseded")) or any(
+                (summary.get(key) or {}).get("outcome") in ("installed", "updated")
+                for key in (
+                    OPERATOR_INSTRUCTIONS_KIND,
+                    routing_sync.ROUTING_KIND,
+                    SUBAGENT_TIERS_KIND,
+                )
+            )
+            repeated = not wrote and audited.get(link.device_id) == said
+            audited[link.device_id] = said
+            if repeated:
+                return {"phase": "apply", **summary}
             try:
                 server.audit.record(
                     AuditEvent(
@@ -3088,6 +3601,10 @@ def make_handler(server: "RelayServer") -> Callable[[Any, dict[str, Any]], dict[
                             ],
                             "updated": [
                                 str(row.get("name") or "") for row in summary.get("updated") or []
+                            ],
+                            "superseded": [
+                                str(row.get("name") or "")
+                                for row in summary.get("superseded") or []
                             ],
                             "conflicts": [
                                 str(row.get("name") or "") for row in summary.get("conflicts") or []

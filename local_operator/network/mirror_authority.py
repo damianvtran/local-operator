@@ -20,6 +20,10 @@ VERIFY-ONLY data, while the private half stays on the operator's own device
   cannot sign with it itself (it is a node under that operator), and only from a
   sender claiming to sign for that anchor.
 
+The agent and team rows use the same acceptance rule for ONE decision: whether the
+sender may replace a copy of its own row that changed on the node (``definitions``,
+"THE CONFLICT POLICY").
+
 The claim travels unsigned. That is the same trust the definitions sync already
 extends: only an ``admin`` member reaches ``net_definitions`` at all, and an admin
 may install agents and teams outright. What the claim adds is DIRECTION between

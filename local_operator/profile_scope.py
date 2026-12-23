@@ -627,6 +627,91 @@ def load_profile_backup(session_dir: str | None, backup_id: str) -> dict[str, An
     return record if isinstance(record, dict) else None
 
 
+def mesh_backup_home(config_dir: Any) -> str:
+    """The directory a MESH-replaced definition's backup lives under.
+
+    A mirror update runs in the relay, which belongs to no conversation, so there
+    is no session directory to keep the prior row in. It uses the same
+    :func:`save_profile_backup` format one level up, beside the provenance index.
+    """
+    from pathlib import Path
+
+    return str(Path(config_dir) / "network")
+
+
+def find_profile_backup(
+    session_dir: str | None, config_dir: Any, backup_id: str
+) -> dict[str, Any] | None:
+    """The backup a revert names: this conversation's own, else a mesh-replaced one.
+
+    WHY THE SECOND PLACE IS SAFE TO READ: it widens only WHERE a record is found.
+    The revert still checks the row's identity and revision against the record and
+    still goes through the same consent as any account write.
+    """
+    record = load_profile_backup(session_dir, backup_id)
+    if record is None and config_dir is not None:
+        record = load_profile_backup(mesh_backup_home(config_dir), backup_id)
+    return record
+
+
+def definition_backup_payload(
+    root: Any, kind: str, target_id: str, *, authorized_by: str
+) -> dict[str, Any]:
+    """The row on disk now, in the one backup shape ``op=revert`` reads.
+
+    For writers that are not the agent/team tools themselves (an approved
+    proposal, a mirror update), so none of them invents a second format.
+    """
+    if kind == "agent":
+        from local_operator.agent_profiles import profile_from_agent
+        from local_operator.agents import AgentRegistry
+        from local_operator.hub_sync.definition import definition_revision
+
+        registry = AgentRegistry(root, migrate=False)
+        row = registry.get_agent(target_id)
+        fields = dict(registry.definition_revision_fields(target_id))
+        fields["saver"] = profile_from_agent(registry, row).saver
+        return {
+            "kind": "agent",
+            "name": str(row.name),
+            "id": target_id,
+            "scope": "global",
+            "row": row.model_dump(mode="json"),
+            "instructions": registry.get_agent_system_prompt(target_id) or "",
+            "definition_fields": fields,
+            "base_revision": definition_revision("agent", target_id, fields),
+            "authorized_by": authorized_by,
+        }
+    from local_operator.teams import TeamRegistry
+
+    team = TeamRegistry(root).get_team(target_id)
+    return {
+        "kind": "team",
+        "name": team.name,
+        "id": target_id,
+        "scope": "global",
+        "row": team.model_dump(mode="json"),
+        "base_revision": team_revision(team),
+        "authorized_by": authorized_by,
+    }
+
+
+def definition_revision_on_disk(root: Any, kind: str, target_id: str) -> str:
+    """The revision ``op=revert`` compares a backup's ``saved_revision`` with."""
+    if kind == "agent":
+        from local_operator.agent_profiles import profile_from_agent
+        from local_operator.agents import AgentRegistry
+        from local_operator.hub_sync.definition import definition_revision
+
+        registry = AgentRegistry(root, migrate=False)
+        fields = dict(registry.definition_revision_fields(target_id))
+        fields["saver"] = profile_from_agent(registry, registry.get_agent(target_id)).saver
+        return definition_revision("agent", target_id, fields)
+    from local_operator.teams import TeamRegistry
+
+    return team_revision(TeamRegistry(root).get_team(target_id))
+
+
 def team_revision(team: Any) -> str:
     """The team row's definition revision (the agent's equivalent is the
     registry's ``definition_revision_fields``).

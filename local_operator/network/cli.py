@@ -14996,6 +14996,12 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
                         f"  {conflict.get('kind') or 'row'} {conflict.get('name')!r}: "
                         f"{conflict.get('reason') or 'refused'}"
                     )
+            for row in item.get("superseded") or []:
+                if isinstance(row, dict):
+                    lines.append(
+                        f"  {row.get('kind') or 'row'} {row.get('name')!r}: a different version "
+                        f"there was replaced; it is kept there as backup {row.get('backup_id')}"
+                    )
             # The operator's custom instructions report on their own line: their
             # outcome never fails the push (a node's own instructions are a state, not
             # an error), so it would otherwise be invisible exactly when it matters.
@@ -15052,6 +15058,7 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
         }
         for kind in ("agents", "teams")
     }
+    replaced = definitions.replaced_versions(root)
     lines = []
     for kind in ("agents", "teams"):
         for name in sorted(state.get(kind) or {}):
@@ -15059,6 +15066,16 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
             lines.append(
                 f"{kind[:-1]}: {name}" + (f" (mirrored from {origin})" if origin else " (yours)")
             )
+            kept = replaced[kind].get(name)
+            if kept:
+                # A mirror follows its origin, so putting the text back here lasts until
+                # the next sync: say that, and where a lasting change is made.
+                lines.append(
+                    "  a different version here was replaced by that device's; to get it back, "
+                    f"ask a session here to run {kind[:-1]} op=revert "
+                    f"backup_id={kept['backup_id']}. That lasts until the next sync, so to keep "
+                    "it, make the change on that device"
+                )
     # The operator's custom instructions (``system_prompt.md``): whose they are, and
     # the last revision a peer offered that this device kept its own copy against.
     # Local and relay-free like the rest of ``state``, so a node answers "why is the
@@ -15137,6 +15154,8 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
                 else ""
             )
         )
+    refused_by_peers = definitions.refusal_lines(root)
+    lines.extend(f"not installed: {line}" for line in refused_by_peers)
     if not lines:
         lines = ["no agent or team definitions on this device"]
     # Routing authority (review r2, m3), after the empty-state line so a bare
@@ -15165,6 +15184,8 @@ def _cmd_definitions(args: argparse.Namespace) -> int:
             "agents": state.get("agents") or {},
             "teams": state.get("teams") or {},
             "mirrored": mirrored,
+            "replaced": replaced,
+            "refused_by_peers": refused_by_peers,
             definitions.OPERATOR_INSTRUCTIONS_KIND: instructions,
             routing_sync.ROUTING_KIND: routing,
             definitions.SUBAGENT_TIERS_KIND: tiers,

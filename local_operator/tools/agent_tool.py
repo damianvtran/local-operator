@@ -2637,12 +2637,12 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
     from local_operator.profile_scope import (
         durable_write_decision,
         durable_write_refusal,
-        load_profile_backup,
+        find_profile_backup,
     )
 
     registry = _registry(context)
     session_dir = getattr(context, "session_dir", None) if context is not None else None
-    record = load_profile_backup(session_dir, backup_id)
+    record = find_profile_backup(session_dir, getattr(registry, "config_dir", None), backup_id)
     if registry is None or record is None or record.get("kind") != "agent":
         return _error(tool_call_id, "agent", f"no agent backup {backup_id!r} in this conversation.")
     agent_id = str(record.get("id") or "")
