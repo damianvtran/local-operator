@@ -62,6 +62,9 @@ READ_BACK_S = 60.0
 MAX_NEW_COMMITS = 10_000
 MAX_COMMIT_BYTES = 1024 * 1024
 MAX_COMMITS_BYTES = 64 * 1024 * 1024
+#: Delta-chain checking and strict object checks are bounded; a slow pack is stopped with its
+#: process group well before the job deadline.
+PUSH_VERIFY_S = 120.0
 
 #: Refused whether or not the forge protects them: these usually deploy.
 ALWAYS_PROTECTED = frozenset({"main", "master", "production"})
@@ -81,7 +84,6 @@ _COMMIT = re.compile(
     + _PERSON % ((b"committer",) * 3)
     + rb"(?P<more>(?:\n[^\0\n]+)*)"
 )
-_MORE_HEADERS = frozenset({b"encoding", b"gpgsig", b"gpgsig-sha256", b"mergetag"})
 
 
 def git_push(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
@@ -213,13 +215,14 @@ def _unpack(git: OwnerGit, quarantine: Path, pack: Path | None, id_bytes: int) -
     packscan.check_pack(pack, git.job.check, id_bytes=id_bytes)
     git.run(
         "index-pack",
-        "--threads=2",
+        f"--threads={gitexec.OWNER_GIT_THREADS}",
         "--stdin",
         "--fix-thin",
         "--strict",
         f"--max-input-size={MAX_PACK_BYTES}",
         stdin=pack,
         what="reading the pushed commits (run git fetch, then push again)",
+        timeout=PUSH_VERIFY_S,
     )
     pack.unlink(missing_ok=True)
 
@@ -319,7 +322,8 @@ def _people(raw: bytes) -> dict[str, tuple[bytes, bytes]] | None:
 
     Tools differ in which of two ``author`` lines they believe, and ``index-pack --strict``
     lets a second pair through. So the order is fixed (tree, parents, author, committer) and
-    only the headers git itself adds may follow.
+    no further author/committer header may appear. Tools such as Jujutsu, GitButler and hg-git
+    add other headers after the committer; those are allowed and cannot change who git names.
     """
     head, blank, _message = raw.partition(b"\n\n")
     match = _COMMIT.fullmatch(head)
@@ -328,15 +332,10 @@ def _people(raw: bytes) -> dict[str, tuple[bytes, bytes]] | None:
     more = match["more"].split(b"\n")[1:]
     if more and more[0].startswith(b" "):
         return None  # it would continue the committer line
-    once: set[bytes] = set()
     for line in more:
-        name = line.partition(b" ")[0]
-        if not name:
-            continue  # a further line of the header before it
-        if name in once or name not in _MORE_HEADERS:
+        name = line.partition(b" ")[0].lower()
+        if name in (b"author", b"committer"):
             return None
-        if name != b"mergetag":  # one for each signed tag that was merged
-            once.add(name)
     return {
         "author": (match["author"], match["author_email"]),
         "committer": (match["committer"], match["committer_email"]),

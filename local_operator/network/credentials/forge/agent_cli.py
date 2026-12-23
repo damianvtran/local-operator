@@ -150,7 +150,26 @@ def locate(repo: str | None, device: str | None = None) -> tuple[dict[str, Any],
     ]
     where = f"{host}/{path}" if host else path
     if not found:
-        raise ForgeRefusal("wrong_org", _t(copy.reason_no_bot(where=where)))
+        said = _t(copy.reason_no_bot(where=where))
+        ignored = [
+            worker
+            for worker in node_env.ignored_workers()
+            if _covers(worker, host or str(worker.get("host")), path)
+        ]
+        if device is not None:
+            wanted = device.casefold()
+            ignored = [
+                worker
+                for worker in ignored
+                if wanted in (str(worker["device_id"]).casefold(), str(worker["device"]).casefold())
+            ]
+        if ignored:
+            # i18n: ignore — the refusal's sentence is translated; this detail stays English
+            why = " ".join(
+                f"The lend from {one['device']} is ignored: {one['reason']}." for one in ignored
+            )
+            said = f"{said} {why}"
+        raise ForgeRefusal("wrong_org", said)
     lenders = {str(worker["device_id"]): str(worker["device"]) for worker in found}
     if device is not None:
         wanted = {

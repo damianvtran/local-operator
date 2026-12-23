@@ -159,8 +159,8 @@ def test_one_device_cannot_fill_the_queues(jobs: ForgeJobs) -> None:
     job = jobs.start(WORKER, other, "verb", hold, "")["job"]
     release.set()
     Rig.until(lambda: jobs.poll(job, other)["state"] == "done")
-    # Behind at most what was running, never behind the four that wait for the same worker.
-    Rig.until(lambda: len(order) == 13)
+    # Behind at most what was running, never behind the backlog of the same device.
+    Rig.until(lambda: len(order) == 4 + jobs_mod.MAX_WAITING_PER_DEVICE + 1)
     assert order.index(other) <= 2 * jobs_mod.THREADS_PER_WORKER + 4
 
 
@@ -174,12 +174,15 @@ def test_one_device_cannot_push_out_anothers_download(jobs: ForgeJobs) -> None:
     kept = jobs.start(WORKER, other, "verb", offer, "")["job"]
     Rig.until(lambda: jobs.poll(kept, other)["state"] == "done")
     mine = []
-    for _ in range(jobs_mod.MAX_DOWNLOADS + 4):
+    for _ in range(jobs_mod.MAX_DOWNLOADS):
         mine.append(_start(jobs, offer))
         _finish(jobs, mine[-1])
+    extra = [_start(jobs, offer) for _ in range(4)]
     assert jobs.chunk_get(kept, other, 0, 9)["eof"]
-    with pytest.raises(ForgeRefusal):
-        jobs.poll(mine[0], DEVICE)
+    Rig.until(lambda: jobs.poll(extra[0], DEVICE)["state"] == "running")
+    # A slot frees for this device without touching the other device's download.
+    assert jobs.chunk_get(mine[0], DEVICE, 0, 9)["eof"]
+    Rig.until(lambda: any(jobs.poll(job, DEVICE)["state"] == "done" for job in extra))
 
 
 def test_a_job_is_visible_only_to_the_device_that_started_it(jobs: ForgeJobs) -> None:
@@ -410,10 +413,35 @@ def test_turning_access_off_also_drops_a_finished_download(jobs: ForgeJobs) -> N
 
 def test_finished_downloads_are_bounded(jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jobs_mod, "MAX_DOWNLOADS", 2)
-    made = [_serving(jobs, b"x") for _ in range(4)]
-    _finish(jobs, _start(jobs, lambda job: {}))
-    kept = [job for job in made if (jobs.jobs_dir / job).exists()]
-    assert kept == made[-2:]
+
+    def offer(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "file"
+        path.write_bytes(b"x")
+        return {"size": job.serve(path)}
+
+    made = [_start(jobs, offer) for _ in range(4)]
+    Rig.until(lambda: sum(jobs.poll(job, DEVICE)["state"] == "done" for job in made) == 2)
+    done = [job for job in made if jobs.poll(job, DEVICE)["state"] == "done"]
+    assert len(done) == 2
+    # The first two that finish hold the slots; the others wait and run after they are read.
+    assert jobs.chunk_get(done[0], DEVICE, 0, 1)["eof"] is True
+    assert jobs.chunk_get(done[1], DEVICE, 0, 1)["eof"] is True
+    for job in made:
+        Rig.until(lambda job=job: jobs.poll(job, DEVICE)["state"] == "done")
+
+
+def test_a_download_touched_recently_is_never_dropped_while_reading(
+    jobs: ForgeJobs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(jobs_mod, "MAX_DOWNLOADS", 2)
+    first = _serving(jobs, b"abcdef")
+    second = _serving(jobs, b"ghijkl")
+    assert jobs.chunk_get(first, DEVICE, 0, 1)["eof"] is False
+    # More than the cap of other finished jobs does not evict a download in flight.
+    for _ in range(jobs_mod.MAX_DOWNLOADS + 4):
+        _finish(jobs, _start(jobs, lambda job: {}))
+    assert jobs.chunk_get(first, DEVICE, 1, 10)["eof"] is True
+    assert jobs.chunk_get(second, DEVICE, 0, 10)["eof"] is True
 
 
 def test_small_answers_do_not_push_out_a_download(
@@ -428,6 +456,22 @@ def test_small_answers_do_not_push_out_a_download(
     with jobs._cond:
         jobs._sweep()
         assert len(jobs._jobs) == 4
+
+
+def test_twenty_four_downloads_from_one_device_all_finish(jobs: ForgeJobs) -> None:
+    def make(job: ForgeJob) -> dict[str, Any]:
+        path = job.dir / "pack"
+        path.write_bytes(b"x" * 64)
+        return {"size": job.serve(path)}
+
+    pending = [_start(jobs, make) for _ in range(24)]
+    while pending:
+        for job in list(pending):
+            if jobs.poll(job, DEVICE)["state"] == "done":
+                got = jobs.chunk_get(job, DEVICE, 0, 64)
+                assert got["eof"] is True and len(got["data"]) > 0
+                pending.remove(job)
+        time.sleep(0.005)
 
 
 def test_a_handler_fault_does_not_quote_the_exception(

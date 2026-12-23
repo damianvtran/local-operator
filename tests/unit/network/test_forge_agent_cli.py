@@ -411,6 +411,30 @@ def test_two_lending_devices_are_told_apart_by_name(
     assert agent_cli.main(["check", "--device", "d_1"]) == 0
 
 
+def test_check_says_when_a_lend_is_ignored(checkout, monkeypatch, capsys) -> None:
+    reason = node_env.lend_ignored(checkout / "node", "net", "d_9")
+    assert "not active" in reason
+    monkeypatch.setattr(node_env, "known_workers", lambda *a, **k: [])
+    monkeypatch.setattr(
+        node_env,
+        "ignored_workers",
+        lambda *a, **k: [
+            {
+                "key": "forge:acme@d_9",
+                "host": "gitlab.example",
+                "owner": "acme",
+                "device": "studio",
+                "device_id": "d_9",
+                "reason": reason,
+            }
+        ],
+    )
+    assert agent_cli.main(["check"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("[wrong_org] ") and "studio" in err and reason in err
+    assert "Nothing was sent." in err
+
+
 def test_push_hands_the_chosen_device_to_the_helper(checkout, monkeypatch) -> None:
     other = {**VIEW, "key": "forge:other", "device": "laptop", "device_id": "d_2"}
     monkeypatch.setattr(node_env, "known_workers", lambda *a, **k: [dict(VIEW), other])

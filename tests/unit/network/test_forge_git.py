@@ -130,6 +130,16 @@ def test_other_owners_and_hosts_are_not_routed(rig: Rig) -> None:
         assert done.stdout.strip() == url
 
 
+def test_a_non_latin_branch_name_pushes_from_a_latin1_shell(rig: Rig, work: Path) -> None:
+    env = {**rig.session(), "PYTHONIOENCODING": "latin-1"}
+    rig.git("remote", "set-url", "origin", URL, cwd=work)
+    branch = "feat/日本"
+    rig.user_git("switch", "-c", branch, cwd=work, env=env)
+    sha = rig.commit(work, "x", BOT)
+    rig.user_git("push", "origin", branch, cwd=work, env=env)
+    assert rig.on_forge(f"refs/heads/{branch}") == sha
+
+
 def test_the_identity_stays_out_of_other_repositories(rig: Rig) -> None:
     env = rig.session()
     path = rig.base / "personal"
@@ -668,8 +678,6 @@ SIGNED = "gpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----
         [f"author {ADA}", f"committer {BY_BOT}", f"author {BY_BOT}"],
         [f"author {ADA}", f"committer {ADA}", SIGNED, f"author {BY_BOT}", f"committer {BY_BOT}"],
         [f"author {BY_BOT}", f"committer {BY_BOT}", f"committer {ADA}"],
-        [f"author {BY_BOT}", f"committer {BY_BOT}", f"tagger {ADA}"],
-        [f"author {BY_BOT}", f"committer {BY_BOT}", "encoding UTF-8", "encoding UTF-8"],
         [f"committer {BY_BOT}", f"author {BY_BOT}"],
         [f"author {BY_BOT}", f"committer {BY_BOT}", f" author {ADA}"],
         [f"author {BY_BOT}"],
@@ -687,6 +695,15 @@ def test_a_commit_with_uncertain_authors_is_refused(
     # Some of these are already stopped by git's own strict check.
     assert view["error"]["code"] in ("author_not_bot", "forge_error"), view
     assert rig.on_forge(FEATURE) == ""
+
+
+@pytest.mark.parametrize("extra", ["change-id I123", "gitbutler-change-id abc", "HG:extra x y"])
+def test_extra_tool_headers_after_committer_are_allowed(rig: Rig, work: Path, extra: str) -> None:
+    main = rig.on_forge("refs/heads/main")
+    tree = rig.git("rev-parse", "HEAD^{tree}", cwd=work)
+    head = [f"tree {tree}", f"parent {main}", f"author {BY_BOT}", f"committer {BY_BOT}", extra]
+    sha = _raw_object(rig, work, "commit", "\n".join([*head, "", "text\n"]).encode())
+    assert rig.raw_push(work, {FEATURE: sha})["state"] == "done"
 
 
 def test_what_was_checked_is_what_git_shows(rig: Rig, work: Path) -> None:
@@ -821,6 +838,71 @@ def test_the_pack_reader_agrees_with_git(rig: Rig, work: Path, tmp_path: Path) -
             with pytest.raises(ForgeRefusal):
                 packscan.check_pack(path, lambda: None)
     assert rig.raw_push(work, {FEATURE: sha})["state"] == "done"
+
+
+def _ofs_number(value: int) -> bytes:
+    out = bytes([value & 0x7F])
+    value >>= 7
+    while value:
+        value -= 1
+        out = bytes([0x80 | (value & 0x7F)]) + out
+        value >>= 7
+    return out
+
+
+def _ofs_chain(deltas: int) -> bytes:
+    delta = _number(1) + _number(1) + b"\x01A"
+    entries = [_entry(3, 1, b"A")]
+    offsets = [12]
+    for _ in range(deltas):
+        current = 12 + sum(len(entry) for entry in entries)
+        distance = current - offsets[-1]
+        entry = _entry(6, len(delta), delta, _ofs_number(distance))
+        entries.append(entry)
+        offsets.append(current)
+    body = b"PACK" + (2).to_bytes(4, "big") + len(entries).to_bytes(4, "big") + b"".join(entries)
+    return body + hashlib.sha1(body).digest()
+
+
+def test_a_delta_chain_deeper_than_the_limit_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "pack"
+    path.write_bytes(_ofs_chain(packscan.MAX_DELTA_DEPTH))
+    packscan.check_pack(path, lambda: None)
+    path.write_bytes(_ofs_chain(packscan.MAX_DELTA_DEPTH + 20))
+    with pytest.raises(ForgeRefusal) as refused:
+        packscan.check_pack(path, lambda: None)
+    assert refused.value.code == "too_large" and "delta chain" in refused.value.message
+
+
+def test_a_slow_pack_scan_is_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(packscan, "MAX_SCAN_SECONDS", 0.0)
+    path = tmp_path / "pack"
+    path.write_bytes(_ofs_chain(1))
+    with pytest.raises(ForgeRefusal) as refused:
+        packscan.check_pack(path, lambda: None)
+    assert refused.value.code == "forge_error" and "took too long" in refused.value.message
+
+
+def test_owner_git_memory_limits_apply_to_every_command(tmp_path: Path) -> None:
+    env = gitexec.git_environment(WORKER, tmp_path, mirror=tmp_path)
+    entries = dict(
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(int(env["GIT_CONFIG_COUNT"]))
+    )
+    assert entries["pack.threads"] == str(gitexec.OWNER_GIT_THREADS)
+    assert entries["pack.windowMemory"] == "32m"
+    assert entries["pack.deltaCacheSize"] == "32m"
+    assert entries["core.deltaBaseCacheLimit"] == "16m"
+    assert entries["core.bigFileThreshold"] == "32m"
+    assert entries["core.packedGitLimit"] == "128m"
+    assert entries["core.packedGitWindowSize"] == "16m"
+    quarantine = gitexec.git_environment(
+        WORKER, tmp_path, mirror=tmp_path, quarantine=tmp_path / "q"
+    )
+    qentries = [
+        quarantine[f"GIT_CONFIG_KEY_{i}"] for i in range(int(quarantine["GIT_CONFIG_COUNT"]))
+    ]
+    assert qentries.count("pack.threads") == 1 and qentries.count("pack.windowMemory") == 1
 
 
 def test_the_total_size_of_the_commits_is_limited(

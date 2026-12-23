@@ -3033,6 +3033,16 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                     github_source = github_mod.resolve_source(_config_dir())
                 row["source"] = github_source
                 row["label"] = github_mod.source_label(github_source)
+            if not row["owned_here"] and key.startswith("forge:"):
+                from local_operator.network.credentials.forge import node_env
+                from local_operator.network.credentials.types import is_forge_key
+
+                if is_forge_key(key):
+                    reason = node_env.lend_ignored(
+                        _config_dir(), document.network_id, entry.owner_device
+                    )
+                    if reason:
+                        row["lend_ignored"] = reason
             if not row["owned_here"]:
                 holder = entry.is_holder(self_device)
                 if holder:
@@ -3092,6 +3102,8 @@ def _cmd_credentials(args: argparse.Namespace) -> int:
                 lines.append(
                     f"  {row['credential_name']:<14} {shown_kind:<{kind_width}} owner: {owner}{who}"
                 )
+                if row.get("lend_ignored"):
+                    lines.append(f"      ignored: {row['lend_ignored']}")
                 if row.get("source") == github_mod.SOURCE_GH:
                     # The same caution the ``shareable`` row and ``ready`` give, on
                     # the lend itself: borrowers of this row get the full account.

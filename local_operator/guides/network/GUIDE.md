@@ -1280,7 +1280,9 @@ the credential:
    commands: `lop network approvals approve <id>`, which a person answers with the operator
    key, and the same `share` with `--approval <id>`, which then turns the bot on.
 
-The other device uses the bot only if the lending device may prompt sessions there.
+The other device uses the bot only if the lending device may prompt sessions there;
+`lop network credentials` shows a lend from another device as ignored and why when that right
+is missing.
 
 **Where git goes.** On the borrowing device, git reaches a covered owner only through the
 bot, also while the lending device is offline. Write addresses as `https://HOST/OWNER/REPO` or
@@ -1324,6 +1326,9 @@ earlier write, so nothing is posted twice.
 | `not_ours` | The request was not opened by the bot. | Comment on it instead; only its author changes it. |
 | `too_large` | The text, push or answer is over a limit, which the message names. | Send less at once. |
 | `forge_error` | The forge or the owner device failed, or two devices lend a bot for the repository; the message says which. | Follow the message, then run the same command again. |
+
+A push may add at most 128 MiB per file or object, 16 GiB expanded in one pack, and 1,000,000
+objects. A push with a delta chain deeper than 100 objects is refused.
 
 ## What a remote node can and cannot inherit
 

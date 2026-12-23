@@ -425,6 +425,53 @@ def known_workers(
     return list(views.values()) if every else _settle_routes(root, views, on)
 
 
+def ignored_workers(root: Path | None = None) -> list[dict[str, Any]]:
+    """Lent workers this device ignores, each with :func:`lend_ignored`'s reason.
+
+    ``forge-agent check`` names one when nothing else covers a repository, so a missing
+    right is shown as such instead of as a missing bot.
+    """
+    from local_operator.network import identity
+    from local_operator.network.credentials.placement import (
+        PlacementDocument,
+        has_any_placement,
+    )
+
+    root = _root(root)
+    if not has_any_placement(root):
+        return []
+    me = identity.load(root)
+    placement = PlacementDocument.resolve(root, self_device=me.device_id) if me else None
+    if me is None or placement is None:
+        return []
+    found: list[dict[str, Any]] = []
+    for key, entry in sorted(placement.entries.items()):
+        own, device = split_lent_forge_key(key)
+        if not (entry.lent and _NAME.fullmatch(forge_name_from_key(own))):
+            continue
+        reason = lend_ignored(root, placement.network_id, device)
+        if not reason:
+            continue
+        view = _read_view(root, key) or {}
+        host, owner = str(view.get("host") or ""), str(view.get("owner") or "")
+        if not host or not owner:
+            host, _, owner = entry.identity_label.partition("/")
+        if not host or not owner:
+            continue
+        name = _printable(entry.owner_device_name) or entry.owner_device
+        found.append(
+            {
+                "key": key,
+                "host": host,
+                "owner": owner,
+                "device_id": entry.owner_device,
+                "device": name,
+                "reason": reason,
+            }
+        )
+    return found
+
+
 def _view_of_row(root: Path, key: str, label: str) -> dict[str, Any] | None:
     """A first view from the placement row, whose label is ``host/owner``. Kept on disk, so
     that the route stays when the switch goes off before anybody could be asked."""
@@ -648,9 +695,12 @@ def _prefixes(view: Mapping[str, Any]) -> Iterator[str]:
     name, _, port = host.partition(":")
     for owner in _spellings(view):
         yield f"https://{host}/{owner}/"
+        yield f"https://{host}//{owner}/"
         if not port:
             yield f"https://{host}:443/{owner}/"
             yield f"http://{host}/{owner}/"
+            yield f"http://{host}:80/{owner}/"
+            yield f"http://{host}//{owner}/"
         for user in ("git@", ""):
             yield f"{user}{name}:{owner}/"
             yield f"{user}{name}:/{owner}/"
@@ -693,6 +743,30 @@ def _quoted(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def lend_ignored(root: Path | None, network_id: str, device: str) -> str:
+    """Why a lending device's worker is ignored here, or ``""`` when it may lend.
+
+    A device without ``prompt`` on this device's own membership record is ignored, so the
+    worker is not routed. This is shown to a person in listings instead of failing silently.
+    """
+    if may_lend(root, network_id, device):
+        return ""
+    from local_operator.network.credentials.sync import _network_record
+
+    record = _network_record(root, network_id)
+    if record is None or getattr(record, "trust", "") != "active":
+        return "this network is not active here, so the lend is ignored"
+    member = record.member(device) if device else None
+    if member is None or not member.active:
+        return "the lending device is not a member of this network here, so the lend is ignored"
+    if not member.has("prompt"):
+        return (
+            "the lending device has no prompt right on this device, so its git settings are "
+            "ignored and git would use this device's own login"
+        )
+    return "the lending device is not allowed to lend a bot to this device here"
+
+
 def _launchers(root: Path) -> Path:
     """The folder with the commands a session gets, and nothing else (it goes first on PATH)."""
     from local_operator.interpreter import python_argv
@@ -711,6 +785,7 @@ def _launchers(root: Path) -> Path:
             "#!/bin/sh\n"
             f"LOCAL_OPERATOR_CONFIG_DIR={shlex.quote(str(root))}\n"
             "export LOCAL_OPERATOR_CONFIG_DIR\n"
+            "PYTHONUTF8=1\nexport PYTHONUTF8\n"
             f'exec {shlex.join(python_argv("-m", name))} "$@"\n',
             mode=0o700,
         )

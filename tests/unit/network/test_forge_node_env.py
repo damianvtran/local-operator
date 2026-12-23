@@ -742,6 +742,8 @@ def test_a_device_without_rights_here_cannot_route_git(mesh: Any, third: Any) ->
     placement = placement_mod.PlacementDocument.load(mesh.network_id, mesh.b.root)
     assert placement.is_holder(_lent(third), mesh.borrower)
     assert _goes_to(mesh, other) == ""
+    assert "prompt" in node_env.lend_ignored(mesh.b.root, mesh.network_id, third.owner)
+    assert node_env.lend_ignored(mesh.b.root, mesh.network_id, mesh.owner) == ""
     env = _session(mesh)
     assert "GIT_CONFIG_COUNT" not in env and not node_env.node_dir(mesh.b.root).exists()
     with pytest.raises(ForgeRefusal) as refused:
@@ -760,6 +762,18 @@ def test_a_device_without_rights_here_cannot_route_git(mesh: Any, third: Any) ->
     # And it ends with that right, for a device that was in use too.
     _may_prompt(mesh, third.owner, False)
     assert _goes_to(mesh, other) == ""
+
+
+def test_ignored_workers_names_the_lend_and_its_reason(mesh: Any, third: Any) -> None:
+    _configure(third.a.root, {"acme": {**ACME, "host": "github.example", "owner": "localorg"}})
+    _share(third)
+    found = {one["key"]: one for one in node_env.ignored_workers(mesh.b.root)}
+    key = _lent(third)
+    assert key in found
+    assert found[key]["host"] == "github.example" and found[key]["owner"] == "localorg"
+    reason = node_env.lend_ignored(mesh.b.root, mesh.network_id, third.owner)
+    assert found[key]["reason"] == reason and "prompt" in reason
+    assert found[key]["device"] == "studio" or found[key]["device"]
 
 
 @pytest.mark.parametrize("owner", ["acme", "ACME", "acme/widget"])
@@ -811,6 +825,16 @@ def test_a_worker_configured_here_is_not_replaced_by_a_lent_one(mesh: Any) -> No
 def test_the_owner_device_keeps_its_own_tools(mesh: Any) -> None:
     _share(mesh)
     assert node_env.known_workers(mesh.a.root) == []
+
+
+def test_http_default_port_and_double_slash_routes_are_present(mesh: Any) -> None:
+    _share(mesh)
+    env = _session(mesh)
+    config = _config(env)
+    values = [value for key, value in config if key.endswith(".insteadOf")]
+    assert "http://gitlab.example:80/acme/" in values
+    assert "https://gitlab.example//acme/" in values
+    assert "http://gitlab.example//acme/" in values
 
 
 @pytest.mark.asyncio
