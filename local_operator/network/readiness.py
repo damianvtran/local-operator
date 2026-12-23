@@ -446,6 +446,50 @@ def operator_fact() -> dict[str, Any]:
     }
 
 
+def probe_signer(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
+    """:func:`_can_sign_here`'s answer, RAISING when the question could not be answered.
+
+    "No" and "could not look" are the same to a caller about to sign, and opposite to one
+    deciding whether this host is the operator's or a node (``mirror_authority``): a
+    locked keychain or a missing key agent must not turn the operator's own device into a
+    node. ``False`` here means the backend itself said this host has no such key.
+    """
+    from local_operator.operator.keychain import SECURE_ENCLAVE, choose_backend
+    from local_operator.operator.trust import load_anchor
+    from local_operator.paths import config_dir
+
+    loaded = load_anchor()
+    anchor = loaded.anchor if loaded.usable else None
+    backend_name = anchor.backend if anchor else "auto"
+    if expected_key_id is None and anchor is not None:
+        expected_key_id = str(anchor.key_id or "")
+    if backend_name == SECURE_ENCLAVE and sys.platform != "darwin":
+        # A key in a Mac's Secure Enclave cannot be on this host, and asking for it here
+        # fails like a broken install. That is an answer, not an unknown: without this
+        # every Linux node under a Mac's anchor would stop following it.
+        return False
+    backend: Any = choose_backend(backend_name, config_root=config_root or config_dir())
+    signer: Any = backend.load()
+    if signer is None:
+        key_file = getattr(backend, "path", None)
+        if key_file is not None and os.path.lexists(key_file):
+            # The file backend also answers ``None`` for a key it may not read.
+            raise PermissionError("the operator key file is there but could not be read")
+        return False
+    try:
+        held = str(getattr(getattr(signer, "handle", None), "key_id", "") or "")
+    finally:
+        try:
+            signer.close()
+        except Exception:  # noqa: BLE001 — closing a probe is best-effort
+            pass
+    if expected_key_id is None:
+        return True
+    # An empty expectation (an anchor without a key id) matches nothing: fail
+    # closed rather than let any key stand in for an unnamed one.
+    return bool(expected_key_id) and held == expected_key_id
+
+
 def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | None = None) -> bool:
     """Whether THIS host holds the ANCHOR's private half, probed without prompting.
 
@@ -466,30 +510,7 @@ def _can_sign_here(expected_key_id: str | None = None, *, config_root: Path | No
     any loadable key answers (the pre-anchor "has a key at all" reading).
     """
     try:
-        from local_operator.operator.keychain import choose_backend
-        from local_operator.operator.trust import load_anchor
-        from local_operator.paths import config_dir
-
-        loaded = load_anchor()
-        anchor = loaded.anchor if loaded.usable else None
-        backend_name = anchor.backend if anchor else "auto"
-        if expected_key_id is None and anchor is not None:
-            expected_key_id = str(anchor.key_id or "")
-        signer: Any = choose_backend(backend_name, config_root=config_root or config_dir()).load()
-        if signer is None:
-            return False
-        try:
-            held = str(getattr(getattr(signer, "handle", None), "key_id", "") or "")
-        finally:
-            try:
-                signer.close()
-            except Exception:  # noqa: BLE001 — closing a probe is best-effort
-                pass
-        if expected_key_id is None:
-            return True
-        # An empty expectation (an anchor without a key id) matches nothing: fail
-        # closed rather than let any key stand in for an unnamed one.
-        return bool(expected_key_id) and held == expected_key_id
+        return probe_signer(expected_key_id, config_root=config_root)
     except Exception:  # noqa: BLE001 — see above: "cannot sign", not a crash
         return False
 

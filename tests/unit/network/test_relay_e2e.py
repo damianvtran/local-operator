@@ -2366,6 +2366,8 @@ def _edit_fields(**overrides: Any) -> AgentEditFields:
 def _dialable_devices(
     devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    role: str = "drive",
 ) -> types.NetworkRecord:
     """A paired pair whose records let EITHER side dial the other.
 
@@ -2381,6 +2383,7 @@ def _dialable_devices(
     record, _host_a, _port_a = _pair(
         devices,
         monkeypatch,
+        role=role,
         settings=relay.NetworkSettings(port=port_b, listen_address="127.0.0.1"),
     )
     return record
@@ -2549,6 +2552,238 @@ def test_the_cadence_mirrors_the_heads_failover_chain_onto_a_real_peer(
 # ---------------------------------------------------------------------------
 # The incident plane: what the PEERS did, on a real pair
 # ---------------------------------------------------------------------------
+
+
+def test_a_changed_mirror_follows_the_head_again_over_two_real_relays(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reported failure end to end: a team copied to a node changed there (by the
+    node's hub subscription, or by hand), and from then on every update and every
+    ``sessions spawn peer=<node> team=<team>`` was refused.
+
+    Real relays, the real cadence, the real create and the tool's own revert. A is the
+    operator's device and B the node.
+    """
+    import asyncio
+
+    from local_operator.harness.types import ToolContext
+    from local_operator.network import definitions, mirror_authority
+    from local_operator.teams import TeamEditFields, TeamRegistry
+    from local_operator.tools.team_tool import _op_revert
+
+    server_a, server_b, _host, _port = devices
+    # Both sides admin, as an operator pairs their own machines: the node pushes too.
+    _dialable_devices(devices, monkeypatch, role="admin")
+    monkeypatch.setattr(
+        mirror_authority,
+        "_resolve",
+        lambda root: mirror_authority.Authority(key_id="k_op", signs=root == server_a.root),
+    )
+    mirror_authority.reset_cache()
+
+    def write(server: relay.RelayServer, text: str) -> None:
+        teams = TeamRegistry(server.root)
+        row = teams.get_team_by_name("writers")
+        if row is None:
+            teams.create_team(TeamEditFields(name="writers", manager="manager", instructions=text))
+        else:
+            teams.update_team(row.id, TeamEditFields(instructions=text))
+
+    def node_text() -> str:
+        row = TeamRegistry(server_b.root).get_team_by_name("writers")
+        assert row is not None
+        return str(row.instructions)
+
+    def tick(server: relay.RelayServer) -> str:
+        [(_device, outcome)] = definitions.DefinitionsSyncer(server).tick()
+        return outcome
+
+    def conflicts_logged(server: relay.RelayServer) -> int:
+        return sum(
+            1
+            for row in server.audit.tail(500)
+            if row.get("event") == "definitions_applied" and row["detail"].get("conflicts")
+        )
+
+    fresh_a = _fresh_relay(server_a)
+    write(server_a, "one")
+    assert tick(fresh_a) == "applied" and node_text() == "one"
+
+    write(server_b, "changed on the node")
+    write(server_a, "two")
+    # The node offers its copy back to nobody: the head logs no conflict for it.
+    assert tick(_fresh_relay(server_b)) == "in_sync"
+    # Spawn/engage belong to other cells; the create itself is real on both ends.
+    monkeypatch.setattr(server_b, "_warm_after_create", lambda *a, **k: None)
+    monkeypatch.setattr(server_b, "_engage_locally", lambda *a, **k: "")
+    created = fresh_a._ctl_peer_create({"peer": "device-b", "team": "writers"})  # noqa: SLF001
+    assert created["session_id"] and created["team"]["name"] == "writers", created
+    assert node_text() == "two"
+
+    [backup] = (server_b.root / "network" / "profile-backups").glob("*.json")
+
+    async def grant(_intent: Any) -> str:
+        return "owner-prompt:test"
+
+    reverted = asyncio.run(
+        _op_revert(
+            ToolContext(
+                team_registry=TeamRegistry(server_b.root),
+                session_dir=str(server_b.root / "sessions" / created["session_id"]),
+                authorize_durable_write=grant,
+            ),
+            "call-r",
+            backup.stem,
+        )
+    )
+    assert not reverted.is_error, reverted.content
+    assert node_text() == "changed on the node"
+
+    # A revert on the node lasts until the next sync, and costs no second backup.
+    write(server_a, "three")
+    assert tick(_fresh_relay(server_a)) == "applied" and node_text() == "three"
+    assert len(list(backup.parent.glob("*.json"))) == 1
+    assert conflicts_logged(server_a) == conflicts_logged(server_b) == 0
+
+
+def test_a_stuck_team_is_told_once_and_the_named_fix_lets_the_create_run(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team made on both devices, then one deleted and made again on the operator's.
+
+    Every tick runs on a RESTARTED relay, so "once" is the record on disk and not a
+    variable in memory. The create goes through the real verb on both ends.
+    """
+    from local_operator.network import definitions, mirror_authority
+    from local_operator.notifications.store import NotificationStore
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    server_a, server_b, _host, _port = devices
+    _dialable_devices(devices, monkeypatch, role="admin")
+    monkeypatch.setattr(
+        mirror_authority,
+        "_resolve",
+        lambda root: mirror_authority.Authority(key_id="k_op", signs=root == server_a.root),
+    )
+    mirror_authority.reset_cache()
+    monkeypatch.setattr(server_b, "_warm_after_create", lambda *a, **k: None)
+    monkeypatch.setattr(server_b, "_engage_locally", lambda *a, **k: "")
+
+    def make(server: relay.RelayServer, text: str) -> None:
+        TeamRegistry(server.root).create_team(
+            TeamEditFields(name="writers", manager="manager", instructions=text)
+        )
+
+    def delete(server: relay.RelayServer) -> None:
+        teams = TeamRegistry(server.root)
+        row = teams.get_team_by_name("writers")
+        assert row is not None
+        teams.delete_team(row.id)
+
+    def tick() -> str:
+        [(_device, outcome)] = definitions.DefinitionsSyncer(_fresh_relay(server_a)).tick()
+        return outcome
+
+    def inbox(server: relay.RelayServer) -> list[dict[str, Any]]:
+        return NotificationStore(server.root).list_items(state="all")[0]
+
+    def create() -> dict[str, Any]:
+        return _fresh_relay(server_a)._ctl_peer_create(  # noqa: SLF001
+            {"peer": "device-b", "team": "writers"}
+        )
+
+    make(server_a, "the operator's")
+    make(server_b, "the node's own")
+    assert [tick() for _ in range(3)] == ["conflict"] * 3
+    [item] = inbox(server_a)
+    assert item["title"] == "device-b can't use your latest team writers"
+    assert "`lop teams delete --name writers` on `device-b`" in item["body_md"]
+    assert inbox(server_b) == []
+    with pytest.raises(types.MeshRefusal, match="lop teams delete --name writers"):
+        create()
+
+    delete(server_b)
+    assert tick() == "applied" and inbox(server_a) == []
+    assert create()["session_id"]
+
+    # Made again here: the node keeps the id it has, and still runs the new text.
+    delete(server_a)
+    make(server_a, "the operator's, made again")
+    assert tick() == "applied"
+    assert create()["session_id"]
+    row = TeamRegistry(server_b.root).get_team_by_name("writers")
+    assert row is not None and row.instructions == "the operator's, made again"
+    assert inbox(server_a) == []
+
+
+@pytest.mark.parametrize("how", ["edited", "made-again"])
+def test_the_same_text_over_a_link_leaves_a_local_team_to_this_device(
+    devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    """The sender already holds this team's exact text: it sends that, then new text."""
+    from local_operator.network import definitions, mirror_authority
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    server_a, server_b, _host, _port = devices
+    _dialable_devices(devices, monkeypatch, role="admin")
+    monkeypatch.setattr(
+        mirror_authority,
+        "_resolve",
+        lambda root: mirror_authority.Authority(key_id="k_op", signs=root == server_a.root),
+    )
+    mirror_authority.reset_cache()
+    dialer = _fresh_relay(server_a)
+    link, reason = dialer._ensure_link_with_reason(  # noqa: SLF001 — the production dial path
+        server_b.identity.device_id
+    )
+    assert link is not None, reason
+
+    def send(row: dict[str, Any]) -> dict[str, Any]:
+        reply = link.request(
+            {
+                "op": "net_definitions",
+                "req": dialer._next_relay_req(),  # noqa: SLF001
+                "locality": "remote",
+                "phase": "apply",
+                "bundle": {
+                    "kind": definitions.BUNDLE_KIND,
+                    "version": definitions.BUNDLE_VERSION,
+                    "teams": [row],
+                },
+            },
+            timeout=30.0,
+        )
+        assert isinstance(reply, dict) and reply.get("op") != "error", reply
+        return reply["detail"]
+
+    def held() -> dict[str, Any]:
+        [row] = definitions._read_teams(server_b.root)  # noqa: SLF001
+        return row
+
+    try:
+        TeamRegistry(server_a.root).create_team(
+            TeamEditFields(name="writers", manager="manager", instructions="one")
+        )
+        [first] = definitions._read_teams(server_a.root)  # noqa: SLF001
+        assert len(send(first)["installed"]) == 1
+        teams = TeamRegistry(server_b.root)
+        here = TeamEditFields(name="writers", manager="manager", instructions="written here")
+        if how == "edited":
+            teams.update_team(held()["id"], here)
+        else:
+            teams.delete_team(held()["id"])
+            teams.create_team(here)
+
+        assert len(send(held())["unchanged"]) == 1
+        answer = send({**held(), "instructions": "newer"})
+        assert answer["updated"] == [] and len(answer["conflicts"]) == 1, answer
+        assert held()["instructions"] == "written here"
+    finally:
+        link.close("test done")
 
 
 def _live_link(
