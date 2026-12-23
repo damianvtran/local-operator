@@ -3588,7 +3588,8 @@ def _queue_as_job(
     place = f"number {queued.place[0]} of {queued.place[1]} in line, " if queued.place else ""
     # Said once, here: the poll lines and the job's own output do not repeat it.
     hint = (
-        "\nWith `-n 0` on its pytest this command needs no slot: cancel this and run that."
+        "\nWith `-n 0` on its pytest this command needs no slot: cancel this and run that, "
+        "unless it needs the workers."
         if heavy_lease.serial_pytest_skips_queue(
             params.command, params.memory_mb, _safe_cwd(context)
         )

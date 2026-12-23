@@ -1327,7 +1327,13 @@ def _classify_pm(
     if (pkg_dir, script) in seen:
         body = None  # a script that (indirectly) calls itself: judge it by name
     if body is not None:
-        verdict = _classify_command(body, pkg_dir, depth + 1, seen | {(pkg_dir, script)})
+        # A flag added to `pnpm py` does not change the pytest its body names (the
+        # name still decides the slot), so no `-n 0` is assumed in there.
+        token = _ASSUME_SERIAL_PYTEST.set(False)
+        try:
+            verdict = _classify_command(body, pkg_dir, depth + 1, seen | {(pkg_dir, script)})
+        finally:
+            _ASSUME_SERIAL_PYTEST.reset(token)
         reason, lived = _unpack(verdict)
         if lived:
             return _HEAVY_LONG_LIVED + f"{program} {script}" if reason else _LONG_LIVED
@@ -1648,7 +1654,8 @@ def _heavy_workers(value: str | None) -> bool:
         return True
 
 
-#: Set only inside :func:`serial_pytest_skips_queue`: read every pytest as ``-n 0``.
+#: Set only inside :func:`serial_pytest_skips_queue`: read every pytest
+#: the line itself spells as ``-n 0``.
 _ASSUME_SERIAL_PYTEST: ContextVar[bool] = ContextVar("assume_serial_pytest", default=False)
 
 

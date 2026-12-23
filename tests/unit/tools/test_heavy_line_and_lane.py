@@ -625,6 +625,8 @@ def test_a_small_cap_is_suggested_only_where_the_lane_would_take_it(
         ("pytest -n 4 tests/test_a.py && pnpm build", None, "", False),  # the build
         ("pytest -n 4 tests/test_a.py", 2048, "", False),  # the declared memory
         ("pnpm build", None, "", False),  # no pytest at all
+        # `pnpm py -n 0` still queues: the script's name takes the slot.
+        ("pnpm py", None, "", False),
     ],
 )
 def test_serial_pytest_is_suggested_once_and_only_when_it_needs_no_slot(
@@ -636,6 +638,7 @@ def test_serial_pytest_is_suggested_once_and_only_when_it_needs_no_slot(
     offered: bool,
 ) -> None:
     (tmp_path / "pytest.ini").write_text(f"[pytest]\naddopts = {addopts}\n")
+    (tmp_path / "package.json").write_text('{"scripts": {"py": "pytest -n 4 tests/test_a.py"}}')
 
     async def run() -> tuple[str, str]:
         jobs = AsyncJobManager()
@@ -654,7 +657,7 @@ def test_serial_pytest_is_suggested_once_and_only_when_it_needs_no_slot(
 
     text, tail = asyncio.run(run())
     assert "QUEUED, not started yet" in text
-    assert text.count("With `-n 0`") == int(offered)
+    assert text.count("With `-n 0`") == text.count("unless it needs the workers") == int(offered)
     assert "-n 0" not in tail
     if offered:
         assert "pass memory_mb=" not in text  # one suggestion, the better one
