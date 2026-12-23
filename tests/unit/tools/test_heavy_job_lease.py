@@ -921,6 +921,111 @@ def test_only_a_glued_ampersand_joins_a_redirection() -> None:
     assert heavy_lease._segments("echo '&>f' x") == [["echo", "&>f", "x"]]
 
 
+_NOTE = "All green:\n\ngo test ./...\npytest tests/unit -n 8\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"cat > notes.md <<'EOF'\n{_NOTE}EOF\nwc -l notes.md",
+        f"gh pr comment 1 --body-file - <<'MD'\n{_NOTE}MD",
+        f'cd /r && python3 - <<"PY"\n{_NOTE}PY',
+        f"cat <<-\\EOF > a.md\n{_NOTE}\tEOF",
+        f"cat > a.md <<A; cat > b.md <<'B'\n{_NOTE}A\n{_NOTE}B",
+    ],
+)
+def test_a_heredoc_that_is_only_data_is_not_a_build(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"bash <<'EOF'\n{_NOTE}EOF",
+        f"cat <<'EOF' | sh\n{_NOTE}EOF",
+        f"cat > r.sh <<'EOF'\n{_NOTE}EOF\ngtimeout 60 bash r.sh",
+        f"cat > r <<'EOF'\n{_NOTE}EOF\nchmod +x r; ./r",
+        f"cat > r <<'EOF'\n{_NOTE}EOF\n\"$S/r\"",
+        f"ssh host <<'EOF'\n{_NOTE}EOF",
+        f"cat > a.md <<'EOF'\n{_NOTE}EOF\ngo build ./...",
+        f"cat > a.md <<'EOF'\n{_NOTE}",  # never closed: read as before
+        "cat > a.md <<EOF\nresult: '$(go test ./...)'\nEOF",  # unquoted: it runs
+    ],
+)
+def test_a_heredoc_that_may_run_is_still_a_build(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Quoted or commented, `<<EOF` opens nothing: the build after it is real
+        # (PR #5654 round 1, m2).
+        f"grep -n '<<EOF' f\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f'grep -n "<<EOF" f\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF',
+        f"ls  # see <<EOF\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f"echo 'two\n<<EOF'\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF",
+        f"echo \\<<EOF\ngo build ./...\ncat > a.md <<EOF\n{_NOTE}EOF".replace("\\<<", "\\<\\<"),
+    ],
+)
+def test_a_quoted_heredoc_marker_hides_no_build(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "heavy"),
+    [
+        # A program or script the line only names once was there before it.
+        (f"cat > $S/c.md <<'EOF'\n{_NOTE}EOF\n~/.local/bin/forge-agent comment $S/c.md", False),
+        (f"cat > c.md <<'EOF'\n{_NOTE}EOF\n.venv/bin/python scripts/post.py c.md", False),
+        (f"git add scripts/x.sh && git commit -F - <<'EOF'\n{_NOTE}EOF", False),
+        # One it may have written is run with the text in it.
+        (f"cat > $S/run <<'EOF'\n{_NOTE}EOF\nchmod +x $S/run; $S/run", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\ncp a b; ./b", True),
+        (f"cat > x.sh <<'EOF'\n{_NOTE}EOF\nrunner x.sh", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\n$RUNNER a", True),
+        (f"cat > a <<'EOF'\n{_NOTE}EOF\n./a*", True),
+    ],
+)
+def test_a_program_by_path_keeps_the_text_only_if_the_line_wrote_it(
+    command: str, heavy: bool
+) -> None:
+    assert (heavy_lease.is_heavy(command) is not None) is heavy
+
+
+_PR_NOTE = "### Agent review\n\nRan:\n\npytest tests/\npytest tests/unit -n 8\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The shape refused after 900 s on 2026-12-22 (session 5139d97f7dc2).
+        f"cat > $S/c.md <<'EOF'\n{_PR_NOTE}EOF\n"
+        "cd /r && gh pr comment 1 --body-file $S/c.md; ps -axo pid | grep x",
+        f"gh pr comment 1 --body-file - <<'EOF'\n{_PR_NOTE}EOF",
+        f"gh pr comment 1 --body \"$(cat <<'EOF'\n{_PR_NOTE}EOF\n)\"",
+        f"gh pr comment 1 --body '{_PR_NOTE}'",
+        'gh pr comment 1 --body "ran pytest tests/ && go build ./..."',
+    ],
+)
+def test_a_pr_comment_about_tests_does_not_queue(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'pytest tests/'",
+        "FOO=1 env BAR=2 pytest tests/",
+        "cd /r && pytest tests/ && gh pr comment 1 --body ok",
+        f"gh pr comment 1 --body-file - <<'EOF' && pytest tests/\n{_PR_NOTE}EOF",
+        'gh pr comment 1 --body "$(pytest tests/)"',
+    ],
+)
+def test_a_pr_comment_beside_a_real_run_still_queues(command: str) -> None:
+    assert heavy_lease.is_heavy(command) is not None
+
+
 def test_shallow_guess_judges_pytest_like_a_resolved_one() -> None:
     assert heavy_lease._shallow_guess("x -- python -m pytest -q tests/unit") == (
         "pytest <directory>"
@@ -1076,7 +1181,9 @@ def test_status_line_renders_holders_and_ignores_stale_records(tmp_path: Path) -
         line = heavy_lease.status_line(directory, 1, now=time.time() + 12 * 60 + 5)
     finally:
         lease.release()
-    assert line == f"heavy jobs: 1/1 slots held: abc123/{os.getpid()} tsc (12m)"  # label (#4264 Q3)
+    assert (
+        line == f"heavy jobs: 1/1 slots held: abc123/{os.getpid()} tsc (12m, long)"
+    )  # label (#4264 Q3)
     assert not (directory / "slot-0.json").exists()  # release removes our record
 
 

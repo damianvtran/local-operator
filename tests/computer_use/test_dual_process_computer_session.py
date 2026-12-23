@@ -611,6 +611,9 @@ async def test_slice3_worker_uses_mid_tier_and_preserves_provider_lineage(
             del jid
             return MagicMock(status="completed", result_text="done", error_text=None)
 
+        def turn_holds(self) -> dict[str, bool]:
+            return {}
+
         async def dispose(self) -> None:
             return None
 

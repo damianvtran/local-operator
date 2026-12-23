@@ -1,0 +1,17 @@
+{
+  "cli.network_member.caps_unconfirmed": {
+    "role": "CLI error after sending a local member grant or revoke without receiving a receipt",
+    "tone": "Factual; do not imply an automatic retry or successful completion",
+    "note": "Relay means this device’s background network service. A missing reply does not prove whether the change was saved."
+  },
+  "cli.network_member.view_revoke_incomplete": {
+    "role": "CLI error after a View revoke when the relay saved the change but did not verify transport settlement",
+    "tone": "Clear about what is and is not complete",
+    "note": "View is the named permission. Retrying joins the pending retirement without closing new, healthy connections."
+  },
+  "cli.network_member.view_revoke_unverified": {
+    "role": "CLI error when a running relay returns a legacy receipt for a View revoke",
+    "tone": "Factual; explain what to do without claiming the mutation failed",
+    "note": "The legacy relay may already have applied the grant change but cannot confirm transport settlement."
+  }
+}

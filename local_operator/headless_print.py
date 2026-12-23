@@ -559,6 +559,16 @@ class PrintRenderer:
                 self.console.print(_ABORTED, highlight=False)
 
 
+def _report_unrun_commands(session: Any, renderer: PrintRenderer) -> bool:
+    """Name each queued command the coming dispose cancels; True if any."""
+    from local_operator.harness.jobs import take_unrun_commands
+
+    lines = take_unrun_commands(session)
+    for line in lines:
+        renderer.console.print(line, style="yellow", highlight=False, markup=False, soft_wrap=True)
+    return bool(lines)
+
+
 async def _call_before_dispose(hook: Callable[..., Awaitable[None]], failed: bool) -> None:
     """Call the teardown hook with the verdict when it wants it.
 
@@ -665,6 +675,10 @@ async def run_print_mode(
         if not renderer.failed and continuation is not None:
             if not await continuation():
                 renderer.failed = True
+        # A turn waits for the commands it queued, so any left here were cut off
+        # with it. Exit non-zero: the caller asked for work that did not happen.
+        if _report_unrun_commands(session, renderer):
+            renderer.failed = True
         if not json_mode and not renderer.output_contract_failed:
             # The validated payload span when a contract ran (byte-faithful to
             # what validated, so ``--output-format json | jq .`` works even
@@ -680,6 +694,8 @@ async def run_print_mode(
     finally:
         if callable(unsubscribe):
             unsubscribe()
+        # For an interrupt raised past the check above; each is told only once.
+        _report_unrun_commands(session, renderer)
         # THE ONE-SHOT EXIT CLOSES THE DOOR BEFORE ITS DISPOSE (664a234ec561,
         # 2026-09-28): run_print_mode is how exec ends, and no departure rung
         # covers that path — ``begin_drain``/``begin_retire`` install these

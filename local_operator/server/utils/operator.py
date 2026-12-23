@@ -52,6 +52,7 @@ from local_operator.bootstrap import initialize_operator, resolve_model_configur
 from local_operator.config import ConfigManager
 from local_operator.console import VerbosityLevel
 from local_operator.env import EnvConfig
+from local_operator.harness.jobs import take_unrun_commands
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
@@ -880,6 +881,9 @@ class ServerOperator:
             if document_blocks and "documents" in inspect.signature(session.prompt).parameters:
                 document_fields["documents"] = document_blocks
             await session.prompt(prompt, **document_fields)
+            # Not in the ``finally``: when the prompt raises there is no answer
+            # to add this to, and ``dispose`` logs it.
+            unrun = " ".join(take_unrun_commands(session))
         finally:
             try:
                 unsubscribe()
@@ -892,12 +896,17 @@ class ServerOperator:
 
         end_event = end_events[-1] if end_events else None
         if end_event is not None and end_event.error:
-            raise RuntimeError(f"Agent turn failed: {end_event.error}")
+            raise RuntimeError(f"Agent turn failed: {end_event.error} {unrun}".rstrip())
 
         messages: list[Message | CustomMessage] = list(end_event.messages) if end_event else []
         final_response = bridge.final_response or _last_assistant_text(messages)
 
-        self._project_turn(messages, bridge)
+        if unrun:
+            # The answer may read as if the command ran, so correct it where the
+            # caller reads it and, for the next turn, in the conversation.
+            unrun = f"[{unrun}]"
+            final_response = f"{final_response}\n\n{unrun}".strip()
+        self._project_turn(messages, bridge, unrun)
 
         response_json = ResponseJsonSchema(
             response=final_response,
@@ -908,7 +917,10 @@ class ServerOperator:
     # -- projection --------------------------------------------------------
 
     def _project_turn(
-        self, messages: Sequence[Message | CustomMessage], bridge: AgentEventBridge
+        self,
+        messages: Sequence[Message | CustomMessage],
+        bridge: AgentEventBridge,
+        note: str = "",
     ) -> None:
         """Fold the turn's engine messages into the legacy ``AgentState`` and
         persist it when the request asked for conversation persistence.
@@ -932,6 +944,10 @@ class ServerOperator:
                 # The prompt was already recorded before the turn ran.
                 continue
             state.conversation.append(ConversationRecord(role=role, content=text, timestamp=_now()))
+        if note:
+            state.conversation.append(
+                ConversationRecord(role=ConversationRole.ASSISTANT, content=note, timestamp=_now())
+            )
 
         state.execution_history.extend(bridge.execution_records())
 

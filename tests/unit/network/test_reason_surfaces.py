@@ -240,6 +240,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the handle's own outcome sentence folded into the ack frame, not a peer code",
     ),
+    # The local spare process's own decline/retire code, off its socketpair reply:
+    # never a mesh peer's. ``standby.py`` is scanned at all only because its warm-import
+    # list names ``local_operator.network.credentials.store`` (#5676). Both reads end in
+    # ``logger`` lines and the refill schedule; ``_Standby.decline_reason`` has no reader.
+    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
+        2,
+        "the local spare's own retire/decline code, logged and used to pick a retry delay",
+    ),
     # The same ``ask_dismiss`` token, read once more with the SAME ``str(... or "")``
     # coercion the ``_dispatch`` arm forwards with, so the app-signature attestation
     # (``asks.app_attest``) binds exactly what the session will receive. It is a
@@ -247,6 +255,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/session/runtime/server.py", "_ask_answer_stamp", "reason"): (
         1,
         "ask_dismiss closed-set token bound into the app attestation key, never rendered",
+    ),
+    # Not a mesh surface: the module joined the scan when its warm-import list named
+    # ``local_operator.network.credentials.store`` (#5676). Both reads are older.
+    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
+        2,
+        "the token this device's own spare runtime sends when it declines or retires "
+        "(``_refusal``: ``other-venv``, ``tree-moved``); it goes to this process's log "
+        "and the refill schedule, never to a person's screen and never from a peer",
     ),
     # ``lop wake``'s booking reason — likewise prose, and not a mesh value at all.
     ("local_operator/cli.py", "wake_command", "reason"): (2, "the wake booking's own prose"),
@@ -1025,7 +1041,7 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # ``local_operator.network`` reference, and the base file held none). The reads
     # below predate that and none is a mesh value: the browser file transfer's own
     # intake/refusal rows carry locally composed reasons (``too_large``,
-    # ``max_depth``, per-file verdicts), and ``execute_bash`` prints the ABORT
+    # ``max_depth``, per-file verdicts), and ``_execute_bash`` prints the ABORT
     # SIGNAL's own ``reason`` — authored in this process by the canceller for the
     # tool result's abort line, never a peer's prose.
     ("local_operator/tools/builtin.py", "_browser_download", "reason"): (
@@ -1066,12 +1082,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "retention, written by this process's browser tool or subagent runner, "
         "never a mesh value",
     ),
-    ("local_operator/tools/builtin.py", "execute_bash", "reason"): (
+    ("local_operator/tools/builtin.py", "_execute_bash", "reason"): (
         3,
         "``AbortSignal.reason``: the abort's own reason, authored in this process by "
         "the canceller for the abort line of the tool result, never a peer's prose; "
         "the third read is _scoped_start_abort_line, the local canceller's own reason "
         "for a call aborted during a failed scoped start, not a mesh- or peer-supplied code",
+    ),
+    ("local_operator/tools/builtin.py", "_queue_as_job", "reason"): (
+        1,
+        "``HeavyClass.reason``: the label ``heavy_lease.is_heavy`` composes in this "
+        "process from the command's own text or its ``memory_mb``, printed so the QUEUED "
+        "line says why the command counts as heavy; never a mesh- or peer-supplied code",
     ),
     # The todo store's own blocked-item reason, read by ``todo_fingerprint`` to
     # build the guardrail's latch fingerprint: authored on this device by the
