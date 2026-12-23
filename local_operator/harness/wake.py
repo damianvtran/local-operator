@@ -72,6 +72,7 @@ PAST_AT_GRACE_MS = 5_000
 
 MAX_ARM_MS = 60_000  # never arm further out than this; re-check on a tick
 MIN_ARM_MS = 25  # no zero-delay re-entry loop
+SUSPENDED_RECHECK_MS = 15_000  # how often a due wake asks whether it may fire yet
 LOAD_GRACE_MS = 2_000  # an overdue wake adopted at resume fires shortly AFTER load
 
 #: How far AHEAD a runtime the wake supervisor started delivers this session's
@@ -1039,8 +1040,14 @@ class WakeScheduler:
         on_retire: Callable[[WakeSchedule, WakeRetireReason], Awaitable[None] | None] | None = None,
         on_change: Callable[[], None] | None = None,
         on_removed: Callable[[list[WakeSchedule]], Awaitable[None] | None] | None = None,
+        suspended: Callable[[], bool] | None = None,
     ) -> None:
         self._now = now
+        #: Asked before due wakes fire. While it answers True nothing fires and
+        #: nothing advances: the rows stay due, so what a session may not run now
+        #: is neither lost nor run twice, and a repeating wake's missed
+        #: occurrences fold into one fire. Asked again every ``SUSPENDED_RECHECK_MS``.
+        self._suspended = suspended
         self._deliver = deliver
         self._persist = persist
         self._on_retire = on_retire
@@ -1485,6 +1492,9 @@ class WakeScheduler:
             now = now_ms if now_ms is not None else self._now()
 
             due = [s for s in self._schedules if s.next_due_at <= now]
+            if due and self._suspended is not None and self._suspended():
+                self._arm(floor_ms=SUSPENDED_RECHECK_MS)
+                return 0
             kept = [s for s in self._schedules if s.next_due_at > now]
             fired = 0
 
@@ -1672,7 +1682,7 @@ class WakeScheduler:
             return await value
         return value
 
-    def _arm(self) -> None:
+    def _arm(self, *, floor_ms: int = MIN_ARM_MS) -> None:
         self._cancel_timer()
         # RUNNABLE ROWS ONLY: a held handle is not a fire this runtime will make,
         # so arming for its overdue instant would set a tick that finds nothing
@@ -1698,7 +1708,7 @@ class WakeScheduler:
         next_due = min(schedule.next_due_at for schedule in runnable)
         delay_ms = max(0, next_due - now)
         delay_ms = min(delay_ms, MAX_ARM_MS)
-        delay_ms = max(delay_ms, MIN_ARM_MS)
+        delay_ms = max(delay_ms, floor_ms)
         self._timer = loop.call_later(delay_ms / 1000.0, self._on_timer)
 
     def _cancel_timer(self) -> None:

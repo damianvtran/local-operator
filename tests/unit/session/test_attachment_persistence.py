@@ -2134,6 +2134,7 @@ async def test_unattended_team_notice_tracks_current_cause_and_true_reattach(
         SessionPlacement,
         write_stamp,
     )
+    from local_operator.teams import TeamMember
 
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     directory, team = await _bound_notice_fork(tmp_path, registries)
@@ -2188,8 +2189,12 @@ async def test_unattended_team_notice_tracks_current_cause_and_true_reattach(
     assert len(await wake_and_close(reattach=True)) == 3
     # Restore the held hint as a cold reader would see it if the compatible
     # binding were subsequently lost. The same changed cause is now a new episode.
+    # The explicit reattach chose the team in THIS session, so it now follows a
+    # contraction; an added role still widens, and still refuses.
     write_session_attachment(directory, team=team.name, agent="", goal="")
-    teams.save_team(changed)
+    teams.save_team(
+        team.model_copy(update={"members": [*team.members, TeamMember(role="reviewer")]})
+    )
     assert len(await wake_and_close()) == 4
 
 

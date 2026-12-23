@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "हर नए commit का लेखक और committer बॉट ही होना चाहिए, इसलिए कुछ भी push नहीं किया गया। {detail}",
   "cli.forge.refusal.branch_not_ours": "यह ब्रांच किसी और की है, इसलिए कुछ भी push नहीं किया गया। {detail}",
   "cli.forge.refusal.auto_merge_on": "खुला merge request अपने-आप merge होने के लिए सेट है, इसलिए कुछ भी नहीं बदला गया। {detail}",
+  "cli.forge.refusal.workflow_file": "एक commit किसी workflow फ़ाइल में बदलाव करता है, इसलिए कुछ भी push नहीं किया गया। {detail}",
   "cli.forge.refusal.quick_action": "टेक्स्ट में एक ऐसी पंक्ति है जिसे GitLab या GitHub कमांड के रूप में चला देगा, इसलिए कुछ भी नहीं भेजा गया। {detail}",
   "cli.forge.refusal.not_ours": "यह merge request बॉट ने नहीं खोला, इसलिए कुछ भी नहीं बदला गया। {detail}",
   "cli.forge.refusal.too_large": "यह एक सीमा से ज़्यादा है, इसलिए कार्रवाई रोक दी गई। {detail}",

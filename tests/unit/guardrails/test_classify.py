@@ -115,6 +115,26 @@ def test_bash_c_recursion(home: Path) -> None:
     assert _classify(home, "bash -c 'rm -rf ~/.local-operator'").risk is Risk.CRITICAL
 
 
+@pytest.mark.parametrize("escape", ["\\UFFFFFFFF", "\\U80000000", "\\U7fffffff", "\\U00110000"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf $'/etc{0}'",
+        "rm -rf /$'{0}'",
+        "rm -rf /usr$'{0}'",
+        "rm -rf $HOME$'{0}'",
+        "rm -rf .git$'{0}'",
+        "bash -c $'rm -rf /etc{0}'",
+        "(cd /usr && rm -rf $'lib{0}')",
+    ],
+)
+def test_an_escape_that_is_no_character_is_never_a_safe_name(
+    home: Path, command: str, escape: str
+) -> None:
+    """Bash drops the largest numbers, so the program gets the path without them."""
+    assert _classify(home, command.format(escape)).risk is Risk.HIGH
+
+
 def test_sudo_timeout_wrapped(home: Path) -> None:
     assert _classify(home, "sudo timeout 30 rm -rf ~/.local-operator").risk is Risk.CRITICAL
 

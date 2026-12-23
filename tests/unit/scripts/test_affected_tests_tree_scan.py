@@ -877,11 +877,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: test_forge_node_env.py iterdir); none scans product code.
 #: 513 -> 514 with PR #5724: test_forge_requests_real_link.py walks its two-relay fixture
 #: folders under tmp_path; it never scans product code.
-#: 514 -> 519 with #5714 (2026-12-23): tests/unit/network/test_workset_move_e2e.py lists
+#: 514 -> 516 for the GitHub forge tests: test_forge_github_git.py and
+#: test_forge_two_forges.py walk fixture folders under tmp_path.
+#: 516 -> 521 with #5714 (2026-12-23): tests/unit/network/test_workset_move_e2e.py lists
 #: the session folder under the test relay's tmp root (:587, :603, :900, :914, all
 #: ``source.iterdir()``) and the staging folder under tmp_path (:781, ``root.rglob("*")``),
 #: to compare what a refused move left behind. None scans product code.
-_UNSEEN_WALKS = 519
+_UNSEEN_WALKS = 521
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

@@ -31,11 +31,25 @@ and :func:`ensure_session`.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from local_operator.aida import naming, onboarding, proactive, state
-from local_operator.aida.bootstrap import ROLE_NAME, SESSION_TITLE, ensure_session
-from local_operator.aida.state import ENV_DISABLE
+if TYPE_CHECKING:  # the names ``__getattr__`` serves, for type checkers only
+    from local_operator.aida import naming, onboarding, proactive, state
+    from local_operator.aida.bootstrap import ROLE_NAME, SESSION_TITLE, ensure_session
+    from local_operator.aida.state import ENV_DISABLE
+
+#: Where each re-export lives. Resolved on first access (PEP 562), not imported
+#: here: every ``lop`` command reads her session id through ``aida.state`` at
+#: startup, and running this file must not cost it the cadence engine and asyncio.
+_EXPORTS = {
+    "ENV_DISABLE": "state",
+    "ROLE_NAME": "bootstrap",
+    "SESSION_TITLE": "bootstrap",
+    "ensure_session": "bootstrap",
+}
+_SUBMODULES = frozenset({"naming", "onboarding", "proactive", "state"})
 
 __all__ = [
     "ENV_DISABLE",
@@ -48,6 +62,18 @@ __all__ = [
     "proactive",
     "state",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve a deferred re-export on first access, then keep it here."""
+    if name in _SUBMODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    submodule = _EXPORTS.get(name)
+    if submodule is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{submodule}"), name)
+    globals()[name] = value
+    return value
 
 
 def enabled(config_dir: Path | str | None = None) -> bool:

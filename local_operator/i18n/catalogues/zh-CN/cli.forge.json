@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "每个新提交的作者和提交者都必须是该机器人，因此未push任何内容。{detail}",
   "cli.forge.refusal.branch_not_ours": "此分支属于其他人，因此未push任何内容。{detail}",
   "cli.forge.refusal.auto_merge_on": "已打开的MR设置了自动merge，因此未做任何更改。{detail}",
+  "cli.forge.refusal.workflow_file": "有提交更改了工作流文件，因此未push任何内容。{detail}",
   "cli.forge.refusal.quick_action": "文本中有一行会被GitLab或GitHub当作命令执行，因此未发送任何内容。{detail}",
   "cli.forge.refusal.not_ours": "此MR不是由该机器人创建的，因此未做任何更改。{detail}",
   "cli.forge.refusal.too_large": "已超出限制，因此操作已停止。{detail}",

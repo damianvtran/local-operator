@@ -505,9 +505,9 @@ def test_an_incomplete_answer_refuses(rig: Rig, work: Path, name: str, value: An
 
 
 def test_a_forge_kind_without_a_source_is_refused(rig: Rig) -> None:
-    app = replace(WORKER, kind="github")
+    app = replace(WORKER, kind="other")  # type: ignore[arg-type]
     with pytest.raises(ForgeRefusal):
-        gitexec.git_token(app, rig.root)  # its stored secret is a private key: never sent
+        gitexec.git_token(app, rig.root, REPO)
     with pytest.raises(ForgeRefusal):
         push.facts_mod.repository(app, REPO, rig.root)
 

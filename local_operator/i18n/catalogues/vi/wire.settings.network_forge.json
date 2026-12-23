@@ -1,4 +1,6 @@
 {
+  "wire.settings.network_forge.github_enabled.help": "Cho phép các tài khoản bot GitHub của thiết bị này làm việc cho các thiết bị khác. Chỉnh sửa cài đặt này trong config.yml của thiết bị này.",
+  "wire.settings.network_forge.github_enabled.label": "Tài khoản bot GitHub",
   "wire.settings.network_forge.workers.help": "Các tài khoản bot mà thiết bị này có thể dùng cho thao tác Git và merge request thay mặt các thiết bị khác. Chỉnh sửa trong config.yml của thiết bị này.",
   "wire.settings.network_forge.workers.label": "Tài khoản bot Git"
 }

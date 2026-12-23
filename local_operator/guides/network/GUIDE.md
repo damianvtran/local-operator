@@ -1285,6 +1285,27 @@ The secret a worker names is never copied, offered or shared, not even by an exp
 `secret:` share. While the worker settings cannot be read, no secret is newly
 shared; copies made before stay.
 
+GitHub bots need one more hand edit on that device, `github_enabled: true` beside
+`workers`. Until then they answer every device as if switched off. A GitHub bot is a
+GitHub App of your own:
+
+- Give it `contents: write`, `pull_requests: write` and `actions: read`. Leave out
+  `workflows` and `administration`.
+- `secret` names the App's private key (PEM), `login` is `<app-slug>[bot]` and `bot_id` is
+  that account's numeric id (`gh api "/users/<app-slug>[bot]" --jq .id`), not the App id.
+- The key stays put. Each operation runs on a token made for one repository with only the
+  permissions it needs, deleted at GitHub when the operation ends. If the relay is killed
+  outright, a token it held works until GitHub ends it, at most one hour later.
+- A push that changes anything under `.github/workflows/` is refused. Merging a branch that
+  already has such changes is fine.
+- A new branch is refused when GitHub does not say which names a classic protection rule
+  covers, unless the only such rule is the one on the default branch. Create the branch from
+  the owner device once, or use rulesets. A classic wildcard rule that matches no existing
+  branch cannot be seen from here; GitHub still applies it to the push.
+- A pull request waiting in a merge queue is treated like one with auto-merge on.
+- Every owner with a GitHub bot is left out of the ordinary `github` share, also while
+  `github_enabled` is off, so its repositories are reached through the bot or not at all.
+
 **Turn it on and off.** Every worker starts off. All of these run on the device that holds
 the credential:
 
@@ -1340,6 +1361,7 @@ earlier write, so nothing is posted twice.
 | `no_force` | The push would drop commits the branch already has. | Fetch, merge or rebase onto it, and push again. |
 | `author_not_bot` | A new commit has somebody else as author or committer. | `git commit --amend --reset-author`, for each such commit, then push. |
 | `branch_not_ours` | Somebody else made the branch. | Push to a branch of your own, and open the request from it. |
+| `workflow_file` | GitHub only: a new commit changes a file under `.github/workflows/`. | Leave those files out, or have the change made on the owner device. |
 | `auto_merge_on` | The open request merges by itself, so a change could merge it. | Have a person turn auto-merge off first. |
 | `quick_action` | A line of the text starts like a command, such as `/merge`. | Put a word before the slash. |
 | `not_ours` | The request was not opened by the bot. | Comment on it instead; only its author changes it. |

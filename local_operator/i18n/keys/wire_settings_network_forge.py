@@ -9,6 +9,14 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def github_enabled_help() -> Msg:
+    return Msg("wire.settings.network_forge.github_enabled.help", {})
+
+
+def github_enabled_label() -> Msg:
+    return Msg("wire.settings.network_forge.github_enabled.label", {})
+
+
 def workers_help() -> Msg:
     return Msg("wire.settings.network_forge.workers.help", {})
 

@@ -587,6 +587,23 @@ def test_send_waits_for_the_owners_outcome_and_prints_its_reply(
     assert viewer.disposed
 
 
+def test_send_reports_the_owners_typed_refusal_in_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A held session refuses with a ``ValueError`` subclass, which printed a stack trace."""
+    from local_operator.session.errors import AttachmentUnavailable
+
+    refusal = AttachmentUnavailable("role 'reviewer' gained tool pins: bash; run /team qa")
+    viewer = _FakeViewer(send_error=refusal)
+    _patch(monkeypatch, viewer, _remote_row())
+    assert _run(["sessions", "--peer", PEER, "--send", SESSION, "hi"]) == 1
+    streams = capsys.readouterr()
+    said = streams.out + streams.err
+    assert "gained tool pins: bash; run /team qa" in said
+    assert "Traceback" not in said and "the turn finished" not in said
+    assert viewer.disposed
+
+
 def test_send_reports_a_failed_turn_as_a_failure(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

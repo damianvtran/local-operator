@@ -258,7 +258,7 @@ def git_refs(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
     gitexec.unexpected_fields(fields, "repo")
     repo = gate.canonical_repo(ctx.worker, fields.get("repo", ""))
     facts_mod.repository(ctx.worker, repo, ctx.server.root)
-    token = gitexec.git_token(ctx.worker, ctx.server.root)
+    token = gitexec.git_token(ctx.worker, ctx.server.root, repo)
     out = ctx.job.dir / "refs"
     OwnerGit(ctx.worker, ctx.job, mirror_path(ctx.server.root, ctx.worker, repo)).run(
         "ls-remote",
@@ -286,7 +286,7 @@ def git_fetch(ctx: Any, fields: dict[str, Any]) -> dict[str, Any]:
     if not wants or any(".." in ref or ref.endswith(("/", ".", ".lock")) for ref in extra):
         raise ForgeRefusal("forge_error", "the fetch request is malformed")
     facts_mod.repository(ctx.worker, repo, ctx.server.root)
-    token = gitexec.git_token(ctx.worker, ctx.server.root)
+    token = gitexec.git_token(ctx.worker, ctx.server.root, repo)
     started = time.monotonic()
     with open_mirror(ctx, repo) as git:
         made_branches(git, update(git, repo, token))  # forgets what others took over

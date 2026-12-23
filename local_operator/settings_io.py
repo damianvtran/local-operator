@@ -6203,6 +6203,17 @@ SETTINGS: tuple[Setting, ...] = (
         help=_t(_nf.workers_help()),
         synonyms=("gitlab", "github"),
     ),
+    # Whether GitHub workers run at all. READONLY for the same reason: turning it on is a
+    # hand edit on the device that holds the bot's key, never a peer's or an agent's.
+    Setting(
+        key="network.credentials.forge.github_enabled",
+        path=("network", "credentials", "forge", "github_enabled"),
+        section="network",
+        label=_t(_nf.github_enabled_label()),
+        kind=Kind.READONLY,
+        default=False,
+        help=_t(_nf.github_enabled_help()),
+    ),
     # -- hub ---------------------------------------------------------------
     # Defaults are LITERALS here for the same reason the aida ones are: this module
     # stays off the hub_sync import path (it loads on every CLI start), and

@@ -379,6 +379,40 @@ def _add_services_heavy_parser(
     )
 
 
+def _common_parser(help_locale: str | None) -> LocalizedArgumentParser:
+    """The flags every subcommand accepts, for ``parents=[...]``."""
+    parent_parser = LocalizedArgumentParser(add_help=False)
+    parent_parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=_gh.debug().envelope(locale=help_locale)["text"],
+    )
+    parent_parser.add_argument(
+        "--agent",
+        "--agent-name",
+        type=str,
+        help=_gh.agent().envelope(locale=help_locale)["text"],
+        dest="agent_name",
+    )
+    parent_parser.add_argument(
+        "--train",
+        action="store_true",
+        help=_gh.train().envelope(locale=help_locale)["text"],
+    )
+    return parent_parser
+
+
+def _parse_argv(argv: list[str]) -> tuple[LocalizedArgumentParser, argparse.Namespace]:
+    """Parse one ``lop`` command line; a usage error or ``--help`` exits here."""
+    from local_operator.heavy_parse import parse_heavy
+
+    quick = parse_heavy(argv, _common_parser, _add_services_heavy_parser)
+    if quick is not None:
+        return quick
+    parser = build_cli_parser()
+    return parser, parser.parse_args(argv)
+
+
 def build_cli_parser() -> LocalizedArgumentParser:
     """
     Build and return the CLI argument parser.
@@ -398,25 +432,7 @@ def build_cli_parser() -> LocalizedArgumentParser:
     # renderer; an EN-only namespace must not un-ship audited locales.
     help_locale = resolve_help_locale()
 
-    # Create parent parser with common arguments
-    parent_parser = LocalizedArgumentParser(add_help=False)
-    parent_parser.add_argument(
-        "--debug",
-        action="store_true",
-        help=_gh.debug().envelope(locale=help_locale)["text"],
-    )
-    parent_parser.add_argument(
-        "--agent",
-        "--agent-name",
-        type=str,
-        help=_gh.agent().envelope(locale=help_locale)["text"],
-        dest="agent_name",
-    )
-    parent_parser.add_argument(
-        "--train",
-        action="store_true",
-        help=_gh.train().envelope(locale=help_locale)["text"],
-    )
+    parent_parser = _common_parser(help_locale)
 
     # Main parser
     parser = LocalizedArgumentParser(
@@ -20089,10 +20105,9 @@ def main() -> int:
     # is what lets the TUI branch below swap the console handler for a file.
     configure_cli_logging()
     try:
-        parser = build_cli_parser()
         from local_operator.exec_startup import fold_saver_argv
 
-        args = parser.parse_args(fold_saver_argv(sys.argv[1:]))
+        parser, args = _parse_argv(fold_saver_argv(sys.argv[1:]))
         # Startup migrations are config writes themselves. Refuse these direct
         # mutations before they run; the command handlers also guard their writes.
         if _direct_subscription_mutation(args) and _refuse_agent_subscription_change():
@@ -20777,43 +20792,9 @@ def main() -> int:
                 roll=not bool(getattr(args, "no_roll", False)),
             )
         elif args.subcommand == "services":
-            # Lazy for the same reason as ``update``: this pulls the serve
-            # registry, and the CLI's own startup path must stay stdlib-light.
-            from local_operator.services import (
-                print_refreshes,
-                restart_services,
-                status_lines,
-            )
-
             command = getattr(args, "services_command", None)
-            if command == "status":
-                for line in status_lines():
-                    print(line)
-                return 0
-            if command == "restart":
-                wait = getattr(args, "wait", None)
-                refreshes = (
-                    restart_services(wait_s=wait) if wait is not None else restart_services()
-                )
-                print_refreshes(refreshes)
-                return 0
-            # Mirror `install`'s dispatch instead of argparse's (design review D8):
-            # `parser.error` dumped the WHOLE program's usage here — 223 columns of
-            # every verb under a second `usage:` prefix — when what the reader mistyped
-            # is a subcommand of this one group. It exits 2 where `install` returns 1
-            # for the same situation: 2 is argparse's own usage code and the one this
-            # path already exited with through `parser.error`, so nothing that scripts
-            # the exit status sees a change (round 11 R11-4).
-            if command == "reclaim":
-                from local_operator.services import reclaim_serve_daemon
-
-                reclaim = reclaim_serve_daemon(getattr(args, "pid"))
-                for line in reclaim.lines:
-                    print(line)
-                # A REFUSAL IS A COMPLETED DECISION, and it exits non-zero so a
-                # script can tell it from a reclaim that ran — the same shape
-                # `lop stop`'s "turn is in flight" refusal has.
-                return 1 if reclaim.refused else 0
+            # Before the import below: ``heavy`` uses none of it and stays
+            # resident for as long as its payload runs.
             if command == "heavy":
                 from local_operator import heavy_cli
 
@@ -20842,6 +20823,42 @@ def main() -> int:
                     file=sys.stderr,  # i18n: ignore usage synopsis: command tokens only
                 )
                 return 2
+            # Lazy for the same reason as ``update``: this pulls the serve
+            # registry, and the CLI's own startup path must stay stdlib-light.
+            from local_operator.services import (
+                print_refreshes,
+                restart_services,
+                status_lines,
+            )
+
+            if command == "status":
+                for line in status_lines():
+                    print(line)
+                return 0
+            if command == "restart":
+                wait = getattr(args, "wait", None)
+                refreshes = (
+                    restart_services(wait_s=wait) if wait is not None else restart_services()
+                )
+                print_refreshes(refreshes)
+                return 0
+            # Mirror `install`'s dispatch instead of argparse's (design review D8):
+            # `parser.error` dumped the WHOLE program's usage here — 223 columns of
+            # every verb under a second `usage:` prefix — when what the reader mistyped
+            # is a subcommand of this one group. It exits 2 where `install` returns 1
+            # for the same situation: 2 is argparse's own usage code and the one this
+            # path already exited with through `parser.error`, so nothing that scripts
+            # the exit status sees a change (round 11 R11-4).
+            if command == "reclaim":
+                from local_operator.services import reclaim_serve_daemon
+
+                reclaim = reclaim_serve_daemon(getattr(args, "pid"))
+                for line in reclaim.lines:
+                    print(line)
+                # A REFUSAL IS A COMPLETED DECISION, and it exits non-zero so a
+                # script can tell it from a reclaim that ran — the same shape
+                # `lop stop`'s "turn is in flight" refusal has.
+                return 1 if reclaim.refused else 0
             print("usage: lop services {status, restart, reclaim, heavy}", file=sys.stderr)
             return 2
         elif args.subcommand == "install":

@@ -10,6 +10,7 @@
   "cli.forge.refusal.author_not_bot": "Every new commit must have the bot as its author and committer, so nothing was pushed. {detail}",
   "cli.forge.refusal.branch_not_ours": "This branch belongs to somebody else, so nothing was pushed. {detail}",
   "cli.forge.refusal.auto_merge_on": "The open request is set to merge by itself, so nothing was changed. {detail}",
+  "cli.forge.refusal.workflow_file": "A commit changes a workflow file, so nothing was pushed. {detail}",
   "cli.forge.refusal.quick_action": "The text contains a line the forge would run as a command, so nothing was sent. {detail}",
   "cli.forge.refusal.not_ours": "The bot did not open this request, so nothing was changed. {detail}",
   "cli.forge.refusal.too_large": "This is over a limit, so it was stopped. {detail}",
