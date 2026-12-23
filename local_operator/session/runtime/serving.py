@@ -3435,8 +3435,9 @@ class ServingSessionHandle(SessionHandle):
         already spooled during the drain stay in the inbox. Those rows are durable
         and ``process._keep_loaded_build`` drains that same spool back IN as part
         of the abandon, so the kept runtime receives them either way; the restore
-        above is about every fire after this release, which is the half a release
-        has to make true.
+        above is about every fire after this release. A one-shot's fire is NOT
+        spooled but held in the scheduler, so ``resume_wakes_from_inbox`` also
+        releases those holds to this runtime's own timer.
 
         AND THE RETRIED DEPARTURE RE-ARMS NOTHING, which is ordinary-exit
         behaviour rather than a gap (agent review round 1, finding 4): it exits

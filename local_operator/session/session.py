@@ -52318,7 +52318,13 @@ class Session:
         The saved slot is CLEARED on the way out, so a later retire while
         serving starts from the hook as it stands NOW rather than at whatever
         it was before the previous drain.
+
+        THE FIRES THE DRAIN ALREADY SWALLOWED COME BACK TOO, whichever hook is in
+        force: restoring the hook only covers fires after this point, and a
+        retiring one is held in the scheduler rather than spooled, so the
+        abandon's inbox drain cannot return it.
         """
+        self._release_held_wakes()
         try:
             if self._wake_deliver_hook != self._spool_wake_to_inbox:
                 return False
@@ -52334,6 +52340,20 @@ class Session:
         except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
             logger.debug("could not restore wake delivery after an abandoned drain", exc_info=True)
             return False
+
+    def _release_held_wakes(self) -> None:
+        """Let this runtime fire the wakes it was holding for a successor.
+
+        Spawned, not awaited: both callers are synchronous, and
+        ``WakeScheduler.release_pending`` waits for the pump's write lock, which
+        ``_queue_wake_rearm`` may be running under. Never raises.
+        """
+        try:
+            scheduler = getattr(self, "_wake", None)
+            if scheduler is not None:
+                self._spawn_background(scheduler.release_pending())
+        except Exception:  # noqa: BLE001 — a failed undo must not block the abandon
+            logger.warning("could not release the wakes held for a successor", exc_info=True)
 
     async def _spool_parked_wake(
         self, wake_message: CustomMessage, *, for_successor: bool = False
@@ -52632,6 +52652,12 @@ class Session:
             "session runtime: wake %s re-armed for the successor (its fire retired the schedule)",
             due.schedule.id,
         )
+        # The departure can be abandoned while a fire is still on its way here (a
+        # turn-end spool awaits its writes), after the abandon's own release has
+        # run. Such a hold has no successor either. Absent on partial hosts, which
+        # only ever hold for a real departure.
+        if not getattr(self, "_leaving_deliveries", True):
+            self._release_held_wakes()
         return True
 
     async def hand_wakes_to_successor(self) -> int:
