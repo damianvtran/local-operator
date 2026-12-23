@@ -8680,7 +8680,7 @@ def _sessions_move_yes_declined(
         # that. Same condition as ``workset.Manifest.cwd_gap``.
         message = _wsh.yes_cwd_unknown(source=workset_text.source_label(block, "?"))
         return _sessions_move_declined("cwd_unknown", message, block, surfaces)
-    if block.get("named_unsaved") and not block.get("worktrees"):
+    if (block.get("named_unsaved") or block.get("only_here")) and not block.get("worktrees"):
         # Nothing of its own to send, so "{device} cannot take them" would be false too.
         message = _wsh.yes_named(source=workset_text.source_label(block, "?"))
         return _sessions_move_declined("folders_named", message, block, surfaces)

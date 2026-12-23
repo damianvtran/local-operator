@@ -438,8 +438,9 @@ class Manifest:
 
     @property
     def needs_answer(self) -> bool:
-        """Whether the move waits for a person: files, a cwd gap, or :attr:`named_work`."""
-        return not self.empty or self.cwd_gap or bool(self.named_work)
+        """Whether the move waits for a person: files, a cwd gap, :attr:`named_work`, or a
+        stash or side branch in a repository its commands ran in."""
+        return not self.empty or self.cwd_gap or bool(self.named_work or self.leftovers)
 
     @property
     def empty(self) -> bool:
@@ -576,6 +577,7 @@ def scope_digest(manifest: Manifest) -> str:
         carries_files=manifest.carries_files,
         cwd_unknown_mentions=manifest.mentioned if manifest.cwd_gap else None,
         named_unsaved=manifest.named_work,
+        only_here=[item.repo for item in manifest.leftovers],
     )
 
 
@@ -587,6 +589,7 @@ def _scope_digest_of(
     carries_files: bool,
     cwd_unknown_mentions: Iterable[str] | None = None,
     named_unsaved: Iterable[str] = (),
+    only_here: Iterable[str] = (),
 ) -> str:
     """The one canonical hash behind :func:`scope_digest` and :func:`block_scope_digest`.
 
@@ -599,7 +602,10 @@ def _scope_digest_of(
     unrelated session confirmed a gap move, and a folder mentioned after the
     confirmation did not read as ``working_set_changed``. Added ONLY when there is a
     gap (``None`` otherwise), so every non-gap digest is byte-identical to before.
-    ``named_unsaved`` (``Manifest.named_work``) is an input under the same rule.
+    ``named_unsaved`` (``Manifest.named_work``) is an input under the same rule, and so is
+    ``only_here``: the REPOSITORIES with stashes or side branches, not how many. Every
+    session of a shared repository adds and drops those, so counting them would refuse a
+    confirmed or queued move over somebody else's branch; the receipt names what is there.
     """
     payload = {
         "version": WORKSET_VERSION,
@@ -613,6 +619,9 @@ def _scope_digest_of(
     named = sorted(str(p) for p in named_unsaved)
     if named:
         payload["named_unsaved"] = named
+    repos = sorted(str(p) for p in only_here)
+    if repos:
+        payload["only_here"] = repos
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -650,6 +659,9 @@ def block_scope_digest(block: Mapping[str, Any], *, to_device: str) -> str:
             else None
         ),
         named_unsaved=[str(p) for p in block.get("named_unsaved") or []],
+        only_here=[
+            str(r.get("repo") or "") for r in block.get("only_here") or [] if isinstance(r, Mapping)
+        ],
     )
 
 
@@ -1276,7 +1288,10 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
     that physically contains it; a sibling worktree of the same repository nobody
     touched is never included. Every kept worktree records the sources that kept it.
     """
-    tops: dict[Path, list[str]] = {}
+    # A long conversation names thousands of paths in a few folders, so each folder is
+    # walked and resolved once, and each worktree once per repository.
+    tops: dict[Path, dict[str, None]] = {}
+    walked: dict[Path, Path | None] = {}
     for seed in seeds:
         # A RELATIVE SEED NAMES NOTHING HERE. Every seed source records an absolute
         # path when it records a real one; a relative value is what a session built
@@ -1291,11 +1306,12 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
         directory = _nearest_existing_dir(seed.path)
         if directory is None:
             continue
-        top = _work_tree_top(directory)
+        if directory not in walked:
+            walked[directory] = _work_tree_top(directory)
+        top = walked[directory]
         if top is None:
             continue
-        tops.setdefault(top, [])
-        tops[top].append(f"{seed.source}\0{directory}")
+        tops.setdefault(top, {})[f"{seed.source}\0{directory}"] = None
     # Group by repository, read each repository's worktree list once.
     #
     # FAIL CLOSED ON A TOP THE SESSION WORKED IN (review R4, round 1): ``top`` holds a
@@ -1353,28 +1369,35 @@ def discover_worktrees(seeds: Iterable[Seed]) -> list[Candidate]:
             worktrees = _worktree_list_quiet(first) or [first]
         primary = worktrees[0] if worktrees else repo_tops[0][0]
         by_repo[common_dir] = (primary, worktrees)
-    found: dict[Path, Candidate] = {}
+    roots: dict[Path, dict[str, Path]] = {}
+    for common_dir, (_primary, worktrees) in by_repo.items():
+        resolved = roots.setdefault(common_dir, {})
+        for worktree in worktrees:
+            resolved.setdefault(os.path.realpath(worktree), worktree)
+    holders: dict[str, Path | None] = {}
+    kept: dict[Path, tuple[Path, dict[str, None]]] = {}
     for top, tagged in tops.items():
         common_path = commons.get(top)
         if common_path is None or common_path not in by_repo:
             continue
-        common = str(common_path)
-        primary, worktrees = by_repo[common_path]
         for item in tagged:
             source, directory = item.split("\0", 1)
-            target = _deepest_containing(Path(directory), worktrees)
-            if target is None:
-                continue
-            existing = found.get(target)
-            sources = tuple(dict.fromkeys((*(existing.sources if existing else ()), source)))
-            found[target] = Candidate(
-                path=target,
-                common_dir=Path(common),
-                primary=primary,
-                is_primary=(target == primary),
-                sources=sources,
-            )
-    return sorted(found.values(), key=lambda c: str(c.path))
+            if directory not in holders:
+                holders[directory] = _deepest_containing(directory, roots[common_path])
+            target = holders[directory]
+            if target is not None:
+                kept.setdefault(target, (common_path, {}))[1][source] = None
+    found = [
+        Candidate(
+            path=target,
+            common_dir=common_path,
+            primary=by_repo[common_path][0],
+            is_primary=(target == by_repo[common_path][0]),
+            sources=tuple(sources),
+        )
+        for target, (common_path, sources) in kept.items()
+    ]
+    return sorted(found, key=lambda c: str(c.path))
 
 
 def _common_dirs(tops: Iterable[Path]) -> dict[Path, Any]:
@@ -1399,15 +1422,15 @@ def _common_dirs(tops: Iterable[Path]) -> dict[Path, Any]:
     return dict(zip(items, _in_parallel(ask, items), strict=True))
 
 
-def _deepest_containing(directory: Path, worktrees: list[Path]) -> Path | None:
-    best: Path | None = None
-    resolved = os.path.realpath(directory)
-    for worktree in worktrees:
-        real = os.path.realpath(worktree)
-        if resolved == real or resolved.startswith(real.rstrip(os.sep) + os.sep):
-            if best is None or len(real) > len(os.path.realpath(best)):
-                best = worktree
-    return best
+def _deepest_containing(directory: str, roots: Mapping[str, Path]) -> Path | None:
+    """The worktree of ``roots`` (resolved path -> worktree) that holds ``directory``."""
+    at = os.path.realpath(directory)
+    while at not in roots:
+        parent = os.path.dirname(at)
+        if parent == at:
+            return None
+        at = parent
+    return roots[at]
 
 
 # ---------------------------------------------------------------------------
@@ -2200,16 +2223,14 @@ def compute_manifest(
         return fact
 
     judged = _in_parallel(judge, candidates)
-    harmless = [
-        c
-        for c, fact in zip(candidates, judged, strict=True)
-        if ownership_unclear(c.sources) and not fact.unsaved
+    clean = [
+        (candidate, fact)
+        for candidate, fact in zip(candidates, judged, strict=True)
+        if ownership_unclear(candidate.sources) and not fact.unsaved
     ]
-    judged = [
-        fact
-        for c, fact in zip(candidates, judged, strict=True)
-        if not (ownership_unclear(c.sources) and not fact.unsaved)
-    ]
+    harmless = [candidate for candidate, _fact in clean]
+    gone = {id(fact) for _candidate, fact in clean}
+    judged = [fact for fact in judged if id(fact) not in gone]
     # Rejected cwd metadata cannot enter discovery or transfer: no absolute path,
     # repository, git facts or recorded bytes survive. The existing left-behind
     # disposition supplies truthful translated disclosure AND binds the consent
@@ -2277,7 +2298,9 @@ def compute_manifest(
         from_name=from_name,
         mentioned=mentioned,
         mentioned_work=work,
-        leftovers=_leftovers(facts, home_path),
+        # The clean folders too: ``git stash`` and a commit on a branch it then left are what
+        # MAKE a folder read as clean.
+        leftovers=_leftovers([*facts, *(fact for _c, fact in clean)], home_path),
         cwd_known=cwd_known,
         cwd_unknown_reason="" if cwd_known else ("rejected" if rejected else "not_recorded"),
     )

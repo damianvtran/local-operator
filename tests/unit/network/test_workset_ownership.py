@@ -502,3 +502,78 @@ def test_files_are_read_for_secrets_only_in_a_folder_that_would_be_sent(
 
     (taken,) = _manifest(root, rig, decisions={shown: "take"}).planned
     assert [e.path for e in taken.excluded] == [f"{shown}/.env"] and len(read) == 1
+
+
+# -- review round 2 (#5714) --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "sed -i s/a/b/ $HOME/proj/.worktrees/feat/new.txt",
+        "sed -i s/a/b/ ${HOME}/proj/.worktrees/feat/new.txt",
+        "sed -i s/a/b/ proj/.worktrees/feat/new.txt",
+        "R=~/proj/.worktrees; cp /tmp/x $R/feat/new.txt",
+        "R=$HOME/proj/.worktrees; cp /tmp/x $R/feat/new.txt",
+        "D=feat; cp /tmp/x $HOME/proj/.worktrees/$D/new.txt",
+    ],
+)
+def test_a_command_names_its_folder_however_the_path_is_written(
+    root: Path, rig: Rig, spelling: str
+) -> None:
+    """M3 round 2: only ``~/`` and the full home path were found. ``$HOME/…``, a relative
+    path from the session's folder, and a path built from a variable in the same command
+    were missed, so the move went ahead without a word."""
+    _bash(root, SID, spelling)
+
+    manifest = _manifest(root, rig)
+
+    assert manifest.named_work == ("~/proj/.worktrees/feat",)
+    assert manifest.needs_answer and manifest.planned == ()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -s https://example.com/a/b/c",
+        "sed -i 's/a/b/' file.txt",
+        "sed 's|a|b|' src/nowhere.txt",
+        "git log --oneline origin/main",
+        "git show HEAD:src/module.py",
+        "git diff HEAD..origin/main",
+        "ls node_modules/.bin",
+    ],
+)
+def test_ordinary_words_with_slashes_ask_nothing(root: Path, rig: Rig, command: str) -> None:
+    """A question about a folder nobody touched teaches people to stop reading them."""
+    _bash(root, SID, command)
+
+    manifest = _manifest(root, rig)
+
+    assert manifest.empty and manifest.named_work == () and not manifest.needs_answer
+    assert manifest.mentioned == () and "No working files" in _text(manifest)
+
+
+def test_a_stash_and_a_side_branch_in_a_clean_folder_are_named_and_ask(
+    root: Path, rig: Rig
+) -> None:
+    """M4 round 2: a stash and a branch the conversation committed on and left read as a
+    clean folder, so the preview said "No working files" and neither was named."""
+    path = _add(rig, "ran", dirty=False)
+    (path / "a.txt").write_text("set aside\n", encoding="utf-8")
+    git(path, "stash", "push", "-q", "-m", "later")
+    git(path, "checkout", "-q", "-b", "side")
+    git(path, "commit", "-q", "--allow-empty", "-m", "side work")
+    git(path, "checkout", "-q", "ran")
+    _bash(root, SID, f"cd {path} && git status")
+
+    manifest = _manifest(root, rig)
+
+    assert manifest.empty and not manifest.worktrees and manifest.needs_answer
+    (left,) = manifest.leftovers
+    assert (left.repo, left.stashes, left.branches) == ("~/proj", 1, ("side",))
+    text = _text(manifest)
+    assert "No working files" not in text
+    assert "stashes: 1" in text and "side" in text
+    shown = _manifest(root, rig, preview=True)
+    assert shown.needs_answer and [r.repo for r in shown.leftovers] == ["~/proj"]

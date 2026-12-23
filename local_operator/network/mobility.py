@@ -537,8 +537,14 @@ def _nothing_to_carry_here(root: Path, session_id: str) -> bool:
         return False
     # A cwd gap (unknown cwd, mentioned worktrees) is NOT nothing: those may be the
     # session's real work, and only the gate's confirmation may let them stay.
-    # Nor is a mentioned folder with unsaved work: only this build's preview names it.
-    return bool(manifest.empty) and not manifest.cwd_gap and not manifest.mentioned_work
+    # Nor is a mentioned folder with unsaved work, or a stash or side branch in a
+    # repository its commands ran in: only this build's preview names those.
+    return (
+        bool(manifest.empty)
+        and not manifest.cwd_gap
+        and not manifest.mentioned_work
+        and not manifest.leftovers
+    )
 
 
 def stale_relay_message(root: Path | str | None = None) -> str:
@@ -5151,7 +5157,7 @@ def _workset_keep_gate(
         block["transferred"] = False
         block["consent"] = "not_applicable_keep"
         return None, _note_subagents(server, session_id, block)
-    if manifest.cwd_gap or manifest.cwd_rejected:
+    if manifest.cwd_gap or manifest.cwd_rejected or (manifest.empty and manifest.needs_answer):
         refusal, arrival, _manifest = _workset_gate_full(
             server,
             session_id,
@@ -5922,8 +5928,9 @@ def _workset_preflight_local(
     # Unknown cwd with mentioned worktrees (``Manifest.cwd_gap``): nothing is planned,
     # but they may be the session's real work, so the user decides (retest, v0.111.4).
     required = required or bool(block.get("cwd_known") is False and block.get("mentioned"))
-    # Folders the session's commands name that hold unsaved work (``Manifest.named_work``).
-    required = required or bool(block.get("named_unsaved"))
+    # Folders the session's commands name that hold unsaved work (``Manifest.named_work``),
+    # and stashes or side branches where they ran.
+    required = required or bool(block.get("named_unsaved") or block.get("only_here"))
     answer: dict[str, Any] = {
         "ok": True,
         "dry_run": True,

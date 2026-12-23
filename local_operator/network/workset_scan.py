@@ -20,8 +20,9 @@ This one streams every line once, looks for two literal strings before doing any
 else, and parses JSON only for lines that hold a tool call.
 
 This is a reader of ordinary commands, not a shell. A folder reached through something
-it cannot follow (a computed path, a script) is not in ``ran``. If a command spells its
-path out it is in ``named``, and a move names that folder's unsaved work before it goes.
+it cannot follow (a computed path, a script) is not in ``ran``. Every path a command
+writes, in whatever spelling, is in ``named``, and a move names that folder's unsaved work
+before it goes.
 """
 
 from __future__ import annotations
@@ -53,6 +54,9 @@ _STEP = re.compile(
 )
 _VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 _WORD = re.compile(_ARG)
+#: One word of a command, quotes included, so ``"$R"/feat/a.txt`` stays whole.
+_COMMAND_WORD = re.compile(r"[^\s;&|()<>`,\[\]]+")
+_QUOTING = str.maketrans("", "", "\"'\\")
 #: ``git worktree add`` options that take a value, so the value is not read as the path.
 _ADD_VALUE_OPTIONS = frozenset({"-b", "-B", "--reason"})
 #: Argument names that hold a command or program text, and those that name a folder.
@@ -72,10 +76,11 @@ class TranscriptEvidence:
     #: Files its write/edit tools named: the one thing in a transcript that says the
     #: session CHANGED something at a path, rather than ran or read there.
     wrote: set[str] = field(default_factory=set)
-    #: Paths written out in the text of its own commands (``sed -i … ~/x/a``, ``cp``,
-    #: a script). No list of commands could say which of them changed something, so
-    #: they stay as weak as a mention for PLANNING; only their unsaved work is always
-    #: checked and named (``workset.Manifest.named_work``).
+    #: Paths written in the text of its own commands (``sed -i … ~/x/a``, ``cp``, a
+    #: script), also as ``$HOME/x``, ``$R/x`` or relative (``_paths_in``). No list of
+    #: commands could say which of them changed something, so they stay as weak as a
+    #: mention for PLANNING; only their unsaved work is always checked and named
+    #: (``workset.Manifest.named_work``).
     named: set[str] = field(default_factory=set)
     mentions: set[str] = field(default_factory=set)
     #: Tool-call id -> tool name, so a provenance record can be told read from write.
@@ -181,19 +186,48 @@ def _collect_ran(
         text = arguments.get(key)
         if isinstance(text, str):
             _collect_mentions(text, home, into.named)
+            shell = key == "command"
             into.ran.update(
-                folders_in(text, home=home, cwd=here, names=kernel if key == "code" else {})
+                folders_in(
+                    text,
+                    home=home,
+                    cwd=here,
+                    names={} if shell else kernel,
+                    shell=shell,
+                    named=into.named,
+                )
             )
 
 
-def folders_in(text: str, *, home: str, cwd: str, names: dict[str, str]) -> set[str]:
+def folders_in(
+    text: str,
+    *,
+    home: str,
+    cwd: str,
+    names: dict[str, str],
+    shell: bool = False,
+    named: set[str] | None = None,
+) -> set[str]:
     """The folders ``text`` (a shell command or program) runs in or writes to.
 
-    ``names`` holds variables assigned a literal path and is updated in place.
+    ``names`` holds variables assigned a literal path and is updated in place; in a
+    ``shell`` any literal counts, because ``W=feat`` is half of ``$R/$W``. ``named``
+    receives every path the text writes (:func:`_paths_in`), each read with the folder and
+    the variables as they are at that point.
     """
     out: set[str] = set()
     here = cwd
+    words = [] if named is None else [w for w in _COMMAND_WORD.finditer(text) if "/" in w[0]]
+    read = 0
+
+    def name_words(before: int) -> None:
+        nonlocal read
+        while named is not None and read < len(words) and words[read].start() < before:
+            named.update(_paths_in(words[read][0], here, home, names))
+            read += 1
+
     for step in _STEP.finditer(text):
+        name_words(step.end())
         if step.group("add"):
             target = _worktree_add_target(step.group("add_args") or "")
             folder = _resolve(target, here, home, names) if target else ""
@@ -202,7 +236,13 @@ def folders_in(text: str, *, home: str, cwd: str, names: dict[str, str]) -> set[
             continue
         value = next((g for g in _argument_groups(step) if g), "")
         if step.group("name"):
-            assigned = _resolve(value, here, home, names) if value[:1] in ("~", "/", "$") else ""
+            if value[:1] in ("~", "/"):
+                assigned = _resolve(value, here, home, names)
+            elif shell or value[:1] == "$":
+                assigned = _expanded(value, here, home, names)
+                assigned = "" if "$" in assigned else assigned
+            else:
+                assigned = ""
             if assigned:
                 names[step.group("name")] = assigned
             continue
@@ -217,7 +257,34 @@ def folders_in(text: str, *, home: str, cwd: str, names: dict[str, str]) -> set[
         out.add(folder)
         if step.group("cd") or (step.group("kw") == "chdir"):
             here = folder
+    name_words(len(text))
     return out
+
+
+def _paths_in(word: str, here: str, home: str, names: Mapping[str, str]) -> Iterator[str]:
+    """The paths under ``home`` one word of a command writes.
+
+    Most words with a slash are not paths (``s/a/b/``, ``origin/main``, a URL), and a
+    question about a folder nobody touched teaches people to stop reading them. So:
+
+    - nothing after a colon is read: it belongs to a URL, another host or a revision;
+    - a relative word counts only when its first part exists in ``here``;
+    - a word with a part that cannot be known (``$f``, ``$(…)``) counts up to that part;
+    - like a mention, a path outside the home folder is not one: it could not move.
+    """
+    word = word.translate(_QUOTING)
+    for part in dict.fromkeys((word, word.rpartition("=")[2])):  # ``--out=x/y``, ``of=x/y``
+        text = _expanded(part.partition(":")[0], here, home, names)
+        if "$" in text:
+            text = text[: text.rfind("/", 0, text.index("$")) + 1]
+        if "/" not in text:
+            continue
+        first = text.partition("/")[0]
+        if first not in ("", "~") and not os.path.lexists(os.path.join(here, first)):
+            continue
+        path = _resolve(text, here, home, {})
+        if path.startswith(home + os.sep):
+            yield path
 
 
 def _argument_groups(step: re.Match[str]) -> list[str | None]:
@@ -239,19 +306,16 @@ def _worktree_add_target(arguments: str) -> str:
     return ""
 
 
+def _expanded(value: str, cwd: str, home: str, names: Mapping[str, str]) -> str:
+    """``value`` with its known variables replaced; an unknown one leaves a ``$``."""
+    known = {**names, "HOME": home, "PWD": cwd}
+    return _VARIABLE.sub(lambda m: known.get(m.group(1) or m.group(2)) or "$", value)
+
+
 def _resolve(value: str, cwd: str, home: str, names: Mapping[str, str]) -> str:
     """``value`` as an absolute path, or "" when it cannot be known from the text."""
-    unknown = False
-
-    def expand(match: re.Match[str]) -> str:
-        nonlocal unknown
-        name = match.group(1) or match.group(2)
-        found = home if name == "HOME" else (cwd if name == "PWD" else names.get(name, ""))
-        unknown = unknown or not found
-        return found
-
-    text = _VARIABLE.sub(expand, value.strip())
-    if unknown or not text or "$" in text or "\0" in text or text == "-":
+    text = _expanded(value.strip(), cwd, home, names)
+    if not text or "$" in text or "\0" in text or text == "-":
         return ""
     if text == "~" or text.startswith("~/"):
         text = home + text[1:]

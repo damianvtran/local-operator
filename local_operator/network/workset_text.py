@@ -362,17 +362,20 @@ def summary_lines(
         # folders and the move asks. Nothing is planned (the mention rule), so the
         # sentence says they stay, and why, instead of "No working files".
         lines = [_t(_ws.cwd_unknown(source=keeper, paths=", ".join(mentioned[:_LIST_LIMIT])))]
+        lines.extend(_only_here_lines(block, source=keeper))
         if advice:
             lines.append(_t(_ws.cwd_unknown_advice(source=keeper, device=label)))
         return lines
     if not worktrees:
         # NEVER "NO WORKING FILES" OVER A FOLDER WITH UNSAVED WORK (live moves,
         # 2026-12-23): that sentence is what let a person move away from it.
-        listed = bool(block.get("mentioned_work") or block.get("named_unsaved"))
+        stays = _only_here_lines(block, source=keeper)
+        listed = bool(stays or block.get("mentioned_work") or block.get("named_unsaved"))
         unsaved = listed or block.get("mentioned_unsaved") is True
         lines = [_t(_ws.none_of_its_own() if unsaved else _ws.none())]
         if listed:
             lines.append(_t(_ws.check_below()))
+        lines.extend(stays)
         lines.extend(_mentioned_lines(block, source=keeper))
         return lines
     sends = bool(block.get("carries_files"))
