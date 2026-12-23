@@ -57,7 +57,6 @@ from tests.unit.network.test_credentials_github import (
 PAT = "github_pat_11TEST0000000000000000000000000000000000000000000"
 PAT2 = "github_pat_ROTATED_000000000000000000001"
 GHO = "gho_test_login_token_0000000000000000000001"
-GHO2 = "gho_rotated_login_token_0000000000000000001"
 
 
 @pytest.fixture(autouse=True)
@@ -375,11 +374,12 @@ def test_read_gh_token_arms(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
     assert malformed.value.kind == "unusable"
 
 
-def test_no_source_message_names_all_three_arms_and_the_guide() -> None:
+def test_no_source_message_names_the_lendable_sources_and_the_guide() -> None:
     message = github_mod.no_source_message()
-    assert "gh CLI" in message
     assert github_mod.TOKEN_SECRET_NAME in message
+    assert "limited (fine-grained) token" in message
     assert "GitHub App" in message
+    assert "gh CLI" not in message, "a gh login is not something to set up for lending"
     assert "the ladder" in message
     assert "unaffected" in message
 
@@ -434,7 +434,7 @@ def test_clearing_the_list_through_the_settings_seam_reaches_token_arm_borrowers
     (``empty_unsets``), and the token arm must still send an explicit ``[]``.
 
     Before the fix the owner read the deleted key as "never set", sent no
-    narrowing, and a PAT/gh borrower kept the wider list with the bearer still
+    narrowing, and a token borrower kept the wider list with the bearer still
     served. Cleared here through ``settings_control.apply`` (the agent seam; the
     TUI, CLI and route share its ``reset_setting`` arm), never a hand-written YAML.
     """
@@ -501,60 +501,171 @@ def test_resolved_defaults_do_not_create_a_hand_picked_clear_marker(env: _Env) -
     assert owner_mod._token_arm_narrowing(env.root, cleared)["repositories"] == []  # noqa: SLF001
 
 
-def test_the_gh_arm_serves_the_login_the_cli_already_holds(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The DEFAULT macOS shape: hosts.yml has no token; the broker asks gh itself."""
-    log = env.home / "gh-invocations.log"
-    with _owner_for(
-        env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch, gh_log=log
-    ) as rig:
-        detail = _ask(rig)
-        assert detail["access_token"] == GHO
-        assert detail["refreshed"] is False
-        assert detail["token_expires_at_ms"] == 0
-        # The narrowing rides this arm too (see the token-arm cell's note).
-        assert detail["narrowing"]["repositories"] == [SCRATCH]
-        assert detail["narrowing"]["digest"] == github_mod.designation_digest([SCRATCH])
-        assert github_api.mint_requests == []
-        assert rig.broker._lender().outstanding() == 0  # noqa: SLF001
-    assert log.read_text(encoding="utf-8").splitlines() == ["fired"]
+# ---------------------------------------------------------------------------
+# Only a limited credential is lent
+# ---------------------------------------------------------------------------
 
 
-def test_the_file_shape_still_serves_and_never_spawns_gh(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
+def _assert_names_the_fix(message: str, command: str) -> None:
+    """One step: the prefilled form, then the existing command that saves the token."""
+    assert github_mod.limited_token_url() in message, message
+    assert command in message, message
+
+
+@pytest.mark.parametrize("shape", ["keyring", "file"])
+def test_a_gh_login_alone_is_refused_with_the_step_that_fixes_it(
+    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
-    """``--insecure-storage`` installs keep working: the file token is used as-is."""
+    """Both places gh keeps a login. gh is never asked: its token is not needed to refuse."""
     log = env.home / "gh-invocations.log"
-    _seed_gh_login(env.home, GHO)
-    _pin_gh(monkeypatch, _install_stub_gh(env.home, "stub-should-not-run", log=log))
+    _seed_gh_keyring(env, monkeypatch, token=GHO, log=log)
+    if shape == "file":
+        _seed_gh_login(env.home, GHO)
     with _owner_for(env, github_api, source="") as rig:
         detail = _ask(rig)
-    assert detail["access_token"] == GHO
-    assert not log.exists(), "a file-carried token must not spawn gh"
+    assert detail["code"] == github_mod.CODE_LIMITED_TOKEN_REQUIRED, detail
+    _assert_names_the_fix(detail["message"], github_mod.SAVE_TOKEN_COMMAND)
+    assert GHO not in json.dumps(detail)
+    assert not log.exists(), "gh must not be asked for a token that is never lent"
+    assert github_api.user_requests == []
 
 
-def test_gh_found_off_path_is_still_asked(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
+def test_the_prefilled_link_uses_documented_parameters_and_names_no_repository() -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    url = urlsplit(github_mod.limited_token_url())
+    assert (url.scheme, url.netloc) == ("https", "github.com")
+    assert url.path == "/settings/personal-access-tokens/new"
+    fields = parse_qs(url.query)
+    # GitHub docs, "Pre-filling fine-grained personal access token details using URL
+    # parameters": these names, plus one parameter per permission.
+    assert set(fields) <= {"name", "description", "expires_in", "contents", "pull_requests"}
+    assert "target_name" not in fields, "the product names no owner"
+    assert fields["contents"] == ["write"] and fields["pull_requests"] == ["write"]
+    assert 1 <= int(fields["expires_in"][0]) <= 366
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ghp_made_up_classic_000000000000000000001",
+        GHO,
+        "ghu_made_up_app_user_00000000000000000001",
+        "ghs_made_up_installation_0000000000000001",
+        "0123456789abcdef0123456789abcdef01234567",
+        "something-else-entirely",
+        "GITHUB_PAT_made_up_wrong_case_00000000001",
+    ],
+)
+def test_a_token_without_the_fine_grained_prefix_is_refused_without_a_call(
+    env: _Env, github_api: _FakeGithub, token: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The launchd lesson: gh not on PATH but in ``~/.local/bin`` is still found and asked."""
-    log = env.home / "gh-invocations.log"
-    _seed_gh_keyring(env, monkeypatch, token=GHO, log=log, on_path=False)
-    with _owner_for(env, github_api, source="") as rig:
+    _seed_secret(env.root, github_mod.TOKEN_SECRET_NAME, token)
+    with caplog.at_level("DEBUG"), _owner_for(env, github_api, source="") as rig:
         detail = _ask(rig)
-    assert detail["access_token"] == GHO
-    assert log.read_text(encoding="utf-8").splitlines() == ["fired"]
+    assert detail["code"] == github_mod.CODE_TOKEN_NOT_LIMITED, detail
+    assert github_api.user_requests == [], "a full token is not sent anywhere to be classified"
+    assert token not in json.dumps(detail) and token not in caplog.text
+
+
+@pytest.mark.parametrize("scopes", ["repo, workflow", ""])
+def test_the_prefix_with_a_scopes_header_is_refused(
+    env: _Env, github_api: _FakeGithub, scopes: str
+) -> None:
+    """The header's PRESENCE decides: a classic token with no scopes sends it empty."""
+    github_api.user_scopes = scopes
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
+        detail = _ask(rig)
+    assert detail["code"] == github_mod.CODE_TOKEN_NOT_LIMITED, detail
+    assert github_api.user_requests == [PAT]
+    assert github_mod.source_label(github_mod.SOURCE_TOKEN, env.root) == "token (not lent)"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code"),
+    [
+        (401, {"message": "Bad credentials"}, github_mod.CODE_TOKEN_UNUSABLE),
+        (403, {"message": "rate limit"}, github_mod.CODE_TOKEN_UNVERIFIED),
+        (500, {"message": "oops"}, github_mod.CODE_TOKEN_UNVERIFIED),
+        (503, {"message": "oops"}, github_mod.CODE_TOKEN_UNVERIFIED),
+        (200, {"message": "no login here"}, github_mod.CODE_TOKEN_UNVERIFIED),
+    ],
+)
+def test_a_check_github_does_not_settle_is_refused(
+    env: _Env,
+    github_api: _FakeGithub,
+    status: int,
+    body: dict[str, Any],
+    code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    github_api.user_status, github_api.user_body = status, body
+    with caplog.at_level("DEBUG"), _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
+        detail = _ask(rig)
+        assert detail["code"] == code, detail
+        # Nothing about a failure is remembered as an answer: the next ask checks again.
+        github_api.user_status, github_api.user_body = 200, {"login": "octo"}
+        assert _ask(rig)["kind"] == "grant"
+    assert PAT not in json.dumps(detail) and PAT not in caplog.text
+
+
+def test_an_unreachable_github_is_refused(
+    env: _Env, github_api: _FakeGithub, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("DEBUG"), _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
+        # A port nothing listens on: a refused connection, not a stubbed error.
+        rig.broker._github_minter = github_mod.GithubMinter(  # noqa: SLF001
+            base_url="http://127.0.0.1:9"
+        )
+        detail = _ask(rig)
+    assert detail["code"] == github_mod.CODE_TOKEN_UNVERIFIED, detail
+    assert PAT not in json.dumps(detail) and PAT not in caplog.text
+
+
+def test_a_confirmed_token_is_not_asked_about_again_until_it_changes(
+    env: _Env, github_api: _FakeGithub, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("DEBUG"), _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
+        for _ in range(3):
+            assert _ask(rig)["access_token"] == PAT
+        assert github_api.user_requests == [PAT]
+        _seed_secret(env.root, github_mod.TOKEN_SECRET_NAME, PAT2)
+        assert _ask(rig)["access_token"] == PAT2
+        assert github_api.user_requests == [PAT, PAT2]
+        # A changed token that is NOT limited is not covered by the earlier answer.
+        _seed_secret(env.root, github_mod.TOKEN_SECRET_NAME, GHO)
+        assert _ask(rig)["code"] == github_mod.CODE_TOKEN_NOT_LIMITED
+    assert PAT not in caplog.text and PAT2 not in caplog.text
+    # The check's record holds a word and a date, never the token or its digest.
+    record = github_mod._token_check_path(env.root).read_text(encoding="utf-8")  # noqa: SLF001
+    assert PAT not in record and PAT2 not in record and GHO not in record
+
+
+def test_a_grant_states_its_kind_and_expiry(env: _Env, github_api: _FakeGithub) -> None:
+    from local_operator.network.credentials.types import Grant
+
+    github_api.user_expires = "2031-01-05 10:00:00 UTC"
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
+        detail = _ask(rig)
+    grant = Grant.from_detail(detail)
+    assert grant.lent_source == github_mod.SOURCE_TOKEN
+    assert grant.lent_expires.startswith("2031-01-05")
+    # Not the App-only field: that one tells a borrower the token can be revoked here.
+    assert detail["token_expires_at_ms"] == 0
+    # A peer's text is parsed, never repeated.
+    forged = Grant.from_detail({**detail, "lent_source": "admin", "lent_expires": "\x1b[31mnow"})
+    assert forged.lent_source == "" and "now" not in forged.lent_expires
 
 
 def test_find_gh_probes_the_standard_prefixes_under_the_launchd_env(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
+    env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """B2's repro shape, isolated: launchd's PATH, gh ONLY in a standard prefix.
 
     launchd hands the relay PATH=/usr/bin:/bin:/usr/sbin:/sbin (measured on the
     operator's machine), and a Homebrew gh lives at /opt/homebrew/bin/gh —
     outside every probe that existed before this fix. The prefix fallback must
-    find it anyway and the arm must serve. The prefix is a temp directory
+    find it anyway and answer. The prefix is a temp directory
     monkeypatched over ``GH_FALLBACK_BIN_DIRS`` (a test must not write into the
     real /opt/homebrew); the REAL constant is pinned first, and the discovery
     seam is put back to the real ``shutil.which`` for this cell so the fallback
@@ -589,16 +700,14 @@ def test_find_gh_probes_the_standard_prefixes_under_the_launchd_env(
     )
 
     assert github_mod.find_gh(env.home) == str(prefix / "gh")
-    # And the arm serves through the normal door under this environment.
+    # And gh is asked there for this device's own use (``code_requests``).
     hosts = env.home / ".config" / "gh" / "hosts.yml"
     hosts.parent.mkdir(parents=True, exist_ok=True)
     hosts.write_text(
         yaml.safe_dump({"github.com": {"user": "operator", "git_protocol": "https"}}),
         encoding="utf-8",
     )
-    with _owner_for(env, github_api, source="") as rig:
-        detail = _ask(rig)
-    assert detail["access_token"] == GHO
+    assert github_mod.read_gh_token(env.home) == GHO
 
 
 def test_find_gh_probes_fallback_dirs_in_order_platform_independently(
@@ -645,38 +754,15 @@ def test_find_gh_probes_fallback_dirs_in_order_platform_independently(
     assert calls == [None, local_bin, None, local_bin, str(prefix)], calls
 
 
-def test_gh_that_cannot_answer_refuses_with_a_structural_message(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
+def test_gh_that_cannot_answer_reports_structurally(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failing gh (logged out / broken) refuses by name; its stderr is never reproduced."""
+    """The device's own read of gh: a failing gh is named; its stderr is never reproduced."""
     _seed_gh_keyring(env, monkeypatch, token="", exit_code=7)
-    with _owner_for(env, github_api, source="") as rig:
-        detail = _ask(rig)
-    assert detail["code"] == github_mod.CODE_GH_UNUSABLE, detail
-    assert "exit 7" in detail["message"]
-    assert (
-        "not logged in to any hosts" not in detail["message"]
-    ), "gh's stderr is account material and must not travel"
-
-
-def test_a_gh_re_login_reaches_the_next_serve(
-    env: _Env, github_api: _FakeGithub, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A normal re-login rewrites hosts metadata and invalidates the short cache.
-
-    A keychain-only mutation with no file change is covered by the separate TTL
-    control; replacing only the stub executable did not model gh auth login.
-    """
-    log = env.home / "gh-invocations.log"
-    with _owner_for(
-        env, github_api, github_mod.SOURCE_GH, monkeypatch=monkeypatch, gh_log=log
-    ) as rig:
-        first = _ask(rig)
-        assert first["access_token"] == GHO
-        _seed_gh_keyring(env, monkeypatch, token=GHO2, log=log)  # real login's hosts rewrite
-        second = _ask(rig)
-        assert second["access_token"] == GHO2
-        assert log.read_text(encoding="utf-8").splitlines() == ["fired", "fired"]
+    with pytest.raises(github_mod.GithubGhError) as refused:
+        github_mod.read_gh_token(env.home)
+    assert "exit 7" in str(refused.value)
+    assert "not logged in to any hosts" not in str(refused.value)
 
 
 def test_a_configured_but_broken_app_refuses_and_never_downgrades(
@@ -776,16 +862,6 @@ def test_the_share_verb_refuses_by_name_on_a_corrupt_store(
         store_path(env.root).write_bytes(original)
 
 
-def test_a_tokenless_gh_login_refuses_by_name(env: _Env, github_api: _FakeGithub) -> None:
-    path = env.home / ".config" / "gh" / "hosts.yml"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump({"github.com": {"user": "operator"}}), encoding="utf-8")
-    with _owner_for(env, github_api, source="") as rig:
-        detail = _ask(rig)
-        assert detail["code"] == github_mod.CODE_GH_UNUSABLE, detail
-        assert "no gh executable was found to ask" in detail["message"]
-
-
 def test_an_empty_ladder_refuses_with_the_one_ladder_sentence(
     env: _Env, github_api: _FakeGithub
 ) -> None:
@@ -803,8 +879,12 @@ def test_the_new_refusal_codes_render_borrower_sentences(
     from local_operator.network.credentials.types import BrokerError
 
     for code, needle in (
-        (github_mod.CODE_TOKEN_UNUSABLE, "GITHUB_TOKEN"),
-        (github_mod.CODE_GH_UNUSABLE, "gh CLI"),
+        (github_mod.CODE_LIMITED_TOKEN_REQUIRED, github_mod.SAVE_TOKEN_COMMAND),
+        # An owner that has not been updated yet still sends this one.
+        ("github_gh_unusable", github_mod.SAVE_TOKEN_COMMAND),
+        (github_mod.CODE_TOKEN_NOT_LIMITED, github_mod.REPLACE_TOKEN_COMMAND),
+        (github_mod.CODE_TOKEN_UNUSABLE, github_mod.REPLACE_TOKEN_COMMAND),
+        (github_mod.CODE_TOKEN_UNVERIFIED, "Try again shortly"),
         (github_mod.CODE_STORE_UNREADABLE, "secret store"),
         ("no_local_credential", "the ladder"),
     ):
@@ -859,18 +939,17 @@ def test_the_revoke_receipt_is_per_source() -> None:
     assert "no GitHub source is configured" in "\n".join(none_lines)
 
 
-def test_the_share_disclosure_carries_the_narrowing_honesty_clause_for_token_arms() -> None:
+def test_the_share_disclosure_carries_the_narrowing_honesty_clause_for_a_token() -> None:
     from local_operator.network import cli as network_cli
 
     app_line = network_cli._github_share_disclosure("peer-b", github_mod.SOURCE_APP)  # noqa: SLF001
     assert "authorised by the DEVICE" in app_line
     assert "copy of your login" not in app_line
 
-    for source in (github_mod.SOURCE_TOKEN, github_mod.SOURCE_GH):
-        line = network_cli._github_share_disclosure("peer-b", source)  # noqa: SLF001
-        assert "authorised by the DEVICE" in line
-        assert "nothing else through lop's own paths" in line
-        assert "treat a share like a copy of your login" in line
+    line = network_cli._github_share_disclosure("peer-b", github_mod.SOURCE_TOKEN)  # noqa: SLF001
+    assert "authorised by the DEVICE" in line
+    assert "only for the repositories you lend" in line
+    assert "whatever you allowed when you created it at GitHub" in line
 
 
 def test_a_share_is_refused_with_the_ladder_sentence_when_no_arm_resolves(
@@ -888,22 +967,57 @@ def test_a_share_is_refused_with_the_ladder_sentence_when_no_arm_resolves(
     assert refusal.value.sentence == github_mod.no_source_message()
 
 
-def test_a_gh_login_alone_is_shareable(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("seed", "code", "command"),
+    [
+        ("gh", github_mod.CODE_LIMITED_TOKEN_REQUIRED, github_mod.SAVE_TOKEN_COMMAND),
+        ("classic", github_mod.CODE_TOKEN_NOT_LIMITED, github_mod.REPLACE_TOKEN_COMMAND),
+        ("rejected", github_mod.CODE_TOKEN_UNUSABLE, github_mod.REPLACE_TOKEN_COMMAND),
+        ("good", "", ""),
+        ("github-down", "", ""),
+    ],
+)
+def test_the_share_verb_refuses_what_the_serve_path_would(
+    env: _Env,
+    github_api: _FakeGithub,
+    monkeypatch: pytest.MonkeyPatch,
+    seed: str,
+    code: str,
+    command: str,
+) -> None:
     from local_operator.network import cli as network_cli
+    from local_operator.network.types import MeshRefusal
 
-    _seed_gh_login(env.home, GHO)
     monkeypatch.setattr(network_cli, "_config_dir", lambda: env.root)
-    network_cli._require_local_credential(
-        github_mod.GITHUB_KEY, github_mod.GITHUB_KEY
-    )  # noqa: SLF001
+    minter = github_mod.GithubMinter(base_url=github_api.url)
+    monkeypatch.setattr(github_mod, "default_minter", lambda: minter)
+    if seed == "gh":
+        _seed_gh_login(env.home, GHO)
+    else:
+        _seed_secret(env.root, github_mod.TOKEN_SECRET_NAME, GHO if seed == "classic" else PAT)
+    github_api.user_status = {"rejected": 401, "github-down": 500}.get(seed, 200)
+
+    def share() -> None:
+        network_cli._require_local_credential(  # noqa: SLF001
+            github_mod.GITHUB_KEY, github_mod.GITHUB_KEY
+        )
+
+    if not code:
+        share()  # a share lends nothing by itself; every borrow still checks
+        return
+    with pytest.raises(MeshRefusal) as refusal:
+        share()
+    assert refusal.value.code == code
+    _assert_names_the_fix(refusal.value.sentence, command)
 
 
-def test_the_offer_row_exists_and_the_ledger_row_renders_for_any_arm(env: _Env) -> None:
-    """The candidate gate is ``resolve_source`` now, not App-only (§3.2, S2)."""
+def test_the_offer_row_exists_only_for_something_lendable(env: _Env) -> None:
     from local_operator.network.credentials import offers
 
-    assert offers.credential_here(github_mod.GITHUB_KEY, env.root) is False
     _seed_gh_login(env.home, GHO)
+    assert offers.credential_here(github_mod.GITHUB_KEY, env.root) is False
+    assert all(row["key"] != github_mod.GITHUB_KEY for row in offers.enumerate_candidates(env.root))
+    _seed_secret(env.root, github_mod.TOKEN_SECRET_NAME, PAT)
     assert offers.credential_here(github_mod.GITHUB_KEY, env.root) is True
     rows = offers.enumerate_candidates(env.root)
     assert {"key": github_mod.GITHUB_KEY, "kind": github_mod.GITHUB_KIND, "label": ""} in rows
@@ -930,7 +1044,7 @@ def test_the_gitlab_stub_pins_the_decided_names() -> None:
 
 
 def _push_through_the_ladder(
-    env: _Env, github_api: _FakeGithub, tmp_path: Path, source: str, token: str
+    env: _Env, github_api: _FakeGithub, tmp_path: Path, token: str
 ) -> None:
     """One real push to (loopback) github.com, exactly the sibling cell's shape.
 
@@ -943,7 +1057,6 @@ def _push_through_the_ladder(
     marker_log = env.home / "marker.log"
     _marker(marker)
     _node_gitconfig(env.home, marker, marker_log)
-    before = _tree_bytes(env.home)
 
     project_root = tmp_path / "gitroot"
     (project_root / "damianvtran").mkdir(parents=True)
@@ -982,49 +1095,25 @@ def _push_through_the_ladder(
     assert not (env.home / ".git-credentials").exists()
     marker_text = marker_log.read_text(encoding="utf-8") if marker_log.exists() else ""
     assert "host=github.com" not in marker_text
-    # The gh arm's token legitimately LIVES in its SOURCES — gh's hosts file in
-    # the file shape, the pinned stub script in the keyring shape — so those
-    # paths are compared before/after instead: delivery must not write anything,
-    # anywhere, and a stray write to a source is still a landing.
-    allowed = {env.home / ".config" / "gh" / "hosts.yml", env.home / ".local" / "bin" / "gh"}
-    before_by_name = {name: content for name, content in before}
     for root in (env.home, env.root):
         for relative, content in _tree_bytes(root):
-            if Path(root) / relative in allowed:
-                continue
             assert token.encode() not in content, f"the token reached {root}/{relative}"
-    for path in sorted(allowed):
-        if path.exists():
-            assert (
-                before_by_name.get(str(path.relative_to(env.home))) == path.read_bytes()
-            ), f"delivery rewrote {path}"
 
 
-@pytest.mark.parametrize(
-    ("source", "token"),
-    [(github_mod.SOURCE_TOKEN, PAT), (github_mod.SOURCE_GH, GHO)],
-)
-def test_a_push_through_each_token_source_succeeds_and_leaves_no_trace(
-    env: _Env,
-    github_api: _FakeGithub,
-    tmp_path: Path,
-    source: str,
-    token: str,
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_push_with_the_lent_token_succeeds_and_leaves_no_trace(
+    env: _Env, github_api: _FakeGithub, tmp_path: Path
 ) -> None:
-    """The note's gate: the real-git loopback cell, extended per source.
+    """The note's gate: the real-git loopback cell, for the token arm.
 
     The grant comes off the wire exactly as a borrower gets it, and the push
-    uses ONLY the delivered env — so "the token arms deliver like the App arm"
-    is proven by git succeeding, not by comparing field-by-field. The gh arm
-    runs the KEYRING shape (the default install): a tokenless hosts file plus
-    the pinned stub gh.
+    uses ONLY the delivered env — so "the token arm delivers like the App arm"
+    is proven by git succeeding, not by comparing field-by-field.
     """
-    with _owner_for(env, github_api, source, monkeypatch=monkeypatch) as rig:
+    with _owner_for(env, github_api, github_mod.SOURCE_TOKEN) as rig:
         detail = _ask(rig)
-        assert detail["access_token"] == token
+        assert detail["access_token"] == PAT
         assert detail["refreshed"] is False
-    _push_through_the_ladder(env, github_api, tmp_path, source, token)
-    # The arms never minted anything: no POST ever reached the fake forge.
+    _push_through_the_ladder(env, github_api, tmp_path, PAT)
+    # Nothing was minted: no POST ever reached the fake forge.
     assert github_api.mint_requests == []
     assert github_api.revoke_requests == []

@@ -338,5 +338,135 @@
     "role": "owner GitHub refusal detail",
     "tone": "plain and precise",
     "note": "count/limit are numbers. error is a technical exception class name, never raw API text. command is a literal existing CLI command. This reports a refusal and does not promise access or reset a withdrawal marker."
+  },
+  "wire.github.label_app": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.label_token": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.label_token_unchecked": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.label_token_not_lent": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.label_gh": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.expiry_on": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.expiry_soon": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.expiry_past": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.expiry_none": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.expiry_unknown": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.reason_only_gh": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.reason_token_not_limited": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.reason_token_rejected": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.reason_token_unverified": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.step_create": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.step_replace": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.step_replace_on": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.borrower_limited_required": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.borrower_token_not_limited": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.borrower_token_unusable": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.borrower_token_unverified": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.share_token_reach": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days."
+  },
+  "wire.github.ready_lends": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days. label is an already localized name for the credential, with its expiry when known."
+  },
+  "wire.github.ready_borrows": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Says which GitHub credential a device lends to the user's other devices, when it expires, and the one step that fixes a refusal. 'Limited token' is GitHub's fine-grained personal access token. gh, GitHub and GitHub App stay as they are; name is a secret name, command a literal CLI command and url a link, never translated; owner is a device label; date is YYYY-MM-DD; count is a number of days. label is an already localized name for the credential, with its expiry when known."
+  },
+  "wire.github.label_with_expiry": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Joins two finished pieces; translate only the punctuation and order. label is an already localized credential name (label_app / label_token); expiry is an already localized expiry phrase (expiry_*). The result is used inside ready_lends / ready_borrows."
+  },
+  "wire.github.reason_with_expiry": {
+    "role": "GitHub owner/borrower CLI status, refusal or readiness fragment",
+    "tone": "plain, precise, no authorization promises",
+    "note": "Joins two finished pieces; translate only the punctuation and order. reason is an already localized full sentence (reason_*), ending in its own full stop; expiry is an already localized expiry phrase (expiry_*)."
   }
 }

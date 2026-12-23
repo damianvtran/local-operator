@@ -1,9 +1,10 @@
-"""Bounded owner-side gh source reads, isolated from provider/MCP workers.
+"""Bounded owner-side GitHub source reads, isolated from provider/MCP workers.
 
 A single daemon worker is retained until its whole read finishes: timing out an
-await must not spawn replacement threads around a wedged keychain or filesystem.
-Only the raw owner login is briefly cached; repository policy is resolved afresh
-on this same isolated lane for every completed flight. No bearer is persisted.
+await must not spawn replacement threads around a wedged store or a slow GitHub.
+The stored token and the repository policy are read afresh for every completed
+flight; only GitHub's "this is a limited token" answer is remembered, briefly and
+in memory, under the token's digest. No bearer is kept or persisted.
 """
 
 from __future__ import annotations
@@ -11,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import dataclasses
 import functools
+import hashlib
 import re
 import threading
 import time
@@ -21,19 +24,31 @@ from typing import Any, Callable
 from local_operator.network.credentials import github
 
 # Successful owner grant latency observed in the incident: n=98, p90=.7s,
-# max=3.2s. Keep the whole-read deadline ABOVE gh's existing 10s subprocess
-# bound, so a real subprocess failure retains github_gh_unusable. The outer
-# bound additionally covers hosts-file/program lookup AND cold designation
-# listing. This caps caller latency, not total background HTTP work: the one
-# worker may finish warming the existing enumeration cache after a timeout.
+# max=3.2s. Keep the whole-read deadline ABOVE one GitHub call's own 10s bound, so
+# an unreachable GitHub is refused by name (github_token_unverified) rather than
+# as a busy owner. It also covers a cold designation listing. This caps caller
+# latency, not total background HTTP work: the one worker may finish warming the
+# existing enumeration cache after a timeout.
 SOURCE_TIMEOUT_S = 12.0
-# Shorter than the existing 900s permission lease; logout/account-file edits
-# invalidate immediately, and keychain-only changes are observed within 30s.
-SOURCE_CACHE_S = 30.0
+# How long one confirmed token is not asked about again. Shorter than the 900s
+# permission lease, so every renewal of a lease re-checks with GitHub; long enough
+# that the borrows of one burst of commands share a single round trip.
+LIMITED_CHECK_S = 300.0
 
 
 class SourceBusy(TimeoutError):
-    """The whole owner source read missed its bound, not an invalid gh login."""
+    """The whole owner source read missed its bound; nothing is known about the token."""
+
+
+@dataclasses.dataclass(frozen=True)
+class LendSource:
+    """What the owner has to lend: ``token``/``expires``/``designated`` for a token only."""
+
+    source: str
+    #: Out of ``repr``: asyncio prints a future's result when it reports a problem.
+    token: str = dataclasses.field(default="", repr=False)
+    expires: str = ""
+    designated: Any = None
 
 
 class NamedExecutor(concurrent.futures.ThreadPoolExecutor):
@@ -114,12 +129,12 @@ class GithubSource:
         self._deadline = 0.0
         self._wall_deadline = 0.0
         self._closed = False
-        self._token = ""
-        self._until = 0.0
-        self._stamp: tuple[int, int, int] | None = None
+        #: ``(token digest, expires)`` of the last token GitHub confirmed.
+        self._confirmed: tuple[str, str] | None = None
+        self._confirmed_at = 0.0
+        self._confirmed_wall = 0.0
         self._clock = time.monotonic
         self._wall_clock = time.time
-        self._cached_wall = 0.0
 
     def diagnostics(self) -> dict[str, int]:
         """Age of the one retained flight; never a token, path or task argument."""
@@ -130,11 +145,9 @@ class GithubSource:
     def invalidate(self) -> None:
         with self._lock:
             self._epoch += 1
-            self._token = ""
-            self._until = 0.0
-            self._stamp = None
+            self._confirmed = None
 
-    async def resolve(self, root: Path | None, minter: Any) -> tuple[str, str, Any]:
+    async def resolve(self, root: Path | None, minter: Any) -> LendSource:
         with self._lock:
             if self._closed:
                 raise SourceBusy("the GitHub source reader is closed")
@@ -159,71 +172,75 @@ class GithubSource:
             deadline, wall_deadline = self._deadline, self._wall_deadline
             remaining = min(deadline - self._clock(), wall_deadline - self._wall_clock())
         if remaining <= 0:
-            raise SourceBusy("the in-flight GitHub login read already timed out")
+            raise SourceBusy("the in-flight GitHub source read already timed out")
         try:
             # Shield the flight: cancelling one caller must not cancel a source
             # another caller joined, nor free the slot while its worker runs.
             result = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), remaining)
         except asyncio.TimeoutError as exc:
-            raise SourceBusy("the whole GitHub login read timed out") from exc
+            raise SourceBusy("the whole GitHub source read timed out") from exc
         with self._lock:
             if self._closed or result[0] != self._epoch:
                 raise SourceBusy("the GitHub source changed during its read")
             # Darwin's monotonic clock can exclude sleep. A resumed owner must
-            # not deliver a flight or cache whose wall bound already ran out
-            # while its lid was closed. A backwards step fails closed too.
+            # not deliver a flight whose wall bound already ran out while its lid
+            # was closed. A backwards step fails closed too.
             if self._clock() >= deadline or self._wall_clock() >= wall_deadline:
                 raise SourceBusy("the GitHub source read exceeded its wall deadline")
-            if (
-                result[1] == github.SOURCE_GH
-                and not 0 <= self._wall_clock() - self._cached_wall < SOURCE_CACHE_S
-            ):
-                raise SourceBusy("the GitHub source cache expired during its read")
-        return result[1], result[2], result[3]
+        return result[1]
 
     def _run(
         self, future: concurrent.futures.Future[Any], epoch: int, root: Path | None, minter: Any
     ) -> None:
         try:
-            # The ladder's gh-presence probe also reads hosts/program metadata;
-            # doing it on the loop before this flight would escape the bound.
+            # The store read can block too; doing it on the loop before this
+            # flight would escape the bound.
             source = github.resolve_source(root)
-            if source != github.SOURCE_GH:
-                with self._lock:
-                    self._token, self._until, self._stamp = "", 0.0, None
-                future.set_result((epoch, source, "", None))
+            if source != github.SOURCE_TOKEN:
+                # The App mints on its own path, and nothing else is ever lent.
+                future.set_result((epoch, LendSource(source)))
                 return
-            path = github.gh_hosts_path()
-            try:
-                stat = path.stat()
-                stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-            except FileNotFoundError:
-                stamp = None
-            with self._lock:
-                token = (
-                    self._token
-                    if self._stamp == stamp
-                    and self._clock() < self._until
-                    and 0 <= self._wall_clock() - self._cached_wall < SOURCE_CACHE_S
-                    else ""
-                )
-            if not token:
-                token = github.read_gh_token()
-                # Do not warm the cache after logout/revoke/panic. A future
-                # result from the previous epoch is likewise rejected by resolve.
+            # The hint is read before the token (``check_stored_token``).
+            hint = github.source_hint(source, root)
+            token = github.read_token_secret(root)
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            expires = self._confirmed_expires(digest)
+            if expires is None:
+                expires = github.check_stored_token(root, token, hint=hint, minter=minter)
                 with self._lock:
+                    # A result from before a revoke or panic is not remembered.
                     if self._epoch == epoch and not self._closed:
-                        self._token, self._stamp = token, stamp
-                        self._until = self._clock() + SOURCE_CACHE_S
-                        self._cached_wall = self._wall_clock()
-            designated = github.designation(
-                root, source=github.SOURCE_GH, token=token, minter=minter
-            )
-            future.set_result((epoch, source, token, designated))
+                        self._confirmed = (digest, expires)
+                        self._confirmed_at = self._clock()
+                        self._confirmed_wall = self._wall_clock()
+            designated = github.designation(root, source=source, token=token, minter=minter)
+            future.set_result((epoch, LendSource(source, token, expires, designated)))
         except BaseException as exc:
-            if isinstance(exc, github.GithubGhError):
-                self.invalidate()
             future.set_exception(exc)
+        finally:
+            # The finished flight carries the token; its callers hold their own
+            # reference, so this object keeps none between asks.
+            with self._lock:
+                if self._future is future:
+                    self._future = None
+
+    def _confirmed_expires(self, digest: str) -> str | None:
+        """The remembered ``expires`` for this exact token, or ``None`` to ask GitHub.
+
+        Both clocks must agree (a monotonic clock can exclude sleep), and a
+        remembered answer never outlives the token's own expiry.
+        """
+        with self._lock:
+            if self._confirmed is None or self._confirmed[0] != digest:
+                return None
+            expires = self._confirmed[1]
+            wall = self._wall_clock()
+            if not 0 <= self._clock() - self._confirmed_at < LIMITED_CHECK_S:
+                return None
+            if not 0 <= wall - self._confirmed_wall < LIMITED_CHECK_S:
+                return None
+        ends = github.expires_at(expires)
+        return None if ends and wall >= ends else expires
 
     def close(self, timeout: float = 5.0) -> None:
         self.invalidate()

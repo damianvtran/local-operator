@@ -936,6 +936,8 @@ class MeshCredentialClient:
             grant_expires_at_ms=grant.grant_expires_at_ms,
             hold_until_ms=grant.hold_until_ms,
             held_offline=grant.held_offline,
+            lent_source=grant.lent_source,
+            lent_expires=grant.lent_expires,
         )
         # THE DURABLE HALF OF A SUCCESSFUL BORROW. The grant itself lives only in
         # memory (``GrantCache``), so without this row a restarted session has no
@@ -1390,7 +1392,7 @@ class MeshCredentialClient:
             # The same only-when-present rule for the selection inputs.
             extra.update(_selection_fields(affinity, demote_credential_ids))
             # GitHub's whole source bound must answer before this control hop
-            # closes, while preserving the existing 10s gh-unusable distinction.
+            # closes, so a slow owner read is reported as busy and not as silence.
             # Other provider/MCP callers retain their existing short budget.
             from local_operator.network.credentials.github_source import (
                 SOURCE_TIMEOUT_S,
@@ -1954,10 +1956,11 @@ class MeshCredentialClient:
         a share revoke or a lost membership DELETEs it at once
         (:meth:`_revoke_dropped_github`). The token's own expiry still wins inside
         :meth:`Grant.hold_end_ms`: an App installation token (1 h) or an MCP access
-        token (the server's ``expires_in``) ends the hold early; a PAT or ``gh``
-        token rides the full hold. An MCP refresh token never leaves the owner, and
-        an MCP 401 drops the slot before it re-asks (``BrokeredBearerAuth``), so a
-        bearer the server refused is never served from the hold again.
+        token (the server's ``expires_in``) ends the hold early; a PAT rides the
+        full hold, or until its own expiry when the owner knows it. An MCP refresh
+        token never leaves the owner, and an MCP 401 drops the slot before it re-asks
+        (``BrokeredBearerAuth``), so a bearer the server refused is never served from
+        the hold again.
         DEVICE-BOUND providers stay excluded: their login cannot be brokered at all.
 
         Every offline serve is counted in a ``credential.held_served`` receipt and

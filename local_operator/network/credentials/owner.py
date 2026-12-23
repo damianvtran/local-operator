@@ -154,8 +154,8 @@ REMOTE_QUOTA_BLOCK_MAX_MS = 60_000
 REPORT_BLOCK_MIN_INTERVAL_S = 300.0
 
 #: The number of worker threads the broker's loop uses for blocking sections.
-#: Shared by MCP lock acquisition, provider fences and App/listing work. The gh
-#: login has a separate bounded lane so it cannot wait behind those tasks.
+#: Shared by MCP lock acquisition, provider fences and App/listing work. The GitHub
+#: source has a separate bounded lane so it cannot wait behind those tasks.
 LOOP_EXECUTOR_THREADS = 2
 
 #: Bounded join for :meth:`_BrokerLoop.close` (the #2913 shape). A broker loop
@@ -1744,7 +1744,7 @@ class MeshCredentialBroker:
         "revocation requested" (G9 review R1-1): the DELETE reaches only the
         lender's IN-MEMORY registry, so after a relay restart a ledger row can name
         a token nothing will revoke. Deliberately NOT :meth:`lent_hold_until_ms` —
-        that map also records PAT/``gh`` arms, which no DELETE reaches.
+        that map also records token lends, which no DELETE reaches.
         """
         lender = self._github_lender
         if lender is None or not github_app.is_github_key(key):
@@ -1771,7 +1771,7 @@ class MeshCredentialBroker:
     def _github_scope_refusal(self, key: str, by: str) -> BrokerError | None:
         """No forge source supplies a verified read-only account identity today.
 
-        App/config labels, a PAT, gh login and a peer's account_ref cannot prove
+        App/config labels, a PAT and a peer's account_ref cannot prove
         it. With an account-specific deny, refuse ambiguity BEFORE resolving a
         source, extracting its key/token, or queueing an upstream mint. Never
         hold the consent flock while network/subprocess work awaits; current
@@ -1822,15 +1822,17 @@ class MeshCredentialBroker:
     ) -> Any:
         """Serve one github bearer from the owner's source ladder (§3.2).
 
-        The arm and repository policy are resolved at every serve. The gh raw
-        login alone has a short memory cache (hosts edits/revoke/panic invalidate;
-        keychain-only changes are bounded by its TTL), not a per-request keychain
-        subprocess. PAT rotation remains fresh. Arms 2/3 return the token
-        itself with ``refreshed: false`` and NO lender registration — nothing
-        was minted here, so there is no window-end DELETE to schedule, and the
-        revocation receipt says why. A configured-but-broken arm refuses BY
-        NAME rather than falling through: falling through would silently lend a
-        wider credential than the one the operator set up.
+        THE ONE DOOR: first grants, renewals, forced refreshes and the relay's
+        re-ask after an outage all arrive here, so what may be lent is decided
+        once. Only the App or a token GitHub confirmed as fine-grained is served;
+        a ``gh`` login and every other kind of token are refused by name, which a
+        borrower holding an older lend meets at its next ask.
+
+        The source and repository policy are resolved at every serve. The token
+        arm returns the token itself with ``refreshed: false`` and NO lender
+        registration — nothing was minted here, so there is no window-end DELETE to
+        schedule, and the revocation receipt says why. A configured-but-broken
+        source refuses BY NAME rather than falling through to another one.
         """
         common: dict[str, Any] = {
             "key": key,
@@ -1849,9 +1851,7 @@ class MeshCredentialBroker:
         if scope_refusal is not None:
             return scope_refusal
         try:
-            source, gh_token, gh_designated = await self._github_source.resolve(
-                self.root, self._github_minter
-            )
+            lend = await self._github_source.resolve(self.root, self._github_minter)
         except SourceBusy:
             denied = self._github_timeout_denial(key, by)
             if denied is not None:
@@ -1866,82 +1866,56 @@ class MeshCredentialBroker:
                 message="this device could not read its GitHub login in time; retry shortly",
                 **common,
             )
-        except github_app.GithubGhError as exc:
+        except github_app.GithubTokenError as exc:
+            if exc.kind == "absent":
+                # A race with the presence probe (the secret was removed between
+                # describe and read): the honest answer is an empty ladder's.
+                return BrokerError(
+                    code="no_local_credential", message=github_app.no_source_message(), **common
+                )
             return BrokerError(
-                code="no_local_credential" if exc.kind == "absent" else github_app.CODE_GH_UNUSABLE,
-                message=github_app.no_source_message() if exc.kind == "absent" else str(exc),
+                code=github_app.token_refusal_code(exc.kind),
+                retry_after_ms=30_000 if exc.kind == "unverified" else 0,
+                message=str(exc),
                 **common,
             )
-        if source == github_app.SOURCE_APP:
+        if lend.source == github_app.SOURCE_APP:
             return self._note_lent_hold(
                 key,
                 by,
                 await self._serve_github_app(key=key, provider=provider, by=by, common=common),
             )
-        if source == github_app.SOURCE_UNREADABLE:
+        if lend.source == github_app.SOURCE_UNREADABLE:
             # THE LADDER STOPS HERE (M1): the store exists but cannot be read, so
-            # a narrower arm may be hiding in it — serving anything wider (the gh
-            # login) would be the silent downgrade this policy forbids.
+            # what the operator set up in it is unknown.
             return BrokerError(
                 code=github_app.CODE_STORE_UNREADABLE,
                 message=(
                     "the secret store on this device exists but could not be read, so the "
-                    "GitHub source ladder cannot be resolved — nothing was lent, and no "
-                    "wider source is substituted while it is unreadable (repair or restore "
-                    "the store on this device; the network guide has the ladder)"
+                    "GitHub source ladder cannot be resolved — nothing was lent (repair or "
+                    "restore the store on this device; the network guide has the ladder)"
                 ),
                 **common,
             )
-        if source in (github_app.SOURCE_TOKEN, github_app.SOURCE_GH):
-            designated = None
-            scope_refusal = self._github_scope_refusal(key, by)
-            if scope_refusal is not None:
-                return scope_refusal
-            try:
-                if source == github_app.SOURCE_TOKEN:
-                    token = github_app.read_token_secret(self.root)
-                else:
-                    # Both the token and fresh policy came from the same bounded
-                    # lane: even a cached policy read must not queue on defaults.
-                    token, designated = gh_token, gh_designated
-            except (github_app.GithubTokenError, github_app.GithubGhError) as exc:
-                if exc.kind == "absent":
-                    # A race with the presence probe (the secret or hosts file was
-                    # removed between describe and read): the honest answer is the
-                    # one an empty ladder gives.
-                    return BrokerError(
-                        code="no_local_credential",
-                        message=github_app.no_source_message(),
-                        **common,
-                    )
-                code = (
-                    github_app.CODE_TOKEN_UNUSABLE
-                    if source == github_app.SOURCE_TOKEN
-                    else github_app.CODE_GH_UNUSABLE
-                )
-                return BrokerError(code=code, message=str(exc), **common)
-            # The token arms are narrowed by the borrower's helper ALONE (§3.4),
-            # so the list it enforces must be a real one: the explicit
-            # designation, or what THIS login can push to minus opt-outs. An
-            # unavailable list refuses here instead of lending a token whose
-            # helper would then refuse every push without saying why.
-            if source == github_app.SOURCE_TOKEN:
-                designated = await asyncio.get_running_loop().run_in_executor(
-                    None,
-                    functools.partial(
-                        github_app.designation,
-                        self.root,
-                        source=source,
-                        token=token,
-                        minter=self._lender().minter,
-                    ),
-                )
+        if lend.source == github_app.SOURCE_GH:
+            return BrokerError(
+                code=github_app.CODE_LIMITED_TOKEN_REQUIRED,
+                message=github_app.limited_token_required_message(),
+                **common,
+            )
+        if lend.source == github_app.SOURCE_TOKEN:
+            designated = lend.designated
             if designated is None:
                 return BrokerError(
                     code="internal",
                     message="GitHub repository scope could not be verified",
                     **common,
-                )  # both supported source arms resolve policy
+                )
+            # A token is narrowed by the borrower's helper ALONE (§3.4), so the
+            # list it enforces must be a real one: the explicit designation, or
+            # what THIS token can push to minus opt-outs. An unavailable list
+            # refuses here instead of lending a token whose helper would then
+            # refuse every push without saying why.
             refusal = self._github_designation_refusal(
                 designated,
                 limit=github_app.MAX_DESIGNATED_REPOSITORIES,
@@ -1959,7 +1933,8 @@ class MeshCredentialBroker:
                 key,
                 by,
                 self._grant_from_owner_token(
-                    token=token,
+                    token=lend.token,
+                    expires=lend.expires,
                     key=key,
                     provider=provider,
                     common=common,
@@ -2063,6 +2038,7 @@ class MeshCredentialBroker:
             access_token=minted.token,
             kind="bearer",
             token_expires_at_ms=minted.expires_at_ms,
+            lent_source=github_app.SOURCE_APP,
             grant_expires_at_ms=grant_exp,
             # The borrower holds this token through the offline hold (2026-11-14,
             # "Yes, GitHub and MCP"); for the App arm the hold ends at the token's
@@ -2157,38 +2133,42 @@ class MeshCredentialBroker:
         self,
         *,
         token: str,
+        expires: str,
         key: str,
         provider: str,
         common: dict[str, Any],
         repositories: Sequence[str],
     ) -> Any:
-        """The Grant arms 2/3 serve: NO registration and no server-side revoke.
+        """The Grant the token arm serves: NO registration and no server-side revoke.
 
         ``refreshed: false`` is a fact here, not an observation — nothing was
         minted or rotated by this serve; the value is whatever the owner's
         source holds at this instant, re-read on every serve (§3.3).
-        ``token_expires_at_ms = 0`` is the store's own encoding for "no known
-        expiry"; a PAT can still expire at the forge, and a user token lives
-        until it is revoked there, so the revoke receipt names that end instead
-        of inventing a ceiling (``cli.py``'s per-source copy). The grant window
-        below is what lop promises about ITS OWN hand-off, not what the token
+        ``token_expires_at_ms`` stays ``0``: borrowers of every version read a
+        non-zero value there as "an App token GitHub can revoke"
+        (``github.is_installation_grant``). The date GitHub stated travels in
+        ``lent_expires`` as information, and shortens the hold below. The grant
+        window is what lop promises about ITS OWN hand-off, not what the token
         promises.
         """
         from local_operator.network.credentials import github_token_hold_s
 
         now_ms = int(time.time() * 1000)
         ttl_ms = int(_grant_ttl_s(self.root) * 1000)
+        ends_ms = int(github_app.expires_at(expires) * 1000)
         return Grant(
             access_token=token,
             kind="bearer",
             token_expires_at_ms=0,
+            lent_source=github_app.SOURCE_TOKEN,
+            lent_expires=expires,
             grant_expires_at_ms=now_ms + ttl_ms,
-            # A PAT or ``gh`` token has no revoke endpoint, so its hold has its own
+            # A PAT has no revoke endpoint, so its hold has its own
             # cap (``github_token_hold_s``, default = the whole hold — the operator's
             # "Full 24 h for personal tokens too", 2026-11-14). ``min`` so the cap can
             # only shorten what ``_offline_hold_until_ms`` states.
             hold_until_ms=min(
-                _offline_hold_until_ms(self.root, now_ms, 0, now_ms + ttl_ms),
+                _offline_hold_until_ms(self.root, now_ms, ends_ms, now_ms + ttl_ms),
                 max(now_ms + int(github_token_hold_s(self.root) * 1000), now_ms + ttl_ms),
             ),
             credential_ref=CredentialRef(
@@ -4030,7 +4010,7 @@ def revoke_lent_on_removal(server: Any, network_id: str, device_ids: Iterable[st
     names removed devices (received) and after a ``leave``. Reads the EXISTING
     broker only (a relay that never brokered minted nothing), leaves another
     network's broker alone, and never raises: the removal is already committed.
-    PAT/``gh`` tokens have no revoke endpoint; this only reaches App tokens.
+    A PAT has no revoke endpoint; this only reaches App tokens.
     """
     from local_operator.network.credentials import github as github_app
 

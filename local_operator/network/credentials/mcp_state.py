@@ -95,6 +95,12 @@ STATE_FOR_CODE: dict[str, str] = {
     "no_local_credential": "expired",
     "interactive_required": "expired",
     "refresh_failed": "expired",
+    # GitHub: the owner has nothing it may lend until a person sets a limited token
+    # up there. Recorded so a lend that ended this way keeps saying why, instead of
+    # reading as "last worked" once the observation's TTL passes.
+    "github_limited_token_required": "expired",
+    "github_token_not_limited": "expired",
+    "github_token_unusable": "expired",
     "not_a_holder": "revoked",
     "revoked": "revoked",
     "member_not_active": "revoked",

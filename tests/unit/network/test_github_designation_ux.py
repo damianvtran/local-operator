@@ -148,63 +148,49 @@ def test_presentation_tags_cannot_change_quota_auth_retry_or_legacy_absent_reaso
         assert result.is_holder_exclusion == (reason == "holder_excluded")
 
 
-def _gh_cache(holder: Any, *, hint: str) -> None:
-    _config(holder.root, source="gh")
-    github_mod._safe_write_cache(
-        holder.root,
-        {
-            "arm": github_mod.SOURCE_GH,
-            "identity": github_mod.source_identity(github_mod.SOURCE_GH, token=TOKEN),
-            "hint": hint,
-            "fetched_at": time.time(),
-            "repositories": ["account-one/private"],
-        },
-    )
-
-
 def test_an_unreadable_account_hint_is_unknown_not_an_earlier_login(
     env: Any,
     monkeypatch: pytest.MonkeyPatch,  # noqa: F811 — fixture by import
 ) -> None:
-    _gh_cache(env, hint="")
-    monkeypatch.setattr(github_mod, "_read_gh_hosts", lambda home=None: {})
-    result = github_mod.designation(
-        env.root, source=github_mod.SOURCE_GH, allow_fetch=False, home=env.home
+    _config(env.root, source="token")
+    github_mod._safe_write_cache(
+        env.root,
+        {
+            "arm": github_mod.SOURCE_TOKEN,
+            "identity": github_mod.source_identity(github_mod.SOURCE_TOKEN, token=TOKEN),
+            "hint": "",
+            "fetched_at": time.time(),
+            "repositories": ["account-one/private"],
+        },
     )
+    monkeypatch.setattr(github_mod, "source_hint", lambda *a, **k: "")
+    result = github_mod.designation(env.root, source=github_mod.SOURCE_TOKEN, allow_fetch=False)
     assert result.repositories == ()
     assert "unknown" in result.error and "earlier" not in result.error
 
 
-@pytest.mark.parametrize("variable", ["GH_TOKEN", "GITHUB_TOKEN"])
-def test_an_environment_login_does_not_reuse_the_hosts_accounts_hint_or_list(
+def test_repos_with_only_a_gh_login_gives_the_step_and_no_list(
     env: Any,
     monkeypatch: pytest.MonkeyPatch,
-    variable: str,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],  # noqa: F811
 ) -> None:
-    _gh_cache(env, hint="gh:account-one")
-    monkeypatch.setattr(
-        github_mod, "_read_gh_hosts", lambda home=None: {"github.com": {"user": "account-one"}}
+    """A list an earlier version cached for the gh login is not what is lent now."""
+    monkeypatch.setattr(github_mod, "resolve_source", lambda *a, **k: github_mod.SOURCE_GH)
+    github_mod._safe_write_cache(
+        env.root,
+        {
+            "arm": github_mod.SOURCE_GH,
+            "identity": github_mod.source_identity(github_mod.SOURCE_GH, token=TOKEN),
+            "hint": "gh:account-one",
+            "fetched_at": time.time(),
+            "repositories": ["account-one/private"],
+        },
     )
-    monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    # Positive control: without an override the current metadata matches.
-    same = github_mod.designation(
-        env.root, source=github_mod.SOURCE_GH, allow_fetch=False, home=env.home
-    )
-    assert same.repositories == ("account-one/private",)
-    monkeypatch.setenv(variable, "synthetic-different-account-credential")
-    assert github_mod.source_hint(github_mod.SOURCE_GH, env.root, home=env.home) != "gh:account-one"
-    other = github_mod.designation(
-        env.root, source=github_mod.SOURCE_GH, allow_fetch=False, home=env.home
-    )
-    assert other.repositories == ()
-    assert "unknown" in other.error and "earlier" not in other.error
-    # The authorization match remains credential-bound, not a metadata hint.
-    assert github_mod.source_identity(
-        github_mod.SOURCE_GH, token=TOKEN
-    ) != github_mod.source_identity(
-        github_mod.SOURCE_GH, token="synthetic-different-account-credential"
-    )
+    assert _cli("credential", "github", "repos") == 1
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert "account-one/private" not in said
+    assert github_mod.limited_token_url() in said and github_mod.SAVE_TOKEN_COMMAND in said
 
 
 def test_including_a_mistyped_opt_out_is_harmless_cleanup_not_another_spelling_warning(

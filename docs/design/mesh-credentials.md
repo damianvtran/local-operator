@@ -769,7 +769,7 @@ exist.
 before its window ends (`GrantCache.get`). The gate is keyed on the key, not on
 how the owner sourced the token. `458a1474a4b` gave the reason for an App
 installation token — freshly minted and narrowed, not a provider login
-generation — but the owner's own token from the `token` or `gh` arm of the
+generation — but the owner's own token from the `token` arm of the
 GitHub source ladder (`owner._grant_from_owner_token`) takes the same path.
 Neither path avoids the problem below: both accept it, for at most the grant
 window.

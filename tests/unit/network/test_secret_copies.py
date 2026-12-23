@@ -30,7 +30,7 @@ import logging
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -562,3 +562,256 @@ def test_the_snapshot_survives_a_half_built_mesh() -> None:
     text = _sync_snapshot(SimpleNamespace(), step_code=None)
     assert text.startswith("sync snapshot:")
     assert text.count("<unavailable: AttributeError>") >= 5, text
+
+
+# ---------------------------------------------------------------------------
+# The GitHub token's copy is held to the limited-token rule of the lend
+# ---------------------------------------------------------------------------
+
+#: Made up. Only the prefix and the loopback GitHub's answer matter.
+_LIMITED = b"github_pat_made-up"
+_CLASSIC = b"ghp_made-up"
+
+
+@pytest.fixture()
+def token_mesh(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[SimpleNamespace]:
+    """``secret_mesh`` plus a loopback GitHub for the owner's token check."""
+    from local_operator.network.credentials import github as github_mod
+    from tests.unit.network.test_credentials_github import _FakeGithub
+
+    mesh = request.getfixturevalue("secret_mesh")
+    mesh.api = _FakeGithub("unused: nothing is minted here")
+    minter = github_mod.GithubMinter(base_url=mesh.api.url)
+    monkeypatch.setattr(github_mod, "default_minter", lambda: minter)
+    try:
+        yield mesh
+    finally:
+        mesh.api.close()
+
+
+def _grant_row(mesh: Any, key: str) -> None:
+    """The share as an earlier version left it: a holder row on both devices.
+
+    Written straight to the documents, because the share verb now refuses it.
+    """
+    from local_operator.network.credentials import placement as placement_mod
+
+    for root in (mesh.a.root, mesh.b.root):
+        document = placement_mod.PlacementDocument.load(
+            mesh.network_id, root, self_device=mesh.owner
+        )
+        document.declare(
+            key,
+            owner_device=mesh.owner,
+            owner_device_name="owner",
+            kind="store-secret",
+            by=mesh.owner,
+        )
+        document.grant(key, mesh.member, scope="device", by=mesh.owner)
+        document.save()
+
+
+def _ask_copy(mesh: Any, key: str, **extra: Any) -> dict[str, Any]:
+    from local_operator.network.credentials.owner import MeshCredentialBroker
+
+    broker = MeshCredentialBroker(
+        root=mesh.a.root,
+        self_device=mesh.owner,
+        self_device_name="owner",
+        network_id=mesh.network_id,
+        audit=mesh.a.audit,
+    )
+    try:
+        frame = {"kind": "copy", "key": key, "gen": 1, "held": 0, "from_device": mesh.member}
+        return sync.owner_copy(broker, SimpleNamespace(device_id=mesh.member), {**frame, **extra})
+    finally:
+        broker.close()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "secret:GITHUB_TOKEN",
+        "secret:github_token",
+        "secret:GitHub_Token",
+        "secret: GITHUB_TOKEN ",
+        "secret:\uff27\uff29\uff34\uff28\uff35\uff22_TOKEN",
+    ],
+    ids=["exact", "lower", "mixed", "padded", "fullwidth"],
+)
+def test_no_spelling_of_the_row_copies_a_token_that_is_not_limited(
+    token_mesh: Any, key: str
+) -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    mesh = token_mesh
+    assert github_mod.is_token_secret_key(key)
+    mesh.store_a.set(key.removeprefix("secret:"), _CLASSIC, description="")
+    _grant_row(mesh, key)
+    detail = _ask_copy(mesh, key)
+    assert detail["kind"] == "error", "a full token was copied"
+    # A padded key names no placement row at all, so that spelling stops one step earlier.
+    expected = "not_a_holder" if " " in key else github_mod.CODE_TOKEN_NOT_LIMITED
+    assert detail["code"] == expected, detail
+    assert _CLASSIC.decode() not in str(detail) and _CLASSIC.hex() not in str(detail)
+    assert mesh.api.user_requests == [], "a full token is not sent anywhere to be classified"
+    # And the tick never announces it, so a member is not asked to fetch it.
+    _network, frames = mesh.engine_a._pending_announces(mesh.member)  # noqa: SLF001
+    assert [frame for frame in frames if frame["key"] == key] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "scopes", "code"),
+    [
+        (200, "repo", "github_token_not_limited"),
+        (401, None, "github_token_unusable"),
+        (500, None, "github_token_unverified"),
+    ],
+)
+def test_the_copy_fails_closed_on_every_answer_that_is_not_yes(
+    token_mesh: Any, status: int, scopes: str | None, code: str
+) -> None:
+    mesh = token_mesh
+    key = "secret:GITHUB_TOKEN"
+    mesh.store_a.set("GITHUB_TOKEN", _LIMITED, description="")
+    _grant_row(mesh, key)
+    mesh.api.user_status, mesh.api.user_scopes = status, scopes
+    detail = _ask_copy(mesh, key)
+    assert (detail["kind"], detail["code"]) == ("error", code), detail
+    assert _LIMITED.hex() not in str(detail)
+
+
+def test_a_limited_token_still_copies_and_a_held_one_needs_no_call(token_mesh: Any) -> None:
+    """The use the copy exists for: an MCP server's ``ref:GITHUB_TOKEN``."""
+    mesh = token_mesh
+    key = "secret:GITHUB_TOKEN"
+    mesh.store_a.set("GITHUB_TOKEN", _LIMITED, description="")
+    assert _lop_network("credential", "share", key, "--with", mesh.b.identity.name) == 0
+    copied = _ask_copy(mesh, key)
+    assert copied["kind"] == "copy", copied
+    assert bytes.fromhex(copied["value"]["value"]) == _LIMITED
+    asked = len(mesh.api.user_requests)
+    again = _ask_copy(mesh, key, held=int(copied["gen"]), held_digest=copied["digest"])
+    assert again["kind"] == "in_sync"
+    assert len(mesh.api.user_requests) == asked, "nothing moves, so nothing is asked"
+    # Not even with GitHub down: a working copy must not read as unavailable.
+    mesh.api.user_status = 500
+    again = _ask_copy(mesh, key, held=int(copied["gen"]), held_digest=copied["digest"])
+    assert again["kind"] == "in_sync"
+    # A held digest is only a claim: a wrong one buys no copy without the check.
+    forged = _ask_copy(mesh, key, held=1, held_digest="sha256:" + "0" * 64)
+    assert forged["code"] == "github_token_unverified", forged
+
+
+def test_the_share_verb_refuses_the_row_with_the_step(
+    token_mesh: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_operator.network.credentials import github as github_mod
+
+    mesh = token_mesh
+    mesh.store_a.set("GITHUB_TOKEN", _CLASSIC, description="")
+    capsys.readouterr()
+    assert _lop_network("credential", "share", "GITHUB_TOKEN", "--with", mesh.b.identity.name) != 0
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert github_mod.limited_token_url() in said
+    assert github_mod.REPLACE_TOKEN_COMMAND in said
+    assert _CLASSIC.decode() not in said
+
+
+def test_a_copy_delivered_before_the_rule_is_removed_at_the_next_sync(
+    token_mesh: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over the real relay: an earlier version copied a full token; the next tick ends it."""
+    from local_operator.network.credentials import github as github_mod
+
+    mesh = token_mesh
+    key = "secret:GITHUB_TOKEN"
+    mesh.store_a.set("GITHUB_TOKEN", _CLASSIC, description="")
+    _grant_row(mesh, key)
+    with monkeypatch.context() as earlier:
+        earlier.setattr(github_mod, "is_token_secret_key", lambda _key: False)
+        assert sync.credentials_sync_step(mesh.a, mesh.member) in ("scheduled", "in_sync")
+        assert net_fixtures.wait_for(lambda: _member_has(mesh.b.root, "GITHUB_TOKEN"))
+
+        def acked() -> bool:
+            state = SyncState.load(mesh.network_id, mesh.a.root)
+            return bool(state.ack_for(mesh.member, key))
+
+        assert net_fixtures.wait_for(acked)
+    assert sync.credentials_sync_step(mesh.a, mesh.member) in ("scheduled", "in_sync")
+    assert net_fixtures.wait_for(lambda: not _member_has(mesh.b.root, "GITHUB_TOKEN"))
+    # The owner's own secret is untouched.
+    assert mesh.store_a.get("GITHUB_TOKEN") == _CLASSIC
+
+
+def _tick(mesh: Any) -> None:
+    assert sync.credentials_sync_step(mesh.a, mesh.member) in ("scheduled", "in_sync", None)
+
+
+def _owner_acked(mesh: Any, key: str, name: str) -> bool:
+    """The member holds the owner's CURRENT value and the owner recorded it."""
+    meta = sync._read_secret_value(key, mesh.a.root)  # noqa: SLF001
+    ack = SyncState.load(mesh.network_id, mesh.a.root).ack_for(mesh.member, key) or {}
+    return bool(meta) and ack.get("digest") == meta["digest"] and _member_has(mesh.b.root, name)
+
+
+def test_the_check_per_reconcile_pass_and_per_value(token_mesh: Any) -> None:
+    """Over the real relay: one GitHub request per NEW value, none per pass."""
+    mesh = token_mesh
+    key, name = "secret:GITHUB_TOKEN", "GITHUB_TOKEN"
+    mesh.store_a.set(name, _LIMITED, description="")
+    _grant_row(mesh, key)
+
+    # The check cannot be completed: nothing arrives.
+    mesh.api.user_status = 500
+    _tick(mesh)
+    assert net_fixtures.wait_for(lambda: len(mesh.api.user_requests) >= 1)
+    time.sleep(0.5)  # a copy that was wrongly sent would land in this window
+    assert not _member_has(mesh.b.root, name)
+
+    mesh.api.user_status = 200
+    _tick(mesh)
+    assert net_fixtures.wait_for(lambda: _owner_acked(mesh, key, name))
+    settled = len(mesh.api.user_requests)
+    for _ in range(5):
+        _tick(mesh)
+        time.sleep(0.1)
+    assert len(mesh.api.user_requests) == settled, "an up-to-date copy asked GitHub on a pass"
+
+    # A replaced token is asked about before its value leaves, and only once.
+    newer = b"github_pat_made-up-newer"
+    mesh.store_a.update(name, newer)
+    _tick(mesh)
+    assert net_fixtures.wait_for(lambda: _owner_acked(mesh, key, name))
+    assert mesh.api.user_requests[settled:] == [newer.decode()]
+    assert _member_value(mesh.b.root, name) == newer
+
+    # Replaced by a full one: refused without a call, and the older copy ends.
+    mesh.store_a.update(name, _CLASSIC)
+    _tick(mesh)
+    assert net_fixtures.wait_for(lambda: not _member_has(mesh.b.root, name))
+    assert mesh.api.user_requests[settled:] == [newer.decode()]
+
+
+@pytest.mark.parametrize("value", [b"gho_madeup", b"Bearer gho_madeup"], ids=["plain", "header"])
+def test_a_gh_login_token_is_not_copied_under_another_name(
+    token_mesh: Any, value: bytes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What an MCP server's ``ref:MY_FORGE_AUTH`` would carry if someone pasted one there."""
+    mesh = token_mesh
+    key, name = "secret:MY_FORGE_AUTH", "MY_FORGE_AUTH"
+    mesh.store_a.set(name, value, description="")
+    capsys.readouterr()
+    assert _lop_network("credential", "share", key, "--with", mesh.b.identity.name) != 0
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert f"lop secret update {name}" in said and "gho_" not in said
+    _grant_row(mesh, key)  # a row from before the rule
+    detail = _ask_copy(mesh, key)
+    assert detail["code"] == "github_token_not_limited" and value.hex() not in str(detail)
+    _network, frames = mesh.engine_a._pending_announces(mesh.member)  # noqa: SLF001
+    assert [frame for frame in frames if frame["key"] == key] == []
+    assert mesh.api.user_requests == []

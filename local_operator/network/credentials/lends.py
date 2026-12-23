@@ -3,7 +3,7 @@
 WHY THIS EXISTS (G9). A member removal ends what it can at the source: the owner
 DELETEs lent GitHub App installation tokens (#3947 M2) and ends renewal lends
 (#3955 Q1). Everything else it lent — model-provider OAuth bearers, MCP bearers,
-GitHub PAT/``gh`` tokens — has no issuer-side revoke the owner can call. A
+GitHub fine-grained tokens — has no issuer-side revoke the owner can call. A
 member that is REACHABLE at removal drops those itself (the epoch frame tells it
 it was removed, and its client denies the network and drops every borrowed
 grant). A member that is NOT reachable — the lost or stolen laptop, the very
