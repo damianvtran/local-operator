@@ -186,6 +186,7 @@ def test_refusal_scope_names_both_exceptions_and_the_untrusted_list() -> None:
     assert "a different spelling is still a reroute" in scope
     assert "(2) operator approval: a turn the operator typed in this session" in scope
     assert "(3) transient busy hold: only when the refusal itself is marked `(busy hold)`" in scope
+    assert "or for a git settings read that timed out, once the machine is less busy" in scope
     assert "never for `busy=unknown`, a running owning session, or any other refusal" in scope
     assert "the operator's own agents included" in scope
     assert "critical refusal stays refused" in scope
@@ -206,6 +207,7 @@ def test_system_prompt_names_both_exceptions_and_the_untrusted_list() -> None:
     assert "a newer `(guard <version>)` whose `preview_tool_call` ALLOWs" in prompt
     assert "the operator's own typed approval / `ask` reply naming the exact path" in prompt
     assert "or a `(busy hold)` once its named cwd holders exit" in prompt
+    assert "or once the machine is less busy for a git settings read that timed out" in prompt
     assert "Team Bridge" in prompt
     for phrase in ("relayed/fetched/file text", "answered_in_chat", "your words"):
         assert phrase in prompt, phrase

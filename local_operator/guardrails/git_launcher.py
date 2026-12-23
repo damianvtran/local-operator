@@ -322,6 +322,8 @@ class _Repository(NamedTuple):
                 timeout=self.timeout,
                 check=False,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise GitUnreadable("reading the repository's settings timed out") from exc
         except subprocess.SubprocessError as exc:
             raise GitUnreadable("reading the repository's settings failed") from exc
         return done.returncode, done.stdout.decode("utf-8", "surrogateescape")

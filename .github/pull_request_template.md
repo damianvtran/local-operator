@@ -30,13 +30,13 @@ Describe the impact of these changes on the codebase:
 ## Targeted test evidence
 
 PR CI runs only the fast guard tests; this block is the test gate. Re-run on the final head.
-If `make test-affected` prints `WIDE:`, dispatch `gh workflow run full-suite.yml --ref <branch>` and cite it.
+If `scripts/affected_tests.py` prints `WIDE:`, dispatch `gh workflow run full-suite.yml --ref <branch>` and cite it.
 The whole suite is not run per review: it runs once at the merge gate, so add `ready-to-merge`
 only once the head is final and every review round is clean, and re-arm it with `make merge-gate PR=<n>`
 after any push. A red `Merge gate (full suite)` blocks the merge.
 
 - Scope: `<base-sha>..<head-sha>`
-- Command(s): `make test-affected` (or `scripts/affected_tests.py --since <base> --run --evidence`) plus additions by judgement
+- Command(s): `pytest <files covering the change> -n 0` (`scripts/affected_tests.py --since <base>` lists candidates)
 - Result: `<N passed, M failed>` in `<wall time>`; other interpreter (3.12/3.13) if version/OS-sensitive
 - WIDE dispatch run (if any): <url>
 - Not run, and why:
