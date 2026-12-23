@@ -39,9 +39,12 @@ from local_operator.vault_agent import (
 
 from ._clickfree import (
     ACCOUNTS,
+    ANSWERS,
+    DEVICE,
     LABELS,
+    PAIR,
     PRINCIPALS,
-    SERVER_REFUSALS,
+    REVOKE,
     TEAM,
     VECTORS,
     FakeRadient,
@@ -52,6 +55,8 @@ from ._clickfree import (
     make_home,
     refresh_token,
     refusal,
+    refusals,
+    reply,
     set_bridge_switch,
     sign_in,
     start,
@@ -59,11 +64,6 @@ from ._clickfree import (
 )
 from .test_item_handoff import _injected
 
-DEVICE, PAIR, REVOKE = (
-    "/vaults/agent/device",
-    "/vaults/agent/pair",
-    "/vaults/agent/device/revoke",
-)
 ASK = "send Ola my OpenAI key"
 SEND = {"op": "vault_share", "source_secret": "OPENAI_KEY", "recipient": "Ola"}
 
@@ -536,39 +536,110 @@ _SHOWN_AS = {
     "assertion_invalid": "clock_wrong",
     "invalid_request": "refused",
     "payload_too_large": "refused",
-    "not_found": "pair_unsupported",
+    None: "pair_unsupported",
     "op_conflict": "unavailable",
     "outcome_unknown": "unavailable",
     "org_mfa_unavailable": "unavailable",
+    "enterprise_auth_unavailable": "unavailable",
     "vault_unavailable": "unavailable",
 }
+
+
+def _each(path: str) -> Any:
+    """One case for each refusal the server's own tests recorded on this route."""
+
+    rows = refusals(path)
+    return pytest.mark.parametrize(
+        "row", rows, ids=[f"{row['status']}-{row.get('code')}-{n}" for n, row in enumerate(rows)]
+    )
+
+
+def _is_plain(text: str, row: dict[str, Any]) -> None:
+    """One honest next step: no code, no value, and "later" only when later helps."""
+
+    code, says = row.get("code"), ("ry again", "sk ", "tell them", "send it again", "ign in again")
+    assert any(word in text for word in says), text
+    assert (code is None or code not in text) and _value() not in text
+    assert text.count("Nothing was sent") <= 1, text
+    outage = row["status"] >= 500 or code in ("op_conflict", "device_stale")
+    assert ("didn't answer" in text) is outage, text
+    assert ("lop login radient" in text) is (code in [*_SIGN_IN, "identity_required"]), text
+
+
 _SIGN_IN = ["sso_required", "org_mfa_enrollment_required", "org_mfa_reauth_required"]
 
 
-@pytest.mark.parametrize("code", SERVER_REFUSALS)
-def test_every_refusal_says_what_to_do_and_never_adds_a_device(radient, ready, code) -> None:
-    """Each answer the real server can give to ``pair_open``, on a send and on a save."""
+@_each(PAIR)
+def test_every_refusal_says_what_to_do_and_never_adds_a_device(radient, ready, row) -> None:
+    """On a send and on a save."""
 
-    radient.fail = lambda path, body: refusal(code) if path == PAIR else None
+    code = row.get("code")
+    radient.fail = lambda path, body: reply(row) if path == PAIR else None
     result = _send()
-    expected = _SHOWN_AS.get(code, code)
+    expected = "proof_invalid" if code == "assertion_invalid" else _SHOWN_AS.get(code, code)
     assert result.is_error and result.details["code"] == expected, result.text
     # Only ``device_stale`` may send this key again, and only once.
     assert radient.count(DEVICE) == (2 if code == "device_stale" else 1)
-    if SERVER_REFUSALS[code] < 500:  # The HTTP client may repeat a call after an outage.
+    if row["status"] < 500:  # The HTTP client may repeat a call after an outage.
         # A used ``grant_id`` is retried once with a new one, as the contract asks.
         assert radient.count(PAIR) == (2 if code in ("device_stale", "op_conflict") else 1)
     saved = _take(OTHER)
-    assert saved.is_error, saved.text
-    outage = SERVER_REFUSALS[code] >= 500 or code in ("op_conflict", "device_stale")
+    assert saved.is_error
     for text in (result.text, saved.text):
-        says = ("ry again", "sk ", "tell them", "ign in again", "send it again")
-        assert any(word in text for word in says), text
-        assert code not in text and _value() not in text
-        assert text.count("Nothing was sent") <= 1, text
-        # "Try again later" is only true of an outage.
-        assert ("didn't answer" in text) is outage, text
-        assert ("lop login radient" in text) is (code in [*_SIGN_IN, "identity_required"]), text
+        if code is None and text == saved.text:
+            continue  # Without this route a save uses the older, approved way.
+        _is_plain(text, row)
+
+
+@_each(DEVICE)
+def test_every_refused_setup_is_quiet_then_plain(radient, alice, capfd, row) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    radient.fail = lambda path, body: reply(row) if path == DEVICE else None
+    start(alice)
+    assert radient.devices == {} and capfd.readouterr() == ("", "")
+    code = row.get("code")
+    # An old server, or a Team without Vault: Vault is simply not offered.
+    assert _offered(alice) is (code not in (None, "vault_no_access", "device_revoked"))
+    result = _send()
+    assert result.is_error and radient.devices == {}
+    if _offered(alice):
+        assert result.details["code"] == _SHOWN_AS.get(code, code), result.text
+        _is_plain(result.text, row)
+
+
+@pytest.mark.parametrize("status", [400, 403, 409, 500, 503])
+def test_an_answer_newer_than_this_app_is_never_called_temporary(radient, alice, status) -> None:
+    open_store(alice, create=True).set("OPENAI_KEY", _value().encode(), description="OpenAI")
+    asked = DEVICE
+    radient.fail = lambda path, body: (status, {"code": "brand_new"}) if path == asked else None
+    start(alice)
+    texts = [_send().text]
+    radient.fail = lambda path, body: None
+    start(alice)
+    assert auto.ensure_device(alice, force=True) or eligibility.gate(alice) is not None
+    eligibility.refresh(alice, boundary="timer", force=True)
+    radient.fail = lambda path, body: (status, {"code": "brand_new"}) if path == asked else None
+    asked = PAIR
+    texts += [_send().text, _take(OTHER).text]
+    for text in texts:
+        assert "can't tell why" in text and "`lop update`" in text, text
+        assert "again" not in text and "brand_new" not in text
+    asked = REVOKE
+    code, text = _revoke(alice)
+    assert code != 0 and "Console Devices: https://" in text and "again" not in text, text
+
+
+def test_the_fixture_answers_with_the_servers_fields(radient, ready) -> None:
+    sent: dict[str, Any] = {}
+    radient.change = lambda path, body: sent.setdefault(path, body)
+    enrollment = eligibility.read_enrollment(ready)
+    assert enrollment is not None and not _send().is_error
+    auto.ensure_device(ready)
+    assert _revoke(ready)[0] == 0
+    for path in (PAIR, REVOKE):
+        (real,) = [row["body"] for row in ANSWERS["/v1" + path] if row["status"] == 200]
+        assert sent[path].keys() == real.keys(), path
+        assert path != PAIR or sent[path]["grant"].keys() == real["grant"].keys()
 
 
 @pytest.mark.parametrize("code", _SIGN_IN)
@@ -897,19 +968,33 @@ def test_revoke_reports_the_sign_out_radient_reports(radient, ready) -> None:
     assert "You're signed out" not in text
 
 
-@pytest.mark.parametrize("code", SERVER_REFUSALS)
-def test_every_refused_revoke_says_what_happened(radient, ready, code) -> None:
-    radient.fail = lambda path, body: refusal(code) if path == REVOKE else None
-    exit_code, text = _revoke(ready)
-    assert exit_code != 0 and "Removed" not in text and code not in text, text
-    signs_in = code in [*_SIGN_IN, "identity_required"]
+@_each(REVOKE)
+def test_every_refused_revoke_says_what_happened(radient, ready, row) -> None:
+    code, ended = row.get("code"), row.get("details", {}).get("signed_out") is True
+    unknown = refusal("not_found", REVOKE, reason="device_not_recorded")
+
+    def answer(path: str, body: Any) -> Any:
+        if path != REVOKE:
+            return None
+        # "Not yours" can only follow a confirmed sign-out.
+        first = code == "not_found" and ended and not body.get("confirm_sign_out")
+        return unknown if first else reply(row)
+
+    radient.fail = answer
+    exit_code, text = _revoke(ready, yes=True)
+    assert exit_code != 0 and "Removed" not in text, text
+    assert code is None or code not in text
+    signs_in = ended or code in [*_SIGN_IN, "identity_required"]
     assert ("lop login radient" in text) is signs_in, text
-    assert ("didn't confirm" in text) is (SERVER_REFUSALS[code] >= 500), text
-    assert radient.signed_out == [] and "You're signed out" not in text
+    assert ("You're signed out" in text) is ended, text
+    assert ("didn't confirm" in text) is (row["status"] >= 500), text
+    assert ("no record" in text) is (code == "not_found"), text
+    assert ("a few minutes" in text) is (code in ("team_not_ready", "rate_limited")), text
 
 
 def test_a_lost_revoke_answer_still_stops_setup(radient, ready) -> None:
-    radient.fail = lambda path, body: (503, {"code": "unavailable"}) if path == REVOKE else None
+    down = refusal("vault_unavailable", REVOKE)
+    radient.fail = lambda path, body: down if path == REVOKE else None
     code, text = _revoke(ready)
     assert code != 0 and "again" in text
     (ready / "vault" / eligibility.ENROLLMENT_NAME).unlink()
@@ -1025,7 +1110,7 @@ def test_a_team_that_wants_a_sign_in_does_not_hide_the_one_with_the_device(radie
     other = VECTORS["derived"]["other_tenant"]
     radient.devices[lost] = {"person": "alice", "state": "active", "tenant": other}
     radient.fail = lambda path, body: (
-        refusal("sso_required") if path == REVOKE and body["tenant_id"] == TEAM else None
+        refusal("sso_required", REVOKE) if path == REVOKE and body["tenant_id"] == TEAM else None
     )
     code, text = _revoke(ready, lost, yes=True)
     assert code == 0 and radient.devices[lost]["state"] == "revoked", text

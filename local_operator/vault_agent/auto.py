@@ -89,6 +89,7 @@ _TOLD_ON_USE = frozenset(
         "roster_full",
         "vault_unavailable",
         "clock_wrong",
+        "refused",
         "identity_required",
         *SIGN_IN_CODES,
     }
@@ -106,9 +107,23 @@ CLOCK_WRONG = (
     "This computer's clock is wrong, so Radient Vault refused the request. Ask the user to set "
     "the date and time automatically, then to ask again."
 )
+NOT_RECOGNISED = (
+    "Radient Vault didn't recognize this computer. Usually its clock is wrong: ask the user to "
+    "set the date and time automatically, then to ask again. If the clock is right, ask them to "
+    "check this computer under Vaults > Devices in Radient Console."
+)
+#: Also for an answer newer than this build. It never says "try again": nobody knows that.
 _REFUSED = (
-    "Radient Vault didn't accept this request. Ask the user to update Local Operator "
-    "(`lop update`), then to ask again."
+    "Radient Vault didn't do this, and this version of Local Operator can't tell why. Ask the "
+    "user to update it with `lop update`."
+)
+_OUTAGE_CODES = frozenset(
+    {
+        "vault_unavailable",
+        "org_mfa_unavailable",
+        "enterprise_auth_unavailable",
+        "outcome_unknown",
+    }
 )
 PAIR_UNSUPPORTED = (
     "Nothing was sent: Radient can't open a vault for two people yet. If this tool offers "
@@ -438,6 +453,8 @@ def _set_up(
                 code = "clock_wrong"  # We signed it with our own key a moment ago.
             elif status == 429:
                 wait = max(wait, _retry_after(details))
+            if code not in _TOLD_ON_USE and code != "vault_no_access" and status not in (404, 405):
+                code = "refused"  # Not an old server or a Team without Vault: say so on use.
             _remember(
                 config_dir,
                 tenant,
@@ -811,6 +828,12 @@ def _said(text: str, sending: bool) -> str:
     return f"Nothing was sent. {text}" if sending else text
 
 
+def is_outage(status: int | None, code: str | None) -> bool:
+    """No answer, or one that says "not now". An unknown code could mean anything."""
+
+    return status is None or (status >= 500 and (code is None or code in _OUTAGE_CODES))
+
+
 def _retry_after(details: Mapping[str, Any]) -> int:
     seconds = details.get("retry_after_seconds")
     return seconds if type(seconds) is int and 0 < seconds <= 86_400 else 0
@@ -827,6 +850,8 @@ def _refusal(
             remember_revoked(config_dir, gate.tenant_id, gate.key_fingerprint)
         except OSError:
             logger.debug("vault: revoke not recorded")
+    if code == "assertion_invalid":  # Or a device Radient doesn't know: not only the clock.
+        return VaultAgentRefusal("proof_invalid", _said(NOT_RECOGNISED, sending))
     if status in (404, 405) and code not in _REFUSALS and not sending:
         return VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
     return _setup_refusal(config_dir, exc, sending)
@@ -842,7 +867,7 @@ def _setup_refusal(config_dir: Path, exc: BaseException, sending: bool) -> Vault
         return VaultAgentRefusal("device_revoked", REMOVED)
     if code in _REFUSALS:
         return VaultAgentRefusal(code, _REFUSALS[code][0 if sending else 1])
-    if status is None or status >= 500 or code in ("op_conflict", "device_stale"):
+    if is_outage(status, code) or code in ("op_conflict", "device_stale"):
         return VaultAgentRefusal(
             code if code == "device_stale" else "unavailable", TEMPORARY[0 if sending else 1]
         )

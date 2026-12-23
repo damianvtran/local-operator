@@ -59,61 +59,48 @@ def derived_vault(tenant: str, one: str, two: str, number: int = 0) -> str:
     return "vlt_" + hashlib.sha256(text + wire.n(number)).hexdigest()[:24]
 
 
-#: Every refusal agent-server's device, pair and revoke routes can give, copied from its code
-#: (radient-ml/agent-server 79e0292c: internal/errors/vault.go, org_mfa.go and
-#: enterprise_auth.go; internal/vault/session_devices.go; internal/vault/g2_agent_relay.go).
-#: The fixture answers only from here, so a test can't rest on an answer Radient never gives.
-SERVER_REFUSALS: dict[str, int] = {
-    "invalid_request": 400,
-    "identity_required": 401,
-    "assertion_invalid": 403,
-    "org_mfa_enrollment_required": 403,
-    "org_mfa_reauth_required": 403,
-    "sso_required": 403,
-    "vault_no_access": 403,
-    "not_found": 404,
-    "device_revoked": 409,
-    "device_stale": 409,
-    "endpoint_limit": 409,
-    "endpoint_paused": 409,
-    "op_conflict": 409,
-    "pair_unavailable": 409,
-    "roster_full": 409,
-    "team_not_ready": 409,
-    "payload_too_large": 413,
-    "identity_unsupported": 422,
-    "peer_identity_unsupported": 422,
-    "peer_not_in_team": 422,
-    "rate_limited": 429,
-    "outcome_unknown": 502,
-    "org_mfa_unavailable": 503,
-    "vault_unavailable": 503,
-}
-#: What the server adds to some of them.
-_DETAILS: dict[str, dict[str, Any]] = {
-    "assertion_invalid": {"reason": "proof_invalid"},
-    "rate_limited": {"retry_after_seconds": 45},
-    "sso_required": {
-        "tenant_id": TEAM,
-        "connection_id": "conn_1",
-        "org_name": "Acme",
-        "owner_backup_eligible": False,
-    },
-    "org_mfa_enrollment_required": {"tenant_id": TEAM, "org_name": "Acme"},
-    "org_mfa_reauth_required": {"tenant_id": TEAM, "org_name": "Acme"},
-}
+#: Every answer of the server's three setup routes. agent-server's own test writes and checks
+#: this file (radient-ml/agent-server 470f8c1c, internal/vaultintegration/testdata/). Copy it
+#: again when it changes there; never edit it here. The fixture refuses only with its rows, so
+#: a test can't rest on an answer Radient never gives.
+ANSWERS: dict[str, list[dict[str, Any]]] = json.loads(
+    (Path(__file__).parent / "vault_session_answers.json").read_text(encoding="utf-8")
+)["routes"]
+DEVICE, PAIR, REVOKE = (
+    "/vaults/agent/device",
+    "/vaults/agent/pair",
+    "/vaults/agent/device/revoke",
+)
 
 
-def refusal(code: str, **details: Any) -> tuple[int, dict[str, Any]]:
-    details = _DETAILS.get(code, {}) | details
-    return SERVER_REFUSALS[code], {"code": code} | ({"details": details} if details else {})
+def refusals(path: str) -> list[dict[str, Any]]:
+    return [row for row in ANSWERS["/v1" + path] if row["status"] >= 400]
+
+
+def reply(row: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    sent = {key: row[key] for key in ("code", "details") if key in row}
+    return row["status"], {"error": "Refused."} | sent
+
+
+def refusal(code: str | None, path: str = DEVICE, **details: Any) -> tuple[int, dict[str, Any]]:
+    """The server's own answer with this code on this route."""
+
+    for row in refusals(path):
+        if row.get("code") == code and details.items() <= row.get("details", {}).items():
+            return reply(row)
+    raise LookupError(f"agent-server never answers {code} {details} on {path}")
 
 
 class Refused(Exception):
-    def __init__(self, code: str, status: int | None = None, **details: Any) -> None:
-        """``status`` is only for the older item routes, which have their own codes."""
+    def __init__(self, code: str | None, status: int | None = None, **details: Any) -> None:
+        """``status`` is only for the older routes, which the server's file doesn't cover."""
         super().__init__(code)
-        self.answer = (status, {"code": code}) if status else refusal(code, **details)
+        self.code, self.status, self.details = code, status, details
+
+    def answer(self, path: str) -> tuple[int, dict[str, Any]]:
+        if self.status is not None:
+            return self.status, {"code": self.code}
+        return refusal(self.code, path, **self.details)
 
 
 class FakeRadient:
@@ -184,7 +171,11 @@ class FakeRadient:
         try:
             return 200, self.change(path, self.serve(person, path, body))
         except Refused as refused:
-            return refused.answer
+            try:
+                return refused.answer(path)
+            except LookupError as exc:
+                self.calls.append(f"FIXTURE FAULT: {exc}")
+                return 500, {"code": "fixture_fault"}
         except Exception as exc:  # noqa: BLE001 - a broken fixture must show in the test
             self.calls.append(f"FIXTURE FAULT: {exc!r}")
             return 500, {"code": "fixture_fault"}
@@ -237,7 +228,7 @@ class FakeRadient:
             return self.auth.make_bootstrap(valid_until=now + 3600, beacon_valid_until=now + 600)
         if path.startswith("/vaults/agent/device") or path == "/vaults/agent/pair":
             if self.old_server:
-                raise Refused("not_found")
+                raise Refused(None)
             return {
                 "/vaults/agent/device": self._device,
                 "/vaults/agent/pair": self._pair,
@@ -260,7 +251,7 @@ class FakeRadient:
             "/vaults/agent/resolve": self._resolve,
         }
         if path not in operations:
-            raise Refused("not_found")
+            raise Refused("not_found", 404)
         return operations[path](person, body, now)
 
     # -- Vault session setup v1 ----------------------------------------------------
@@ -315,7 +306,7 @@ class FakeRadient:
     def _pair(self, person: str, body: dict[str, Any], now: int) -> dict[str, Any]:
         device = self.devices.get(body["eid"])
         if device is None or device["person"] != person:
-            raise Refused("not_found")
+            raise Refused("assertion_invalid")
         message = wire.pair_open_sig_message(
             tenant=body["tenant_id"],
             eid=body["eid"],
@@ -473,7 +464,7 @@ class FakeRadient:
         self._use(body, "resolve")
         held = self.items.get(body["item"])
         if held is None or held["vault"] != body["vault"]:
-            raise Refused("not_found")
+            raise Refused("not_found", 404)
         public = crypto.b64url_decode_strict(body["rk"])
         digest_for = partial(wire.resolve_req_digest, rk_sec1=public)
         digest = digest_for(

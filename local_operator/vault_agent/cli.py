@@ -1291,10 +1291,18 @@ def revoke(
             )
         elif status == 429:
             say("Too many tries. Wait a few minutes, then run the same command again.", err)
+        elif code == "team_not_ready":
+            say(
+                "Radient is still setting up your Team, so nothing was removed. Run the same "
+                "command again in a few minutes.",
+                err,
+            )
         elif status in (404, 405):
             say(f"Radient can't remove devices from here yet. {in_console}", err)
         elif status is not None and status < 500:
             say(f"Radient didn't accept this, so nothing was removed. {in_console}", err)
+        elif not auto.is_outage(status, code):
+            say(f"Radient didn't confirm that the device is removed. {in_console}", err)
         else:
             say(
                 "Radient didn't confirm that the device is removed. Run the same command "
@@ -1305,6 +1313,7 @@ def revoke(
 
     answer: dict[str, Any] | None = None
     blocked: BaseException | None = None
+    refused: BaseException | None = None
     unrecorded: list[str] = []
     teams = [current.tenant_id] if mine and current is not None else _revoke_teams(root, current)
     for tenant in teams:
@@ -1318,9 +1327,13 @@ def revoke(
             elif status == 403 and code in SIGN_IN_CODES:
                 blocked = exc  # This Team wants a new sign-in; another may have the device.
             elif code not in ("vault_no_access", "team_not_ready", "identity_unsupported"):
-                return failed(exc)  # Those three: this person has no devices in that Team.
+                return failed(exc)
+            else:
+                refused = exc  # Another Team may still have the device.
     if answer is None and blocked is not None:
         return failed(blocked)
+    if answer is None and not unrecorded and refused is not None:
+        return failed(refused)
     if answer is None and len(unrecorded) != 1:
         # A confirmed call ends this sign-in whether or not the Team was right, so it is
         # never a guess between Teams.
