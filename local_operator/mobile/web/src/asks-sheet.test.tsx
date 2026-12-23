@@ -437,8 +437,12 @@ describe("AsksSheet", () => {
 		/* U8 (UX round 1): the chip named the oldest open ask while the sheet led
 		   with the newest, so a tap landed on a question the reader had not just
 		   read. The sheet now shares `orderedForDisplay` with the chip. */
+		const deadline = Date.now() + 600_000;
 		(getAsks as ReturnType<typeof vi.fn>).mockResolvedValue({
-			asks: [ask({ ask_id: "a-new", created_at: 900 }), ask({ ask_id: "a-old", created_at: 1 })],
+			asks: [
+				ask({ ask_id: "a-new", created_at: 900, expires_at: deadline }),
+				ask({ ask_id: "a-old", created_at: 1, expires_at: deadline }),
+			],
 		});
 		render(<AsksSheet open onClose={() => {}} currentSessionId="mine" />);
 		await waitFor(() => expect(screen.getByTestId("ask-card")).toBeTruthy());
