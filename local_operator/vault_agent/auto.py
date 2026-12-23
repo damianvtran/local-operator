@@ -65,6 +65,10 @@ logger = logging.getLogger(__name__)
 
 STATE_NAME = "auto_setup.json"
 LOCK_NAME = ".auto_setup.lock"
+STATE_LOCK_NAME = f"{LOCK_NAME}.state"
+#: Everything setup leaves in the Vault folder when it adds no device. None of it is
+#: device state, so the desktop's guided setup must not take it for an unknown device.
+SETUP_FILES = frozenset({STATE_NAME, LOCK_NAME, STATE_LOCK_NAME})
 _SETUP_LOCK = threading.Lock()
 
 #: Wait after a failed background setup: 5 minutes, doubling to 6 hours. An older server
@@ -172,11 +176,24 @@ def _read_teams(config_dir: Path) -> dict[str, dict[str, Any]]:
     return teams
 
 
+def _sweep_torn_writes(config_dir: Path) -> None:
+    """Delete what a crash left halfway through writing ``STATE_NAME``.
+
+    Its random name would keep guided setup closed for good. Every writer holds this
+    lock, so nothing found here is still being written.
+    """
+
+    directory = eligibility.vault_dir(config_dir)
+    with trust._file_lock(directory / STATE_LOCK_NAME):
+        for torn in directory.glob(f".{STATE_NAME}.*.tmp"):
+            torn.unlink(missing_ok=True)
+
+
 def _remember(config_dir: Path, tenant: str, **changes: Any) -> None:
     from .trust import _file_lock
 
     # Its own short lock: a revoke is recorded from paths that don't hold the setup lock.
-    with _file_lock(eligibility.vault_dir(config_dir) / f"{LOCK_NAME}.state"):
+    with _file_lock(eligibility.vault_dir(config_dir) / STATE_LOCK_NAME):
         teams = _read_teams(config_dir)
         teams[tenant] = {**teams.get(tenant, {}), **changes}
         eligibility._write_json(eligibility.vault_dir(config_dir) / STATE_NAME, {"teams": teams})
@@ -248,8 +265,14 @@ def _ensure(
     asked: bool,
 ) -> bool:
     if _team_to_set_up(config_dir) is None:
+        if _several_teams(config_dir):
+            # Nothing to set up until a send picks the Team, but this did find no device.
+            # Leaving our lock says so: 0.130.19 left a lone grant lock on such computers.
+            with trust._file_lock(eligibility.vault_dir(config_dir) / LOCK_NAME):
+                pass
         return False  # The usual answer, without a lock or a network call.
     with _SETUP_LOCK, trust._file_lock(eligibility.vault_dir(config_dir) / LOCK_NAME):
+        _sweep_torn_writes(config_dir)
         # Asked again: another process may have finished while this one waited.
         found = _team_to_set_up(config_dir)
         if found is None:
@@ -391,8 +414,9 @@ def _had_device(config_dir: Path) -> bool:
     """There was a device here, or someone stopped or disconnected it."""
 
     hwm, _, _ = eligibility._read_enrollment_state(config_dir)
-    with eligibility._grant_lock(config_dir):
-        return bool(hwm.endpoint_row_revs or eligibility._read_device_revision(config_dir))
+    # Without the grant lock: the file is replaced whole, and taking the lock would create
+    # it. On a computer with no device, that lone lock reads as an unknown device.
+    return bool(hwm.endpoint_row_revs or eligibility._read_device_revision(config_dir))
 
 
 def _team_to_set_up(config_dir: Path) -> tuple[str, str] | None:
@@ -422,8 +446,9 @@ def _set_up(
 ) -> bool:
     from .enroll import sanitize_device_label
 
-    with eligibility._grant_lock(config_dir):
-        lifecycle = eligibility._read_device_revision(config_dir)
+    # No grant lock, as in ``_had_device``. ``_publish`` compares this again under the lock,
+    # so a stop or disconnect that is under way now still wins.
+    lifecycle = eligibility._read_device_revision(config_dir)
     name = _setup_key_name(tenant, person.account_id)
     seed, _ = keys.load_or_create_seed(name, config_dir)
     label = sanitize_device_label(None)
