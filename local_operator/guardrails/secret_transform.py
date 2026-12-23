@@ -399,6 +399,17 @@ _KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE = re.compile(
 )
 _KUBECTL_SAFE_GOTEMPLATE_LITERAL_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|`[^`]*`)$')
 _KUBECTL_SAFE_GOTEMPLATE_RANGE_RE = re.compile(r"^range\s+\.items$")
+#: A keys-only iteration of the ``.data`` map: ``range $k, $v := .data`` (both
+#: variables required: Go's single-variable ``range $v := .data`` binds the map
+#: VALUE, not the key). Printing ONLY the bound key variable yields the
+#: secret's key names (the same metadata-level output the refusal prescribes
+#: as ``-o jsonpath='{.data}' | jq 'keys'``); the bound value variable stays
+#: rejected by the loop (it is not the key variable). The names must differ,
+#: so a template cannot bind one name twice and print the value under the
+#: key's name.
+_KUBECTL_SAFE_GOTEMPLATE_KEY_RANGE_RE = re.compile(
+    r"^range\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*\.data$"
+)
 
 #: Maximum recursion depth for nested substitutions / ``sh -c``.
 _MAX_DEPTH = 6
@@ -880,7 +891,8 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
     Returns ``True`` ONLY when every expression in the template provably reads
     exclusively allowlisted scalar ``.metadata`` fields or ``.metadata.labels``,
     ``.type``, ``.kind``, ``.apiVersion``, or ``.immutable`` (optionally over
-    ``.items``). Any file-backed format,
+    ``.items``), or the bound key variable of a ``range $k, $v := .data`` key
+    listing (key names only, never the value variable). Any file-backed format,
     unbalanced delimiter, root dump (``.``, ``@``, ``$``), variable binding,
     pipeline, dynamic indexing, or unknown construct fails closed (``False``).
     """
@@ -916,6 +928,9 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
             return False
         range_depth = 0
         saw_safe_field = False
+        # One entry per open range: the bound KEY variable name of a
+        # ``.data`` key listing, or ``None`` for a ``range .items``.
+        key_vars: list[str | None] = []
         for raw_action in actions:
             inner = raw_action
             if inner.startswith("-") and len(inner) > 1 and inner[1].isspace():
@@ -929,15 +944,28 @@ def _kubectl_output_is_metadata_only(fmt_kind: str, expr: str) -> bool:
                 continue
             if _KUBECTL_SAFE_GOTEMPLATE_RANGE_RE.fullmatch(inner):
                 range_depth += 1
+                key_vars.append(None)
+                continue
+            key_range = _KUBECTL_SAFE_GOTEMPLATE_KEY_RANGE_RE.fullmatch(inner)
+            if key_range is not None and key_range.group(1) != key_range.group(2):
+                range_depth += 1
+                key_vars.append(key_range.group(1))
                 continue
             if inner == "end":
                 if range_depth <= 0:
                     return False
                 range_depth -= 1
+                key_vars.pop()
                 continue
             if _KUBECTL_SAFE_GOTEMPLATE_FIELD_RE.fullmatch(
                 inner
             ) or _KUBECTL_SAFE_GOTEMPLATE_PRINTF_RE.fullmatch(inner):
+                saw_safe_field = True
+                continue
+            # Inside a `.data` key listing only the bound KEY variable prints,
+            # and it prints a key name: the value variable (`$v`, `$_`) stays
+            # outside the allowlist like every other variable.
+            if key_vars and key_vars[-1] is not None and inner == "$" + key_vars[-1]:
                 saw_safe_field = True
                 continue
             return False

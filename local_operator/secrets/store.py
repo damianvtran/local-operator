@@ -879,6 +879,28 @@ class SecretStore:
             origin=origin,
         )
 
+    def set_together(
+        self, entries: Sequence[tuple[str, bytes, str]], *, session_id: str | None = None
+    ) -> None:
+        """Create several NEW agent records ``(name, value, description)``, or none.
+
+        For values that only make sense as a set (a key and its username). One
+        transaction, so a name taken by another process between the caller's
+        check and this write leaves no half-saved pair behind. Each entry keeps
+        ``set``'s rules: it never overwrites and never enters a reserved namespace.
+        """
+        self.initialize()
+        with self._write_transaction() as connection:
+            for name, value, description in entries:
+                self._insert(
+                    name,
+                    value,
+                    description=description,
+                    role="agent",
+                    session_id=session_id,
+                    transaction=connection,
+                )
+
     @contextlib.contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialize the create and any associated local bookkeeping with rotation."""

@@ -1191,6 +1191,9 @@ def test_native_grant_metadata_is_explicit_and_empty_is_valid(native_candidate) 
     assert grant.vault_ids == (VAULT_V2,) and grant.write and not grant.tenant_wide
     assert grant.max_share_ttl_seconds == 3600
     assert eligibility.decode_native_grants([], gate=gate, now=NOW) == []
+    # The longest approval the Authority issues, 30 days, is not dropped here.
+    longest = {**row, "expires_at": row["created_at"] + 30 * 86_400}
+    assert len(eligibility.decode_native_grants([longest], gate=gate, now=NOW)) == 1
     with pytest.raises(ValueError):
         eligibility.decode_native_grants([row, row], gate=gate, now=NOW)
 
@@ -1209,7 +1212,7 @@ def test_native_grant_metadata_is_explicit_and_empty_is_valid(native_candidate) 
         {"tenant_wide": False},
         {"state": "revoked"},
         {"expires_at": NOW},
-        {"expires_at": NOW + 86_401},
+        {"expires_at": NOW - 60 + 30 * 86_400 + 1},  # one second past 30 days
         {"write": False},
         {"max_ttl": 2_592_001},
     ],

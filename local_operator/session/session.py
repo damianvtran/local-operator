@@ -24171,6 +24171,22 @@ class Session:
             return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
         return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
+    def owner_turn_entries(self) -> tuple[tuple[str, str], ...]:
+        """Host-only: ``(session id, row id)`` for each row :meth:`owner_turn_witness` would judge.
+
+        This session's, then each live parent's: a card a subagent raises is answered
+        by the same person whose message the parent may still be holding.
+        """
+        entries: list[tuple[str, str]] = []
+        seen: set[int] = set()
+        session: Any = self
+        while session is not None and id(session) not in seen:
+            seen.add(id(session))
+            if session._run_owner_entry_ids:
+                entries.append((str(session._session_id), session._run_owner_entry_ids[-1]))
+            session = session._parent_session
+        return tuple(entries)
+
     def _plugin_setup_authority(
         self, plugin_id: str, operation: str, add_account: bool, bundles: tuple[str, ...]
     ) -> str:
@@ -34562,6 +34578,7 @@ class Session:
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,
+            owner_turn_entries=self.owner_turn_entries,
             register_profile_action=self._profile_actions.register,
             ask_user=self._ask_user,
             # THE QUEUED-ASK DOOR (design §2.1). ``None`` on the blocking path

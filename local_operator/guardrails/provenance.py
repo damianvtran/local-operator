@@ -3823,11 +3823,37 @@ def registered_plain_worktree(
         if kept == "" and _reproducible_clean_merge(path, commit) is None:
             return "detached HEAD has no durable ref", activity
     payload = registered_plain_payload(path, own=own)
+    if payload in ("unverified local payload", "sensitive ignored payload"):
+        # A finished, merged tree may carry ignored build output (``.venv``,
+        # ``node_modules`` and their generated/sensitive-named package files).
+        # This allowance is narrower than the own-tree ledger waiver: the merged
+        # PR head must be verified on origin, and every ignored root must pass
+        # the bounded repository + sensitive-name policy before any payload is
+        # trustable. Plain removal still deletes only a clean tree.
+        if merged_pr_head_on_origin(path, commit, activity):
+            inventory = plain_cleanup_ignored_inventory(path, merged_regenerable=True)
+            if (
+                inventory is not None
+                and inventory.changes == 0
+                and inventory.unverified_ignored == 0
+                # The broad merged inventory skips an ignored symlink root and
+                # treats regenerable roots (``.venv``, ``node_modules``) as
+                # wholly disposable. Re-walk with the own-shaped width ONLY to
+                # reject every external/``.git`` directory link and nested repo
+                # inside those roots; the sensitive-file hold comes from the
+                # inventory above, so this never waives a root secret.
+                and registered_plain_payload(path, own=lambda: True) == "clean"
+            ):
+                payload = "clean"
     if payload != "clean":
         return payload, activity
+    if _cleanup_head(path) != head:
+        return "Git HEAD changed during verification", activity
     # Keep the direct LOW's fresh owner read after the disk walk.
     if (hold := owner_hold()) is not None:
         return hold
+    if _cleanup_head(path) != head:
+        return "Git HEAD changed during verification", activity
     # The registration could change while the forge, status or disk is read.
     # Recheck identity cheaply without running a second set of Git probes.
     try:
@@ -3838,6 +3864,8 @@ def registered_plain_worktree(
         os.lstat(lock)
     except FileNotFoundError as exc:
         if exc.filename == lock:
+            if _cleanup_head(path) != head:
+                return "Git HEAD changed during verification", activity
             return "clean", activity
     except OSError:
         pass
@@ -4953,6 +4981,26 @@ def _payload_key(key: str) -> str:
     return posix
 
 
+def _internal_tree_directory_link(real: str, target: str) -> bool:
+    """May an ignored directory symlink resolve to a directory inside ``real``?
+
+    A Python virtualenv on Linux commonly creates ``.venv/lib64 -> lib``. Removing
+    the worktree unlinks the alias and physically removes the target directory too;
+    it never reaches outside the tree. Reject the repository root itself, anything
+    through Git metadata (``.git`` in any path component), and every external or
+    relative escape. The physical target is still walked like any other directory.
+    """
+    try:
+        relative = os.path.relpath(target, real)
+    except ValueError:
+        return False
+    if relative in (".", os.pardir) or os.path.isabs(relative):
+        return False
+    if relative.startswith(os.pardir + os.sep):
+        return False
+    return all(part.casefold() != ".git" for part in relative.split(os.sep) if part)
+
+
 _VENV_ROOT_NAMES = frozenset({".venv", "venv"})
 _VENV_PYTHON_DIR = re.compile(r"python\d+(?:\.\d+)?t?")
 
@@ -5249,7 +5297,10 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                         except FileNotFoundError:
                             continue  # dangling; other stat failures remain unknown
                         if stat.S_ISDIR(target_stat.st_mode):
-                            return "unverified local payload"
+                            # Internal aliases such as ``.venv/lib64 -> lib`` are safe: Git
+                            # unlinks only the link and the physical target is inside this tree.
+                            if not _internal_tree_directory_link(real, link_target):
+                                return "unverified local payload"
                         continue
                     if (
                         sensitive

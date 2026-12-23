@@ -27,6 +27,7 @@ import contextvars
 import datetime as _dt
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -46,8 +47,9 @@ from . import _trace_recorder as _tr
 from . import activity as _act
 from . import decisions as _dec
 from . import diagnostics as _diag
+from . import dispatch_gate
 from . import friction as _friction
-from . import ingest, install_key
+from . import ingest, install_key, team_names
 from .consent import (
     OFFER_WORK_SAFETY_V1,
     GuardConsentHost,
@@ -83,6 +85,7 @@ from .v2_queue import (
 from .work_safety import Approval, SafetyCounters
 from .work_safety_approval import ApprovalSessionTracker, read_standing_policy_v1
 from .work_scope import (
+    TEAM_SOURCE_ORG,
     WorkScopeStore,
     account_id_for_config,
     handoff_lock,
@@ -2087,6 +2090,32 @@ class V2FlushReport:
     skipped: str = ""
 
 
+class _HandoffTransport:
+    """Adapts a Guard transport so the dispatch gate is released at BODY handoff.
+
+    A transport that accepts ``on_body_handoff`` (the real ``RadientClient``)
+    reports the moment its last body byte was written. One that does not (a test
+    double) cannot, so the gate is held until the call returns -- the
+    conservative choice: it can only make another sender wait, never send early.
+    """
+
+    def __init__(self, client: Any, release: Callable[[], None]) -> None:
+        self._client = client
+        self._release = release
+
+    def _call(self, name: str, envelope: Mapping[str, Any]) -> Any:
+        method = getattr(self._client, name)
+        if "on_body_handoff" in inspect.signature(method).parameters:
+            return method(envelope, on_body_handoff=self._release)
+        return method(envelope)
+
+    def guard_ingest(self, envelope: Mapping[str, Any]) -> Any:
+        return self._call("guard_ingest", envelope)
+
+    def guard_ingest_traces(self, envelope: Mapping[str, Any]) -> Any:
+        return self._call("guard_ingest_traces", envelope)
+
+
 class WorkV2Uploader:
     """Signs and uploads ``guard_v2_queue.sqlite3`` rows strictly to each row's pinned tenant."""
 
@@ -2102,6 +2131,9 @@ class WorkV2Uploader:
         self._transport_factory = transport_factory
         self._key_store = key_store
         self._clock = clock
+        # NAMED sends whose Stop landed after the re-check (made before connect): reported,
+        # never retried.
+        self._overtaken = 0
 
     def _resolve_transport(self) -> tuple[Any, str | None] | None:
         if self._transport_factory is not None:
@@ -2198,6 +2230,10 @@ class WorkV2Uploader:
                 client, tenant_id, install_id, on_status=remember if stamp is not None else None
             )
 
+        # A named wire is attempted at most once per flush: after one rejection
+        # (or any stale-capability doubt) every later attempt is unnamed.
+        names_off = False
+
         # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
         event_ceiling: int | None = None
         event_resigns_left = 1
@@ -2213,6 +2249,7 @@ class WorkV2Uploader:
                 min_day=min_day,
                 ceiling=event_ceiling,
                 enriched=enriched,
+                named=not names_off,
             )
             if prep["status"] != "ready":
                 if not any_work_found and prep["status"] != "empty":
@@ -2235,8 +2272,27 @@ class WorkV2Uploader:
             else:
                 event_attempts -= 1
                 envelope: dict[str, Any] = prep["envelope"]
-                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
-                res = ingest.send(client, envelope)
+                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4), behind the
+                # destination dispatch gate with the authority cut re-read under it.
+                res = self._dispatch(
+                    client=client,
+                    send=ingest.send,
+                    envelope=envelope,
+                    rows=all_rows,
+                    host=host,
+                    queue=queue,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    install_id=install_id,
+                    is_trace=False,
+                )
+                if ingest.carries_team_name(envelope["payload"]) and ingest.is_wire_rejection(
+                    res.status_code, res.code
+                ):
+                    # ONE fresh unnamed retry, never a loop: re-prepare (new nonce, same
+                    # record IDs) and never return to a named wire during this flush.
+                    names_off = True
+                    continue
                 if self._enriched_invalid(res, envelope):
                     if ingest.is_wire_rejection(res.status_code, res.code) and (
                         read_capability() is False
@@ -2249,10 +2305,17 @@ class WorkV2Uploader:
             if res.kind == "resign":
                 if event_resigns_left > 0:
                     event_resigns_left -= 1
+                    if res.code.startswith("guard_dispatch_"):
+                        report.results.append(res.code)
                     continue
                 res = ingest.IngestResult("retry", res.code)
             event_resigns_left = 1
             report.results.append(res.kind)
+            if res.code.startswith("guard_dispatch_"):
+                report.results.append(res.code)
+            if self._overtaken:
+                report.results.append("guard_dispatch_already_in_progress")
+                self._overtaken = 0
 
             if res.kind == "split":
                 largest = max(len(r) for r in chunk.values())
@@ -2328,8 +2391,20 @@ class WorkV2Uploader:
             else:
                 trace_attempts -= 1
                 envelope = prep["envelope"]
-                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
-                tres = ingest.send_traces(client, envelope)
+                # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4), behind the
+                # destination dispatch gate with the authority cut re-read under it.
+                tres = self._dispatch(
+                    client=client,
+                    send=ingest.send_traces,
+                    envelope=envelope,
+                    rows=chunk_traces,
+                    host=host,
+                    queue=queue,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    install_id=install_id,
+                    is_trace=True,
+                )
                 if self._enriched_invalid(tres, envelope):
                     if ingest.is_wire_rejection(tres.status_code, tres.code) and (
                         read_capability() is False
@@ -2373,10 +2448,17 @@ class WorkV2Uploader:
             if tres.kind == "resign":
                 if trace_resigns_left > 0:
                     trace_resigns_left -= 1
+                    if tres.code.startswith("guard_dispatch_"):
+                        report.results.append(tres.code)
                     continue
                 tres = ingest.IngestResult("retry", tres.code)
             trace_resigns_left = 1
             report.results.append(tres.kind)
+            if tres.code.startswith("guard_dispatch_"):
+                report.results.append(tres.code)
+            if self._overtaken:
+                report.results.append("guard_dispatch_already_in_progress")
+                self._overtaken = 0
 
             if tres.kind == "split":
                 if len(chunk_traces) <= 1:
@@ -2505,6 +2587,7 @@ class WorkV2Uploader:
         min_day: str,
         ceiling: int | None,
         enriched: bool | None,
+        named: bool = False,
     ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
             skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
@@ -2555,6 +2638,21 @@ class WorkV2Uploader:
                 # Eligibility for the capability read is not evidence to build or sign a wire.
                 return prepared
             families = {fam: [r.body for r in rows] for fam, rows in chunk.items()}
+            # A name rides only an enriched wire that is still allowed to be named.
+            # Looked up (or even considered) only when names are enabled at all.
+            proofs = (
+                self._prove_names(
+                    rows=prepared["all_rows"],
+                    queue=queue,
+                    scope_store=scope_store,
+                    consent=consent,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    live_gen=live_gen,
+                )
+                if named and enriched is True
+                else {}
+            )
             payload = ingest.build_payload(
                 tenant=tenant_id,
                 install_id=install_id,
@@ -2564,9 +2662,221 @@ class WorkV2Uploader:
                 families=families,
                 ts=int(self._clock()),
                 observability_enrichment=enriched,
+                team_names=proofs or None,
             )
             prepared["envelope"] = ingest.sign(key, payload)
             return prepared
+
+    @staticmethod
+    def _names_permitted(consent: Mapping[str, Any]) -> bool:
+        """Whether this flush may carry team names at all. Always ``False`` in step 3a.
+
+        Step 3b must AND a fresh per-install effective-permission observation for
+        THIS flush onto the local scope. Neither exists in this build: a consent row
+        holds only ``consent.SCOPES``, which has no such scope (``consent`` knows the
+        word solely to check another capability's digest and never stores a grant
+        for it), so this is ``False`` twice over.
+        """
+
+        return team_names.names_enabled() and "team_attribution" in set(consent["scopes"])
+
+    def _prove_names(
+        self,
+        *,
+        rows: Sequence[QueuedV2Row],
+        queue: GuardV2Queue,
+        scope_store: WorkScopeStore,
+        consent: Mapping[str, Any],
+        account_id: str,
+        tenant_id: str,
+        live_gen: int,
+    ) -> dict[str, team_names.NameProof]:
+        """``record_id -> NameProof`` for decisions whose name is provably the eligible bound name.
+
+        The FIRST statement is the disabled-by-construction gate: with names off
+        nothing below runs, so no sidecar read, no eligibility lookup and no name
+        text is even touched on a shipped path.
+        """
+
+        if not team_names.names_enabled() or not self._names_permitted(consent):
+            return {}
+        candidates = [
+            r
+            for r in rows
+            if r.family == FAMILY_DECISIONS
+            and team_names.qualifies_as_security_event(
+                r.body.get("outcome"), r.body.get("rule_class")
+            )
+        ]
+        if not candidates:
+            return {}
+        sidecar = queue.team_names_for(candidates)
+        proofs: dict[str, team_names.NameProof] = {}
+        for row in candidates:
+            bound = sidecar.get(row.id)
+            if bound is None:
+                continue
+            # 3b ENTRY CONDITION (found after Wave 1, dormant while names are disabled): this is
+            # one team_binding() per row (a sqlite open, a TeamRegistry read and a signed-owner
+            # read each), and _recheck_cut runs it under BOTH the dispatch gate and handoff_lock
+            # (500 named rows measured 0.4-23 s on a loaded machine; see the PR's "Deferred to
+            # 3b"). Memoize per team_id, or move the proof outside the gate and the lock, then
+            # measure a Stop issued inside that window (its purge/revoke POST take handoff_lock).
+            ok, _gen, live_name, source = scope_store.team_binding(
+                account_id, tenant_id, row.team_id, expected_policy_gen=live_gen
+            )
+            # Only an org-sourced team the live registry still binds to this tenant may
+            # carry a name; a local-only team never does.
+            if not ok or source != TEAM_SOURCE_ORG:
+                continue
+            if team_names.normalize_team_name(bound.team_name) != team_names.normalize_team_name(
+                live_name
+            ):
+                continue
+            proof = team_names.prove_bound_name(
+                row.body.get("team_label"), live_name, bound.grant_handle
+            )
+            if proof is not None:
+                proofs[str(row.body["record_id"])] = proof
+        return proofs
+
+    def _before_dispatch(self) -> None:
+        """Hook between signing and the dispatch gate (a no-op; tests park a sender here)."""
+
+    def _dispatch(
+        self,
+        *,
+        client: Any,
+        send: Callable[[Any, Mapping[str, Any]], ingest.IngestResult],
+        envelope: Mapping[str, Any],
+        rows: Sequence[QueuedV2Row],
+        host: GuardConsentHost,
+        queue: GuardV2Queue,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        is_trace: bool,
+    ) -> ingest.IngestResult:
+        """Send one SIGNED envelope; a NAMED one only if the durable cut still permits it.
+
+        The branch is decided from the SIGNED envelope, never from
+        ``names_enabled()``: an envelope that carries no team name (every event
+        batch and trace the shipped build can sign) is sent exactly as before this
+        change -- ``send(client, envelope)`` straight after signing, with no gate,
+        no handoff transport and no re-check -- on EVERY platform. That is the
+        baseline: unnamed Guard traffic must never queue-and-never-send on a
+        platform or filesystem that cannot provide ``flock`` (Windows, ENOLCK).
+
+        A NAMED envelope is the only sender class that needs cross-process
+        exclusion to be correct: a signature parked between ``_prepare_*`` and
+        here is not a permit, and a Stop (or a names-only cut) in another lop
+        process must still be honoured. Under the destination gate the cut is
+        re-read BEFORE CONNECT (DNS, TLS and headers still follow it and are not
+        bounded by anything measured here); the gate is released at body handoff,
+        never after the response, and the general ``handoff_lock`` is only ever
+        taken for the brief local re-read, never over network I/O. Stop never takes
+        this gate, so it cannot wait on a stalled receiver. Without cross-process
+        exclusion a named envelope is not sent (fail closed; the rows stay queued).
+        """
+
+        if not ingest.carries_team_name(envelope["payload"]):
+            return send(client, envelope)
+        self._before_dispatch()
+        try:
+            with dispatch_gate.acquire(
+                self._config_dir, account_id, tenant_id, install_id, clock=self._clock
+            ) as gate:
+                verdict = self._recheck_cut(
+                    envelope=envelope,
+                    rows=rows,
+                    host=host,
+                    queue=queue,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    install_id=install_id,
+                    is_trace=is_trace,
+                )
+                if verdict is not None:
+                    return verdict
+                result = send(_HandoffTransport(client, gate.handed_off), envelope)
+            # A Stop that committed after the re-check above (made before connect) cannot
+            # recall bytes already handed over: say so instead of implying it was cancelled. The
+            # signed bytes are never retried (the next loop pass re-reads consent).
+            if self._live_consent(host, tenant_id) is None:
+                self._overtaken += 1
+            return result
+        except dispatch_gate.DispatchGateBusy:
+            return ingest.IngestResult("retry", "guard_dispatch_busy")
+        except dispatch_gate.DispatchGateUnavailable:
+            return ingest.IngestResult("retry", "guard_dispatch_exclusion_unavailable")
+
+    def _recheck_cut(
+        self,
+        *,
+        envelope: Mapping[str, Any],
+        rows: Sequence[QueuedV2Row],
+        host: GuardConsentHost,
+        queue: GuardV2Queue,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        is_trace: bool,
+    ) -> ingest.IngestResult | None:
+        """``None`` to proceed, else the result that REPLACES the send (nothing is POSTed).
+
+        * a full stop, pause, namespace reset, install or key loss: discard, no POST;
+        * a revision, epoch, key or scope change since signing: ``resign`` (the
+          decision may still be authorized, but this signature is not the permit);
+        * a names-only cut: ``resign`` so the re-prepared batch is unnamed.
+        """
+
+        payload = envelope["payload"]
+        with handoff_lock(self._config_dir):
+            skip, live, scope_store, live_gen, key = self._gate_destination_locked(
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                install_id=install_id,
+            )
+            if skip is not None or live is None or scope_store is None:
+                reason = skip or "no_live_consent"
+                return ingest.IngestResult("retry", f"guard_dispatch_cut_{reason}")
+            stale = (
+                envelope.get("key_id") != ingest.signing_key_id(key)
+                or payload.get("install_id") != install_id
+                or payload.get("tenant") != tenant_id
+                or payload.get("collection_rev") != int(live["collection_rev"])
+                or payload.get("revocation_gen") != int(live["revocation_gen"])
+                or payload.get("namespace_epoch") != live.get("namespace_epoch")
+            )
+            needed = (
+                {"trace_detail"}
+                if is_trace
+                else {fam for fam in V2_BATCH_FAMILIES if fam in payload}
+            )
+            if stale or not needed <= set(live["scopes"]):
+                return ingest.IngestResult("resign", "guard_dispatch_stale_signature")
+            if ingest.carries_team_name(payload):
+                fresh = self._prove_names(
+                    rows=rows,
+                    queue=queue,
+                    scope_store=scope_store,
+                    consent=live,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    live_gen=live_gen,
+                )
+                for entry in payload.get("decisions", ()):
+                    if "team_label" not in entry and "team_grant" not in entry:
+                        continue
+                    proof = fresh.get(str(entry.get("record_id")))
+                    if proof is None or (proof.name, proof.grant_handle) != (
+                        entry.get("team_label"),
+                        entry.get("team_grant"),
+                    ):
+                        return ingest.IngestResult("resign", "guard_dispatch_names_cut")
+        return None
 
     def _prepare_trace_chunk(
         self,

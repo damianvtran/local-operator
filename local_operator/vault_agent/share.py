@@ -25,7 +25,7 @@ import os
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
@@ -43,6 +43,7 @@ from local_operator.vault_agent.resolve import (
     NATIVE_NOT_CONNECTED,
     NOT_CONNECTED,
     VaultAgentRefusal,
+    _code,
     _validated_mint,
     default_client_factory,
     is_ambiguous_transport_error,
@@ -585,23 +586,83 @@ def _read_persistent_secret(
     return str(raw)
 
 
-def _execute_share_v2(
+def _seed_and_client(
+    config_dir: Path,
+    prepared: PreparedShare,
+    client_factory: Callable[[Path], VaultClient | None],
+) -> tuple[bytes, VaultClient]:
+    """This device's key and the signed-in person's client, or a refusal."""
+    if eligibility.is_locally_stopped(config_dir):
+        raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
+    if not prepared.gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
+        raise VaultAgentRefusal(
+            "floor_unavailable",
+            "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
+            + ENROLL_GUIDANCE,
+        )
+
+    try:
+        seed = keys.load_seed(prepared.gate.endpoint_id, config_dir)
+    except Exception:  # noqa: BLE001
+        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
+    if seed is None:
+        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+    try:
+        client = client_factory(config_dir)
+    except Exception:  # noqa: BLE001
+        client = None
+    if client is None:
+        raise VaultAgentRefusal(
+            "identity_required",
+            "The user is not signed in to Radient on this machine. Ask them to run "
+            "`lop login radient`.",
+        )
+    return seed, client
+
+
+class ChallengeRefused(VaultAgentRefusal):
+    """This challenge can no longer be used, and nothing was stored under it.
+
+    The Authority binds a challenge to the vault's member epoch, so this is also
+    how a share learns that someone was added after the challenge was issued.
+    """
+
+
+def _challenge_refused(exc: BaseException) -> bool:
+    """A definite answer about the challenge itself, never a lost response."""
+    status, code, details = _code(exc)
+    reason = details.get("reason")
+    return status in (403, 409) and (
+        code == "delegation_required"
+        or (code == "assertion_invalid" and reason == "proof_invalid")
+        or (code == "invalid_state" and reason == "op_expired")
+    )
+
+
+@dataclass(frozen=True)
+class ShareChallenge:
+    """One verified Gen 2 share challenge, and the client that obtained it.
+
+    Held apart from the share so a caller can ask who can read the vault AFTER
+    the challenge exists: anyone added later moves the epoch and the share is
+    refused. Asking before it would let that person in unseen.
+    """
+
+    prepared: PreparedShare
+    client: VaultClient = field(repr=False)
+    anchor: trust.TrustAnchor = field(repr=False)
+    verified: trust.VerifiedChallenge = field(repr=False)
+
+
+def _open_share_v2(
     config_dir: Path,
     prepared: PreparedShare,
     *,
     seed: bytes,
     client: VaultClient,
-    value_buf: bytearray,
-    username_buf: bytearray,
-    r_buf: bytearray,
-    raw_value: str,
-    raw_username: str | None,
     trust_anchor: trust.TrustAnchor | None,
     clock: Callable[[], float],
-    op_id_override: str | None,
-) -> SharedItem:
-    """Gen 2 v2.1 blind share: outer Ed25519 v2 proof + inner P-256 HPKE ciphertext."""
-
+) -> ShareChallenge:
     gate = prepared.gate
     grant = prepared.grant
     if not gate.is_gen2 or not grant.is_gen2 or grant.tenant_wide or grant.ae != gate.ae:
@@ -668,7 +729,48 @@ def _execute_share_v2(
     except trust.TrustError as exc:
         message = NATIVE_EPOCH_GUIDANCE if exc.code == "trust_endpoint_epoch_mismatch" else str(exc)
         raise VaultAgentRefusal(exc.code, message) from None
+    return ShareChallenge(prepared=prepared, client=client, anchor=anchor, verified=chal)
 
+
+def open_share(
+    config_dir: Path,
+    prepared: PreparedShare,
+    *,
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+    clock: Callable[[], float] = time.time,
+    trust_anchor: trust.TrustAnchor | None = None,
+) -> ShareChallenge:
+    """Get the Gen 2 challenge for one share. Reads no secret and uploads nothing."""
+    config_dir = Path(config_dir)
+    seed, client = _seed_and_client(config_dir, prepared, client_factory)
+    return _open_share_v2(
+        config_dir, prepared, seed=seed, client=client, trust_anchor=trust_anchor, clock=clock
+    )
+
+
+def _execute_share_v2(
+    config_dir: Path,
+    prepared: PreparedShare,
+    *,
+    seed: bytes,
+    challenge: ShareChallenge,
+    value_buf: bytearray,
+    username_buf: bytearray,
+    r_buf: bytearray,
+    raw_value: str,
+    raw_username: str | None,
+    clock: Callable[[], float],
+    op_id_override: str | None,
+) -> SharedItem:
+    """Gen 2 v2.1 blind share: outer Ed25519 v2 proof + inner P-256 HPKE ciphertext."""
+
+    gate = prepared.gate
+    grant = prepared.grant
+    client, anchor, chal = challenge.client, challenge.anchor, challenge.verified
+    if clock() >= chal.exp_unix:
+        raise ChallengeRefused(
+            "challenge_expired", "Radient Vault's challenge expired. Nothing was uploaded."
+        )
     try:
         share_cert = chal.bootstrap.cert_for("share-recipient")
         chal.bootstrap.check_valid_at(clock(), cert=share_cert)
@@ -769,7 +871,10 @@ def _execute_share_v2(
                 config_dir=config_dir,
                 clock=clock,
             ) from None
-        raise refusal_for(config_dir, exc, operation="share", native=True) from None
+        refusal = refusal_for(config_dir, exc, operation="share", native=True)
+        if _challenge_refused(exc):
+            raise ChallengeRefused(refusal.code, str(refusal)) from None
+        raise refusal from None
 
     try:
         receipt = anchor.verify_share_receipt(
@@ -812,36 +917,20 @@ def execute_prepared_share(
     trust_anchor: trust.TrustAnchor | None = None,
     op_id_override: str | None = None,
     mac_key_override: bytes | None = None,
+    challenge: ShareChallenge | None = None,
 ) -> SharedItem:
     """Execute the blind wrap + single-shot share AFTER confirmation."""
 
     config_dir = Path(config_dir)
-    if eligibility.is_locally_stopped(config_dir):
-        raise VaultAgentRefusal("locally_stopped", LOCAL_STOPPED)
     cache_revision = None if prepared.gate.is_gen2 else eligibility.grant_cache_revision(config_dir)
-    if not prepared.gate.is_gen2 and eligibility.is_floor_pinned_gen2(config_dir):
-        raise VaultAgentRefusal(
-            "floor_unavailable",
-            "This device is pinned to Vault Generation 2; refusing Gen 1 fallback. "
-            + ENROLL_GUIDANCE,
-        )
-
-    try:
-        seed = keys.load_seed(prepared.gate.endpoint_id, config_dir)
-    except Exception:  # noqa: BLE001
-        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
-    if seed is None:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-    try:
-        client = client_factory(config_dir)
-    except Exception:  # noqa: BLE001
-        client = None
-    if client is None:
-        raise VaultAgentRefusal(
-            "identity_required",
-            "The user is not signed in to Radient on this machine. Ask them to run "
-            "`lop login radient`.",
-        )
+    if challenge is not None and challenge.prepared is not prepared:
+        raise VaultAgentRefusal("invalid_request", "That challenge is for another share.")
+    seed, client = _seed_and_client(
+        config_dir,
+        prepared,
+        # The person who got the challenge also makes the share.
+        client_factory if challenge is None else lambda _root: challenge.client,
+    )
 
     # Read secret value directly inside Python (never entering LLM context).
     if prepared.source_store == "session":
@@ -912,13 +1001,20 @@ def execute_prepared_share(
                 config_dir,
                 prepared,
                 seed=seed,
-                client=client,
+                challenge=challenge
+                or _open_share_v2(
+                    config_dir,
+                    prepared,
+                    seed=seed,
+                    client=client,
+                    trust_anchor=trust_anchor,
+                    clock=clock,
+                ),
                 value_buf=value_buf,
                 username_buf=username_buf,
                 r_buf=r_buf,
                 raw_value=value,
                 raw_username=resolved_username,
-                trust_anchor=trust_anchor,
                 clock=clock,
                 op_id_override=op_id_override,
             )

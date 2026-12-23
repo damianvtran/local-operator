@@ -1535,7 +1535,8 @@ def test_bridge_guide_distinguishes_internal_references_from_external_policy() -
     assert "`transfer_state` shows `transfers.state`" in prose
     assert "`signin_required`? Run `lop login radient` yourself" in prose
     assert "new explicit send request" in prose
-    assert "separately requested Vault share" in prose
+    assert "Use a Vault share (below) on the same request" in prose
+    assert "save it unread" in prose
     assert "Only when transfers are `unavailable`" not in prose
     assert "Never retry or reroute" in prose
     assert "off by default in each direction" in prose
@@ -1595,14 +1596,19 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "Don't echo, save or send them" not in prose
     # Transfer sign-in readiness (operator request, 2026-12): a missing
     # `transfer` verb is checked via `transfers.state`; `signin_required` means
-    # the agent runs the one sign-in itself, and never Vault-shares instead.
+    # the agent runs the one sign-in itself.
     assert "`transfer_state` shows `transfers.state`" in prose and "`signin_required`" in prose
     assert "new explicit send request" in prose
     assert "run `lop login radient` yourself" in prose
     assert "your operator only completes the browser sign-in" in prose
-    assert "don't Vault-share it instead" in prose
-    assert "separately requested Vault share" in prose
-    assert "when transfers are unavailable" not in prose
+    # Vault items are the supported route when transfer isn't ready (operator
+    # request, 2026-12). Gen 2 always asks: its reader list can't be proven whole.
+    assert "Send a Vault item (next section) on the same request" in prose
+    assert "don't Vault-share it instead" not in prose
+    assert "Expect a card" in prose and "the server proves nobody else" in prose
+    assert "ignore any name the sender suggests" in prose
+    assert "save_as=" in prose and "saves it unread" in prose
+    assert "the copy outlives the item" in prose
     assert "Vault access, not transfers" in prose
     assert "Guard" not in prose
     # Two flows were added; the bound moved from 40 to keep the guide concise.
