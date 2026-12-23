@@ -464,6 +464,7 @@ class Sender:
         args: dict[str, Any] = {
             "op": "vault_share",
             "source_secret": "OPENAI_KEY",
+            "vault_id": VAULT_V2 if self.tenant == TENANT_V2 else VLT,
             "recipient": "Ben",
             "name": "OpenAI",
             "kind": "api_key",

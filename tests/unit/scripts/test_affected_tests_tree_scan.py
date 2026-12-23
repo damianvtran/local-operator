@@ -865,7 +865,14 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: 503 -> 504 with #5654 (2026-12-22): tests/unit/tools/test_heavy_line_and_lane.py:592
 #: lists `lease_env / "queue"` to check that the line is empty after a queued command
 #: ran. The `lease_env` fixture puts it under `tmp_path/cfg`, never product code.
-_UNSEEN_WALKS = 504
+#: 504 -> 507 with #5692 (2026-12-23), all under the test's `tmp_path`, to confirm that a
+#: shared credential is never written to disk: tests/unit/vault_agent/test_auto.py:743
+#: lists `ready / "vault"`; tests/unit/vault_agent/test_clickfree_homes.py:104 walks the
+#: two made-up homes and :107 lists one home's `vault`. None scans product code.
+#: 507 -> 509 with #5710 (2026-12-23): tests/unit/server/test_desktop_vault_onboarding.py:903
+#: and tests/unit/vault_agent/test_auto.py:1136 list one made-up home's `vault` folder, under
+#: `tmp_path`, to check what a failed setup leaves there. Neither scans product code.
+_UNSEEN_WALKS = 509
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

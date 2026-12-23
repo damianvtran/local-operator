@@ -2970,8 +2970,8 @@ requests* adds when a pull request is not attributed to a person (on by default:
 it raises the configured count, so an unattributed PR needs two approvals), and
 carries **five configured bypass actors, and they are two different controls**
 (as of 2026-09-24): the admin repository role (`RepositoryRole` 5,
-`bypass_mode: always`), plus four `User` actors — four of the five collaborators
-named under Tier 2 below, the `write`-role ones — each with `bypass_mode:
+`bypass_mode: always`), plus four `User` actors — the four core contributors named
+under Tier 1 below who hold the `write` role — each with `bypass_mode:
 pull_request`. Keep the two modes apart, because recording the list
 as one admin bypass is how this paragraph had it wrong: `always` bypasses for a
 direct push to `main` as well as for a merge, while `pull_request` "can only
@@ -2989,11 +2989,24 @@ settings together still encode a
 deliberate two-tier policy, and this section exists so nobody "fixes" one half
 without understanding what the other half is for.
 
-**Tier 1 — the PR is the owner's.** When the agent is **acting for the owner** —
-running on the owner's machine and under their account, which is
-the normal case here — the standing agent review gate **is** the approval. A
-clean, fresh, independent agent review round plus green CI is sufficient to
-merge; the agent does not need to find a second human to click approve.
+**`REVIEW_REQUIRED` IS NOT A STOP SIGN ON A CORE CONTRIBUTOR'S PR.** The ruleset
+applies one rule to every author, so GitHub shows "Review required", `BLOCKED` and
+"the base branch policy prohibits the merge" on a core contributor's PR too. That
+block exists for everyone else. Look the PR's author up in the core contributor
+list in `.github/CODEOWNERS` **on `main`**, never on the PR's branch, because a PR
+can edit that file and add its own author: `git fetch origin main && git show
+origin/main:.github/CODEOWNERS`. If the author is on it, the PR's agent rounds are
+clean and the required checks are green, merge; when only the missing approval
+blocks the merge, use `--admin`. Do not ask anyone for an approval.
+
+**Tier 1 — the PR is a core contributor's.** `.github/CODEOWNERS` lists them:
+`damianvtran`, `bbqben`, `olafagbemi`, `sherman-tsui` and `SanaKetabchi`. Their PRs
+need **no human approval** (operator decision, 2026-12-23). An agent acting for any
+of them, under that contributor's account, takes the PR all the way: open it, get
+it reviewed, merge it. It does not hand the PR to the owner or wait for a click,
+and another core contributor's agent may complete the merge too. The standing agent
+review gate **is** the approval: a clean, fresh, independent agent review round
+plus green CI is sufficient to merge.
 Green here is the *classified* green: read the `changes` job's summary
 before treating the check list as evidence, because a job this diff skipped
 appears there as a skip rather than as a pass. And one trap sits in the check
@@ -3044,19 +3057,21 @@ rather than a lock. Add it **after** the workflow
 that reports it has merged, and never before: a required context that nothing
 reports sits in "Expected" and blocks every PR in the fleet.
 
-**Tier 2 — the PR is anyone else's.** An outside contributor's PR needs **both**
-an approving review **and** a clean agent review round. The approval is the
-ruleset's `required_approving_review_count: 1` doing its job — it must come from
-a collaborator other than the author (`bbqben`, `olafagbemi`, `sherman-tsui`,
-`SanaKetabchi`, or `damianvtran`); with no code owners declared it is no longer
-constrained to that list, and it is the reason this tier still holds. The agent
-round is this file's standing gate. Neither substitutes for the other. This tier
-is the reason the review-count requirement exists and must not be lowered: at 0
-an outsider could land on `main` with nobody having looked at it.
+**Tier 2 — the PR is anyone else's.** A PR from someone not on that list is an
+outside contributor's, even if the account has write access. It needs **both** an
+approving review **and** a clean agent review round. The approval is the ruleset's
+`required_approving_review_count: 1` doing its job, and it comes from a core
+contributor **or a core contributor's agent**, submitted as a GitHub review from
+that contributor's account. An agent's approval says that an agent recorded it.
+GitHub itself would accept any collaborator other than the author; this file asks
+for a core contributor. The agent round is this file's standing gate. Neither
+substitutes for the other. This tier is the reason the review-count requirement
+exists and must not be lowered: at 0 an outsider could land on `main` with nobody
+having looked at it.
 
 **How the forge records tier 1.** GitHub prohibits approving your own pull
 request (`422 Review Can not approve your own pull request`), and every agent
-here pushes as the owner's account, so an agent-authored PR the owner created
+here pushes as the account of the contributor it acts for, so an agent-authored PR
 can never be *clicked* approved by the account that opened it. **And the agent
 round does not move that counter either**: the round is posted as a pull request
 *comment*, while the ruleset's `required_approving_review_count` counts submitted
@@ -3065,9 +3080,11 @@ round does not move that counter either**: the round is posted as a pull request
 here was merged in on 2026-09-23, through this bypass. The round satisfies *this
 file's* gate; the forge's counter is unmoved by it, and that gap is what the
 `--admin` disclosure below exists to keep visible. The ruleset
-anticipates exactly this: the admin-role bypass is the **sanctioned** way the
-owner's reviewed PR completes, not a hole. So, concretely, for an agent acting
-for the owner with a clean independent round and green CI (the `changes`
+anticipates exactly this: every core contributor is a configured bypass actor for
+the review rule, and that bypass is the **sanctioned** way their reviewed PR
+completes, not a hole. `gh pr merge --admin` is the command for all five; it needs
+the bypass, not the admin role. So, concretely, for an agent acting for a core
+contributor with a clean independent round and green CI (the `changes`
 job's classification summary, not just the tick list — a skipped job is not
 evidence): try the
 normal merge first (a collaborator may already have approved); if the ruleset
@@ -3083,32 +3100,31 @@ review freshness against the current head, QA evidence from the real running
 surface, and design/UX rounds for anything user-visible. Merging is authorized
 by the review being genuinely clean, never by the merger being entitled to it.
 
-Two things this does not license:
+Three things this does not license:
 
 - **Never approve your own work to satisfy the rule.** The author and the
-  reviewer must be different agents. GitHub cannot tell them apart, because
-  every agent here pushes as the same account — so this separation is a
+  reviewer must be different agents. GitHub cannot tell them apart, because a
+  contributor's agents all push as that one account — so this separation is a
   discipline the agents keep, not one the forge enforces.
 - **`--admin` stays disclosed, always — and described accurately.** Whenever a
   merge is completed with `--admin`, say plainly on the PR — and in the release
   notes if it ships — that no human clicked approve, and that the merge
   completed on the agent-review path with the review round as its approval. Say
   **why** the bypass was needed, in the terms above: an account cannot approve
-  its own pull request, so an agent-authored PR the owner opened cannot be clicked
-  approved by the account that opened it.
+  its own pull request, so a core contributor's PR cannot be clicked approved by
+  the account that opened it.
   Do **not** describe it as "bypassing a broken control": the control
   is not broken, and that framing invites someone to remove it. What must never
   happen is a tag that implies a *human* review it never had.
 - **Never use `--admin` on a tier-2 PR.** An outside contributor's PR that
-  lacks an approving review from a collaborator is not finished, however clean
-  its agent round.
-  The bypass is for completing the owner's own reviewed work, not for
-  waving through someone else's.
+  lacks an approving review from a core contributor or their agent is not
+  finished, however clean its agent round. The bypass is for completing core
+  contributors' reviewed work, not for waving through an outsider's.
 
-An agent that is **not** acting for the owner prepares the PR, records the
-review rounds, and hands it to the owner. The owner approves it as a human
-first — that click is the tier-2 requirement and nothing else satisfies it —
-and only then merges, or lets their own agent complete the merge.
+An agent acting for an outside contributor prepares the PR, records the review
+rounds, and asks for an approving review in a plain PR comment, with no `@`-tag and
+no reviewer added. A core contributor or their agent reviews it and submits the
+approval, and only then does the normal merge go through.
 
 **No automatic review requests: never notify a human by opening a PR.**
 `.github/CODEOWNERS` declares nothing as of 2026-09-16, so GitHub requests

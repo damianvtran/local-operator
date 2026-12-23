@@ -12484,7 +12484,9 @@ class RelayServer:
                     manager,
                 ),
             )
-        stale = definitions.check_expected(self.root, frame.get("expect"))
+        stale = definitions.check_expected(
+            self.root, frame.get("expect"), requester=link.device_id, here=self._own_label()
+        )
         if stale:
             raise MeshRefusal("definition_stale", stale)
 

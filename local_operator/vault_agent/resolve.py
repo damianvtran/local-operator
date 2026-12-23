@@ -53,8 +53,8 @@ GATE_CLOSED = (
     "Do not send the value or switch channels."
 )
 UNAVAILABLE = (
-    "Radient Vault returned 'unavailable' for this request. Stop and report that refusal; "
-    "do not retry now."
+    "Radient Vault is temporarily unavailable, so do not retry now. Tell the user, and try "
+    "again in a few minutes."
 )
 NOT_CONNECTED = (
     "This agent has no live Radient Vault access. Ask the user to run "
@@ -203,10 +203,21 @@ def _sanitize_error_code(raw: Any) -> str | None:
     return None
 
 
+#: A 403 with one of these means "sign in again", never "no" and never "try later".
+SIGN_IN_CODES = frozenset(
+    {"sso_required", "org_mfa_enrollment_required", "org_mfa_reauth_required"}
+)
+SSO_REQUIRED = (
+    "The user's Team requires its single sign-on. Ask the user to run `lop login radient` and "
+    "choose Continue with SSO on the sign-in page, then to ask again."
+)
+
+
 def _code(exc: BaseException) -> tuple[int | None, str | None, dict[str, Any]]:
     details = getattr(exc, "details", None)
     return (
-        getattr(exc, "status_code", None),
+        # The Team list is read by Team Bridge's client, whose errors say ``http_status``.
+        getattr(exc, "status_code", None) or getattr(exc, "http_status", None),
         _sanitize_error_code(getattr(exc, "code", None)),
         details if isinstance(details, dict) else {},
     )
@@ -227,6 +238,8 @@ def refusal_for(
     """
 
     status, code, details = _code(exc)
+    if status == 403 and code == "sso_required":
+        return VaultAgentRefusal(code, SSO_REQUIRED)
     if status == 403 and code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
         from local_operator.providers.failover import org_mfa_guidance
         from local_operator.providers.oauth.callback_server import (
@@ -926,12 +939,24 @@ def resolve_item(
         if grant is not None:
             break
 
+    if grant is None and gate.is_gen2:
+        # No Console approval covers this vault. If it is one a teammate sent through, this
+        # device may open it for itself: read-only, for an hour, never saved. The Authority
+        # refuses every other vault. Never send this device to the legacy catalogue below.
+        from local_operator.vault_agent import auto
+
+        pair = auto.open_pair(
+            config_dir,
+            gate,
+            vault_id=vault_id,
+            client_factory=client_factory,
+            clock=clock,
+            trust_anchor=trust_anchor,
+        )
+        gate, grant = pair.gate, pair.grant
+
     client: VaultClient | None = None
     if grant is None:
-        if gate.is_gen2:
-            # Only the Console handoff can populate native candidates. Never
-            # send a native endpoint to the legacy delegation catalogue.
-            raise VaultAgentRefusal("not_connected", NATIVE_NOT_CONNECTED)
         # Refresh route-29 delegations once when the cache predates multi-grant
         # scope caching or does not yet carry a grant covering ``vault_id``.
         try:

@@ -328,11 +328,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "session sync/move.",
     ),
     "local_operator/team_bridge/rename_audit.py": (
-        1,
-        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
-        "config-level audit under <config>/team_bridge/, not a session-directory "
-        "entry. It records this host's owner-acting attempts and must not travel "
-        "as session data; session copying does not copy the owner's account audit.",
+        2,
+        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') and "
+        "``MEMBER_AUDIT_FILENAME`` ('conversation_members.jsonl', room add/remove) are "
+        "the owner's config-level audits under <config>/team_bridge/, not "
+        "session-directory entries. They record this host's owner-acting attempts and "
+        "must not travel as session data; session copying does not copy the owner's "
+        "account audit.",
     ),
     "local_operator/network/nat64.py": (
         1,
@@ -470,6 +472,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "per-machine encrypted store in <config>/secrets/ so signer erasure does not depend "
         "on writable Vault access state. It coordinates local store mutations and is not "
         "an entry in any session directory, so it must never travel with a session.",
+    ),
+    "local_operator/vault_agent/auto.py": (
+        2,
+        "``STATE_NAME`` ('auto_setup.json') and ``LOCK_NAME`` ('.auto_setup.lock') live in the "
+        "per-MACHINE <config>/vault/ directory, never inside a session directory. The record "
+        "says that THIS device was revoked or when its setup may be tried again, so a copy "
+        "would stop or restart setup on another machine. It must never travel with a session.",
     ),
     "local_operator/vault_agent/trust.py": (
         2,

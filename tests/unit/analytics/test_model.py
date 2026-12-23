@@ -10,6 +10,8 @@ provider counts rather than off the estimate.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -754,6 +756,42 @@ def test_request_fingerprint_is_stable_for_the_same_request() -> None:
     second = request_fingerprint(_fingerprint_request())
     assert first == second
     assert len(first[0]) == 64
+
+
+def test_request_fingerprint_hashes_one_message_at_a_time(monkeypatch) -> None:
+    """The digest is of the whole canonical document, but the document is never built.
+
+    Both halves matter: the digest must equal the one-string form (stored
+    ``prompt_hash`` values are compared across builds), and no single encode may
+    span two messages, because that string is a copy of the entire context on
+    every model call.
+    """
+    from local_operator.analytics import model as model_mod
+
+    texts = ["caf\u00e9 \U0001f389 " + "a" * 500, "b" * 500, 'quote " and \\ slash']
+    request = _fingerprint_request(
+        messages=[Message(role="user", content=[TextContent(text=text)]) for text in texts]
+    )
+    canonical = {
+        "v": model_mod._PROMPT_FINGERPRINT_VERSION,
+        "system_blocks": list(request.system_blocks),
+        "messages": [model_mod._fingerprint_message(message) for message in request.messages],
+        "tools": [[tool.name, tool.description, tool.parameters] for tool in request.tools],
+    }
+    document = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    pieces: list[str] = []
+    dumps = json.dumps
+
+    def recording_dumps(*args: Any, **kwargs: Any) -> str:
+        pieces.append(dumps(*args, **kwargs))
+        return pieces[-1]
+
+    monkeypatch.setattr(model_mod.json, "dumps", recording_dumps)
+    digest, count = request_fingerprint(request)
+
+    assert digest == hashlib.sha256(document.encode("utf-8")).hexdigest()
+    assert count == len(request.system_blocks) + len(texts)
+    assert not [piece for piece in pieces if "a" * 500 in piece and "b" * 500 in piece]
 
 
 def test_request_fingerprint_changes_when_a_message_is_appended() -> None:

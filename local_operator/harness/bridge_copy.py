@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from local_operator.i18n.keys import wire_tool_rows_bridge as _k
+from local_operator.i18n.keys import wire_tool_rows_bridge_members as _km
 from local_operator.i18n.keys import wire_tool_rows_bridge_roster as _kr
 from local_operator.i18n.keys import wire_tool_rows_bridge_skipped as _ks
 from local_operator.i18n.messages import Msg
@@ -41,6 +42,24 @@ _t = tr("wire.tool_rows.bridge")
 _ts = tr("wire.tool_rows.bridge.skipped")
 # Same audit boundary as skipped; a roster does not invalidate existing row copy.
 _tr = tr("wire.tool_rows.bridge.roster")
+# Room membership (channel_member_add/_remove): its own child namespace for the
+# same reason, so adding these phrases re-audits only these strings.
+_tm = tr("wire.tool_rows.bridge.members")
+#: action -> (settled, running, failed, unchanged) complete phrases.
+_MEMBER_VERBS: dict[str, tuple[Callable[[], Msg], ...]] = {
+    "channel_member_add": (
+        _km.add_settled,
+        _km.add_running,
+        _km.add_failed,
+        _km.add_unchanged,
+    ),
+    "channel_member_remove": (
+        _km.remove_settled,
+        _km.remove_running,
+        _km.remove_failed,
+        _km.remove_unchanged,
+    ),
+}
 
 #: ``action`` token → its (settled, running, failed) verb keys. The composite
 #: actions spell a dash on the wire (``react-remove``) and an underscore in the
@@ -245,6 +264,18 @@ def render_bridge_row(
         if outcome in _FAILED_OUTCOMES or outcome == "skipped" or failed:
             return _tr(_kr.verb_failed()), "", word
         return _tr(_kr.verb_settled()), _count_text(action, row.get("count")), word
+    member_verbs = _MEMBER_VERBS.get(action)
+    if member_verbs is not None:
+        # Complete phrases, like the roster row: never the room or member ids.
+        settled_m, running_m, failed_m, unchanged_m = member_verbs
+        if running:
+            return _tm(running_m()), "", None
+        word = outcome_word(row)
+        if outcome in _FAILED_OUTCOMES or failed:
+            return _tm(failed_m()), "", word
+        if outcome == "unchanged":
+            return _tm(unchanged_m()), "", None
+        return _tm(settled_m()), "", word
     keys = _VERBS.get(action)
     known = keys is not None
     settled, live, failed_verb = keys if keys is not None else _UNKNOWN_VERBS

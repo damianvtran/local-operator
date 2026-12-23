@@ -15020,6 +15020,10 @@ class OperatorApp(App[None]):
                 from local_operator.vault_agent import eligibility as vault_gate
 
                 vault_gate.refresh(config_dir(), boundary="tui-start")
+                from local_operator.vault_agent.auto import ensure_device
+
+                if ensure_device(config_dir()):
+                    vault_gate.refresh(config_dir(), boundary="tui-start", force=True)
         except Exception:  # noqa: BLE001 — a surface start never fails for this
             pass
 

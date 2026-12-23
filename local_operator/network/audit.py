@@ -888,7 +888,11 @@ DETAIL_KEYS: dict[str, frozenset[str]] = {
     # that matched nothing (`rows: 0`).
     "credential.copy_wiped": frozenset({"credential_key", "act", "sub", "rows"}),
     "credential.marked": frozenset({"credential_key", "mark"}),
-    "definitions_applied": frozenset({"installed", "updated", "conflicts", "refused"}),
+    # `superseded`: names also in `updated` whose differing local version was backed
+    # up before the operator's device replaced it.
+    "definitions_applied": frozenset(
+        {"installed", "updated", "superseded", "conflicts", "refused"}
+    ),
     # `withdrawn`: mirrors removed because their origin turned the server off
     # (mcpdefs' explicit-withdrawal exception) — names only, like the rest.
     "mcp_defs_applied": frozenset({"installed", "updated", "withdrawn", "conflicts", "refused"}),

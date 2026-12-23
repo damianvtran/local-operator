@@ -5913,8 +5913,13 @@ class TeamBridgeClient:
         tenant_id: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Invite members (humans become invited; agents become invited until consent)."""
+        """Invite members (humans become invited; agents become invited until consent).
+
+        ``pre_http_guard`` is host-only (the bridge tool's owner-acting
+        ``channel_member_add``) and runs before each POST, as on
+        :meth:`conversation_rename`."""
 
         body: dict[str, Any] = {"members": list(members)}
         if tenant_id:
@@ -5925,6 +5930,7 @@ class TeamBridgeClient:
             body=body,
             access=access,
             expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
 
     async def conversation_remove_member(
@@ -5936,11 +5942,14 @@ class TeamBridgeClient:
         tenant_id: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Remove one member; the hub owns lifecycle authority and succession.
 
         An omitted selector keeps the legacy human-only wire. An endpoint
         selects one account/endpoint pair, never every agent of that account.
+        ``pre_http_guard`` is host-only (``channel_member_remove``) and runs
+        before each DELETE.
         """
         params = {"tenant_id": tenant_id} if tenant_id else {}
         if endpoint_id is not None:
@@ -5951,6 +5960,7 @@ class TeamBridgeClient:
             params=params or None,
             access=access,
             expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
 
     async def conversation_join(

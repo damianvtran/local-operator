@@ -1,7 +1,9 @@
 """Token estimation: tiktoken path, fallback, memoization, invalidation."""
 
+import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -598,6 +600,42 @@ def test_warm_tokenizer_loads_the_encoding(monkeypatch):
     tokens_mod.warm_tokenizer()
 
     assert tokens_mod._ENCODING is not None or tokens_mod._ENCODING_FAILED
+
+
+def test_the_loaded_encoder_does_not_keep_the_python_rank_table(monkeypatch):
+    """tiktoken's Rust core owns the ranks; its source dict is a ~12 MB second copy.
+
+    A stand-in module, so the pin does not depend on a cached BPE file: both ways
+    this module obtains an encoder must drop the table, and counting must go on.
+    """
+
+    class FakeEncoding:
+        def __init__(self) -> None:
+            self._mergeable_ranks = {b"a": 0, b"b": 1}
+
+        def encode(self, text: str, **_kwargs: object) -> list[int]:
+            return [0] * len(text)
+
+        encode_ordinary = encode
+
+    shared, per_model = FakeEncoding(), FakeEncoding()
+    monkeypatch.setitem(
+        sys.modules,
+        "tiktoken",
+        types.SimpleNamespace(
+            get_encoding=lambda _name: shared, encoding_for_model=lambda _model: per_model
+        ),
+    )
+    tokens_mod.reset_tokenizer_state()
+    try:
+        tokens_mod.warm_tokenizer()
+        assert tokens_mod._ENCODING is shared
+        assert count_text_tokens("four") == 4
+        assert count_text_tokens("four", model="some-model") == 4
+        assert not shared._mergeable_ranks
+        assert not per_model._mergeable_ranks
+    finally:
+        tokens_mod.reset_tokenizer_state()
 
 
 def test_warm_tokenizer_is_idempotent(monkeypatch):

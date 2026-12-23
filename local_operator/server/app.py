@@ -891,9 +891,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # lifespan OWNS it — closed in the ``finally`` below — because only an owned
     # loop may hold long-lived sockets (``team_bridge/http_pool.py``). Bound
     # last before ``yield`` so boot work above keeps its per-request shape.
+    from local_operator.async_http import remember_missing_sniffio
     from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
 
     bind_hub_pool()
+    remember_missing_sniffio()
 
     # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
     # On an announced daemon (real ``lop serve`` / desktop backend / reload

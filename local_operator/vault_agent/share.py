@@ -26,6 +26,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
@@ -78,15 +79,12 @@ class SharedItem:
 
 
 @dataclass(frozen=True)
-class PreparedShare:
-    """Validated, pre-confirmation share plan (no secret bytes read yet)."""
+class ShareDraft:
+    """A validated share that has no vault or grant yet (no secret bytes read)."""
 
     gate: eligibility.Gate
-    grant: eligibility.Grant
-    vault_id: str
     name: str
     kind: str
-    ttl_seconds: int
     source_secret: str
     source_store: SourceStore
     session_value_key: str | None
@@ -99,6 +97,15 @@ class PreparedShare:
     def uses_persistent_store(self) -> bool:
         """Whether any credential being shared comes from persistent ``lop secret``."""
         return self.source_store == "lop_secret" or self.username_source_store == "lop_secret"
+
+
+@dataclass(frozen=True)
+class PreparedShare(ShareDraft):
+    """Validated, pre-confirmation share plan (no secret bytes read yet)."""
+
+    grant: eligibility.Grant
+    vault_id: str
+    ttl_seconds: int
 
 
 def format_ttl_short(ttl_seconds: int) -> str:
@@ -334,38 +341,19 @@ def _resolve_share_target(
     return vault, grant, requested_ttl, write_vaults
 
 
-def prepare_share(
+def draft_share(
     config_dir: Path,
     *,
     source_secret: str,
-    vault_id: str | None = None,
     name: str,
     kind: str = "other",
-    ttl_seconds: int | None = None,
     source_username_secret: str | None = None,
     username: str | None = None,
     session_credentials: Mapping[str, str] | None = None,
-    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
-) -> PreparedShare:
-    """Validate arguments, gate, seed, and write grant BEFORE operator confirmation.
+) -> tuple[ShareDraft, str]:
+    """Validate everything but the vault: ``(draft, key fingerprint)``. No network."""
 
-    Reads ZERO secret bytes from ``lop secret``. Gen 2 uses only locally synced
-    Console candidates. Gen 1 may perform one metadata-only route-29 refresh
-    if ``agent_access.json`` predates scope caching or holds no
-    cached write grant for ``(vault_id, ttl_seconds)``. When ``vault_id`` is
-    omitted and the agent has write access to exactly one vault, defaults to it.
-    When ``ttl_seconds`` is ``None``, defaults to the selected grant's
-    ``max_share_ttl_seconds`` (``0`` for uncapped/durable grants).
-    """
-
-    config_dir = Path(config_dir)
     ref = _validate_source_name(source_secret, field_name="source_secret")
-    raw_vault = (vault_id or "").strip()
-    if raw_vault and not STRICT_VAULT_ID_RE.fullmatch(raw_vault):
-        raise VaultAgentRefusal(
-            "invalid_request",
-            "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
-        )
     normalized_name = _validate_item_name(name)
     item_kind = (kind or "other").strip()
     if item_kind not in VALID_ITEM_KINDS:
@@ -373,7 +361,6 @@ def prepare_share(
             "invalid_request",
             f"vault_share kind must be one of {', '.join(VALID_ITEM_KINDS)}.",
         )
-    requested_ttl = _validate_ttl(ttl_seconds)
 
     user_ref: str | None = None
     literal_user: str | None = None
@@ -425,6 +412,95 @@ def prepare_share(
     fingerprint = keys.fingerprint_for_seed(seed)
     if gate.is_gen2 and fingerprint != gate.key_fingerprint:
         raise VaultAgentRefusal("key_unreadable", NATIVE_KEY_UNREADABLE)
+
+    source_store, session_value_key = classify_secret_source(ref, session_credentials)
+    username_source_store: SourceStore | None = None
+    session_username_key: str | None = None
+    if user_ref is not None:
+        username_source_store, session_username_key = classify_secret_source(
+            user_ref, session_credentials
+        )
+    draft = ShareDraft(
+        gate=gate,
+        name=normalized_name,
+        kind=item_kind,
+        source_secret=ref,
+        source_store=source_store,
+        session_value_key=session_value_key,
+        source_username_secret=user_ref,
+        username_source_store=username_source_store,
+        session_username_key=session_username_key,
+        literal_username=literal_user,
+    )
+    return draft, fingerprint
+
+
+def bind_share(
+    draft: ShareDraft, grant: eligibility.Grant, *, vault_id: str, ttl_seconds: int
+) -> PreparedShare:
+    fields = {item.name: getattr(draft, item.name) for item in dataclass_fields(ShareDraft)}
+    return PreparedShare(**fields, grant=grant, vault_id=vault_id, ttl_seconds=ttl_seconds)
+
+
+def pair_ttl(ttl_seconds: int | None) -> int:
+    """How long an item in a two-person vault lasts: seven days, or less if asked."""
+
+    from local_operator.vault_agent.auto import PAIR_ITEM_TTL_SECONDS
+
+    ttl = _validate_ttl(ttl_seconds)
+    if ttl is None:
+        return PAIR_ITEM_TTL_SECONDS
+    if not 0 < ttl <= PAIR_ITEM_TTL_SECONDS:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "A credential sent to one person lasts at most 7 days. Leave ttl_seconds out for "
+            f"7 days, or pass 60 to {PAIR_ITEM_TTL_SECONDS}. Nothing was sent.",
+        )
+    return ttl
+
+
+def prepare_share(
+    config_dir: Path,
+    *,
+    source_secret: str,
+    vault_id: str | None = None,
+    name: str,
+    kind: str = "other",
+    ttl_seconds: int | None = None,
+    source_username_secret: str | None = None,
+    username: str | None = None,
+    session_credentials: Mapping[str, str] | None = None,
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+) -> PreparedShare:
+    """Validate arguments, gate, seed, and write grant BEFORE operator confirmation.
+
+    Reads ZERO secret bytes from ``lop secret``. Gen 2 uses only locally synced
+    Console candidates. Gen 1 may perform one metadata-only route-29 refresh
+    if ``agent_access.json`` predates scope caching or holds no
+    cached write grant for ``(vault_id, ttl_seconds)``. When ``vault_id`` is
+    omitted and the agent has write access to exactly one vault, defaults to it.
+    When ``ttl_seconds`` is ``None``, defaults to the selected grant's
+    ``max_share_ttl_seconds`` (``0`` for uncapped/durable grants).
+    """
+
+    config_dir = Path(config_dir)
+    raw_vault = (vault_id or "").strip()
+    if raw_vault and not STRICT_VAULT_ID_RE.fullmatch(raw_vault):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
+        )
+    requested_ttl = _validate_ttl(ttl_seconds)
+    draft, fingerprint = draft_share(
+        config_dir,
+        source_secret=source_secret,
+        name=name,
+        kind=kind,
+        source_username_secret=source_username_secret,
+        username=username,
+        session_credentials=session_credentials,
+    )
+    gate = draft.gate
 
     expected_ae = gate.ae if gate.is_gen2 else None
     min_gen = 2 if gate.is_gen2 else 1
@@ -528,33 +604,11 @@ def prepare_share(
             "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
         )
 
-    ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault, normalized_name)
+    ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault, draft.name)
     if any(unicodedata.normalize("NFC", item) != item for item in ids):
         raise VaultAgentRefusal("invalid_id", INVALID_ID)
 
-    source_store, session_value_key = classify_secret_source(ref, session_credentials)
-    username_source_store: SourceStore | None = None
-    session_username_key: str | None = None
-    if user_ref is not None:
-        username_source_store, session_username_key = classify_secret_source(
-            user_ref, session_credentials
-        )
-
-    return PreparedShare(
-        gate=gate,
-        grant=grant,
-        vault_id=vault,
-        name=normalized_name,
-        kind=item_kind,
-        ttl_seconds=effective_ttl,
-        source_secret=ref,
-        source_store=source_store,
-        session_value_key=session_value_key,
-        source_username_secret=user_ref,
-        username_source_store=username_source_store,
-        session_username_key=session_username_key,
-        literal_username=literal_user,
-    )
+    return bind_share(draft, grant, vault_id=vault, ttl_seconds=effective_ttl)
 
 
 def _read_persistent_secret(
@@ -858,7 +912,8 @@ def _execute_share_v2(
             extra_secrets=[prepared.name, raw_value, raw_username, wire.b64url(bytes(r_buf))],
         )
     except Exception as exc:  # noqa: BLE001 - single-shot; never auto-resubmit
-        if is_ambiguous_transport_error(exc):
+        # Any 5xx: a server that failed after storing the item can't say that it did.
+        if is_ambiguous_transport_error(exc) or (_code(exc)[0] or 0) >= 500:
             raise refusal_for_ambiguous_op(
                 client,
                 anchor=anchor,

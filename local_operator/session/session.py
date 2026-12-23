@@ -21966,6 +21966,8 @@ class Session:
             # A `lop login radient` in ANOTHER process may have published this
             # machine's transfer device since construction: offer `transfer` now.
             self._reconcile_transfer_device()
+            # Vault sets itself up in the background, often after this session opened.
+            self._reconcile_vault_tools()
             self._published_tools = self._publishable(self._tools)
         return self._published_tools
 
@@ -28163,6 +28165,34 @@ class Session:
             sync_setup_notice(config_dir, self._session_id, "ready")
         except Exception:  # noqa: BLE001 - a missing verb is the safe direction
             logger.debug("transfer device reconcile failed code=reconcile_failed")
+
+    def _reconcile_vault_tools(self) -> None:
+        """Offer Vault in a session that was built before this computer was set up.
+
+        Only extends tools the session already holds, and never takes Vault away: a
+        call made while it is closed says why. Local facts only, no network.
+        """
+        try:
+            from local_operator.team_bridge.tool import with_vault_items
+            from local_operator.tools.secret_tool import with_vault_schema
+
+            runtime = getattr(self, "bridge_runtime", None)
+            tools = [
+                (
+                    with_vault_schema(tool)
+                    if tool.name == "secret"
+                    else (
+                        with_vault_items(tool, Path(runtime.config_dir))
+                        if tool.name == "bridge" and runtime is not None
+                        else tool
+                    )
+                )
+                for tool in self._tools
+            ]
+            if any(new is not old for new, old in zip(tools, self._tools, strict=True)):
+                self.refresh_tools(tools, republish=False)
+        except Exception:  # noqa: BLE001 - a missing verb never breaks a turn
+            logger.debug("vault tool reconcile failed", exc_info=True)
 
     def _reconcile_notify_tool(self) -> None:
         """Apply external authority changes at the next turn's inventory boundary.
