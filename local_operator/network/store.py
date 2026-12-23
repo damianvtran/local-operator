@@ -995,6 +995,31 @@ def load(network_id: str, root: Path | None = None) -> NetworkRecord:
     return NetworkRecord.from_json(data)
 
 
+def record_signature(network_id: str, root: Path | None = None) -> tuple[int, ...] | None:
+    """``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` of the record file, or ``None``.
+
+    A cheap "has this file changed?" for a hot-path reader that caches a decision
+    made from :func:`load_raw`. :func:`save` always stages a new file and renames
+    it over the old one, so every save presents a new inode as well as new times.
+    """
+    try:
+        st = os.stat(record_path(network_id, root))
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def load_raw(network_id: str, root: Path | None = None) -> dict[str, Any] | None:
+    """The network record's parsed JSON EXACTLY as stored, or ``None`` if unreadable.
+
+    For a caller that must not accept what :func:`load` quietly repairs: the decoder drops
+    rows that are not objects and gives a missing field its default, which is right for
+    display and wrong for an authority decision (an absent ``capabilities`` list reads as
+    "no capabilities" rather than "this record cannot be trusted").
+    """
+    return _read_json(record_path(network_id, root))
+
+
 def load_secrets(network_id: str, root: Path | None = None) -> SecretState:
     path = secrets_path(network_id, root)
     data = _read_json(path)

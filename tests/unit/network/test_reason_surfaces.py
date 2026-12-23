@@ -240,6 +240,14 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the handle's own outcome sentence folded into the ack frame, not a peer code",
     ),
+    # The local spare process's own decline/retire code, off its socketpair reply:
+    # never a mesh peer's. ``standby.py`` is scanned at all only because its warm-import
+    # list names ``local_operator.network.credentials.store`` (#5676). Both reads end in
+    # ``logger`` lines and the refill schedule; ``_Standby.decline_reason`` has no reader.
+    ("local_operator/session/runtime/standby.py", "try_adopt", "reason"): (
+        2,
+        "the local spare's own retire/decline code, logged and used to pick a retry delay",
+    ),
     # The same ``ask_dismiss`` token, read once more with the SAME ``str(... or "")``
     # coercion the ``_dispatch`` arm forwards with, so the app-signature attestation
     # (``asks.app_attest``) binds exactly what the session will receive. It is a
