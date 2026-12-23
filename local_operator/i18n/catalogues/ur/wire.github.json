@@ -92,5 +92,6 @@
   "wire.github.ready_lends": "آپ کی دوسری ڈیوائسز کو مستعار دی گئی GitHub رسائی: {label}",
   "wire.github.ready_borrows": "{owner} سے مستعار لی گئی GitHub رسائی: {label}",
   "wire.github.label_with_expiry": "{label}، {expiry}",
-  "wire.github.reason_with_expiry": "{reason} ({expiry})"
+  "wire.github.reason_with_expiry": "{reason} ({expiry})",
+  "wire.github.app_key_stays": "GitHub App کی کلید اسی ڈیوائس پر رہتی ہے اور کبھی کسی دوسری ڈیوائس کے ساتھ شیئر یا کاپی نہیں کی جاتی۔ کسی دوسری ڈیوائس کو GitHub رسائی مستعار دینے کے لیے، اس کے بجائے GitHub کریڈینشل شیئر کریں: lop network credential share github --with <device>۔"
 }

@@ -92,5 +92,6 @@
   "wire.github.ready_lends": "Quyền truy cập GitHub cho các thiết bị khác của bạn mượn: {label}",
   "wire.github.ready_borrows": "Quyền truy cập GitHub mượn từ {owner}: {label}",
   "wire.github.label_with_expiry": "{label}, {expiry}",
-  "wire.github.reason_with_expiry": "{reason} ({expiry})"
+  "wire.github.reason_with_expiry": "{reason} ({expiry})",
+  "wire.github.app_key_stays": "Khóa GitHub App vẫn ở trên thiết bị này và không bao giờ được chia sẻ hay sao chép sang thiết bị khác. Để cho thiết bị khác mượn quyền truy cập GitHub, thay vào đó hãy chia sẻ thông tin xác thực GitHub: lop network credential share github --with <device>."
 }
