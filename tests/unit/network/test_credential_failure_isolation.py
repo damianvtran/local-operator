@@ -370,6 +370,61 @@ def test_handler_refusal_audit_scrubs_and_bounds_the_reason(peer_pair: Any) -> N
 
 
 @pytest.mark.asyncio
+async def test_coalesced_grant_results_are_independent_per_request() -> None:
+    """A coalesced resolve must not share one mutable Grant between callers.
+
+    ``grant()`` stamps its own ``latency_ms`` after the awaited resolve. If the
+    leader and joiner receive the same Grant, one request's stamp overwrites the
+    other's; keep the coalescer's shared answer at the boundary instead.
+    """
+    from local_operator.network.credentials.types import CredentialRef, Grant
+
+    broker = object.__new__(owner_mod.MeshCredentialBroker)
+    broker._inflight = {}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    resolved = Grant(
+        access_token="synthetic-access-token",
+        kind="bearer",
+        token_expires_at_ms=0,
+        grant_expires_at_ms=0,
+        credential_ref=CredentialRef(
+            owner_device="d_synthetic_owner",
+            owner_device_name="synthetic owner",
+            provider="synthetic-provider",
+            kind="oauth",
+            credential_id=1,
+        ),
+        served_by="d_synthetic_owner",
+        grant_id="g-synthetic-coalesced",
+    )
+
+    async def resolve_once(**_fields: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return resolved
+
+    broker._resolve_once = resolve_once  # type: ignore[method-assign]
+    fields = {"key": "synthetic-provider", "for_session": "synthetic", "force": False}
+    leader = asyncio.create_task(broker._coalesced_resolve(**fields))
+    await entered.wait()
+    joiner = asyncio.create_task(broker._coalesced_resolve(**fields))
+    # Give the joiner one scheduling turn to join the leader's published slot.
+    await asyncio.sleep(0)
+    release.set()
+    first, second = await asyncio.gather(leader, joiner)
+    assert first is not second
+    assert first is not resolved and second is not resolved
+    first.latency_ms = 11
+    second.latency_ms = 22
+    assert first.latency_ms == 11
+    assert second.latency_ms == 22
+    assert resolved.latency_ms == 0
+    assert first.grant_id == second.grant_id == "g-synthetic-coalesced"
+    assert not broker._inflight
+
+
+@pytest.mark.asyncio
 async def test_coalescer_joiners_keep_the_existing_failure_resolution() -> None:
     broker = object.__new__(owner_mod.MeshCredentialBroker)
     broker._inflight = {}
