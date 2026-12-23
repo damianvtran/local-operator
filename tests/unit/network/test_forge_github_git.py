@@ -213,7 +213,9 @@ def test_merging_main_brings_its_workflows_and_nothing_else(
     _human_flow_on_main(hub)
     hub.git("fetch", "-q", cwd=work)
     options = ["-s", "ours"] if how == "ours" else []
-    hub.git("merge", "-q", "--no-commit", "--no-ff", *options, "origin/main", cwd=work)
+    names = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+    env: dict[str, str] = dict(zip(names, BOT * 2, strict=True))
+    hub.git("merge", "-q", "--no-commit", "--no-ff", *options, "origin/main", cwd=work, env=env)
     if how == "edited":
         _write(work, FLOW, "on: workflow_dispatch\n")
         hub.git("add", "-A", cwd=work)
