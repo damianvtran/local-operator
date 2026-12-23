@@ -68,6 +68,7 @@ requirement exists to prevent. So a report may, at most:
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -161,6 +162,19 @@ LOOP_EXECUTOR_THREADS = 2
 #: serves only submitted coroutines, so a healthy stop is immediate; the bound is a
 #: promptness claim for a wedged loop, not a wait a healthy relay ever pays.
 BROKER_LOOP_STOP_TIMEOUT_S = 5.0
+
+
+def _independent_result(value: Any) -> Any:
+    """Give each coalesced caller its own mutable result.
+
+    The coalescer shares one owner resolve across identical concurrent requests,
+    not the mutable Grant object they later annotate. ``grant()`` stamps
+    per-request ``latency_ms`` after the await; returning the shared instance
+    would let one request overwrite another's timing (or expose the leader's
+    stamp to a joiner). Only Grants are copied: refusal and exception objects keep
+    their existing identity and propagation semantics.
+    """
+    return copy.deepcopy(value) if isinstance(value, Grant) else value
 
 
 class _BrokerLoopClosed(RuntimeError):
@@ -1052,7 +1066,9 @@ class MeshCredentialBroker:
         slot = self._inflight.get(ckey)
         if slot is not None:
             try:
-                return await asyncio.wait_for(asyncio.shield(slot), JOIN_WINDOW_S)
+                return _independent_result(
+                    await asyncio.wait_for(asyncio.shield(slot), JOIN_WINDOW_S)
+                )
             except Exception:  # noqa: BLE001 — the leader's answer is not mine to adopt
                 return await self._resolve_once(**fields)
         slot = loop.create_future()
@@ -1061,7 +1077,7 @@ class MeshCredentialBroker:
             value = await self._resolve_once(**fields)
             with suppress(Exception):
                 slot.set_result(value)
-            return value
+            return _independent_result(value)
         except BaseException as exc:
             with suppress(Exception):
                 slot.set_exception(exc)
