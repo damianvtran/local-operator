@@ -1486,11 +1486,21 @@ _STAGED_GRACE_S = 3600.0
 _ParseMemo = tuple[tuple[int, int, int], Any, "dict[str, Any] | None", dict[str, Any]]
 _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 _PARSED_SESSIONS = 4
-#: Approximate in-memory byte budget for ``_PARSED`` (always keeps at least 1
-#: entry so a single large active session still hits memo).
+#: What ``_PARSED`` RESTS at, by :func:`_estimate_index_bytes` (always keeps at
+#: least 1 entry so a single large active session still hits memo).
 _PARSED_MAX_BYTES = 128 * 1024 * 1024
+#: What it may hold while every entry is IN USE. One session of 278k rows (seen live)
+#: is over the resting budget by itself, so each refresh of any other session evicted
+#: it and its next append decoded the whole index again: seconds of GIL, and a larger
+#: peak than keeping it. Above this the oldest goes even if it is in use.
+_PARSED_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+#: An entry untouched this long is not in use, and is dropped if over the resting budget.
+_PARSED_IDLE_S = 120.0
 _PARSED_SIZES: dict[str, int] = {}
+_PARSED_USED: dict[str, float] = {}
 _PARSED_BYTES = 0
+#: The one pending trim, armed only while over the resting budget.
+_PARSED_TRIM: threading.Timer | None = None
 
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
@@ -2064,7 +2074,7 @@ def _read_indexed(
     with _PARSED_LOCK:
         memo = _PARSED.get(str(path))
         if memo is not None and memo[0] == identity:
-            _PARSED.move_to_end(str(path))
+            _touch_parsed_locked(str(path))
     if memo is not None and memo[0] == identity:
         raw = {**memo[3], "_publication_identity": identity}
         # The same version gate ``_index_from_raw`` applies: a memo made under
@@ -2288,18 +2298,58 @@ def _remember_parse(
     path_key = str(path)
     est_bytes = _estimate_index_bytes(index)
     with _PARSED_LOCK:
-        prev_size = _PARSED_SIZES.pop(path_key, 0)
-        _PARSED_BYTES = max(0, _PARSED_BYTES - prev_size)
+        _drop_parsed_locked(path_key)
         _PARSED[path_key] = (identity, _detached(index, identity), store, small)
         _PARSED_SIZES[path_key] = est_bytes
         _PARSED_BYTES += est_bytes
+        _touch_parsed_locked(path_key)
+        _trim_parsed_locked()
+
+
+def _touch_parsed_locked(path_key: str) -> None:
+    """Mark one entry as in use now. Call with ``_PARSED_LOCK`` held."""
+    if path_key in _PARSED:
         _PARSED.move_to_end(path_key)
-        while len(_PARSED) > _PARSED_SESSIONS or (
-            len(_PARSED) > 1 and _PARSED_BYTES > _PARSED_MAX_BYTES
-        ):
-            evicted_key, _ = _PARSED.popitem(last=False)
-            evicted_size = _PARSED_SIZES.pop(evicted_key, 0)
-            _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_size)
+        _PARSED_USED[path_key] = time.monotonic()
+
+
+def _drop_parsed_locked(path_key: str) -> None:
+    """Forget one entry and its weight. Call with ``_PARSED_LOCK`` held."""
+    global _PARSED_BYTES
+    _PARSED.pop(path_key, None)
+    _PARSED_USED.pop(path_key, None)
+    _PARSED_BYTES = max(0, _PARSED_BYTES - _PARSED_SIZES.pop(path_key, 0))
+
+
+def _trim_parsed_locked() -> None:
+    """Evict oldest first down to the budgets. Call with ``_PARSED_LOCK`` held.
+
+    Only what is held ABOVE the resting budget depends on time, so a runtime that
+    keeps just its own session never drops it for being quiet and never arms a timer.
+    """
+    global _PARSED_TRIM
+    while len(_PARSED) > 1:
+        oldest = next(iter(_PARSED))
+        idle = time.monotonic() - _PARSED_USED.get(oldest, 0.0)
+        if len(_PARSED) <= _PARSED_SESSIONS:
+            if _PARSED_BYTES <= _PARSED_MAX_BYTES:
+                break
+            if _PARSED_BYTES <= _PARSED_IN_USE_MAX_BYTES and idle < _PARSED_IDLE_S:
+                # Nothing may refresh again, so the release cannot wait for one.
+                if _PARSED_TRIM is None:
+                    _PARSED_TRIM = threading.Timer(_PARSED_IDLE_S - idle, _trim_parsed_when_idle)
+                    _PARSED_TRIM.name = "transcript-index-trim"
+                    _PARSED_TRIM.daemon = True
+                    _PARSED_TRIM.start()
+                break
+        _drop_parsed_locked(oldest)
+
+
+def _trim_parsed_when_idle() -> None:
+    global _PARSED_TRIM
+    with _PARSED_LOCK:
+        _PARSED_TRIM = None
+        _trim_parsed_locked()
 
 
 @contextmanager
@@ -2988,11 +3038,7 @@ def evict_transcript_index_cache(
                 grand_total -= bucket.total_bytes
                 key = str(index_path(config_dir, sid))
                 with _PARSED_LOCK:
-                    if key in _PARSED:
-                        _PARSED.pop(key, None)
-                        evicted_sz = _PARSED_SIZES.pop(key, 0)
-                        global _PARSED_BYTES
-                        _PARSED_BYTES = max(0, _PARSED_BYTES - evicted_sz)
+                    _drop_parsed_locked(key)
     return removed
 
 
@@ -6382,6 +6428,17 @@ def _is_unpayable_refresh(config_dir: str | Path, session_id: str) -> bool:
     )
 
 
+def _touch_resident(key: tuple[str, str]) -> None:
+    """Mark a session served from ``_RESIDENT`` as in use (loop thread only).
+
+    Its parse memo too: a page polling a quiet session never reads that memo, which
+    would otherwise look idle and be dropped just before the session's next append.
+    """
+    _RESIDENT.move_to_end(key)
+    with _PARSED_LOCK:
+        _touch_parsed_locked(str(index_path(*key)))
+
+
 def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float | None) -> None:
     """Keep a just-built index resident (loop thread only), with the cache
     file's mtime it must still match to be served from here."""
@@ -6618,7 +6675,7 @@ def fresh_resident(config_dir: str | Path, session_id: str) -> TranscriptIndex |
         stamp is not None and cache_st is not None and stamp == cache_st.st_mtime
     )
     if st is not None and _sig_matches(index.sig, st) and cache_stable:
-        _RESIDENT.move_to_end(key)
+        _touch_resident(key)
         return index
     return None
 
@@ -7032,7 +7089,7 @@ async def checkpoints_view(
             or (stamp is not None and cache_st is not None and stamp == cache_st.st_mtime)
         )
         if st is not None and _sig_matches(resident_index.sig, st) and cache_stable:
-            _RESIDENT.move_to_end(key)
+            _touch_resident(key)
             return _manifest_state(session_id, "ready", resident_index, _mtime_or_none(cache_st))
     from local_operator.session import index_read_model
 
@@ -7217,7 +7274,7 @@ def _reset_for_tests() -> None:
     :data:`_RESIDENT_SESSIONS` entries alive across them, so a suite must be
     able to start clean.
     """
-    global _PARSED_BYTES, _RESIDENT_BYTES
+    global _PARSED_BYTES, _PARSED_TRIM, _RESIDENT_BYTES
     _IN_FLIGHT.clear()
     _JOINED.clear()
     _RESIDENT.clear()
@@ -7227,7 +7284,11 @@ def _reset_for_tests() -> None:
     with _PARSED_LOCK:
         _PARSED.clear()
         _PARSED_SIZES.clear()
+        _PARSED_USED.clear()
         _PARSED_BYTES = 0
+        if _PARSED_TRIM is not None:
+            _PARSED_TRIM.cancel()
+            _PARSED_TRIM = None
     _FAILURES.clear()
     _PAINT_HOLDS.clear()
     _PAINT_HOLD_SINCE.clear()

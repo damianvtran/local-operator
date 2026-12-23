@@ -944,3 +944,118 @@ def test_an_append_extends_the_views_instead_of_walking_every_row(tmp_path, monk
     monkeypatch.undo()
     assert index is not None
     assert index.source_views == ti._scan_full(_journal(tmp_path), None).source_views
+
+
+# ---------------------------------------------------------------------------
+# Keeping a huge session's index while it is in use
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _held_indexes(
+    monkeypatch: pytest.MonkeyPatch, root: Path, *, sessions: int
+) -> Iterator[tuple[list[str], int]]:
+    """``sessions`` journals, an empty memo, and one index's weight.
+
+    The budgets are set from that weight: two indexes are over the RESTING budget and
+    three are over the ceiling, whatever the estimate says a row costs.
+    """
+    ti._reset_for_tests()
+    names = [f"aabbccddee{n:02d}" for n in range(10, 10 + sessions)]
+    for name in names:
+        path = root / "sessions" / name / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in _rows(0, 20)))
+    index = ti.refresh_index(root, names[0])
+    assert index is not None
+    weight = ti._estimate_index_bytes(index)
+    ti._reset_for_tests()
+    monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", int(weight * 1.5))
+    monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", int(weight * 2.5))
+    try:
+        yield names, weight
+    finally:
+        ti._reset_for_tests()
+
+
+def _let_time_pass(seconds: float) -> None:
+    """Age every entry, rather than freeze the clock the rest of the process reads."""
+    with ti._PARSED_LOCK:
+        for key in ti._PARSED_USED:
+            ti._PARSED_USED[key] -= seconds
+
+
+def _held(root: Path, names: list[str]) -> list[str]:
+    with ti._PARSED_LOCK:
+        return [name for name in names if str(ti.index_path(root, name)) in ti._PARSED]
+
+
+def test_a_huge_session_in_use_survives_another_sessions_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decodes: list[str]
+) -> None:
+    """Over the resting budget, each refresh used to evict the other session's index.
+
+    Its next append then decoded the whole document again, seconds of GIL for a
+    session of 278k rows.
+    """
+    with _held_indexes(monkeypatch, tmp_path, sessions=2) as (names, _):
+        for name in names:
+            ti.refresh_index(tmp_path, name)
+        decodes.clear()
+        for turn in range(3):
+            _let_time_pass(ti._PARSED_IDLE_S / 2)
+            for name in names:
+                path = tmp_path / "sessions" / name / "transcript.jsonl"
+                with path.open("a") as handle:
+                    for row in _rows(20 + turn, 1):
+                        handle.write(json.dumps(row) + "\n")
+                assert ti.refresh_index(tmp_path, name) is not None
+        assert decodes == []
+
+
+def test_the_ceiling_evicts_the_oldest_even_while_it_is_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _held_indexes(monkeypatch, tmp_path, sessions=4) as (names, _):
+        for name in names * 2:
+            ti.refresh_index(tmp_path, name)
+            assert ti._PARSED_BYTES <= ti._PARSED_IN_USE_MAX_BYTES
+            assert ti._PARSED_BYTES == sum(ti._PARSED_SIZES.values())
+        assert _held(tmp_path, names) == names[-2:]
+
+
+def test_what_is_over_the_resting_budget_is_released_once_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The timer does it: when every session goes quiet, no refresh comes to do it."""
+    with _held_indexes(monkeypatch, tmp_path, sessions=2) as (names, _):
+        for name in names:
+            ti.refresh_index(tmp_path, name)
+        timer = ti._PARSED_TRIM
+        assert timer is not None and timer.daemon
+        assert 0 < timer.interval <= ti._PARSED_IDLE_S
+        timer.cancel()
+
+        # The first session is still on screen, the second is not.
+        _let_time_pass(ti._PARSED_IDLE_S * 0.6)
+        key = ti._key(tmp_path, names[0])
+        ti._RESIDENT[key] = ti._PARSED[str(ti.index_path(tmp_path, names[0]))][1]
+        ti._touch_resident(key)
+        _let_time_pass(ti._PARSED_IDLE_S * 0.6)
+        ti._trim_parsed_when_idle()
+        assert _held(tmp_path, names) == names[:1]
+        assert ti._PARSED_TRIM is None, "nothing is left to release"
+
+
+def test_a_process_with_one_session_never_drops_it_for_being_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session runtime: its next message after a break must not pay a whole decode."""
+    with _held_indexes(monkeypatch, tmp_path, sessions=1) as (names, weight):
+        monkeypatch.setattr(ti, "_PARSED_MAX_BYTES", weight // 2)
+        monkeypatch.setattr(ti, "_PARSED_IN_USE_MAX_BYTES", weight // 2)
+        ti.refresh_index(tmp_path, names[0])
+        assert ti._PARSED_TRIM is None
+        _let_time_pass(ti._PARSED_IDLE_S * 100)
+        ti._trim_parsed_when_idle()
+        assert _held(tmp_path, names) == names
