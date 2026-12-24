@@ -2626,6 +2626,7 @@ def run_subagent(
             inherited_model=inherited_model,
             target=target,
             surface=surface,
+            announced=announce,
             launch_attachments=launch_attachments,
             include_tool_intent=include_tool_intent,
         ),
@@ -3144,6 +3145,7 @@ def _make_runner(
     inherited_model: ModelSpec | None = None,
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
+    announced: bool = True,
     launch_attachments: tuple[Any, ...] = (),
     include_tool_intent: bool | None = None,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
@@ -3416,6 +3418,7 @@ def _make_runner(
                     label=label,
                     agent_id=child.agent_id,
                     model=str(getattr(child, "effective_model_label", "") or child.model_label),
+                    announced=announced,
                 )
             )
             unsubscribe = child.subscribe(
@@ -3429,6 +3432,7 @@ def _make_runner(
                     final,
                     parent_session.jobs,
                     comms,
+                    announced=announced,
                     on_tool_end=on_tool_end,
                     on_assistant_message=(
                         surface.on_assistant_message if surface is not None else None
@@ -3572,6 +3576,7 @@ def _make_runner(
                 label=label,
                 status="completed",
                 result_text=result_text,
+                announced=announced,
             )
             return result_text
         except asyncio.CancelledError:
@@ -3618,6 +3623,7 @@ def _make_runner(
                     job_id=job_id,
                     label=label,
                     status="cancelled",
+                    announced=announced,
                     cut_off_cause=cancelled_cause,
                     cut_off=str(final.get("cut_off") or ""),
                 )
@@ -3652,6 +3658,7 @@ def _make_runner(
                 job_id=job_id,
                 label=label,
                 status="failed",
+                announced=announced,
                 failure_evidence=str(final.get("error") or ""),
                 error_text=failed_text,
                 cut_off_cause=cut_off_cause,
@@ -4113,6 +4120,7 @@ async def _publish_terminal_outcome(
     cut_off_cause: str = "",
     cut_off: str = "",
     failure_evidence: str = "",
+    announced: bool = True,
 ) -> tuple[str, str | None, str | None]:
     """Resolve and deliver the one terminal fact owned by a child run.
 
@@ -4195,6 +4203,7 @@ async def _publish_terminal_outcome(
         result_text=resolved_result,
         cut_off_cause=cut_off_cause,
         cut_off=cut_off,
+        announced=announced,
     )
     try:
         await emit(event)
@@ -4311,6 +4320,7 @@ def _make_relay(
     final: dict[str, Any],
     owner_jobs: Any = None,
     comms: Any = None,
+    announced: bool = True,
     on_tool_end: Callable[[str, str, bool], Awaitable[None]] | None = None,
     on_assistant_message: Callable[[str, tuple[str, ...], str | None], None] | None = None,
     on_tool_result: Callable[[str, dict[str, Any], list[Any], bool], None] | None = None,
@@ -4663,7 +4673,11 @@ def _make_relay(
             # Best-effort inside note_progress; the relay must not care.
             if comms is not None:
                 comms.note_progress(job_id)
-            await emit(SubagentProgressEvent(job_id=job_id, label=label, progress=progress))
+            await emit(
+                SubagentProgressEvent(
+                    job_id=job_id, label=label, progress=progress, announced=announced
+                )
+            )
 
     return relay
 
