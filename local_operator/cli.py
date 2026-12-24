@@ -13617,6 +13617,13 @@ def _serve_command(
     depends on, and the identity check a discovery does (``/health``'s
     ``instance_id``, never the record's port) is what admits a candidate.
     """
+    # A serve process is a control plane: the event loop must get GIL turns
+    # between worker rows so /health, message admission and answer touches stay
+    # responsive under a burst. See gil_tuning for the measured convoy.
+    from local_operator.gil_tuning import tune_interactive_switch_interval
+
+    tune_interactive_switch_interval()
+
     # STRICT bind policy, before anything binds or adopts (RFC §3.1): the serve
     # API is loopback-only, with no override flag -- the file server answers
     # unclamped on loopback connections, so the listener must never be reachable
