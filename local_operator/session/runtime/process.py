@@ -6779,6 +6779,14 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # not cover.
     _install_sighup_ignore(asyncio.get_running_loop())
 
+    # The runtime's event loop receives admission, answer and interrupt frames
+    # while frontend-state and transcript work share its GIL; the shorter
+    # interactive slice keeps those control frames from queueing a full 5 ms
+    # behind each worker row. See gil_tuning for the measured convoy.
+    from local_operator.gil_tuning import tune_interactive_switch_interval
+
+    tune_interactive_switch_interval()
+
     # Deferred for startup cost, not to break a cycle: importing the owned
     # handle pulls the composition root, and `python -m` on this module must
     # not pay for it before the log file is configured in main().

@@ -53,8 +53,9 @@ INVARIANTS
   child), an unresolvable interpreter, or an exec that fails all leave the
   daemon running exactly as it would have without this module, logged.
 * NAMED GAP: this is a Python thread, so it needs a GIL turn to act. A thread
-  executing bytecode yields the GIL every ``sys.getswitchinterval()`` (5 ms), so
-  the measured wedge class (a pure-Python loop on an executor thread) is
+  executing bytecode yields the GIL every ``sys.getswitchinterval()`` (5 ms by
+  default; serving loops shorten it to 1 ms via :mod:`local_operator.gil_tuning`),
+  so the measured wedge class (a pure-Python loop on an executor thread) is
   covered; a thread holding the GIL inside ONE C call is not, and neither is a
   process the kernel is not scheduling at all. ``faulthandler.dump_traceback_
   later`` would cover the first, but re-arming it is itself a GIL-held block

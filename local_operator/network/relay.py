@@ -24203,6 +24203,13 @@ def amain(argv: list[str] | None = None) -> int:
     to a developer's terminal) and a self-daemonizing process is one nobody can
     stop.
     """
+    # A relay is a long-running serving loop: its request and projection
+    # handlers share one GIL, so it gets the same shorter interactive slice as
+    # serve, the session runtime and the mobile daemon.
+    from local_operator.gil_tuning import tune_interactive_switch_interval
+
+    tune_interactive_switch_interval()
+
     import argparse
 
     parser = argparse.ArgumentParser(description="Run the lop mesh relay in the foreground")
