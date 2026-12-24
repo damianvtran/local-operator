@@ -28,6 +28,17 @@ def agent_needs_operator(*, flag: str, command: str, dry_run_command: str) -> Ms
     )
 
 
+def branches_more(*, count: str) -> Msg:
+    return Msg("cli.sessions_move_workset.branches_more", {"count": count})
+
+
+def branches_stay(*, repo: str, source: str, branches: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.branches_stay",
+        {"repo": repo, "source": source, "branches": branches},
+    )
+
+
 def brings_summary(
     *,
     worktrees: int | float,
@@ -39,6 +50,14 @@ def brings_summary(
         "cli.sessions_move_workset.brings_summary",
         {"worktrees": worktrees, "commits": commits, "files": files, "size": size},
     )
+
+
+def cannot_send(*, device: str, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.cannot_send", {"device": device, "source": source})
+
+
+def cannot_send_how(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.cannot_send_how", {"source": source})
 
 
 def cause_dubious_ownership() -> Msg:
@@ -71,6 +90,10 @@ def cause_timeout() -> Msg:
 
 def changed() -> Msg:
     return Msg("cli.sessions_move_workset.changed", {})
+
+
+def check_below() -> Msg:
+    return Msg("cli.sessions_move_workset.check_below", {})
 
 
 def cwd_unknown(*, source: str, paths: str) -> Msg:
@@ -169,6 +192,13 @@ def digest_mismatch() -> Msg:
     return Msg("cli.sessions_move_workset.digest_mismatch", {})
 
 
+def folder_prompt(*, path: str, device: str, source: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.folder_prompt",
+        {"path": path, "device": device, "source": source},
+    )
+
+
 def help_confirm() -> Msg:
     return Msg("cli.sessions_move_workset.help_confirm", {})
 
@@ -177,8 +207,16 @@ def help_dry_run() -> Msg:
     return Msg("cli.sessions_move_workset.help_dry_run", {})
 
 
+def help_leave_folder() -> Msg:
+    return Msg("cli.sessions_move_workset.help_leave_folder", {})
+
+
 def help_no_engage_on_arrival() -> Msg:
     return Msg("cli.sessions_move_workset.help_no_engage_on_arrival", {})
+
+
+def help_take_folder() -> Msg:
+    return Msg("cli.sessions_move_workset.help_take_folder", {})
 
 
 def help_without() -> Msg:
@@ -204,6 +242,18 @@ def mentioned(*, paths: str) -> Msg:
     return Msg("cli.sessions_move_workset.mentioned", {"paths": paths})
 
 
+def mentioned_unchecked(*, path: str) -> Msg:
+    return Msg("cli.sessions_move_workset.mentioned_unchecked", {"path": path})
+
+
+def mentioned_unsaved(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.mentioned_unsaved", {"source": source})
+
+
+def mentioned_unsaved_elsewhere(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.mentioned_unsaved_elsewhere", {"source": source})
+
+
 def needs_confirmation(*, source: str, digest: str) -> Msg:
     return Msg("cli.sessions_move_workset.needs_confirmation", {"source": source, "digest": digest})
 
@@ -219,8 +269,20 @@ def none() -> Msg:
     return Msg("cli.sessions_move_workset.none", {})
 
 
+def none_of_its_own() -> Msg:
+    return Msg("cli.sessions_move_workset.none_of_its_own", {})
+
+
+def owner_outdated(*, device: str) -> Msg:
+    return Msg("cli.sessions_move_workset.owner_outdated", {"device": device})
+
+
 def plan_not_honoured(*, device: str, source: str) -> Msg:
     return Msg("cli.sessions_move_workset.plan_not_honoured", {"device": device, "source": source})
+
+
+def plan_stopped(*, device: str, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.plan_stopped", {"device": device, "source": source})
 
 
 def prereq_missing_tools(*, device: str, tools: str) -> Msg:
@@ -229,6 +291,14 @@ def prereq_missing_tools(*, device: str, tools: str) -> Msg:
 
 def prereq_team_bridge(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.prereq_team_bridge", {"device": device})
+
+
+def preview_failed() -> Msg:
+    return Msg("cli.sessions_move_workset.preview_failed", {})
+
+
+def preview_progress(*, seconds: str) -> Msg:
+    return Msg("cli.sessions_move_workset.preview_progress", {"seconds": seconds})
 
 
 def probe_asked(*, device: str) -> Msg:
@@ -277,6 +347,10 @@ def prompt_stays(*, session: str, device: str, source: str) -> Msg:
     )
 
 
+def reason_already_merged() -> Msg:
+    return Msg("cli.sessions_move_workset.reason.already_merged", {})
+
+
 def reason_clone_parent_refused() -> Msg:
     return Msg("cli.sessions_move_workset.reason.clone_parent_refused", {})
 
@@ -321,6 +395,10 @@ def reason_kept_as_confirmed() -> Msg:
     return Msg("cli.sessions_move_workset.reason.kept_as_confirmed", {})
 
 
+def reason_left_by_choice() -> Msg:
+    return Msg("cli.sessions_move_workset.reason.left_by_choice", {})
+
+
 def reason_lfs() -> Msg:
     return Msg("cli.sessions_move_workset.reason.lfs", {})
 
@@ -335,6 +413,10 @@ def reason_outside_home() -> Msg:
 
 def reason_over_cap() -> Msg:
     return Msg("cli.sessions_move_workset.reason.over_cap", {})
+
+
+def reason_ownership_unknown() -> Msg:
+    return Msg("cli.sessions_move_workset.reason.ownership_unknown", {})
 
 
 def reason_primary_absent() -> Msg:
@@ -445,12 +527,42 @@ def receipt_sent_unknown(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_sent_unknown", {"device": device})
 
 
+def receipt_subagents_stay(*, source: str, count: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.receipt_subagents_stay",
+        {"source": source, "count": count},
+    )
+
+
 def receipt_transferred(*, source: str, count: int | float) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_transferred", {"source": source, "count": count})
 
 
 def receipt_without(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.receipt_without", {"device": device})
+
+
+def stashes_stay(*, repo: str, source: str, count: str) -> Msg:
+    return Msg(
+        "cli.sessions_move_workset.stashes_stay",
+        {"repo": repo, "source": source, "count": count},
+    )
+
+
+def still_running(*, device: str, session: str) -> Msg:
+    return Msg("cli.sessions_move_workset.still_running", {"device": device, "session": session})
+
+
+def subagents_stay(*, source: str, count: str) -> Msg:
+    return Msg("cli.sessions_move_workset.subagents_stay", {"source": source, "count": count})
+
+
+def unclear_how() -> Msg:
+    return Msg("cli.sessions_move_workset.unclear_how", {})
+
+
+def unclear_lead(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.unclear_lead", {"source": source})
 
 
 def unknown(*, source: str, repo: str) -> Msg:
@@ -466,6 +578,14 @@ def unknown_card(*, source: str, repo: str, button: str) -> Msg:
 
 def unknown_cause(*, cause: str, repo: str) -> Msg:
     return Msg("cli.sessions_move_workset.unknown_cause", {"cause": cause, "repo": repo})
+
+
+def unknown_transcript(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.unknown_transcript", {"source": source})
+
+
+def unsaved_counts(*, files: str, commits: str) -> Msg:
+    return Msg("cli.sessions_move_workset.unsaved_counts", {"files": files, "commits": commits})
 
 
 def unsupported(*, device: str) -> Msg:
@@ -495,8 +615,16 @@ def withheld_history(*, path: str) -> Msg:
     return Msg("cli.sessions_move_workset.withheld_history", {"path": path})
 
 
+def withheld_more(*, count: str) -> Msg:
+    return Msg("cli.sessions_move_workset.withheld_more", {"count": count})
+
+
 def withheld_secret(*, path: str) -> Msg:
     return Msg("cli.sessions_move_workset.withheld_secret", {"path": path})
+
+
+def withheld_unscannable(*, path: str) -> Msg:
+    return Msg("cli.sessions_move_workset.withheld_unscannable", {"path": path})
 
 
 def worktree_left(*, path: str, source: str, reason: str) -> Msg:
@@ -536,5 +664,13 @@ def yes_cwd_unknown(*, source: str) -> Msg:
     return Msg("cli.sessions_move_workset.yes_cwd_unknown", {"source": source})
 
 
+def yes_named(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.yes_named", {"source": source})
+
+
 def yes_preflight_failed(*, device: str) -> Msg:
     return Msg("cli.sessions_move_workset.yes_preflight_failed", {"device": device})
+
+
+def yes_unclear(*, source: str) -> Msg:
+    return Msg("cli.sessions_move_workset.yes_unclear", {"source": source})

@@ -77,6 +77,10 @@ class _Rig:
         self.owner._has_local_foreground_approval_input = (
             lambda: Session._has_local_foreground_approval_input(self.owner)
         )
+        # #5749 routed the foreground predicate through this shared helper;
+        # the SimpleNamespace double needs the same Session method the real
+        # owner carries so _has_local_foreground_approval_input can call it.
+        self.owner._foreground_run_ok = lambda **kw: Session._foreground_run_ok(self.owner, **kw)
         self.config = LoopConfig(
             model=ModelSpec(provider="test", model_id="model"),
             convert_to_llm=lambda messages: [m for m in messages if isinstance(m, Message)],

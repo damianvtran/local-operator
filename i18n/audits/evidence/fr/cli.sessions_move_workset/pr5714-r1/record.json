@@ -1,0 +1,102 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-fr",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "fr",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "d2f5850cc5a8166d87d340f1c3d32d93b2d2ab8743ea489957b90d0e8a24bf41",
+ "target_sha256": "bb9a5930247351e30f50a92f566f1f34a49f5a497974092033543705840c4fa8",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.already_merged",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Idiom and agreement with the sibling reasons; Latin merge where the glossary keeps it.",
+   "before": "ses modifications sont déjà fusionnées et rien n’y est non enregistré",
+   "after": "ses modifications sont déjà fusionnées et il ne contient rien de non enregistré"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"lui\" could refer to lop; names the conversation.",
+   "before": "Cette conversation a exécuté des commandes dans ces dossiers sur {source}. Ils contiennent du travail non enregistré et lop ne peut pas savoir s’ils lui appartiennent. Le déplacement attend votre décision pour chacun :",
+   "after": "Cette conversation a exécuté des commandes dans ces dossiers sur {source}. Ils contiennent du travail non enregistré et lop ne peut pas savoir s’ils appartiennent à la conversation. Le déplacement attend votre décision pour chacun :"
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"tout leur contenu n’est pas enregistré\" can read as \"none of it is saved\"; now \"part of it is saved nowhere else\".",
+   "before": "Seulement mentionnés dans cette conversation, donc non inclus, mais tout leur contenu n’est pas enregistré ailleurs. Ils restent sur {source} :",
+   "after": "Seulement mentionnés dans cette conversation, donc non inclus, mais une partie de leur contenu n’est enregistrée nulle part ailleurs. Ils restent sur {source} :"
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "The old wording was ungrammatical when the count is 1.",
+   "before": "et {count} de plus retenus pour la même raison ; --json les liste tous",
+   "after": "autres fichiers retenus pour la même raison : {count} ; --json les liste tous"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"y\" could point at the destination; names {source}.",
+   "before": "L’historique de cette conversation sur {source} n’a pas pu être lu : ses fichiers de travail sont inconnus et rien n’a été déplacé. Relancez avec --without-working-set pour déplacer la conversation et y laisser tous les fichiers de travail.",
+   "after": "L’historique de cette conversation sur {source} n’a pas pu être lu : ses fichiers de travail sont inconnus et rien n’a été déplacé. Relancez avec --without-working-set pour déplacer la conversation et laisser tous les fichiers de travail sur {source}."
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "Same \"lui\" fix; opening matches the sibling --yes refusals.",
+   "before": "--yes n’a pas confirmé : cette conversation a exécuté des commandes dans des dossiers de {source} qui contiennent du travail non enregistré, et lop ne peut pas savoir s’ils lui appartiennent. Rien n’a été déplacé. Décidez pour chacun avec --take-folder ou --leave-folder.",
+   "after": "--yes n’a rien confirmé : cette conversation a exécuté des commandes dans des dossiers de {source} qui contiennent du travail non enregistré, et lop ne peut pas savoir s’ils appartiennent à la conversation. Rien n’a été déplacé. Décidez pour chacun avec --take-folder ou --leave-folder."
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

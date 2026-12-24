@@ -1,0 +1,174 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r1-zh-CN",
+ "audit_kind": "independent audit with corrections applied by the auditor (20 new keys)",
+ "pr": 5714,
+ "locale": "zh-CN",
+ "audit_date": "2026-12-23",
+ "audited_head": "74afac8a2fe9b5a370366a1dfbc70acecad74893",
+ "source_sha256": "c1bc188c3c14e559460dd1c019c201c2b6f74c97b8f5b87f5e1ccbcaf008a28f",
+ "context_sha256": "6d03d30a154eeadd2a0d2cb218cf193f1418d94aafaf16874cabe9f6992f69d3",
+ "target_sha256_before": "7ef42f53faaae534fe0e7c711b6b8cc01348d0fb82f513ef1776a3bde38c1a62",
+ "target_sha256": "5ae7207391e8a51072261e25458f6235820e7a941727938c96f57125122c673e",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay"
+ ],
+ "carried": "117 existing keys byte-identical to the catalogue certified at en d782f1ded36d",
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "48866a2987c9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrections": [
+  {
+   "key": "reason.ownership_unknown",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "House spacing.",
+   "before": "lop 无法读取此对话创建了哪些文件夹的记录",
+   "after": "lop无法读取此对话创建了哪些文件夹的记录"
+  },
+  {
+   "key": "unsaved_counts",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Matches the shipped words for uncommitted files and commits in this namespace.",
+   "before": "未提交的文件：{files}，不在任何远程仓库中的提交：{commits}",
+   "after": "未提交的文件：{files}，不在任何远程仓库中的commit：{commits}"
+  },
+  {
+   "key": "unclear_lead",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"它们\" could refer to the work; names the folders.",
+   "before": "此对话曾在{source}上的这些文件夹中运行命令。其中有未保存的工作，而 lop 无法判断它们是否属于此对话。在你逐一决定之前，移动会一直等待：",
+   "after": "此对话曾在{source}上的这些文件夹中运行命令。其中有未保存的工作，而lop无法判断这些文件夹是否属于此对话。在你逐一决定之前，移动会一直等待："
+  },
+  {
+   "key": "unclear_how",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Natural purpose clause / house style for directives and spacing.",
+   "before": "对每个文件夹，添加 --take-folder PATH 以发送，或添加 --leave-folder PATH 以留在原处。",
+   "after": "请为每个文件夹添加--take-folder PATH以发送它，或添加--leave-folder PATH以将它留在原处。"
+  },
+  {
+   "key": "folder_prompt",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Full-width parentheses.",
+   "before": "{path}：发送到{device} (t)，还是留在{source}上 (l)？[t/l] ",
+   "after": "{path}：发送到{device}（t），还是留在{source}上（l）？[t/l] "
+  },
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "\"Only\" now modifies \"mentioned\", not \"this conversation\".",
+   "before": "仅在此对话中被提及，因此未包含，但其中并非所有内容都已保存在别处。它们会留在{source}上：",
+   "after": "在此对话中仅被提及，因此未包含，但其中并非所有内容都已保存在别处。它们会留在{source}上："
+  },
+  {
+   "key": "withheld_more",
+   "severity": "MAJOR",
+   "kind": "meaning",
+   "why": "\"被保留\" alone can read as \"kept\"; now adds \"will not be sent\".",
+   "before": "另有 {count} 个因相同原因被保留；--json 会列出全部",
+   "after": "另有{count}个因相同原因被保留，不会发送；--json会列出全部"
+  },
+  {
+   "key": "unknown_transcript",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"那里\" could point at the destination; names {source}.",
+   "before": "无法读取此对话在{source}上的历史记录，因此其工作文件未知，未移动任何内容。请使用 --without-working-set 重新运行，以移动对话并将所有工作文件留在那里。",
+   "after": "无法读取此对话在{source}上的历史记录，因此无法确定它有哪些工作文件，也没有移动任何内容。请使用--without-working-set重新运行，以移动对话并将所有工作文件留在{source}上。"
+  },
+  {
+   "key": "none_of_its_own",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "House spacing.",
+   "before": "lop 未找到属于此对话的工作文件。移动前请检查下面的文件夹。",
+   "after": "lop未找到属于此对话的工作文件。移动前请检查下面的文件夹。"
+  },
+  {
+   "key": "help_take_folder",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped word for preview / repeatable; house spacing.",
+   "before": "发送此文件夹，即预览无法判断是否属于该对话的文件夹（可重复使用）",
+   "after": "发送此文件夹，即预览无法判断是否属于该对话的文件夹（可重复）"
+  },
+  {
+   "key": "help_leave_folder",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped form of \"repeatable\".",
+   "before": "将此文件夹留在原处，移动时不包含它（可重复使用）",
+   "after": "将此文件夹留在原处，移动时不包含它（可重复）"
+  },
+  {
+   "key": "preview_progress",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Shipped form of seconds and ellipsis.",
+   "before": "仍在检查工作文件（{seconds} 秒）…",
+   "after": "仍在检查工作文件（{seconds}秒）……"
+  },
+  {
+   "key": "preview_failed",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"未完成\" can read as \"not finished yet\"; now \"could not be completed\".",
+   "before": "预览未完成，因此此对话的工作文件未知。未移动任何内容。",
+   "after": "预览未能完成，因此无法确定此对话有哪些工作文件。没有移动任何内容。"
+  },
+  {
+   "key": "yes_unclear",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "Same \"它们\" fix; house spacing.",
+   "before": "--yes 未确认：此对话曾在{source}上含有未保存工作的文件夹中运行命令，而 lop 无法判断它们是否属于此对话。未移动任何内容。请用 --take-folder 或 --leave-folder 逐一决定。",
+   "after": "--yes未确认：此对话曾在{source}上含有未保存工作的文件夹中运行命令，而lop无法判断这些文件夹是否属于此对话。没有移动任何内容。请用--take-folder或--leave-folder逐一决定。"
+  },
+  {
+   "key": "subagents_stay",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Says together with the conversation, or house spacing.",
+   "before": "{source}上的子智能体对话：{count}。移动会把它们留下，因此目前会被拒绝。一并移动的功能将在后续更新中提供。使用 --keep 时，副本不包含它们。",
+   "after": "{source}上的子智能体对话：{count}。移动会把它们留下，因此目前会被拒绝。一并移动的功能将在后续更新中提供。使用--keep时，副本不包含它们。"
+  }
+ ],
+ "corrected_values_independently_reviewed": false
+}

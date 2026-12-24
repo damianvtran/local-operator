@@ -33,6 +33,7 @@ Example Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import math
 import os
@@ -44,10 +45,20 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Mapping,
+    NamedTuple,
+    Optional,
+)
 
 # stdlib-only and import-cheap by construction (os/sys/pathlib/logging), so it
 # does not violate this module's no-heavy-module-level-imports rule.
@@ -120,7 +131,6 @@ from local_operator.remote_compute.arguments import add_remote_arguments, wants_
 from local_operator.resume import RESUME_LATEST
 
 if TYPE_CHECKING:
-    import threading
     from collections.abc import Sequence
 
     from local_operator.agents import AgentData, AgentRegistry
@@ -2143,6 +2153,21 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "--without-working-set",
         action="store_true",
         help=_wsh.help_without().envelope(locale=help_locale)["text"],
+    )
+    # One answer per folder the preview could not attribute (``working_set_unclear``).
+    move_parser.add_argument(
+        "--take-folder",
+        action="append",
+        metavar="PATH",
+        default=[],
+        help=_wsh.help_take_folder().envelope(locale=help_locale)["text"],
+    )
+    move_parser.add_argument(
+        "--leave-folder",
+        action="append",
+        metavar="PATH",
+        default=[],
+        help=_wsh.help_leave_folder().envelope(locale=help_locale)["text"],
     )
     move_parser.add_argument(
         "--yes",
@@ -8198,7 +8223,7 @@ def sessions_move_command(args: argparse.Namespace) -> int:
     """
     import json as _json
 
-    from local_operator.network import mobility
+    from local_operator.network import mobility, workset_text
 
     cancel_id = str(getattr(args, "cancel_queued", "") or "")
     session_id = str(getattr(args, "session", "") or "")
@@ -8239,8 +8264,9 @@ def sessions_move_command(args: argparse.Namespace) -> int:
         return 2
     wait_s = mobility.MOVE_MAX_WAIT_S if int(args.wait) < 0 else float(args.wait)
     as_json = bool(getattr(args, "json", False))
+    decisions = _sessions_move_decisions(args)
     if bool(getattr(args, "dry_run", False)):
-        return _sessions_move_dry_run(session_id, to=to, as_json=as_json)
+        return _sessions_move_dry_run(session_id, to=to, as_json=as_json, decisions=decisions)
 
     def _issue(confirm: str, surface: str) -> dict[str, Any]:
         return dict(
@@ -8274,11 +8300,14 @@ def sessions_move_command(args: argparse.Namespace) -> int:
                 confirm_working_set=confirm,
                 without_working_set=bool(getattr(args, "without_working_set", False)),
                 consent_surface=surface,
+                folder_decisions=decisions,
             )
         )
 
     yes = bool(getattr(args, "yes", False))
     given_digest = str(getattr(args, "confirm_working_set", "") or "")
+    digest = given_digest  # what the person confirmed; a prompt or --yes replaces it
+    withheld: list[str] = []
     if given_digest and in_agent_shell() and not bool(args.keep):
         declined, shown = _sessions_move_agent_digest_declined(
             session_id, to=to, given_digest=given_digest, args=args
@@ -8311,7 +8340,7 @@ def sessions_move_command(args: argparse.Namespace) -> int:
     block = result.get("working_set") if isinstance(result.get("working_set"), dict) else None
     scope_refusal = bool(
         not result.get("ok")
-        and code in ("working_set_unconfirmed", "working_set_changed")
+        and code in ("working_set_unconfirmed", "working_set_changed", "working_set_unclear")
         and block is not None
         and block.get("scope_digest")
     )
@@ -8338,7 +8367,9 @@ def sessions_move_command(args: argparse.Namespace) -> int:
         # prompt, `--yes` and the `--json` refusal all show/confirm this ONE plan; a
         # preflight that fails keeps the gate's block for the prompt and the JSON
         # refusal, and `--yes` refuses on it (below), never widened or narrowed.
-        probed = _sessions_move_preflight(session_id, to=to)
+        probed = _sessions_move_preflight(
+            session_id, to=to, decisions=decisions, progress=not as_json
+        )
         fresh = probed.get("working_set")
         if probed.get("ok") and isinstance(fresh, dict) and fresh.get("scope_digest"):
             block = fresh
@@ -8392,6 +8423,10 @@ def sessions_move_command(args: argparse.Namespace) -> int:
                 if not as_json and declined["reason"] != "explicit_digest_mismatch":
                     print(_sessions_move_declined_text(declined), file=sys.stderr)
             else:
+                # NO PROMPT SHOWS THE LIST under --yes, so what is withheld is said with the
+                # outcome, after its first line: "not sent" must not read as a footnote to
+                # a list of files. A preview and the prompt show it before anything moves.
+                withheld = workset_text.withheld_lines(block)
                 result = _sessions_move_bind_plan(_issue(digest, "cli-yes"), block)
         elif not as_json and sys.stdin.isatty() and sys.stdout.isatty():
             if in_agent_shell() and block.get("carries_files"):
@@ -8412,6 +8447,24 @@ def sessions_move_command(args: argparse.Namespace) -> int:
             # (review U8): the owner can only say "this is not the current scope".
             shown = "digest_mismatch" if (code == "working_set_changed" and given_digest) else code
             try:
+                if workset_text.unclear_rows(block):
+                    settled = _sessions_move_ask_folders(block, session_id=session_id, to=to)
+                    if settled is None:
+                        print(render_resolved(_wsh.aborted()), file=sys.stderr)
+                        return 1
+                    decisions.update(settled)
+                    # RE-READ, NOT PATCHED: the answers change which files travel, so the
+                    # digest the person confirms must be the owner's for that plan.
+                    probed = _sessions_move_preflight(
+                        session_id, to=to, decisions=decisions, progress=True
+                    )
+                    fresh = probed.get("working_set")
+                    if not (probed.get("ok") and isinstance(fresh, dict)) or not fresh.get(
+                        "scope_digest"
+                    ):
+                        print(render_resolved(_wsh.preview_failed()), file=sys.stderr)
+                        return 1
+                    block, digest = fresh, str(fresh["scope_digest"])
                 confirmed = _confirm_working_set(block, session_id=session_id, to=to, code=shown)
             except KeyboardInterrupt:
                 # Ctrl-C at the prompt is a "no" (review U5): nothing was moved, so no
@@ -8443,16 +8496,23 @@ def sessions_move_command(args: argparse.Namespace) -> int:
         result = _sessions_move_plan_broken_rows(result)
         print(_sessions_move_plan_broken_text(result, to), file=sys.stderr)
         sys.stderr.flush()
+    if result.get("ok"):
+        for line in withheld:
+            print(line, file=sys.stderr)
     workset_lines = _sessions_move_workset_words(
         dict(result),
         session_id=session_id,
         to=to,
         mistyped=bool(given_digest) and str(result.get("code") or "") == "working_set_changed",
+        confirmed=digest or given_digest,
     )
     if (
         not result.get("ok")
-        and str(result.get("code") or "") in mobility.WORKSET_REFUSAL_CODES
         and workset_lines
+        and (
+            str(result.get("code") or "") in mobility.WORKSET_REFUSAL_CODES
+            or mobility.is_stop_notice(result.get("working_set"))
+        )
     ):
         # ONE VOICE (review U4, round 1): the owner's `message` is its English relay
         # fallback, written from the OWNER's side ("on this device" names the wrong
@@ -8582,6 +8642,8 @@ def _sessions_move_yes_declined(
     * ``cwd_unknown`` — the session's working folder is not recorded and it mentions
       git folders (``Manifest.cwd_gap``): whether they hold its work is the user's
       call, which ``--yes`` cannot make.
+    * ``folders_unclear`` — the conversation ran commands in folders with unsaved work
+      that nothing says are its own; each needs ``--take-folder`` or ``--leave-folder``.
     * ``carry_unavailable`` — the preflight says the files cannot travel (no
       ``workset_import`` grant on the destination, an older destination). Leaving
       them behind is a decision the caller states with ``--without-working-set`` or
@@ -8610,6 +8672,10 @@ def _sessions_move_yes_declined(
     if in_agent_shell():
         message = _sessions_move_agent_message("--yes", surfaces)
         return _sessions_move_declined("agent_shell", message, block, surfaces)
+    if workset_text.unclear_rows(block):
+        # One flag cannot answer "whose folder is this?" for every folder at once.
+        message = _wsh.yes_unclear(source=workset_text.source_label(block, "?"))
+        return _sessions_move_declined("folders_unclear", message, block, surfaces)
     if block.get("cwd_unknown_reason") == "rejected" or any(
         isinstance(row, Mapping) and row.get("sources") == ["cwd:rejected"]
         for row in block.get("worktrees") or []
@@ -8632,6 +8698,10 @@ def _sessions_move_yes_declined(
         # that. Same condition as ``workset.Manifest.cwd_gap``.
         message = _wsh.yes_cwd_unknown(source=workset_text.source_label(block, "?"))
         return _sessions_move_declined("cwd_unknown", message, block, surfaces)
+    if (block.get("named_unsaved") or block.get("only_here")) and not block.get("worktrees"):
+        # Nothing of its own to send, so "{device} cannot take them" would be false too.
+        message = _wsh.yes_named(source=workset_text.source_label(block, "?"))
+        return _sessions_move_declined("folders_named", message, block, surfaces)
     if not block.get("carries_files"):
         message = _wsh.yes_carry_unavailable(device=device)
         return _sessions_move_declined("carry_unavailable", message, block, surfaces)
@@ -8705,7 +8775,9 @@ def _sessions_move_agent_digest_declined(
     """
     surfaces = _sessions_move_operator_surfaces(session_id, to, args)
     message = _sessions_move_agent_message("--confirm-working-set", surfaces)
-    probed = _sessions_move_preflight(session_id, to=to)
+    probed = _sessions_move_preflight(
+        session_id, to=to, decisions=_sessions_move_decisions(args) if args else None
+    )
     fresh = probed.get("working_set")
     if not (probed.get("ok") and isinstance(fresh, dict)):
         declined = _sessions_move_declined("agent_shell", message, {}, surfaces)
@@ -8722,11 +8794,78 @@ def _sessions_move_agent_digest_declined(
     return None, fresh
 
 
-def _sessions_move_preflight(session_id: str, *, to: str) -> dict[str, Any]:
+def _sessions_move_preflight(
+    session_id: str,
+    *,
+    to: str,
+    decisions: Mapping[str, str] | None = None,
+    progress: bool = False,
+) -> dict[str, Any]:
     """The destination-aware dry run (``request_move(dry_run=True)``), one seam."""
     from local_operator.network import mobility
 
-    return dict(mobility.request_move(session_id, to=to, dry_run=True))
+    with _sessions_move_progress(progress):
+        return dict(
+            mobility.request_move(
+                session_id, to=to, dry_run=True, folder_decisions=dict(decisions or {})
+            )
+        )
+
+
+@contextlib.contextmanager
+def _sessions_move_progress(enabled: bool) -> Iterator[None]:
+    """Say on stderr that a slow preview is still running, and that nothing is known yet.
+
+    The preview reads every repository the conversation used, so it can take a while; a
+    silent wait that somebody then interrupts looks the same as "nothing to report".
+    """
+    done = threading.Event()
+
+    def report() -> None:
+        waited = 2
+        while not done.wait(2 if waited == 2 else 10):
+            print(render_resolved(_wsh.preview_progress(seconds=str(waited))), file=sys.stderr)
+            sys.stderr.flush()
+            waited += 10
+
+    if enabled:
+        threading.Thread(target=report, name="move-preview-progress", daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
+
+
+def _sessions_move_decisions(args: argparse.Namespace) -> dict[str, str]:
+    """``--take-folder``/``--leave-folder`` as ``{path: answer}``. Leave wins a conflict:
+    of two contradictory answers it is the one that sends nothing."""
+    out = {str(path): "take" for path in getattr(args, "take_folder", None) or []}
+    out.update({str(path): "leave" for path in getattr(args, "leave_folder", None) or []})
+    return out
+
+
+def _sessions_move_ask_folders(
+    block: dict[str, Any], *, session_id: str, to: str
+) -> dict[str, str] | None:
+    """Ask about each unclear folder; ``None`` when an answer is neither t nor l."""
+    from local_operator.network import workset_text
+
+    for line in workset_text.summary_lines(block, session=session_id, device=to, advice=False):
+        print(line)  # i18n: ignore rendered from cli.sessions_move_workset keys
+    device = workset_text.device_label(block, to)
+    source = workset_text.source_label(block, "?")
+    out: dict[str, str] = {}
+    for row in workset_text.unclear_rows(block):
+        path = str(row.get("path") or "")
+        prompt = render_resolved(_wsh.folder_prompt(path=path, device=device, source=source))
+        try:
+            answer = input(workset_text.clean(prompt)).strip().lower()
+        except EOFError:
+            return None
+        if answer not in ("t", "l"):
+            return None
+        out[path] = "take" if answer == "t" else "leave"
+    return out
 
 
 def _sessions_move_bind_plan(result: dict[str, Any], block: dict[str, Any]) -> dict[str, Any]:
@@ -8902,7 +9041,9 @@ def sessions_setup_deps_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _sessions_move_dry_run(session_id: str, *, to: str, as_json: bool) -> int:
+def _sessions_move_dry_run(
+    session_id: str, *, to: str, as_json: bool, decisions: Mapping[str, str] | None = None
+) -> int:
     """``lop sessions move <id> --to <peer> --dry-run``: the manifest, nothing moved.
 
     Exit 0 when the owner answered (whatever the manifest holds), 1 on a refusal. The
@@ -8911,13 +9052,18 @@ def _sessions_move_dry_run(session_id: str, *, to: str, as_json: bool) -> int:
     """
     import json as _json
 
-    from local_operator.network import mobility, workset_text
+    from local_operator.network import workset_text
 
-    answer: dict[str, Any] = dict(mobility.request_move(session_id, to=to, dry_run=True))
+    answer = _sessions_move_preflight(session_id, to=to, decisions=decisions, progress=not as_json)
+    if not answer.get("ok"):
+        # A FAILED PREVIEW KNOWS NOTHING, and says so in both forms: a refusal without a
+        # block read as "no working files" to a script looking at ``working_set``.
+        answer.setdefault("working_set", {"state": "unknown"})
     if as_json:
         print(_json.dumps(answer, indent=2, sort_keys=True, default=str))
         return 0 if answer.get("ok") else 1
     if not answer.get("ok"):
+        print(render_resolved(_wsh.preview_failed()), file=sys.stderr)
         print(str(answer.get("message") or ""), file=sys.stderr)
         return 1
     raw = answer.get("working_set")
@@ -8927,7 +9073,9 @@ def _sessions_move_dry_run(session_id: str, *, to: str, as_json: bool) -> int:
     subagents = answer.get("subagents")
     for line in subagents.get("lines") or [] if isinstance(subagents, dict) else []:
         print(line)  # i18n: ignore rendered from network.move_tree keys
-    if answer.get("confirmation_required") and block.get("scope_digest"):
+    # No digest while a folder is undecided: passing it back could only be refused.
+    undecided = bool(workset_text.unclear_rows(block))
+    if answer.get("confirmation_required") and block.get("scope_digest") and not undecided:
         print(f"scope_digest: {block['scope_digest']}")  # i18n: ignore machine token
     return 0
 
@@ -8949,8 +9097,26 @@ def _confirm_working_set(block: dict[str, Any], *, session_id: str, to: str, cod
     return answer.strip().lower() in ("y", "yes")
 
 
+def _sessions_move_was_promised(block: Mapping[str, Any], confirmed: str) -> bool:
+    """Whether ``confirmed`` is the digest of THIS list with the files going along, while
+    the list the owner answered with says they stay (``mobility._workset_gate_full``)."""
+    from local_operator.network import workset
+
+    if not confirmed or block.get("carries_files") is not False:
+        return False
+    peer = block.get("destination")
+    to_device = str(peer.get("device_id") or "") if isinstance(peer, Mapping) else ""
+    sent = {**block, "carries_files": True}
+    return workset.block_scope_digest(sent, to_device=to_device) == confirmed
+
+
 def _sessions_move_workset_words(
-    result: dict[str, Any], *, session_id: str, to: str, mistyped: bool = False
+    result: dict[str, Any],
+    *,
+    session_id: str,
+    to: str,
+    mistyped: bool = False,
+    confirmed: str = "",
 ) -> list[str]:
     """The working-set lines a move's text output adds (receipt or refusal).
 
@@ -8969,14 +9135,24 @@ def _sessions_move_workset_words(
         )
     code = str(result.get("code") or "")
     lines = workset_text.summary_lines(block, session=session_id, device=to)
-    if mistyped:
+    if code == "working_set_changed" and _sessions_move_was_promised(block, confirmed):
+        # FIRST: the person was told these files would go, and they are not going.
+        stopped = _wsh.plan_stopped(
+            device=workset_text.device_label(block, to),
+            source=workset_text.source_label(block, "?"),
+        )
+        lines.insert(0, render_resolved(stopped))
+    elif mistyped:
         lines.insert(0, render_resolved(_wsh.digest_mismatch()))
-    if code in ("working_set_unconfirmed", "working_set_changed"):
+    if code in ("working_set_unconfirmed", "working_set_changed") and not (
+        workset_text.unclear_rows(block)
+    ):
         digest = str(block.get("scope_digest") or "")
         keeper = workset_text.source_label(block, "?")
-        if workset_text.cwd_gap(block):
+        if workset_text.cwd_gap(block) or not block.get("worktrees"):
             # UX #4403 U4: "has working files … --confirm-working-set" read as "send
-            # them"; in the gap, confirming LEAVES the mentioned folders, so say so.
+            # them"; in the gap, confirming LEAVES the mentioned folders, so say so. The
+            # same goes for a list that is only folders its commands name.
             line = _wsh.needs_confirmation_cwd_unknown(source=keeper, digest=digest)
         else:
             line = _wsh.needs_confirmation(source=keeper, digest=digest)

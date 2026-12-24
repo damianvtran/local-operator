@@ -2942,6 +2942,15 @@ class ToolContext(BaseModel):
     #: may pass a second argument, the host-read ``TransferSnapshot`` its
     #: plain-language binding is checked against (never authority by itself).
     owner_turn_witness: Callable[..., Any] | None = Field(default=None, exclude=True, repr=False)
+    #: Host-held semantic consent witness for a card-free credential share
+    #: (``Session.owner_consent_witness``): called with the canonical transfer
+    #: command and the host-read ``TransferSnapshot``, it answers whether the
+    #: operator asked for this share, falling back to a forked judge when the
+    #: literal command wording does not match. ``None`` falls back to
+    #: ``owner_turn_witness`` (never a permission by itself).
+    owner_consent_witness: Callable[..., Awaitable[Any]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: ``(session id, row id)`` of the row that witness would judge, here and in each
     #: live parent session. Never consent: it lets a card use those rows up even when
     #: the call could not be matched to them, or was made by a subagent.

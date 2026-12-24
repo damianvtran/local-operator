@@ -23,12 +23,13 @@ session's cwd and DIFFERENT homes per device (``server.workset_home``), so the
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from local_operator.network import mobility, workset, workset_move
+from local_operator.network import mobility, workset, workset_move, workset_probe
 from local_operator.session.placement import read_handoff_journal
 from tests.unit.network.test_mobility import (  # noqa: F401 — `devices` is a fixture
     SESSION,
@@ -534,7 +535,8 @@ def test_a_row_the_destination_declines_reads_as_stayed_on_the_source(
     """#4245 agent review round 3, B2: B declined a row (here by name, the N2
     over-the-bound path) yet A's receipt said "Sent <path> to B" — the done-frame
     outcome turned every planned row into ``transferred``. It now carries B's
-    decline as ``left_behind`` with the coarse code A was already told."""
+    decline as ``left_behind`` with the coarse code A was already told. The preview has to
+    have NAMED that row as one B cannot take; otherwise the move stops (next cell)."""
     from local_operator.network import workset_text
 
     server_a, server_b, _host, _port = pair
@@ -542,6 +544,9 @@ def test_a_row_the_destination_declines_reads_as_stayed_on_the_source(
     _grant_import(server_b, server_a)
     target = server_b.identity.device_id
     sends = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    for row in sends["worktrees"]:
+        row["clone_check"] = "destination_cannot_fetch"
+    workset_move.record_promise(server_a.root, SESSION, sends, to_device=target)
     # In-process rig: only B's ``destination_transfer`` reads this bound.
     monkeypatch.setattr(workset_move, "MAX_OFFER_ROWS", 0)
 
@@ -556,6 +561,111 @@ def test_a_row_the_destination_declines_reads_as_stayed_on_the_source(
     assert "Sent" not in text and "received there" not in text, text
     assert "stays on" in text and "~/proj/.worktrees/feat stayed on" in text, text
     assert not (bhome / "proj" / ".worktrees" / "feat" / ".git").exists()
+
+
+@pytest.mark.parametrize("direction", ["offload", "recall"])
+def test_a_folder_the_transfer_cannot_take_stops_the_move_before_the_source_changes(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path, direction: str
+) -> None:
+    """The preview promised it, so whatever the transfer finds later stops the move: the
+    conversation, its journal and the folder stay as they were, and the answer names the
+    folder. Leaving that folder by name is the way on."""
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    # The destination says it can take the repository, so the preview warns of nothing and
+    # its promise is whole; ``git.test`` itself never resolves.
+    serve_origin_as_https(monkeypatch, rig.origin, rig.primary)
+    monkeypatch.setattr(workset_probe, "_can_fetch", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(workset_probe, "_can_push", lambda *_a, **_k: (True, ""))
+    _grant_import(server_b, server_a)
+    asker, to = (server_a, server_b.identity.device_id)
+    if direction == "recall":
+        asker, to = (server_b, "local")
+    shown = "~/proj/.worktrees/feat"
+    before = (_state(rig.feat), _digests(rig.feat), sorted(p.name for p in source.iterdir()))
+    plan = _move(asker, monkeypatch, to=to, dry_run=True)["working_set"]
+    assert [r["path"] for r in plan["worktrees"] if r["state"] == "planned"] == [shown], plan
+    assert plan["worktrees"][0]["clone_check"] not in workset_move._WARNED_CHECKS, plan
+    assert plan["worktrees"][0]["clone_check"] not in workset_move._WARNED_CHECKS, plan
+    monkeypatch.setattr(workset_move, "MAX_OFFER_ROWS", 0)
+
+    stopped = _move(asker, monkeypatch, to=to, confirm_working_set=plan["scope_digest"])
+
+    assert stopped["ok"] is False and stopped["changed"] is False, stopped
+    assert stopped["code"] == "working_set_transfer_failed", stopped
+    text = "\n".join(workset_text.summary_lines(stopped["working_set"], session=SESSION))
+    assert text.startswith("Nothing was moved.") and shown in text, text
+    assert before == (
+        _state(rig.feat),
+        _digests(rig.feat),
+        sorted(p.name for p in source.iterdir()),
+    )
+    assert not (server_b.root / "sessions" / SESSION).exists()
+    assert read_handoff_journal(server_a.root) == {}
+
+    leave = {shown: "leave"}
+    again = _move(asker, monkeypatch, to=to, dry_run=True, folder_decisions=leave)["working_set"]
+    moved = _move(
+        asker,
+        monkeypatch,
+        to=to,
+        confirm_working_set=again["scope_digest"],
+        folder_decisions=leave,
+    )
+    assert moved["ok"] is True, moved
+    (row,) = [r for r in moved["working_set"]["worktrees"] if r["path"] == shown]
+    assert (row["state"], row["reason"]) == ("left_behind", "left_by_choice"), row
+
+
+def test_a_file_the_scan_cannot_read_stays_by_name_and_the_rest_travels(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    """One screenshot used to leave its whole folder behind after a preview that promised
+    the folder: the preview and the transfer read the same file with different rules."""
+    from local_operator.network import workset_transfer
+
+    server_a, server_b, _host, _port = pair
+    _setup(pair, monkeypatch, rig, bhome)
+    (rig.feat / ".env.local").unlink()
+    (rig.feat / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(40))
+    (rig.feat / "big.log").write_text(
+        "x" * (workset_transfer.SCAN_MAX_BLOB_BYTES + 1), encoding="utf-8"
+    )
+    (rig.feat / "edit.txt").write_text("an ordinary edit\n", encoding="utf-8")
+    before = _digests(rig.feat)
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    assert {(e["path"], e["why"], e["rule"]) for e in plan["excluded"]} == {
+        ("~/proj/.worktrees/feat/big.log", "unscannable", "over_scan_limit"),
+        ("~/proj/.worktrees/feat/shot.png", "unscannable", "binary"),
+    }
+    moved = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert moved["ok"] is True, moved
+    _wait_restored(bhome, [rig.feat])
+    landed = _digests(bhome / "proj" / ".worktrees" / "feat")
+    assert landed == {k: v for k, v in before.items() if k not in ("shot.png", "big.log")}
+    assert _digests(rig.feat) == before
+
+
+def test_an_unpushed_commit_with_a_binary_keeps_its_folder_and_the_preview_says_so(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    server_a, server_b, _host, _port = pair
+    _setup(pair, monkeypatch, rig, bhome)
+    (rig.feat / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+    git(rig.feat, "add", "shot.png")
+    git(rig.feat, "commit", "-q", "-m", "a screenshot", "--", "shot.png")
+    _grant_import(server_b, server_a)
+
+    plan = _move(server_a, monkeypatch, to=server_b.identity.device_id, dry_run=True)
+
+    (row,) = [r for r in plan["working_set"]["worktrees"] if r["path"].endswith("feat")]
+    assert (row["state"], row["reason"]) == ("left_behind", "history_unscannable"), row
 
 
 def test_an_offload_whose_destination_answer_is_lost_says_check_there(
@@ -621,3 +731,412 @@ def test_without_the_working_set_the_receipt_says_they_stayed_as_asked(
     assert moved["ok"] is True, moved
     assert {r["reason"] for r in moved["working_set"]["worktrees"]} == {"kept_as_confirmed"}
     assert "does not transfer" not in workset_text.reason_text("kept_as_confirmed")
+
+
+# -- a session started from home, whose worktrees only the guard ledger names -----------
+
+
+def _ledger(root: Path, creator: str, *paths: Path) -> None:
+    from local_operator.guardrails import provenance
+
+    assert provenance.write_records(
+        [(str(path.resolve()), "worktree") for path in paths],
+        owners=[creator],
+        creator=creator,
+        command="git worktree add",
+        state_root=root,
+    )
+
+
+def _launched(root: Path, child: str) -> None:
+    from local_operator.guardrails import provenance
+
+    path = provenance.lineage_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"child": child, "origin": "subagent", "parent": SESSION, "opener": None, "at": 1.0}
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(row) + "\n")
+
+
+def _digests(tree: Path) -> dict[str, str]:
+    """sha256 of every tracked and untracked (not ignored) file, by relative path."""
+    import hashlib
+
+    names = git(tree, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+    return {
+        name: hashlib.sha256((tree / name).read_bytes()).hexdigest()
+        for name in names
+        if name and (tree / name).is_file()
+    }
+
+
+def _bundled(root: Path, scratch: Path, origin: Path) -> dict[str, dict[str, str]]:
+    """What the destination HOLDS before it restores: every file blob of every commit in
+    the bundles under ``root``, by commit. Read with a fresh repository, so a bundle that
+    lacks an object fails here instead of looking complete."""
+    scratch.mkdir()
+    git(scratch, "init", "-q")
+    git(scratch, "fetch", "-q", str(origin), "+refs/heads/*:refs/remotes/origin/*")
+    out: dict[str, dict[str, str]] = {}
+    staged = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+    for bundle in sorted(staged):  # filed under their digest, with no suffix
+        with bundle.open("rb") as raw:
+            if not raw.read(16).startswith((b"# v2 git bundle", b"# v3 git bundle")):
+                continue
+        heads = git(scratch, "bundle", "list-heads", str(bundle)).splitlines()
+        for sha, ref in (line.split(" ", 1) for line in heads):
+            git(scratch, "fetch", "-q", str(bundle), ref)
+            rows = git(scratch, "ls-tree", "-r", "-z", sha).split("\0")
+            out[sha] = {r.split("\t", 1)[1]: r.split()[2] for r in rows if r}
+    return out
+
+
+def _blobs(tree: Path) -> dict[str, str]:
+    return {name: git(tree, "hash-object", "--no-filters", name) for name in _digests(tree)}
+
+
+def test_a_session_from_home_brings_every_worktree_it_and_its_subagents_made(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    rig: Rig,
+    bhome: Path,
+    tmp_path: Path,
+) -> None:
+    """The live failure end to end. Compared twice: at the moment the source session is
+    about to be removed (the destination must already HOLD every byte), and again on the
+    restored files, with the source worktrees still there to compare against."""
+    from local_operator.session import cleanup
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    (rig.feat / ".env.local").unlink()  # withheld by design; covered by its own cell
+    by_child = rig.primary / ".worktrees" / "by-child"
+    clean = rig.primary / ".worktrees" / "clean"
+    for path in (by_child, clean):
+        git(rig.primary, "worktree", "add", "-q", "-b", path.name, str(path), "origin/main")
+    (by_child / "only-here.txt").write_text("committed, never pushed\n", encoding="utf-8")
+    git(by_child, "add", ".")
+    git(by_child, "commit", "-q", "-m", "child work")
+    (by_child / "deep").mkdir()
+    (by_child / "deep" / "new.txt").write_text("untracked, in a new folder\n", encoding="utf-8")
+    # The subagent finished and its folder was cleaned up; its worktree was not.
+    _launched(server_a.root, "c0c0c0c0c0c0")
+    _ledger(server_a.root, "c0c0c0c0c0c0", by_child)
+    _ledger(server_a.root, SESSION, rig.feat, clean)
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    trees = [rig.feat, by_child, clean]
+    want = {tree.name: (_state(tree), _digests(tree)) for tree in trees}
+
+    held: dict[str, Any] = {}
+    # The rename that takes the conversation off the source: the last moment before it.
+    hand_off = cleanup.hand_off_session_dir
+
+    def compare_first(directory: Path, *args: Any, **kwargs: Any) -> Any:
+        assert Path(directory) == source and source.is_dir()
+        held["blobs"] = _bundled(
+            workset_move.incoming_staging(server_b.root, SESSION), tmp_path / "check", rig.origin
+        )
+        return hand_off(directory, *args, **kwargs)
+
+    monkeypatch.setattr(cleanup, "hand_off_session_dir", compare_first)
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    planned = {row["path"] for row in plan["worktrees"] if row["state"] == "planned"}
+    assert planned == {f"~/proj/.worktrees/{tree.name}" for tree in trees}, plan
+
+    moved = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert moved["ok"] is True, moved
+    assert not source.exists()
+    for tree in (rig.feat, by_child):
+        # The one closest to complete, so a miss names the files instead of the commits.
+        files = set(_blobs(tree).items())
+        nearest = min(held["blobs"].values(), key=lambda got: len(files ^ set(got.items())))
+        assert set(nearest.items()) == files, tree.name
+    _wait_restored(bhome, trees)
+    for tree in trees:
+        landed = bhome / "proj" / ".worktrees" / tree.name
+        assert (_state(landed), _digests(landed)) == want[tree.name], tree.name
+        assert (_state(tree), _digests(tree)) == want[tree.name], "the source files changed"
+    assert "child work" in git(
+        bhome / "proj" / ".worktrees" / "by-child", "log", "-1", "--format=%s"
+    )
+
+
+def _wait_restored(bhome: Path, trees: list[Path]) -> None:
+    """The destination restores after ``done`` on its own thread."""
+    import time
+
+    deadline = time.monotonic() + 120
+    landed = [bhome / "proj" / ".worktrees" / tree.name for tree in trees]
+    while time.monotonic() < deadline:
+        if all((p / ".git").exists() and _digests(p) for p in landed):
+            time.sleep(0.5)
+            return
+        time.sleep(0.2)
+
+
+def test_an_unclear_folder_stops_the_move_until_each_one_is_answered(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    call = {"id": "c", "name": "bash", "arguments": {"command": f"cd {rig.feat} && make"}}
+    payload = {"kind": "message", "role": "assistant", "tool_calls": [call]}
+    with (source / "transcript.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"id": "r9", "type": "message", "payload": payload}) + "\n")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    shown = "~/proj/.worktrees/feat"
+
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    refused = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert [(r["path"], r["state"]) for r in plan["worktrees"]] == [(shown, "unclear")]
+    assert refused["ok"] is False and refused["code"] == "working_set_unclear", refused
+    assert shown in refused["message"] and source.is_dir()
+
+    take = {shown: "take"}
+    taken = _move(server_a, monkeypatch, to=target, dry_run=True, folder_decisions=take)
+    moved = _move(
+        server_a,
+        monkeypatch,
+        to=target,
+        confirm_working_set=taken["working_set"]["scope_digest"],
+        folder_decisions=take,
+    )
+
+    assert moved["ok"] is True, moved
+    _wait_restored(bhome, [rig.feat])
+    assert "unpushed work" in git(
+        bhome / "proj" / ".worktrees" / "feat", "log", "-1", "--format=%s"
+    )
+
+
+# -- review round 1 (#5714) -------------------------------------------------------------
+
+
+def _say(source: Path, command: str) -> None:
+    """One bash call by the session, as its transcript records it."""
+    call = {"id": "c", "name": "bash", "arguments": {"command": command}}
+    payload = {"kind": "message", "role": "assistant", "tool_calls": [call]}
+    with (source / "transcript.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"id": "r9", "type": "message", "payload": payload}) + "\n")
+
+
+def test_a_withheld_link_to_a_file_elsewhere_does_not_hold_its_folder_back(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path, tmp_path: Path
+) -> None:
+    """B1: the exclusion was resolved through the link, fell outside the worktree and was
+    dropped, so the transfer refused the whole folder the preview had promised."""
+    server_a, server_b, _host, _port = pair
+    _setup(pair, monkeypatch, rig, bhome)
+    (tmp_path / "shared.env").write_text("NAME=x\n", encoding="utf-8")
+    (rig.feat / ".env").symlink_to(tmp_path / "shared.env")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    moved = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert "~/proj/.worktrees/feat/.env" in [e["path"] for e in plan["excluded"]]
+    assert moved["ok"] is True, moved
+    _wait_restored(bhome, [rig.feat])
+    landed = bhome / "proj" / ".worktrees" / "feat"
+    assert (landed / "notes.txt").is_file() and not os.path.lexists(landed / ".env")
+
+
+def test_a_secret_in_an_unpushed_commit_message_is_named_in_the_preview(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    server_a, server_b, _host, _port = pair
+    _setup(pair, monkeypatch, rig, bhome)
+    git(rig.feat, "commit", "-q", "--allow-empty", "-m", "use ghp_" + "a1B2" * 9)
+    _grant_import(server_b, server_a)
+
+    plan = _move(server_a, monkeypatch, to=server_b.identity.device_id, dry_run=True)
+
+    (row,) = [r for r in plan["working_set"]["worktrees"] if r["path"].endswith("feat")]
+    assert (row["state"], row["reason"]) == ("left_behind", "history_secret"), row
+
+
+@pytest.mark.parametrize("answer", ["take", "leave"])
+def test_an_answer_about_a_folder_that_changed_since_is_asked_again(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path, answer: str
+) -> None:
+    """M1: the digest named the folder, not what was in it."""
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    _say(source, f"cd {rig.feat} && make")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    choice = {"~/proj/.worktrees/feat": answer}
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True, folder_decisions=choice)
+    old = plan["working_set"]["scope_digest"]
+    (rig.feat / "notes.txt").write_text("rewritten after the answer\n", encoding="utf-8")
+
+    stale = _move(
+        server_a, monkeypatch, to=target, confirm_working_set=old, folder_decisions=choice
+    )
+
+    assert stale["ok"] is False and stale["code"] == "working_set_changed", stale
+    assert source.is_dir()
+
+
+def _downgrade(server: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every link ``server`` uses looks like one to a device without folder answers."""
+    real = mobility._link_for_move
+
+    def older(*args: Any, **kwargs: Any) -> Any:
+        link = real(*args, **kwargs)
+        if args[0] is server:
+            link.capabilities = frozenset(link.capabilities) - {mobility.WORKSET_MOVE_CAPABILITY}
+        return link
+
+    monkeypatch.setattr(mobility, "_link_for_move", older)
+
+
+@pytest.mark.parametrize("without", [False, True])
+def test_a_recall_from_an_older_device_is_refused_and_names_it(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path, without: bool
+) -> None:
+    """M2: an older owner answers "nothing here" about folders and subagents alike."""
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    _downgrade(server_b, monkeypatch)
+
+    refused = _move(server_b, monkeypatch, to="local", without_working_set=without)
+
+    assert refused["ok"] is False and refused["code"] == "working_set_unsupported", refused
+    (line,) = workset_text.summary_lines(refused["working_set"], session=SESSION)
+    assert "Update lop on device-a" in line, line
+    assert source.is_dir() and not (server_b.root / "sessions" / SESSION).exists()
+
+
+def test_folder_answers_an_older_destination_would_drop_are_refused(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    _say(source, f"cd {rig.feat} && make")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    choice = {"~/proj/.worktrees/feat": "take"}
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True, folder_decisions=choice)
+    _downgrade(server_a, monkeypatch)
+
+    refused = _move(
+        server_a,
+        monkeypatch,
+        to=target,
+        confirm_working_set=plan["working_set"]["scope_digest"],
+        folder_decisions=choice,
+    )
+
+    assert refused["code"] == "working_set_unsupported", refused
+    assert "update lop on device-b" in refused["message"] and source.is_dir()
+
+
+def test_a_real_move_names_work_its_commands_made_by_path(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    """M3: six ordinary commands moved with ``ok`` and no word about the folder."""
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    point_session_at(source, rig.home)
+    _say(source, f"sed -i s/a/b/ {rig.feat}/a.txt")
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    shown = "~/proj/.worktrees/feat"
+
+    asked = _move(server_a, monkeypatch, to=target)
+
+    assert asked["ok"] is False and asked["code"] == "working_set_unconfirmed", asked
+    assert asked["working_set"]["named_unsaved"] == [shown]
+    assert asked["working_set"]["worktrees"] == [] and source.is_dir()
+    moved = _move(
+        server_a,
+        monkeypatch,
+        to=target,
+        confirm_working_set=asked["working_set"]["scope_digest"],
+    )
+    assert moved["ok"] is True, moved
+    text = "\n".join(workset_text.receipt_lines(moved["working_set"], source="device-a"))
+    assert shown in text and "stay on device-a" in text, text
+    assert not (bhome / "proj" / ".worktrees" / "feat").exists()
+
+
+def test_stashes_and_side_branches_are_named_before_and_after(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path
+) -> None:
+    """M4: neither travels, and neither was ever said."""
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    _setup(pair, monkeypatch, rig, bhome)
+    (rig.primary / "a.txt").write_text("set aside\n", encoding="utf-8")
+    git(rig.primary, "stash", "push", "-q", "-m", "later")
+    git(rig.primary, "branch", "side", git(rig.feat, "rev-parse", "HEAD"))
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    moved = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    assert plan["only_here"] == [{"repo": "~/proj", "stashes": 1, "branches": ["side"]}]
+    assert moved["ok"] is True, moved
+    for text in (
+        "\n".join(workset_text.summary_lines(plan, session=SESSION)),
+        "\n".join(workset_text.receipt_lines(moved["working_set"], source="device-a")),
+    ):
+        assert "stashes: 1" in text and "side" in text, text
+
+
+@pytest.mark.parametrize("longer", [30.0, 0.5])
+def test_a_slow_move_is_waited_for_or_reported_as_still_running(
+    pair: Devices, monkeypatch: pytest.MonkeyPatch, rig: Rig, bhome: Path, longer: float
+) -> None:
+    """M5: the folder checks and snapshots outlasted the wait, and the user was told that
+    this device still held a conversation that left it minutes later."""
+    import time
+
+    from local_operator.network import workset_text
+
+    server_a, server_b, _host, _port = pair
+    source = _setup(pair, monkeypatch, rig, bhome)
+    _grant_import(server_b, server_a)
+    target = server_b.identity.device_id
+    plan = _move(server_a, monkeypatch, to=target, dry_run=True)["working_set"]
+    # Shorter than the checks below take, and still a whole window for the confirmation
+    # that follows the commit.
+    monkeypatch.setattr(mobility, "OFFLOAD_CONFIRM_WAIT_S", 3.0)
+    monkeypatch.setattr(mobility, "OFFLOAD_RUNNING_WAIT_S", longer)
+    prepare = workset_move.source_prepare
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(6)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(workset_move, "source_prepare", slow)
+
+    answer = _move(server_a, monkeypatch, to=target, confirm_working_set=plan["scope_digest"])
+
+    if longer > 1:
+        assert answer["ok"] is True, answer
+        return
+    assert answer["ok"] is False and answer["code"] == "move_attempt_unconfirmed", answer
+    (line,) = workset_text.summary_lines(answer["working_set"], session=SESSION)
+    assert "still running" in line and "lop sessions --peer device-b --all" in line, line
+    assert "still holds" not in answer["message"], answer
+    deadline = time.monotonic() + 60
+    while source.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not source.exists(), "it finished by itself, as the answer said"

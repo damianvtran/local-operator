@@ -975,8 +975,8 @@ async def test_a_credential_swapped_after_the_check_is_not_sent(
 ) -> None:
     real = share_consent.OwnerRequest.spend
 
-    def swap(self: Any) -> bool:
-        spent = real(self)
+    async def swap(self: Any) -> bool:
+        spent = await real(self)
         open_store(config_dir).update("OPENAI_KEY", b"another-value")
         return spent
 

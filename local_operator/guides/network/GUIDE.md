@@ -1797,6 +1797,8 @@ lop operator status          # the level achieved (`operator-presence`/`operator
 
 lop sessions move <id> --to <peer> --queue --json   # queued move: runs at the next safe point
 lop sessions move --cancel-queued <id> --json       # cancel before the safe point passes
+lop sessions move <id> --to <peer> --dry-run --json  # what would go, stay or need an answer; moves nothing
+lop sessions move <id> --to <peer> --take-folder PATH --leave-folder PATH  # answer for each unclear folder
 
 # incident
 lop network disconnect [<network>] --json
@@ -1813,6 +1815,19 @@ lop network identity show --json
 lop network identity rotate --json
 lop network uninstall --json        # --purge, whose real scope is below
 ```
+
+A move carries the git worktrees the conversation or its subagents created or wrote to.
+If its commands ran in another folder with unsaved work, the move is refused
+(`working_set_unclear`) and names it: the USER answers `--take-folder` or
+`--leave-folder` for each. A folder it only mentions is never sent; a preview run on the
+device that holds the conversation lists the ones with unsaved work. A folder its commands
+name by path (`sed -i`, `cp`, a script) is not sent either, but unsaved work there always
+needs confirmation. An answer holds only while that folder is unchanged. Stashes and
+unpushed commits on other local branches stay and are named, as do merged, clean
+worktrees. Files that look like secrets or cannot be checked for them (binary, over 1 MB)
+stay by name; if a folder the preview promised cannot be sent, nothing moves. A conversation with subagents moves with its whole subagent tree; `--keep`, a recall, or
+a destination that cannot carry the tree is refused. A preview that fails
+means the working files are unknown, not that there are none.
 
 `serve` runs the relay in the foreground (supervision belongs to launchd or to
 that terminal); `start`/`stop`/`restart` drive the LaunchAgent. The supervised

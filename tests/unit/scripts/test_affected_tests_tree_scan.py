@@ -887,7 +887,12 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: test_tree_move_guarantees.py list `network/staging`; two sites in
 #: test_tree_move_source.py list one session folder; test_tree_move_nested.py lists a
 #: subagent folder to set its times. None scans product code.
-_UNSEEN_WALKS = 525
+#: 525 -> 528 with #5714 (2026-12-23): three test-only walks in
+#: tests/unit/network/test_workset_move_e2e.py — the session folder under the test
+#: relay's tmp root (:587, :603, both ``source.iterdir()``) and the staging folder
+#: under tmp_path (:781, ``root.rglob("*")``), to compare what a refused move left
+#: behind. None scans product code.
+_UNSEEN_WALKS = 528
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:

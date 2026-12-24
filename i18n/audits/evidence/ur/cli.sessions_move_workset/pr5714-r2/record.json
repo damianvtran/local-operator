@@ -1,0 +1,143 @@
+{
+ "schema": 1,
+ "audit_id": "pr5714-r2-ur",
+ "audit_kind": "second independent audit with corrections applied by the auditor",
+ "pr": 5714,
+ "locale": "ur",
+ "audit_date": "2026-12-23",
+ "audited_head": "6849b019c0b2650ed8b267186985593eb21ffecc",
+ "source_sha256": "44107de0e9c4fd80378f8b08e92697b78fce4dd092d5e0fdf138db3f2cf6c0e6",
+ "context_sha256": "a3c7d4a44380ab5e205ac5bbb321e1f69e67acfae40ff803c52a7812697b4ea4",
+ "target_sha256_before": "6d9b7773899dbe6e63cb344d7ed695797cb1667d7e62815c3329093aa4a702bb",
+ "target_sha256": "660fa0e1c742e1cd3a31a681b3556c2a8edc794bc2f96b57ae88772590929eab",
+ "keys_audited": [
+  "reason.left_by_choice",
+  "reason.already_merged",
+  "reason.ownership_unknown",
+  "unsaved_counts",
+  "unclear_lead",
+  "unclear_how",
+  "folder_prompt",
+  "mentioned_unsaved",
+  "mentioned_unchecked",
+  "mentioned_unsaved_elsewhere",
+  "withheld_more",
+  "unknown_transcript",
+  "none_of_its_own",
+  "help_take_folder",
+  "help_leave_folder",
+  "preview_progress",
+  "preview_failed",
+  "yes_unclear",
+  "subagents_stay",
+  "receipt_subagents_stay",
+  "withheld_unscannable",
+  "check_below",
+  "stashes_stay",
+  "branches_stay",
+  "branches_more",
+  "plan_stopped",
+  "cannot_send",
+  "cannot_send_how",
+  "still_running",
+  "owner_outdated",
+  "yes_named",
+  "reason.history_unscannable"
+ ],
+ "existing_keys_corrected_outside_that_list": [],
+ "first_audit": {
+  "audit_id": "pr5714-r1-ur",
+  "commit": "41d39596eee6ec914da6441c3dc3eefa9f4990d9",
+  "corrections_rechecked": 11,
+  "still_current_and_confirmed": [
+   "reason.left_by_choice",
+   "reason.already_merged",
+   "unsaved_counts",
+   "unclear_lead",
+   "unclear_how",
+   "mentioned_unchecked",
+   "mentioned_unsaved_elsewhere",
+   "unknown_transcript",
+   "yes_unclear"
+  ],
+  "still_current_and_corrected_again": [],
+  "reworded_since_by_translator": [
+   "mentioned_unsaved",
+   "withheld_more"
+  ]
+ },
+ "translator": {
+  "agent": "coder (lopdev)",
+  "session": "e08e9100dd0c",
+  "model": "anthropic/claude-opus-5-6",
+  "source": "session transcript"
+ },
+ "auditor": {
+  "agent": "i18n-auditor (lopdev)",
+  "session": "6780035d1ba9",
+  "model": "anthropic/claude-opus-5-6",
+  "fallback": "none",
+  "model_independent": false
+ },
+ "result": "passed",
+ "unresolved_blocker_major": 0,
+ "corrected_values_independently_reviewed": false,
+ "corrections": [
+  {
+   "key": "mentioned_unsaved",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it could not be checked\" could mean the unsaved work; now the folder.",
+   "before": "شامل نہیں ہیں، کیونکہ اس گفتگو میں ان فولڈروں کا صرف ذکر ہوا ہے یا کسی کمانڈ میں ان کا نام آیا ہے۔ یہ {source} پر ہی رہیں گے، اور ہر ایک میں غیر محفوظ شدہ کام ہے یا اسے جانچا نہیں جا سکا:",
+   "after": "شامل نہیں ہیں، کیونکہ اس گفتگو میں ان فولڈروں کا صرف ذکر ہوا ہے یا کسی کمانڈ میں ان کا نام آیا ہے۔ یہ {source} پر ہی رہیں گے، اور ہر ایک میں غیر محفوظ شدہ کام ہے یا وہ فولڈر جانچا نہیں جا سکا:"
+  },
+  {
+   "key": "withheld_unscannable",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Calque \"examined for secrets\"; names the file so the gender agrees.",
+   "before": "روکا گیا (رازوں کے لیے جانچا نہیں جا سکتا: بائنری یا 1 MB سے بڑی): {path}",
+   "after": "روکا گیا (رازوں کی جانچ نہیں ہو سکتی: بائنری یا 1 MB سے بڑی فائل): {path}"
+  },
+  {
+   "key": "reason.history_unscannable",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Same calque.",
+   "before": "اس کے غیر push شدہ commits میں ایسی فائلیں ہیں جنہیں رازوں کے لیے جانچا نہیں جا سکتا (بائنری یا بہت بڑی)؛ پہلے انہیں push کریں",
+   "after": "اس کے غیر push شدہ commits میں ایسی فائلیں ہیں جن میں رازوں کی جانچ نہیں ہو سکتی (بائنری یا بہت بڑی)؛ پہلے انہیں push کریں"
+  },
+  {
+   "key": "branches_stay",
+   "severity": "MINOR",
+   "kind": "term",
+   "why": "Same word for a remote as unsaved_counts.",
+   "before": "{repo}: ان لوکل برانچز میں ایسے commits ہیں جو کسی remote پر نہیں ہیں۔ یہ منتقل نہیں ہوتیں اور {source} پر ہی رہیں گی: {branches}",
+   "after": "{repo}: ان لوکل برانچز میں ایسے commits ہیں جو کسی ریموٹ پر نہیں ہیں۔ یہ منتقل نہیں ہوتیں اور {source} پر ہی رہیں گی: {branches}"
+  },
+  {
+   "key": "branches_more",
+   "severity": "MINOR",
+   "kind": "wording",
+   "why": "Ungrammatical when the count is 1; label form as in withheld_more.",
+   "before": "مزید {count} نہیں دکھائی گئیں؛ --json سب دکھاتا ہے",
+   "after": "نہ دکھائی گئی مزید برانچز: {count}؛ --json سب دکھاتا ہے"
+  },
+  {
+   "key": "cannot_send_how",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"without a folder\" could read as \"without any folder\"; now \"so that folder stays and the move goes without it\".",
+   "before": "پیش منظر دوبارہ چلائیں، یا کسی فولڈر کے بغیر منتقل کرنے اور اسے {source} پر چھوڑنے کے لیے --leave-folder PATH شامل کریں۔",
+   "after": "پیش منظر دوبارہ چلائیں، یا --leave-folder PATH شامل کریں تاکہ وہ فولڈر {source} پر ہی رہے اور منتقلی اس کے بغیر ہو۔"
+  },
+  {
+   "key": "yes_named",
+   "severity": "MINOR",
+   "kind": "meaning",
+   "why": "\"it prints\" attached to the wrong flag or to nothing; names --dry-run as the shipped yes_cwd_unknown does.",
+   "before": "--yes نے تصدیق نہیں کی: اس گفتگو کی کمانڈز {source} پر ایسے فولڈروں کا نام لیتی ہیں جن میں غیر محفوظ شدہ کام ہے یا جنہیں جانچا نہیں جا سکا، اور منتقلی انہیں وہیں چھوڑ دیتی ہے۔ کچھ بھی منتقل نہیں ہوا۔ انہیں --dry-run سے دیکھیں، پھر --confirm-working-set اور اس کے دکھائے گئے digest کے ساتھ، یا --without-working-set کے ساتھ دوبارہ چلائیں۔",
+   "after": "--yes نے تصدیق نہیں کی: اس گفتگو کی کمانڈز میں {source} کے ایسے فولڈروں کے نام ہیں جن میں غیر محفوظ شدہ کام ہے یا جنہیں جانچا نہیں جا سکا، اور منتقلی انہیں وہیں چھوڑ دیتی ہے۔ کچھ بھی منتقل نہیں ہوا۔ انہیں --dry-run سے دیکھیں، پھر --confirm-working-set اور --dry-run کے دکھائے ہوئے ڈائجسٹ کے ساتھ، یا --without-working-set کے ساتھ دوبارہ چلائیں۔"
+  }
+ ]
+}

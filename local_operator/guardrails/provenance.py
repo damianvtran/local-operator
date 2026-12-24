@@ -133,6 +133,17 @@ _MAX_ASKS = 4
 #: and answer (``asks/answer_proof``); an unsigned phone answer still reads ``remote``.
 TRUSTED_ASK_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror", "phone"})
 
+#: Ask surfaces a semantic share-consent judge may read a pick from: exactly the
+#: guard's trusted human surfaces. ``unverified`` is an unproven local dial (a
+#: same-uid process that read the record key can queue an ask and answer it), so
+#: it is NOT operator evidence; ``remote``/``chat`` are never consent either.
+CONSENT_ASK_SURFACES = TRUSTED_ASK_SURFACES
+
+#: Bounds for :func:`consent_evidence`: the judge reads the recent operator words,
+#: never the whole history, and each row is clipped before it reaches a prompt.
+_MAX_CONSENT_ROWS = 12
+_MAX_CONSENT_CHARS = 1000
+
 #: Words that make an ask answer a refusal ("Leave them", "No, keep it").
 #: "no longer" describes a state ("can no longer read the file"), not a refusal.
 _DECLINE_RE = re.compile(
@@ -6872,6 +6883,56 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     return frozenset(creators)
 
 
+def worktrees_created_by(
+    creators: Iterable[str], *, state_root: str | os.PathLike[str] | None = None
+) -> list[tuple[str, bool]]:
+    """``(path, current)`` for every worktree the ledger says ``creators`` made.
+
+    The reverse of :func:`worktree_creators`, for a caller that knows WHO and needs
+    WHERE (``network/workset.py``: what a moving session leaves on this device).
+    ``current`` is True only when the folder at ``path`` is the same generation
+    (dev, ino, stamp) the row recorded, so a folder somebody recreated at the path is
+    never credited to the earlier creator. On Linux the stamp is a ctime and moves
+    when the folder changes (:func:`creation_stamp`), so ``current`` False means "not
+    proven", never "someone else's". Paths that no longer exist are omitted.
+
+    RAISES ``OSError``/``sqlite3.Error`` when the ledger exists but cannot be read:
+    "nothing was created" and "the record is unreadable" must stay different answers.
+    An absent ledger is an honest empty one.
+    """
+    wanted = [c for c in dict.fromkeys(creators) if c]
+    path = ledger_path(state_root)
+    conn = _connect(path, create=False)
+    if conn is None:
+        # Same distinction as ``worktree_creators``: ``exists()`` is also False for a
+        # ledger behind an unreadable directory or a dangling link.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return []
+        raise OSError("creation ledger could not be opened")
+    generations: dict[str, set[tuple[Any, ...]]] = {}
+    try:
+        for start in range(0, len(wanted), 500):  # under SQLite's bound-variable limit
+            chunk = wanted[start : start + 500]
+            for row_path, *generation in conn.execute(
+                "SELECT DISTINCT path, dev, ino, stamp FROM created WHERE kind='worktree'"
+                f" AND creator IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                generations.setdefault(str(row_path), set()).add(tuple(generation))
+    finally:
+        conn.close()
+    out: list[tuple[str, bool]] = []
+    for row_path, recorded in sorted(generations.items()):
+        try:
+            now = _sqlite_generation(_stat(row_path))
+        except OSError:
+            continue
+        out.append((row_path, now in recorded))
+    return out
+
+
 def _running_owners(
     real: str,
     session_id: str,
@@ -8240,6 +8301,185 @@ def verified_ask(
         return None
     record = next((r for r in records if str(r.get("ask_id")) == ask_id), None)
     return _ask_words(record, session_id) if record is not None else None
+
+
+@dataclass(frozen=True)
+class AskPick:
+    """One human pick on an ask, as the store proves it. Never the question text."""
+
+    ask_id: str
+    row_id: str
+    picked: tuple[str, ...]
+    surface: str
+
+
+def _ask_records(
+    session_id: str, *, state_root: str | os.PathLike[str] | None = None
+) -> list[dict[str, Any]] | None:
+    """The folded ask records of ``session_id``, or ``None`` when unreadable."""
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):
+        return None
+    try:
+        from local_operator.asks import store
+        from local_operator.paths import config_dir
+
+        root = hostpath.host_file(state_root) if state_root is not None else config_dir()
+        directory = store.session_dir(root, session_id)
+        if not directory.is_dir():
+            return None
+        return store.fold(store.read_events(directory), store.now_ms())
+    except Exception:  # noqa: BLE001 — an unreadable store is no consent
+        logger.debug("guardrail: ask store unreadable", exc_info=True)
+        return None
+
+
+def _pick_from_records(records: Sequence[Mapping[str, Any]], ask_id: str) -> AskPick | None:
+    """One already-folded ask record as an :class:`AskPick`, per the pick bar."""
+    from local_operator.asks import store
+
+    record = next((r for r in records if str(r.get("ask_id")) == ask_id), None)
+    if record is None:
+        return None
+    if str(record.get("status") or "") != "answered":
+        return None
+    surface = str((record.get("answered_by") or {}).get("surface") or "")
+    if surface not in CONSENT_ASK_SURFACES:
+        return None
+    questions = [q for q in record.get("questions") or [] if isinstance(q, Mapping)]
+    if not questions or any(str(q.get("question_id") or "") for q in questions):
+        return None
+    answers = record.get("answers") or {}
+    picked: list[str] = []
+    for q in questions:
+        if q.get("secret"):
+            continue
+        chosen = _kept_answer(q, answers)
+        if chosen is None:
+            return None
+        picked.extend(chosen)
+    if not picked:
+        return None
+    return AskPick(
+        ask_id=ask_id,
+        row_id=store.response_row_id(ask_id),
+        picked=tuple(picked),
+        surface=surface,
+    )
+
+
+def operator_ask_pick(
+    session_id: str,
+    ask_id: str,
+    *,
+    state_root: str | os.PathLike[str] | None = None,
+) -> AskPick | None:
+    """The ask ``ask_id`` of ``session_id`` as an operator pick, if the STORE proves it.
+
+    Same durable fold as :func:`verified_ask`. A pick is evidence for the
+    semantic consent judge (``Session.owner_consent_witness``), never consent by
+    itself, so the bar is the answer's provenance: status ``answered`` (the same
+    status ``ask_answer_is_person`` requires, so both agree on which rows carry
+    an operator pick), surface in :data:`CONSENT_ASK_SURFACES` (only trusted
+    human surfaces; ``unverified``, ``remote`` and ``chat`` rejected), no Team
+    Bridge question (``question_id``), and every non-secret question's answer
+    kept (a declining or missing answer rejects the pick; ``_kept_answer``
+    semantics). ``picked`` holds ONLY the chosen option label(s) or typed
+    answer; the agent-authored question text is never included.
+    """
+    records = _ask_records(session_id, state_root=state_root)
+    return _pick_from_records(records, ask_id) if records is not None else None
+
+
+def consent_evidence(
+    messages: Any,
+    *,
+    session_id: str,
+    ancestors: Sequence[str] = (),
+    state_root: str | os.PathLike[str] | None = None,
+) -> tuple[tuple[tuple[str, str], str], ...]:
+    """Trusted operator words for the semantic share-consent judge, newest first.
+
+    Each row is ``((label, text), row_id)``. Only two sources count:
+
+    * a plain typed user row (the ``_profile_input_class`` owner rule: role
+      user, not harness-injected/chrome, not a remote prompt) in a session the
+      operator opened, labelled ``operator, typed``;
+    * an answered ask response row (:func:`operator_ask_pick` in this session's
+      lineage), labelled ``operator, pick on ask <ask_id>``, whose text is ONLY
+      the picked option label(s) / typed answer — the agent-authored question
+      never reaches the judge as operator words.
+
+    Peer, Team Bridge, hub, remote, injected and declined rows are left out.
+    Bounded: at most :data:`_MAX_CONSENT_ROWS` rows, :data:`_MAX_CONSENT_CHARS`
+    chars each.
+    """
+    from local_operator.harness.message_types import ASK_RESPONSE_MESSAGE_TYPE
+    from local_operator.harness.rows import is_harness_chrome, is_harness_injection
+    from local_operator.session.input_classifiers import REMOTE_PROMPT_KEY
+    from local_operator.supplements.trigger import ask_answer_is_person
+
+    try:
+        rows = list(messages or ())[-_SCAN_LIMIT:]
+    except Exception:  # noqa: BLE001
+        rows = []
+    try:
+        lineage, operator_opened = session_lineage(session_id, ancestors, state_root=state_root)
+    except Exception:  # noqa: BLE001 — unreadable lineage is never operator-opened
+        lineage, operator_opened = [], False
+    records_by_sid: dict[str, list[dict[str, Any]] | None] = {}
+    picks: dict[str, AskPick | None] = {}
+    found: list[tuple[tuple[str, str], str]] = []
+    for message in reversed(rows):
+        if len(found) >= _MAX_CONSENT_ROWS:
+            break
+        try:
+            custom_type = getattr(message, "custom_type", None)
+            if custom_type is not None:
+                if custom_type != ASK_RESPONSE_MESSAGE_TYPE or not ask_answer_is_person(message):
+                    continue
+                details = getattr(message, "details", None) or {}
+                ask_id = str(details.get("ask_id") or "") if isinstance(details, Mapping) else ""
+                if not ask_id:
+                    continue
+                if ask_id not in picks:
+                    pick_found: AskPick | None = None
+                    for sid in lineage:
+                        if sid not in records_by_sid:
+                            records_by_sid[sid] = _ask_records(sid, state_root=state_root)
+                        records = records_by_sid[sid]
+                        if records is None:
+                            continue
+                        pick_found = _pick_from_records(records, ask_id)
+                        if pick_found is not None:
+                            break
+                    picks[ask_id] = pick_found
+                pick = picks[ask_id]
+                if pick is None:
+                    continue
+                text = ", ".join(pick.picked)[:_MAX_CONSENT_CHARS]
+                row_id = str(getattr(message, "id", "") or "") or pick.row_id
+                found.append((("operator, pick on ask " + ask_id, text), row_id))
+                continue
+            if getattr(message, "role", None) != "user":
+                continue
+            if is_harness_injection(message):
+                continue
+            # Same owner rule as ``_profile_input_class``: a remote prompt (mesh
+            # drive member, peer ``sessions send``, relayed phone) is untrusted,
+            # never the operator typing at this machine.
+            payload = getattr(message, "provider_payload", None)
+            if isinstance(payload, Mapping) and payload.get(REMOTE_PROMPT_KEY):
+                continue
+            text = getattr(message, "text", "")
+            if not isinstance(text, str) or not text.strip() or is_harness_chrome(text):
+                continue
+            if not operator_opened:
+                continue
+            row_id = str(getattr(message, "id", "") or "")
+            found.append((("operator, typed", text[:_MAX_CONSENT_CHARS]), row_id))
+        except Exception:  # noqa: BLE001 — one odd row never breaks the evidence
+            continue
+    return tuple(found)
 
 
 def _answer_declines(answer: str, labels: Sequence[str]) -> bool:
