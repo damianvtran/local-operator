@@ -91,6 +91,19 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "a peer reason CODE kept only if workset_text's closed table knows it",
     ),
+    # The stopped-transfer notice (review round 1 of #5714). ``_path_reasons`` copies a
+    # folder's reason CODE into the ``cannot_send`` notice's rows; the sentence is
+    # ``workset_text.summary_lines`` (``worktree_left`` with ``reason_text``) at render
+    # time. ``_broken_promise_message`` is the relay's English fallback refusal sentence
+    # for the same stop; the notice beside it is what every keyed surface renders.
+    ("local_operator/network/workset_move.py", "_path_reasons", "reason"): (
+        1,
+        "a reason CODE copied into the cannot_send notice's rows, rendered by workset_text",
+    ),
+    ("local_operator/network/workset_move.py", "_broken_promise_message", "reason"): (
+        1,
+        "the relay's English fallback for the broken-promise refusal; the notice is glossed",
+    ),
     # These f-strings use this device's HeavyClass.reason command label
     # (long-lived-command and acquired notices) and memory_budget.reason
     # (why the local cap is off). Neither value comes from a mesh peer.
