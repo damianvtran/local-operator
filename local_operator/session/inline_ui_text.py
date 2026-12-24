@@ -613,14 +613,22 @@ def _validate_widget(value: object) -> _Widget | None:
     if kind not in _GRID_TYPES:
         return None
     columns, rows = value.get("columns"), value.get("rows")
+    # Models often orient comparisons as metric rows with an empty top-left
+    # corner header. Accept a blank corner cell on tables/spreadsheets only and
+    # normalize it to "#" so client label checks and headers stay non-empty;
+    # every real column name must still be a nonblank label.
+    corner_ok = kind in ("table", "spreadsheet")
     if (
         not isinstance(columns, list)
         or not 0 < len(columns) <= _MAX_COLUMNS
-        or not all(map(_label, columns))
+        or not all(map(_label, columns[1:]))
         or not isinstance(rows, list)
         or len(rows) > _MAX_ROWS
+        or not (_text(columns[0]) if corner_ok else _label(columns[0]))
     ):
         return None
+    if corner_ok and not columns[0].strip():
+        columns = ["#", *columns[1:]]
     exact_rows = []
     for row in rows:
         if not isinstance(row, list) or len(row) != len(columns):
@@ -655,7 +663,13 @@ def _validate_widget(value: object) -> _Widget | None:
             "unit",
             *highlight_fields,
         )
-    return _widget({**value, "rows": exact_rows}, columns, exact_rows, "columns", "rows")
+    return _widget(
+        {**value, "columns": columns, "rows": exact_rows},
+        columns,
+        exact_rows,
+        "columns",
+        "rows",
+    )
 
 
 def _widget(

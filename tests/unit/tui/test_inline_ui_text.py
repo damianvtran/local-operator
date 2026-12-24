@@ -117,6 +117,9 @@ def test_wide_layout_and_percent_keep_exact_data_at_60_columns() -> None:
         _widget("pie", data=[["no share", 0]]),
         _widget("histogram", data=[["negative count", -1]]),
         _widget("table", columns=["A", "B"], rows=[[1]]),
+        _widget("table", columns=["Plan", ""], rows=[["Hobby", 0]]),
+        _widget("table", columns=["Plan", "  "], rows=[["Hobby", 0]]),
+        _widget("heatmap", columns=[""], rowLabels=["B"], rows=[[1]]),
         _widget("heatmap", columns=["A"], rowLabels=["B"], rows=[["text"]]),
         _widget(
             "series", mode="percent", labels=["A"], series=[{"label": "No share", "values": [0]}]
@@ -131,6 +134,21 @@ def test_wide_layout_and_percent_keep_exact_data_at_60_columns() -> None:
 def test_invalid_fences_are_hidden_with_prose_retained(fence) -> None:
     visible = terminal_inline_ui(f"Before.\n{fence}\nAfter.", streaming=False)
     assert visible == "Before.\n\nAfter."
+
+
+@pytest.mark.parametrize("kind", ["table", "spreadsheet"])
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_grid_table_normalizes_blank_corner_header(kind: str, blank: str) -> None:
+    fence = _widget(kind, columns=[blank, "Price"], rows=[["Hobby", "$0"]])
+    projected = project_inline_ui(
+        fence, streaming=False, source_version=1, capabilities=frozenset({INLINE_UI_V1})
+    )
+    assert "inline_ui" in projected
+    widgets = projected["inline_ui"]["widgets"]
+    assert len(widgets) == 1
+    assert widgets[0]["payload"]["columns"] == ["#", "Price"]
+    visible = terminal_inline_ui(fence, streaming=False)
+    assert "#" in visible and "Price" in visible and "Hobby" in visible
 
 
 def _provider_payload(
