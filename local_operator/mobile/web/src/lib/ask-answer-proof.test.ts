@@ -1,7 +1,7 @@
 /**
  * Signed ask answers, pinned against the runtime's own bytes.
  *
- * The golden vectors in `src/fixtures/ask-answer-proof.vectors.json` are the
+ * The golden vectors in `src/lib/ask-answer-proof.parity.json` are the
  * runtime's `tests/fixtures/ask_answer_proof_vectors.json` (from the runtime
  * PR that adds signed ask answers — `asks/answer_proof.py` +
  * `operator/verify.py`). They are produced by the Python side, so a drift in a
@@ -19,7 +19,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../api";
-import vectorsFixture from "../fixtures/ask-answer-proof.vectors.json";
 import {
 	ASK_CHALLENGE_ATTEMPTS,
 	ASK_CHALLENGE_RETRY_MS,
@@ -73,13 +72,13 @@ interface Fixture {
 	vectors: Vector[];
 }
 
-const fixture = vectorsFixture as unknown as Fixture;
+const HERE = dirname(fileURLToPath(import.meta.url));
+const fixture = JSON.parse(
+	readFileSync(join(HERE, "ask-answer-proof.parity.json"), "utf-8"),
+) as Fixture;
 
 it("matches the runtime's shared fixture when that file is in the tree", () => {
-	const shared = join(
-		dirname(fileURLToPath(import.meta.url)),
-		"../../../../../tests/fixtures/ask_answer_proof_vectors.json",
-	);
+	const shared = join(HERE, "../../../../../tests/fixtures/ask_answer_proof_vectors.json");
 	if (!existsSync(shared)) return; // the runtime PR that adds it has not merged yet
 	expect(JSON.parse(readFileSync(shared, "utf-8"))).toEqual(fixture);
 });
