@@ -9,7 +9,7 @@ connector cold-cache fallback, batch screening, and outbound tool capture:
   frozen at 2,048 B for legacy single slots vs ``VERSIONED_SCREENING_CAP_BYTES``
   at 4,096 B strictly for multi-version offer lists; negotiation ordering
   (``[v10, v9, v7, v6]`` -> ``v10``, fallback on tamper);
-  ``SCREENING_ENGINE_VERSION == "bridge-screen-engine-4"``; and
+  ``SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"``; and
   ``conversation_admit`` pin grants for v10 text, images, and files.
 * ``screening.py``: non-digest ``Envelope`` fields keep ``envelope_digest``
   byte-identical and keep ``_private_context_text`` off dataclass fields /
@@ -85,6 +85,7 @@ from local_operator.team_bridge.client import (
     SCREENING_VERSION_V8,
     SCREENING_VERSION_V9,
     SCREENING_VERSION_V10,
+    SCREENING_VERSION_V11,
     TEXT_CAP_BYTES,
     VERSIONED_SCREENING_CAP_BYTES,
     TeamBridgeClient,
@@ -291,8 +292,8 @@ def test_v10_templates_match_frozen_eval_bytes_pins_and_registries() -> None:
     ]
     assert TEXT_CAP_BYTES == 2048
     assert VERSIONED_SCREENING_CAP_BYTES == 4096
-    assert SCREENING_ENGINE_VERSION == "bridge-screen-engine-4"
-    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-4"
+    assert SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"
+    assert screening.SCREENING_ENGINE_VERSION == "bridge-screen-engine-5"
 
     for version, text, sha, pin, usable, size, expected_sha, eval_path in expected:
         raw = text.encode("utf-8")
@@ -311,6 +312,7 @@ def test_v10_templates_match_frozen_eval_bytes_pins_and_registries() -> None:
         assert not tb_client._screening_is_trusted(version, text)
 
     assert SCREENING_ADDRESSED_VERSIONS == (
+        SCREENING_VERSION_V11,
         SCREENING_VERSION_V10,
         SCREENING_VERSION_V9,
         SCREENING_VERSION_V8,
