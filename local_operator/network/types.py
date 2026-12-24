@@ -1842,15 +1842,16 @@ class MemberRecord:
         (a string, a list, a bool, NaN/inf) got there by some route that bypassed
         ``from_json``'s normalisation, and a pool row whose stop cannot be read is not a
         live grant — fail closed (expired) rather than raise out of ``active`` into the
-        heartbeat sweep. ``None`` is the ABSENT stop (every device row), not a malformed
-        one; ``from_json`` normalises a malformed pool stop to ``0.0`` so the stored
-        value itself is JSON-valid and already past.
+        heartbeat sweep. ``None`` (the absent stop of every device row) fails closed
+        too: a pool admission always stores the saved invite's stop, so a pool row
+        without one is not a grant; ``from_json`` normalises a malformed pool stop to
+        ``0.0`` so the stored value itself is JSON-valid and already past.
         """
         if self.kind != "pool":
             return False
         value = self.expires_at
         if value is None:
-            return False
+            return True
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return True
         if isinstance(value, float) and not math.isfinite(value):
@@ -1883,8 +1884,8 @@ class MemberRecord:
         # the audit flush) for every network on the relay. A POOL row fails closed to
         # ``0.0`` (already past, and JSON-valid where ``-inf`` is not); a DEVICE row's
         # expiry is meaningless and becomes ``None`` so a stray field cannot brick it.
-        # ``None`` itself is the absent stop and is kept: a device row's normal state,
-        # and the field every pre-expiry pool row was written without.
+        # ``None`` itself is kept as-is: a device row's normal state, while a pool row
+        # without a stop reads expired (``is_expired`` fails closed).
         expiry = fields.get("expires_at")
         if expiry is not None and (
             isinstance(expiry, bool)

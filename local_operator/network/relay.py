@@ -3540,32 +3540,63 @@ def _without_receiver_local(capabilities: Sequence[str]) -> list[str]:
 
 
 def _held_member_for_frame_row(record: NetworkRecord, row: MemberRecord) -> MemberRecord | None:
-    """The row THIS record already holds for the device a rotation-frame row names.
+    """The row this record already holds for the device a rotation-frame row names.
 
-    EXACT ID FIRST, THEN A PREDECESSOR THE ROW CLAIMS. A frame row naming one of this
-    record's held ids in its ``previous_ids`` IS that held device after a key
-    rotation, and the stop/kind it was admitted with were decided HERE, so it must be
-    answered by the same rule as an exact-id match (code review round 5 M1 = security
-    review N1: a pool member's own epoch frame renamed itself to a fresh id with
-    ``previous_ids=[<pool id>]``, ``kind: device``, ``expires_at: null``; nothing
-    matched it, so the never-held row was taken as the frame carried it and the hard
-    stop was gone).
-
-    NOT ``record.member()``: that resolves both directions and answers the FIRST row
-    in table order, so a record holding a retired id beside its successor would
-    return whichever sits first. Here the exact row must always win, and only the
-    frame row's own claimed predecessors are consulted.
+    EXACT ID FIRST, THEN A CLAIMED PREDECESSOR ONLY WITH THE VERIFIED ROTATION
+    STATEMENT that proves the hop: a raw ``previous_ids`` claim is the frame row's own
+    unproven word, and matching it let a pool member claim any held id (the owner's
+    included) and copy that row's standing, kind and stop onto a fresh row.
     """
     for member in record.members:
         if member.device_id == row.device_id:
             return member
     # A peer's JSON can carry anything in the field (a string, null): only a real
     # sequence is a claim list, and a non-sequence must not raise here.
-    claimed = row.previous_ids if isinstance(row.previous_ids, (list, tuple)) else ()
+    if not isinstance(row.previous_ids, (list, tuple)) or not row.previous_ids:
+        return None
+    # THE SAME VERIFIER the member-table path uses (``adopt_members``): the statement
+    # must verify against the key this record holds for the predecessor. ``retired``
+    # is built hop by hop from the row's own proof, so retired[0] is the direct
+    # predecessor the row names.
+    proven, retired = _rotation_retirements(record, row, survivor=row)
+    if proven and retired:
+        return retired[0]
+    # An EXPIRY-RETIRED row is inactive, so that walk stops on it; a statement that
+    # verifies against it still names the grant this device admitted, and
+    # ``_keep_local_authority`` keeps the successor retired rather than resurrected.
     for member in record.members:
-        if member.device_id in claimed:
+        if (
+            member.device_id in row.previous_ids
+            and _expiry_retired(member)
+            and _statement_covers(record, row.rotation_proof, predecessor=member, successor=row)
+        ):
             return member
     return None
+
+
+def _refuse_unheld_frame_rows(
+    record: NetworkRecord, rows: list[MemberRecord], *, sender: MemberRecord
+) -> None:
+    """Drop frame rows this device never held and the frame's sender may not assert.
+
+    A held row (exact id, or a verified rotation hop) stays. A row this device never
+    held is an INTRODUCTION, and only an active admin may introduce a device — the
+    standing rule ``adopt_members`` already applies, read off the AUTHENTICATED
+    SENDER and never the row's own declaration.
+    """
+    # A POOL MEMBER holds ``list`` and reaches this table through ``net_panic``: its
+    # own frame could drop its pool row and install a fresh active device row, or one
+    # claiming a held id with no proof. Neither may land (review round 6 BLOCKER).
+    sender_admin = sender.kind != "pool" and "admin" in sender.capabilities
+    kept: list[MemberRecord] = []
+    for row in rows:
+        if _held_member_for_frame_row(record, row) is not None:
+            kept.append(row)
+        elif sender_admin and _rotation_retirements(record, row, survivor=row)[0]:
+            # Claims nothing this record knows: an ordinary row for a member admitted
+            # elsewhere, which an admin's frame is allowed to carry.
+            kept.append(row)
+    rows[:] = kept
 
 
 def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> None:
@@ -3844,6 +3875,7 @@ def apply_epoch(
         # THE INSTALL IS SANITISED HERE TOO: this branch does not call
         # ``_keep_local_authority``, and the table it stores is still a peer's — a
         # label planted in it would outlive the frame that carried it.
+        _refuse_unheld_frame_rows(record, rows, sender=sender)
         _sanitise_frame_names(rows, source="a rotation frame that removed this device")
         record.members = rows
         record.epoch = incoming_epoch
@@ -3864,6 +3896,7 @@ def apply_epoch(
     # silently undid a `member grant` made here, because the rotator's copy of that
     # row still carried the admission-time set. After the digest check on purpose:
     # the digest proves the frame is the rotator's table as sent.
+    _refuse_unheld_frame_rows(record, rows, sender=sender)
     _keep_local_authority(record, rows)
     record.members = rows
     record.epoch = incoming_epoch
@@ -6980,14 +7013,17 @@ def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
     return listener
 
 
-def _cut_expired_member_links(links: Sequence[Any], network_id: str, device_id: str) -> None:
+def _cut_expired_member_links(
+    links: Sequence[Any], network_id: str, device_id: str, alias_ids: Sequence[str] = ()
+) -> None:
     """Tell a retired pool member why, then close its live links in one network.
 
     THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was authorised
     at handshake time, so the same shape ``_rehandshake_network`` uses applies here —
     ``net_bye`` with the reason, then close with it. Only THAT network's links to
     THAT device: the same device may hold a link in another network, and another
-    device's link here is not its own.
+    device's link here is not its own. ``alias_ids`` are the row's ``previous_ids``:
+    a link authenticated under an id the member rotated away from is still its own.
 
     RUNS ON ITS OWN DAEMON THREAD (``RelayServer._expire_pool_members``): both calls
     block on the peer's socket — ``send`` up to ``op_wait_s`` on a full queue,
@@ -7002,7 +7038,9 @@ def _cut_expired_member_links(links: Sequence[Any], network_id: str, device_id: 
     must not skip the other links or reach ``threading.excepthook``.
     """
     for link in links:
-        if link.network_id != network_id or link.device_id != device_id:
+        if link.network_id != network_id:
+            continue
+        if link.device_id != device_id and link.device_id not in alias_ids:
             continue
         try:
             link.send({"op": "net_bye", "reason": "member_expired"})
@@ -8949,6 +8987,14 @@ class RelayServer:
                         store.save(fresh, self.root)
                         actor = fresh.self_device_id
                         epoch = fresh.epoch
+                        # A link authenticated at an id this member rotated away from
+                        # is still its own: the teardown must cut those too.
+                        previous = row.previous_ids
+                        aliases = (
+                            [str(text) for text in previous if text]
+                            if isinstance(previous, (list, tuple))
+                            else []
+                        )
                 except Exception:  # noqa: BLE001 — one record's failure is skipped, not fatal
                     # A record that vanished, is unreadable, or could not be written:
                     # skipped, never fatal here — the next heartbeat tries again.
@@ -8975,7 +9021,7 @@ class RelayServer:
                         snapshot = list(self.links.values())
                     threading.Thread(
                         target=_cut_expired_member_links,
-                        args=(snapshot, record.network_id, device_id),
+                        args=(snapshot, record.network_id, device_id, aliases),
                         name="mesh-pool-expiry-cut",
                         daemon=True,
                     ).start()
