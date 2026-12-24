@@ -166,6 +166,7 @@ What not to copy: the volume (a dozen modules, bespoke storage formats, custom s
 8. **Every stage has a clock.** Nothing waits indefinitely on another process.
 9. **Decisions come from models, not keyword lists.** Classification, routing, vetting and judging are done by the fast tier (a forked call on the cached stable prefix) or by the large tier. No regex, wordlist, locale-specific window title or app-name allowlist decides behaviour: OS configurations, languages and phrasings are unbounded.
 10. **Provider-agnostic and failover-first.** Every model call in both loops resolves through the user's provider, their chosen model and their failover cascade — including cross-provider failover when quota or auth runs out. Model tiers are derived from provider model metadata, not from a release-time table.
+11. **The user's pointer is context.** The agent always knows where the user's cursor is, what is under it, and where it has been in the last few seconds — so "this", "that one" and "I'm circling it" resolve to the thing the user is pointing at.
 
 ### 4.2 Components
 
@@ -260,9 +261,9 @@ Removed: hard-coded credential-app prefix lists; English title keyword matching 
 
 One deferred `computer` tool, always present:
 
-- `status` — host, permissions, displays, leases, listening.
+- `status` — host, permissions, displays, leases, listening, `user_pointer` (position in display points, display id, element under the pointer).
 - `apps` — `list | focus | launch | move | resize | minimize | zoom | close`; list includes installed apps (optional).
-- `observe` — `ax | ax_diff | window_screenshot | screenshot | ocr | stream_frames`; params `app_id`, `window_id` (optional), `max_depth`, `max_nodes`, `include_ocr`, `format/scale/max_edge`, `display_id`, `crop`. AX results are visible-first, bounded, and carry `truncated` + an expand cursor.
+- `observe` — `ax | ax_diff | window_screenshot | screenshot | ocr | stream_frames`; params `app_id`, `window_id` (optional), `max_depth`, `max_nodes`, `include_ocr`, `format/scale/max_edge`, `display_id`, `crop`, `pointer_history_s`. AX results are visible-first, bounded, and carry `truncated` + an expand cursor.
 - `act` — one action; **target optional**; coordinates in display space or frame space; `ax_action` by ref; `type`/`key` need no observation; actions: `click, double_click, triple_click, hover, mouse_down, mouse_up, drag, scroll, type, key, paste_text, ax_action (press/set_value/focus/show_menu/raise), wait, wait_until, scroll_into_view, clipboard_get/set`.
 - `batch` — ordered actions on one target (or with explicit targets), one policy check and one approval decision for the batch as a whole; stops at the first failure with a truthful partial receipt.
 - `lease` — `acquire | release | update` (`mode: desktop | app`), owner inherited.
@@ -343,6 +344,17 @@ A local, scriptable harness that proves the vision end to end and guards regress
 - **Scenarios (deterministic fixtures first):** open app + type; cross-app (two apps, cross-app lease); locate-and-click (AX and screenshot/OCR paths); screen question answered by the reflex loop; a multi-step task handed to the background session; voice-turn playback through the real pipeline; lease contention (two sessions in parallel app leases, desktop preemption); human-interference (simulated physical input pauses and resumes); edge cases (sheet window, covered window, hung app, missing permission); provider failover (simulate 429/quota on the primary and assert the other provider serves both loops).
 - **Metrics:** hotkey→mic, speech-end→transcript, transcript→first feedback, AX observe latency, action latency, task success, total model calls and cost per tier.
 - **Tiers:** a fast smoke set in CI (fake companion / recorded fixtures) and the real-machine suite run for release QA; results stored as receipts so a change is judged on numbers, not claims.
+- **Pointer scenarios:** current pointer + element under it resolve correctly on a known control; a scripted circling motion over one of two similar controls followed by "switch this one" resolves to the circled control; trail ring buffer unit tests (10 s window, hard point cap, down-sampling, synthetic agent points excluded, cleared on stop/hide).
+
+### 4.14 User pointer: current position and a bounded passive trail
+
+The user points at things with the mouse while talking ("switch this and switch this", "I'm circling the one I mean"). Computer use must see that.
+
+- **Current pointer.** Every `status` / `observe` result and the reflex loop's context snapshot carries `user_pointer`: screen position in display points, display id, and the element under the pointer (owning app/window, AX role/name/ref via hit-test at that point). Captured at snapshot time, never inferred.
+- **Passive trail (ring buffer).** The companion records the user's physical pointer from the existing passive input tap: samples `(x, y, t)` plus click markers and dwell anchors. A fixed-capacity ring buffer holds the **last 10 s** by default (configurable 5–30 s), bounded by both time and a hard point cap (e.g. 600 points). Sampling is event-driven and down-sampled (append a point only when it moved ≥ 2 pt or ≥ 40 ms elapsed), so idle cost is zero and memory is tens of KB. It runs only while Computer is active (pill open / listening / a computer session holds a lease or the reflex loop is engaged), lives in memory only, is never persisted, and is cleared on stop/hide. Synthetic agent events are excluded (the input engine already tags them).
+- **Trail in the loop context.** The reflex snapshot includes the recent window of the trail since the last utterance (clipped to the buffer): bounding box, ordered waypoints, dwell anchors, click points — and, when the window is non-trivial, a screenshot cropped to the trail's bounding box (existing capture path) so the model sees what the gesture encircled. The model interprets the shape (loop, line, dwell, click); no gesture heuristics or keyword lists.
+- **On demand.** `observe` accepts `pointer_history_s` (≤ the buffer span) and returns the trail plus the bounding-box crop for the background session after a handoff.
+- Multi-display: positions are display-scoped display points, consistent with action coordinates.
 
 ---
 
@@ -355,6 +367,7 @@ A local, scriptable harness that proves the vision end to end and guards regress
 4. Native: voice hotkey opens local capture immediately (host claim no longer on the critical path).
 5. Python: `computer` tool always advertised + auto-start companion; `act` without `observation_id` / with display coords; remove reflex allowlists and `parse_app_request`; default `cursor_scope="desktop"` with seamless lease switching; single policy check; remove `_ambient_speech`; add clipboard, `scroll_into_view`, `wait_for`.
 6. Voice: bounded `verifying` (and every stage), client `flush`, streaming TTS on the HUD path, remove the wordlist and strict voiceprint gate.
+7. Pointer context: `user_pointer` (position, display, element under pointer) in `status`/`observe`/reflex snapshot; bounded 10 s passive pointer-trail ring buffer (event-driven down-sampled, hard point cap, memory-only, cleared on stop); `pointer_history_s` on `observe`; end-to-end deictic-pointer benchmark scenario.
 
 **Acceptance:** a fresh session with only the shortcut enabled completes, on a real machine: "open TextEdit and type hello" (voice and text), "what's on my screen?" (reflex answer), "in Slack, reply to Bob 'on my way'" (cross-app), and a Finder AX observe in < 500 ms; a voice turn always gives a visible outcome within 1.5 s (answer, action, handoff, or retry) — never a spinner.
 
