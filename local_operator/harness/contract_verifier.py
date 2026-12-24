@@ -120,6 +120,101 @@ UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S = 60.0
 #: single cold unified verifier instead of appending a warm fork.
 WARM_VERIFIER_CONTEXT_SATURATION_FRAC = 0.85
 
+#: Gen 25 Compact Cold Adversarial Verifier budgets & defaults.
+COLD_VERIFIER_MAX_REQUESTS = 5
+COLD_VERIFIER_WALL_TIMEOUT_S = 150.0
+COLD_DELTA_RECHECK_MAX_REQUESTS = 3
+COLD_DELTA_RECHECK_WALL_TIMEOUT_S = 60.0
+COLD_VERIFIER_SUMMARY_MAX_CHARS = 1_000
+COLD_VERIFIER_TARGET_EFFORT = "medium"
+
+#: Regex patterns for the server-side Visual Proportionality Gate. Downgrades
+#: microscopic pixel/RGB/codec/re-encoding noise claims to ``ambiguous_boundary``
+#: unless a human-visible semantic or layout defect is also present.
+_COSMETIC_PIXEL_DIFF_RE = re.compile(
+    r"\b(?:mean\s+rgb|rgb\s+diff|pixel\s+diff|psnr|ssim|mae|rmse|l1\s+diff|"
+    r"sub-?pixel|re-?encod|codec\s+diff|compression\s+artifact|anti-?alias)\b|/\s*255\b",
+    re.IGNORECASE,
+)
+_VISIBLE_VISUAL_DEFECT_RE = re.compile(
+    r"\b(?:overlap|clip(?:ped|ping)?|cut\s*off|truncat|missing|absent|blank|empty|"
+    r"wrong|incorrect|mismatch|unreadable|illegible|misalign|offset|shifted|seam|"
+    r"halo|distort|stretch|squish|invert|swap(?:ped)?|corrupt|broken|duplicate|"
+    r"rotat|flip(?:ped)?|unedited|placeholder)\b",
+    re.IGNORECASE,
+)
+_SMALL_NUMERIC_PIXEL_DIFF_RE = re.compile(
+    r"\b(?P<rgb>\d+(?:\.\d+)?)\s*/\s*255\b|"
+    r"\b(?P<pct>\d+(?:\.\d+)?)\s*%\s*(?:pixel|rgb|diff|mismatch|difference|color)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_cosmetic_pixel_noise_defect(
+    *,
+    target: str,
+    issue: str,
+    expected: str = "",
+) -> bool:
+    """Return True when a visual defect describes only microscopic pixel/codec noise.
+
+    Never returns True when the text also describes a human-visible semantic or
+    layout defect (overlap, clipping, missing/wrong elements, blank page, seam,
+    broken aspect ratio, misalignment, or unedited artifact).
+    """
+    combined = f"{target} {issue} {expected}"
+    if _VISIBLE_VISUAL_DEFECT_RE.search(combined) is not None:
+        return False
+    if _COSMETIC_PIXEL_DIFF_RE.search(combined) is not None:
+        return True
+    for match in _SMALL_NUMERIC_PIXEL_DIFF_RE.finditer(combined):
+        rgb_raw = match.group("rgb")
+        if rgb_raw is not None:
+            try:
+                if float(rgb_raw) < 5.0:
+                    return True
+            except ValueError:
+                pass
+        pct_raw = match.group("pct")
+        if pct_raw is not None:
+            try:
+                if float(pct_raw) < 2.0:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _preflight_failure_addressed(
+    failure_text: str,
+    captured_out_lower: str,
+    verdict_text_lower: str,
+) -> bool:
+    """Return True when the verifier inspected and explicitly addressed a preflight failure."""
+    if not captured_out_lower.strip():
+        return False
+    code_match = re.match(r"([A-Z][A-Z0-9_]{3,})", failure_text.strip())
+    code_tok = code_match.group(1).lower() if code_match else ""
+    file_match = re.search(r"\(([^():\s]+(?:\.[A-Za-z0-9]{1,8}))", failure_text)
+    file_tok = Path(file_match.group(1)).name.lower() if file_match else ""
+    inspected = bool(
+        (code_tok and code_tok in captured_out_lower)
+        or (file_tok and file_tok in captured_out_lower)
+    )
+    if not inspected:
+        return False
+    disproved = bool(
+        re.search(
+            r"\b(?:disprov|false\s+positive|valid\b|verified\s+ok|"
+            r"re-?verified|resolved|non-?issue)\b",
+            verdict_text_lower,
+        )
+        or (file_tok and file_tok in verdict_text_lower)
+        or (code_tok and code_tok in verdict_text_lower)
+    )
+    return disproved
+
+
 #: Per-wire-family gate controlling whether the warm-prefix verifier may step
 #: ``effort_override`` down to ``"medium"`` on non-visual checks. Initialized
 #: conservatively to ``False`` (``effort_override=None``, inheriting parent's
@@ -555,6 +650,8 @@ class H1Verdict:
     tool_trace: tuple[str, ...] = ()
     initial_pass_checks: tuple[str, ...] = ()
     reported_defect_checks: tuple[str, ...] = ()
+    job_id: str | None = None
+    transcript_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -573,6 +670,8 @@ class H2Verdict:
     summary: str = ""
     defect_checks: tuple[str, ...] = ()
     tool_trace: tuple[str, ...] = ()
+    job_id: str | None = None
+    transcript_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2009,17 +2108,28 @@ def _h2_profile() -> Any:
     )
 
 
-def _resolve_matched_child_model_spec(parent_session: Any) -> ModelSpec | None:
-    """Resolve child ``ModelSpec`` with matched parent effort (``effort_override=None``).
+def _resolve_verifier_child_model_spec(
+    parent_session: Any,
+    *,
+    target_effort: str | None = COLD_VERIFIER_TARGET_EFFORT,
+) -> ModelSpec | None:
+    """Resolve child ``ModelSpec`` with optional verifier effort tier (default ``"medium"``).
 
-    Propagates ``supports_images_stated=True`` when the parent's live route has
-    already accepted images (matching ``Session.verify_completion``), while
-    keeping ``provider``, ``model_id``, and ``reasoning_effort`` untouched so
-    ``wire_meter.py`` parity checks pass 100%.
+    Never modifies the parent session's model or effort. Propagates
+    ``supports_images_stated=True`` under the exact live-route condition of
+    :func:`_resolve_matched_child_model_spec` and applies ``target_effort``
+    only when supported by ``parent_model.reasoning_efforts``.
     """
     parent_model = getattr(parent_session, "_model", None)
     if not isinstance(parent_model, ModelSpec):
         return None
+    updates: dict[str, Any] = {}
+    if (
+        target_effort
+        and target_effort in (parent_model.reasoning_efforts or ())
+        and parent_model.reasoning_effort != target_effort
+    ):
+        updates["reasoning_effort"] = target_effort
     primary_route = (parent_model.provider, parent_model.model_id)
     if (
         getattr(parent_session, "_active_fallback", None) is None
@@ -2028,8 +2138,21 @@ def _resolve_matched_child_model_spec(parent_session: Any) -> ModelSpec | None:
         and parent_model.supports_images
         and not parent_model.supports_images_stated
     ):
-        return parent_model.model_copy(update={"supports_images_stated": True})
+        updates["supports_images_stated"] = True
+    if updates:
+        return parent_model.model_copy(update=updates)
     return None
+
+
+def _resolve_matched_child_model_spec(parent_session: Any) -> ModelSpec | None:
+    """Resolve child ``ModelSpec`` with matched parent effort (``effort_override=None``).
+
+    Propagates ``supports_images_stated=True`` when the parent's live route has
+    already accepted images (matching ``Session.verify_completion``), while
+    keeping ``provider``, ``model_id``, and ``reasoning_effort`` untouched so
+    ``wire_meter.py`` parity checks pass 100%.
+    """
+    return _resolve_verifier_child_model_spec(parent_session, target_effort=None)
 
 
 # ---------------------------------------------------------------------------
@@ -2089,6 +2212,9 @@ async def _run_single_verifier_child(
     submit_verdict_tool: AgentTool,
     on_parallel_flag: Callable[[bool], None],
     max_tool_trace: int = H1_MAX_TOOL_TRACE,
+    initial_images: Sequence[ImageContent] = (),
+    target_effort: str | None = None,
+    ro_eval_output_limit_chars: int = H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
 ) -> dict[str, Any]:
     """Launch, observe, bound, and cleanly tear down one read-only verifier child."""
     from local_operator import memory_guard
@@ -2223,7 +2349,7 @@ async def _run_single_verifier_child(
                 err_line = tb_lines[-1] if tb_lines else non_empty[tb_idx]
             else:
                 err_line = first_line
-            err_head = scrub_secrets(err_line, secrets)[:100]
+            err_head = scrub_secrets(err_line, secrets)[:150]
             tag = "err_with_imgs" if (cell_raised and not is_error) else "err"
             trace_list.append(f"{tool_name}:{tag}:{total_chars}c:{err_head}")
         else:
@@ -2237,6 +2363,8 @@ async def _run_single_verifier_child(
         if isinstance(sandbox, str) and sandbox:
             state["sandbox_mode"] = sandbox
         cell_raised = bool(details.get("cell_raised"))
+        if result.is_error or cell_raised:
+            holder["any_inspection_error"] = True
         texts: list[str] = []
         img_count = 0
         for block in result.content:
@@ -2247,6 +2375,8 @@ async def _run_single_verifier_child(
         if img_count > 0:
             holder["images_inspected"] = int(holder.get("images_inspected", 0) or 0) + img_count
         joined = "\n".join(texts)
+        if details.get("output_limit_hit") or "[output truncated]" in joined:
+            holder["any_output_truncated"] = True
         fail_lines = (
             parse_contract_script_fail_lines(joined)
             if (texts and tool_name == READONLY_EVAL_TOOL_NAME)
@@ -2299,7 +2429,7 @@ async def _run_single_verifier_child(
     ro_eval_raw = build_readonly_eval_tool(
         ro_dir,
         default_image_max_edge=default_image_max_edge,
-        output_limit_chars=H1_RO_EVAL_OUTPUT_LIMIT_CHARS,
+        output_limit_chars=ro_eval_output_limit_chars,
     )
     gated_ro_eval = _wrap_budget_gated_host_tool(
         ro_eval_raw,
@@ -2367,6 +2497,7 @@ async def _run_single_verifier_child(
         ceiling=ceiling,
         host_tools=tuple(host_tools_list),
         ungated_host_tools=frozenset({SUBMIT_VERDICT_TOOL_NAME}),
+        initial_images=tuple(initial_images),
         minimal_system_prompt=True,
         readonly_shell=False,
         require_images=require_images,
@@ -2389,7 +2520,11 @@ async def _run_single_verifier_child(
 
     job_id: str | None = None
     settled: asyncio.Event | None = None
-    child_model_spec = _resolve_matched_child_model_spec(parent_session)
+    child_model_spec = (
+        _resolve_verifier_child_model_spec(parent_session, target_effort=target_effort)
+        if target_effort is not None
+        else _resolve_matched_child_model_spec(parent_session)
+    )
     ended_by = "completed"
     try:
         try:
@@ -2506,12 +2641,22 @@ async def _run_single_verifier_child(
             cost_usd = round(float(computed), 6)
 
     requests_used = max(int(state["requests"]), int(state["assistant_messages"]))
+    transcript_dir: Any = None
+    if job_id is not None:
+        comms = getattr(parent_session, "subagent_comms", None)
+        session_dir_of = getattr(comms, "session_dir_of", None)
+        if callable(session_dir_of):
+            transcript_dir = session_dir_of(job_id)
+    if transcript_dir is None and job is not None:
+        transcript_dir = getattr(job, "transcript_dir", None)
     return {
         "ended_by": ended_by,
         "requests": requests_used,
         "cost_usd": cost_usd,
         "sandbox_mode": state["sandbox_mode"],
         "job_status": getattr(job, "status", None),
+        "job_id": job_id,
+        "transcript_dir": str(transcript_dir) if transcript_dir else None,
     }
 
 
@@ -2700,7 +2845,9 @@ async def _run_h1_verifier(
                 reported_seen.add(raw_name)
                 reported_list.append(raw_name)
 
-    scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[:240]
+    scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[
+        :COLD_VERIFIER_SUMMARY_MAX_CHARS
+    ]
     defect_checks = tuple(
         scrub_secrets(d.check_name, secrets)[:80] for d in defects[:H1_MAX_DEFECTS]
     )
@@ -2724,6 +2871,8 @@ async def _run_h1_verifier(
         tool_trace=tool_trace,
         initial_pass_checks=tuple(initial_pass_list),
         reported_defect_checks=tuple(reported_list),
+        job_id=meta.get("job_id"),
+        transcript_dir=meta.get("transcript_dir"),
     )
 
 
@@ -2844,6 +2993,8 @@ async def _run_h2_visual_inspector(
         summary=scrubbed_summary,
         defect_checks=defect_targets,
         tool_trace=tool_trace,
+        job_id=meta.get("job_id"),
+        transcript_dir=meta.get("transcript_dir"),
     )
 
 
@@ -2966,21 +3117,47 @@ async def run_contract_verification(
     h2_max_requests: int = H2_MAX_REQUESTS,
     h2_wall_timeout_s: float = H2_WALL_TIMEOUT_S,
     prefer_warm: bool = False,
+    mode: Literal["cold_adversarial", "warm_prefix", "legacy_dual"] | None = None,
 ) -> ContractVerificationOutcome:
     """Run contract verification inside an ephemeral ``contract_dir``.
 
-    When ``prefer_warm=True`` (the Step 2.35 production default), routes into
-    the Gen 24 unified warm-prefix ``history[:-1]`` verifier
-    (:meth:`Session._run_warm_prefix_verifier`) whenever eligible (``"eval"``
-    advertised and context ``< 85%`` saturated), falling back cleanly to a
-    single cold unified ``ro-eval`` child (:func:`run_cold_unified_verification`)
-    otherwise. Direct callers with ``prefer_warm=False`` retain the legacy
-    dual-child H1/H2 execution path for backwards compatibility.
+    Routing modes:
+    * ``mode="cold_adversarial"`` (Step 2.35 Gen 25 production default): runs
+      trusted host-side pre-rendering + $0 native validation outside Landlock,
+      then launches ONE compact cold adversarial child (``history=[]``,
+      ``effort="medium"``, ``<= 3`` inline contact sheets, ``ro-eval`` +
+      ``browser_inspect`` + unified ``submit_verdict``).
+    * ``mode="warm_prefix"`` or (``mode is None and prefer_warm=True``): routes
+      into the opt-in Gen 24 warm-prefix ``history[:-1]`` verifier with cold
+      fallback when ineligible.
+    * ``mode="legacy_dual"`` or (``mode is None and prefer_warm=False``):
+      retains the legacy dual-child H1/H2 execution path for backwards
+      compatibility.
 
     Always fail-open on unexpected exceptions so an auxiliary verification
     fault never aborts or blocks the parent session.
     """
-    if prefer_warm:
+    effective_mode = mode if mode is not None else ("warm_prefix" if prefer_warm else "legacy_dual")
+    if effective_mode == "cold_adversarial":
+        return await run_cold_adversarial_verification(
+            parent_session=parent_session,
+            request_text=request_text,
+            source_files_read=source_files_read,
+            referenced_urls=referenced_urls,
+            mutated_entries=mutated_entries,
+            workspace_inventory=workspace_inventory,
+            git_summary=git_summary,
+            git_diff_stat=git_diff_stat,
+            open_browser_tabs=open_browser_tabs,
+            guardrail_blocks=guardrail_blocks,
+            pre_mutation_backups=pre_mutation_backups,
+            needs_visual_audit=needs_visual_audit,
+            runtime_capabilities_text=runtime_capabilities_text,
+            secrets=secrets,
+            max_requests=COLD_VERIFIER_MAX_REQUESTS,
+            wall_timeout_s=COLD_VERIFIER_WALL_TIMEOUT_S,
+        )
+    if effective_mode == "warm_prefix":
         can_warm_fn = getattr(parent_session, "_can_run_warm_prefix_verifier", None)
         run_warm_fn = getattr(parent_session, "_run_warm_prefix_verifier", None)
         if callable(can_warm_fn) and callable(run_warm_fn) and can_warm_fn():
@@ -2998,7 +3175,7 @@ async def run_contract_verification(
                     wall_timeout_s=UNIFIED_VERIFIER_WALL_TIMEOUT_S,
                 ),
             )
-        return await run_cold_unified_verification(
+        return await run_cold_adversarial_verification(
             parent_session=parent_session,
             request_text=request_text,
             source_files_read=source_files_read,
@@ -3013,8 +3190,8 @@ async def run_contract_verification(
             needs_visual_audit=needs_visual_audit,
             runtime_capabilities_text=runtime_capabilities_text,
             secrets=secrets,
-            max_requests=UNIFIED_VERIFIER_MAX_REQUESTS,
-            wall_timeout_s=UNIFIED_VERIFIER_WALL_TIMEOUT_S,
+            max_requests=COLD_VERIFIER_MAX_REQUESTS,
+            wall_timeout_s=COLD_VERIFIER_WALL_TIMEOUT_S,
         )
 
     contract_dir, h1_dir, h2_dir = create_contract_dir()
@@ -3203,12 +3380,13 @@ class _UnifiedDefectPayload(BaseModel):
 
 
 class _UnifiedVerdictPayload(BaseModel):
-    """Structured final JSON verdict emitted by the unified warm-prefix verifier."""
+    """Structured final JSON verdict emitted by the unified verifier."""
 
     model_config = ConfigDict(extra="forbid")
 
     verdict: Literal["PASS", "FAIL"]
     summary: str = ""
+    requirements_checked: list[str] = Field(default_factory=list)
     passing_checks: list[str] = Field(default_factory=list)
     defects: list[_UnifiedDefectPayload] = Field(default_factory=list)
 
@@ -3322,11 +3500,14 @@ def validate_unified_submission(
     needs_visual_audit: bool = False,
     has_local_visual_targets: bool = False,
     allow_retry: bool = False,
+    initial_images_count: int = 0,
+    preflight_hard_failures: Sequence[str] = (),
 ) -> UnifiedValidationResult:
-    """Apply unified warm-prefix Proof Gate, anti-bias check, and severity calibration."""
+    """Apply unified Proof Gate, Visual Proportionality Gate, and severity calibration."""
     passing = tuple(
         item.strip() for item in payload.passing_checks[:H1_MAX_PASSING_CHECKS] if item.strip()
     )
+    total_visual_coverage = max(0, int(images_inspected)) + max(0, int(initial_images_count))
 
     if payload.verdict == "PASS":
         if inspection_calls < 1:
@@ -3338,7 +3519,7 @@ def validate_unified_submission(
                     needs_retry_prompt=(  # i18n: ignore model-facing prompt
                         "You returned PASS without running an independent read-only check on "
                         "disk. Run one 'eval' call verifying persisted deliverables against "
-                        "every explicit requirement before returning your JSON verdict."
+                        "every explicit requirement before submitting your verdict."
                     ),
                 )
             return UnifiedValidationResult(
@@ -3346,7 +3527,33 @@ def validate_unified_submission(
                 outcome="pass_no_inspection",
                 passing_checks=passing,
             )
-        if needs_visual_audit and has_local_visual_targets and images_inspected == 0:
+        if preflight_hard_failures and allow_retry:
+            captured_lower = "\n".join(captured_outputs).lower()
+            verdict_lower = (
+                f"{payload.summary}\n"
+                + "\n".join(passing)
+                + "\n"
+                + "\n".join(payload.requirements_checked)
+            ).lower()
+            unaddressed = [
+                hf
+                for hf in preflight_hard_failures
+                if not _preflight_failure_addressed(hf, captured_lower, verdict_lower)
+            ]
+            if unaddressed:
+                listed = "; ".join(unaddressed[:4])
+                return UnifiedValidationResult(
+                    verdict="PASS",
+                    outcome="needs_preflight_check",
+                    passing_checks=passing,
+                    needs_retry_prompt=(  # i18n: ignore model-facing prompt
+                        "Host preflight reported deterministic hard failure(s) that were not "
+                        f"disproved in your eval check: {listed}. Run one 'eval' call to "
+                        "inspect these failure(s) directly, then submit FAIL (hard_violation) "
+                        "if confirmed or PASS with explicit disproof evidence."
+                    ),
+                )
+        if needs_visual_audit and has_local_visual_targets and total_visual_coverage == 0:
             if allow_retry:
                 return UnifiedValidationResult(
                     verdict="PASS",
@@ -3356,13 +3563,18 @@ def validate_unified_submission(
                         "Visual deliverables exist on disk, but you returned PASS without "
                         "inspecting any rendered image. Run one 'eval' call using "
                         "`ro_render_pages(...)` + `show_image(...)` to visually inspect the "
-                        "final output before returning your JSON verdict."
+                        "final output before submitting your verdict."
                     ),
                 )
+            return UnifiedValidationResult(
+                verdict="PASS",
+                outcome="pass_visual_unrendered",
+                passing_checks=passing,
+            )
         return UnifiedValidationResult(verdict="PASS", outcome="pass", passing_checks=passing)
 
     # Verdict == "FAIL": enforce empirical proof gate + anti-guess optimality ban.
-    if inspection_calls < 1 and images_inspected < 1:
+    if inspection_calls < 1 and total_visual_coverage < 1:
         if allow_retry:
             return UnifiedValidationResult(
                 verdict="PASS",
@@ -3372,7 +3584,7 @@ def validate_unified_submission(
                 needs_retry_prompt=(  # i18n: ignore model-facing prompt
                     "You returned FAIL without running an independent read-only inspection on "
                     "disk. Run one 'eval' call reproducing the exact mismatch in stdout before "
-                    "returning your JSON verdict."
+                    "submitting your verdict."
                 ),
             )
         return UnifiedValidationResult(
@@ -3417,11 +3629,21 @@ def validate_unified_submission(
         if raw.kind == "visual":
             if len(visual_defects) >= H2_MAX_DEFECTS:
                 continue
-            if images_inspected < 1:
+            if total_visual_coverage < 1:
                 rejected_reasons.append(f"visual_without_image:{check_name}")
                 continue
             target = raw.target_path.strip() or check_name
             crop_clean = raw.crop_path.strip() if isinstance(raw.crop_path, str) else None
+            # Visual Proportionality Gate: downgrade microscopic pixel/RGB/codec
+            # noise claims to ambiguous_boundary while keeping every genuine
+            # human-visible semantic/layout defect as hard_violation.
+            if severity == "hard_violation" and _is_cosmetic_pixel_noise_defect(
+                target=target,
+                issue=observed,
+                expected=expected,
+            ):
+                severity = "ambiguous_boundary"
+                rejected_reasons.append(f"cosmetic_pixel_diff:{target}")
             visual_defects.append(
                 VisualDefect(
                     target=target,
@@ -3907,7 +4129,9 @@ def build_unified_outcome_from_validation(
                 reported_seen.add(raw_name)
                 reported_list.append(raw_name)
 
-    scrubbed_summary = scrub_secrets((summary_raw or "").strip(), secrets)[:240]
+    scrubbed_summary = scrub_secrets((summary_raw or "").strip(), secrets)[
+        :COLD_VERIFIER_SUMMARY_MAX_CHARS
+    ]
     h1_defect_checks = tuple(
         scrub_secrets(d.check_name, secrets)[:80]
         for d in validation.contract_defects[:H1_MAX_DEFECTS]
@@ -4109,4 +4333,898 @@ async def run_cold_unified_verification(
         h2_had_fail_defects=False,
         handoff_text=handoff_text,
         handoff_images=(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gen 25 Pillar 2: Compact Cold Adversarial Verifier & Scoped Cold Delta Recheck
+# ---------------------------------------------------------------------------
+
+COLD_VERIFIER_SYSTEM_INSTRUCTIONS = (  # i18n: ignore model-facing prompt
+    "You are an independent QA auditor who did NOT produce this work. You have "
+    "never seen the worker's reasoning, chat claims, or summary. Assume the worker "
+    "may have made subtle mistakes, skipped sub-requirements, relied on aggregate "
+    "counts instead of verifying every item, left stale or schema-invalid project "
+    "files, misread primary spec documents, or introduced visible layout defects.\n"
+    "\n"
+    "MANDATORY PROTOCOL:\n"
+    "1. Turn 1 (Requirement Decomposition + Single Comprehensive Check):\n"
+    "   - Enumerate EVERY atomic explicit requirement and sub-criterion R1, R2, ..., "
+    "Rn from the user prompt and any referenced primary spec/source files "
+    "(explicitly expanding sets/groups into member lists, verifying exact duration/"
+    "count/formula arithmetic, checking every listed rule, checking spatial/visual "
+    "layout correspondence, and checking untouched-file preservation).\n"
+    "   - Run ONE comprehensive read-only Python `eval` cell verifying every R1..Rn "
+    "directly against persisted files on disk, `RO_SCRATCH_DIR / 'preflight_manifest.json'`, "
+    "and `RO_SCRATCH_DIR / 'browser_snapshot.json'` (plus `browser_inspect` for live "
+    "web tabs if attached). Print one concise line per requirement:\n"
+    "       R1 PASS: <observed value>\n"
+    "       R2 FAIL: <short check name> | EXPECTED=<exact expected> | ACTUAL=<exact observed>\n"
+    "       R3 UNVERIFIED: <reason>\n"
+    "   - Inspect any attached Turn-1 contact sheet(s) directly. Only call "
+    "`ro_render_pages(path, dpi=150)` + `show_image(..., max_edge=1280)` in `eval` "
+    "if a contact-sheet tile looks clipped, overlapping, misaligned, blank, or "
+    "suspect — and save 1-2 zoomed PNG crops in `RO_SCRATCH_DIR` for any real "
+    "visual defect (`crop_path`).\n"
+    "2. Turn 2 (Fast Verdict or Targeted Follow-Up):\n"
+    "   - Call `submit_verdict` ALONE on Turn 2 ONLY when every R1..Rn printed "
+    "`PASS:` via direct primary-source verification (zero `FAIL:`, zero `UNVERIFIED:`, "
+    "no output truncation, and zero unresolved host preflight failures).\n"
+    "   - Otherwise run ONE focused follow-up `eval` or `browser_inspect` to resolve "
+    "UNVERIFIED items or save defect crop PNGs, then call `submit_verdict` ALONE "
+    "on Turn 3.\n"
+    "3. Structural Priority, Visual Proportionality & Evidence Rules:\n"
+    "   - Structural/schema/native-CLI failures reported in `HOST PRE-FLIGHT FAILURES` "
+    "ALWAYS outrank cosmetic details — verify them first and report unresolved "
+    "schema/project invalidity as `kind='contract', severity='hard_violation'`.\n"
+    "   - Reserve visual `FAIL` (`kind='visual', severity='hard_violation'`) strictly "
+    "for human-visible defects: overlapping/clipped/unreadable text, missing or wrong "
+    "elements/labels/charts/values, blank pages/slides/frames, broken layout/aspect "
+    "ratio, wrong spatial alignment/orientation, visible compositing seams, or "
+    "unedited artifacts. NEVER emit visual `FAIL` for microscopic <2% pixel/RGB/"
+    "codec/re-encoding/anti-aliasing differences or subjective style nitpicks.\n"
+    "   - NEVER claim an option is suboptimal/avoidable unless your `eval` stdout "
+    "empirically proves a concrete feasible better alternative satisfying all hard "
+    "constraints.\n"
+    "   - Quote exact verbatim `spec_quote` and observed stdout/file values in "
+    "`observed_evidence` for every defect."
+)
+
+
+_UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdict", "summary", "passing_checks", "defects"],
+    "properties": {
+        "verdict": {
+            "type": "string",
+            "enum": ["PASS", "FAIL"],
+            "description": "Binary final verification verdict.",
+        },
+        "summary": {
+            "type": "string",
+            "description": "Concise third-party audit summary covering all R1..Rn checks.",
+        },
+        "requirements_checked": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Atomic requirements enumerated and checked (R1..Rn).",
+        },
+        "passing_checks": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Verified requirements that passed (preserved by DO-NO-HARM lock).",
+        },
+        "defects": {
+            "type": "array",
+            "description": "Proof-backed contract or human-visible visual defects (empty on PASS).",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "check_name",
+                    "kind",
+                    "severity",
+                    "expected",
+                    "actual",
+                    "observed_evidence",
+                ],
+                "properties": {
+                    "check_name": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["contract", "visual"]},
+                    "severity": {
+                        "type": "string",
+                        "enum": ["hard_violation", "ambiguous_boundary"],
+                    },
+                    "spec_quote": {"type": "string"},
+                    "expected": {"type": "string"},
+                    "actual": {"type": "string"},
+                    "observed_evidence": {"type": "string"},
+                    "target_path": {"type": "string"},
+                    "crop_path": {"type": ["string", "null"]},
+                },
+            },
+        },
+    },
+}
+
+
+def _cold_adversarial_profile() -> Any:
+    from local_operator.agent_profiles import AgentProfile
+
+    return AgentProfile(
+        name=CONTRACT_VERIFIER_ROLE,
+        label="Cold Adversarial Verifier",
+        description="Independent blind read-only contract and visual QA auditor.",
+        instructions=COLD_VERIFIER_SYSTEM_INSTRUCTIONS,
+        tools=(),
+    )
+
+
+def _extract_deliverable_paths_from_entries(
+    entries: Sequence[str],
+    *,
+    cwd: Path | None = None,
+) -> list[str]:
+    """Extract raw filesystem paths from formatted ``mutated_entries`` strings."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw in entries:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        candidate = text
+        # Formatted entries look like ``path/to/file (1234 B, modified)``.
+        direct = Path(candidate).expanduser()
+        if not direct.is_absolute() and cwd is not None:
+            direct = cwd / direct
+        if not direct.exists() and candidate.endswith(")") and " (" in candidate:
+            candidate = candidate.rsplit(" (", 1)[0].strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            paths.append(candidate)
+    return paths
+
+
+def _build_unified_cold_submit_verdict_tool(
+    *,
+    holder: dict[str, Any],
+    is_parallel_with_other_tools: Callable[[], bool],
+    spec_corpus_provider: Callable[[], Sequence[str]] | None = None,
+    needs_visual_audit: bool = False,
+    has_local_visual_targets: bool = False,
+    initial_images_count: int = 0,
+    preflight_hard_failures: Sequence[str] = (),
+) -> AgentTool:
+    """Build the unified cold adversarial ``submit_verdict`` terminal host tool."""
+
+    async def _execute(
+        tool_call_id: str,
+        args: dict[str, Any],
+        signal: AbortSignal | None = None,
+        on_update: Callable[[AgentToolUpdate], None] | None = None,
+        context: ToolContext | None = None,
+    ) -> ToolResult:
+        del signal, on_update, context
+        if holder.get("submitted"):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[TextContent(text="Verdict already recorded.")],
+                is_error=False,
+            )
+        if is_parallel_with_other_tools():
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[
+                    TextContent(
+                        text=(
+                            "Call submit_verdict ALONE in a separate final turn after all "
+                            "inspection calls finish."
+                        )
+                    )
+                ],
+                is_error=True,
+            )
+        try:
+            payload = _UnifiedVerdictPayload.model_validate(args)
+        except ValidationError as exc:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[TextContent(text=f"Invalid submit_verdict arguments: {exc}")],
+                is_error=True,
+            )
+
+        spec_corpus: Sequence[str] = (
+            spec_corpus_provider() if spec_corpus_provider is not None else ()
+        )
+        allow_retry = not bool(holder.get("grounding_retry_used"))
+        validation = validate_unified_submission(
+            payload,
+            inspection_calls=int(holder.get("inspection_calls", 0) or 0),
+            images_inspected=int(holder.get("images_inspected", 0) or 0),
+            captured_outputs=holder.get("captured_outputs", ()),
+            script_fail_lines=holder.get("script_fail_lines", ()),
+            spec_corpus=spec_corpus,
+            any_output_truncated=bool(holder.get("any_output_truncated")),
+            any_inspection_error=bool(holder.get("any_inspection_error")),
+            needs_visual_audit=needs_visual_audit,
+            has_local_visual_targets=has_local_visual_targets,
+            allow_retry=allow_retry,
+            initial_images_count=initial_images_count,
+            preflight_hard_failures=preflight_hard_failures,
+        )
+        if validation.needs_retry_prompt and allow_retry:
+            holder["grounding_retry_used"] = True
+            if validation.outcome in (
+                "needs_empirical_check",
+                "needs_visual_check",
+                "needs_preflight_check",
+            ):
+                can_grant = holder.get("_can_retry_crop")
+                grant_turn = holder.get("_grant_crop_retry_turn")
+                if callable(can_grant) and callable(grant_turn) and can_grant():
+                    holder["crop_retry_used"] = True
+                    grant_turn()
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name=SUBMIT_VERDICT_TOOL_NAME,
+                content=[TextContent(text=validation.needs_retry_prompt)],
+                is_error=True,
+            )
+
+        holder["submitted"] = True
+        holder["verdict"] = validation.verdict
+        holder["outcome"] = validation.outcome
+        holder["contract_defects"] = validation.contract_defects
+        holder["visual_defects"] = validation.visual_defects
+        holder["defects"] = (*validation.contract_defects, *validation.visual_defects)
+        holder["passing_checks"] = validation.passing_checks
+        holder["rejected_reasons"] = validation.rejected_reasons
+        holder["summary"] = payload.summary.strip()
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name=SUBMIT_VERDICT_TOOL_NAME,
+            content=[
+                TextContent(
+                    text=f"Verdict recorded: {validation.verdict} ({validation.outcome})."
+                )
+            ],
+            is_error=False,
+        )
+
+    return AgentTool(
+        name=SUBMIT_VERDICT_TOOL_NAME,
+        label="Submit verdict",
+        description=(
+            "Submit your final binary verification verdict ('PASS' or 'FAIL') covering both "
+            "contract and visual checks. Call ALONE in a separate final turn after all "
+            "inspection calls finish."
+        ),
+        parameters=_UNIFIED_COLD_SUBMIT_VERDICT_PARAMETERS,
+        approval_tier="read",
+        concurrency="exclusive",
+        execute=_execute,
+    )
+
+
+def _assemble_cold_unified_outcome(
+    *,
+    holder: dict[str, Any],
+    meta: Mapping[str, Any],
+    contract_dir: Path,
+    h1_dir: Path,
+    h2_dir: Path,
+    needs_visual_audit: bool,
+    initial_images_count: int,
+    secrets: Sequence[str],
+    is_delta_recheck: bool = False,
+) -> ContractVerificationOutcome:
+    """Build a :class:`ContractVerificationOutcome` from a settled cold adversarial child."""
+    raw_fail_lines = tuple(holder.get("script_fail_lines", ()))
+    raw_pass_lines = tuple(holder.get("script_pass_lines", ()))
+
+    if holder.get("submitted"):
+        contract_defects: tuple[ContractDefect, ...] = tuple(holder.get("contract_defects", ()))
+        visual_defects: tuple[VisualDefect, ...] = tuple(holder.get("visual_defects", ()))
+        passing: tuple[str, ...] = tuple(holder.get("passing_checks", ()))
+        raw_outcome = str(holder.get("outcome") or "pass")
+    else:
+        ended_by = str(meta.get("ended_by") or "")
+        if ended_by == "wall":
+            raw_outcome = "fail_open_timeout"
+        elif ended_by == "refused":
+            raw_outcome = "fail_open_refused"
+        else:
+            raw_outcome = "fail_open_no_verdict"
+        contract_defects = ()
+        visual_defects = ()
+        passing = ()
+
+    hard_contract = tuple(d for d in contract_defects if d.severity == "hard_violation")
+    hard_visual = tuple(d for d in visual_defects if d.severity == "hard_violation")
+
+    h1_verdict_val: Literal["PASS", "FAIL"] = "FAIL" if hard_contract else "PASS"
+    if h1_verdict_val == "FAIL":
+        h1_outcome_str = "fail"
+    elif raw_outcome.startswith("fail_open") or raw_outcome in (
+        "pass_no_inspection",
+        "pass_visual_unrendered",
+        "pass_unproved_fail_downgraded",
+        "pass_ambiguous_only",
+    ):
+        h1_outcome_str = raw_outcome
+    elif contract_defects:
+        h1_outcome_str = "pass_ambiguous_only"
+    else:
+        h1_outcome_str = "pass"
+
+    script_candidate = h1_dir / CONTRACT_VERIFY_SCRIPT
+    if (
+        not is_delta_recheck
+        and h1_verdict_val == "FAIL"
+        and hard_contract
+        and not script_candidate.is_file()
+        and holder.get("clean_eval_cells")
+    ):
+        _synthesize_verify_contract_script(h1_dir, holder["clean_eval_cells"])
+    script_written = script_candidate.is_file()
+    script_path = script_candidate if script_written else None
+
+    initial_pass_seen: set[str] = set()
+    initial_pass_list: list[str] = []
+    for raw_line in (*raw_pass_lines, *passing):
+        cname = _extract_check_name(raw_line)
+        if cname and cname not in initial_pass_seen:
+            initial_pass_seen.add(cname)
+            initial_pass_list.append(cname)
+
+    reported_seen: set[str] = set()
+    reported_list: list[str] = []
+    raw_fail_pairs = [(_extract_check_name(ln), ln) for ln in raw_fail_lines]
+    for d in hard_contract:
+        cname = _normalize_check_name(d.check_name)
+        if cname and cname not in reported_seen:
+            reported_seen.add(cname)
+            reported_list.append(cname)
+        norm_ev = _normalize_check_name(f"{d.observed_evidence} {d.actual}")
+        for raw_name, raw_line in raw_fail_pairs:
+            if not raw_name or raw_name in reported_seen:
+                continue
+            if (
+                raw_name == cname
+                or (cname and (raw_name in cname or cname in raw_name))
+                or raw_name in norm_ev
+                or (raw_line.strip() and raw_line.strip() in d.observed_evidence)
+            ):
+                reported_seen.add(raw_name)
+                reported_list.append(raw_name)
+
+    scrubbed_summary = scrub_secrets(str(holder.get("summary") or "").strip(), secrets)[
+        :COLD_VERIFIER_SUMMARY_MAX_CHARS
+    ]
+    h1_defect_checks = tuple(
+        scrub_secrets(d.check_name, secrets)[:80] for d in contract_defects[:H1_MAX_DEFECTS]
+    )
+    tool_trace = tuple(str(item) for item in list(holder.get("tool_trace", ()))[:H1_MAX_TOOL_TRACE])
+    job_id = str(meta["job_id"]) if meta.get("job_id") else None
+    transcript_dir = str(meta["transcript_dir"]) if meta.get("transcript_dir") else None
+
+    h1_result = H1Verdict(
+        ran=True,
+        verdict=h1_verdict_val,
+        outcome=h1_outcome_str,
+        defects=contract_defects,
+        passing_checks=passing,
+        requests=int(meta.get("requests", 0) or 0),
+        cost_usd=round(float(meta.get("cost_usd", 0.0) or 0.0), 6),
+        sandbox_mode=meta.get("sandbox_mode"),
+        script_written=script_written,
+        script_path=script_path,
+        inspection_calls=int(holder.get("inspection_calls", 0) or 0),
+        raw_fail_lines=raw_fail_lines,
+        summary=scrubbed_summary,
+        defect_checks=h1_defect_checks,
+        tool_trace=tool_trace,
+        initial_pass_checks=tuple(initial_pass_list),
+        reported_defect_checks=tuple(reported_list),
+        job_id=job_id,
+        transcript_dir=transcript_dir,
+    )
+
+    h2_result: H2Verdict | None = None
+    crops: tuple[ImageContent, ...] = ()
+    crop_labels: tuple[str, ...] = ()
+    total_visual_inspected = int(holder.get("images_inspected", 0) or 0) + max(
+        0, int(initial_images_count)
+    )
+    if needs_visual_audit or visual_defects:
+        if hard_visual:
+            crops, crop_labels = load_validated_h2_crops(hard_visual, h2_dir=h1_dir)
+            if not crops and h2_dir != h1_dir:
+                crops, crop_labels = load_validated_h2_crops(hard_visual, h2_dir=h2_dir)
+        h2_verdict_val: Literal["PASS", "FAIL"] = "FAIL" if hard_visual else "PASS"
+        if h2_verdict_val == "FAIL":
+            h2_outcome_str = "fail"
+        elif raw_outcome == "pass_visual_unrendered":
+            h2_outcome_str = "pass_visual_unrendered"
+        elif visual_defects:
+            h2_outcome_str = "pass_ambiguous_only"
+        else:
+            h2_outcome_str = "pass"
+        h2_result = H2Verdict(
+            ran=True,
+            verdict=h2_verdict_val,
+            outcome=h2_outcome_str,
+            defects=visual_defects,
+            crops=crops,
+            crop_labels=crop_labels,
+            requests=0,  # Unified cold child billed on h1_result (no double-counting).
+            cost_usd=0.0,
+            images_inspected=total_visual_inspected,
+            summary=scrubbed_summary if hard_visual else "",
+            defect_checks=tuple(
+                scrub_secrets(d.target, secrets)[:80] for d in visual_defects[:H2_MAX_DEFECTS]
+            ),
+            tool_trace=tool_trace[:H2_MAX_TOOL_TRACE],
+            job_id=job_id,
+            transcript_dir=transcript_dir,
+        )
+
+    h1_had_fail = bool(hard_contract)
+    h2_had_fail = bool(hard_visual)
+    merged_verdict: Literal["PASS", "FAIL"] = "FAIL" if (h1_had_fail or h2_had_fail) else "PASS"
+
+    handoff_text = ""
+    handoff_images: tuple[ImageContent, ...] = ()
+    if merged_verdict == "FAIL":
+        handoff_images = crops if h2_had_fail else ()
+        if is_delta_recheck and h2_had_fail and not h1_had_fail:
+            handoff_text = build_h2_recheck_followup_prompt(
+                hard_visual,
+                crop_labels=crop_labels,
+                secrets=secrets,
+            )
+        else:
+            handoff_text = build_contract_repair_handoff(
+                h1_result,
+                h2_result,
+                crop_labels=crop_labels if h2_had_fail else (),
+                secrets=secrets,
+            )
+
+    return ContractVerificationOutcome(
+        h1=h1_result,
+        h2=h2_result,
+        merged_verdict=merged_verdict,
+        contract_dir=contract_dir,
+        h1_dir=h1_dir,
+        h2_dir=h2_dir,
+        script_path=script_path,
+        h1_had_fail_defects=h1_had_fail,
+        h2_had_fail_defects=h2_had_fail,
+        handoff_text=handoff_text,
+        handoff_images=handoff_images,
+    )
+
+
+async def run_cold_adversarial_verification(
+    *,
+    parent_session: Any,
+    request_text: str,
+    source_files_read: Sequence[str] = (),
+    referenced_urls: Sequence[str] = (),
+    mutated_entries: Sequence[str] = (),
+    workspace_inventory: Sequence[str] = (),
+    git_summary: str | None = None,
+    git_diff_stat: str | None = None,
+    open_browser_tabs: Sequence[Mapping[str, str]] = (),
+    guardrail_blocks: Sequence[str] = (),
+    pre_mutation_backups: Mapping[str, Path] | None = None,
+    needs_visual_audit: bool = False,
+    runtime_capabilities_text: str = "",
+    secrets: Sequence[str] = (),
+    max_requests: int = COLD_VERIFIER_MAX_REQUESTS,
+    wall_timeout_s: float = COLD_VERIFIER_WALL_TIMEOUT_S,
+    target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
+) -> ContractVerificationOutcome:
+    """Gen 25 Pillar 1+2 unified cold adversarial verifier.
+
+    Runs host-side pre-rendering + $0 native validation outside Landlock into
+    ``h1_dir``, then spawns ONE compact blind cold child (``history=[]``,
+    ``effort="medium"``, ``<= 3`` Turn-1 contact sheets, ``ro-eval`` + restored
+    ``browser_inspect`` + unified ``submit_verdict``).
+    """
+    from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
+
+    contract_dir, h1_dir, h2_dir = create_contract_dir()
+    cwd_raw = str(
+        getattr(parent_session, "cwd", None) or getattr(parent_session, "_cwd", None) or ""
+    )
+    cwd_path = Path(cwd_raw).expanduser() if cwd_raw else None
+
+    effective_wall_s = float(wall_timeout_s)
+    rem_wall_fn = getattr(parent_session, "_remaining_wall_s", None)
+    if callable(rem_wall_fn):
+        try:
+            rem_wall = rem_wall_fn()
+            if (
+                isinstance(rem_wall, (int, float))
+                and not isinstance(rem_wall, bool)
+                and math.isfinite(rem_wall)
+                and rem_wall > 0.0
+            ):
+                effective_wall_s = max(20.0, min(effective_wall_s, float(rem_wall) - 30.0))
+        except Exception:  # noqa: BLE001
+            pass
+
+    effective_caps_text = runtime_capabilities_text.strip()
+    if not effective_caps_text:
+        try:
+            caps = await asyncio.to_thread(probe_eval_runtime_capabilities, cwd_raw)
+            effective_caps_text = caps.format_verifier_manifest()
+        except Exception:  # noqa: BLE001
+            effective_caps_text = ""
+
+    candidate_paths = _extract_deliverable_paths_from_entries(mutated_entries, cwd=cwd_path)
+    tab_labels = [
+        f"{t.get('title', '')} {t.get('url', '')}".strip()
+        for t in open_browser_tabs
+        if isinstance(t, Mapping)
+    ]
+
+    try:
+        preflight = await pre_capture_verifier_artifacts(
+            h1_dir,
+            candidate_paths=candidate_paths,
+            cwd=cwd_path,
+            request_text=request_text,
+            pre_mutation_backups=pre_mutation_backups,
+            open_browser_tabs=tab_labels,
+            needs_visual_audit=needs_visual_audit,
+            secrets=secrets,
+            total_budget_s=min(30.0, max(10.0, effective_wall_s * 0.25)),
+        )
+    except asyncio.CancelledError:
+        cleanup_contract_dir(contract_dir)
+        raise
+    except Exception:  # noqa: BLE001 — preflight degrades cleanly
+        logger.debug("Host preflight raised; continuing without preflight bundle", exc_info=True)
+        preflight = None
+
+    can_send_images_fn = getattr(parent_session, "_can_send_verifier_images", None)
+    can_send_images = bool(can_send_images_fn()) if callable(can_send_images_fn) else True
+    attached_images: tuple[ImageContent, ...] = (
+        preflight.initial_images if (preflight is not None and can_send_images) else ()
+    )
+    preflight_hard = preflight.hard_preflight_failures if preflight is not None else ()
+
+    prompt_parts = [
+        build_h1_blind_prompt(
+            request_text=request_text,
+            h1_dir=h1_dir,
+            source_files_read=source_files_read,
+            referenced_urls=referenced_urls,
+            mutated_entries=mutated_entries,
+            workspace_inventory=workspace_inventory,
+            git_summary=git_summary,
+            git_diff_stat=git_diff_stat,
+            open_browser_tabs=open_browser_tabs,
+            guardrail_blocks=guardrail_blocks,
+            runtime_capabilities_text=effective_caps_text,
+            secrets=secrets,
+        )
+    ]
+    if preflight is not None and preflight.digest_text.strip():
+        prompt_parts.append("=== HOST PRE-FLIGHT ARTIFACTS & VALIDATION ($0) ===")
+        prompt_parts.append(preflight.digest_text)
+    if needs_visual_audit:
+        prompt_parts.append(
+            "Visual audit active: inspect the attached Turn-1 contact sheet(s) directly "
+            "and use `ro_render_pages(path, dpi=150)` + `show_image(..., max_edge=1280)` "
+            "(instant cache hit from preflight_manifest.json) only to zoom-crop suspect "
+            "regions or pages not shown in Turn 1."
+        )
+    prompt = "\n\n".join(prompt_parts)
+
+    holder: dict[str, Any] = {
+        "submitted": False,
+        "verdict": "PASS",
+        "outcome": "fail_open_no_verdict",
+        "contract_defects": (),
+        "visual_defects": (),
+        "defects": (),
+        "passing_checks": (),
+        "rejected_reasons": (),
+        "summary": "",
+        "inspection_calls": 0,
+        "images_inspected": 0,
+        "captured_outputs": [],
+        "script_fail_lines": [],
+        "script_pass_lines": [],
+        "clean_eval_cells": [],
+        "tool_trace": [],
+        "any_output_truncated": False,
+        "any_inspection_error": False,
+        "grounding_retry_used": False,
+        "crop_retry_used": False,
+        "parallel_with_other_tools": False,
+    }
+
+    def _spec_corpus() -> list[str]:
+        corpus: list[str] = []
+        if request_text.strip():
+            corpus.append(request_text)
+        corpus.extend(holder.get("captured_outputs", ()))
+        return corpus
+
+    submit_tool = _build_unified_cold_submit_verdict_tool(
+        holder=holder,
+        is_parallel_with_other_tools=lambda: bool(holder.get("parallel_with_other_tools")),
+        spec_corpus_provider=_spec_corpus if request_text.strip() else None,
+        needs_visual_audit=needs_visual_audit,
+        has_local_visual_targets=bool(candidate_paths),
+        initial_images_count=len(attached_images),
+        preflight_hard_failures=preflight_hard,
+    )
+
+    def set_parallel(val: bool) -> None:
+        holder["parallel_with_other_tools"] = val
+
+    try:
+        meta = await _run_single_verifier_child(
+            parent_session=parent_session,
+            label="Cold adversarial verification",
+            agent_role=CONTRACT_VERIFIER_ROLE,
+            profile=_cold_adversarial_profile(),
+            prompt=prompt,
+            ro_dir=h1_dir,
+            ceiling=frozenset(),
+            max_requests=max_requests,
+            max_inspection_turns=min(2, max(1, int(max_requests) - 2)),
+            wall_timeout_s=effective_wall_s,
+            require_images=bool(attached_images),
+            default_image_max_edge=H2_IMAGE_MAX_EDGE if needs_visual_audit else None,
+            open_browser_tabs=open_browser_tabs,
+            secrets=secrets,
+            holder=holder,
+            submit_verdict_tool=submit_tool,
+            on_parallel_flag=set_parallel,
+            max_tool_trace=H1_MAX_TOOL_TRACE,
+            initial_images=attached_images,
+            target_effort=target_effort,
+            ro_eval_output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
+        )
+    except asyncio.CancelledError:
+        cleanup_contract_dir(contract_dir)
+        raise
+    except Exception:  # noqa: BLE001 — fail open on unexpected error
+        logger.debug("Cold adversarial verifier raised; failing open", exc_info=True)
+        meta = {"ended_by": "error", "requests": 0, "cost_usd": 0.0}
+
+    return _assemble_cold_unified_outcome(
+        holder=holder,
+        meta=meta,
+        contract_dir=contract_dir,
+        h1_dir=h1_dir,
+        h2_dir=h2_dir,
+        needs_visual_audit=needs_visual_audit,
+        initial_images_count=len(attached_images),
+        secrets=secrets,
+        is_delta_recheck=False,
+    )
+
+
+async def run_cold_delta_recheck(
+    *,
+    parent_session: Any,
+    verify_dir: Path | None = None,
+    request_text: str = "",
+    previous_contract_defects: Sequence[ContractDefect] = (),
+    previous_visual_defects: Sequence[VisualDefect] = (),
+    open_browser_tabs: Sequence[Mapping[str, str]] = (),
+    secrets: Sequence[str] = (),
+    max_requests: int = COLD_DELTA_RECHECK_MAX_REQUESTS,
+    wall_timeout_s: float = COLD_DELTA_RECHECK_WALL_TIMEOUT_S,
+    target_effort: str = COLD_VERIFIER_TARGET_EFFORT,
+) -> ContractVerificationOutcome:
+    """Gen 25 Pillar 2 scoped Round-2 cold delta recheck after warm parent repair.
+
+    Re-renders ONLY the modified/defect targets via host preflight into
+    ``verify_dir / 'recheck'``, then runs ONE compact cold delta child
+    (``effort='medium'``, ``max_requests=3``, ``max_inspection_turns=1``,
+    ``wall_timeout_s=60s``) checking ONLY whether the prior defects were fixed.
+    """
+    from local_operator.harness.verifier_preview import pre_capture_verifier_artifacts
+
+    owns_dir = verify_dir is None
+    if verify_dir is None:
+        contract_dir, h1_dir, _h2_dir = create_contract_dir()
+        recheck_dir = h1_dir / "recheck"
+    else:
+        contract_dir = verify_dir
+        recheck_dir = verify_dir / "recheck"
+    recheck_dir.mkdir(parents=True, exist_ok=True)
+
+    cwd_raw = str(
+        getattr(parent_session, "cwd", None) or getattr(parent_session, "_cwd", None) or ""
+    )
+    cwd_path = Path(cwd_raw).expanduser() if cwd_raw else None
+
+    target_paths: list[str] = []
+    seen_targets: set[str] = set()
+    for d in previous_contract_defects:
+        tp = (d.target_path or "").strip()
+        if tp and tp not in seen_targets:
+            seen_targets.add(tp)
+            target_paths.append(tp)
+    for vd in previous_visual_defects:
+        tp = (vd.target or "").strip()
+        if tp and tp not in seen_targets:
+            seen_targets.add(tp)
+            target_paths.append(tp)
+
+    needs_visual = bool(previous_visual_defects)
+    tab_labels = [
+        f"{t.get('title', '')} {t.get('url', '')}".strip()
+        for t in open_browser_tabs
+        if isinstance(t, Mapping)
+    ]
+
+    try:
+        preflight = await pre_capture_verifier_artifacts(
+            recheck_dir,
+            candidate_paths=target_paths,
+            cwd=cwd_path,
+            request_text=request_text,
+            open_browser_tabs=tab_labels,
+            needs_visual_audit=needs_visual,
+            secrets=secrets,
+            total_budget_s=min(20.0, float(wall_timeout_s) * 0.35),
+        )
+    except asyncio.CancelledError:
+        if owns_dir:
+            cleanup_contract_dir(contract_dir)
+        raise
+    except Exception:  # noqa: BLE001
+        preflight = None
+
+    can_send_images_fn = getattr(parent_session, "_can_send_verifier_images", None)
+    can_send_images = bool(can_send_images_fn()) if callable(can_send_images_fn) else True
+    attached_images: tuple[ImageContent, ...] = (
+        preflight.initial_images if (preflight is not None and can_send_images) else ()
+    )
+    preflight_hard = preflight.hard_preflight_failures if preflight is not None else ()
+
+    sections: list[str] = [
+        "=== SCOPED POST-REPAIR DELTA RE-VERIFICATION (ROUND 2) ===",
+        f"RO_SCRATCH_DIR: {recheck_dir}",
+    ]
+    if request_text.strip():
+        sections.append(
+            "User request (excerpt): " + scrub_secrets(request_text.strip()[:2_000], secrets)
+        )
+    if previous_contract_defects:
+        sections.append("Previously reported CONTRACT defect(s) to re-check:")
+        for cd in previous_contract_defects[:H1_MAX_DEFECTS]:
+            tp = f" [{scrub_secrets(cd.target_path, secrets)}]" if cd.target_path else ""
+            sections.append(
+                f"- {scrub_secrets(cd.check_name, secrets)}{tp} | "
+                f"EXPECTED={scrub_secrets(cd.expected, secrets)} | "
+                f"PRIOR_ACTUAL={scrub_secrets(cd.actual, secrets)}"
+            )
+    if previous_visual_defects:
+        sections.append("Previously reported VISUAL defect(s) to re-check:")
+        for vd in previous_visual_defects[:H2_MAX_DEFECTS]:
+            exp_part = f" | Expected: {scrub_secrets(vd.expected, secrets)}" if vd.expected else ""
+            sections.append(
+                f"- [{scrub_secrets(vd.target, secrets)}] "
+                f"{scrub_secrets(vd.issue, secrets)}{exp_part}"
+            )
+    if preflight is not None and preflight.digest_text.strip():
+        sections.append("Fresh post-repair host preflight ($0):")
+        sections.append(preflight.digest_text)
+    if open_browser_tabs:
+        sections.append("Open local browser tabs (use browser_inspect):")
+        for tab in open_browser_tabs:
+            idx = str(tab.get("index", "?"))
+            title = scrub_secrets(str(tab.get("title", "(untitled)")), secrets)
+            url = scrub_secrets(str(tab.get("url", "")), secrets)
+            sections.append(f"- [{idx}] {title} — {url}")
+    sections.append(
+        "Verify ONLY whether the previously reported defect(s) above are now resolved "
+        "in the freshly repaired artifact(s) in ONE concise `eval` (and/or `browser_inspect`) "
+        "call, checking attached fresh preflight sheet(s) directly, then call `submit_verdict` "
+        "ALONE on Turn 2."
+    )
+    prompt = "\n".join(sections)
+
+    holder: dict[str, Any] = {
+        "submitted": False,
+        "verdict": "PASS",
+        "outcome": "fail_open_no_verdict",
+        "contract_defects": (),
+        "visual_defects": (),
+        "defects": (),
+        "passing_checks": (),
+        "rejected_reasons": (),
+        "summary": "",
+        "inspection_calls": 0,
+        "images_inspected": 0,
+        "captured_outputs": [],
+        "script_fail_lines": [],
+        "script_pass_lines": [],
+        "clean_eval_cells": [],
+        "tool_trace": [],
+        "any_output_truncated": False,
+        "any_inspection_error": False,
+        "grounding_retry_used": False,
+        "crop_retry_used": False,
+        "parallel_with_other_tools": False,
+    }
+
+    def _spec_corpus() -> list[str]:
+        corpus: list[str] = []
+        if request_text.strip():
+            corpus.append(request_text)
+        corpus.extend(holder.get("captured_outputs", ()))
+        return corpus
+
+    submit_tool = _build_unified_cold_submit_verdict_tool(
+        holder=holder,
+        is_parallel_with_other_tools=lambda: bool(holder.get("parallel_with_other_tools")),
+        spec_corpus_provider=_spec_corpus if request_text.strip() else None,
+        needs_visual_audit=needs_visual,
+        has_local_visual_targets=bool(target_paths) and needs_visual,
+        initial_images_count=len(attached_images),
+        preflight_hard_failures=preflight_hard,
+    )
+
+    def set_parallel(val: bool) -> None:
+        holder["parallel_with_other_tools"] = val
+
+    try:
+        meta = await _run_single_verifier_child(
+            parent_session=parent_session,
+            label="Cold delta re-verification (Round 2)",
+            agent_role=CONTRACT_VERIFIER_ROLE,
+            profile=_cold_adversarial_profile(),
+            prompt=prompt,
+            ro_dir=recheck_dir,
+            ceiling=frozenset(),
+            max_requests=max_requests,
+            max_inspection_turns=1,
+            wall_timeout_s=wall_timeout_s,
+            require_images=bool(attached_images),
+            default_image_max_edge=H2_IMAGE_MAX_EDGE if needs_visual else None,
+            open_browser_tabs=open_browser_tabs,
+            secrets=secrets,
+            holder=holder,
+            submit_verdict_tool=submit_tool,
+            on_parallel_flag=set_parallel,
+            max_tool_trace=H1_MAX_TOOL_TRACE,
+            initial_images=attached_images,
+            target_effort=target_effort,
+            ro_eval_output_limit_chars=UNIFIED_RO_EVAL_OUTPUT_LIMIT_CHARS,
+        )
+    except asyncio.CancelledError:
+        if owns_dir:
+            cleanup_contract_dir(contract_dir)
+        raise
+    except Exception:  # noqa: BLE001
+        logger.debug("Cold delta recheck raised; failing open", exc_info=True)
+        meta = {"ended_by": "error", "requests": 0, "cost_usd": 0.0}
+
+    return _assemble_cold_unified_outcome(
+        holder=holder,
+        meta=meta,
+        contract_dir=contract_dir,
+        h1_dir=recheck_dir,
+        h2_dir=recheck_dir,
+        needs_visual_audit=needs_visual,
+        initial_images_count=len(attached_images),
+        secrets=secrets,
+        is_delta_recheck=True,
     )

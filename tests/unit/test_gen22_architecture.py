@@ -406,7 +406,8 @@ async def test_mcp_manager_call_tool_appends_schema_hint_and_respects_machine_re
     assert len(res.content) == 2
     assert isinstance(res.content[1], TextContent)
     assert "[Schema hint:" in res.content[1].text
-    assert "actions[].type enum=[click, hotkey, wait]" in res.content[1].text
+    assert "INVALID actions[].type='zoom'" in res.content[1].text
+    assert "[click, hotkey, wait]" in res.content[1].text
     assert (res.details or {}).get("mcp_schema_error") is True
 
     # machine_read=True -> no schema hint appended and no tag added.
@@ -516,7 +517,7 @@ async def test_loop_mcp_schema_error_and_autonomous_gui_streak_nudges() -> None:
         for m in ctx.messages
         if isinstance(m, Message) and m.role == "user" and "Tool-schema note:" in (m.text or "")
     ]
-    assert len(schema_nudges) == 1
+    assert len(schema_nudges) == 2
 
     # 2. Pure-GUI streak nudge fires ONCE at 20 stalled pure-GUI steps
     #    (visual_stagnation_streak >= 2) when autonomous_checkpoints=True,
@@ -1480,6 +1481,7 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
     )
     assert reason_mid == "stale_frames_economic"
 
+    # Rewrites > 72,000 stay blocked even on >=100k high-context routes.
     reason_late, _ = _stale_flush_diagnosis(
         msgs,
         context_window=1_050_000,
@@ -1488,14 +1490,14 @@ def test_pruning_dimension_aware_image_tokens_and_32k_rewrite_cap() -> None:
         max_request_images=200,
         model=OPENAI_LARGE_MODEL,
         cache_read_to_write_ratio=0.10,
-        measured_conversation_tokens=50 * 1_104 + 46_000,
+        measured_conversation_tokens=50 * 1_104 + 76_000,
     )
     assert reason_late is None
 
 
 @pytest.mark.asyncio
 async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -1505,7 +1507,7 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     assert eval_tool.EVAL_IMAGE_TALL_DOC_EDGE == 1280
     assert eval_tool.EVAL_IMAGE_TALL_DOC_BATCH_EDGE == 896
 
-    # 1. Ok eval output of 3 KiB stays inline (<= 4 KiB), 5 KiB spills at 4 KiB;
+    # 1. Ok eval output of 3 KiB stays inline (<= 8 KiB), 9 KiB spills at 8 KiB;
     #    error traceback of 5 KiB stays inline (<= 6 KiB)!
     ctx = ToolContext(cwd=str(tmp_path), session_id="gen22-eval-caps")
     try:
@@ -1515,11 +1517,11 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
         assert ok_3k.is_error is False
         assert "spill://" not in ok_3k.text
 
-        ok_5k = await eval_tool.execute_eval(
-            "tc-ok-5k", {"code": "print('A' * 5200)"}, None, None, ctx
+        ok_9k = await eval_tool.execute_eval(
+            "tc-ok-9k", {"code": "print('A' * 9200)"}, None, None, ctx
         )
-        assert ok_5k.is_error is False
-        assert "spill://" in ok_5k.text
+        assert ok_9k.is_error is False
+        assert "spill://" in ok_9k.text
 
         err_res = await eval_tool.execute_eval(
             "tc-err-5k",
@@ -1556,13 +1558,11 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     with Image.open(io.BytesIO(base64.b64decode(single_tall[0].data))) as im:
         assert max(im.size) == 1280
 
-    # Multi-image batch (>=2 with explicit zoom present): landscape 640px,
-    # tall portrait 896px, explicit 1280 preserved!
+    # 2-image batch: landscape 640px, tall portrait 896px; single explicit 1280 preserved!
     batch_blks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": slide_b64, "caption": "slide"},
             {"data_b64": tall_b64, "caption": "doc"},
-            {"data_b64": slide_b64, "caption": "explicit", "max_edge": 1280},
         ],
         context=None,
         tool_call_id="tc-b1",
@@ -1571,7 +1571,15 @@ async def test_eval_output_caps_and_smart_single_vs_batch_image_scaling(tmp_path
     for blk in batch_blks:
         with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
             batch_dims.append(max(im.size))
-    assert batch_dims == [640, 896, 1280]
+    assert batch_dims == [640, 896]
+
+    zoom_blk, _ = eval_tool._process_eval_images(
+        [{"data_b64": slide_b64, "caption": "explicit", "max_edge": 1280}],
+        context=None,
+        tool_call_id="tc-b1-zoom",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(zoom_blk[0].data))) as im:
+        assert max(im.size) == 1280
 
     # H2 tool-level default_max_edge=1280 overrides batch downscaling cleanly!
     h2_blks, _ = eval_tool._process_eval_images(

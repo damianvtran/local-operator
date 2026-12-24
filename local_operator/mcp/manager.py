@@ -5490,6 +5490,7 @@ class McpManager:
                     result.text,
                     raw_schema,
                     rejected_args=prepared.rejected,
+                    outbound_args=outbound,
                 )
                 if schema_hint is not None:
                     extra_blocks.append(TextContent(text="\n" + schema_hint))

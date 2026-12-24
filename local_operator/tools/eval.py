@@ -50,7 +50,6 @@ import base64
 import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -332,6 +331,18 @@ EVAL_IMAGE_MAX_COUNT = 4
 EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT = 3
 EVAL_IMAGE_CONTACT_SHEET_MAX_TILES = 6
 EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE = 1024
+EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE = 500
+EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE = 900
+EVAL_IMAGE_ULTRA_HIGH_RES_EDGE = 1600
+EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE = 1024
+#: Standard POSIX binary directories appended when probing host CLI tools so
+#: minimal daemon PATH values still surface snap/Homebrew/local CLIs without
+#: introducing any new environment variables.
+_STANDARD_POSIX_BIN_DIRS: tuple[str, ...] = (
+    "/snap/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+)
 
 
 class _ResolvedPython(NamedTuple):
@@ -764,10 +775,18 @@ def probe_eval_runtime_capabilities(
 
     py_installed = tuple(m for m in _CAPABILITY_PY_MODULES if m in installed_set)
     py_missing = tuple(m for m in _CAPABILITY_PY_MODULES if m not in installed_set)
+    path_parts = [p for p in path_env.split(os.pathsep) if p] if path_env else []
+    seen_parts = set(path_parts)
+    if os.name != "nt":
+        for extra_dir in _STANDARD_POSIX_BIN_DIRS:
+            if extra_dir not in seen_parts and os.path.isdir(extra_dir):
+                path_parts.append(extra_dir)
+                seen_parts.add(extra_dir)
+    probe_path = os.pathsep.join(path_parts) if path_parts else None
     cli_available = tuple(
         tool
         for tool in _CAPABILITY_CLI_TOOLS
-        if shutil.which(tool, path=path_env or None) is not None
+        if shutil.which(tool, path=probe_path) is not None
     )
     caps = RuntimeCapabilities(
         python_executable=resolved.executable,
@@ -2688,114 +2707,18 @@ def _compose_eval_contact_sheet(
     max_pixels: int,
     png_compress_min_bytes: int,
 ) -> tuple[bytes, str, tuple[int, int]] | None:
-    """Compose 3..6 decoded images into one 2-column labeled contact sheet.
+    """Compose 2..6 decoded images into one 2-column labeled contact sheet.
 
-    Runs strictly off the event loop (called from ``_build_render_result`` via
-    ``asyncio.to_thread``). Returns ``(payload, wire_mime, (width, height))`` or
-    ``None`` if Pillow is unavailable or any tile fails to decode.
+    Backwards-compatible wrapper around :func:`local_operator.imaging.compose_contact_sheet`.
     """
-    if not tiles:
-        return None
-    try:
-        from PIL import Image, ImageDraw, ImageFont
+    from local_operator.imaging import compose_contact_sheet
 
-        from local_operator.imaging import maybe_compress_opaque_png_to_jpeg
-    except Exception:  # noqa: BLE001 — clean fallback to individual images
-        return None
-
-    decoded: list[tuple[Any, str]] = []
-    try:
-        for raw, caption, _orig_w, _orig_h in tiles:
-            with Image.open(io.BytesIO(raw)) as opened:
-                w, h = opened.size
-                if w <= 0 or h <= 0 or w * h > max_pixels:
-                    return None
-                if opened.mode in ("RGBA", "LA", "PA", "RGBa") or (
-                    opened.mode == "P" and "transparency" in opened.info
-                ):
-                    rgba = opened.convert("RGBA")
-                    flat = Image.new("RGB", rgba.size, (255, 255, 255))
-                    flat.paste(rgba, mask=rgba.getchannel("A"))
-                    img = flat
-                elif opened.mode != "RGB":
-                    img = opened.convert("RGB")
-                else:
-                    img = opened.copy()
-                decoded.append((img, caption))
-
-        cols = 2
-        rows = (len(decoded) + cols - 1) // cols
-        pad = 10
-        header_h = 24
-        # Size each cell so the full 2-column grid lands near ``max_edge``
-        # before a final aspect-preserving clamp.
-        cell_w = max(160, (max_edge - pad * (cols + 1)) // cols)
-        cell_h = max(120, int(round(cell_w * 0.75)))
-        if rows >= 3:
-            cell_h = max(120, (max_edge - pad * (rows + 1) - rows * header_h) // rows)
-
-        sheet_w = cols * cell_w + (cols + 1) * pad
-        sheet_h = rows * (cell_h + header_h) + (rows + 1) * pad
-        sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 246, 248))
-        draw = ImageDraw.Draw(sheet)
-        font = ImageFont.load_default()
-
-        for idx, (img, caption) in enumerate(decoded):
-            r = idx // cols
-            c = idx % cols
-            x0 = pad + c * (cell_w + pad)
-            y0 = pad + r * (cell_h + header_h + pad)
-            draw.rectangle(
-                [x0 - 1, y0 - 1, x0 + cell_w, y0 + header_h + cell_h],
-                fill=(255, 255, 255),
-                outline=(196, 202, 210),
-                width=1,
-            )
-            draw.rectangle(
-                [x0, y0, x0 + cell_w - 1, y0 + header_h - 1],
-                fill=(32, 39, 51),
-            )
-            label_text = f"[{idx + 1}] {caption}" if caption else f"[{idx + 1}]"
-            if len(label_text) > 52:
-                label_text = label_text[:49].rstrip() + "..."
-            draw.text((x0 + 6, y0 + 5), label_text, fill=(248, 250, 252), font=font)
-
-            scale = min(cell_w / max(1, img.width), cell_h / max(1, img.height), 1.0)
-            new_w = max(1, int(round(img.width * scale)))
-            new_h = max(1, int(round(img.height * scale)))
-            resized = (
-                img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                if (new_w, new_h) != img.size
-                else img
-            )
-            px = x0 + (cell_w - new_w) // 2
-            py = y0 + header_h + (cell_h - new_h) // 2
-            sheet.paste(resized, (px, py))
-
-        if max(sheet.size) > max_edge:
-            scale = max_edge / max(sheet.size)
-            sheet = sheet.resize(
-                (max(1, int(round(sheet.width * scale))), max(1, int(round(sheet.height * scale)))),
-                Image.Resampling.LANCZOS,
-            )
-
-        out_w, out_h = sheet.size
-        buf = io.BytesIO()
-        sheet.save(buf, format="PNG", optimize=True)
-        payload = buf.getvalue()
-        wire_mime = "image/png"
-        if len(payload) >= png_compress_min_bytes:
-            jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=max_pixels)
-            if jpeg_bytes is not None:
-                payload = jpeg_bytes
-                wire_mime = "image/jpeg"
-        return payload, wire_mime, (out_w, out_h)
-    except Exception:  # noqa: BLE001 — degrade cleanly to individual blocks
-        return None
-    finally:
-        for img, _cap in decoded:
-            with contextlib.suppress(Exception):
-                img.close()
+    return compose_contact_sheet(
+        tiles,
+        max_edge=max_edge,
+        max_pixels=max_pixels,
+        png_compress_min_bytes=png_compress_min_bytes,
+    )
 
 
 def _process_eval_images(
@@ -2862,20 +2785,29 @@ def _process_eval_images(
         and int(item["max_edge"]) > 0
         for item in candidate_items
     )
-    can_auto_tile = (
+    any_ultra_high_res_edge = any(
+        isinstance(item, dict)
+        and isinstance(item.get("max_edge"), int)
+        and not isinstance(item.get("max_edge"), bool)
+        and int(item["max_edge"]) >= EVAL_IMAGE_ULTRA_HIGH_RES_EDGE
+        for item in candidate_items
+    )
+    might_auto_tile = (
         not has_tool_default_edge
-        and not any_explicit_edge
+        and not any_ultra_high_res_edge
         and len(candidate_items) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
     )
-    selected_items = candidate_items if can_auto_tile else raw_images[:EVAL_IMAGE_MAX_COUNT]
+    selected_items = candidate_items if might_auto_tile else raw_images[:EVAL_IMAGE_MAX_COUNT]
 
     decoded_entries: list[tuple[int, str, str, bytes, Any, int | None]] = []
+    entry_errors: list[tuple[int, str]] = []
     for slot_index, entry in enumerate(selected_items):
         display_index = slot_index + 1
         if not isinstance(entry, dict):
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[image {display_index} error: malformed image payload]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
 
         raw_caption = entry.get("caption")
@@ -2894,9 +2826,10 @@ def _process_eval_images(
             try:
                 raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):
-                lines.append(  # i18n: ignore model-facing tool result
+                err_msg = (  # i18n: ignore model-facing tool result
                     f"[{label} error: invalid base64 image data]"
                 )
+                entry_errors.append((slot_index, err_msg))
                 continue
         elif isinstance(img_path, str) and img_path and os.path.isabs(img_path):
             from local_operator.tools.eval_worker import IMAGE_SOURCE_MAX_BYTES
@@ -2910,27 +2843,32 @@ def _process_eval_images(
                 fd = os.open(real_img_path, open_flags)
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    lines.append(  # i18n: ignore model-facing tool result
+                    err_msg = (  # i18n: ignore model-facing tool result
                         f"[{label} error: image path is not a regular file]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
                 if st.st_size <= 0 or st.st_size > IMAGE_SOURCE_MAX_BYTES:
-                    lines.append(  # i18n: ignore model-facing tool result
+                    err_msg = (  # i18n: ignore model-facing tool result
                         f"[{label} error: image file size out of bounds ({st.st_size} bytes)]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
                 with os.fdopen(fd, "rb") as handle:
                     fd = None
                     raw = handle.read(IMAGE_SOURCE_MAX_BYTES + 1)
                 if len(raw) > IMAGE_SOURCE_MAX_BYTES:
-                    lines.append(  # i18n: ignore model-facing tool result
-                        f"[{label} error: image file exceeds {IMAGE_SOURCE_MAX_BYTES:,}-byte limit]"
+                    err_msg = (  # i18n: ignore model-facing tool result
+                        f"[{label} error: image file exceeds "
+                        f"{IMAGE_SOURCE_MAX_BYTES:,}-byte limit]"
                     )
+                    entry_errors.append((slot_index, err_msg))
                     continue
             except OSError as exc:
-                lines.append(  # i18n: ignore model-facing tool result
+                err_msg = (  # i18n: ignore model-facing tool result
                     f"[{label} error: cannot read image file ({exc.strerror or exc})]"
                 )
+                entry_errors.append((slot_index, err_msg))
                 continue
             finally:
                 if fd is not None:
@@ -2939,21 +2877,24 @@ def _process_eval_images(
                     except OSError:
                         pass
         else:
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[{label} error: missing image data]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
         if not raw:
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[{label} error: empty image data]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
 
         info = sniff_image(raw)
         if info is None:
-            lines.append(  # i18n: ignore model-facing tool result
+            err_msg = (  # i18n: ignore model-facing tool result
                 f"[{label} error: unrecognized or corrupt image bytes ({len(raw)} bytes)]"
             )
+            entry_errors.append((slot_index, err_msg))
             continue
 
         raw_edge = entry.get("max_edge")
@@ -2964,7 +2905,31 @@ def _process_eval_images(
         )
         decoded_entries.append((slot_index, caption, label, raw, info, explicit_edge))
 
-    if can_auto_tile and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT:
+    def _is_full_frame(info_obj: Any) -> bool:
+        w = getattr(info_obj, "width", None) or 0
+        h = getattr(info_obj, "height", None) or 0
+        return (
+            w > 0
+            and h > 0
+            and min(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_SHORT_EDGE
+            and max(w, h) >= EVAL_IMAGE_FULL_FRAME_MIN_LONG_EDGE
+        )
+
+    # Auto-tile >=3 valid images when no explicit max_edge was supplied OR when
+    # all images are full-frame renders with caller max_edge < 1600 (preventing
+    # full-frame batches from defeating contact-sheet tiling while preserving
+    # small zoom crops and explicit ultra-high-res inspections).
+    can_auto_tile = (
+        might_auto_tile
+        and len(decoded_entries) >= EVAL_IMAGE_CONTACT_SHEET_MIN_COUNT
+        and (
+            not any_explicit_edge
+            or all(_is_full_frame(info) for _s, _c, _l, _r, info, _e in decoded_entries)
+        )
+    )
+
+    if can_auto_tile:
+        lines.extend(msg for _idx, msg in entry_errors)
         tiles_input = [
             (raw, caption, info.width or 0, info.height or 0)
             for _slot, caption, _label, raw, info, _edge in decoded_entries
@@ -3009,7 +2974,10 @@ def _process_eval_images(
 
     # Non-tiled path (1..2 images, explicit max_edge zoom crops, tool-level
     # zoom override, or Pillow fallback): emit up to EVAL_IMAGE_MAX_COUNT blocks.
-    individual_entries = decoded_entries[:EVAL_IMAGE_MAX_COUNT]
+    lines.extend(msg for idx, msg in entry_errors if idx < EVAL_IMAGE_MAX_COUNT)
+    individual_entries = [
+        entry for entry in decoded_entries if entry[0] < EVAL_IMAGE_MAX_COUNT
+    ][:EVAL_IMAGE_MAX_COUNT]
     is_batch = len(individual_entries) >= 2
     for slot_index, _caption, label, raw, info, explicit_edge in individual_entries:
         if has_tool_default_edge:
@@ -3020,7 +2988,15 @@ def _process_eval_images(
                 EVAL_IMAGE_BATCH_DEFAULT_EDGE if is_batch else EVAL_IMAGE_DEFAULT_EDGE
             )
         if explicit_edge is not None:
-            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(explicit_edge, max_allowed_edge))
+            effective_explicit = explicit_edge
+            if (
+                not has_tool_default_edge
+                and len(individual_entries) == 2
+                and _is_full_frame(info)
+                and effective_explicit > EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE
+            ):
+                effective_explicit = EVAL_IMAGE_PAIR_FULL_FRAME_MAX_EDGE
+            clamped_edge = max(EVAL_IMAGE_MIN_EDGE, min(effective_explicit, max_allowed_edge))
         elif (
             info.width is not None
             and info.height is not None

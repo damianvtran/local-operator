@@ -2842,7 +2842,8 @@ def test_mlt_native_shotcut_timewarp_producer_resolves_resource(tmp_path: Path) 
     mlt_speed_missing = tmp_path / "speed_missing.mlt"
     mlt_speed_missing.write_text(
         '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
-        '<property name="resource">2.0:missing.mp4</property></producer></mlt>',
+        '<property name="resource">2.0:missing.mp4</property></producer>'
+        '<tractor id="t0"><multitrack><track producer="p0"/></multitrack></tractor></mlt>',
         encoding="utf-8",
     )
     findings_speed = check_artifact_integrity(mlt_speed_missing)
@@ -2852,7 +2853,8 @@ def test_mlt_native_shotcut_timewarp_producer_resolves_resource(tmp_path: Path) 
     mlt_warp_missing.write_text(
         '<mlt><producer id="p0"><property name="mlt_service">timewarp</property>'
         '<property name="resource">2.0:clip.mp4</property>'
-        '<property name="warp_resource">missing.mp4</property></producer></mlt>',
+        '<property name="warp_resource">missing.mp4</property></producer>'
+        '<tractor id="t0"><multitrack><track producer="p0"/></multitrack></tractor></mlt>',
         encoding="utf-8",
     )
     findings_warp = check_artifact_integrity(mlt_warp_missing)

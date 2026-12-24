@@ -969,7 +969,7 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
 ) -> None:
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.BASH_OUTPUT_LIMIT_CHARS == 4 * 1024
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EVAL_ERROR_OUTPUT_LIMIT_CHARS == 6 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.TOOL_OUTPUT_LIMIT_CHARS == 8 * 1024
@@ -993,17 +993,18 @@ async def test_20d_exec_output_cap_4kib_while_read_stays_8kib(
     assert bash_res.is_error is False
     assert "spill://" in bash_res.text
 
+    # 6 KiB stays inline in eval (8 KiB cap under Gen 25); 9.6 KiB spills cleanly.
     eval_res = await eval_tool.execute_eval(
         "tc-eval", {"code": f"print(open({str(sample)!r}).read())"}, None, None, ctx
     )
     assert eval_res.is_error is False
-    assert "spill://" in eval_res.text
+    assert "spill://" not in eval_res.text
 
-    eval_small = await eval_tool.execute_eval(
-        "tc-eval-small", {"code": "print('Z' * 2500)"}, None, None, ctx
+    eval_big = await eval_tool.execute_eval(
+        "tc-eval-big", {"code": "print('Z' * 9600)"}, None, None, ctx
     )
-    assert eval_small.is_error is False
-    assert "spill://" not in eval_small.text
+    assert eval_big.is_error is False
+    assert "spill://" in eval_big.text
 
 
 def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
@@ -1015,17 +1016,11 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
 
     slide_1080p = _make_photo_png(1920, 1080)
     tall_doc = _make_photo_png(1034, 1462)
-    # Multi-image batch (>=2 with explicit zoom): landscape 640px, tall portrait
-    # 896px, explicit preserved.
+    # 2-image batch: landscape 640px, tall portrait 896px.
     blocks, _ = eval_tool._process_eval_images(
         [
             {"data_b64": base64.b64encode(slide_1080p).decode("ascii"), "caption": "slide"},
             {"data_b64": base64.b64encode(tall_doc).decode("ascii"), "caption": "doc"},
-            {
-                "data_b64": base64.b64encode(slide_1080p).decode("ascii"),
-                "caption": "explicit",
-                "max_edge": 1500,
-            },
         ],
         context=None,
         tool_call_id="tc-20d-img",
@@ -1036,7 +1031,21 @@ def test_20d_eval_show_image_896_default_and_1024_tall_doc_only() -> None:
             dims.append(im.size)
     assert max(dims[0]) == 640  # 1920x1080 slide at 640px batch default
     assert max(dims[1]) == 896  # tall portrait document gets 896px in batch
-    assert max(dims[2]) == 1500  # explicit max_edge preserved
+
+    # Single explicit zoom preserves max_edge=1500.
+    z_blocks, _ = eval_tool._process_eval_images(
+        [
+            {
+                "data_b64": base64.b64encode(slide_1080p).decode("ascii"),
+                "caption": "explicit",
+                "max_edge": 1500,
+            },
+        ],
+        context=None,
+        tool_call_id="tc-20d-zoom",
+    )
+    with Image.open(io.BytesIO(base64.b64decode(z_blocks[0].data))) as im:
+        assert max(im.size) == 1500
 
     # Single-image calls: 768px landscape, 1280px tall portrait.
     s_slide, _ = eval_tool._process_eval_images(
@@ -1093,14 +1102,14 @@ def test_20d_slice_1f_rewrite_token_cap_45k_and_breakeven_10() -> None:
     )
     assert reason_ok == "stale_frames_economic"
 
-    # 52,000 surviving rewrite tokens (> 45,000 cap), even though breakeven ~ 8.3 <= 10.0 -> DEFERS!
+    # 76,000 surviving rewrite tokens (> 72,000 Gen 25 high-context cap) -> DEFERS!
     reason_capped = stale_flush_reason(
         msgs,
         context_window=1_000_000,
         max_frames=120,
         max_request_images=120,
         cache_read_to_write_ratio=0.10,
-        measured_conversation_tokens=114_400,  # ~62.4k freed + 52k surviving
+        measured_conversation_tokens=138_400,  # ~62.4k freed + 76k surviving
     )
     assert reason_capped is None
 
@@ -1181,8 +1190,8 @@ def test_20d_kickoff_prompt_schema_traps_examples_and_system_md_sha(tmp_path: Pa
     assert "Batch UI sequences." in prompt
     bullets = [line for line in prompt.splitlines() if line.startswith("- **")]
     assert len(bullets) == 3
-    assert sum(len(b.split()) for b in bullets) <= 320
-    assert len(prompt) < 2500
+    assert sum(len(b.split()) for b in bullets) <= 360
+    assert len(prompt) < 2950
 
     # system.md updates + exact no_workspace SHA-256 invariance.
     ws_md = render_template(

@@ -3181,6 +3181,27 @@ def _count_mlt_unmuted_audio_tracks(root: ET.Element) -> int:
     return count
 
 
+_MLT_CLOCK_TIMECODE_RE = re.compile(
+    r"^(?:(?P<h>\d+):)?(?P<m>\d{1,2}):(?P<s>\d{1,2}(?:[.,]\d+)?)$"
+)
+_MLT_FRAME_INT_RE = re.compile(r"^-?\d+$")
+_MLT_SYNTHETIC_PRODUCER_IDS: frozenset[str] = frozenset({"black", "background", "bg"})
+
+
+def _parse_mlt_timecode(raw: str) -> tuple[str, float]:
+    """Classify an MLT ``in``/``out`` attribute as clock seconds, frame int, or invalid."""
+    val = raw.strip()
+    if _MLT_FRAME_INT_RE.match(val):
+        return "frames", float(int(val))
+    m = _MLT_CLOCK_TIMECODE_RE.match(val)
+    if m is not None:
+        hours = int(m.group("h") or 0)
+        minutes = int(m.group("m"))
+        seconds = float(m.group("s").replace(",", "."))
+        return "clock", hours * 3600.0 + minutes * 60.0 + seconds
+    return "invalid", 0.0
+
+
 def _check_mlt_integrity(
     target: Path,
     *,
@@ -3306,6 +3327,152 @@ def _check_mlt_integrity(
                     "file path on disk and re-verify the .mlt project."
                 ),
                 blocking=True,
+            )
+        )
+
+    # Generic MLT structural checks: timeline presence, producer-reference
+    # integrity, and in/out timecode consistency.
+    declared_ids: set[str] = set()
+    has_timeline_ref = False
+    dangling_refs: list[str] = []
+    timecode_issues: list[str] = []
+    entry_tc_kinds: set[str] = set()
+
+    for elem in root.iter():
+        tag = _local_name(elem.tag)
+        if tag in ("producer", "chain", "playlist", "tractor", "multitrack"):
+            eid = (elem.attrib.get("id") or "").strip()
+            if eid:
+                declared_ids.add(eid)
+
+    for elem in root.iter():
+        tag = _local_name(elem.tag)
+        if tag == "playlist":
+            for child in elem:
+                if _local_name(child.tag) == "entry":
+                    has_timeline_ref = True
+                    pref = (child.attrib.get("producer") or "").strip()
+                    if (
+                        pref
+                        and pref not in declared_ids
+                        and pref.lower() not in _MLT_SYNTHETIC_PRODUCER_IDS
+                    ):
+                        dangling_refs.append(f"entry producer='{pref}'")
+        elif tag == "tractor":
+            for sub in elem.iter():
+                if _local_name(sub.tag) == "track":
+                    has_timeline_ref = True
+                    pref = (sub.attrib.get("producer") or "").strip()
+                    if (
+                        pref
+                        and pref not in declared_ids
+                        and pref.lower() not in _MLT_SYNTHETIC_PRODUCER_IDS
+                    ):
+                        dangling_refs.append(f"track producer='{pref}'")
+
+        if tag in ("entry", "producer", "chain"):
+            raw_in = (elem.attrib.get("in") or "").strip()
+            raw_out = (elem.attrib.get("out") or "").strip()
+            in_parsed = _parse_mlt_timecode(raw_in) if raw_in else None
+            out_parsed = _parse_mlt_timecode(raw_out) if raw_out else None
+            elem_label = (elem.attrib.get("id") or elem.attrib.get("producer") or tag).strip()
+            if in_parsed is not None and (in_parsed[0] == "invalid" or in_parsed[1] < 0):
+                timecode_issues.append(f"{tag} '{elem_label}' invalid in='{raw_in}'")
+            if out_parsed is not None and (out_parsed[0] == "invalid" or out_parsed[1] < 0):
+                timecode_issues.append(f"{tag} '{elem_label}' invalid out='{raw_out}'")
+            if (
+                in_parsed is not None
+                and out_parsed is not None
+                and in_parsed[0] != "invalid"
+                and out_parsed[0] != "invalid"
+            ):
+                if in_parsed[0] != out_parsed[0]:
+                    timecode_issues.append(
+                        f"{tag} '{elem_label}' mixes timecode formats "
+                        f"(in='{raw_in}' vs out='{raw_out}')"
+                    )
+                elif out_parsed[1] < in_parsed[1]:
+                    timecode_issues.append(
+                        f"{tag} '{elem_label}' inverted bounds (in='{raw_in}' > out='{raw_out}')"
+                    )
+            if tag == "entry":
+                for parsed in (in_parsed, out_parsed):
+                    if parsed is None or parsed[0] == "invalid":
+                        continue
+                    if parsed[0] == "clock" or (parsed[0] == "frames" and parsed[1] > 0):
+                        entry_tc_kinds.add(parsed[0])
+
+    if len(entry_tc_kinds) > 1:
+        timecode_issues.append("timeline entries mix clock and frame-count in/out encodings")
+
+    if not has_timeline_ref:
+        findings.append(
+            IntegrityFinding(
+                code="MLT_MISSING_TIMELINE",
+                severity="error",
+                path=str(target),
+                location="mlt",
+                message=(
+                    "MLT project declares no <playlist> entries or <tractor> tracks "
+                    "(empty/unplayable timeline)."
+                ),
+                remediation_hint=(
+                    "Ensure the .mlt file contains at least one <playlist>/<entry> or "
+                    "<tractor>/<track> referencing valid declared producers."
+                ),
+                blocking=True,
+            )
+        )
+
+    if dangling_refs:
+        shown_refs = "; ".join(dangling_refs[:MAX_FINDING_SAMPLES])
+        extra_refs = (
+            f" (+{len(dangling_refs) - MAX_FINDING_SAMPLES} more)"
+            if len(dangling_refs) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="MLT_DANGLING_PRODUCER_REF",
+                severity="error",
+                path=str(target),
+                location=dangling_refs[0],
+                message=(
+                    f"MLT timeline references undeclared producer/playlist ID(s): "
+                    f"{shown_refs}{extra_refs}."
+                ),
+                remediation_hint=(
+                    "Ensure every <entry producer=...> and <track producer=...> matches a "
+                    "declared <producer>, <chain>, <playlist>, or <tractor> id."
+                ),
+                blocking=True,
+                affected_count=len(dangling_refs),
+            )
+        )
+
+    if timecode_issues:
+        shown_tc = "; ".join(timecode_issues[:MAX_FINDING_SAMPLES])
+        extra_tc = (
+            f" (+{len(timecode_issues) - MAX_FINDING_SAMPLES} more)"
+            if len(timecode_issues) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="MLT_INCONSISTENT_TIMECODE_ATTR",
+                severity="error",
+                path=str(target),
+                location=timecode_issues[0],
+                message=(
+                    f"MLT project has invalid or inconsistent in/out timecodes: "
+                    f"{shown_tc}{extra_tc}."
+                ),
+                remediation_hint=(
+                    "Use consistent non-negative in/out timecodes with out >= in across "
+                    "producers and timeline entries."
+                ),
+                blocking=True,
+                affected_count=len(timecode_issues),
             )
         )
 
@@ -3869,6 +4036,165 @@ def check_uncommitted_scratchpad_deliverables(
 # ---------------------------------------------------------------------------
 
 
+_OOXML_MEDIA_ARCHIVE_EXTS: frozenset[str] = frozenset(
+    {".pptx", ".xlsx", ".xlsm", ".docx"}
+)
+_ODF_MEDIA_ARCHIVE_EXTS: frozenset[str] = frozenset({".odp", ".ods", ".odt"})
+_OOXML_MEDIA_PREFIXES: tuple[str, ...] = ("ppt/media/", "xl/media/", "word/media/")
+_ODF_MEDIA_PREFIXES: tuple[str, ...] = ("pictures/", "media/")
+
+
+def _source_member_from_rels_path(rels_member: str) -> str:
+    """Invert ``_rels_path_for`` to derive the OPC part owning a ``.rels`` file."""
+    norm = rels_member.lstrip("/")
+    if norm.lower() == "_rels/.rels":
+        return ""
+    marker = "/_rels/"
+    idx = norm.rfind(marker)
+    if idx != -1 and norm.endswith(".rels"):
+        parent = norm[:idx]
+        base = norm[idx + len(marker) : -len(".rels")]
+        return f"{parent}/{base}" if parent else base
+    if norm.startswith("_rels/") and norm.endswith(".rels"):
+        return norm[len("_rels/") : -len(".rels")]
+    return ""
+
+
+def check_archive_media_refs(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[IntegrityFinding]:
+    """Verify embedded media refs in OOXML/ODF archives resolve to non-empty entries."""
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix not in _OOXML_MEDIA_ARCHIVE_EXTS and suffix not in _ODF_MEDIA_ARCHIVE_EXTS:
+        return []
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if st.st_size <= 0 or st.st_size > max_file_bytes:
+        return []
+
+    path_str = str(target)
+    broken: list[str] = []
+    try:
+        with zipfile.ZipFile(target, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            budget = XmlReadBudget()
+            if suffix in _OOXML_MEDIA_ARCHIVE_EXTS:
+                rels_members = sorted(
+                    n for n in member_map if n.lower().endswith(".rels")
+                )
+                for rels_name in rels_members:
+                    source_member = _source_member_from_rels_path(rels_name)
+                    raw = safe_read_zip_member(zf, member_map[rels_name], budget=budget)
+                    root = safe_parse_xml_bytes(raw, context=rels_name)
+                    for child in root:
+                        if _local_name(child.tag) != "Relationship":
+                            continue
+                        if (child.attrib.get("TargetMode") or "").strip().lower() == "external":
+                            continue
+                        rel_type = (child.attrib.get("Type") or "").strip().lower()
+                        raw_target = (child.attrib.get("Target") or "").strip()
+                        if not raw_target or raw_target.startswith(
+                            ("http://", "https://", "mailto:", "data:", "#")
+                        ):
+                            continue
+                        resolved = resolve_ooxml_target(source_member, raw_target)
+                        resolved_low = resolved.lower()
+                        is_media = resolved_low.startswith(
+                            _OOXML_MEDIA_PREFIXES
+                        ) or rel_type.endswith(("/image", "/media", "/audio", "/video"))
+                        if not is_media:
+                            continue
+                        info = _lookup_member(member_map, resolved)
+                        if info is None:
+                            cleaned = raw_target.split("#", 1)[0].strip().lstrip("/")
+                            if cleaned:
+                                info = _lookup_member(member_map, posixpath.normpath(cleaned))
+                        if info is None or info.file_size <= 0:
+                            reason = "missing" if info is None else "empty (0 bytes)"
+                            broken.append(f"{rels_name}: {raw_target} -> {resolved} ({reason})")
+            else:
+                for xml_name in ("content.xml", "styles.xml"):
+                    xml_info = _lookup_member(member_map, xml_name)
+                    if xml_info is None:
+                        continue
+                    raw = safe_read_zip_member(zf, xml_info, budget=budget)
+                    root = safe_parse_xml_bytes(raw, context=xml_name)
+                    for elem in root.iter():
+                        for attr_k, attr_v in elem.attrib.items():
+                            if _local_name(attr_k) != "href":
+                                continue
+                            href = (attr_v or "").split("#", 1)[0].strip()
+                            if not href or href.startswith(
+                                ("http://", "https://", "mailto:", "data:", "file:")
+                            ):
+                                continue
+                            norm_href = posixpath.normpath(href.lstrip("./"))
+                            if not norm_href.lower().startswith(_ODF_MEDIA_PREFIXES):
+                                continue
+                            info = _lookup_member(member_map, norm_href)
+                            if info is None or info.file_size <= 0:
+                                reason = "missing" if info is None else "empty (0 bytes)"
+                                broken.append(f"{xml_name}: {href} -> {norm_href} ({reason})")
+    except (OoxmlSafetyError, zipfile.BadZipFile, ET.ParseError, KeyError, OSError):
+        return []
+
+    if not broken:
+        return []
+    shown = "; ".join(broken[:MAX_FINDING_SAMPLES])
+    extra = (
+        f" (+{len(broken) - MAX_FINDING_SAMPLES} more)"
+        if len(broken) > MAX_FINDING_SAMPLES
+        else ""
+    )
+    return [
+        IntegrityFinding(
+            code="ARCHIVE_BROKEN_MEDIA_REF",
+            severity="error",
+            path=path_str,
+            location=broken[0],
+            message=f"Archive references missing or empty embedded media: {shown}{extra}.",
+            remediation_hint=(
+                "Re-embed the referenced media asset(s) or remove the broken relationship "
+                "entry and re-save the document."
+            ),
+            blocking=True,
+            affected_count=len(broken),
+        )
+    ]
+
+
+def check_xlsx_uncached_formula_count(
+    path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> IntegrityFinding | None:
+    """Return an informational finding reporting exact uncached formula count in ``.xlsx``."""
+    target = Path(path)
+    if target.suffix.lower() not in (".xlsx", ".xlsm"):
+        return None
+    fp = capture_structural_fingerprint(target, max_file_bytes=max_file_bytes)
+    if fp is None or fp.kind != "xlsx" or fp.missing_cached_formula_count <= 0:
+        return None
+    count = fp.missing_cached_formula_count
+    return IntegrityFinding(
+        code="XLSX_UNCACHED_FORMULA_COUNT",
+        severity="warning",
+        path=str(target),
+        location=f"{count} uncached formula(s)",
+        message=(
+            f"Spreadsheet contains {count} formula cell(s) without cached <v> values; "
+            "recalculate via LibreOffice if downstream readers do not evaluate formulas."
+        ),
+        blocking=False,
+        affected_count=count,
+    )
+
+
 def check_artifact_integrity(
     path: Path,
     *,
@@ -3887,15 +4213,26 @@ def check_artifact_integrity(
 
     suffix = target.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
-        return inspect_xlsx(
+        findings = inspect_xlsx(
             target, max_file_bytes=max_file_bytes, collect_preview_rows=False
         ).findings
+        if not any(f.code in ("XLSX_CORRUPT", "OOXML_UNSAFE") for f in findings):
+            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
+        return findings
     if suffix == ".pptx":
-        return inspect_pptx(
+        findings = inspect_pptx(
             target, max_file_bytes=max_file_bytes, request_text=request_text
         ).findings
+        if not any(f.code in ("PPTX_CORRUPT", "OOXML_UNSAFE") for f in findings):
+            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
+        return findings
     if suffix == ".docx":
-        return inspect_docx(target, max_file_bytes=max_file_bytes).findings
+        findings = inspect_docx(target, max_file_bytes=max_file_bytes).findings
+        if not any(f.code in ("DOCX_CORRUPT", "OOXML_UNSAFE") for f in findings):
+            findings.extend(check_archive_media_refs(target, max_file_bytes=max_file_bytes))
+        return findings
+    if suffix in _ODF_MEDIA_ARCHIVE_EXTS:
+        return check_archive_media_refs(target, max_file_bytes=max_file_bytes)
     if suffix == ".pdf":
         return _check_pdf_integrity(target, max_file_bytes=max_file_bytes)
     if suffix == ".mlt":

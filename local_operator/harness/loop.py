@@ -117,6 +117,7 @@ from local_operator.harness.types import (
     Aside,
     AttachmentContent,
     AudioContent,
+    CapturedFrame,
     ChatRequest,
     ConsumerCut,
     Content,
@@ -1121,14 +1122,29 @@ AUTONOMOUS_CHECKPOINT_STEPS: tuple[int, ...] = (65, 120)
 #: autonomous strategic checkpoint switches to a GUI-runaway pivot prompt.
 AUTONOMOUS_GUI_CHECKPOINT_RATIO = 0.75
 #: Repeated MCP argument/schema validation errors in one turn before emitting
-#: a single schema-compliance cue (zero prefix wipe; once-per-turn latch).
+#: a schema-compliance cue (zero prefix wipe; allows up to 2 nudges per turn
+#: with a 2-step cooldown when a second schema error occurs).
 MCP_SCHEMA_ERROR_NUDGE_THRESHOLD = 1
+MAX_MCP_SCHEMA_ERROR_NUDGES = 2
+MCP_SCHEMA_ERROR_NUDGE_COOLDOWN_STEPS = 2
 #: Consecutive single-tool read/glob/grep/eval/simple-bash turns before an
 #: autonomous turn receives a compact parallel-batching nudge (strictly gated
 #: on ``config.autonomous_checkpoints``).
-SEQUENTIAL_PROBE_BATCH_WARNING = 4
-MAX_SEQUENTIAL_PROBE_NUDGES = 2
-SEQUENTIAL_PROBE_COOLDOWN_STEPS = 12
+SEQUENTIAL_PROBE_BATCH_WARNING = 3
+MAX_SEQUENTIAL_PROBE_NUDGES = 3
+SEQUENTIAL_PROBE_COOLDOWN_STEPS = 10
+#: Remaining wall-clock threshold (seconds) for the once-per-run baseline-first
+#: final advisory (strictly gated on ``config.remaining_wall_s_provider is not
+#: None`` and ``config.autonomous_checkpoints`` -> 100% no-op on uncapped
+#: #5622 sessions).
+WALL_BASELINE_FINAL_ADVISORY_S = 300.0
+#: Minimum count of un-zoomed ``read`` image results in one parallel turn
+#: before auto-tiling them into a 1024px 2-column labeled contact sheet.
+READ_BATCH_CONTACT_SHEET_MIN_COUNT = 3
+READ_BATCH_CONTACT_SHEET_MAX_TILES = 6
+READ_BATCH_CONTACT_SHEET_MAX_EDGE = 1024
+_FILE_MUTATION_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
+_COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 #: Cumulative fruitless passive wait duration thresholds (seconds) for the
 #: wall-capped wait-loop circuit breaker (strictly gated on
 #: ``config.remaining_wall_s_provider is not None`` and
@@ -1302,9 +1318,9 @@ MCP_SCHEMA_ERROR_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
     "chords into a single-key field)."
 )
 SEQUENTIAL_PROBE_BATCH_NUDGE_PROMPT = (  # i18n: ignore model-facing prompt
-    "Efficiency note: 4+ consecutive single-tool turns. Batch independent "
-    "read/glob/grep calls in parallel or combine sequential shell checks with "
-    "'&&' (or one eval cell) in a single turn."
+    "Efficiency note: 3+ consecutive single-tool turns. Batch independent "
+    "read/glob/grep calls in parallel, combine sequential shell probes with "
+    "'&&', or merge adjacent Python checks into ONE eval cell."
 )
 WAIT_CIRCUIT_BREAKER_SOFT_PROMPT = (  # i18n: ignore model-facing prompt
     "Wait-loop guard: >120s cumulative spent in passive waits on unchanged "
@@ -4523,11 +4539,17 @@ class AgentLoop:
         gui_tool_steps = 0
         consecutive_pure_gui_steps = 0
         mcp_schema_errors = 0
+        mcp_schema_error_nudges = 0
+        last_mcp_schema_error_count_nudged = 0
+        last_mcp_schema_nudge_step = -MCP_SCHEMA_ERROR_NUDGE_COOLDOWN_STEPS
         checkpoint_steps_fired: set[int] = set()
         wall_checkpoints_fired: set[int] = set()
+        final_300s_advisory_fired = False
+        last_deliverable_mutation_monotonic: float | None = None
+        compute_steps_since_mutation = 0
+        had_persisted_deliverable = False
         gui_early_checkpoint_fired = False
         gui_streak_nudge_fired = False
-        mcp_schema_error_nudge_fired = False
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
         nameless_call_recoveries = 0
@@ -6104,6 +6126,28 @@ class AgentLoop:
                             for result in tool_results
                             if result.is_error and (result.details or {}).get("mcp_schema_error")
                         )
+                        mutated_this_step = any(
+                            _normalize_tool_name(call.name) in _FILE_MUTATION_TOOL_NAMES
+                            and not result.is_error
+                            for call, result in zip(assistant.tool_calls, tool_results)
+                        )
+                        if not mutated_this_step and config.has_persisted_deliverable is not None:
+                            try:
+                                now_has_deliverable = bool(config.has_persisted_deliverable())
+                            except Exception:  # noqa: BLE001
+                                now_has_deliverable = had_persisted_deliverable
+                            if now_has_deliverable and not had_persisted_deliverable:
+                                mutated_this_step = True
+                            had_persisted_deliverable = now_has_deliverable
+                        if mutated_this_step:
+                            last_deliverable_mutation_monotonic = time.monotonic()
+                            compute_steps_since_mutation = 0
+                            had_persisted_deliverable = True
+                        elif any(
+                            _normalize_tool_name(call.name) in _COMPUTE_LOOP_TOOL_NAMES
+                            for call in assistant.tool_calls
+                        ):
+                            compute_steps_since_mutation += 1
                     progress = no_progress.observe_batch(
                         assistant.tool_calls,
                         tool_results,
@@ -6312,15 +6356,23 @@ class AgentLoop:
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
                     if (
                         has_more_tool_calls
-                        and not mcp_schema_error_nudge_fired
+                        and mcp_schema_error_nudges < MAX_MCP_SCHEMA_ERROR_NUDGES
                         and mcp_schema_errors >= MCP_SCHEMA_ERROR_NUDGE_THRESHOLD
+                        and mcp_schema_errors > last_mcp_schema_error_count_nudged
+                        and (
+                            mcp_schema_error_nudges == 0
+                            or (tool_steps - last_mcp_schema_nudge_step)
+                            >= MCP_SCHEMA_ERROR_NUDGE_COOLDOWN_STEPS
+                        )
                         and _has_workspace_or_shell_tools(context.tools)
                     ):
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,
                         )
 
-                        mcp_schema_error_nudge_fired = True
+                        mcp_schema_error_nudges += 1
+                        last_mcp_schema_error_count_nudged = mcp_schema_errors
+                        last_mcp_schema_nudge_step = tool_steps
                         schema_nudge = Message.user(
                             MCP_SCHEMA_ERROR_NUDGE_PROMPT,
                             provider_payload={RENDERED_INJECTION_KEY: True},
@@ -6395,8 +6447,6 @@ class AgentLoop:
                     if (
                         has_more_tool_calls
                         and config.autonomous_checkpoints
-                        and config.wall_budget_s is not None
-                        and config.wall_budget_s > 0
                         and config.remaining_wall_s_provider is not None
                     ):
                         rem_wall_val: float | None = None
@@ -6410,20 +6460,23 @@ class AgentLoop:
                             and math.isfinite(rem_wall_val)
                             and rem_wall_val >= 0.0
                         ):
-                            elapsed_frac = 1.0 - (float(rem_wall_val) / float(config.wall_budget_s))
-                            wall_pct: int | None = None
-                            if elapsed_frac >= 0.80 and 80 not in wall_checkpoints_fired:
-                                wall_pct = 80
-                            elif elapsed_frac >= 0.50 and 50 not in wall_checkpoints_fired:
-                                wall_pct = 50
-                            if wall_pct is not None:
-                                has_deliverable = False
-                                if config.has_persisted_deliverable is not None:
-                                    try:
-                                        has_deliverable = bool(config.has_persisted_deliverable())
-                                    except Exception:  # noqa: BLE001
-                                        has_deliverable = False
-                                if not has_deliverable:
+                            has_deliverable = had_persisted_deliverable
+                            if config.has_persisted_deliverable is not None:
+                                try:
+                                    has_deliverable = bool(config.has_persisted_deliverable())
+                                except Exception:  # noqa: BLE001
+                                    has_deliverable = had_persisted_deliverable
+                            wall_emitted_this_step = False
+                            if config.wall_budget_s is not None and config.wall_budget_s > 0:
+                                elapsed_frac = 1.0 - (
+                                    float(rem_wall_val) / float(config.wall_budget_s)
+                                )
+                                wall_pct: int | None = None
+                                if elapsed_frac >= 0.80 and 80 not in wall_checkpoints_fired:
+                                    wall_pct = 80
+                                elif elapsed_frac >= 0.50 and 50 not in wall_checkpoints_fired:
+                                    wall_pct = 50
+                                if wall_pct is not None and not has_deliverable:
                                     from local_operator.compaction.cutpoint import (
                                         RENDERED_INJECTION_KEY,
                                     )
@@ -6441,9 +6494,10 @@ class AgentLoop:
                                     else:
                                         wall_text = (  # i18n: ignore model-facing prompt
                                             "[Wall-time checkpoint (50% elapsed): no final "
-                                            "deliverable is saved on disk yet. Export/save a "
-                                            "complete working baseline to the requested output "
-                                            "path before continuing iterative refinement.]"
+                                            "deliverable or completed target state recorded "
+                                            "yet. Export/save a complete working baseline to "
+                                            "the requested output path before continuing "
+                                            "iterative refinement.]"
                                         )
                                     wall_msg = Message.user(
                                         wall_text,
@@ -6453,6 +6507,35 @@ class AgentLoop:
                                     new_messages.append(wall_msg)
                                     yield MessageStartEvent(message=wall_msg)
                                     yield MessageEndEvent(message=wall_msg)
+                                    wall_emitted_this_step = True
+                            stale_compute_loop = compute_steps_since_mutation >= 4 and (
+                                last_deliverable_mutation_monotonic is None
+                                or (time.monotonic() - last_deliverable_mutation_monotonic) >= 0.0
+                            )
+                            if (
+                                not wall_emitted_this_step
+                                and not final_300s_advisory_fired
+                                and 0.0 < float(rem_wall_val) <= WALL_BASELINE_FINAL_ADVISORY_S
+                                and (not has_deliverable or stale_compute_loop)
+                            ):
+                                from local_operator.compaction.cutpoint import (
+                                    RENDERED_INJECTION_KEY,
+                                )
+
+                                final_300s_advisory_fired = True
+                                advisory_300s_text = (  # i18n: ignore model-facing prompt
+                                    "[Wall-time advisory (<=5m left): persist and verify a "
+                                    "complete baseline deliverable at the target output path "
+                                    "NOW before any further optimization or exploration.]"
+                                )
+                                advisory_300s_msg = Message.user(
+                                    advisory_300s_text,
+                                    provider_payload={RENDERED_INJECTION_KEY: True},
+                                )
+                                context.messages.append(advisory_300s_msg)
+                                new_messages.append(advisory_300s_msg)
+                                yield MessageStartEvent(message=advisory_300s_msg)
+                                yield MessageEndEvent(message=advisory_300s_msg)
                     if has_more_tool_calls and progress.unchanged:
                         from local_operator.compaction.cutpoint import (
                             RENDERED_INJECTION_KEY,
@@ -10881,6 +10964,154 @@ class AgentLoop:
             details={**(details or {}), "__synthetic": True},
         )
 
+    @staticmethod
+    def _compose_read_image_chunk(
+        chunk_items: Sequence[tuple[str, str, str]],
+        *,
+        revision_id: str,
+    ) -> tuple[ImageContent, tuple[int, int], list[tuple[str, str]]] | None:
+        """Decode and tile one chunk of ``read`` image results off the event loop."""
+        from local_operator.imaging import compose_contact_sheet
+        from local_operator.media import sniff_image
+
+        tiles: list[tuple[bytes, str, int, int]] = []
+        meta: list[tuple[str, str]] = []
+        hasher = hashlib.sha256()
+        for data_b64, basename, _call_id in chunk_items:
+            try:
+                raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError):
+                return None
+            info = sniff_image(raw)
+            if info is None:
+                return None
+            w = info.width or 0
+            h = info.height or 0
+            dims = f"{w}x{h}" if w and h else "?"
+            tiles.append((raw, basename, w, h))
+            meta.append((basename, dims))
+            hasher.update(hashlib.sha256(raw).digest())
+            hasher.update(basename.encode("utf-8", "replace"))
+
+        composed = compose_contact_sheet(
+            tiles,
+            max_edge=READ_BATCH_CONTACT_SHEET_MAX_EDGE,
+        )
+        if composed is None:
+            return None
+        payload, mime_type, sheet_dims = composed
+        rev = revision_id
+        if len(rev) > 256:
+            rev = hashlib.sha256(rev.encode("utf-8")).hexdigest()
+        block = ImageContent(
+            data=base64.b64encode(payload).decode("ascii"),
+            mime_type=mime_type,
+            source_sha256=hasher.hexdigest(),
+            captured_frame=CapturedFrame(
+                producer_scope="builtin:read",
+                stream_id="batch_sheet",
+                revision_id=rev,
+            ),
+        )
+        return block, sheet_dims, meta
+
+    async def _maybe_tile_read_image_batch(
+        self,
+        context: LoopContext,
+        results: list[ToolResult],
+    ) -> list[ToolResult]:
+        """Auto-tile >=3 parallel ``read`` image results into 1024px contact sheets.
+
+        Preserves every ``tool_call_id`` pairing and keeps 1-2 image reads (and
+        any ranged/zoomed reads) completely untouched at full ``read`` resolution.
+        """
+        eligible_indices: list[int] = []
+        for idx, res in enumerate(results):
+            if res.tool_name != "read" or res.is_error:
+                continue
+            img_blocks = [b for b in res.content if isinstance(b, ImageContent)]
+            if len(img_blocks) != 1:
+                continue
+            args = _call_arguments(context, res.tool_call_id)
+            details = res.details if isinstance(res.details, Mapping) else {}
+            if any(
+                (isinstance(args, Mapping) and args.get(k) is not None)
+                or details.get(k) is not None
+                for k in ("range", "offset", "limit", "pages", "zoom", "crop")
+            ):
+                continue
+            eligible_indices.append(idx)
+
+        if len(eligible_indices) < READ_BATCH_CONTACT_SHEET_MIN_COUNT:
+            return results
+
+        tiled = list(results)
+        for chunk_idx, start in enumerate(
+            range(0, len(eligible_indices), READ_BATCH_CONTACT_SHEET_MAX_TILES)
+        ):
+            chunk = eligible_indices[start : start + READ_BATCH_CONTACT_SHEET_MAX_TILES]
+            if len(chunk) < READ_BATCH_CONTACT_SHEET_MIN_COUNT:
+                continue
+            chunk_items: list[tuple[str, str, str]] = []
+            for slot_num, res_idx in enumerate(chunk, start=1):
+                res = tiled[res_idx]
+                img_block = next(b for b in res.content if isinstance(b, ImageContent))
+                args = _call_arguments(context, res.tool_call_id)
+                details = res.details if isinstance(res.details, Mapping) else {}
+                raw_path = (
+                    details.get("path")
+                    or (args.get("path") if isinstance(args, Mapping) else None)
+                    or ""
+                )
+                basename = os.path.basename(str(raw_path).strip()) if raw_path else ""
+                if not basename:
+                    basename = f"image_{slot_num}"
+                chunk_items.append((img_block.data, basename, res.tool_call_id))
+
+            first_call_id = tiled[chunk[0]].tool_call_id or "read"
+            composed = await asyncio.to_thread(
+                self._compose_read_image_chunk,
+                chunk_items,
+                revision_id=f"{first_call_id}:{chunk_idx}",
+            )
+            if composed is None:
+                continue
+            sheet_block, (sheet_w, sheet_h), meta = composed
+
+            for slot_idx, res_idx in enumerate(chunk[:-1]):
+                res = tiled[res_idx]
+                basename, dims = meta[slot_idx]
+                placeholder = TextContent(
+                    text=(
+                        f"[Image tiled at slot [{slot_idx + 1}] in this turn's "
+                        f"contact sheet: {basename} ({dims})]"
+                    )
+                )
+                new_content: list[Content] = [
+                    placeholder if isinstance(b, ImageContent) else b for b in res.content
+                ]
+                tiled[res_idx] = res.model_copy(update={"content": new_content})
+
+            last_idx = chunk[-1]
+            last_res = tiled[last_idx]
+            legend = ", ".join(
+                f"[{i}] {basename} ({dims})" for i, (basename, dims) in enumerate(meta, start=1)
+            )
+            legend_block = TextContent(
+                text=(
+                    f"[contact sheet: {len(chunk)} read images tiled "
+                    f"({sheet_w}x{sheet_h}): {legend}; call read(path=...) "
+                    "on 1 file alone for full 1024px zoom]"
+                )
+            )
+            last_content: list[Content] = [
+                sheet_block if isinstance(b, ImageContent) else b for b in last_res.content
+            ]
+            last_content.append(legend_block)
+            tiled[last_idx] = last_res.model_copy(update={"content": last_content})
+
+        return tiled
+
     async def _append_results(
         self,
         context: LoopContext,
@@ -10892,6 +11123,7 @@ class AgentLoop:
         evidence_signal: AbortSignal | None = None,
         condition_evidence: bool = False,
     ) -> None:
+        results = await self._maybe_tile_read_image_batch(context, results)
         for index, result in enumerate(results):
             # Idempotent backstop for a path that skipped the runner's step:
             # consumes any source evidence still attached BEFORE the row persists.

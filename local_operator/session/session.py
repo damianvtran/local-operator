@@ -6652,6 +6652,7 @@ class Session:
         self._contract_verifier_summary: str = ""
         self._contract_verifier_defect_checks: list[str] = []
         self._contract_verifier_tool_trace: list[str] = []
+        self._contract_verifier_transcripts: dict[str, str] = {}
         self._visual_inspector_ran: bool = False
         self._visual_inspector_verdict: str | None = None
         self._visual_inspector_outcome: str | None = None
@@ -23350,6 +23351,7 @@ class Session:
             "contract_verifier_summary": self._contract_verifier_summary,
             "contract_verifier_defect_checks": list(self._contract_verifier_defect_checks),
             "contract_verifier_tool_trace": list(self._contract_verifier_tool_trace),
+            "contract_verifier_transcripts": dict(self._contract_verifier_transcripts),
             "visual_inspector_ran": self._visual_inspector_ran,
             "visual_inspector_verdict": self._visual_inspector_verdict,
             "visual_inspector_outcome": self._visual_inspector_outcome,
@@ -43489,10 +43491,8 @@ class Session:
             CONTRACT_RECHECK_TIMEOUT_S,
             H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
             build_contract_recheck_followup_prompt,
-            build_h2_recheck_followup_prompt,
             evaluate_contract_recheck_result,
             is_recheck_script_environment_error,
-            run_h2_targeted_recheck,
         )
         from local_operator.tools.eval import run_readonly_eval_script
 
@@ -43647,13 +43647,11 @@ class Session:
                         self._cleanup_turn_contract_verify_dir()
                         return []
 
-        # Path B (Gen 24): Bounded 2-request warm-prefix Round-2 delta recheck
-        # when the author edited deliverables AND either:
+        # Path B (Gen 25): Scoped Round-2 cold delta recheck when the author
+        # edited deliverables AND either:
         #   - H1 had hard contract defects with no usable deterministic script
         #     (``script_written=False`` or ``inconclusive``), OR
         #   - visual defects (``h2_had_fail``) were reported.
-        # Falls back to cold ``run_h2_targeted_recheck`` only when warm-prefix
-        # verification is ineligible and visual defects were reported.
         rem_wall = self._remaining_wall_s()
         rem_usd = self._remaining_usd()
         needs_path_b_contract = (
@@ -43670,114 +43668,63 @@ class Session:
             and (rem_usd is None or (math.isfinite(rem_usd) and rem_usd >= 0.08))
         ):
             from local_operator.harness.contract_verifier import (
-                UNIFIED_WARM_RECHECK_MAX_REQUESTS,
-                UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
+                COLD_DELTA_RECHECK_MAX_REQUESTS,
+                COLD_DELTA_RECHECK_WALL_TIMEOUT_S,
                 cleanup_contract_dir,
+                run_cold_delta_recheck,
             )
 
             secrets = self._verification_secrets()
-            if self._can_run_warm_prefix_verifier():
-                recheck_dir_root = h1_dir or h2_dir
-                recheck_sub_dir = (
-                    (recheck_dir_root / "recheck") if recheck_dir_root is not None else None
+            recheck_dir_root = h1_dir or h2_dir
+            delta_outcome = await run_cold_delta_recheck(
+                parent_session=self,
+                verify_dir=recheck_dir_root,
+                request_text=saved_req_text,
+                previous_contract_defects=h1_defects if needs_path_b_contract else (),
+                previous_visual_defects=h2_defects if needs_path_b_visual else (),
+                open_browser_tabs=saved_browser_tabs,
+                secrets=secrets,
+                max_requests=COLD_DELTA_RECHECK_MAX_REQUESTS,
+                wall_timeout_s=COLD_DELTA_RECHECK_WALL_TIMEOUT_S,
+            )
+            self._contract_verifier_requests += delta_outcome.h1.requests
+            self._contract_verifier_cost_usd = round(
+                self._contract_verifier_cost_usd + delta_outcome.h1.cost_usd, 6
+            )
+            if delta_outcome.h1.job_id and delta_outcome.h1.transcript_dir:
+                self._contract_verifier_transcripts[delta_outcome.h1.job_id] = (
+                    delta_outcome.h1.transcript_dir
                 )
-                delta_outcome = await self._run_warm_prefix_verifier(
-                    request_text=saved_req_text,
-                    open_browser_tabs=saved_browser_tabs,
-                    needs_visual_audit=needs_path_b_visual,
-                    secrets=secrets,
-                    max_requests=(
-                        max(UNIFIED_WARM_RECHECK_MAX_REQUESTS, 4)
-                        if needs_path_b_visual
-                        else UNIFIED_WARM_RECHECK_MAX_REQUESTS
-                    ),
-                    max_inspection_turns=1,
-                    wall_timeout_s=UNIFIED_WARM_RECHECK_WALL_TIMEOUT_S,
-                    delta_contract_defects=h1_defects if needs_path_b_contract else (),
-                    delta_visual_defects=h2_defects if needs_path_b_visual else (),
-                    existing_verify_dir=recheck_sub_dir,
+            if recheck_dir_root is None:
+                cleanup_contract_dir(delta_outcome.contract_dir)
+            if (
+                delta_outcome.merged_verdict == "FAIL"
+                and delta_outcome.handoff_text.strip()
+                and not self._completion_verify_forbidden()
+                and not (self._signal is not None and self._signal.aborted)
+            ):
+                self._turn_contract_verify_recheck_attempted = True
+                self._deterministic_recheck_followup_triggered = True
+                recheck_budget, uninstall = self._install_completion_check_budget(
+                    H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
+                    scope="contract-verify-recheck",
                 )
-                self._contract_verifier_requests += delta_outcome.h1.requests
-                self._contract_verifier_cost_usd = round(
-                    self._contract_verifier_cost_usd + delta_outcome.h1.cost_usd, 6
-                )
-                if recheck_sub_dir is None:
-                    cleanup_contract_dir(delta_outcome.contract_dir)
-                if (
-                    delta_outcome.merged_verdict == "FAIL"
-                    and delta_outcome.handoff_text.strip()
-                    and not self._completion_verify_forbidden()
-                    and not (self._signal is not None and self._signal.aborted)
-                ):
-                    self._turn_contract_verify_recheck_attempted = True
-                    self._deterministic_recheck_followup_triggered = True
-                    recheck_budget, uninstall = self._install_completion_check_budget(
-                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                        scope="contract-verify-recheck",
+                self._turn_contract_verify_budget = recheck_budget
+                self._turn_contract_verify_uninstall = uninstall
+                self._turn_in_contract_verify_recheck = True
+                self._turn_contract_verify_recheck_requests = 0
+                self._turn_active_repair_gate_start_ns = time.time_ns()
+                self._turn_staged_publish_seen = {}
+                content_blocks: list[Content] = [TextContent(text=delta_outcome.handoff_text)]
+                if delta_outcome.handoff_images and self._can_send_verifier_images():
+                    content_blocks.extend(delta_outcome.handoff_images)
+                return [
+                    Message(
+                        role="user",
+                        content=content_blocks,
+                        provider_payload={RENDERED_INJECTION_KEY: True},
                     )
-                    self._turn_contract_verify_budget = recheck_budget
-                    self._turn_contract_verify_uninstall = uninstall
-                    self._turn_in_contract_verify_recheck = True
-                    self._turn_contract_verify_recheck_requests = 0
-                    self._turn_active_repair_gate_start_ns = time.time_ns()
-                    self._turn_staged_publish_seen = {}
-                    content_blocks: list[Content] = [TextContent(text=delta_outcome.handoff_text)]
-                    if delta_outcome.handoff_images and self._can_send_verifier_images():
-                        content_blocks.extend(delta_outcome.handoff_images)
-                    return [
-                        Message(
-                            role="user",
-                            content=content_blocks,
-                            provider_payload={RENDERED_INJECTION_KEY: True},
-                        )
-                    ]
-            elif needs_path_b_visual and h2_dir is not None:
-                h2_recheck = await run_h2_targeted_recheck(
-                    parent_session=self,
-                    h2_dir=h2_dir,
-                    request_text=saved_req_text,
-                    previous_defects=h2_defects,
-                    open_browser_tabs=saved_browser_tabs,
-                    secrets=secrets,
-                )
-                self._visual_inspector_requests += h2_recheck.requests
-                self._visual_inspector_cost_usd = round(
-                    self._visual_inspector_cost_usd + h2_recheck.cost_usd, 6
-                )
-                hard_residual = [d for d in h2_recheck.defects if d.severity == "hard_violation"]
-                if (
-                    h2_recheck.verdict == "FAIL"
-                    and hard_residual
-                    and not self._completion_verify_forbidden()
-                    and not (self._signal is not None and self._signal.aborted)
-                ):
-                    self._turn_contract_verify_recheck_attempted = True
-                    self._deterministic_recheck_followup_triggered = True
-                    recheck_budget, uninstall = self._install_completion_check_budget(
-                        H2_RECHECK_FOLLOWUP_MAX_REQUESTS,
-                        scope="contract-verify-recheck",
-                    )
-                    self._turn_contract_verify_budget = recheck_budget
-                    self._turn_contract_verify_uninstall = uninstall
-                    self._turn_in_contract_verify_recheck = True
-                    self._turn_contract_verify_recheck_requests = 0
-                    self._turn_active_repair_gate_start_ns = time.time_ns()
-                    self._turn_staged_publish_seen = {}
-                    followup_text = build_h2_recheck_followup_prompt(
-                        hard_residual,
-                        crop_labels=h2_recheck.crop_labels,
-                        secrets=secrets,
-                    )
-                    content_blocks = [TextContent(text=followup_text)]
-                    if h2_recheck.crops and self._can_send_verifier_images():
-                        content_blocks.extend(h2_recheck.crops)
-                    return [
-                        Message(
-                            role="user",
-                            content=content_blocks,
-                            provider_payload={RENDERED_INJECTION_KEY: True},
-                        )
-                    ]
+                ]
 
         self._cleanup_turn_contract_verify_dir()
         return []
@@ -44099,7 +44046,7 @@ class Session:
             pre_mutation_backups=pre_mutation_backups,
             needs_visual_audit=needs_visual_audit,
             secrets=secrets,
-            prefer_warm=True,
+            mode="cold_adversarial",
         )
 
         # Record H1 & H2 telemetry regardless of PASS / FAIL / fail-open.
@@ -44113,17 +44060,19 @@ class Session:
         )
         self._contract_verifier_sandbox_mode = outcome.h1.sandbox_mode
         self._contract_verifier_script_written = outcome.h1.script_written
-        self._contract_verifier_summary = scrub_secrets(outcome.h1.summary, secrets)[:240]
+        self._contract_verifier_summary = scrub_secrets(outcome.h1.summary, secrets)[:1000]
         self._contract_verifier_defect_checks = [
             scrub_secrets(str(item), secrets)[:80]
             for item in outcome.h1.defect_checks[:H1_MAX_DEFECTS]
             if item
         ]
         self._contract_verifier_tool_trace = [
-            scrub_secrets(str(item), secrets)[:140]
+            scrub_secrets(str(item), secrets)[:180]
             for item in outcome.h1.tool_trace[:H1_MAX_TOOL_TRACE]
             if item
         ]
+        if outcome.h1.job_id and outcome.h1.transcript_dir:
+            self._contract_verifier_transcripts[outcome.h1.job_id] = outcome.h1.transcript_dir
 
         if outcome.h2 is not None and outcome.h2.ran:
             self._visual_inspector_ran = True
@@ -44135,17 +44084,21 @@ class Session:
             self._visual_inspector_cost_usd = round(
                 self._visual_inspector_cost_usd + outcome.h2.cost_usd, 6
             )
-            self._visual_inspector_summary = scrub_secrets(outcome.h2.summary, secrets)[:200]
+            self._visual_inspector_summary = scrub_secrets(outcome.h2.summary, secrets)[:1000]
             self._visual_inspector_defect_targets = [
                 scrub_secrets(str(item), secrets)[:80]
                 for item in outcome.h2.defect_checks[:H2_MAX_DEFECTS]
                 if item
             ]
             self._visual_inspector_tool_trace = [
-                scrub_secrets(str(item), secrets)[:140]
+                scrub_secrets(str(item), secrets)[:180]
                 for item in outcome.h2.tool_trace[:H2_MAX_TOOL_TRACE]
                 if item
             ]
+            if outcome.h2.job_id and outcome.h2.transcript_dir:
+                self._contract_verifier_transcripts[outcome.h2.job_id] = (
+                    outcome.h2.transcript_dir
+                )
 
         if self._completion_verify_forbidden() or (
             self._signal is not None and self._signal.aborted

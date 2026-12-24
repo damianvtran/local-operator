@@ -6148,6 +6148,17 @@ async def _construct_child_session(
         # Register before Session.__init__, which can itself fail. close() is
         # idempotent: this fallback also runs if a later child dispose hook fails.
         cleanup.push_async_callback(child_stream.close)
+        # Minimal-prompt harness children (e.g. cold adversarial verifier) with
+        # an explicit reasoning_effort must not have interactive auto_effort
+        # clobber their chosen effort tier on the child stream.
+        if (
+            surface is not None
+            and surface.minimal_system_prompt
+            and model_spec is not None
+            and model_spec.reasoning_effort
+            and hasattr(child_stream, "_use_auto_effort")
+        ):
+            child_stream._use_auto_effort = False
         # Bind the child stream's request-observation IDENTITY from the fields
         # this construction already carries: a record for a request the child
         # makes must name the job and role it belongs to, and these are the

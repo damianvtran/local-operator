@@ -822,7 +822,7 @@ def test_kickoff_prompt_lean_and_omits_double_audit_when_cv_active(tmp_path: Pat
         completion_verification="auto",
     )
     prompt_on = build_kickoff_prompt(cfg_cv_on)
-    assert len(prompt_on) < 2_500, f"kickoff prompt too large: {len(prompt_on)} chars"
+    assert len(prompt_on) < 2_950, f"kickoff prompt too large: {len(prompt_on)} chars"
     assert "do NOT take a standalone screenshot on Turn 1" in prompt_on
     assert "contact sheet" in prompt_on
     assert "Pre-finish audit" not in prompt_on
@@ -859,7 +859,8 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
     with Image.open(io.BytesIO(base64.b64decode(blocks[0].data))) as sheet:
         assert max(sheet.size) <= eval_tool.EVAL_IMAGE_CONTACT_SHEET_MAX_EDGE
 
-    # Explicit max_edge preserves individual full-resolution zoom crops (no tiling).
+    # Explicit max_edge on >=3 full frames (< 1600) auto-tiles under Gen 25;
+    # single-image explicit zoom crops stay full 1280px resolution.
     zoom_items = [
         {
             "data_b64": base64.b64encode(_make_png(1400, 900, (i * 50, 100, 140))).decode("ascii"),
@@ -869,16 +870,18 @@ def test_eval_show_image_auto_tiling_and_explicit_zoom_preservation() -> None:
         for i in range(1, 4)
     ]
     z_blocks, _z_lines = eval_tool._process_eval_images(zoom_items, None, tool_call_id="tc-zoom")
-    assert len(z_blocks) == 3
-    for blk in z_blocks:
-        assert blk.captured_frame is not None
-        assert blk.captured_frame.stream_id == "show_image"
-        with Image.open(io.BytesIO(base64.b64decode(blk.data))) as im:
-            assert max(im.size) == 1280
+    assert len(z_blocks) == 1
+    assert z_blocks[0].captured_frame is not None
+    assert z_blocks[0].captured_frame.stream_id == "show_image"
+
+    single_zoom, _ = eval_tool._process_eval_images([zoom_items[0]], None, tool_call_id="tc-z1")
+    assert len(single_zoom) == 1
+    with Image.open(io.BytesIO(base64.b64decode(single_zoom[0].data))) as im:
+        assert max(im.size) == 1280
 
 
 def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds() -> None:
-    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 12
+    assert pruning.STALE_TOOL_READ_IMAGES_TRIGGER == 8
     assert pruning.STALE_TOOL_READ_IMAGES_KEEP == 2
     assert pruning.SHOW_IMAGE_STREAM_KEEP == 2
 
@@ -967,7 +970,7 @@ def test_pruning_user_captured_frame_reclaimable_only_when_superseded_and_bounds
 
 @pytest.mark.asyncio
 async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
     assert eval_tool.EVAL_IMAGE_DEFAULT_EDGE == 768
     assert DUPLICATE_READ_TEXT_MAX_AGE_ASSISTANT_TURNS == 16
@@ -1012,7 +1015,7 @@ async def test_output_read_diet_and_third_page_ranged_read_hint(tmp_path: Path) 
 
 def test_sequential_probe_batching_nudge_and_compound_reset() -> None:
     guard = loop_mod._NoProgressGuard(history=loop_mod.deque(maxlen=64))
-    for i in range(3):
+    for i in range(2):
         b = guard.observe_batch(
             [ToolCall(id=f"c{i}", name="read", arguments={"path": f"f{i}.py"})],
             [
@@ -1024,14 +1027,14 @@ def test_sequential_probe_batching_nudge_and_compound_reset() -> None:
             check_unchanged=False,
         )
         assert b.sequential_probe_warn is False
-    # 4th consecutive single-tool probe triggers sequential_probe_warn.
-    b4 = guard.observe_batch(
-        [ToolCall(id="c3", name="bash", arguments={"command": "ls -la"})],
-        [ToolResult(tool_call_id="c3", tool_name="bash", content=[TextContent(text="out")])],
+    # 3rd consecutive single-tool probe triggers sequential_probe_warn (Gen 25: 4 -> 3).
+    b3 = guard.observe_batch(
+        [ToolCall(id="c2", name="bash", arguments={"command": "ls -la"})],
+        [ToolResult(tool_call_id="c2", tool_name="bash", content=[TextContent(text="out")])],
         [False],
         check_unchanged=False,
     )
-    assert b4.sequential_probe_warn is True
+    assert b3.sequential_probe_warn is True
     # Compound bash (with &&) resets consecutive_single_probe_turns to 0.
     b5 = guard.observe_batch(
         [ToolCall(id="c4", name="bash", arguments={"command": "ls && pwd"})],

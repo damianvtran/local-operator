@@ -689,7 +689,7 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
         cwd=str(tmp_path),
     )
     kickoff = build_kickoff_prompt(cfg)
-    assert len(kickoff) < 2500
+    assert len(kickoff) < 2950
     for pink_elephant in ("left_click", "_placeholder", "ctrl+a"):
         assert pink_elephant not in kickoff
     assert "parallel read-only calls" in kickoff
@@ -760,7 +760,7 @@ async def test_pillar1_kickoff_positive_only_and_gui_streak_stagnation_gate(
 
 
 def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
-    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 4 * 1024
+    assert builtin.EVAL_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.EXEC_OUTPUT_LIMIT_CHARS == 4 * 1024
     assert builtin.READ_OUTPUT_LIMIT_CHARS == 8 * 1024
     assert builtin.READ_RANGE_OUTPUT_LIMIT_CHARS == 16 * 1024
@@ -809,7 +809,7 @@ def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
     assert reason_ok == "stale_frames_economic"
     assert metrics_ok["freed_image_tokens"] == freed
 
-    # Surviving 46k > 44k ceiling -> blocked.
+    # Surviving 76k > 72k Gen 25 high-context ceiling -> blocked.
     reason_over_cap, _ = _stale_flush_diagnosis(
         msgs,
         context_window=1_050_000,
@@ -818,7 +818,7 @@ def test_pillar1_eval_10kib_cap_and_adaptive_44k_stale_flush() -> None:
         max_request_images=200,
         model=OPENAI_LARGE_MODEL,
         cache_read_to_write_ratio=0.04,
-        measured_conversation_tokens=freed + 46_000,
+        measured_conversation_tokens=freed + 76_000,
     )
     assert reason_over_cap is None
 
@@ -1322,6 +1322,46 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
             (m.text or "" for m in req.messages if isinstance(m, Message) and m.role == "user"),
             "",
         )
+        if (
+            "[role: contract_verifier]" in first_u
+            and "SCOPED POST-REPAIR DELTA RE-VERIFICATION" in first_u
+        ):
+            h2_recheck_turn += 1
+            if h2_recheck_turn == 1:
+                return _tool_turn(
+                    "eval",
+                    {
+                        "code": (
+                            "from PIL import Image\n"
+                            "im = Image.open('chart.png')\n"
+                            "cp = RO_SCRATCH_DIR / 'res_crop.png'\n"
+                            "im.crop((0,0,40,40)).save(cp)\n"
+                            "show_image(cp, 'residual')\n"
+                        )
+                    },
+                    call_id="h2-rc-1",
+                )
+            return _tool_turn(
+                SUBMIT_VERDICT_TOOL_NAME,
+                {
+                    "verdict": "FAIL",
+                    "summary": "Still clipped",
+                    "passing_checks": [],
+                    "defects": [
+                        {
+                            "check_name": "title_clip",
+                            "kind": "visual",
+                            "target_path": "chart.png",
+                            "expected": "Full title visible",
+                            "actual": "Top title still clipped after repair",
+                            "observed_evidence": "Top title still clipped after repair",
+                            "crop_path": "res_crop.png",
+                            "severity": "hard_violation",
+                        }
+                    ],
+                },
+                call_id="h2-rc-2",
+            )
         if "[role: contract_verifier]" in first_u:
             return _tool_turn(
                 SUBMIT_VERDICT_TOOL_NAME,
@@ -1447,6 +1487,7 @@ async def test_pillar2_scoped_recheck_nameerror_crop_retry_and_h2_post_repair_re
 
     async def _legacy_cold_run_cv(**kwargs: Any) -> Any:
         kwargs["prefer_warm"] = False
+        kwargs["mode"] = "legacy_dual"
         return await _orig_run_cv(**kwargs)
 
     monkeypatch.setattr(

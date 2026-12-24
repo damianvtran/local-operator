@@ -1073,24 +1073,24 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             == large
         )
-        heavy_150 = _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_150.insert(1, Message.assistant("context " * 175_000))
+        heavy_90 = _captured_frames(90 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_90.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_150,
+                heavy_90,
                 only_if_due=True,
             )
             is False
         )
-        heavy_180 = _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_180.insert(1, Message.assistant("context " * 175_000))
+        heavy_110 = _captured_frames(110 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_110.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_180,
+                heavy_110,
                 only_if_due=True,
             )
             is True
@@ -1115,24 +1115,24 @@ async def test_openai_proxy_tier_invariant_fallback_and_fail_closed_controls(tmp
             )
             == large
         )
-        heavy_proxy_150 = _captured_frames(150 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_proxy_150.insert(1, Message.assistant("context " * 175_000))
+        heavy_proxy_90 = _captured_frames(90 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_proxy_90.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_proxy_150,
+                heavy_proxy_90,
                 only_if_due=True,
             )
             is False
         )
-        heavy_proxy_180 = _captured_frames(180 + SESSION_KEEP_RECENT_FRAMES)
-        heavy_proxy_180.insert(1, Message.assistant("context " * 175_000))
+        heavy_proxy_110 = _captured_frames(110 + SESSION_KEEP_RECENT_FRAMES)
+        heavy_proxy_110.insert(1, Message.assistant("context " * 175_000))
         assert (
             await session._sweep_stale_outputs(
                 compaction_api,
                 CompactionSettings(),
-                heavy_proxy_180,
+                heavy_proxy_110,
                 only_if_due=True,
             )
             is True
@@ -1949,8 +1949,9 @@ async def test_economic_stale_image_flush_fires_on_thin_high_discount_visual_loo
     )
 
     # Same loop with heavy uncached user prompt (BRIEF ~120k tokens) must defer
-    # because rewriting messages[0:] exceeds the large-window breakeven cap.
-    heavy_paths = paths[:130]
+    # below the Gen 25 large-window max_frames=110 ceiling because rewriting
+    # messages[0:] exceeds the large-window breakeven cap.
+    heavy_paths = paths[:105]
     heavy_stream = RecordingStream(heavy_paths)
     heavy_session = _session(tmp_path / "econ-1m-heavy", heavy_stream, model=MODEL)
     try:
@@ -2089,7 +2090,7 @@ async def test_session_economic_flush_defers_on_high_measured_wire_growth(tmp_pa
             ],
             provider_payload={"details": {"path": f"/tmp/slice-{i}.png", "mime_type": "image/png"}},
         )
-        for i in range(128)  # 128 - 8 = 120 reclaimable (144,000 freed tokens)
+        for i in range(90)  # 90 - 2 = 88 reclaimable (< 110 hard ceiling, ~105.6k freed tokens)
     ]
     history: list[Message] = [Message.user("Inspect slices")]
     for i, msg in enumerate(read_msgs):

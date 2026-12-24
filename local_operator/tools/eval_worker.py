@@ -5726,6 +5726,22 @@ _RO_RASTER_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", "
 _RO_OFFICE_EXTS: frozenset[str] = frozenset(
     {".pptx", ".ppt", ".odp", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods"}
 )
+_RO_PREFLIGHT_EXTRA_EXTS: frozenset[str] = frozenset(
+    {
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".webm",
+        ".avi",
+        ".m4v",
+        ".step",
+        ".stp",
+        ".stl",
+        ".obj",
+        ".ply",
+        ".blend",
+    }
+)
 
 
 def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.Path]]:
@@ -5772,6 +5788,82 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
         suffix = src.suffix.lower()
         if suffix in _RO_RASTER_EXTS:
             return [src]
+
+        # Instant $0 preflight cache lookup: when trusted host preflight already
+        # rendered this exact file (matching realpath + mtime_ns + size) inside
+        # RO_SCRATCH_DIR, return those PNGs directly without spawning soffice or
+        # hitting Linux Landlock /tmp / /dev/shm restrictions.
+        preflight_render_error: str | None = None
+        src_real = os.path.realpath(str(src))
+        src_st = src.stat()
+        manifest_candidates = [
+            ro_root / "preflight_manifest.json",
+            ro_root.parent / "preflight_manifest.json",
+        ]
+        for manifest_path in manifest_candidates:
+            if not manifest_path.is_file():
+                continue
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            artifacts = manifest_data.get("artifacts") if isinstance(manifest_data, dict) else None
+            if not isinstance(artifacts, list):
+                continue
+            matched_entry = None
+            for item in artifacts:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("source_path") != src_real:
+                    continue
+                if (
+                    item.get("src_mtime_ns") == src_st.st_mtime_ns
+                    and item.get("src_size_bytes") == src_st.st_size
+                ):
+                    matched_entry = item
+                    break
+            if matched_entry is None:
+                continue
+            status = matched_entry.get("render_status")
+            raw_err = matched_entry.get("render_error")
+            if isinstance(raw_err, str) and raw_err.strip():
+                preflight_render_error = raw_err.strip()[:300]
+            if status == "ok":
+                cached_dpi = int(matched_entry.get("rendered_dpi") or 150)
+                raw_pages = matched_entry.get("page_png_paths") or []
+                existing_pages = [
+                    pathlib.Path(p)
+                    for p in raw_pages
+                    if isinstance(p, str) and pathlib.Path(p).is_file()
+                ]
+                if existing_pages and clamped_dpi <= cached_dpi:
+                    if want_pages is not None:
+                        selected = [
+                            existing_pages[p - 1]
+                            for p in want_pages
+                            if 1 <= p <= len(existing_pages)
+                        ]
+                        if len(selected) == len(want_pages):
+                            return selected
+                    else:
+                        return existing_pages[:clamped_max_pages]
+                if suffix in _RO_PREFLIGHT_EXTRA_EXTS:
+                    raw_sheets = matched_entry.get("contact_sheet_paths") or []
+                    existing_sheets = [
+                        pathlib.Path(p)
+                        for p in raw_sheets
+                        if isinstance(p, str) and pathlib.Path(p).is_file()
+                    ]
+                    if existing_sheets:
+                        return existing_sheets[:clamped_max_pages]
+                    if existing_pages:
+                        return existing_pages[:clamped_max_pages]
+            elif status == "error" and suffix in _RO_PREFLIGHT_EXTRA_EXTS:
+                raise RuntimeError(
+                    f"ro_render_pages: host preflight failed for {src.name}: "
+                    f"{preflight_render_error or 'render error'}"
+                )
+            break
 
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "doc"
         out_dir = ro_root / "renders" / f"{safe_stem}_{uuid.uuid4().hex[:8]}"
@@ -5877,6 +5969,10 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                 else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
             )
             if proc.returncode != 0 or not pdfs:
+                primary_rc = proc.returncode
+                primary_detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                fallback_rc: int | None = None
+                fallback_detail = ""
                 # Direct soffice.bin fallback bypasses the oosplash wrapper if a
                 # distro launcher touches hardcoded paths outside RO_SCRATCH_DIR.
                 soffice_real = pathlib.Path(os.path.realpath(soffice_bin))
@@ -5894,7 +5990,7 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                         fallback_bin = cand
                         break
                 if fallback_bin is not None:
-                    proc = subprocess.run(
+                    fallback_proc = subprocess.run(
                         [str(fallback_bin), *lo_args],
                         env=lo_env,
                         capture_output=True,
@@ -5902,18 +5998,42 @@ def _make_ro_render_pages(ro_root: pathlib.Path) -> Callable[..., list[pathlib.P
                         timeout=60,
                         check=False,
                     )
+                    fallback_rc = fallback_proc.returncode
+                    fallback_detail = (
+                        fallback_proc.stderr or fallback_proc.stdout or ""
+                    ).strip()[:300]
                     pdfs = (
                         [expected_pdf]
                         if expected_pdf.is_file() and expected_pdf.stat().st_size > 0
                         else sorted(p for p in out_dir.glob("*.pdf") if p.stat().st_size > 0)
                     )
-            if proc.returncode != 0 or not pdfs:
-                detail = (proc.stderr or proc.stdout or "").strip()[:400]
-                raise RuntimeError(
-                    f"soffice failed (rc={proc.returncode}, pdfs={len(pdfs)}): {detail}"
-                )
+                    if fallback_proc.returncode == 0 and pdfs:
+                        proc = fallback_proc
+                if (fallback_rc is None and (primary_rc != 0 or not pdfs)) or (
+                    fallback_rc is not None and (fallback_rc != 0 or not pdfs)
+                ):
+                    host_note = (
+                        f"; host_preflight={preflight_render_error!r}"
+                        if preflight_render_error
+                        else ""
+                    )
+                    if fallback_rc is not None:
+                        raise RuntimeError(
+                            f"soffice failed (primary rc={primary_rc}: {primary_detail!r}; "
+                            f"fallback rc={fallback_rc}: {fallback_detail!r}, "
+                            f"pdfs={len(pdfs)}{host_note})"
+                        )
+                    raise RuntimeError(
+                        f"soffice failed (primary rc={primary_rc}: {primary_detail!r}, "
+                        f"pdfs={len(pdfs)}{host_note})"
+                    )
             pdf_path = pdfs[0]
         else:
+            if preflight_render_error:
+                raise RuntimeError(
+                    f"ro_render_pages: host preflight failed for {src.name}: "
+                    f"{preflight_render_error}"
+                )
             raise ValueError(f"ro_render_pages: unsupported extension {suffix!r} for {src.name}")
 
         if want_pages is not None:
