@@ -1981,6 +1981,12 @@ CHARS_PER_BILLED_TOKEN = 2.78
 # prose lines trimmed:
 #   top head    89,812 chars = ~32,306 billed (keeps 16 tokens of headroom)
 #   child head  77,204 chars = ~27,771 billed (PASS under 27,815, 44 headroom)
+# RAISED 32,378 -> 32,490 (+112 billed) for #5669's conditional "Clean up merged
+# worktrees" prompt line: the rendered top instructions grew 89,978 -> 90,103 chars
+# (+125), measured 32,411 billed (33 over the prior line; child unchanged at 27,815
+# with 176 headroom). 32,490 leaves 79 billed tokens of headroom, the same band the
+# earlier bumps kept, and states the prompt growth rather than trimming the
+# instruction. Re-derive with `scripts/bench_context_budget.py --verbose`.
 # RAISED 32,322 -> 32,378 (+56 billed) for the `sessions` tool's `pull`/`push` ops (mesh
 # file transfer S3, docs/design/mesh-file-transfer.md): two `op` enum values, ONE optional
 # `path` string (description trimmed from 80 to 40 chars before raising; the forms it takes
@@ -1992,7 +1998,7 @@ CHARS_PER_BILLED_TOKEN = 2.78
 #     = +156 chars = ~+56 billed; the ceiling moves by exactly that, keeping main's 8 of
 #     headroom. The child arm carries the same ops and stays under its own ceiling:
 #     77,066 -> 77,222 chars (~27,722 -> ~27,778 billed, 37 of headroom, unchanged ceiling).
-BUDGET_BILLED_TOKENS = 32_378
+BUDGET_BILLED_TOKENS = 32_490
 
 #: The SUBAGENT ceiling (``--kind child``), in billed tokens. Same ratchet rules
 #: as ``BUDGET_BILLED_TOKENS`` above. It is a separate number because a child's
