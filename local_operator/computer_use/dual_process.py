@@ -35,9 +35,20 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from local_operator.computer_use.backend import (
+    USER_POINTER_CAPABILITY,
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
+    host_supports_capability,
+)
+from local_operator.computer_use.pointer_context import (
+    POINTER_TRAIL_WINDOW_MS,
+    REFLEX_TRAIL_SUMMARY_POINTS,
+    coerce_pointer_trail,
+    coerce_user_pointer,
+    format_user_pointer,
+    shift_pointer_trail,
+    summarize_pointer_trail,
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
@@ -58,10 +69,12 @@ from local_operator.computer_use.protocol import (
     KeyAction,
     MouseDownAction,
     MouseUpAction,
+    PointerTrail,
     ScrollAction,
     Target,
     TripleClickAction,
     TypeAction,
+    UserPointer,
 )
 from local_operator.harness.types import (
     AbortSignal,
@@ -148,6 +161,9 @@ DESKTOP_APPS_TIMEOUT_S: float = 2.5
 DESKTOP_APPS_RETRY_BACKOFF_S: float = 2.0
 DESKTOP_WARM_OBS_TTL_S: float = 10.0
 DESKTOP_WARM_OBS_TIMEOUT_S: float = 0.8
+#: Passive pointer history requested with the speech-onset warm observation so the
+#: reflex prompt carries the recent trail (companion max span is 30 s).
+REFLEX_POINTER_HISTORY_S: float = 10.0
 HEAD_START_CAP_S: float = 0.220
 HEAD_START_MAX_CHARS: int = 60
 REFLEX_OUTER_TIMEOUT_S: float = 2.0
@@ -200,7 +216,11 @@ REFLEX_SYSTEM_PROMPT = (
     '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty: never '
     "state what is open or running; set needs_system2=true. If the user explicitly asks to use "
     "a tool (e.g. list or inspect via computer), that is never an instant_answer: emit "
-    'intent_class="delegate_or_plan", needs_system2=true.'
+    'intent_class="delegate_or_plan", needs_system2=true.\n'
+    "- When a 'User pointer:' or 'Pointer trail:' line is present it is the user's physical "
+    "mouse (screen points), the element under it, and recent waypoints/clicks/dwells with "
+    "ages in ms before now: use it to resolve 'this', 'here', or 'the one I mean'. Never "
+    "state pointer facts that are absent."
 )
 
 
@@ -230,6 +250,9 @@ class WarmObservationSnapshot:
     frame_geometry: FrameGeometry | None = None
     host_model_visible: tuple[int, int] | None = None
     observation_dict: Mapping[str, Any] | None = None
+    #: Passive pointer context captured with the warm observation (design §4.14).
+    user_pointer: UserPointer | None = None
+    pointer_trail: PointerTrail | None = None
 
 
 @dataclass(frozen=True)
@@ -248,6 +271,11 @@ class FrontmostContextSnapshot:
     aida_name: str | None
     companion_available: bool = True
     apps_age_ms: int | None = None
+    #: The user's physical pointer at snapshot time (status ``user_pointer``, or the
+    #: speech-onset warm observation) and the recent passive trail when one was
+    #: emitted by an observe with ``pointer_history_s``.
+    user_pointer: UserPointer | None = None
+    pointer_trail: PointerTrail | None = None
 
 
 class SnapshotGrounding(TypedDict):
@@ -724,6 +752,10 @@ class DesktopContextCache:
             running_apps=(),
             companion_available=False,
             apps_age_ms=None,
+            # Pointer context is a desktop fact from the same probe: a stale snapshot
+            # must never present it as the current pointer.
+            user_pointer=None,
+            pointer_trail=None,
         )
 
     def seed(self, snapshot: FrontmostContextSnapshot) -> None:
@@ -763,6 +795,7 @@ class DesktopContextCache:
         aida_name: str | None,
         companion_available: bool,
         now_mono: float,
+        user_pointer: UserPointer | None = None,
     ) -> FrontmostContextSnapshot:
         apps = self._apps_snapshot
         app_name: str | None = None
@@ -782,19 +815,51 @@ class DesktopContextCache:
                 effective_app_id = apps.frontmost_app_id
                 app_name = apps.frontmost_name
                 window_title = apps.frontmost_window_title
-        return FrontmostContextSnapshot(
-            captured_at_ms=int(time.time() * 1000),
-            focus_epoch=focus_epoch,
-            app_id=effective_app_id,
-            app_name=app_name,
-            window_title=window_title,
-            secure_input=secure_input,
-            running_apps=running_apps,
-            active_worker_id=active_worker_id,
-            active_worker_goal=active_worker_goal,
-            aida_name=aida_name,
-            companion_available=companion_available,
-            apps_age_ms=apps_age_ms,
+        return self._with_warm_pointer_context(
+            FrontmostContextSnapshot(
+                captured_at_ms=int(time.time() * 1000),
+                focus_epoch=focus_epoch,
+                app_id=effective_app_id,
+                app_name=app_name,
+                window_title=window_title,
+                secure_input=secure_input,
+                running_apps=running_apps,
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=aida_name,
+                companion_available=companion_available,
+                apps_age_ms=apps_age_ms,
+                user_pointer=user_pointer,
+            ),
+            now_mono,
+        )
+
+    def _with_warm_pointer_context(
+        self, snapshot: FrontmostContextSnapshot, now_mono: float
+    ) -> FrontmostContextSnapshot:
+        """Attach the speech-onset warm observation's pointer context when current.
+
+        ``status`` supplies ``user_pointer``; the bounded passive ``pointer_trail``
+        is only returned by an ``observe`` with ``pointer_history_s``, so the warm
+        observation is the trail source for the reflex snapshot. Its ages are
+        re-based from capture time to now (ages are ms *before* the snapshot).
+        """
+        warm = self.peek_warm_observation()
+        if warm is None or not snapshot.companion_available:
+            return snapshot
+        trail = warm.pointer_trail
+        if trail is not None:
+            elapsed_ms = max(0, int((now_mono - warm.captured_at_mono) * 1000))
+            trail = shift_pointer_trail(trail, elapsed_ms)
+        user_pointer = (
+            snapshot.user_pointer if snapshot.user_pointer is not None else warm.user_pointer
+        )
+        if trail == snapshot.pointer_trail and user_pointer == snapshot.user_pointer:
+            return snapshot
+        return replace(
+            snapshot,
+            user_pointer=user_pointer,
+            pointer_trail=trail,
         )
 
     def _maybe_schedule_apps_refresh(self, now_mono: float, *, force: bool = False) -> None:
@@ -844,6 +909,7 @@ class DesktopContextCache:
                     aida_name=cached.aida_name,
                     companion_available=True,
                     now_mono=now_mono,
+                    user_pointer=cached.user_pointer,
                 )
         except asyncio.CancelledError:
             raise
@@ -965,6 +1031,12 @@ class DesktopContextCache:
                 return
 
             obs = None
+            # Passive pointer context (design §4.14): ask for the bounded trail on the
+            # same observe RPC when the companion advertises the capability, so the
+            # reflex prompt can resolve deictic references without a second round-trip.
+            pointer_kwargs: dict[str, Any] = {}
+            if host_supports_capability(client, USER_POINTER_CAPABILITY):
+                pointer_kwargs["pointer_history_s"] = REFLEX_POINTER_HISTORY_S
             try:
                 # Never fall back to an unsolicited full-display screenshot on
                 # WINDOW_NOT_FOUND / WINDOW_OFF_SPACE: only capture window-scoped
@@ -977,6 +1049,7 @@ class DesktopContextCache:
                     max_edge=1024,
                     auto_start=False,
                     timeout_s=DESKTOP_WARM_OBS_TIMEOUT_S,
+                    **pointer_kwargs,
                 )
                 obs = await asyncio.wait_for(
                     observe_coro,
@@ -1051,6 +1124,8 @@ class DesktopContextCache:
                 frame_geometry=frame.geometry,
                 host_model_visible=orig_host_mv,
                 observation_dict=obs_clean,
+                user_pointer=coerce_user_pointer(getattr(obs, "user_pointer", None)),
+                pointer_trail=coerce_pointer_trail(getattr(obs, "pointer_trail", None)),
             )
         except asyncio.CancelledError:
             raise
@@ -1199,6 +1274,10 @@ class DesktopContextCache:
                 active_worker_goal=active_worker_goal,
                 aida_name=aida_name or cached.aida_name,
                 companion_available=False,
+                # Fail closed: the pointer context came from the same probe that just
+                # failed, so a downgraded snapshot never carries it.
+                user_pointer=None,
+                pointer_trail=None,
             )
             self._status_snapshot = downgraded
             return downgraded
@@ -1271,8 +1350,9 @@ class DesktopContextCache:
                     aida_name=cached.aida_name,
                     companion_available=cached.companion_available,
                     now_mono=now_mono,
+                    user_pointer=cached.user_pointer,
                 )
-            return cached
+            return self._with_warm_pointer_context(cached, now_mono)
 
         aida_name = self._read_aida_name()
         if joined_prewarm:
@@ -1299,6 +1379,7 @@ class DesktopContextCache:
                     aida_name=landed.aida_name,
                     companion_available=True,
                     now_mono=now_landed,
+                    user_pointer=landed.user_pointer,
                 )
             return self._slow_probe_snapshot(
                 focus_epoch=focus_epoch,
@@ -1339,6 +1420,7 @@ class DesktopContextCache:
                     aida_name=cached.aida_name,
                     companion_available=True,
                     now_mono=now_after,
+                    user_pointer=cached.user_pointer,
                 )
             if _is_probe_timeout(exc):
                 # A slow probe is not an absent companion: keep the fast lane
@@ -1462,6 +1544,7 @@ class DesktopContextCache:
             aida_name=aida_name,
             companion_available=True,
             now_mono=now_mono,
+            user_pointer=coerce_user_pointer(getattr(status_res, "user_pointer", None)),
         )
         self._status_snapshot = merged
         self._status_mono = now_mono
@@ -1736,6 +1819,28 @@ def build_reflex_user_prompt(utterance: str, snapshot: FrontmostContextSnapshot)
             "set needs_system2=true."
         )
     parts.append(f"SecureInput: {'true' if snapshot.secure_input else 'false'}")
+    # Passive user-pointer context (design §4.14): the pointer position + element
+    # under it and the recent bounded trail let the fast model resolve deictic
+    # references ("this", "here", "the one I'm circling"). Gated on the same
+    # grounding as the desktop facts: a fail-closed or stale snapshot says "not
+    # observed yet" and must not present a cached pointer/trail (whose ages are
+    # relative to the capture instant) as current. Never invented.
+    if grounding["frontmost"]:
+        if snapshot.user_pointer is not None:
+            parts.append(f"User pointer: {format_user_pointer(snapshot.user_pointer)}")
+        if snapshot.pointer_trail is not None:
+            trail_summary = summarize_pointer_trail(
+                snapshot.pointer_trail,
+                max_points=REFLEX_TRAIL_SUMMARY_POINTS,
+                max_age_ms=POINTER_TRAIL_WINDOW_MS,
+            )
+            if trail_summary["point_count"] or trail_summary["click_count"]:
+                parts.append(
+                    f"Pointer trail (last {trail_summary['span_s']}s; ages ms before now, "
+                    "oldest→newest; bbox x,y,width,height; waypoints/clicks/dwells are "
+                    "[x,y,age_ms] / [x,y,start_ms,end_ms,duration_ms]): "
+                    + json.dumps(trail_summary, separators=(",", ":"), ensure_ascii=False)
+                )
     if grounding["roster"]:
         shown = snapshot.running_apps[:8]
         running = ", ".join(f"{name}({aid})" for aid, name in shown)

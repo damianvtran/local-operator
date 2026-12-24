@@ -56,6 +56,10 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         # Companion accepts actions without observation_id and pointer actions
         # without frame_id (direct screen-coordinate actions).
         "direct_actions",
+        # Companion reports the user's physical pointer (`user_pointer` on
+        # status/observe) and its bounded passive trail (`observe.pointer_history_s`
+        # -> `pointer_trail`); design §4.14.
+        "user_pointer",
     }
 )
 

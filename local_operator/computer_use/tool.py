@@ -54,15 +54,22 @@ from local_operator.atomic_files import is_link
 from local_operator.computer_use.backend import (
     DEFAULT_BATCH_TIMEOUT_S,
     DEFAULT_CALL_TIMEOUT_S,
+    USER_POINTER_CAPABILITY,
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
     compute_actions_rpc_timeout_s,
+    host_supports_capability,
 )
 from local_operator.computer_use.ocr_grounding import (
     format_ocr_blocks,
     match_ocr_target,
     rescale_ocr_blocks,
+)
+from local_operator.computer_use.pointer_context import (
+    MAX_TRAIL_SUMMARY_POINTS,
+    format_pointer_trail_summary,
+    format_user_pointer,
 )
 from local_operator.computer_use.policy import (
     ComputerPolicyStore,
@@ -74,6 +81,7 @@ from local_operator.computer_use.policy import (
 )
 from local_operator.computer_use.protocol import (
     MAX_BATCH_SIZE,
+    MAX_POINTER_HISTORY_S,
     AppsOperation,
     AxAction,
     CaptureStreamConfig,
@@ -259,6 +267,15 @@ class ComputerParams(BaseModel):
         default=None, ge=0, le=30_000, description="Long-poll wait ms (stream_frames)."
     )
     include_ocr: bool | None = Field(default=None, description="Add Vision OCR boxes (observe).")
+    pointer_history_s: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=MAX_POINTER_HISTORY_S,
+        description=(
+            "Seconds of passive user pointer history to return as pointer_trail (observe, "
+            "0-30; requires the companion's user_pointer capability)."
+        ),
+    )
     lease_mode: LeaseMode | None = Field(
         default=None,
         description="Lease/worker mode.",
@@ -2617,23 +2634,6 @@ def _format_host_error_message(
     return message
 
 
-def _host_supports_capability(client: Any, capability: str) -> bool:
-    """Check cached discovery/client capabilities without extra network RPCs."""
-    read_state = getattr(client, "_read_state", None)
-    if callable(read_state):
-        try:
-            host_state = read_state()
-        except Exception:  # noqa: BLE001
-            host_state = None
-        caps = getattr(host_state, "capabilities", None)
-        if isinstance(caps, (list, tuple, set, frozenset)) and capability in caps:
-            return True
-    direct_caps = getattr(client, "capabilities", None)
-    if isinstance(direct_caps, (list, tuple, set, frozenset)) and capability in direct_caps:
-        return True
-    return False
-
-
 def _cursor_intent(
     oc: _OpContext,
     target: Target | None,
@@ -2693,6 +2693,14 @@ async def _op_status(oc: _OpContext) -> ToolResult:
     # (never performs network calls and never includes keys/tokens).
     system1_info = await oc.controller.system1_adapter.route_status()
     perms = status.permissions
+    # Passive user-pointer context (design §4.14): position in display points,
+    # display id, and the element under the pointer. Older companions omit it.
+    if status.user_pointer is not None:
+        pointer_note = f"user_pointer: {format_user_pointer(status.user_pointer)}"
+    elif USER_POINTER_CAPABILITY in status.capabilities:
+        pointer_note = "user_pointer: unavailable"
+    else:
+        pointer_note = ""
     summary = (
         f"Computer host ready ({status.platform}/{status.arch} v{status.app_version}); "
         f"permissions: accessibility={perms.accessibility}, "
@@ -2702,8 +2710,10 @@ async def _op_status(oc: _OpContext) -> ToolResult:
         f"capture_tier={status.capture_tier}; "
         f"background_ax={'background_ax' in status.capabilities}; "
         f"active_lease={status.active_lease.lease_id if status.active_lease else 'none'}; "
-        f"system1={system1_info['preferred_system1_route'] or 'unavailable'}"
     )
+    if pointer_note:
+        summary += f"{pointer_note}; "
+    summary += f"system1={system1_info['preferred_system1_route'] or 'unavailable'}"
     details = status.model_dump(mode="json")
     details["system1_available"] = system1_info["system1_available"]
     details["preferred_system1_route"] = system1_info["preferred_system1_route"]
@@ -3081,6 +3091,7 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
             window_ms=params.window_ms,
             wait_ms=params.wait_ms,
             include_ocr=params.include_ocr,
+            pointer_history_s=params.pointer_history_s,
             turn_id=oc.turn_id,
             worker_id=oc.worker_id,
             lease_id=lid,
@@ -3193,6 +3204,18 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     text_lines = [
         f"Observation {observation.observation_id} ({scope_label} mode={observation.mode})"
     ]
+    # Passive user-pointer context (design §4.14): the pointer position/element
+    # captured with this observation, and (when pointer_history_s was requested)
+    # a compact trail summary. Raw trail numbers stay in the structured details.
+    if observation.user_pointer is not None:
+        text_lines.append(f"[user_pointer: {format_user_pointer(observation.user_pointer)}]")
+    if observation.pointer_trail is not None:
+        text_lines.append(
+            format_pointer_trail_summary(
+                observation.pointer_trail,
+                max_points=MAX_TRAIL_SUMMARY_POINTS,
+            )
+        )
     if auto_screenshot_attached:
         node_cnt = len(observation.tree.nodes) if observation.tree else 0
         text_lines.append(
@@ -4288,7 +4311,7 @@ async def _op_ground(oc: _OpContext) -> ToolResult:
             if not decision.allowed:
                 return _policy_denied_result(decision, session_id=oc.session_id)
 
-            supports_ocr = _host_supports_capability(oc.client, "vision_ocr")
+            supports_ocr = host_supports_capability(oc.client, "vision_ocr")
             observe_lease_id = _observe_lease_id_for_target(oc, target)
             observation: Observation = await _observe_with_expired_direct_lease_fallback(
                 oc,

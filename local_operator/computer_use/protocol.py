@@ -65,6 +65,9 @@ MAX_BATCH_SIZE = 1024
 #: Live desktop wait ceiling reference (``WaitAction`` / ``WaitUntilAction``
 #: accept any ``>= 0`` ms, bounded naturally by lease/cancellation/RPC timeout).
 MAX_WAIT_MS = 3_600_000
+#: Upper bound for ``observe.pointer_history_s``: the companion's passive pointer-trail
+#: ring buffer spans at most 30 s (design §4.14).
+MAX_POINTER_HISTORY_S = 30.0
 
 PROTO_VERSION = 1
 
@@ -585,6 +588,9 @@ class ObserveParams(_WireModel):
     window_ms: int | None = Field(default=None, ge=1, le=30_000)
     wait_ms: int | None = Field(default=None, ge=0, le=30_000)
     include_ocr: bool | None = None
+    #: Additive request for the bounded passive ``pointer_trail`` (seconds of history,
+    #: 0..``MAX_POINTER_HISTORY_S``); requires the host's ``user_pointer`` capability.
+    pointer_history_s: float | None = Field(default=None, ge=0.0, le=MAX_POINTER_HISTORY_S)
 
     @model_validator(mode="after")
     def _validate_target_required_for_mode(self) -> Self:
@@ -658,6 +664,59 @@ class OcrBlock(_WireModel):
     desktop_bounds: Rect | None = None
 
 
+class UserPointerElement(_WireModel):
+    """Accessibility element under the user's physical pointer (hit-test at snapshot time)."""
+
+    app_id: str = Field(min_length=1, max_length=256)
+    role: str | None = None
+    name: str | None = None
+
+
+class UserPointer(_WireModel):
+    """The user's physical pointer at snapshot time: display points, display id, element.
+
+    Positions are top-left display points, consistent with action coordinates.
+    """
+
+    x: float
+    y: float
+    display_id: str | None = Field(default=None, min_length=1, max_length=128)
+    element: UserPointerElement | None = None
+
+
+class PointerTrailWaypoint(_WireModel):
+    """One pointer-trail sample or click marker; ``t_ms`` is the age before snapshot time."""
+
+    x: float
+    y: float
+    t_ms: int = Field(ge=0)
+
+
+class PointerTrailDwell(_WireModel):
+    """A dwell anchor: the pointer rested at ``(x, y)`` from ``start_ms`` to ``end_ms`` ago."""
+
+    x: float
+    y: float
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+
+
+class PointerTrail(_WireModel):
+    """Bounded passive pointer trail returned by ``observe.pointer_history_s``.
+
+    ``points``/``clicks`` run oldest -> newest; ``t_ms`` is the age in milliseconds
+    before the snapshot instant (0 = at snapshot, larger = older). ``bbox`` bounds
+    ``points`` in display points (``None`` when empty); ``dwells`` is omitted when empty.
+    """
+
+    span_s: float = Field(ge=0.0)
+    points: tuple[PointerTrailWaypoint, ...] = ()
+    clicks: tuple[PointerTrailWaypoint, ...] = ()
+    bbox: Rect | None = None
+    dwells: tuple[PointerTrailDwell, ...] = ()
+
+
 def unwrap_stream_frame(item: Frame | StreamFrameItem) -> Frame:
     """Return the underlying :class:`Frame` for either raw or wrapped stream items."""
     return item.frame if isinstance(item, StreamFrameItem) else item
@@ -676,6 +735,9 @@ class Observation(_WireModel):
     ocr_latency_ms: float | None = Field(default=None, ge=0.0)
     window_title: str | None = None
     secure_input: bool = False
+    # Additive pointer context (design §4.14): omitted by older companions.
+    user_pointer: UserPointer | None = None
+    pointer_trail: PointerTrail | None = None
 
 
 class Receipt(_WireModel):
@@ -1317,6 +1379,8 @@ class HostStatusResult(_WireModel):
     # path without waiting for the slower apps(list) RPC.
     secure_input: bool = False
     focus_epoch: int | None = None
+    # Additive pointer context (design §4.14): omitted by older companions.
+    user_pointer: UserPointer | None = None
 
 
 class RecordStartResult(_WireModel):
@@ -1468,6 +1532,7 @@ __all__ = [
     "MAX_ENVELOPE_BYTES",
     "MAX_LEASE_TTL_S",
     "MACOS_UNSUPPORTED_KEYS",
+    "MAX_POINTER_HISTORY_S",
     "MAX_SCROLL_DELTA",
     "MAX_TEXT_LENGTH",
     "MAX_WAIT_MS",
@@ -1532,6 +1597,9 @@ __all__ = [
     "PermissionName",
     "PermissionState",
     "Permissions",
+    "PointerTrail",
+    "PointerTrailDwell",
+    "PointerTrailWaypoint",
     "Receipt",
     "RecordScope",
     "RecordStartResult",
@@ -1550,6 +1618,8 @@ __all__ = [
     "Tree",
     "TripleClickAction",
     "TypeAction",
+    "UserPointer",
+    "UserPointerElement",
     "VoiceLatencyMetrics",
     "WaitAction",
     "WaitUntilAction",
