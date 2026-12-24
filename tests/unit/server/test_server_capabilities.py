@@ -291,3 +291,19 @@ async def test_the_skill_write_key_is_its_own_and_the_read_key_is_unchanged(test
     features = _features(response.json())
     assert features.get("skill_write") == 1
     assert features.get("skill_library") == 1
+
+
+@pytest.mark.asyncio
+async def test_the_update_capability_is_advertised_desktop_only(test_app_client) -> None:
+    """The desktop app gates the managed update flow on ``features.update >= 1``."""
+    from local_operator.mobile.daemon import _feature_flags as relay_feature_flags
+    from local_operator.server.features import (
+        DESKTOP_ONLY_FEATURES,
+        static_feature_flags,
+    )
+
+    response = await test_app_client.get("/v1/capabilities")
+    assert response.status_code == 200
+    assert _features(response.json())["update"] == static_feature_flags()["update"] >= 1
+    assert "update" in DESKTOP_ONLY_FEATURES
+    assert "update" not in relay_feature_flags()

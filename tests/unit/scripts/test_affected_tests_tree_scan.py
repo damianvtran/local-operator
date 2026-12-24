@@ -892,7 +892,13 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: relay's tmp root (:587, :603, both ``source.iterdir()``) and the staging folder
 #: under tmp_path (:781, ``root.rglob("*")``), to compare what a refused move left
 #: behind. None scans product code.
-_UNSEEN_WALKS = 528
+#: 528 -> 536 with #5785 (2026-12-24): eight test-only walks in the Windows rollback
+#: tests of tests/unit/test_windows_install.py — five ``(stable / "swap").iterdir()``
+#: calls to find the accepted attempt and three ``install.bin.iterdir()`` calls
+#: listing the test's own launchers (:938, :948, :982, :1017, :1035, :1056, :1081,
+#: :1091). Every path is under that test's tmp_path PlainInstall tree; none scans
+#: product code.
+_UNSEEN_WALKS = 536
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
