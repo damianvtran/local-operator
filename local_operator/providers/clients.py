@@ -6068,9 +6068,7 @@ class OpenAICompatClient:
                 if response.status_code >= 400:
                     await response.aread()
                     raise_for_status(response, provider=request.model.provider)
-                record_inline_ui_wire_receipt(
-                    1 if request.inline_ui_hint is not None else None
-                )
+                record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
                 if is_radient_provider:
                     if response.status_code != 200:
                         meta_header_invalid = True

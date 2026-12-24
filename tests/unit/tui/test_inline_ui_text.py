@@ -666,9 +666,12 @@ def test_terminal_bolds_highlighted_bar_label_and_scatter_points() -> None:
         streaming=False,
     )
     assert scatter.rstrip("\n").endswith("Highlighted: (1, 2)")
-    assert terminal_inline_ui(
-        _widget("scatter", xLabel="Hours", yLabel="Items", data=[[1, 2]]), streaming=False
-    ).count("Highlighted:") == 0
+    assert (
+        terminal_inline_ui(
+            _widget("scatter", xLabel="Hours", yLabel="Items", data=[[1, 2]]), streaming=False
+        ).count("Highlighted:")
+        == 0
+    )
 
 
 def test_terminal_bolds_highlighted_series_label_and_series_header() -> None:
@@ -706,9 +709,10 @@ def test_highlight_validation_rejects_bad_shapes_and_keeps_near_misses() -> None
         _decode(json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": []}))
         is None
     )
-    assert _decode(
-        json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": "A"})
-    ) is None
+    assert (
+        _decode(json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": "A"}))
+        is None
+    )
     kept = _decode(
         json.dumps({"type": "bar", "title": "T", "data": [["A", 1]], "highlight": ["Z"]})
     )

@@ -280,9 +280,11 @@ def _series(
         ]
     if mode != "dual" and value.get("unit"):
         headers = [f"{header} ({value['unit']})" for header in headers]
-    return ["x", *headers], [[label, *row] for label, row in zip(labels, rows, strict=True)], [
-        item["label"] for item in series
-    ]
+    return (
+        ["x", *headers],
+        [[label, *row] for label, row in zip(labels, rows, strict=True)],
+        [item["label"] for item in series],
+    )
 
 
 def _invalid_constant(token: str) -> None:

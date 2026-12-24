@@ -96,9 +96,7 @@ def _tool_request(provider: str, model: str) -> ChatRequest:
     )
 
 
-@pytest.mark.parametrize(
-    "provider", ["vllm", "openai", "radient", "openrouter", "deepseek"]
-)
+@pytest.mark.parametrize("provider", ["vllm", "openai", "radient", "openrouter", "deepseek"])
 async def test_chat_completions_keeps_a_strict_template_user_tail(provider: str) -> None:
     request = ChatRequest(
         model=ModelSpec(provider=provider, model_id="mistralai/Mistral-7B-Instruct-v0.3"),
