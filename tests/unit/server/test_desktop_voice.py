@@ -760,6 +760,42 @@ async def test_text_does_not_announce_a_card_kept_from_a_stream_that_ended(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "words",
+    ["stop", "Stop!", "stop it", "cancel that", "please stop", "never mind", "abort"],
+)
+async def test_a_spoken_stop_is_admitted_while_a_card_is_parked(rig: Any, words: str) -> None:
+    """Design §4.8: stopping must always work. V13 still refuses ordinary speech
+    (and a recording, whose words are unknown before STT) at a parked card, but a
+    bare stop/cancel command is admitted and reaches the session."""
+    await _enable(rig, SESSION_A)
+    rig.pool.remote.pending_gate = SimpleNamespace(kind="approval")
+    stop = await _utter(rig, SESSION_A, words)
+    assert stop.status_code == 200, stop.text
+    assert [row["text"] for row in rig.pool.remote.admissions] == [words]
+    refused = await _utter(rig, SESSION_A, "yes approve it")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "approval_pending"
+    assert [row["text"] for row in rig.pool.remote.admissions] == [words]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "words",
+    ["don't stop", "stop the recording and tell me a story", "cancel my meeting tomorrow"],
+)
+async def test_a_sentence_that_merely_contains_stop_is_still_refused(rig: Any, words: str) -> None:
+    """The stop exemption is a bare command, not a keyword: ordinary speech that
+    happens to contain "stop"/"cancel" keeps V13's refusal."""
+    await _enable(rig, SESSION_A)
+    rig.pool.remote.pending_gate = SimpleNamespace(kind="approval")
+    response = await _utter(rig, SESSION_A, words)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "approval_pending"
+    assert rig.pool.remote.admissions == []
+
+
+@pytest.mark.asyncio
 async def test_the_live_token_route_is_gone_and_the_router_is_the_four_routes(rig: Any) -> None:
     await _enable(rig, SESSION_A)
     response = await rig.client.post("/v1/desktop/voice/live-token", json={})
@@ -3262,23 +3298,23 @@ async def test_computer_draft_preserves_authoritative_isolation(
         "Hey Siri, start a timer.",
         "Mom, where are my keys?",
         "I'll call you back.",
+        "thanks for watching",
     ],
 )
-async def test_computer_ambient_never_reaches_worker_or_admission(
+async def test_ambient_wordlist_is_gone_and_its_phrases_reach_admission(
     rig: Any,
-    monkeypatch: pytest.MonkeyPatch,
     words: str,
 ) -> None:
+    """Design §4.8: the ambient wordlist is removed. A sound cue or canned
+    filler phrase is admitted as spoken, through the same seam as any other
+    utterance — it never reaches the worker probe to be silently dropped."""
     await _enable(rig, SESSION_A)
     _computer(rig)
     rig.pool.remote.is_streaming = True
-    monkeypatch.setattr(
-        desktop_voice, "_has_active_computer_worker", lambda _: pytest.fail("worker probe")
-    )
     response = await _utter(rig, SESSION_A, words)
-    assert response.status_code == 422
-    assert response.json() == {"detail": {"code": "computer_ambient"}}
-    assert not rig.pool.remote.admissions and not rig.pool.bridge.published
+    assert response.status_code == 200, response.text
+    assert [row["text"] for row in rig.pool.remote.admissions] == [words]
+    assert rig.pool.remote.admissions[0]["steer"] is True
 
 
 @pytest.mark.asyncio
@@ -3299,9 +3335,11 @@ async def test_computer_ambient_never_reaches_worker_or_admission(
         "[unintelligible]",
     ],
 )
-async def test_computer_recording_ambient_never_reaches_admission_or_review(
+async def test_computer_recording_ambient_phrases_are_admitted_not_dropped(
     rig: Any, review: Any, matched: bool, words: str
 ) -> None:
+    """The recording door has no ambient wordlist either: the transcript is
+    admitted as spoken (degraded or voiceprint-matched alike)."""
     await _enable(rig, SESSION_A)
     if matched:
         review.isolation = {
@@ -3312,10 +3350,9 @@ async def test_computer_recording_ambient_never_reaches_admission_or_review(
         }
     review.text = words
     response = await _recording_with(rig, review_draft="true")
-    assert response.status_code == 422
-    assert response.json() == {"detail": {"code": "computer_ambient"}}
+    assert response.status_code == 200, response.text
     assert len(review.calls) == len(review.spend) == 1
-    assert not rig.pool.remote.admissions
+    assert [row["text"] for row in rig.pool.remote.admissions] == [words]
 
 
 @pytest.mark.asyncio

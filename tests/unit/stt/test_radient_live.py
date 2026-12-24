@@ -498,19 +498,29 @@ async def test_heartbeat_timeout_retries_three_times_then_fails_closed() -> None
     "isolation",
     [
         {"applied": False, "degraded": True, "outcome": "degraded_passthrough"},
-        {"outcome": "no_target_speech"},
         {"mode": "first_speaker"},
         {"applied": "true"},
+        {"applied": False, "degraded": False, "outcome": "insufficient_audio"},
     ],
 )
 @pytest.mark.asyncio
-async def test_unacknowledged_verified_frame_is_never_text(isolation: dict[str, Any]) -> None:
+async def test_verification_is_advisory_and_degraded_frames_admit_unverified(
+    isolation: dict[str, Any],
+) -> None:
+    """Design §4.8: verification is a speaker filter, not an admission gate.
+
+    A verdict that is degraded, non-voiceprint or unparseable rides nothing; the
+    segment is admitted UNVERIFIED (``speaker_isolation is None``, which the
+    daemon records with the unverified marker) and the socket stays up.
+    """
+
     async def script(conn: FakeConn) -> None:
         await conn.ready()
         frame = verified(conn.session_id, 1, "unverified words")
         frame["speaker_isolation"] = {**frame["speaker_isolation"], **isolation}
         await conn.send(frame)
-        await conn.drain()
+        # A healthy close proves the socket was never closed by the gate.
+        await conn.close(1000, reason="normal", cost=False)
 
     async with fake_hub() as hub:
         hub.scripts.append(script)
@@ -518,12 +528,44 @@ async def test_unacknowledged_verified_frame_is_never_text(isolation: dict[str, 
         client.start()
         events = await _collect(client)
         await client.close()
-    assert not _of(events, rl.LiveTranscript)
-    ended = events[-1]
-    assert (ended.close_code, ended.reason, ended.fallback) == (
-        4503,
-        "isolation_unacknowledged",
-        False,
+    [segment] = _of(events, rl.LiveTranscript)
+    assert segment.text == "unverified words"
+    assert segment.speaker_isolation is None
+    assert not any(
+        isinstance(event, rl.LiveEnded) and event.reason == "isolation_unacknowledged"
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
+async def test_positive_mismatch_refuses_only_that_segment() -> None:
+    """A positive mismatch (``no_target_speech``, applied, not degraded) refuses
+    the segment's words; the socket stays open and the next segment is admitted."""
+
+    async def script(conn: FakeConn) -> None:
+        await conn.ready()
+        mismatch = verified(conn.session_id, 1, "bystander words")
+        mismatch["speaker_isolation"] = {
+            **mismatch["speaker_isolation"],
+            "outcome": "no_target_speech",
+        }
+        await conn.send(mismatch)
+        await conn.send(verified(conn.session_id, 2, "my words", episode_id=2))
+        await conn.close(1000, reason="normal", cost=False)
+
+    async with fake_hub() as hub:
+        hub.scripts.append(script)
+        client = _client(hub)
+        client.start()
+        events = await _collect(client)
+        await client.close()
+    transcripts = _of(events, rl.LiveTranscript)
+    assert [segment.text for segment in transcripts] == ["my words"]
+    assert transcripts[0].speaker_isolation is not None
+    assert transcripts[0].speaker_isolation.outcome == "matched"
+    assert not any(
+        isinstance(event, rl.LiveEnded) and event.reason == "isolation_unacknowledged"
+        for event in events
     )
 
 
