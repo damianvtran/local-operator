@@ -831,7 +831,7 @@ def test_release_audit_gate_validates_the_event_parent(workflow: str) -> None:
 
 # --- PR-side wheels are built in the release shape -------------------------------------
 # ci.yml's packaging-smoke-build and release-gate.yml's release-artifact enforce the
-# 23.39 MiB PR budget. They must build the phone bundle BEFORE `python -m build`, as
+# 23.89 MiB PR budget. They must build the phone bundle BEFORE `python -m build`, as
 # publish.yml does, or the wheel they measure lacks dist/ and keeps the ~1.0 MB of web
 # build inputs slim_wheel.py drops only when dist/ is present (scripts/slim_wheel.py).
 
@@ -855,7 +855,7 @@ def _bundle_order_problems(steps: list[dict[str, Any]]) -> list[str]:
     )
     build = first(runs("python -m build"))
     slim = first(runs("scripts/slim_wheel.py"))
-    size = first(runs("scripts/check_dist_size.py --budget-mib 23.39"))
+    size = first(runs("scripts/check_dist_size.py --budget-mib 23.89"))
     problems = []
     if bundle is None:
         problems.append("no mobile web bundle build")
