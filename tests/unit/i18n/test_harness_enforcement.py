@@ -14,7 +14,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 
 PATHS = {
-    "local_operator/harness/loop.py": 2,
+    # 2 -> 4: #5735 added two model-facing prompt pragmas (the MCP schema-error
+    # nudge and its return), so the pinned count follows the file.
+    "local_operator/harness/loop.py": 4,
     # 14 -> 15: the failover sentence in `Incident.render` is the same
     # model-facing incident block as its siblings, so it carries the same
     # pragma rather than an extracted string.
