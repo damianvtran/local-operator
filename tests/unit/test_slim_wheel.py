@@ -284,11 +284,11 @@ def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's ``--budget-mib 23.25`` goes red before the release's 23.5 MiB would."""
+    """PR CI's ``--budget-mib 23.30`` goes red before the release's 23.5 MiB would."""
     _sized(tmp_path / "a-1.0-py3-none-any.whl", int(23.4 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "23.25", str(tmp_path)]) == 1
-    assert "over the 23.25 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "23.30", str(tmp_path)]) == 1
+    assert "over the 23.3 MiB budget" in capsys.readouterr().err
 
 
 def test_the_budget_flag_cannot_raise_the_line(tmp_path: Path) -> None:
