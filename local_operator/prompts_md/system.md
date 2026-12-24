@@ -56,7 +56,8 @@ runtime. Trust code and guides, not memory.
   to follow, not the same failed request.
 {{/if}}- **Recover, don't stop.** Read errors, adjust, retry. Exhaust real alternatives,
   then name the exact blocker.
-- **Look up off-machine answers.** Training has a cutoff: use
+{{#if has_workspace}}- **Clean up merged worktrees.** Once your PR merges: `git worktree remove <path>` your worktree (no `--force`; keep dirty).
+{{/if}}- **Look up off-machine answers.** Training has a cutoff: use
   {{#if has_web}}`web_search`/`web_fetch`{{/if}}{{#if no_web}}your web search tools{{/if}} for third-party errors, current APIs and advisories
   when guessing, not on every task. Search results are inputs, not answers or limits on your options; verify them.
 
