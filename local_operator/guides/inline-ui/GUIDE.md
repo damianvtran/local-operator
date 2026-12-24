@@ -5,7 +5,7 @@ description: Prefer inline charts, scatter plot and tables for comparisons, benc
 
 # Inline UI catalog
 
-Inline visuals let a data answer render as a chart, table or card in the viewer. Discovery is automatic for eligible turns in a compatible viewer on Anthropic Messages, Gemini, OpenAI/Codex Responses, OpenAI-compatible Chat Completions gateways (folded into the system message), and Radient. Amazon Bedrock Converse still uses normal prose so signed reasoning can replay against the same conversation.
+Use this only when the current request advertises inline UI: inline visuals let a data answer render as a chart, table or card in the viewer. Discovery is automatic for eligible turns in a compatible viewer on Anthropic Messages, Gemini, OpenAI/Codex Responses, OpenAI-compatible Chat Completions gateways (folded into the system message), and Radient. Amazon Bedrock Converse still uses normal prose so signed reasoning can replay against the same conversation.
 
 ## When to reach for it
 
@@ -83,7 +83,7 @@ Highlight only the one to three items asked about, omit `highlight` when nothing
 
 ## Plugin-defined views
 
-Plugins may declare their own views: a manifest `ui_views` entry in the `lo.ui/v1` schema, or a sandboxed MCP App `ui://` resource. Their tool results render as attributed views automatically, so use the plugin tool normally and don't re-type its data as a `lop-ui` table unless a different cut is needed. Authors read `guide://plugin-ui` for the schema, fields and limits.
+Plugins may declare their own views: a manifest `ui_views` entry in the `lo.ui/v1` schema, or a sandboxed MCP App `ui://` resource. Their tool results carry a host-attributed `plugin_ui` view, so use the plugin tool normally and don't re-type its data as a `lop-ui` table unless a different cut is needed. Authors read `guide://plugin-ui` for the schema, fields and limits.
 
 Examples:
 
