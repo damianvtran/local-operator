@@ -79,7 +79,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence, cast
@@ -545,6 +545,12 @@ FRAME_MEMO_ENTRIES = 8
 #: session runtime's interval so a reader needs ONE freshness rule for every record
 #: in the tree rather than one per namespace.
 HEARTBEAT_S = float(HEARTBEAT_INTERVAL_S)
+
+#: The floor between WARNING lines for a heartbeat beat that keeps failing. One
+#: warning at the default log level on the first failed beat, then at most one a
+#: minute while the fault persists: enough to be seen, rare enough not to bury the
+#: fault in its own repeats (see ``RelayServer._heartbeat_loop``).
+HEARTBEAT_FAILURE_WARN_S = 60.0
 
 #: How often ONE link answers a member-table pull (`net_member_list`).
 #:
@@ -3533,6 +3539,35 @@ def _without_receiver_local(capabilities: Sequence[str]) -> list[str]:
     return [name for name in capabilities if name not in _RECEIVER_LOCAL_CAPABILITIES]
 
 
+def _held_member_for_frame_row(record: NetworkRecord, row: MemberRecord) -> MemberRecord | None:
+    """The row THIS record already holds for the device a rotation-frame row names.
+
+    EXACT ID FIRST, THEN A PREDECESSOR THE ROW CLAIMS. A frame row naming one of this
+    record's held ids in its ``previous_ids`` IS that held device after a key
+    rotation, and the stop/kind it was admitted with were decided HERE, so it must be
+    answered by the same rule as an exact-id match (code review round 5 M1 = security
+    review N1: a pool member's own epoch frame renamed itself to a fresh id with
+    ``previous_ids=[<pool id>]``, ``kind: device``, ``expires_at: null``; nothing
+    matched it, so the never-held row was taken as the frame carried it and the hard
+    stop was gone).
+
+    NOT ``record.member()``: that resolves both directions and answers the FIRST row
+    in table order, so a record holding a retired id beside its successor would
+    return whichever sits first. Here the exact row must always win, and only the
+    frame row's own claimed predecessors are consulted.
+    """
+    for member in record.members:
+        if member.device_id == row.device_id:
+            return member
+    # A peer's JSON can carry anything in the field (a string, null): only a real
+    # sequence is a claim list, and a non-sequence must not raise here.
+    claimed = row.previous_ids if isinstance(row.previous_ids, (list, tuple)) else ()
+    for member in record.members:
+        if member.device_id in claimed:
+            return member
+    return None
+
+
 def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> None:
     """Give each incoming row this device already holds its LOCAL role, set and name.
 
@@ -3561,9 +3596,27 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
     row is inactive, so it takes the else branch — where a frame's ``lifecycle:
     "active"`` would otherwise put a finished grant back into service. Locally removed
     rows are left to the pre-existing handling, unchanged.
+
+    A ROTATION SUCCESSOR INHERITS ALL OF THAT FROM THE ROW IT CLAIMS AS ITS
+    PREDECESSOR (code review round 5 M1 = security review N1). The held row is
+    resolved by exact id FIRST and by ``previous_ids`` second
+    (:func:`_held_member_for_frame_row`), because a frame row that names one of this
+    record's ids as its predecessor IS the device this device already admitted: a
+    pool member could otherwise rename itself in its own epoch frame (new
+    ``device_id``, ``previous_ids=[<pool id>]``, ``kind: device``, ``expires_at:
+    null``), match nothing, and land as a never-held device row with the hard stop
+    gone. Everything an exact-id match applies therefore applies here too — the
+    admission-fixed stop and kind, the local role/capabilities/name when the held
+    row is active (the successor must not be given WIDER authority than the row it
+    replaces), and the expiry-retired lifecycle when that is what the held row
+    carries.
+
+    A DRAIN HOLDS THE ROW THROUGH A ROTATION (code review round 5 MINOR 1):
+    ``draining`` is active, so it takes the active branch above and kept the frame's
+    ``lifecycle`` — whose ``"active"`` lifted the hold the drain coordinator owns.
     """
     for row in rows:
-        local = next((m for m in record.members if m.device_id == row.device_id), None)
+        local = _held_member_for_frame_row(record, row)
         if local is not None:
             _keep_admission_fixed(local, row)
         if local is not None and local.active:
@@ -3575,6 +3628,8 @@ def _keep_local_authority(record: NetworkRecord, rows: list[MemberRecord]) -> No
             row.capabilities = _without_receiver_local(row.capabilities)
             if local is not None and _expiry_retired(local):
                 row.lifecycle = "expired"
+        if local is not None and local.lifecycle == "draining":
+            row.lifecycle = "draining"
     # LAST, so it also covers the name just copied from a held row that has none.
     _sanitise_frame_names(rows, source="a rotation frame")
 
@@ -6925,7 +6980,7 @@ def _tcp_listener(address: tuple[str, int], backlog: int) -> socket.socket:
     return listener
 
 
-def _cut_expired_member_links(links: Mapping[str, Any], network_id: str, device_id: str) -> None:
+def _cut_expired_member_links(links: Sequence[Any], network_id: str, device_id: str) -> None:
     """Tell a retired pool member why, then close its live links in one network.
 
     THE CUT IS WHAT MAKES THE STOP REAL FOR A LINK ALREADY OPEN: it was authorised
@@ -6938,11 +6993,24 @@ def _cut_expired_member_links(links: Mapping[str, Any], network_id: str, device_
     block on the peer's socket — ``send`` up to ``op_wait_s`` on a full queue,
     ``close`` up to ``CLOSE_FLUSH_S`` — so inline on the heartbeat one wedged peer
     would hold ``publish`` and ``audit.flush`` for every network on the relay.
+
+    ``links`` IS A SNAPSHOT THE CALLER TOOK UNDER THE LINK TABLE'S LOCK (code review
+    round 5 NIT 1): iterating the live table here, on a thread the heartbeat started,
+    raced ``register_link``/``link_closed`` and could raise "dictionary changed size
+    during iteration" on a thread whose exception nobody reads. A teardown fault is
+    caught per link and logged (security review N2): one failing ``send``/``close``
+    must not skip the other links or reach ``threading.excepthook``.
     """
-    for link in list(links.values()):
-        if link.network_id == network_id and link.device_id == device_id:
+    for link in links:
+        if link.network_id != network_id or link.device_id != device_id:
+            continue
+        try:
             link.send({"op": "net_bye", "reason": "member_expired"})
             link.close("member_expired")
+        except Exception:  # noqa: BLE001 — one failed teardown must not skip the rest
+            logger.debug(
+                "pool expiry cut failed for %s in %s", device_id, network_id, exc_info=True
+            )
 
 
 class RelayServer:
@@ -8774,16 +8842,29 @@ class RelayServer:
         audit flusher for EVERY network on it, so a ``TypeError`` out of a malformed
         member row (or any other non-OSError fault in publish, the expiry sweep or the
         audit flush) must be logged and the next beat taken, not allowed to end the
-        thread for the rest of the process's life.
+        thread for the rest of the process's life. A PERSISTENT fault therefore warns
+        on its first failed beat and then at most once a minute (code review round 5
+        NIT 2 = security review N3): a ``debug``-only line would let every beat fail
+        -- publish and the audit flush with it -- without a word at the default log
+        level, and a warning on every beat would bury it in its own repeats.
         """
+        warned_at = 0.0
         while not self._stop.wait(HEARTBEAT_S):
             try:
                 self.publish()
                 self._expire_pool_members()
                 self.audit.flush()
             except Exception:  # noqa: BLE001 — one failed beat must not kill the thread
-                logger.debug("mesh heartbeat beat failed", exc_info=True)
+                moment = time.monotonic()
+                if warned_at == 0.0 or moment - warned_at >= HEARTBEAT_FAILURE_WARN_S:
+                    logger.warning("mesh heartbeat beat failed", exc_info=True)
+                    warned_at = moment
+                else:
+                    logger.debug("mesh heartbeat beat failed", exc_info=True)
                 continue
+            # A beat that got through clears the gate, so the NEXT fault sequence
+            # warns on its own first failure rather than waiting out the minute.
+            warned_at = 0.0
 
     def _expire_pool_members(self, now: float | None = None) -> list[str]:
         """Retire pool members whose hard stop has passed and cut their live links.
@@ -8883,9 +8964,18 @@ class RelayServer:
                 # uses applies here — tell the peer why, then close with that reason —
                 # on its own daemon thread (see the docstring: it blocks on the peer).
                 try:
+                    # THE SNAPSHOT IS TAKEN UNDER THE LINK TABLE'S LOCK, on the
+                    # heartbeat's own thread: the cut runs later on a daemon thread
+                    # and must not iterate a table ``register_link``/``link_closed``
+                    # is mutating (code review round 5 NIT 1). The lock is optional
+                    # because the sweep's callers include test doubles with no link
+                    # table lock at all.
+                    lock = getattr(self, "_links_lock", None)
+                    with lock if lock is not None else nullcontext():
+                        snapshot = list(self.links.values())
                     threading.Thread(
                         target=_cut_expired_member_links,
-                        args=(self.links, record.network_id, device_id),
+                        args=(snapshot, record.network_id, device_id),
                         name="mesh-pool-expiry-cut",
                         daemon=True,
                     ).start()

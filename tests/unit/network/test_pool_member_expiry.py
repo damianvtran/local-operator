@@ -31,6 +31,7 @@ property itself is what is under test.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from argparse import Namespace
@@ -967,3 +968,292 @@ def test_the_sweep_does_not_block_the_heartbeat_on_a_wedged_links_send(
         release.set()
     assert net_fixtures.wait_for(lambda: link.closed == ["member_expired"])
     assert link.sent == [{"op": "net_bye", "reason": "member_expired"}]
+
+
+# ---------------------------------------------------------------------------
+# Round-5 independent review: a rotation successor inherits the held grant
+# ---------------------------------------------------------------------------
+
+
+def _successor_claim(pod: types.MemberRecord, new_id: str, **changes: Any) -> dict[str, Any]:
+    """The rotator's copy of a held row renamed to a successor id.
+
+    The defaults ARE the escape the round-5 reviews described: a rotation successor
+    claiming the held row as its predecessor, declaring ``kind: device`` and no stop.
+    """
+    row = pod.to_json()
+    row.update(
+        device_id=new_id,
+        public_key="k" + "5" * 43,
+        previous_ids=[pod.device_id],
+        kind="device",
+        expires_at=None,
+        lifecycle="active",
+        removed_at=None,
+        rotation_proof={},
+        rotated_at=None,
+    )
+    row.update(changes)
+    return row
+
+
+def _rotation_frame(*, epoch: int, rotation_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "epoch": epoch,
+        "rotation_id": rotation_id,
+        "members": rows,
+        "secret": f"rotated-secret-{epoch}",
+    }
+
+
+def test_a_pool_members_own_epoch_frame_cannot_move_its_grant_to_a_successor_row(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Code review round 5 M1 = security review N1: ``_keep_local_authority`` matched
+    a frame row to a held row by EXACT id only, so a pool member could rename itself
+    in its own epoch frame — new ``device_id``, ``previous_ids=[<pool id>]``,
+    ``kind: device``, ``expires_at: null`` — and the never-held successor row landed
+    with the hard stop gone. The successor now inherits what the held row it claims
+    carries: the stop, the kind, its own standing, and the sweep retires it at ITS id."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    deadline = invite.expires_at
+    assert deadline is not None
+    successor_id = "d_" + "c" * 32
+    rows = [
+        _successor_claim(pod, successor_id) if row["device_id"] == pod.device_id else row
+        for row in (member.to_json() for member in record.members)
+    ]
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=pod.device_id, rows=rows),
+        sender_device_id=pod.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+
+    moved = store.load(_NETWORK_ID, server_a.root).member(successor_id)
+    assert moved is not None
+    assert moved.kind == "pool", "an epoch frame flipped the rotated grant to a device row"
+    assert moved.expires_at == deadline, "an epoch frame cleared the stop on its way to a new id"
+    assert moved.role == pod.role, "the successor took the frame's role over the held row's"
+    assert sorted(moved.capabilities) == sorted(
+        pod.capabilities
+    ), "the successor was given wider authority than the row it replaced"
+    assert moved.active
+    with pytest.MonkeyPatch.context() as scoped:
+        scoped.setattr(types.time, "time", lambda: deadline + 0.5)
+        assert moved.active is False, "the successor is still active past the held stop"
+    assert server_a._expire_pool_members(now=deadline + 1.0) == [successor_id]  # noqa: SLF001
+    retired = store.load(_NETWORK_ID, server_a.root).member(successor_id)
+    assert retired is not None and retired.lifecycle == "expired" and not retired.active
+
+
+def test_an_expiry_retired_grant_stays_expired_at_a_successor_row(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """The other half of M1: a successor row claiming a grant the sweep has already
+    retired (``lifecycle = "expired"``, ``removed_at`` None) took the frame's
+    ``lifecycle: "active"`` because nothing matched it — a finished grant back in
+    service at a fresh id."""
+    server_a, server_b, host, port = pool_devices
+    _record, pod, invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    deadline = invite.expires_at
+    assert deadline is not None
+    assert server_a._expire_pool_members(now=deadline + 1.0) == [pod.device_id]  # noqa: SLF001
+    record = store.load(_NETWORK_ID, server_a.root)
+    retired_pod = record.member(pod.device_id)
+    assert retired_pod is not None and retired_pod.lifecycle == "expired"
+
+    successor_id = "d_" + "c" * 32
+    rows = [
+        _successor_claim(retired_pod, successor_id) if row["device_id"] == pod.device_id else row
+        for row in (member.to_json() for member in record.members)
+    ]
+    state = store.load_secrets(_NETWORK_ID, server_a.root)
+    # The owner (an admin) sends it: the retired row itself is no longer a live sender.
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=record.epoch + 1, rotation_id=server_a.identity.device_id, rows=rows),
+        sender_device_id=server_a.identity.device_id,
+        root=server_a.root,
+    )
+    assert outcome.applied, outcome
+    moved = store.load(_NETWORK_ID, server_a.root).member(successor_id)
+    assert moved is not None
+    assert moved.lifecycle == "expired", "a rotation frame resurrected an expired grant at a new id"
+    assert moved.kind == "pool" and moved.expires_at == deadline
+    assert not moved.active
+    # Idempotent across the resurrection attempt: no second retire, no second row.
+    assert server_a._expire_pool_members(now=deadline + 5.0) == []  # noqa: SLF001
+    assert len(_audit_rows(server_a, "pool_member_expired")) == 1
+
+
+def test_a_device_rotation_successor_row_keeps_its_own_kind_and_standing() -> None:
+    """The other direction of M1's fix: a DEVICE row rotated to a successor id by an
+    epoch frame keeps the no-stop device shape and the standing this record already
+    held for it — claiming a held predecessor must not invent a stop or widen it."""
+    me = "d_" + "a" * 32
+    old_id, new_id = "d_" + "d" * 32, "d_" + "e" * 32
+    record = types.NetworkRecord(
+        network_id="n_rot_succ", name="rot-succ", self_device_id=me, epoch=1
+    )
+    relay.admit(
+        record,
+        device_id=me,
+        public_key="k" + "a" * 43,
+        name="owner",
+        role="admin",
+        capabilities=sorted(types.capabilities_for_role("admin")),
+        added_by=me,
+        added_via="self",
+        persist=False,
+    )
+    relay.admit(
+        record,
+        device_id=old_id,
+        public_key="k" + "d" * 43,
+        name="laptop",
+        role="drive",
+        capabilities=sorted(types.capabilities_for_role("drive")),
+        added_by=me,
+        added_via="invite",
+        persist=False,
+    )
+    held = record.member(old_id)
+    assert held is not None
+    rows = [row.to_json() for row in record.members if row.device_id != old_id]
+    rows.append(
+        _successor_claim(
+            held,
+            new_id,
+            public_key="k" + "e" * 43,
+            name="frame-name",
+            role="admin",
+            capabilities=sorted(types.capabilities_for_role("admin")),
+        )
+    )
+    state = types.SecretState(network_id=record.network_id, epoch=1, secret="old-secret")
+    outcome = relay.apply_epoch(
+        record,
+        state,
+        _rotation_frame(epoch=2, rotation_id=me, rows=rows),
+        sender_device_id=me,
+        persist=False,
+    )
+    assert outcome.applied, outcome
+    moved = record.member(new_id)
+    assert moved is not None
+    assert moved.kind == "device" and moved.expires_at is None
+    assert moved.role == "drive" and sorted(moved.capabilities) == sorted(held.capabilities)
+    assert moved.name == held.name
+    assert moved.active
+
+
+def test_a_rotation_frame_does_not_lift_a_drain_hold(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+) -> None:
+    """Code review round 5 MINOR 1: ``draining`` is active, so a held row in that
+    lifecycle took the active branch and kept the frame's ``lifecycle`` — whose
+    ``active`` lifted the hold the drain coordinator owns."""
+    server_a, server_b, host, port = pool_devices
+    _record, pod, invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+    deadline = invite.expires_at
+    assert deadline is not None
+    with store.mutate(_NETWORK_ID, server_a.root) as record:
+        row = record.member(pod.device_id)
+        assert row is not None
+        row.lifecycle = "draining"
+        store.save(record, server_a.root)
+
+    def activate(rows: list[dict[str, Any]]) -> None:
+        _rewrite_pod_row(rows, pod.device_id, lifecycle="active")
+
+    _rotate_owner_record(server_a, epoch=2, mutate_rows=activate)
+    held = store.load(_NETWORK_ID, server_a.root).member(pod.device_id)
+    assert held is not None and held.lifecycle == "draining"
+
+
+def test_the_cut_logs_a_failing_teardown_and_still_closes_the_next_link(
+    pool_devices: tuple[relay.RelayServer, relay.RelayServer, str, int],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Security review N2: the cut runs on a daemon thread nothing joins, so an
+    exception out of ``send``/``close`` reached ``threading.excepthook`` unread and
+    skipped every link after it. One failing link is logged; the next is closed."""
+    server_a, server_b, host, port = pool_devices
+    record, pod, _invite = _admit_pool_member(server_a, server_b, host, port, tmp_path)
+
+    class _BrokenLink(_RecordingLink):
+        def send(self, frame: dict[str, Any]) -> bool:
+            raise RuntimeError("the socket is already gone")
+
+    broken = _BrokenLink("l_broken", record.network_id, pod.device_id)
+    working = _RecordingLink("l_working", record.network_id, pod.device_id)
+    with caplog.at_level(logging.DEBUG, logger=relay.logger.name):
+        relay._cut_expired_member_links(  # noqa: SLF001
+            [broken, working], record.network_id, pod.device_id
+        )
+    assert working.closed == ["member_expired"]
+    assert working.sent == [{"op": "net_bye", "reason": "member_expired"}]
+    assert any("pool expiry cut failed" in r.getMessage() for r in caplog.records)
+
+
+def test_the_heartbeat_loop_warns_once_a_minute_while_beats_keep_failing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Code review round 5 NIT 2 = security review N3: the widened guard logged only
+    at debug, so a persistent fault stopped ``publish``/``audit.flush`` without a word
+    at the default level. The first failed beat warns, repeats inside the minute do
+    not, one a minute later does, and a good beat clears the gate."""
+
+    class _Stop:
+        def __init__(self, beats: int) -> None:
+            self.beats = beats
+            self.waits = 0
+
+        def wait(self, _timeout: float) -> bool:
+            self.waits += 1
+            return self.waits > self.beats
+
+    beats: list[str] = []
+    state = {"beat": 0}
+
+    class _Audit:
+        def flush(self) -> None:
+            beats.append("flush")
+
+    def publish() -> None:
+        state["beat"] += 1
+        beats.append(f"publish{state['beat']}")
+        if state["beat"] in (1, 2, 3, 4, 6):
+            raise RuntimeError("publish is broken")
+
+    clock = iter([100.0, 110.0, 120.0, 200.0, 210.0])
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    fake: Any = SimpleNamespace(
+        _stop=_Stop(6),
+        publish=publish,
+        _expire_pool_members=lambda now=None: [],
+        audit=_Audit(),
+    )
+    with caplog.at_level(logging.WARNING, logger=relay.logger.name):
+        relay.RelayServer._heartbeat_loop(fake)  # noqa: SLF001
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 3, [r.getMessage() for r in caplog.records]
+    assert beats == [
+        "publish1",
+        "publish2",
+        "publish3",
+        "publish4",
+        "publish5",
+        "flush",
+        "publish6",
+    ]
