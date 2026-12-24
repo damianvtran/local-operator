@@ -61,6 +61,8 @@ export type MessageParams = {
   "relay.asks.arrival.one_unnamed": undefined;
   "relay.asks.arrival.urgent": undefined;
   "relay.asks.bell.waiting": { "count": number };
+  "relay.asks.card.approval_notice": undefined;
+  "relay.asks.card.approval_notice_short": undefined;
   "relay.asks.card.choose_any": undefined;
   "relay.asks.card.cold_wait": undefined;
   "relay.asks.card.command.copied": undefined;
@@ -78,6 +80,11 @@ export type MessageParams = {
   "relay.asks.card.progress_pick_or_type": undefined;
   "relay.asks.card.progress_tally": { "answered": string; "total": string };
   "relay.asks.card.progress_type": undefined;
+  "relay.asks.card.proof_not_counted": undefined;
+  "relay.asks.card.proof_not_counted_file_only": undefined;
+  "relay.asks.card.proof_not_counted_no_key": undefined;
+  "relay.asks.card.proof_not_counted_not_running": undefined;
+  "relay.asks.card.proof_not_counted_unpaired": undefined;
   "relay.asks.card.recommended": undefined;
   "relay.asks.card.secret_notice": undefined;
   "relay.asks.card.secret_notice_persisted": undefined;

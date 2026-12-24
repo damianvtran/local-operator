@@ -36,11 +36,17 @@
  * falls back to a plain line when the daemon said nothing usable.
  */
 import { contentDir } from "../lib/content-direction";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useKeyboardUp } from "../lib/use-keyboard-up";
 import type { ReactNode } from "react";
-import { HttpError, sendCommand } from "../api";
+import {
+	HttpError,
+	requestOperatorChallenge,
+	sendCommand,
+	sendCommandWithProof,
+	type SignedCommand,
+} from "../api";
 import { cn } from "../lib/cn";
 import { ASK_QUESTION_FRACTION, columnCap } from "../lib/column";
 import { AskIdFoot } from "./ask-id";
@@ -55,9 +61,22 @@ import {
 	recommendedRows,
 	unansweredQuestions,
 } from "../lib/asks";
-import { clearAskDraft, messageRuntime, useAskDraft } from "../store";
+import { clearAskDraft, messageRuntime, useAskDraft, useCapabilities, useProjection } from "../store";
 import type { AskDraft } from "../store";
-import type { AskQuestion, PendingAsk } from "../types";
+import type { AskQuestion, CommandOp, PendingAsk } from "../types";
+import {
+	answerProofCopy,
+	askProofForecast,
+	deliverAskAnswer,
+	readAskPairingState,
+	signAskAnswer,
+	type AskAnswerOutcome,
+	type AskAnswerImage,
+	type AskPairingState,
+	type AnswerProofCopy,
+} from "../lib/ask-answer-proof";
+import { useLargeText } from "../lib/large-text";
+import { storedCertificate } from "../lib/operator-device";
 
 /** The two dismissal reasons, in the order the card offers them (design §17:
     "No longer needed" first, then "Answered in chat"), with the catalogue keys
@@ -77,6 +96,23 @@ const DISMISS_COPY = {
 } as const;
 
 const DISMISS_REASONS = ["moot", "answered_in_chat"] as const;
+
+/** The outcome sentence for each honest, actionable reason the answer did not
+    count. Spelled out (never built from the token) so the static key check
+    and the generated key union both see every key. */
+const PROOF_OUTCOME_KEYS = {
+	unpaired: "relay.asks.card.proof_not_counted_unpaired",
+	file_only: "relay.asks.card.proof_not_counted_file_only",
+	no_key: "relay.asks.card.proof_not_counted_no_key",
+	not_running: "relay.asks.card.proof_not_counted_not_running",
+	not_counted: "relay.asks.card.proof_not_counted",
+} as const satisfies Record<AnswerProofCopy, string>;
+
+/** The plain sentence for a sent answer that did not count: reason-specific
+    where the reason is honest and useful, the generic sentence otherwise. */
+export function answerOutcomeText(reason: string): string {
+	return messageRuntime.t(PROOF_OUTCOME_KEYS[answerProofCopy(reason)]);
+}
 
 /** The one line a queued ask's own state is stated in, for the open card and
     for the sheet's collapsed row of the same ask.
@@ -693,8 +729,10 @@ export function AskCard({
 	    aggregate list can re-read the index rather than guess the new state. It
 	    names the OP: a sheet holding a dismissal receipt must retire it when the
 	    operator's next act was an answer, not keep describing the old one
-	    (agent review round 2, M1 = UX round 2, U9). */
-	onSettled?: (kind: "respond" | "decline" | "dismiss") => void;
+	    (agent review round 2, M1 = UX round 2, U9). `outcome` is the reply's
+	    answer_proof reading for an answer/decline, so the sheet can state that a
+	    sent answer did not count even after this card unmounts. */
+	onSettled?: (kind: "respond" | "decline" | "dismiss", outcome?: AskAnswerOutcome) => void;
 	/** Called after a DISMISSAL is accepted, with the ask it was about and the
 	    reason that was sent. The sheet needs both: the reason for the receipt's
 	    words, and the id so a later dismissal replaces this one instead of being
@@ -747,6 +785,46 @@ export function AskCard({
 	const secretIds = useMemo(() => (secretKey === "" ? [] : secretKey.split("\u0000")), [secretKey]);
 	const [draft, setDraft] = useAskDraft(row.ask_id, secretIds);
 	const [busy, setBusy] = useState<"" | "respond" | "decline" | "dismiss">("");
+	/** A stopped conversation's wake is in progress for a signed answer: the
+	    challenge answered 503 `retryable: true`, so the question is waiting on
+	    the computer rather than on a refused send. */
+	const [waking, setWaking] = useState(false);
+	/** What the reply's `answer_proof` said, once an answer or decline landed.
+	    `null` before one has. A counted answer needs no sentence here — the
+	    sheet's existing success line is enough; a non-counted one always states
+	    it, because silence would read as consent. */
+	const [outcome, setOutcome] = useState<AskAnswerOutcome | null>(null);
+	/* WHETHER A SIGNATURE WOULD COUNT HERE, decided before the person answers so
+	   the notice appears before they send, and read from the projection's
+	   `ask_proof` plus the relay capability plus this phone's pairing state. The
+	   forecast can only be wrong in the conservative direction (a revoked phone
+	   is not described by it); the reply is what actually happened. */
+	const capabilities = useCapabilities();
+	const projection = useProjection(sessionId).projection;
+	const [pairing, setPairing] = useState<AskPairingState>(() =>
+		storedCertificate() === null ? "unpaired" : "paired",
+	);
+	useEffect(() => {
+		let live = true;
+		void readAskPairingState()
+			.then((state) => {
+				if (live) setPairing(state);
+			})
+			.catch(() => {
+				if (live) setPairing("unpaired");
+			});
+		return () => {
+			live = false;
+		};
+	}, []);
+	const proofMode = askProofForecast({
+		capabilities,
+		askProof: projection?.ask_proof,
+		pairing,
+	});
+	const largeText = useLargeText();
+	const keyboardUp = useKeyboardUp();
+	const noticeId = useId();
 	const reportBusy = useRef(onBusyChange);
 	reportBusy.current = onBusyChange;
 	useEffect(() => {
@@ -881,22 +959,25 @@ export function AskCard({
 
 	async function run(
 		kind: "respond" | "decline" | "dismiss",
-		send: () => Promise<unknown>,
+		send: () => Promise<AskAnswerOutcome | void>,
 		onAccepted?: () => void,
 	) {
 		if (busy) return;
 		setBusy(kind);
+		setWaking(false);
+		setOutcome(null);
 		setError("");
 		setErrorOp("");
 		try {
-			await send();
+			const result = await send();
+			setOutcome(result ?? null);
 			onAccepted?.();
 			/* THE DRAFT IS SPENT ONCE THE ASK SETTLES. Cleared here rather than left
 			   for the next mount: the sheet re-reads the aggregate, so a settled card
 			   can come back in the list, and a re-filled card the user already
 			   answered reads as if their answer never landed. */
 			clearAskDraft(row.ask_id);
-			onSettled?.(kind);
+			onSettled?.(kind, result ?? undefined);
 		} catch (failure) {
 			setError(refusalText(failure));
 			setErrorOp(kind);
@@ -934,11 +1015,44 @@ export function AskCard({
 			   it), and a card left inert by its own error is the
 			   greyed-out-buttons defect the blocking card already paid for. */
 			setBusy("");
+			setWaking(false);
 		}
 	}
 
+	/* SEND THE ANSWER THROUGH THE PROOF DECISION. A counted answer requests the
+	   challenge, signs the exact bytes and sends the three proof fields; when a
+	   proof cannot count (or a challenge/signature fails for anything except a
+	   409 refusal) the plain answer goes out exactly as before and the reply's
+	   `answer_proof` says it did not count. Never sends the answer twice. */
+	async function sendAnswer(
+		act: "respond" | "decline",
+		command: Record<string, unknown>,
+		answers: Record<string, string[]> | null,
+		images: AskAnswerImage[] | null,
+	): Promise<AskAnswerOutcome> {
+		const delivered = await deliverAskAnswer({
+			sessionId,
+			askId: row.ask_id,
+			act,
+			command,
+			questions,
+			answers,
+			images,
+			mode: proofMode,
+			onWaking: () => setWaking(true),
+			senders: {
+				requestChallenge: (sid, input) => requestOperatorChallenge(sid, input),
+				sign: signAskAnswer,
+				sendPlain: (sid, body) => sendCommand(sid, body as unknown as CommandOp),
+				sendWithProof: (sid, body) =>
+					sendCommandWithProof(sid, body as unknown as SignedCommand),
+			},
+		});
+		return { counted: delivered.counted, reason: delivered.reason };
+	}
+
 	const respond = () =>
-		run("respond", () => {
+		run("respond", async () => {
 			/* One body for every question of the ask — the atomic op. A skipped
 			   question rides as an empty list, which is the contract's own
 			   spelling for "no answer"; omitting the key is what the queue
@@ -949,12 +1063,17 @@ export function AskCard({
 				if (skipped.has(id)) answers[id] = [];
 				else answers[id] = answerValues(draft.answers[id] ?? []);
 			}
-			return sendCommand(sessionId, { op: "ask_respond", ask_id: row.ask_id, answers });
+			return sendAnswer(
+				"respond",
+				{ op: "ask_respond", ask_id: row.ask_id, answers },
+				answers,
+				null,
+			);
 		});
 
 	const decline = () =>
-		run("decline", () =>
-			sendCommand(sessionId, { op: "ask_decline", ask_id: row.ask_id }),
+		run("decline", async () =>
+			sendAnswer("decline", { op: "ask_decline", ask_id: row.ask_id }, null, null),
 		);
 
 	const dismiss = (reason?: "moot" | "answered_in_chat") => {
@@ -973,7 +1092,7 @@ export function AskCard({
 					reason
 						? { op: "ask_dismiss", ask_id: row.ask_id, reason }
 						: { op: "ask_dismiss", ask_id: row.ask_id },
-				),
+				).then(() => undefined),
 			() => onDismissed?.(row.ask_id, reason),
 		);
 	};
@@ -1004,6 +1123,11 @@ export function AskCard({
 				</span>
 			)}
 			{terminal ? null : lead}
+			{outcome && !outcome.counted ? (
+				<p role="status" data-testid="ask-answer-outcome" className="text-body-sm text-ink-muted">
+					{messageRuntime.t(PROOF_OUTCOME_KEYS[answerProofCopy(outcome.reason)])}
+				</p>
+			) : null}
 
 			{terminal ? (
 				/* TERMINAL, AND IT IS THE SENTENCE THAT SAYS SO (design round 1, D3 for
@@ -1113,6 +1237,31 @@ export function AskCard({
 						</p>
 					) : null}
 
+					{/* THE ANSWER THAT WILL NOT COUNT, SAID BEFORE THE PERSON ANSWERS.
+					    Shown only when a signature would not count here (no proof
+					    capability, older runtime, `counts: false`, or this phone not
+					    paired), and the same words the native app uses. It sits in the
+					    card's scrollable body rather than in the pinned control bar, so
+					    at 320 pt it never covers or pushes out Send and Decline; the
+					    buttons name it through aria-describedby so a screen reader
+					    hears the full sentence with the control it qualifies. */}
+					{!proofMode.counts ? (
+						<p id={noticeId} data-testid="ask-approval-notice" className="text-meta text-ink-dim">
+							{largeText || keyboardUp ? (
+								<>
+									<span aria-hidden="true">
+										{messageRuntime.t("relay.asks.card.approval_notice_short")}
+									</span>
+									<span className="sr-only">
+										{messageRuntime.t("relay.asks.card.approval_notice")}
+									</span>
+								</>
+							) : (
+								messageRuntime.t("relay.asks.card.approval_notice")
+							)}
+						</p>
+					) : null}
+
 					{/* THE STALE-ASK CONTEXT LINE (SA-D7 / R5), UNDER the question it
 					    refers to (design round 1, D3): it used to sit above the question,
 					    so "this was asked" pointed at a sentence the reader had not read
@@ -1204,8 +1353,10 @@ export function AskCard({
 	   of the question, so a long question can scroll without taking the buttons
 	   with it. Absent on a terminal card (its sentence is the whole state), a
 	   settled receipt (nothing to do) and an `expired` one. */
-	const keyboardUp = useKeyboardUp();
 	const hasBar = !terminal && (offered || (lapsed && dismissible));
+	/* The notice's id when the controls this card draws are the ones it qualifies
+	   (the bar is absent on terminal/settled cards, where no notice renders). */
+	const noticeForControls = !terminal && offered && !proofMode.counts ? noticeId : undefined;
 	const unfilled = open_questions.filter((question) => !filled(String(question.id)));
 	/* WHY SEND IS GREY, said in words (the native panel's rule): a disabled button
 	   alone gives the reader no reason. Only while the form is incomplete and
@@ -1318,7 +1469,7 @@ export function AskCard({
 					    door on every surface, so the ~30 s bring-up belongs to the ANSWER and
 					    DECLINE below, which really do engage. The gate is the op, not the row:
 					    `cold` says what an answer would cost. */}
-					{busy !== "" && busy !== "dismiss" && cold ? (
+					{busy !== "" && busy !== "dismiss" && (cold || waking) ? (
 						<p className="text-body-sm text-ink-muted">
 							{messageRuntime.t("relay.asks.card.cold_wait")}
 						</p>
@@ -1344,6 +1495,7 @@ export function AskCard({
 							type="button"
 							disabled={busy !== "" || !complete}
 							aria-busy={busy === "respond" || undefined}
+							aria-describedby={noticeForControls}
 							onClick={respond}
 							className={cn(
 								"flex min-h-11 min-w-fit flex-1 basis-0 items-center justify-center rounded-sm px-4 text-body-sm font-medium whitespace-nowrap",
@@ -1364,6 +1516,7 @@ export function AskCard({
 							type="button"
 							disabled={busy !== ""}
 							aria-busy={busy === "decline" || undefined}
+							aria-describedby={noticeForControls}
 							onClick={decline}
 							className="flex min-h-11 min-w-fit flex-1 basis-0 items-center justify-center rounded-sm border border-danger-border bg-danger-wash px-3 text-body-sm whitespace-nowrap text-danger active:bg-danger-wash disabled:opacity-50"
 						>

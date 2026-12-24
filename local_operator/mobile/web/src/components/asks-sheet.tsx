@@ -52,7 +52,8 @@ import { contentDir } from "../lib/content-direction";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getAsks } from "../api";
-import { AskCard, askStateOf, askToneClass } from "./ask-card";
+import { AskCard, answerOutcomeText, askStateOf, askToneClass } from "./ask-card";
+import type { AskAnswerOutcome } from "../lib/ask-answer-proof";
 import { AskIdFoot } from "./ask-id";
 import { Chevron } from "./ui/disclosure";
 import { Segmented } from "./ui/segmented";
@@ -191,6 +192,11 @@ export function AsksSheet({
 	const [receipt, setReceipt] = useState<
 		{ askId: string; reason: "moot" | "answered_in_chat" | "lapsed" } | null
 	>(null);
+	/** The honest sentence beside a sent answer that did NOT count as approval
+	    (`answer_proof.counted: false`). The card says it while it is on screen;
+	    once the sheet moves on this keeps it beside the Sent/Next line, because
+	    the green line alone would read as consent. */
+	const [answerNote, setAnswerNote] = useState<{ askId: string; text: string } | null>(null);
 	/** Whether THIS opening's own read has landed. `loaded` and the rows outlive a
 	    close (the sheet stays mounted), so on a reopen the first passes draw the last
 	    opening's rows: nothing that states a count or pins an ask may trust them. */
@@ -739,11 +745,20 @@ export function AsksSheet({
 	    holds the card under a green "Sent" line and the sheet moves on
 	    `SENT_HOLD_MS` later (the effect above); a decline or a dismissal is not a
 	    "send", so it moves at once with no such line. */
-	const settled = (row: PendingAsk, kind: "respond" | "decline" | "dismiss") => {
+	const settled = (
+		row: PendingAsk,
+		kind: "respond" | "decline" | "dismiss",
+		outcome?: AskAnswerOutcome,
+	) => {
 		/* A NON-DISMISSAL SETTLEMENT RETIRES THE RECEIPT (M1): after answering, an
 		   unretired "Dismissed — …" would describe the operator's previous act as
 		   though it were their last. */
 		if (kind !== "dismiss") setReceipt(null);
+		setAnswerNote(
+			kind !== "dismiss" && outcome !== undefined && !outcome.counted
+				? { askId: row.ask_id, text: answerOutcomeText(outcome.reason) }
+				: null,
+		);
 		/* Read BEFORE the re-read replaces the row: whether this ask was waiting is a
 		   fact about the moment it was answered. */
 		const wasWaiting = String(row.status || "open") === "open";
@@ -774,6 +789,7 @@ export function AsksSheet({
 	    finds it as typed. */
 	const goTo = (askId: string | null) => {
 		setAfter(null);
+		setAnswerNote(null);
 		setView("step");
 		setChoice(askId);
 	};
@@ -786,6 +802,7 @@ export function AsksSheet({
 	const chooseView = (next: QueueView) => {
 		if (settleBusy) return;
 		setAfter(null);
+		setAnswerNote(null);
 		setView(next);
 		/* Step opens on the ask the reader was on if it waits, else the head; List
 		   starts with nothing expanded. */
@@ -994,7 +1011,7 @@ export function AsksSheet({
 						nowMs={nowMs}
 						hideState
 						hideId
-						onSettled={(settledKind) => settled(row, settledKind)}
+						onSettled={(settledKind, outcome) => settled(row, settledKind, outcome)}
 						onDismissed={dismissed}
 						onBusyChange={setCardBusy}
 					/>
@@ -1042,6 +1059,12 @@ export function AsksSheet({
 					</div>
 				)}
 				</div>
+				{answerNote !== null &&
+				!(shownView === "step" && openRow?.ask_id === answerNote.askId && after?.phase === "sent") ? (
+					<p data-testid="ask-answer-outcome-note" className="mx-3 mb-2 text-body-sm text-ink-muted">
+						{answerNote.text}
+					</p>
+				) : null}
 				{stripInBar ? null : <div className="px-3 pt-0 empty:hidden">{arrivedStrip}</div>}
 				{navVisible ? (
 					<div className="flex items-center gap-x-[4px] px-3 pb-2">
@@ -1190,7 +1213,7 @@ export function AsksSheet({
 								lead={leadOf(openRow)}
 								focusQuestion={focusAsk === openRow.ask_id}
 								onFocused={() => setFocusAsk(null)}
-								onSettled={(kind) => settled(openRow, kind)}
+								onSettled={(kind, outcome) => settled(openRow, kind, outcome)}
 								onDismissed={dismissed}
 								onBusyChange={setCardBusy}
 							/>

@@ -45,6 +45,14 @@ def bell_waiting(*, count: int | float) -> Msg:
     return Msg("relay.asks.bell.waiting", {"count": count})
 
 
+def card_approval_notice() -> Msg:
+    return Msg("relay.asks.card.approval_notice", {})
+
+
+def card_approval_notice_short() -> Msg:
+    return Msg("relay.asks.card.approval_notice_short", {})
+
+
 def card_choose_any() -> Msg:
     return Msg("relay.asks.card.choose_any", {})
 
@@ -111,6 +119,26 @@ def card_progress_tally(*, answered: str, total: str) -> Msg:
 
 def card_progress_type() -> Msg:
     return Msg("relay.asks.card.progress_type", {})
+
+
+def card_proof_not_counted() -> Msg:
+    return Msg("relay.asks.card.proof_not_counted", {})
+
+
+def card_proof_not_counted_file_only() -> Msg:
+    return Msg("relay.asks.card.proof_not_counted_file_only", {})
+
+
+def card_proof_not_counted_no_key() -> Msg:
+    return Msg("relay.asks.card.proof_not_counted_no_key", {})
+
+
+def card_proof_not_counted_not_running() -> Msg:
+    return Msg("relay.asks.card.proof_not_counted_not_running", {})
+
+
+def card_proof_not_counted_unpaired() -> Msg:
+    return Msg("relay.asks.card.proof_not_counted_unpaired", {})
 
 
 def card_recommended() -> Msg:

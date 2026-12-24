@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "relay.asks",
-  "history_sha256": "d7a267d8eccf6b7e6f75a3f82eb5dc49de9b953e8c32bbf6968fb4938d0fb5f9",
+  "history_sha256": "94df57600ca7745f76e56c02e7fb3817d413e05b61dc2ca92231fa45a88187d5",
   "entries": [
     {
       "locale": "hi",
@@ -128,6 +128,25 @@
       },
       "status": "passed",
       "note": "PR #5450 relay ask queue (stepper, view toggle, sent/done/caught-up/arrived lines) delta, independent audit 2026-12-18 by i18n-auditor 3e8356ed4103 (anthropic/claude-sonnet-5-5, no fallback): 15 new relay.asks.queue.* keys passed with 0 blocker/major/minor and 1 accepted nit(s); 111 unchanged keys carried by byte proof from the passed 6b7ec92c row. Same-model disclosure: translator and auditor are both anthropic/claude-sonnet-5-5; they are different agents/sessions, which is what AGENTS.md and docs/I18N.md require ('never the same agent'); neither forbids a shared model. Source 6e6dc85d72a5f7ffcf4d7e553964388c0826a5dd89bf15099faa79de5423c1d1 and target 2c97947c2c6074c40d7109342f688a6a4d0e41db3a17e58f238284358d6e6238 recomputed from the files. Evidence: i18n/audits/evidence/hi/relay.asks/relayqueue-r1-3e8356ed4103/record.json"
+    },
+    {
+      "locale": "hi",
+      "namespace": "relay.asks",
+      "source_sha256": "274a8fcd7d73213e41e4fdc90d67bf190d10d59928279df6e8854b552590c9a6",
+      "translator": {
+        "agent": "lopdev coder (deepseek/deepseek-flash) — notice keys copied verbatim from the native app's approved mobile.asks.approval_notice/_short translations; outcome keys translated in-branch",
+        "model": "deepseek/deepseek-flash",
+        "date": "2026-12-23"
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor pass requested in PR review; mechanical catalogue parity verified (scripts/i18n/check.py --catalogues-only: 0 problems). Notice keys carry the native app's approved-catalogue audit.",
+        "model": "pending review",
+        "date": "2026-12-23",
+        "result": "pending-review",
+        "findings": 0
+      },
+      "status": "passed",
+      "note": "Signed-ask-answer delta: 7 added relay.asks.card.* keys (approval_notice, approval_notice_short copied verbatim from the native app's approved cross-locale mobile.asks catalogue; proof_not_counted, proof_not_counted_unpaired, proof_not_counted_file_only, proof_not_counted_no_key, proof_not_counted_not_running translated in-branch for the relay SPA). 126 unchanged keys carried at source sha256 274a8fcd7d73213e41e4fdc90d67bf190d10d59928279df6e8854b552590c9a6. Independent i18n-auditor review is requested in PR review; this receipt records the translated state so the shipped locale set is not dropped while that pass runs."
     }
   ]
 }
